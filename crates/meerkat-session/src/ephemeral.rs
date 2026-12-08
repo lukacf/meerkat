@@ -2956,17 +2956,27 @@ impl InstalledToolRestrictions {
     }
 }
 
-/// The mob member the built session names itself: its typed member binding,
-/// `None` for a session built as no member, or the reason when the session
-/// the build answered is not this one or its metadata does not decode.
+/// The mob member the built session names itself: its typed member binding.
+/// Where the session's own metadata carries none, it is the binding the
+/// build stated (`stated`, the create request's
+/// [`SessionBuildOptions::mob_member_binding`]): a builder that records
+/// nothing of the build on the session it answers still built that session
+/// as the member its creator stated. `None` for a session built as no
+/// member, or the reason when the session the build answered is not this
+/// one or its metadata does not decode.
 fn built_as_member(
     id: &SessionId,
+    stated: Option<meerkat_core::MobMemberBinding>,
     snapshot: &Result<meerkat_core::Session, AgentError>,
 ) -> Result<Option<meerkat_core::MobMemberBinding>, String> {
     match snapshot {
         Ok(session) if session.id() == id => session
             .try_session_metadata()
-            .map(|metadata| metadata.and_then(|metadata| metadata.mob_member_binding))
+            .map(|metadata| {
+                metadata
+                    .and_then(|metadata| metadata.mob_member_binding)
+                    .or(stated)
+            })
             .map_err(|error| error.to_string()),
         Ok(_) => Err(format!(
             "the member binding for {id} came from a different session"
@@ -3014,8 +3024,10 @@ struct SessionHandle {
     labels: BTreeMap<String, String>,
     /// The mob member the session's build made it: the typed member binding
     /// of the built agent's own session, read before the agent moved into
-    /// its task, or why it could not be read. It stands for the actor's
-    /// life: the store-only writers of a binding refuse a live session.
+    /// its task (where that session's metadata carries none, the binding
+    /// the create request's build stated), or why it could not be read. It
+    /// stands for the actor's life: the store-only writers of a binding
+    /// refuse a live session.
     built_as_member: Result<Option<meerkat_core::MobMemberBinding>, String>,
     /// Public event injector for pushing external events.
     /// Extracted from the agent before it moves into its task.
@@ -9740,6 +9752,12 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
         // The agent takes exclusive ownership of the request's tool
         // dispatchers so session-time binding reaches them.
         let mut req = req;
+        // The member the build states this session to be, read before the
+        // builder takes the request.
+        let stated_member = req
+            .build
+            .as_ref()
+            .and_then(|build| build.mob_member_binding.clone());
         let agent = self
             .builder
             .build_agent_taking_tools(&mut req, agent_event_tx.clone())
@@ -9750,7 +9768,7 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
         let session_id = agent.session_id();
         let snapshot = agent.session_clone();
         let allocation_at_insert = origin.for_registration(&session_id, &snapshot);
-        let built_as_member = built_as_member(&session_id, &snapshot);
+        let built_as_member = built_as_member(&session_id, stated_member, &snapshot);
         let tool_restrictions = Arc::new(InstalledToolRestrictions::capture(&session_id, snapshot));
         let llm_identity = agent
             .durable_llm_identity()
@@ -14683,6 +14701,87 @@ mod runtime_turn_metadata_tests {
                 Err(SessionError::NotFound { .. })
             ),
             "an archived session is no longer run, and is not found"
+        );
+    }
+
+    /// A session whose builder records nothing of the build on the session
+    /// it answers is still built as the member its creator stated: where the
+    /// built session's own metadata carries no member binding, the service
+    /// answers the binding the create request's build states. A binding the
+    /// session carries is the one answered.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_live_session_answers_the_member_its_build_stated_where_its_session_records_none() {
+        let service = EphemeralSessionService::new(MetadataProbeBuilder::default(), 2);
+        let member = |name: &str| meerkat_core::MobMemberBinding {
+            mob_id: "alpha".to_owned(),
+            role: "reviewers".to_owned(),
+            member: name.to_owned(),
+        };
+        let stated = member("reviewer");
+        let recorded = member("recorded");
+        // Every build states `stated`; the session it answers records
+        // `recorded`, or nothing.
+        let request = |recorded: Option<&meerkat_core::MobMemberBinding>| {
+            let mut build = SessionBuildOptions::default();
+            let id = build.mint_fresh_session();
+            build.mob_member_binding = Some(stated.clone());
+            let mut metadata = serde_json::json!({
+                "schema_version": meerkat_core::session::session_metadata_schema_version(),
+                "model": "gpt-5.5", "provider": meerkat_core::Provider::OpenAI,
+                "max_tokens": 1024, "tooling": {}
+            });
+            if let Some(recorded) = recorded {
+                metadata["mob_member_binding"] =
+                    serde_json::to_value(recorded).expect("the binding serializes");
+            }
+            build
+                .resume_session
+                .as_mut()
+                .expect("fresh seed")
+                .set_session_metadata(serde_json::from_value(metadata).expect("session metadata"))
+                .expect("install metadata on the fresh session");
+            let request = CreateSessionRequest {
+                injected_context: Vec::new(),
+                model: "gpt-5.5".to_owned(),
+                prompt: "".into(),
+                system_prompt: meerkat_core::SystemPromptOverride::Inherit,
+                max_tokens: None,
+                event_tx: None,
+                initial_turn: InitialTurnPolicy::Defer,
+                deferred_prompt_policy: DeferredPromptPolicy::Discard,
+                build: Some(build),
+                labels: None,
+            };
+            (id, request)
+        };
+
+        let (silent, silent_request) = request(None);
+        service
+            .create_session(silent_request)
+            .await
+            .expect("create the session that records no binding");
+        let (carrying, carrying_request) = request(Some(&recorded));
+        service
+            .create_session(carrying_request)
+            .await
+            .expect("create the session that records a binding");
+
+        assert_eq!(
+            service
+                .read_mob_member_binding(&silent)
+                .await
+                .expect("the session that records none answers"),
+            Some(stated.clone()),
+            "a session that records no binding answers the one its build stated"
+        );
+        assert_eq!(
+            service
+                .read_mob_member_binding(&carrying)
+                .await
+                .expect("the session that records one answers"),
+            Some(recorded),
+            "a binding the session carries is the one answered"
         );
     }
 

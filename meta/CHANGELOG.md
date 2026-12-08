@@ -168,19 +168,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   then answers the facts of the last status read that observed the member,
   or `never_observed` when none has, however often the member's status was
   read. The API reference now says so. Behaviour is unchanged.
-- Nine texts held a run of ten to thirty spaces between two words, where a
+- Ten texts held a run of ten to thirty spaces between two words, where a
   line of the source had been joined, and are now written with single
   spaces: two refusals of the `meta/identity/*` family (`change_denied` on a
   launch that gives no enabled identity policy, "This launch gives no
   identity creation policy, ...", and `decision_not_found` for a withdrawal
   by a caller that is neither the person that asked for the held change nor
   the host), the skip a memory dream records for a proposal it holds while
-  the operator scope is off, the storage provider's error for a durability
-  slot that is not declared exactly once, the error for a continuity blob
-  that reads neither as a current document nor as a released 0.8.10
-  envelope, and four warning lines of the log; a caller that shows or logs
-  one of them showed the gap as written, and no code, kind, member or other
-  word of them changes.
+  the operator scope is off, the refusal at `meta/init` of a
+  `runtime_options.live` that is neither a boolean nor an object, the
+  storage provider's error for a durability slot that is not declared
+  exactly once, the error for a continuity blob that reads neither as a
+  current document nor as a released 0.8.10 envelope, and four warning
+  lines of the log; a caller that shows or logs one of them showed the gap
+  as written, and no code, kind, member or other word of them changes.
 - **Memory stage prompts are made in one pass, and a distill call sends its
   evidence once.** Two defects in how the distiller, the memory steward and
   the hygienist made a prompt from their prompt bundle are fixed.

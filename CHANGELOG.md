@@ -35,6 +35,15 @@ them.
 
 ## [Unreleased]
 
+### Fixed
+
+- Mob work-submission refusal guards no longer overlap when a request names
+  a stale session and the member is retiring or lacks a delivery route.
+  Callers keep the existing answers: `MemberNotFound` for retirement and
+  `NotExternallyAddressable` for missing external or peer-only internal
+  delivery, with `StaleSessionBinding` reserved for the remaining stale-session
+  cases.
+
 ### Security
 
 - `serde_json` is updated from 1.0.154 to 1.0.157 for RUSTSEC-2026-0649 and
@@ -63,15 +72,6 @@ them.
   the nested form at the plain line classifier: such a line is text, not a
   structured payload, and it is classified without overflowing the stack at
   the depth the advisory uses.
-
-### Fixed
-
-- Mob work-submission refusal guards no longer overlap when a request names
-  a stale session and the member is retiring or lacks a delivery route.
-  Callers keep the existing answers: `MemberNotFound` for retirement and
-  `NotExternallyAddressable` for missing external or peer-only internal
-  delivery, with `StaleSessionBinding` reserved for the remaining stale-session
-  cases.
 
 ## [0.9.21] - 2026-12-07
 

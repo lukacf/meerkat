@@ -2626,12 +2626,12 @@ AuditDoorsNoExternalEntryAdmission ==
             /\ ~ENABLED SubmitWorkRunningExternal(id, rid, ft, es, DoorsWork, "External", DoorsAttribution)
             /\ ~ENABLED SubmitWorkRunningExternalPeerOnly(id, rid, ft, es, DoorsWork, "External", DoorsAttribution)
 
-\* At most one arm answers every piece of work, whatever session it names:
-\* no admission and no two refusals overlap. Identity-entry, addressability
-\* and retirement refusals exclude the later stale-session refusal, for
-\* external, internal and ingest work alike. Some work answers no arm here:
-\* external work to a member bound to no session and no peer, which the
-\* shell never submits through these arms.
+\* At most one arm answers external and internal work, whatever session it
+\* names: identity-entry and the two addressability refusals exclude the
+\* later stale-session refusal. The retirement overlap and ingest work are
+\* pinned by the kernel regression, not by this audit. Some work answers no
+\* arm here: external work to a member bound to no session and no peer, which
+\* the shell never submits through these arms.
 AuditDoorsAtMostOne ==
     \A id \in DoorsIds, rid \in DoorsRids, ft \in DoorsFences, origin \in DoorsOrigins :
         \A es \in DoorsSessions :

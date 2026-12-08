@@ -143,7 +143,8 @@ pub trait HostStoreFactory: Send + Sync {
     /// the holder's own token was answered, who held the fence next. A pass
     /// says nothing else about the path the row took. The default prints
     /// the line to standard error, where a test run shows it with
-    /// `--nocapture`.
+    /// `--nocapture`. On wasm32 standard error leads nowhere a test shows:
+    /// a factory there keeps the lines itself.
     fn row_note(&self, row: &'static str, line: &str) {
         eprintln!("{row}: {line}");
     }

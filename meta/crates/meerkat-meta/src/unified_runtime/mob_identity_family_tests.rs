@@ -1085,6 +1085,11 @@ async fn the_consoles_methods_of_the_family_tell_two_mobs_apart() {
     );
 }
 
+/// What `meta/capabilities` lists a caller whose access rules give an
+/// action on some agents, and what that caller's calls are answered.
+#[path = "console_capability_list_tests.rs"]
+mod console_capability_list;
+
 // ---- An agent's own identity tools ----
 
 /// The identity tools the catalog of the session of the agent `name` of

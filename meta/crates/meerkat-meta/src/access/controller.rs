@@ -11,6 +11,7 @@ use tokio::sync::watch;
 use super::engine::{
     AccessDecision, AccessPrincipal, AccessResource, AccessResourceMob, AttributeKnowledge,
     KnownResource, evaluate_access, groups_for_subject, principal_may_perform,
+    principal_may_perform_on_some_agent,
 };
 use super::model::{
     ACTION_AGENT_VIEW, AccessConfigError, AccessControlConfig, AccessGroup, AccessRule,
@@ -2789,6 +2790,19 @@ impl AccessView {
         self.is_admin || principal_may_perform(&self.config, &self.principal, action)
     }
 
+    /// Whether this caller could perform `action` on at least one agent, as
+    /// far as the rules alone tell: some allow rule names the action for it
+    /// and no deny rule without a resource selector does. A list of methods
+    /// (`meta/capabilities`) asks this of a method that acts on the agent
+    /// its request names. A deny that has a selector, `mobs = ["*"]`
+    /// included, is not read, so the answer over-lists and never
+    /// under-lists; per-resource enforcement still applies per call. An
+    /// administrator is never denied, and the answer is true while the
+    /// rules are not enforced.
+    pub(crate) fn may_perform_on_some_agent(&self, action: &str) -> bool {
+        self.is_admin || principal_may_perform_on_some_agent(&self.config, &self.principal, action)
+    }
+
     /// Check an action against an agent identity, resolving cached
     /// attributes (role/labels) when available.
     pub fn allows_agent(&self, action: &str, identity: &str) -> bool {
@@ -4448,6 +4462,81 @@ mod tests {
         let root = controller.view_for_subject(Some("root@example.test"));
         assert!(root.is_admin());
         assert!(root.allows("access.admin"));
+    }
+
+    /// The view's coarse answer for a method that acts on the agent its
+    /// request names: an allow with a selector gives its action on some
+    /// agent, a deny with no selector takes the action on every agent, a
+    /// deny with a selector is not read, an administrator is never denied,
+    /// and rules that are not enforced take nothing.
+    #[test]
+    fn a_view_tells_whether_its_caller_could_act_on_some_agent() {
+        let of_ops =
+            |id: &str, effect: AccessEffect, actions: &[&str], agents: &[&str]| AccessRule {
+                id: id.to_string(),
+                effect,
+                groups: vec!["ops".to_string()],
+                actions: actions.iter().map(ToString::to_string).collect(),
+                agents: agents.iter().map(ToString::to_string).collect(),
+                ..AccessRule::default()
+            };
+        let mut config = enabled_config();
+        config.rules = vec![
+            of_ops(
+                "ops-act-on-the-scout",
+                AccessEffect::Allow,
+                &["agent.view", "agent.send", "agent.retire"],
+                &["identity:scout-1"],
+            ),
+            of_ops("ops-send-nothing", AccessEffect::Deny, &["agent.send"], &[]),
+            of_ops(
+                "ops-retire-no-ledger",
+                AccessEffect::Deny,
+                &["agent.retire"],
+                &["identity:ledger-1"],
+            ),
+        ];
+        let controller = AccessController::new(config).expect("controller");
+
+        let alice = controller.view_for_subject(Some("alice@example.test"));
+        assert!(
+            !alice.allows("agent.view"),
+            "an allow with a selector passes no check that names no agent"
+        );
+        assert!(alice.may_perform_on_some_agent("agent.view"));
+        assert!(
+            !alice.may_perform_on_some_agent("agent.send"),
+            "a deny with no selector takes the action on every agent"
+        );
+        assert!(
+            alice.may_perform_anywhere("agent.send"),
+            "the answer that reads no deny is as it was"
+        );
+        assert!(
+            alice.may_perform_on_some_agent("agent.retire"),
+            "a deny with a selector is not read"
+        );
+        assert!(
+            !alice.may_perform_on_some_agent("agent.spawn"),
+            "no allow names the action"
+        );
+
+        let bob = controller.view_for_subject(Some("bob@example.test"));
+        assert!(!bob.may_perform_on_some_agent("agent.view"));
+        let anonymous = controller.view_for_subject(None);
+        assert!(!anonymous.may_perform_on_some_agent("agent.view"));
+        let root = controller.view_for_subject(Some("root@example.test"));
+        for action in ["agent.view", "agent.send", "agent.spawn"] {
+            assert!(root.may_perform_on_some_agent(action), "{action}");
+        }
+
+        let not_enforced =
+            AccessController::new(AccessControlConfig::default()).expect("controller");
+        assert!(
+            not_enforced
+                .view_for_subject(Some("bob@example.test"))
+                .may_perform_on_some_agent("agent.send")
+        );
     }
 
     #[test]

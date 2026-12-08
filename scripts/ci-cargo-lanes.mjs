@@ -762,9 +762,10 @@ export const INTEGRATION_SUITES = [
     features: mode === "feature-off" ? [] : ["transition-exclusivity-checks"],
     tests: ["transition_exclusivity"],
     triggers: ["meerkat-machine-dsl-core", "meerkat-machine-dsl", "machine-dsl-tests"],
-    // The package trigger covers fixture source changes. Do not select its
-    // generated BUILD.bazel: release bumps only re-stamp that file.
-    paths: ["scripts/check-transition-exclusivity-mode", ".github/workflows/ci.yml"],
+    // Test-target-only edits do not seed package triggers in affected-tests.
+    // Select this fixture explicitly without selecting generated BUILD.bazel,
+    // which release bumps only re-stamp.
+    paths: ["tests/fixtures/machine-dsl-tests/tests/transition_exclusivity.rs", "scripts/check-transition-exclusivity-mode", ".github/workflows/ci.yml"],
     transition_exclusivity_mode: mode,
   })),
   { package: "meerkat-runtime", triggers: [...MACHINE_AUTHORITY_PACKAGES, "meerkat-runtime"] },

@@ -110,6 +110,7 @@ jobs:
       ci_bypass: ${{ steps.resolve.outputs.ci_bypass }}
       tier: ${{ steps.resolve.outputs.tier }}
       build_matrix: ${{ steps.resolve.outputs.build_matrix }}
+      source_date_epoch: ${{ steps.resolve.outputs.source_date_epoch }}
     steps:
       - name: Checkout immutable workflow tools
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -1258,15 +1259,31 @@ jobs:
             /usr/bin/codesign --force --sign - "target/${{ matrix.target }}/release-meta/${bin}"
           done
 
+      # Each archive depends on the binary's bytes, not on the build that made
+      # them: one packer on every platform
+      # (meta/scripts/package-release-archive.py) writes the member with the
+      # release commit's time, which the resolver read from the commit, and
+      # nothing of the file, the clock or the packing account. A rebuilt
+      # candidate whose binaries are the same bytes then has the same
+      # archives, as long as the same deflate library packs them (the
+      # interpreter's: two attempts on one runner image share it). The members
+      # are the ones collection expects: the bare name in a tar archive, the
+      # build-tree path in the Windows archive.
       - name: Package artifacts
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
           VERSION: ${{ needs.resolve_release.outputs.version }}
           ARCHIVE_EXT: ${{ matrix.archive_ext }}
+          SOURCE_DATE_EPOCH: ${{ needs.resolve_release.outputs.source_date_epoch }}
         run: |
           set -euo pipefail
           mkdir -p dist
+          # The interpreter's name on the runner: `python` on Windows.
+          python="python3"
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            python="python"
+          fi
           BINS=("meta_gateway:meta-gateway" "rpc_gateway:meta-rpc-gateway" "meta_repair:meta-repair")
           for entry in "${BINS[@]}"; do
             bin="${entry%%:*}"; prefix="${entry##*:}"
@@ -1278,10 +1295,12 @@ jobs:
             [[ -f "$src" ]] || { echo "::error::missing expected binary at $src" >&2; exit 1; }
             artifact="${prefix}-${VERSION}-${TARGET}.${ARCHIVE_EXT}"
             if [[ "$ARCHIVE_EXT" == "zip" ]]; then
-              7z a -tzip "dist/${artifact}" "$(cygpath -w "$src")" >/dev/null
+              member="${src}"
             else
-              tar -czf "dist/${artifact}" -C "$(dirname "$src")" "$(basename "$src")"
+              member="${bin}"
             fi
+            "${python}" meta/scripts/package-release-archive.py \
+              --source "$src" --member "${member}" --output "dist/${artifact}"
             [[ -s "dist/${artifact}" ]] || { echo "::error::archive dist/${artifact} missing or empty" >&2; exit 1; }
           done
 

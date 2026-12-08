@@ -1888,19 +1888,23 @@ impl StewardEngine {
         // Consolidate.
         let mob_context_text = self.render_mob_context_for(partition);
         let consolidate_template = self.profile.phase_template("consolidate")?;
-        let consolidate_prompt = consolidate_template
-            .replace("{{mob_context}}", &mob_context_text)
-            .replace("{{overview}}", &orient.text)
-            .replace("{{signals}}", &signals_text)
-            .replace("{{usage_verdicts}}", &usage_text)
-            .replace(
-                "{{gathered}}",
-                if gathered.is_empty() {
-                    "(nothing gathered)"
-                } else {
-                    &gathered
-                },
-            );
+        let consolidate_prompt = crate::memory::prompt_render::fill(
+            &consolidate_template,
+            &[
+                ("{{mob_context}}", mob_context_text.as_str()),
+                ("{{overview}}", orient.text.as_str()),
+                ("{{signals}}", signals_text.as_str()),
+                ("{{usage_verdicts}}", usage_text.as_str()),
+                (
+                    "{{gathered}}",
+                    if gathered.is_empty() {
+                        "(nothing gathered)"
+                    } else {
+                        gathered.as_str()
+                    },
+                ),
+            ],
+        );
         let reply: ConsolidateReply = self
             .structured_call(
                 consolidate_prompt,
@@ -2588,10 +2592,15 @@ impl StewardEngine {
         let mut rounds = 0usize;
         while rounds < self.profile.params.max_gather_rounds && budget > 0 {
             rounds += 1;
-            let mut prompt = template
-                .replace("{{overview}}", overview)
-                .replace("{{signals}}", signals)
-                .replace("{{request_budget}}", &budget.to_string());
+            let budget_text = budget.to_string();
+            let mut prompt = crate::memory::prompt_render::fill(
+                &template,
+                &[
+                    ("{{overview}}", overview),
+                    ("{{signals}}", signals),
+                    ("{{request_budget}}", budget_text.as_str()),
+                ],
+            );
             if !gathered.is_empty() {
                 prompt.push_str(&format!(
                     "\n\nALREADY GATHERED (round {rounds}):\n{gathered}\nRequest only what is \
@@ -2895,9 +2904,13 @@ impl StewardEngine {
             evidence_text.push_str("(no evidence windows resolvable)");
         }
         let template = self.profile.phase_template("usage_audit")?;
-        let prompt = template
-            .replace("{{usage_sample}}", &sample_text)
-            .replace("{{evidence}}", &evidence_text);
+        let prompt = crate::memory::prompt_render::fill(
+            &template,
+            &[
+                ("{{usage_sample}}", sample_text.as_str()),
+                ("{{evidence}}", evidence_text.as_str()),
+            ],
+        );
         let verdicts: Vec<UsageVerdict> = self
             .structured_call(
                 prompt,
@@ -3685,11 +3698,14 @@ impl StewardEngine {
         } else {
             "inactive: the shell holds every accept until the operator scope is turned on."
         };
-        let prompt = self
-            .profile
-            .phase_template("operator_proposals")?
-            .replace("{{operator_scope}}", operator_scope)
-            .replace("{{proposals}}", &render_operator_proposals(&shown));
+        let proposals_text = render_operator_proposals(&shown);
+        let prompt = crate::memory::prompt_render::fill(
+            &self.profile.phase_template("operator_proposals")?,
+            &[
+                ("{{operator_scope}}", operator_scope),
+                ("{{proposals}}", proposals_text.as_str()),
+            ],
+        );
         let reply: OperatorProposalReply = self
             .structured_call(
                 prompt,
@@ -4719,16 +4735,18 @@ impl StewardEngine {
                 truncate_utf8_boundary(&render_defanged(&record.body), MAX_RENDERED_BODY_BYTES),
             ));
         }
-        let prompt = template
-            .replace("{{mob_context}}", mob_context_text)
-            .replace(
-                "{{identity}}",
-                &format!(
-                    "identity '{}' (retired: {})",
-                    harvest.identity, harvest.cause
-                ),
-            )
-            .replace("{{records}}", &records_text);
+        let identity_text = format!(
+            "identity '{}' (retired: {})",
+            harvest.identity, harvest.cause
+        );
+        let prompt = crate::memory::prompt_render::fill(
+            template,
+            &[
+                ("{{mob_context}}", mob_context_text),
+                ("{{identity}}", identity_text.as_str()),
+                ("{{records}}", records_text.as_str()),
+            ],
+        );
         let verdicts: Vec<HarvestVerdict> = self
             .structured_call(
                 prompt,
@@ -5353,13 +5371,16 @@ pub mod eval {
         usage_verdicts: &str,
         gathered: &str,
     ) -> Result<String, super::StewardError> {
-        Ok(profile
-            .phase_template("consolidate")?
-            .replace("{{mob_context}}", mob_context)
-            .replace("{{overview}}", overview)
-            .replace("{{signals}}", signals)
-            .replace("{{usage_verdicts}}", usage_verdicts)
-            .replace("{{gathered}}", gathered))
+        Ok(crate::memory::prompt_render::fill(
+            &profile.phase_template("consolidate")?,
+            &[
+                ("{{mob_context}}", mob_context),
+                ("{{overview}}", overview),
+                ("{{signals}}", signals),
+                ("{{usage_verdicts}}", usage_verdicts),
+                ("{{gathered}}", gathered),
+            ],
+        ))
     }
 }
 
@@ -5388,7 +5409,7 @@ mod tests {
 
     mod removal_binding;
 
-    const REALM: &str = "team";
+    pub(super) const REALM: &str = "team";
 
     #[tokio::test]
     async fn complete_text_uses_final_assistant_output() {
@@ -5544,7 +5565,7 @@ mod tests {
     /// the prompt to the scripted replies.
     type Answer = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
-    struct ScriptedLlm {
+    pub(super) struct ScriptedLlm {
         replies: StdMutex<Vec<String>>,
         /// The stop reason each reply ends with, in reply order. A reply
         /// past the end of this list ends its turn.
@@ -5588,7 +5609,7 @@ mod tests {
             }
         }
 
-        fn prompts(&self) -> Vec<String> {
+        pub(super) fn prompts(&self) -> Vec<String> {
             self.prompts
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -5669,7 +5690,7 @@ mod tests {
 
     // -- scripted sources / bridges -------------------------------------------
 
-    struct ScriptedTranscripts {
+    pub(super) struct ScriptedTranscripts {
         sessions: StdMutex<HashMap<String, Vec<String>>>,
         /// Sessions of members private to a person.
         private: StdMutex<HashSet<String>>,
@@ -5704,7 +5725,7 @@ mod tests {
                 .insert(session.to_string());
         }
 
-        fn insert(&self, session: &str, messages: Vec<&str>) {
+        pub(super) fn insert(&self, session: &str, messages: Vec<&str>) {
             self.sessions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -5867,7 +5888,7 @@ mod tests {
 
     // -- store seeding ----------------------------------------------------------
 
-    fn identity_scope(identity: &str) -> MemoryScope {
+    pub(super) fn identity_scope(identity: &str) -> MemoryScope {
         MemoryScope::Identity {
             realm: REALM.to_string(),
             identity: identity.to_string(),
@@ -5893,7 +5914,7 @@ mod tests {
         }
     }
 
-    async fn seed_active(
+    pub(super) async fn seed_active(
         store: &SqliteAgentMemoryStore,
         id: &str,
         scope: &MemoryScope,
@@ -5952,18 +5973,18 @@ mod tests {
         receipt.memory_id
     }
 
-    struct Fixture {
-        engine: Arc<StewardEngine>,
-        store: Arc<SqliteAgentMemoryStore>,
-        llm: Arc<ScriptedLlm>,
-        events: Arc<CollectingEventSink>,
+    pub(super) struct Fixture {
+        pub(super) engine: Arc<StewardEngine>,
+        pub(super) store: Arc<SqliteAgentMemoryStore>,
+        pub(super) llm: Arc<ScriptedLlm>,
+        pub(super) events: Arc<CollectingEventSink>,
         gating: Arc<ScriptedGatingBridge>,
         conflicts: Arc<CapturingConflictBridge>,
-        transcripts: Arc<ScriptedTranscripts>,
+        pub(super) transcripts: Arc<ScriptedTranscripts>,
         _dir: tempfile::TempDir,
     }
 
-    fn build_fixture(replies: Vec<String>, pending_ids: Vec<&str>) -> Fixture {
+    pub(super) fn build_fixture(replies: Vec<String>, pending_ids: Vec<&str>) -> Fixture {
         build_fixture_with_gate(replies, pending_ids, Arc::new(TaintedSessionGate))
     }
 
@@ -6028,15 +6049,15 @@ mod tests {
         }
     }
 
-    fn json_reply(value: serde_json::Value) -> String {
+    pub(super) fn json_reply(value: serde_json::Value) -> String {
         value.to_string()
     }
 
-    fn empty_gather() -> String {
+    pub(super) fn empty_gather() -> String {
         json_reply(serde_json::json!({"requests": []}))
     }
 
-    fn empty_consolidate() -> String {
+    pub(super) fn empty_consolidate() -> String {
         json_reply(serde_json::json!({
             "ops": [], "proposal_verdicts": [], "quarantine_verdicts": [],
             "open_loop_escalations": [], "contradictions": [], "working_set": []
@@ -12202,3 +12223,8 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+mod render_once_tests;

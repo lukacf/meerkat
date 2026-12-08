@@ -59,6 +59,13 @@ them.
 
 ### Fixed
 
+- Image terminal classification guards now select exactly one outcome when
+  provider HTTP status and error code imply different failures. Existing
+  dispatch priority is preserved: timeout precedes HTTP cancellation, which
+  precedes safety filtering and refusal. This removes fifteen overlapping
+  transition pairs across Idle, Attached and Running without changing the
+  terminal outcomes returned by ordinary dispatch.
+
 - Replaying the same `RecoverRosterMemberRetiring` signal now leaves the
   complete member state and topology epoch unchanged. The first recovery
   still marks the member retiring and advances the epoch once. This corrects

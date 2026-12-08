@@ -341,9 +341,13 @@ impl IdentityBuildPreparer {
     }
 
     /// Read the live tools of `identity`'s member on `session_id` and write
-    /// them to its tool record: what the member sees once the composition
-    /// published its tools. A failed read leaves the record as the build's
-    /// report wrote it.
+    /// them to its tool record: what the member offers once its tools are
+    /// published. The publication of a held member's tools asks before it
+    /// releases the member's run starts, while the member's session takes a
+    /// read at once; a session that still does not answer within
+    /// [`LIVE_TOOLS_READ_BOUND`](crate::mob_handle_runtime::LIVE_TOOLS_READ_BOUND)
+    /// is not waited for. A read that fails or is not answered leaves the
+    /// record as the build's report wrote it.
     pub(crate) async fn record_live_tools(
         &self,
         runtime: &IdentityRuntime,
@@ -351,23 +355,31 @@ impl IdentityBuildPreparer {
         session_id: meerkat_core::types::SessionId,
     ) {
         let service = self.session_service.get();
-        match crate::mob_handle_runtime::resolved_tools_for_session(
+        let bound = crate::mob_handle_runtime::LIVE_TOOLS_READ_BOUND;
+        let read = crate::mob_handle_runtime::resolved_tools_for_session(
             service,
             identity.as_str(),
             session_id.clone(),
-        )
-        .await
-        {
-            Ok(snapshot) => {
+        );
+        match tokio::time::timeout(bound, read).await {
+            Ok(Ok(snapshot)) => {
                 runtime
                     .record_built_tools(identity, &session_id, snapshot.tools)
                     .await;
             }
-            Err(error) => tracing::debug!(
+            Ok(Err(error)) => tracing::debug!(
                 %identity,
                 %error,
                 "the live tools of a member whose customizer tools were just published could \
                  not be read; its tool record stays as its build reported it"
+            ),
+            Err(_) => tracing::warn!(
+                %identity,
+                %session_id,
+                bound_secs = bound.as_secs(),
+                "the session of a member whose customizer tools were just published did not \
+                 answer the read of its live tools in time; its tool record stays as its build \
+                 reported it"
             ),
         }
     }

@@ -16434,6 +16434,41 @@ pub(crate) async fn live_resolved_tools_for_session(
     }))
 }
 
+/// The longest a caller that must not wait for a member's run waits for the
+/// member's live session to answer the read of its tools
+/// ([`live_resolved_tools_for_session`]). The session's task answers a read
+/// between two of its commands: an idle session answers at once, and a
+/// session inside a run answers only when the run has ended. A read still
+/// unanswered after this long is given up.
+pub(crate) const LIVE_TOOLS_READ_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The longest [`session_run_is_open`] waits for the runtime machine.
+const RUN_STATE_READ_BOUND: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether the runtime machine holds a run open on the live session
+/// `session_id`. The machine answers without the session's task, so the read
+/// returns while a run is in progress. `false` when the machine reports no
+/// open run, and also when nothing could be read (no session service, no
+/// runtime machine behind it, a refused or late answer): what is unknown is
+/// never read as a run, and a caller that must not wait for one bounds its
+/// read of the session ([`LIVE_TOOLS_READ_BOUND`]).
+pub(crate) async fn session_run_is_open(
+    session_service: Option<&Arc<dyn MobSessionService>>,
+    session_id: &meerkat_core::types::SessionId,
+) -> bool {
+    use meerkat_runtime::SessionServiceRuntimeExt as _;
+
+    let Some(Ok(Some(runtime))) =
+        session_service.map(|service| service.acquire_runtime_adapter(None))
+    else {
+        return false;
+    };
+    matches!(
+        tokio::time::timeout(RUN_STATE_READ_BOUND, runtime.runtime_state(session_id)).await,
+        Ok(Ok(meerkat_runtime::RuntimeState::Running))
+    )
+}
+
 /// Per-identity model-routing status, as owned by meerkat's runtime machine.
 ///
 /// The `routing` payload is `meerkat_core::image_generation::SessionModelRoutingStatus`

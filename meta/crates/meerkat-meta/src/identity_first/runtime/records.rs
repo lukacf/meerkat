@@ -105,6 +105,35 @@ pub(super) fn unix_ms_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// How a bounded wait for a member's session ended ([`answer_within`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SessionAnswer<T> {
+    /// The session answered.
+    Answered(T),
+    /// The runtime's foreground operations closed first: a drain or a
+    /// shutdown began.
+    Closing,
+    /// The session did not answer within the bound.
+    Missed,
+}
+
+/// Wait for `read`, a read a member's session answers, at most `bound`, and
+/// no longer than the runtime's foreground operations stay open (`closed`
+/// turns true when a drain or a shutdown closes them). An answer that is
+/// ready is taken first.
+pub(super) async fn answer_within<T>(
+    read: impl std::future::Future<Output = T>,
+    closed: &mut tokio::sync::watch::Receiver<bool>,
+    bound: std::time::Duration,
+) -> SessionAnswer<T> {
+    tokio::select! {
+        biased;
+        answer = read => SessionAnswer::Answered(answer),
+        _ = closed.wait_for(|closed| *closed) => SessionAnswer::Closing,
+        () = tokio::time::sleep(bound) => SessionAnswer::Missed,
+    }
+}
+
 impl IdentityRuntime {
     /// Keep Meta's identity records in `store`, keyed by `mob_id`: the
     /// metadata store the runtime's composition opened for its mob.
@@ -251,6 +280,22 @@ impl IdentityRuntime {
     /// is written, or the wake's typed refusal. Idempotent: a member already
     /// live is not built again, and its record is written again from its live
     /// session.
+    ///
+    /// A warm never waits for a run of the member. The member's session
+    /// answers the read of its live tools between two of its commands, and a
+    /// run is one command, so a member inside a run answers its record as it
+    /// was last written ([`Self::recorded_tools_of_member_in_a_run`]): nothing
+    /// is read from its session and nothing is written, and the first warm
+    /// that finds the member idle writes the record again. For any other
+    /// member the read is given
+    /// [`LIVE_TOOLS_READ_BOUND`](crate::mob_handle_runtime::LIVE_TOOLS_READ_BOUND).
+    /// A session that does not answer within it is inside a run that opened
+    /// after the machine was asked, which answers the record like any member
+    /// in a run, or is busy with something the machine does not report as a
+    /// run (the settlement of a run that just ended, another command), which
+    /// is refused, retryable, with nothing built or recorded. The wait also
+    /// ends, refused, as soon as the runtime's foreground operations close:
+    /// a warm holds no drain and no shutdown.
     pub(crate) async fn warm(
         &self,
         identity: &AgentIdentity,
@@ -269,20 +314,55 @@ impl IdentityRuntime {
             .ok_or_else(|| {
                 not_live("Core holds no session for the identity's member after its wake")
             })?;
-        let snapshot = crate::mob_handle_runtime::live_resolved_tools_for_session(
+        if crate::mob_handle_runtime::session_run_is_open(session_service, &session_id).await {
+            return self
+                .recorded_tools_of_member_in_a_run(identity, session_id)
+                .await;
+        }
+        let bound = crate::mob_handle_runtime::LIVE_TOOLS_READ_BOUND;
+        let mut closed = self.foreground_cancel.subscribe();
+        let read = crate::mob_handle_runtime::live_resolved_tools_for_session(
             session_service,
             identity.as_str(),
             session_id.clone(),
-        )
-        .await
-        .map_err(|error| {
-            IdentityRuntimeError::Internal(format!(
-                "reading the warmed member's live tools: {error}"
-            ))
-        })?
-        .ok_or_else(|| {
-            not_live("the member was released before its live tools were read; retry the warm")
-        })?;
+        );
+        let snapshot = match answer_within(read, &mut closed, bound).await {
+            SessionAnswer::Answered(snapshot) => snapshot
+                .map_err(|error| {
+                    IdentityRuntimeError::Internal(format!(
+                        "reading the warmed member's live tools: {error}"
+                    ))
+                })?
+                .ok_or_else(|| {
+                    not_live(
+                        "the member was released before its live tools were read; retry the warm",
+                    )
+                })?,
+            SessionAnswer::Closing => {
+                return Err(IdentityRuntimeError::Internal(
+                    "identity runtime is shutting down".to_string(),
+                ));
+            }
+            SessionAnswer::Missed => {
+                if crate::mob_handle_runtime::session_run_is_open(session_service, &session_id)
+                    .await
+                {
+                    return self
+                        .recorded_tools_of_member_in_a_run(identity, session_id)
+                        .await;
+                }
+                return Err(IdentityRuntimeError::IdentityWakeRetryable {
+                    identity: identity.clone(),
+                    session_id: Some(session_id),
+                    detail: format!(
+                        "the member's session did not answer the read of its live tools within \
+                         {}s, and the runtime reports no open run of it; nothing was built or \
+                         recorded, retry the warm",
+                        bound.as_secs()
+                    ),
+                });
+            }
+        };
         self.write_built_tools(identity, &session_id, snapshot.tools)
             .await
             .map_err(|error| IdentityRuntimeError::IdentityHistoryUnavailable {
@@ -291,12 +371,39 @@ impl IdentityRuntime {
             })
     }
 
+    /// The answer of a warm for `identity`'s member while the runtime machine
+    /// holds a run of it open on `session_id`: the identity's tool record as
+    /// it was last written, when it is of that session. The member's session
+    /// takes no read until the run has ended, so nothing is read from it, and
+    /// nothing is written. Without a record of that session the warm is
+    /// refused, retryable: no record is made up for a member whose live tools
+    /// cannot be read now.
+    pub(super) async fn recorded_tools_of_member_in_a_run(
+        &self,
+        identity: &AgentIdentity,
+        session_id: SessionId,
+    ) -> Result<IdentityToolRecord, IdentityRuntimeError> {
+        let record = self
+            .last_built_tools(identity)
+            .await?
+            .filter(|record| record.session_id == session_id);
+        record.ok_or_else(|| IdentityRuntimeError::IdentityWakeRetryable {
+            identity: identity.clone(),
+            session_id: Some(session_id),
+            detail: "the member is inside a run and no tool record of its session is written \
+                     yet; nothing was built or recorded, retry the warm once the run has ended"
+                .to_string(),
+        })
+    }
+
     /// Warm `identity` (`meta/identity/warm`): ask Core to materialize its
     /// member, delivering no input and adding nothing to its transcript, then
     /// write its live tools to its tool record, as a tracked foreground
     /// operation, so a shutdown waits for it. Answers the record once the
     /// member is live and the record is written, or the wake's typed refusal.
-    /// Idempotent: a member already live is not built again.
+    /// Idempotent: a member already live is not built again. A member inside
+    /// a run is not waited for: the call answers its record as it was last
+    /// written, at once, and writes nothing.
     pub async fn warm_tracked(
         self: &Arc<Self>,
         identity: &AgentIdentity,

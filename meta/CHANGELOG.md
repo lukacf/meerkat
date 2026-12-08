@@ -107,6 +107,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   The hygienist's error is the same text after `hygienist profile error:`.
   To keep such a bundle, write the placeholder into the bundle's text below
   the comment, at the place where its content belongs in the prompt.
+- **`meta/identity/warm` no longer waits for a member's run to end.** A
+  member's session answers a read of its live tools between two of its
+  commands, and a run is one command from its start to its terminal. A warm
+  of a member that was inside a run (one a delivery started, or one a start
+  continued after a stop or a crash) therefore answered only when the whole
+  run had ended, however many rounds that took, and it had no deadline.
+  - A warm of a member that is inside a run now answers at once with the
+    identity's tool record as it was last written, in the same result shape
+    (`{identity, session_id, tools, record_revision, published_at_ms}`). It
+    builds nothing and writes nothing; the first warm that finds the member
+    idle writes the record again.
+  - For a member that is not in a run, the read of its live tools is given
+    10 seconds. A session that does not answer in that time (it is settling
+    a run that just ended, for one) is no longer waited for: the warm is
+    refused `-32052` with `data.kind` `identity_wake_retryable`, nothing is
+    built or recorded, and a retry asks again. A member inside a run that
+    has no tool record of its session yet is refused the same way.
+  - A warm no longer holds a graceful shutdown. A warm that waited behind a
+    run was an open identity operation: a shutdown drain was cut
+    (`identity_foreground_busy`), and the shutdown that followed waited for
+    it too. A warm that is waiting for a member's session now ends at once
+    when a drain or a shutdown begins.
+  - A member whose warm answered before is answered as before: nothing
+    changes for an idle or an unmaterialized member.
+  - `meta/identity/resolved_tools` is unchanged: for a member inside a run
+    it still gives up after its read budget with `-32017`. The reference now
+    says that the read queues behind the member's whole run, not behind the
+    round in progress.
+- **A start no longer reads a member's tools behind the run it lets
+  start.** A member a start restores (it owes work, such as a run a stop
+  left open) is built before the host's agent customizer can publish its
+  tools, and starts no run until they are published. The roster pass
+  published them, let the member's runs start, and only then read what the
+  member offers to write its tool record. When the run it had just let
+  start reached the member's session first, that read, and with it the
+  start, waited for the whole run. The record is now written before the
+  member's runs may start, with a bound of 10 seconds, so a start never
+  waits for a member's run, and the record of a restored member always
+  lists the tools its runs are offered. A wake or a delivery that publishes
+  a held member's tools writes the record the same way.
 
 ### Security
 

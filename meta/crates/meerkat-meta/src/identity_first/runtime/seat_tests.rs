@@ -12618,3 +12618,132 @@ fn where_an_identitys_record_lives_is_asked_in_one_module() {
          one place, the rotation"
     );
 }
+
+/// A warm's answer for a member inside a run is the identity's tool record
+/// of the member's session, as it was last written: nothing is read from the
+/// member's session and nothing is written. Without a record of that session
+/// the warm is refused, retryable, and no record is made up.
+#[tokio::test]
+async fn a_member_in_a_run_answers_the_tool_record_of_its_session_or_is_refused() {
+    let alice = identity("personal:alice");
+    let core = Arc::new(SeatCore::default());
+    let runtime = runtime_over(None, &core);
+    let session = SessionId::new();
+    let written = runtime
+        .write_built_tools(
+            &alice,
+            &session,
+            vec!["search".to_string(), "lookup".to_string()],
+        )
+        .await
+        .expect("the record is written");
+
+    let answered = runtime
+        .recorded_tools_of_member_in_a_run(&alice, session.clone())
+        .await
+        .expect("the record of the member's session answers");
+    assert_eq!(answered, written, "the record as it was last written");
+    assert_eq!(
+        answered.tools,
+        vec!["lookup".to_string(), "search".to_string()]
+    );
+
+    let other = SessionId::new();
+    let refused = runtime
+        .recorded_tools_of_member_in_a_run(&alice, other.clone())
+        .await;
+    assert!(
+        matches!(
+            &refused,
+            Err(IdentityRuntimeError::IdentityWakeRetryable { identity, session_id, .. })
+                if *identity == alice && session_id.as_ref() == Some(&other)
+        ),
+        "a record of another session is no answer for this one: {refused:?}"
+    );
+    let unrecorded = identity("personal:bob");
+    let refused = runtime
+        .recorded_tools_of_member_in_a_run(&unrecorded, session.clone())
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(IdentityRuntimeError::IdentityWakeRetryable { .. })
+        ),
+        "no record, no answer: {refused:?}"
+    );
+    assert_eq!(
+        runtime
+            .last_built_tools(&alice)
+            .await
+            .expect("the record reads"),
+        Some(written),
+        "neither answer wrote the record"
+    );
+    assert_eq!(
+        runtime
+            .last_built_tools(&unrecorded)
+            .await
+            .expect("the record reads"),
+        None,
+        "no record was made up"
+    );
+}
+
+/// A warm's wait for a member's session ends with the session's answer, at
+/// its bound when the session does not answer, and at once when the
+/// runtime's foreground operations close first.
+#[tokio::test(start_paused = true)]
+async fn a_wait_for_a_members_session_ends_at_its_answer_its_bound_or_the_close() {
+    use super::records::{SessionAnswer, answer_within};
+
+    let bound = Duration::from_secs(10);
+    let (close, mut closed) = tokio::sync::watch::channel(false);
+
+    // The session answers: the answer is taken.
+    assert_eq!(
+        answer_within(async { 7_u8 }, &mut closed, bound).await,
+        SessionAnswer::Answered(7)
+    );
+
+    // The session never answers: the wait ends at the bound, not before.
+    let started = tokio::time::Instant::now();
+    assert_eq!(
+        answer_within(std::future::pending::<u8>(), &mut closed, bound).await,
+        SessionAnswer::Missed
+    );
+    let waited = started.elapsed();
+    assert!(
+        waited >= bound && waited < bound + Duration::from_secs(1),
+        "the wait lasted its bound: {waited:?}"
+    );
+
+    // The foreground operations close while the session is silent: the wait
+    // ends there, long before the bound.
+    let started = tokio::time::Instant::now();
+    let closing = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        close.send_replace(true);
+        close
+    });
+    assert_eq!(
+        answer_within(std::future::pending::<u8>(), &mut closed, bound).await,
+        SessionAnswer::Closing
+    );
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_secs(1) && waited < Duration::from_secs(2),
+        "the wait ended at the close: {waited:?}"
+    );
+    let _close = closing.await.expect("the close ran");
+
+    // Closed already: a silent session is not waited for at all, and an
+    // answer that is ready is still taken first.
+    assert_eq!(
+        answer_within(std::future::pending::<u8>(), &mut closed, bound).await,
+        SessionAnswer::Closing
+    );
+    assert_eq!(
+        answer_within(async { 9_u8 }, &mut closed, bound).await,
+        SessionAnswer::Answered(9)
+    );
+}

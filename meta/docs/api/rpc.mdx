@@ -619,7 +619,7 @@ holds none, the refusal is the `-32602` with
 | `-32057` | A console decision on `POST /console/rpc` refused because its caller is not a verified, current person (`approver_unauthenticated`): a gating decision (`meta/gating/decide`), a memory quarantine review (`meta/memory/quarantine/decide`) or a WorkGraph goal confirmation (`meta/workgraph/goal/confirm`) made with no token on an open console, a service token, a token that names no human, a shared-account token, or by a person whose login ended (its token expired, its sessions were revoked or its login signed out) while the decision waited (a login that ended before the console took the request up is `-32056` `caller_not_current`). Nothing was decided; sign in as a person, or decide on the host's own route. A WorkGraph claim or release on an open console without a token is refused with the same code and kind `person_authentication_required`: a claim needs an owner, and such a caller owns nothing. | `{kind: "approver_unauthenticated"}` or `{kind: "person_authentication_required"}` |
 | `-32015` | `meta/bound_member_transcript` target session is live/running (transcript surgery only supports reject-while-active); quiesce the member first (retire or park it), then retry. Also `meta/prune_member_system_rows` while the member runs a turn or holds an active runtime admission; retry when it is idle. Also `meta/member_activate_instruction` refused at its safe boundary (runtime work still queued at the turn boundary, open live channel, no materialized session, fenced-store backoff); retry at your own next boundary | `meta/member_activate_instruction`: `{class: "admission", instruction_activation_code}` |
 | `-32016` | operator verb exists but its gateway wiring is absent (no compaction-floor registry / no concrete transcript-edit service threaded into the RPC context) | none |
-| `-32017` | a covered unified/stdin read arm exhausted its deadline. The member's meerkat session task and the mob actor loop are strict sequential command loops, so a read issued while the member is mid-turn queues behind that turn instead of degrading; the wrapped arms (`identity/resolved_tools`, `identity/routing_status`, `member_status`, `list_members`, `get_member`, `find_members`, `flow_status`, `list_runs`) give up after the read budget and say so. The read is abandoned, never half-applied. Budget defaults to 30s, overridable with `META_CONSOLE_READ_TIMEOUT_SECS` (clamped to 1..3600). The independent HTTP console dispatcher does not apply this wrapper. | `{kind: "console_read_timeout", arm, awaiting, timeout_secs}` |
+| `-32017` | a covered unified/stdin read arm exhausted its deadline. The member's meerkat session task and the mob actor loop are strict sequential command loops, and a run is one command of the session task from its start to its terminal, every model round and tool call included. So a read that needs the session task and is issued while the member is inside a run queues behind the whole run, not only behind the round in progress, instead of degrading; the wrapped arms (`identity/resolved_tools`, `identity/routing_status`, `member_status`, `list_members`, `get_member`, `find_members`, `flow_status`, `list_runs`) give up after the read budget and say so. The read is abandoned, never half-applied. Budget defaults to 30s, overridable with `META_CONSOLE_READ_TIMEOUT_SECS` (clamped to 1..3600). The independent HTTP console dispatcher does not apply this wrapper. | `{kind: "console_read_timeout", arm, awaiting, timeout_secs}` |
 | `-32018` | stdio gateway: an ordinary request arrived before `meta/init` settled. It was refused at once, not queued. Startup provider callbacks must not issue ordinary RPCs on the runtime that is starting. `meta/shutdown` is still admitted. | `{kind: "init_in_progress", method}` |
 | `-32019` | `meta/init` mob composition provenance refusal: the persistent mob storage's recorded composition cannot be proven to match the launch. Raised before the mob actuates, for a supplied definition that differs from the recorded one, a candidate launch whose definition differs from the stored one it would boot, a store created by a rehearsal launch, a composition manifest that is unreadable, malformed, of an unsupported version or could not be written, or undeclared non-empty storage. (`missing` is part of the kind vocabulary but the gateway does not raise it today: an authoritative launch adopts and records the definition when the manifest is absent.) The message keeps the `Runtime bootstrap failed: ` prefix and names the remedy. The gateway writes the error response (or, for an accepted init, the `failed` settlement) and exits. | `{kind, fields, manifest?, storage?, found_version?, supported_version?}`; `kind` is `divergent`, `candidate_divergent`, `created_by_rehearsal`, `missing`, `unreadable`, `malformed`, `unsupported_version`, `not_recorded` or `unproven_storage`; `fields` is always present and lists the diverged definition fields as dotted paths (empty for other kinds) |
 | `-32030` | HTTP console ABAC gate refused the operation | `{kind: "access_denied", ...}` |
@@ -5985,6 +5985,13 @@ also across restarts. `meta/identity/warm` builds a member and writes its
 record without a turn. An answer from a gateway that predates the field has
 no `tools_source`, and is a live read.
 
+A `live` answer is read through the member's session, which answers between
+two of its commands, and a run is one command. A member that is inside a
+run therefore does not answer until that run has ended: the read is given up
+after the read budget with `-32017` (see the error table above) and can be
+asked again. `meta/identity/warm` does not wait for such a member: it
+answers the member's tool record at once.
+
 ### `meta/identity/warm`
 
 Materialize an identity's member without a turn, and record its tools.
@@ -6001,8 +6008,19 @@ Once the member is live, its live tools are written to its tool record, and
 the result is that record: `{identity, session_id, tools, record_revision,
 published_at_ms}`. A later `meta/identity/resolved_tools` answers them
 without a wake, also after a restart. A member that is already live is not
-built again; its record is written again from its live session. After the
-member is live, only its own managed edges are reconciled, bounded.
+built again; when it is idle, its record is written again from its live
+session. After the member is live, only its own managed edges are
+reconciled, bounded.
+
+A warm never waits for a run of the member. A member that is inside a run
+(one a delivery started, or one a start continued after a stop or a crash)
+takes no read until that run has ended, so the call answers at once with the
+identity's tool record as it was last written, in the same result shape. It
+builds nothing and writes nothing: `record_revision` and `published_at_ms`
+are those of the last write, and the first warm that finds the member idle
+writes the record again. The record of a member a start restores is written
+when its tools are published, before its runs may start, so it lists the
+tools those runs are offered.
 
 A member that cannot be materialized is refused typed, as a delivery is:
 `-32052` for a refusal a retry can clear (a stopped mob, a wake that ran
@@ -6012,7 +6030,12 @@ host-owned or candidate member) and for a held wake (with its `data.kind`),
 `-32014` while the identity's first-boot row is pending or refused,
 `-32051` when the warm must seat the identity first and Core cannot resume
 its session, `-32001` for an unknown identity, `-32053` for a host-adopted
-one. A candidate launch refuses the method. The Console serves it on
+one. A live member whose tools cannot be read now is refused `-32052` too
+(`data.kind` `identity_wake_retryable`), with nothing built or recorded:
+its session did not answer within 10 seconds although the runtime reports
+no open run of it (it is settling a run that just ended, for one), or it is
+inside a run and no tool record of its session is written yet. A candidate
+launch refuses the method. The Console serves it on
 `POST /console/rpc` with the same result and codes, for a caller its
 visibility policy shows the identity to, under the `agent.respawn` action.
 

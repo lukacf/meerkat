@@ -789,12 +789,16 @@ jobs:
   # the sources in about half the time and memory and its contract test
   # runs two scans at a time, and the planner keeps its line counts between
   # plans. The gate rows that run the TLC lane over a stand-in tlc are five
-  # runs of that lane, two to three minutes of one CPU each: too much for
-  # one runner's four CPUs within the six minutes these jobs are meant to
-  # stay under. So path-classifier-selftest runs the two runs under a
-  # caller's JVM options, and tlc-lane-selftest, below, the lane's parts
+  # runs of that lane, two to three minutes of one CPU each: more than one
+  # runner's four CPUs work off in the time a job that runs on every pull
+  # request should take. So path-classifier-selftest runs the two runs under
+  # a caller's JVM options, and tlc-lane-selftest, below, the lane's parts
   # (scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows). Every row of
-  # that script outside those two groups runs in both jobs.
+  # that script outside those two groups runs in both jobs. On their first
+  # two hosted runs as three jobs (2026-12-08) the first job took 290 and
+  # 414 s, the second 222 and 255 s, and the third 421 s on a runner from
+  # Azure and 277 s on one from AWS. The third is as long as one run of the
+  # whole lane, which no further sharing out shortens.
   ci-lanes-selftest:
     name: CI lane classifier selftest
     runs-on: ubuntu-24.04

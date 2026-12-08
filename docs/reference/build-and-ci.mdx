@@ -827,8 +827,10 @@ Three jobs run on every event beside `fmt-governance`, wait for no plan and
 are required by the `CI gate`: `ci-lanes-selftest` (`make ci-lanes-selftest`),
 `path-classifier-selftest` (`make path-classifier-selftest`) and
 `tlc-lane-selftest` (`make tlc-lane-selftest`). Each counts against a pull
-request's lane execution budget like any lane, so each is meant to stay under
-six minutes on a hosted 4-vCPU runner. Run as one script after another on one
+request's lane execution budget like any lane, so each has to stay well
+inside it. On their first hosted runs as three jobs they took about four to
+seven minutes each, by the runner: the TLC lane job 277 s on a runner from
+AWS and 421 s on one from Azure. Run as one script after another on one
 CPU, the first two had grown to 15 to 23 minutes each, and the gate failed
 pull requests whose every job had passed. What keeps them short:
 

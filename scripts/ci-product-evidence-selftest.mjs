@@ -570,12 +570,19 @@ assert.match(
 //    this takes a package nobody archives yet.
 // 2. Never created: the rest wave of a plan without archived lanes, when the
 //    attempt was cancelled before GitHub made its rows and the gate job was
-//    then run again alone, or the failed jobs were. Its rows, Core's among
-//    them, never ran. The plan and the job graph for it are today's. What is
-//    not known is the listing: the one cancelled attempt read (run
-//    46976023981, attempt 1) lists every wave that was never created as
-//    cancelled, which refuses by itself (a row below), and how a re-run lists
-//    them was not seen. The rule must not rest on that.
+//    then run again alone, or the failed jobs were. Its rows never ran. The
+//    planner makes a plan without archived lanes today only for a change
+//    that does not reach Core, since the main unit lane holds Core's rows
+//    only together with the archived lanes: a change to a Meta crate, say,
+//    whose rest wave can hold a row of Meta's and one of Connect's. The
+//    release wrongly accepted there would be Meta's, for a Meta row that
+//    never ran. The rows below give that wave Core's rows beside zero
+//    archive counts, which is no plan the planner makes: they are rows for
+//    the rule, which must hold whatever a wave's rows are. What is not known
+//    is the listing: the one cancelled attempt read (run 46976023981,
+//    attempt 1) lists every wave that was never created as cancelled, which
+//    refuses by itself (a row below), and how a re-run lists them was not
+//    seen. The rule must not rest on that.
 {
   const wave = "Main unit tests (${{ matrix.name }})";
   const builds = "Main unit build (${{ matrix.name }})";

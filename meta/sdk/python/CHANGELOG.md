@@ -4,6 +4,23 @@ All notable changes to the Python SDK are documented here.
 
 ## Unreleased
 
+### Added
+
+- `DecisionFieldInvalidError`: `gating_answer()`, `gating_dismiss()` and
+  `gating_acknowledge()` raise it when the gateway refuses a request for an
+  open question set or alert that is at fault in one field (`-32602` with
+  data `kind` `decision_field_invalid`). `field` names the field (one of
+  `DECISION_FIELD_NAMES`), `question_id` the question an `answer` belongs
+  to (`None` for every other field), and `reason` the rule the field breaks
+  (one of `DECISION_FIELD_REASONS`). Nothing was decided or recorded:
+  correct the field and call again with the same `pending_id`. It is an
+  `RpcError` with the same code and message, so code that catches
+  `RpcError` is unaffected. Both vocabularies are closed and the error is
+  raised only for a field and a rule of them: a gateway that names another,
+  and a gateway that does not name fields yet, raise the plain `RpcError`
+  with the gateway's `data` kept. A set or an alert that is no longer open
+  names no field and raises as before.
+
 ## 0.9.21
 
 A gateway with the next-run instruction change answers `applies_at_next_run`

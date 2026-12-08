@@ -2672,7 +2672,8 @@ for alert in await handle.gating_alerts():
 kind and outcome. The agent that raised the alert is told that it was
 acknowledged and when; the `approver_id` the host names stays in the
 decision's evidence and is not told to the agent. A refused acknowledgement
-raises `RpcError` (`-32602`); see
+raises `RpcError` (`-32602`), and `DecisionFieldInvalidError` where the
+request for an open alert is at fault in one field; see
 [Acknowledging an alert](/api/rpc#acknowledging-an-alert).
 
 From 0.9.15. `gating_questions()` lists the open [question sets](/concepts/gating#question-sets)
@@ -2704,13 +2705,52 @@ for question_set in await handle.gating_questions():
 (`ValueError` otherwise, before anything is sent); a question left out reaches
 the agent as `unanswered`, and free text is allowed only where the question
 sets `allow_free_text`. `gating_dismiss()` returns the same
-`GatingQuestionSetResult` with `outcome` `dismissed`. The gateway refuses an
-invalid answer set as invalid params (`-32602`). A set that itself refuses
+`GatingQuestionSetResult` with `outcome` `dismissed`. A set that itself refuses
 the decide (it is no longer open, or `presented_digest` is not its digest) is
 refused `-32602` with the typed refusal in the error's data:
 `data.kind = "decision_refused"` and `data.decision_refusal.kind` (`not_open`,
 `subject_changed`, `expired` or `not_eligible`); see
 [Answering a question set](/api/rpc#answering-a-question-set).
+
+A request for an open set that is at fault in one field raises
+`DecisionFieldInvalidError` (an `RpcError`, `-32602`). Nothing was decided or
+recorded, the set is as it was held, and the same `pending_id` takes the
+corrected request, so a host corrects the one answer and sends again:
+
+```python
+from meerkat_meta import DecisionFieldInvalidError, GatingQuestionAnswer
+
+answers = [
+    GatingQuestionAnswer.choice("region", "mars"),
+    GatingQuestionAnswer.free_text("start", "After the 16:00 freeze"),
+]
+try:
+    await handle.gating_answer(
+        pending_id, approver_id="operator", presented_digest=digest, answers=answers
+    )
+except DecisionFieldInvalidError as refused:
+    # refused.field == "answer", refused.question_id == "region",
+    # refused.reason == "unknown_choice": ask the person again for that one
+    # question, keep the other answers, and answer the same request.
+    ...
+```
+
+`field` is the name of the field at fault, one of `DECISION_FIELD_NAMES`
+(`decision`, `presented_digest`, `answers`, `answer`, `approver_id`,
+`reason`); for `answer`, one entry of `answers`, `question_id` is the question
+it answers, and it is `None` for every other field. `reason` is the rule the
+field breaks, one of `DECISION_FIELD_REASONS` (`required`, `malformed`,
+`not_accepted`, `no_answers`, `unknown_question`, `repeated_question`,
+`unanswered_given`, `unknown_choice`, `free_text_not_allowed`,
+`empty_free_text`, `free_text_too_long`). Both are closed vocabularies, and
+the error is raised only for a field and a rule of them: an answer that names
+a field or a rule this SDK does not list, as a later gateway may, raises a
+plain `RpcError` with the same code and sentence and the gateway's `data`
+kept. `gating_dismiss()` and `gating_acknowledge()` raise the same error for
+their fields. A set or an alert that is no longer open, and a decide a
+candidate launch refuses, name no field and raise as before. A gateway that
+does not name fields yet raises a plain `RpcError` with the same code and
+sentence. See [Correcting a field](/api/rpc#correcting-a-field).
 
 Approval records a decision and does not execute the action. These methods expose
 [Meta gating](/concepts/gating); native retained-action consent and model-review

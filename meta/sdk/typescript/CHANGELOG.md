@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Added
+
+- `DecisionFieldInvalidError`: `gatingAnswer()`, `gatingDismiss()` and
+  `gatingAcknowledge()` reject with it when the gateway refuses a request
+  for an open question set or alert that is at fault in one field
+  (`-32602` with data `kind` `decision_field_invalid`). `field` names the
+  field (`DecisionFieldName`, one of `DECISION_FIELD_NAMES`), `questionId`
+  the question an `answer` belongs to (`null` for every other field), and
+  `reason` the rule the field breaks (`DecisionFieldReason`, one of
+  `DECISION_FIELD_REASONS`); `refusal` holds the three, and
+  `parseDecisionFieldRefusal(data)` reads them from an error's data.
+  Nothing was decided or recorded: correct the field and call again with
+  the same `pendingId`. It is an `RpcError` with the same code and message,
+  so code that catches `RpcError` is unaffected. Both vocabularies are
+  closed and the error is raised only for a field and a rule of them: a
+  gateway that names another, and a gateway that does not name fields yet,
+  reject with the plain `RpcError` with the gateway's `data` kept. A set or
+  an alert that is no longer open names no field and rejects as before.
+
 ## 0.9.21
 
 A gateway with the next-run instruction change answers `applies_at_next_run`

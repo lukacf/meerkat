@@ -4894,15 +4894,69 @@ typed result as an input of its own. A refused request decides nothing:
     "data": { "kind": "decision_refused", "decision_refusal": { "kind": "not_open" } }
   }
   ```
-- A request at fault is `-32602` invalid params with a sentence and no
-  data: an invalid answer set, a missing `presented_digest`, `escalate`.
+
+  A set that is no longer open is answered `not_open` before any field of
+  the request is read, whatever else is wrong with the request.
+- A request for an open set that is at fault in one field is `-32602`
+  invalid params with a sentence, and names the field: see
+  [Correcting a field](#correcting-a-field). The set stays as it was held
+  and takes the corrected request.
 - A Console caller who is not a signed-in person is refused `-32057`
   `approver_unauthenticated`, and a person without `gating.decide` `-32030`
   `access_denied`, as for every decision. The Console checks both again
-  right before the decision is applied.
+  right before the decision is applied. Neither names a field.
 - A `pending_id` that names no set listed to the caller (an unknown id, or
   a set of an agent the caller may not view) is answered exactly as any id
   that is not pending.
+
+#### Correcting a field
+
+A decide of an open question set, or of an open
+[alert](#acknowledging-an-alert), whose request is at fault in one field
+is refused with the field named as typed data. Nothing is recorded for the
+attempt, the question set or alert is exactly as it was held, and the same
+`pending_id` takes the corrected request: there is nothing to start again.
+
+```json
+{
+  "code": -32602,
+  "message": "the question `region` has no choice `mars`",
+  "data": {
+    "kind": "decision_field_invalid",
+    "field": { "name": "answer", "question_id": "region" },
+    "reason": "unknown_choice"
+  }
+}
+```
+
+`data.kind` is `"decision_field_invalid"`. `data.field` is an object tagged
+by `name`, and `data.reason` is the rule the field breaks. Both are closed
+vocabularies: a client that meets a field or a rule it does not list reads
+the refusal as the invalid params it was before fields were named, by its
+code and sentence, and never as another field or rule. The Console and both
+SDKs do. The message is the sentence the refusal had before it carried data
+(stdio prefixes it with `Invalid params: `).
+
+| `field.name` | The field | `reason` |
+|--------------|-----------|----------|
+| `decision` | `decision` | `required` (absent), `malformed` (not a string), `not_accepted` (a word that is no decision, `escalate`, or for an alert anything but `approve`) |
+| `presented_digest` | `presented_digest` | `required`, `malformed` (not a digest) |
+| `answers` | `answers`, the list as a whole | `required` (an approval without it), `malformed` (not a list, or an entry that names no question), `not_accepted` (on a dismissal or an alert), `no_answers` (an empty list) |
+| `answer` | The entry of `answers` for one question; `field.question_id` is the question it answers, as the request names it | `malformed` (not a `{question_id, answer}` with an answer of a known kind), `unknown_question`, `repeated_question`, `unanswered_given` (a skipped question is left out), `unknown_choice`, `free_text_not_allowed`, `empty_free_text`, `free_text_too_long` |
+| `approver_id` | `approver_id` (stdio) | `required`, `malformed` (not a string, or blank) |
+| `reason` | `reason` (stdio) | `malformed` (not a string) |
+
+The refusal says the decision was open when the gateway read the request.
+What is not a field's fault names none: a decision that is no longer open
+or past its deadline (`decision_refused`), a caller who is no signed-in
+person or lacks `gating.decide`, a `pending_id` that is not pending for
+the caller, and a candidate launch, which refuses the method whole. The
+HTTP console refuses a request that carries `approver_id` before it reads
+the `pending_id`, so that refusal says nothing of any decision and carries
+no data. A
+request at fault in a way the gateway cannot put to one field keeps its
+sentence and carries no data. A gateway that does not name fields yet
+answers the same code and sentence without `data`.
 
 #### Acknowledging an alert
 
@@ -4951,12 +5005,16 @@ key of the person, and on stdio nothing of the `approver_id` the host named,
 reaches the agent. A refused request decides nothing:
 
 - `reject`, `deny`, `escalate`, a request that carries `answers` and one
-  without `presented_digest` are `-32602` invalid params with a sentence
-  and no data.
+  without `presented_digest` are `-32602` invalid params with a sentence,
+  and each names its field as a question set's request does
+  ([Correcting a field](#correcting-a-field)): the alert stays as it was
+  held and takes the corrected request.
 - A decide the alert itself refuses is `-32602` with
   `data.kind` `"decision_refused"` and `data.decision_refusal.kind`:
   `not_open` (the alert was acknowledged, withdrawn or timed out already),
   `subject_changed`, `expired` or `not_eligible`, as for a question set.
+  An alert that is no longer open is answered `not_open` before any field
+  of the request is read.
 - A Console caller who is not a signed-in person is refused `-32057`
   `approver_unauthenticated`, and a person without `gating.decide` `-32030`
   `access_denied`. The Console checks both again right before the decision

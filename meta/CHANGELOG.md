@@ -200,26 +200,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   a caller meets now:
   - **An answer within about 10 seconds, whatever the member is doing.** A
     member inside a run answers at once with the identity's tool record as
-    it was last written, when a record of the member's session is written,
-    in the same result shape
-    (`{identity, session_id, tools, record_revision, published_at_ms}`). It
-    builds nothing and writes nothing; the first warm that finds the member
-    idle writes the record again. For any other member the read of its live
-    tools is given 10 seconds. An idle or an unmaterialized member answers
-    and is recorded as before.
+    it was last written, in the same result shape
+    (`{identity, session_id, tools, record_revision, published_at_ms}`),
+    when that record is of the member's session and was written since this
+    process started. It builds nothing and writes nothing; the first warm
+    that finds the member idle writes the record again. For any other
+    member the read of its live tools is given 10 seconds. An idle or an
+    unmaterialized member answers and is recorded as before.
+  - **A record written before this process started is not answered for a
+    member in a run.** A restart keeps a member's session, so that record
+    is of the same session, but the member this process built may offer
+    other tools, after an upgrade, for one. Such a member is read like one
+    without a record. A tool record is never dated before the start of the
+    process that wrote it, which is how the two are told apart.
   - **A retryable refusal where the call used to wait.** A warm of a live
     member whose session did not answer within those 10 seconds, and for
-    which no record answers, is refused `-32052` with `data.kind`
-    `identity_wake_retryable` and `data.retryable` true. Nothing is built or
-    recorded. There are two cases, and the refusal's text says which one was
-    met. The member is inside a run that lasts longer and has no tool record
-    of its session yet: a build's record is written once the member's
-    session has answered, and a run that starts right at the build (a
-    kickoff, or the input of the delivery that woke the member) can delay
-    it to the end of that run. Such a warm used to wait for the whole run
-    and then answer. Or the runtime reports no open run and the session is
-    busy, settling a run that just ended, for one. In both cases retry the
-    warm: it answers once the run has ended or the record is written. Both
+    which no such record answers, is refused `-32052` with `data.kind`
+    `identity_wake_retryable` and `data.retryable` true. No tool record is
+    written; a member the warm itself built stays built. There are two
+    cases, and the refusal's text says which one was met. The member is in
+    a run that lasts longer, and no record of its session is written since
+    this process started: a build's record is written once the member's
+    session has answered, and a run that reaches the session first (a
+    kickoff, the input of the delivery that woke the member, a run a start
+    continued where nothing holds the member for its tools) delays it to
+    the end of that run. Such a warm used to wait for the whole run and
+    then answer. Or the runtime reports no open run and the session is
+    busy, settling a run that just ended, for one. In both cases ask again:
+    the warm answers once the run has ended or the record is written. Both
     SDKs raise the refusal as `IdentityHistoryUnavailableError`, whose
     `retryable` is true; neither treats it as final.
   - A run that opens while a warm is reading costs that warm the 10 seconds

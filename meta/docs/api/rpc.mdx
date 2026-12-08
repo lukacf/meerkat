@@ -6046,20 +6046,27 @@ reconciled, bounded.
 A warm never waits for a run of the member. A member that is inside a run
 (one a delivery started, or one a start continued after a stop or a crash)
 takes no read until that run has ended, so the call answers at once with the
-identity's tool record as it was last written, when a record of the member's
-session is written, in the same result shape. It
-builds nothing and writes nothing: `record_revision` and `published_at_ms`
-are those of the last write, and the first warm that finds the member idle
-writes the record again. The record of a member a start restores is written
-when its tools are published, before its runs may start, so it lists the
-tools those runs are offered.
+identity's tool record as it was last written, in the same result shape,
+when that record is of the member's session and was written since this
+process started. It builds nothing and writes nothing: `record_revision` and
+`published_at_ms` are those of the last write, and the first warm that finds
+the member idle writes the record again. The record of a member a start
+restores is written when its tools are published, before its runs may start,
+so it lists the tools those runs are offered.
+
+A record written before this process started is not answered for a member
+in a run. A restart keeps a member's session, so that record is of the same
+session, but the member this process built may offer other tools (after an
+upgrade, for one). The two are told apart by the record's date: a record is
+never dated before the start of the process that wrote it. A clock set back
+between the two processes can make an earlier record pass for a later one;
+it cannot make a record of this process look earlier.
 
 The read of a member's live tools is given 10 seconds, for a member that is
-not in a run and for a member in a run that has no tool record of its
-session yet (a build's record is written once the member's session has
-answered, which a run that starts at once can delay to its end). A run that
-opens while the read waits answers the record at the end of those 10
-seconds.
+not in a run and for a member in a run for which no such record is written
+(a build's record is written once the member's session has answered, which a
+run that starts at once can delay to its end). A run that opens while the
+read waits answers the record at the end of those 10 seconds.
 
 A member that cannot be materialized is refused typed, as a delivery is:
 `-32052` for a refusal a retry can clear (a stopped mob, a wake that ran
@@ -6070,12 +6077,12 @@ host-owned or candidate member) and for a held wake (with its `data.kind`),
 `-32051` when the warm must seat the identity first and Core cannot resume
 its session, `-32001` for an unknown identity, `-32053` for a host-adopted
 one. A live member whose session did not answer the read within its 10
-seconds is refused `-32052` too (`data.kind` `identity_wake_retryable`),
-with nothing built or recorded: the runtime reports no open run of it (it
-is settling a run that just ended, for one), or it is inside a run and no
-tool record of its session is written yet. The refusal's text says which;
-retry the warm, which answers once the run has ended or the record is
-written. A candidate
+seconds is refused `-32052` too (`data.kind` `identity_wake_retryable`), and
+no tool record is written; a member the warm itself built stays built. Either
+the member is in a run and no record of its session is written since this
+process started, or the runtime reports no open run of it (it is settling a
+run that just ended, for one). The refusal's text says which; ask again: the
+warm answers once the run has ended or the record is written. A candidate
 launch refuses the method. The Console serves it on
 `POST /console/rpc` with the same result and codes, for a caller its
 visibility policy shows the identity to, under the `agent.respawn` action.

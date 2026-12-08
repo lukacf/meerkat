@@ -254,13 +254,16 @@ them.
   that session's index from the database, once, inside that search: about
   3 seconds, 90 seconds and 12 minutes at the three sizes above.
 
-  Where a finalization builds no index it no longer reads the session's
-  earlier rows, so a corrupt text row among them is reported by the search
-  that would return it and by the next build of the index, not by the next
-  compaction. One limit is known: where a row left a loaded session's
-  memory without the session being dropped, such an old release then wrote
-  a row under that row's ID, and another process repaired it, this process
-  answers one stale hit for that row until the session's index is next
+  On the two fast paths (a session whose index is not loaded, and one whose
+  loaded index holds its rows) a finalization does not read the session's
+  earlier rows, so it does not meet a corrupt text row there; the next
+  search that would return the row, or the next build of the index, does.
+  One limit is known. Three things must come together on one
+  store: such an old release writes a row under the ID of a row that left
+  a loaded session's memory without the session being dropped, another
+  process of a current release repairs that row, and this process holds
+  the session's index loaded. This process's searches of that session can
+  then return stale results, repeatedly, until the session's index is next
   built. Search results otherwise, and the stored format, are unchanged.
 
 - `meerkat-machine-kernels`, with the opt-in `test-oracle` feature:

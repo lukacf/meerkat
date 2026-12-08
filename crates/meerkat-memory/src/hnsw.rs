@@ -685,12 +685,14 @@ type MemoryHnswIndex = Hnsw<'static, f32, DistCosine>;
 /// process has passed ([`HealGeneration`]); otherwise it does what it did
 /// before the stamp existed.
 ///
-/// What is left is a row that another process healed. It takes an old
-/// binary that writes a row under the ID of a row that left a loaded scope
-/// without the scope's tombstone, a second process of a current binary that
-/// heals that row, and this process holding the scope loaded, all on one
-/// store. The stamp is then equal, this process knows of no heal, and its
-/// index answers one stale hit for that ID until the scope is next built.
+/// What is left is a row that another process healed. Three things must come
+/// together on one store: an old binary that writes a row under the ID of a
+/// row that left a loaded scope without the scope's tombstone, another
+/// process of a current binary that heals that row, and this process holding
+/// the scope loaded. The stamp is then equal and this process knows of no
+/// heal. A search reuses the loaded index and nothing marks it, so the
+/// scope's searches can return stale results, again and again, until the
+/// scope is next built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ScopeRowStamp {
     rows: i64,
@@ -4983,15 +4985,16 @@ mod tests {
     /// The documented limit of the judgment, as the code stands: a row that
     /// ANOTHER PROCESS healed. This process learns of no heal, the scope
     /// counts as it did when the live index was built, and the next
-    /// finalization extends the index: the store answers the replacement's
-    /// text with its old neighbour, until the scope is next built. The other
-    /// process is made here by the heal's own statement on a connection of
-    /// its own.
+    /// finalization extends the index. A search reuses that index and
+    /// nothing marks it: the store answers the replacement's text with its
+    /// old neighbour, search after search, until the scope is next built.
+    /// The other process is made here by the heal's own statement on a
+    /// connection of its own.
     ///
     /// The row states what happens, not what should: it changes when a heal
     /// leaves a durable trace that every process reads.
     #[tokio::test]
-    async fn the_limit_a_replaced_row_healed_by_another_process_is_a_stale_hit_until_the_scope_is_built()
+    async fn the_limit_a_replaced_row_healed_by_another_process_gives_stale_results_until_the_scope_is_built()
      {
         let replaced = a_loaded_scope_whose_lowest_row_an_old_binary_replaced().await;
         {
@@ -5006,8 +5009,13 @@ mod tests {
 
         let (held, afresh) = replaced.answers_after_the_next_finalization().await;
         assert_the_replacement_is_the_nearest(&afresh);
-        assert_eq!(held.0, "near replacement", "the stale hit");
+        assert_eq!(held.0, "near replacement", "the stale result");
         assert!((held.1 - 0.9).abs() < 1e-4, "{held:?}");
+        assert_eq!(
+            top(&replaced.store, &replaced.scope, "replacement").await,
+            held,
+            "and again: a search consumes nothing"
+        );
     }
 
     /// An index is judged by the heals that had passed when its rows were

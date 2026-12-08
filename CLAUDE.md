@@ -818,8 +818,9 @@ and its CI must be green before a release tag (`require_ci_green`):
   not have (GitHub refuses such a file whole, so a scheduled or dispatch-only
   workflow would not start), an unknown key, a `needs` on a missing job, an
   undeclared input of a local action or a reusable workflow, and a
-  configuration variable `.github/actionlint.yaml` does not list. The same
-  command must first fail on each fixture defect under
+  configuration variable `.github/actionlint.yaml` does not list (a pull
+  request that adds a `vars.` name to a workflow adds it to that list). The
+  same command must first fail on each fixture defect under
   `scripts/tests/fixtures/workflow-lint`; it reads neither the steps inside
   a composite action nor the `run:` scripts.
 - `ci-lanes-selftest` (`make ci-lanes-selftest`) and

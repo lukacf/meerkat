@@ -740,9 +740,12 @@ start. `make workflow-lint`, a step of `fmt-governance`, runs
 local actions they use. It fails on such an expression, an unknown key, a
 `needs` on a job that does not exist, an input a local action or a reusable
 workflow does not declare, and a configuration variable
-`.github/actionlint.yaml` does not list (that file also holds the ignores,
-each with its reason). Before it lints the tree, the same command has to fail
-on each fixture defect under `scripts/tests/fixtures/workflow-lint`.
+`.github/actionlint.yaml` does not list: a pull request that adds a `vars.`
+name to a workflow adds it to that list, and a misspelled name, which on
+GitHub evaluates to an empty string without an error, fails here. A finding
+that is not a defect gets an ignore in that file, with its reason. Before it
+lints the tree, the same command has to fail on each fixture defect under
+`scripts/tests/fixtures/workflow-lint`.
 
 `scripts/install-actionlint.sh` installs the one release the check runs,
 verified against a pinned sha256, on Linux and macOS; without that binary the

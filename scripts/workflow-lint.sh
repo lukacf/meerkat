@@ -16,9 +16,10 @@
 # `runner` context in a job-level `env`, say, for which GitHub refuses the
 # whole file), an unknown key, a `needs` on a job that does not exist, an
 # input a local action or a reusable workflow does not declare, a
-# configuration variable .github/actionlint.yaml does not list, and the
-# linter's other checks. That file also holds the ignores, each with its
-# reason.
+# configuration variable .github/actionlint.yaml does not list (a change that
+# reads a new `vars.` name adds it to that list), and the linter's other
+# checks. A finding that is not a defect gets an ignore in that file, with
+# its reason.
 #
 # What is not read: the steps inside a composite action (the linter checks an
 # action's metadata and inputs only), and the `run:` scripts. The shellcheck
@@ -110,7 +111,7 @@ if [[ -d .github/actions ]]; then
 fi
 
 if [[ "${status}" -ne 0 ]]; then
-  echo "workflow-lint: the findings above fail the check (actionlint ${version}; ${config} holds the ignores, each with its reason)" >&2
+  echo "workflow-lint: the findings above fail the check (actionlint ${version}); one that is not a defect gets an ignore in ${config}, with its reason" >&2
   exit 1
 fi
 echo "workflow-lint: ${workflows} workflow files and the ${actions} local actions they use pass actionlint ${version}"

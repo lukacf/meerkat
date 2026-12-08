@@ -1799,6 +1799,42 @@ const LARGE_UNIT_TEST_PACKAGES = new Set([
 const FAST_TEST_TIMEOUT = "long";
 const LARGE_TEST_TIMEOUT = "eternal";
 
+// Shards of the test targets that run for minutes on their one test thread.
+// A shard is a run of the same binary over every Nth test of its listing
+// (tools/bazel/test_launcher.sh), on an executor of its own, so the target's
+// wall time is its slowest shard's and no test runs twice. The counts aim at
+// shards of three to five minutes from each target's whole time on
+// n2d-standard-64 executors on 2026-12-07 (seconds, the sum of its shards):
+// unit tests of meerkat-mob 1,892 (5,337 tests), meerkat-runtime 1,483
+// (3,880), meerkat 755, xtask 730, meerkat-machine-codegen 602, meerkat-rpc
+// 409, meerkat-mob-mcp 295; the facade's policy canary 1,038 (two of its
+// three nested Cargo builds take 480 each, and neighbours in the listing go
+// to different shards) and job_composition 684; meerkat-machine-codegen's
+// render_contracts 607; meerkat-mob-mcp's delegate_owns_its_wait 394;
+// meerkat-mob's long_run_conformance 396 (nine tests); xtask's
+// machines_contracts 700, measured beside the TLC rows. Every count is a
+// prime: families of tests named alike repeat with a period, and six shards
+// gathered the slow member of meerkat-runtime's families of three on two of
+// them (526 s and 429 s against 84 s). A target that one test dominates
+// gains nothing from shards and has none (xtask's rmat_strict, 391 s).
+const UNIT_TEST_SHARDS = new Map([
+  ["meerkat", 5],
+  ["meerkat-machine-codegen", 5],
+  ["meerkat-mob", 7],
+  ["meerkat-mob-mcp", 2],
+  ["meerkat-rpc", 3],
+  ["meerkat-runtime", 7],
+  ["xtask", 5],
+]);
+const INTEGRATION_TEST_SHARDS = new Map([
+  ["meerkat:agent_builder_policy_canary", 5],
+  ["meerkat:job_composition", 5],
+  ["meerkat-machine-codegen:render_contracts", 5],
+  ["meerkat-mob:long_run_conformance", 3],
+  ["meerkat-mob-mcp:delegate_owns_its_wait", 2],
+  ["xtask:machines_contracts", 5],
+]);
+
 // Modules of a unit test binary that run as a test target of their own, on
 // that same binary (no second compile): the unit target skips them, so each
 // gets its own test budget. The facade's host store fence rows run on real
@@ -2726,6 +2762,8 @@ for (const pkg of localPackages.values()) {
       }
       if (testSize) attrs.splice(attrs.length - 1, 0, `    size = ${q(testSize)},`);
       if (testTimeout) attrs.splice(attrs.length - 1, 0, `    timeout = ${q(testTimeout)},`);
+      const testShards = INTEGRATION_TEST_SHARDS.get(`${key}:${target.name}`);
+      if (testShards) attrs.splice(attrs.length - 1, 0, `    shard_count = ${testShards},`);
       if (usesTrybuild) {
         data.push("//:workspace_runfiles");
         data.push("@rules_rust//rust/toolchain:current_cargo_files");
@@ -3039,6 +3077,7 @@ for (const pkg of localPackages.values()) {
         `    tags = ${listExpr(["fast", "unit"])},`,
         `    size = ${q(unitSize)},`,
         `    timeout = ${q(unitTimeout)},`,
+        ...(UNIT_TEST_SHARDS.has(key) ? [`    shard_count = ${UNIT_TEST_SHARDS.get(key)},`] : []),
         ...(unitNeedsNetwork ? [`    exec_properties = {"test.network": "external"},`] : []),
         `    data = ${listExpr([...new Set(unitData)].sort())},`,
         `    env = {\n${unitEnv.join("\n")}\n    },`,

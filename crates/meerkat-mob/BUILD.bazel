@@ -292,6 +292,7 @@ rust_test(
         "runtime::tests::member_wake_rows::socket_listener_rows::failed_cleanup_rows::",
     ],
     timeout = "eternal",
+    shard_count = 7,
     data = [
         "//crates/meerkat-machine-schema:cargo_manifest",
         "//crates/meerkat-machine-schema:package_runfiles",
@@ -3577,6 +3578,7 @@ rust_test(
         "fast",
     ],
     size = "enormous",
+    shard_count = 3,
     data = [
         ":package_runfiles",
     ],

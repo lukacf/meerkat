@@ -135,6 +135,7 @@ rust_test(
     ],
     size = "large",
     timeout = "eternal",
+    shard_count = 5,
     data = [
         ":package_runfiles",
     ],
@@ -490,6 +491,7 @@ rust_test(
     ],
     size = "medium",
     timeout = "eternal",
+    shard_count = 5,
     data = [
         ":package_runfiles",
         "//crates/meerkat-mob:package_runfiles",

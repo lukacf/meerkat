@@ -216,6 +216,7 @@ rust_test(
     ],
     size = "large",
     timeout = "eternal",
+    shard_count = 3,
     exec_properties = {"test.network": "external"},
     data = [
         "//crates/meerkat-core:package_runfiles",

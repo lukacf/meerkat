@@ -189,6 +189,7 @@ rust_test(
     ],
     size = "large",
     timeout = "eternal",
+    shard_count = 2,
     data = [
         ":package_runfiles",
     ],
@@ -1095,6 +1096,7 @@ rust_test(
     ],
     size = "medium",
     timeout = "long",
+    shard_count = 2,
     data = [
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
     ],

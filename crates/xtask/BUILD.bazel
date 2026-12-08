@@ -110,6 +110,7 @@ rust_test(
     ],
     size = "large",
     timeout = "eternal",
+    shard_count = 5,
     data = [
         "//:reader_dir_ci",
         "//:repo_governance_files",
@@ -563,6 +564,7 @@ rust_test(
     ],
     size = "large",
     timeout = "eternal",
+    shard_count = 5,
     data = [
         ":package_runfiles",
         "//crates/meerkat-contracts:package_runfiles",

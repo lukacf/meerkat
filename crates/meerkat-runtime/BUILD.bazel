@@ -375,6 +375,7 @@ rust_test(
     ],
     size = "large",
     timeout = "eternal",
+    shard_count = 7,
     data = [
         "//:test_fixtures",
         "//crates/meerkat-core:package_runfiles",

@@ -2530,6 +2530,7 @@ rust_test(
         "service_factory::host_store_fence_tests::",
     ],
     timeout = "eternal",
+    shard_count = 5,
     exec_properties = {"test.network": "external"},
     data = [
         "//:test_fixtures",
@@ -2919,6 +2920,7 @@ rust_test(
     ],
     size = "large",
     timeout = "eternal",
+    shard_count = 5,
     data = [
         ":package_runfiles",
         "//:repo_governance_files",
@@ -7765,6 +7767,7 @@ rust_test(
     ],
     size = "medium",
     timeout = "eternal",
+    shard_count = 5,
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",

@@ -1,4 +1,6 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 exports_files(
     [
@@ -10,11 +12,39 @@ exports_files(
 
 # Every test starts under this launcher (.bazelrc `test --run_under`): it
 # gives the test the environment a Cargo test run gives it (absolute program
-# paths, sticky temporary directories; see test_launcher.sh).
+# paths, sticky temporary directories) and runs a target that has a
+# shard_count in shards (see test_launcher.sh).
 sh_binary(
     name = "test_launcher",
     srcs = ["test_launcher.sh"],
     visibility = ["//visibility:public"],
+)
+
+# A libtest binary of a few tests, which test_launcher_shards_test runs in
+# shards under the launcher.
+rust_test(
+    name = "launcher_shard_fixture_test",
+    size = "small",
+    srcs = ["tests/launcher_shard_fixture.rs"],
+    edition = "2024",
+    tags = ["fast"],
+)
+
+# The launcher's shards on that binary: together they run exactly the tests
+# the unsharded command line runs, each once.
+sh_test(
+    name = "test_launcher_shards_test",
+    size = "small",
+    srcs = ["tests/test_launcher_shards_test.sh"],
+    args = [
+        "$(rootpath test_launcher.sh)",
+        "$(rootpath :launcher_shard_fixture_test)",
+    ],
+    data = [
+        "test_launcher.sh",
+        ":launcher_shard_fixture_test",
+    ],
+    tags = ["fast"],
 )
 
 # Release builds of the shipped binaries pass --define=meerkat_release_build=1

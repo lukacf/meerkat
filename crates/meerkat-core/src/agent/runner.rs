@@ -1508,20 +1508,12 @@ where
         if let Err(error) = precheck {
             return Ok(crate::ops::terminal_tool_outcome_for_error(call.id, error));
         }
-        // Arguments that use a key the JSON layer reserves for itself are
-        // refused where they enter, as in a round of the loop: the call is
-        // answered with an invalid-arguments tool error and its tool does
-        // not run.
-        if let Some(refused) = crate::RefusedToolArguments::of_value(&call.id, &call.args) {
-            refused.log();
-            let error = crate::ToolError::invalid_arguments(
-                call.name.as_str(),
-                refused.refusal().to_string(),
-            );
-            return Ok(crate::ops::terminal_tool_outcome_for_error(call.id, error));
-        }
         // An external call belongs to no round of the agent's loop: it
         // carries no dedupe key, whatever round the agent bound last.
+        // Arguments that use a key the JSON layer reserves for itself are
+        // refused by the dispatch itself, as in a round of the loop: the
+        // call is answered with an invalid-arguments tool error and its tool
+        // does not run.
         let context = self
             .observed_tool_dispatch_context(self.operation_review.clone())
             .outside_round();

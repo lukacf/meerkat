@@ -170,13 +170,15 @@ them.
   transcript keeps the call with an empty argument object, and one warning
   is logged with the size of the arguments and nothing of them. A call the
   host dispatches outside a round, which is how the tool calls of a live
-  session arrive, is answered the same way. A round with such a call takes
-  only its second round commit, so a crash during its tools asks the model
-  again for that round (`docs/guides/durable-runs.mdx`, What A Round
-  Commits). Arguments in which the first key of an object is the layer's
-  own key for raw values, `$serde_json::private::RawValue`, are not carried
-  at all: the provider response that holds them fails with a stream parse
-  error, as arguments that are not JSON do, at every provider.
+  session arrive, is answered the same way, and a call an application makes
+  through the tool application door is refused with that error before any
+  hook is handed it. A round with such a call takes only its second round
+  commit, so a crash during its tools asks the model again for that round
+  (`docs/guides/durable-runs.mdx`, What A Round Commits). Arguments in which
+  the first key of an object is the layer's own key for raw values,
+  `$serde_json::private::RawValue`, are not carried at all: the provider
+  response that holds them fails with a stream parse error, as arguments
+  that are not JSON do, at every provider.
 - Mob work-submission refusal guards no longer overlap when a request names
   a stale session and the member is retiring or lacks a delivery route.
   Callers keep the existing answers: `MemberNotFound` for retirement and

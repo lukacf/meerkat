@@ -19,16 +19,22 @@
 //! release made in place. A call is uncounted when it has the lock, or when
 //! it is dropped while it waits.
 //!
-//! Lock orders. The record's mutex is taken with no other lock of the realm
-//! held and none is taken under it, except that an in-place release drops
-//! its tokio guards under it (tokio's own short lock of the queue, which is
-//! empty then). It is never held across an await: no function that takes it
-//! is async past the point where it gives it up.
+//! Lock orders. The record's mutex is a leaf: no other lock is waited for
+//! under it. A lock is tried under it, and an in-place release drops its
+//! tokio guards under it (tokio's own short lock of the lock's queue, which
+//! holds no counted call then). It is never held across an await: no
+//! function that takes it is async past the point where it gives it up.
 //!
 //! Only locks taken through the record are counted. A gate of another
 //! adapter held with the scopes ([`super::realm::ArmedScopes::hold`]) and a
 //! cell locked directly ([`super::realm::SpiRealm::cell`]) are let go as
 //! before: in place when no counted lock of the same release has a queue.
+//!
+//! The record also keeps, per scope, the store call that holds it and since
+//! when, for a call that gave its name
+//! ([`super::realm::SpiRealm::lock_scopes_for`]). A call whose wait for a
+//! scope lasts is reported with that holder ([`ScopeWait`]), so a stalled
+//! process says who holds what.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -36,9 +42,9 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, PoisonError};
 use std::task::{Context, Poll};
 
-use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
+use tokio::sync::{OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
-use super::realm::{ScopeGuard, ScopeId};
+use super::realm::{ScopeCell, ScopeGuard, ScopeId};
 use crate::store::release_thread::ReleaseThread;
 
 /// A lock the record counts the queue of.
@@ -56,11 +62,75 @@ impl LockKey {
     }
 }
 
-/// How many calls are queued, per lock. A lock with no queue has no entry.
+/// The store call that holds a scope, and since when.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Holder {
+    pub(crate) call: &'static str,
+    pub(crate) since: tokio::time::Instant,
+}
+
+impl Holder {
+    fn now(call: &'static str) -> Self {
+        Self {
+            call,
+            since: tokio::time::Instant::now(),
+        }
+    }
+}
+
+/// A scope's cell as the holders are kept by: the address of its lock. A
+/// holder's guard keeps the cell alive, so no other cell has the address
+/// while the entry stands.
+fn cell_key(cell: &Arc<ScopeCell>) -> usize {
+    Arc::as_ptr(cell) as usize
+}
+
+/// A wait for a scope, as a line about it names it: the scope, the store
+/// call that holds it and for how long. Read when the line is written, so
+/// each line names the holder of that moment.
+pub(crate) struct ScopeWait<'a> {
+    record: &'a HandoffRecord,
+    id: &'a ScopeId,
+    cell: usize,
+}
+
+impl<'a> ScopeWait<'a> {
+    pub(crate) fn new(record: &'a HandoffRecord, id: &'a ScopeId, cell: &Arc<ScopeCell>) -> Self {
+        Self {
+            record,
+            id,
+            cell: cell_key(cell),
+        }
+    }
+}
+
+impl std::fmt::Display for ScopeWait<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.record.holder_of(self.cell) {
+            Some(holder) => write!(
+                f,
+                "{} held by {} for {} ms",
+                self.id,
+                holder.call,
+                holder.since.elapsed().as_millis()
+            ),
+            None => write!(f, "{} held by a call this store does not name", self.id),
+        }
+    }
+}
+
+/// How many calls are queued, per lock, and which named call holds a scope.
+/// A lock with no queue has no entry, and neither has a scope that no named
+/// call holds.
 #[derive(Debug, Default)]
 struct Queues {
     scopes: HashMap<ScopeId, usize>,
     gates: HashMap<usize, usize>,
+    /// By the scope's cell ([`cell_key`]). Written when a call that gave its
+    /// name takes a scope, removed when its scopes are let go
+    /// ([`HandoffRecord::release`]). A scope taken without a name is not
+    /// recorded: its guard may be dropped where this record does not see it.
+    holders: HashMap<usize, Holder>,
 }
 
 impl Queues {
@@ -131,7 +201,49 @@ impl HandoffRecord {
         Err(Queued {
             record: self,
             key: Some(key),
+            holds_as: None,
         })
+    }
+
+    /// [`Self::try_or_queue`] for the scope `id`, whose cell is `cell`. A
+    /// call that gives its name is recorded as the scope's holder from the
+    /// moment it has it, here or when its wait in the queue ends.
+    pub(crate) fn try_or_queue_scope(
+        &self,
+        id: &ScopeId,
+        cell: &Arc<ScopeCell>,
+        call: Option<&'static str>,
+    ) -> Result<ScopeGuard, Queued<'_>> {
+        // Read before the record's mutex is taken: it is held for the try
+        // and the entry only.
+        let holder = call.map(Holder::now);
+        let mut queues = self.queues();
+        // Tried under the record's mutex: see the module documentation.
+        if let Ok(guard) = Arc::clone(cell).try_lock_owned() {
+            if let Some(holder) = holder {
+                queues.holders.insert(cell_key(cell), holder);
+            }
+            return Ok(guard);
+        }
+        let key = LockKey::Scope(id.clone());
+        queues.join(&key);
+        Err(Queued {
+            record: self,
+            key: Some(key),
+            holds_as: call.map(|call| (cell_key(cell), call)),
+        })
+    }
+
+    /// The named call that holds the scope of the cell `cell` now, and since
+    /// when.
+    fn holder_of(&self, cell: usize) -> Option<Holder> {
+        self.queues().holders.get(&cell).copied()
+    }
+
+    /// The named call that holds the scope of `cell` now.
+    #[cfg(test)]
+    pub(crate) fn holder_of_cell(&self, cell: &Arc<ScopeCell>) -> Option<&'static str> {
+        self.holder_of(cell_key(cell)).map(|holder| holder.call)
     }
 
     /// Let go of the scopes and the gate share of one call: in place when no
@@ -141,7 +253,14 @@ impl HandoffRecord {
             return;
         }
         {
-            let queues = self.queues();
+            let mut queues = self.queues();
+            if !queues.holders.is_empty() {
+                for guard in &guards {
+                    queues
+                        .holders
+                        .remove(&cell_key(OwnedMutexGuard::mutex(guard)));
+                }
+            }
             let queued = queues.any()
                 && (guards
                     .iter()
@@ -190,6 +309,9 @@ impl HandoffRecord {
 pub(crate) struct Queued<'a> {
     record: &'a HandoffRecord,
     key: Option<LockKey>,
+    /// The scope's cell and the name this call holds it under once it has
+    /// it.
+    holds_as: Option<(usize, &'static str)>,
 }
 
 impl<'a> Queued<'a> {
@@ -210,6 +332,19 @@ impl<'a> Queued<'a> {
         match self.key.take() {
             Some(key) => self.record.queues().leave(&key),
             None => false,
+        }
+    }
+
+    /// Take this call out of the count as the lock's new holder.
+    fn has_the_lock(&mut self) {
+        let Some(key) = self.key.take() else {
+            return;
+        };
+        let holder = self.holds_as.map(|(cell, call)| (cell, Holder::now(call)));
+        let mut queues = self.record.queues();
+        queues.leave(&key);
+        if let Some((cell, holder)) = holder {
+            queues.holders.insert(cell, holder);
         }
     }
 }
@@ -242,7 +377,7 @@ impl<G: 'static> Future for QueuedLock<'_, G> {
         match acquire.as_mut().poll(cx) {
             Poll::Ready(guard) => {
                 this.acquire = None;
-                this.queued.leave();
+                this.queued.has_the_lock();
                 Poll::Ready(guard)
             }
             Poll::Pending => Poll::Pending,

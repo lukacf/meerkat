@@ -778,9 +778,11 @@ impl SpiRuntimeStore {
     /// change, again after the lock waits), the locks, the poison checks,
     /// and each scope's body loaded when `bodies` asks. The gate travels
     /// with the scopes. Nothing is armed yet: dropping this future, or its
-    /// answer, changes nothing.
+    /// answer, changes nothing. `holder` is the name a call that waits for
+    /// one of these scopes is told.
     async fn locked(
         &self,
+        holder: &'static str,
         ids: &[ScopeId],
         mutate: bool,
         bodies: bool,
@@ -801,7 +803,7 @@ impl SpiRuntimeStore {
         } else {
             self.realm.check_realm().map_err(refuse)?;
         }
-        scopes.lock(ids).await;
+        scopes.lock_for(holder, ids).await;
         for guard in scopes.guards_mut() {
             self.realm.check_scope(guard).map_err(refuse)?;
             if bodies {
@@ -848,7 +850,9 @@ impl SpiRuntimeStore {
         F: std::future::Future<Output = Result<T, RuntimeStoreError>> + Send,
         T: Send,
     {
-        let scopes = self.locked(&ids, false, mode == Mode::Read).await?;
+        let scopes = self
+            .locked("a reading call", &ids, false, mode == Mode::Read)
+            .await?;
         self.settle(scopes, op).await
     }
 
@@ -866,7 +870,7 @@ impl SpiRuntimeStore {
         F: std::future::Future<Output = Result<T, RuntimeStoreError>> + Send + 'static,
         T: Send + 'static,
     {
-        let scopes = self.locked(&ids, true, true).await?;
+        let scopes = self.locked("a changing call", &ids, true, true).await?;
         #[cfg(any(test, feature = "test-support"))]
         let _armed_caller = ListedScopesForTest::enter(
             &self.armed_callers,
@@ -1230,7 +1234,7 @@ impl SpiRuntimeStore {
         } else {
             self.realm.check_realm().map_err(refuse)?;
         }
-        scopes.lock(ids).await;
+        scopes.lock_for("a record call", ids).await;
         for guard in scopes.guards() {
             self.realm.check_scope(guard).map_err(refuse)?;
         }
@@ -1424,7 +1428,7 @@ impl SpiRuntimeStore {
         &self,
         ids: &[ScopeId],
     ) -> Result<ArmedScopes, RuntimeStoreError> {
-        self.locked(ids, false, false).await
+        self.locked("locked_for_test", ids, false, false).await
     }
 
     /// Hold the gate whole, as a cross-scope read does while it runs.

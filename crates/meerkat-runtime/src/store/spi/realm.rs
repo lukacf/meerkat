@@ -170,7 +170,7 @@ use super::SpiError;
 use super::codec::{
     self, CHUNK_TAG, ChunkHeadV1, ChunkRef, FORMAT_V1, PinnedV1, RowOp, ScopeHeadV1, WindowV1,
 };
-use super::handoff::{HandoffRecord, LockKey};
+use super::handoff::{HandoffRecord, ScopeWait};
 use super::writer_fence::{
     HostStoreWriterFenceEffect as FenceEffect, HostStoreWriterFenceInput as FenceInput,
     HostStoreWriterFenceMachineAuthority, HostStoreWriterFenceMachineMutator,
@@ -2768,7 +2768,24 @@ impl SpiRealm {
     /// counted in the realm's hand-over record while it is queued
     /// ([`super::handoff`]), so the scope's holder lets it go on the release
     /// thread. Dropping this future leaves the queues it joined the same way.
+    /// A wait that lasts is reported, with the store call that holds the
+    /// scope when that call gave its name ([`Self::lock_scopes_for`]).
     pub async fn lock_scopes(&self, ids: &[ScopeId]) -> Vec<ScopeGuard> {
+        self.lock_scopes_as(None, ids).await
+    }
+
+    /// [`Self::lock_scopes`] for the store call `call`: while it holds a
+    /// scope, a call that waits for that scope is told its name. The scopes
+    /// must be let go through [`ArmedScopes`], which ends the record.
+    pub(crate) async fn lock_scopes_for(
+        &self,
+        call: &'static str,
+        ids: &[ScopeId],
+    ) -> Vec<ScopeGuard> {
+        self.lock_scopes_as(Some(call), ids).await
+    }
+
+    async fn lock_scopes_as(&self, call: Option<&'static str>, ids: &[ScopeId]) -> Vec<ScopeGuard> {
         /// The scopes locked so far: a drop while a later one is waited for
         /// lets them go as a release does.
         struct Locked<'a> {
@@ -2788,13 +2805,17 @@ impl SpiRealm {
         };
         for id in unique {
             let cell = self.cell(id);
-            let taken = self.handoff.try_or_queue(
-                || Arc::clone(&cell).try_lock_owned().ok(),
-                || LockKey::Scope(id.clone()),
-            );
-            let guard = match taken {
+            let guard = match self.handoff.try_or_queue_scope(id, &cell, call) {
                 Ok(guard) => guard,
-                Err(queued) => queued.wait(Box::pin(cell.lock_owned())).await,
+                Err(queued) => {
+                    let wait = ScopeWait::new(&self.handoff, id, &cell);
+                    meerkat_core::slow_await::warn_if_slow(
+                        &wait,
+                        "host store: wait for a scope",
+                        Box::pin(queued.wait(Box::pin(cell.lock_owned()))),
+                    )
+                    .await
+                }
             };
             locked.guards.push(guard);
         }
@@ -3892,13 +3913,14 @@ impl ArmedScopes {
         self
     }
 
-    /// Lock `ids` into these scopes, which hold none yet. An adapter that
-    /// takes its gate first holds it here while it waits for the scopes, so
-    /// a call dropped in that wait lets the gate go as a release does.
-    pub(crate) async fn lock(&mut self, ids: &[ScopeId]) {
+    /// Lock `ids` into these scopes, which hold none yet, for the store call
+    /// `call` ([`SpiRealm::lock_scopes_for`]). An adapter that takes its gate
+    /// first holds it here while it waits for the scopes, so a call dropped
+    /// in that wait lets the gate go as a release does.
+    pub(crate) async fn lock_for(&mut self, call: &'static str, ids: &[ScopeId]) {
         debug_assert!(self.guards.is_empty(), "these scopes are locked already");
         let realm = Arc::clone(&self.realm);
-        self.guards = realm.lock_scopes(ids).await;
+        self.guards = realm.lock_scopes_for(call, ids).await;
     }
 
     /// From now on a drop poisons every held scope: call it right before the

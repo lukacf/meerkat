@@ -340,13 +340,14 @@ impl StoredMemberIdleRetireOverride {
 /// The visible tools of an identity's member as of its last build, which
 /// `meta/identity/resolved_tools` answers for a member Core holds Dormant
 /// without materializing it, and `meta/identity/warm` for a member inside a
-/// run. Written from Core's report of each build, and from the member's
-/// live tools by a warm that finds the member idle and by the publication
-/// of a held build's tools, before that publication releases the build's
-/// hold; a read never refreshes it. Kept in Meta's own record placements,
-/// which a rollback to an earlier Meta ignores: rows of the `meta_metadata`
-/// table (key `identity_tools/<identity>`) and, on a host store realm, a
-/// Meta document (`tools/...`).
+/// run when the launch that is asked wrote it. Written from Core's report
+/// of each build, and from the member's live tools by a warm that finds the
+/// member idle and by the publication of a held build's tools, before that
+/// publication releases the build's hold; a read never refreshes it. Kept in
+/// Meta's own record placements, which a rollback to an earlier Meta
+/// ignores: rows of the `meta_metadata` table (key
+/// `identity_tools/<identity>`) and, on a host store realm, a Meta document
+/// (`tools/...`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct IdentityToolRecord {
     pub mob_id: String,
@@ -362,7 +363,8 @@ pub struct IdentityToolRecord {
     /// `generation`.
     #[serde(alias = "generation")]
     pub record_revision: u64,
-    /// When this record was written, in Unix milliseconds.
+    /// When this record was written, in Unix milliseconds. An identity
+    /// runtime dates no record it writes before its own launch began.
     pub published_at_ms: u64,
 }
 

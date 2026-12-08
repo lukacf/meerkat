@@ -12620,11 +12620,12 @@ fn where_an_identitys_record_lives_is_asked_in_one_module() {
 }
 
 /// A warm's answer for a member inside a run is the identity's tool record
-/// of the member's session, as it was last written: nothing is read from the
-/// member's session and nothing is written. A record of another session, or
-/// no record, is no answer, and no record is made up.
+/// of the member's session, as this launch last wrote it: nothing is read
+/// from the member's session and nothing is written. A record of another
+/// session, a record an earlier launch wrote (it is dated before this launch
+/// began), or no record, is no answer, and no record is made up.
 #[tokio::test]
-async fn a_member_in_a_run_answers_only_the_tool_record_of_its_session() {
+async fn a_member_in_a_run_answers_only_the_tool_record_this_launch_wrote_of_its_session() {
     let alice = identity("personal:alice");
     let core = Arc::new(SeatCore::default());
     let runtime = runtime_over(None, &core);
@@ -12637,6 +12638,10 @@ async fn a_member_in_a_run_answers_only_the_tool_record_of_its_session() {
         )
         .await
         .expect("the record is written");
+    assert!(
+        written.published_at_ms >= runtime.launched_at_ms,
+        "a record this launch writes is dated at or after its start: {written:?}"
+    );
 
     let answered = runtime
         .tool_record_of_session(&alice, &session)
@@ -12672,7 +12677,7 @@ async fn a_member_in_a_run_answers_only_the_tool_record_of_its_session() {
             .last_built_tools(&alice)
             .await
             .expect("the record reads"),
-        Some(written),
+        Some(written.clone()),
         "no answer wrote the record"
     );
     assert_eq!(
@@ -12682,6 +12687,43 @@ async fn a_member_in_a_run_answers_only_the_tool_record_of_its_session() {
             .expect("the record reads"),
         None,
         "no record was made up"
+    );
+
+    // The same session, as a restart keeps it, with the record the launch
+    // before wrote: dated before this launch began, it is no answer. Dated
+    // at this launch's own start instant, it is this launch's.
+    let (store, _) = runtime.identity_record_store();
+    let of_the_launch_before = crate::runtime::IdentityToolRecord {
+        published_at_ms: runtime.launched_at_ms - 1,
+        ..written.clone()
+    };
+    store
+        .set_identity_tool_record(&of_the_launch_before)
+        .await
+        .expect("the record of the launch before is written");
+    assert_eq!(
+        runtime
+            .tool_record_of_session(&alice, &session)
+            .await
+            .expect("the record reads"),
+        None,
+        "a record of the member's session dated before this launch began is another launch's"
+    );
+    let at_the_start = crate::runtime::IdentityToolRecord {
+        published_at_ms: runtime.launched_at_ms,
+        ..written
+    };
+    store
+        .set_identity_tool_record(&at_the_start)
+        .await
+        .expect("the record dated at the launch's start is written");
+    assert_eq!(
+        runtime
+            .tool_record_of_session(&alice, &session)
+            .await
+            .expect("the record reads"),
+        Some(at_the_start),
+        "a record dated at this launch's start instant is its own"
     );
 }
 

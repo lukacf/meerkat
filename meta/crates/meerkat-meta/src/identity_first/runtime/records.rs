@@ -237,7 +237,10 @@ impl IdentityRuntime {
     }
 
     /// [`Self::record_built_tools`], answering the record written or the
-    /// store's error.
+    /// store's error. The record is never dated before this launch's start
+    /// instant, whatever the clock did since: a warm tells the records of its
+    /// own launch from an earlier one's by their date
+    /// ([`Self::tool_record_of_session`]).
     pub(crate) async fn write_built_tools(
         &self,
         identity: &AgentIdentity,
@@ -267,7 +270,7 @@ impl IdentityRuntime {
             tools,
             record_revision: previous
                 .map_or(1, |previous| previous.record_revision.saturating_add(1)),
-            published_at_ms: unix_ms_now(),
+            published_at_ms: unix_ms_now().max(self.launched_at_ms),
         };
         store.set_identity_tool_record(&record).await?;
         Ok(record)
@@ -285,20 +288,21 @@ impl IdentityRuntime {
     /// answers the read of its live tools between two of its commands, and a
     /// run is one command, so a member the runtime machine reports inside a
     /// run answers its record as it was last written, when it is of the
-    /// member's session ([`Self::tool_record_of_session`]): nothing is read
-    /// from its session and nothing is written, and the first warm that
-    /// finds the member idle writes the record again. For any other member
-    /// (one that is not in a run, or one in a run whose session has no record
-    /// yet: the report of its build is written once its session has
+    /// member's session and this launch wrote it
+    /// ([`Self::tool_record_of_session`]): nothing is read from its session
+    /// and nothing is written, and the first warm that finds the member idle
+    /// writes the record again. For any other member (one that is not in a
+    /// run, or one in a run for which this launch has written no record of
+    /// its session: the report of its build is written once its session has
     /// answered) the read is given
     /// [`LIVE_TOOLS_READ_BOUND`](crate::mob_handle_runtime::LIVE_TOOLS_READ_BOUND).
     /// A session that does not answer within it is asked for no longer: when
     /// the machine reports a run by then (one that opened after the machine
-    /// was asked) and the record is of the session, the record answers, as
-    /// for any member in a run; otherwise the warm is refused, retryable,
-    /// with nothing built or recorded. The wait also ends, refused, as soon
-    /// as the runtime's foreground operations close: a warm holds no drain
-    /// and no shutdown.
+    /// was asked) and such a record is written, the record answers, as for
+    /// any member in a run; otherwise the warm is refused, retryable, and no
+    /// tool record is written. A member this warm itself built stays built.
+    /// The wait also ends, refused, as soon as the runtime's foreground
+    /// operations close: a warm holds no drain and no shutdown.
     pub(crate) async fn warm(
         &self,
         identity: &AgentIdentity,
@@ -358,16 +362,16 @@ impl IdentityRuntime {
                 let waited = bound.as_secs();
                 let detail = if run_open {
                     format!(
-                        "the member is inside a run that outlasted the {waited}s given to the \
-                         read of its live tools, and no tool record of its session is written \
-                         yet; nothing was built or recorded, retry the warm once the run has \
-                         ended"
+                        "the member is in a run and no tool record of its session has been \
+                         written since this start; ask again after the run. The read of its \
+                         live tools was given {waited}s, the run outlasted them, and no tool \
+                         record was written"
                     )
                 } else {
                     format!(
                         "the member's session did not answer the read of its live tools within \
-                         {waited}s, and the runtime reports no open run of it; nothing was built \
-                         or recorded, retry the warm"
+                         {waited}s, and the runtime reports no open run of it; ask again. No \
+                         tool record was written"
                     )
                 };
                 return Err(IdentityRuntimeError::IdentityWakeRetryable {
@@ -386,21 +390,28 @@ impl IdentityRuntime {
     }
 
     /// The identity's tool record as it was last written, when it is of
-    /// `session_id`: what a warm answers for a member the runtime machine
-    /// reports inside a run on that session. The member's session takes no
-    /// read until the run has ended, so nothing is read from it, and nothing
-    /// is written. `None` without a record of that session: no record is
-    /// made up for a member whose live tools cannot be read now, and a
-    /// record of an earlier session is no answer for this one.
+    /// `session_id` and this launch wrote it: what a warm answers for a
+    /// member the runtime machine reports inside a run on that session. The
+    /// member's session takes no read until the run has ended, so nothing is
+    /// read from it, and nothing is written. `None` otherwise, and no record
+    /// is made up for a member whose live tools cannot be read now:
+    /// - no record, or a record of another session;
+    /// - a record dated before this launch's start instant. A restart keeps
+    ///   a member's session, so the record of that session is the earlier
+    ///   launch's until this one writes its own, and the member this launch
+    ///   built may offer other tools. Every record this launch writes is
+    ///   dated at or after that instant ([`Self::write_built_tools`]), so
+    ///   none of its own is taken for an earlier one's, whatever the clock
+    ///   did since. A clock set back between the two launches can only make
+    ///   an earlier record pass for this launch's.
     pub(super) async fn tool_record_of_session(
         &self,
         identity: &AgentIdentity,
         session_id: &SessionId,
     ) -> Result<Option<IdentityToolRecord>, IdentityRuntimeError> {
-        Ok(self
-            .last_built_tools(identity)
-            .await?
-            .filter(|record| record.session_id == *session_id))
+        Ok(self.last_built_tools(identity).await?.filter(|record| {
+            record.session_id == *session_id && record.published_at_ms >= self.launched_at_ms
+        }))
     }
 
     /// Warm `identity` (`meta/identity/warm`): ask Core to materialize its
@@ -410,9 +421,9 @@ impl IdentityRuntime {
     /// member is live and the record is written, or the wake's typed refusal.
     /// Idempotent: a member already live is not built again. A run of the
     /// member is not waited for: a member inside a run answers its record as
-    /// it was last written, at once, and nothing is written; without a
-    /// record of its session the call gives up, refused and retryable, after
-    /// the bound of its read.
+    /// this launch last wrote it, at once, and nothing is written; where this
+    /// launch has written no record of its session the call gives up,
+    /// refused and retryable, after the bound of its read.
     pub async fn warm_tracked(
         self: &Arc<Self>,
         identity: &AgentIdentity,

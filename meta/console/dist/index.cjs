@@ -28377,6 +28377,7 @@ var QUESTION_SET_REFUSAL_WORDS = {
   subject_changed: "These questions changed after you opened them, so nothing was sent. Read them again, then answer.",
   not_eligible: "You are not one of the people who can answer this question, so nothing was sent. Ask an administrator if you should be.",
   not_taken: "The gateway did not take this reply, so nothing was sent. Try again; if it happens again, tell an administrator.",
+  field_invalid: "Part of this reply was not accepted, so nothing was sent. Correct it, then send again.",
   not_accepted: "The gateway did not accept this reply, so nothing was sent. Check it, then send again.",
   approver_unauthenticated: "Only a signed-in person can answer, so nothing was sent. Sign in as yourself, then send again.",
   access_denied: "You no longer have permission to answer questions here, so nothing was sent. Ask an administrator for the permission to decide, then send again.",
@@ -28384,7 +28385,30 @@ var QUESTION_SET_REFUSAL_WORDS = {
   caller_not_current: "Your sign-in ended before the reply was sent, so nothing was changed. Sign in again, then send again.",
   not_sent: "This reply was not accepted. Nothing was changed. Sign in again if you are asked to, then send again."
 };
+var QUESTION_ANSWER_REFUSAL_WORDS = {
+  unknown_choice: "This choice is not one of the question's choices. Pick one of them, then send again.",
+  free_text_not_allowed: "This question takes no written reply. Pick one of its choices, then send again.",
+  empty_free_text: "The written reply is empty. Write a reply or pick a choice, then send again.",
+  free_text_too_long: "The written reply is too long: it may hold at most ".concat(FREE_TEXT_MAX_BYTES, " bytes. Shorten it, then send again."),
+  repeated_question: "This question was answered twice in one reply. Answer it once, then send again.",
+  unanswered_given: "This question was sent as unanswered. Answer it or clear it, then send again."
+};
+var QUESTION_ANSWER_REFUSED = "This answer was not accepted. Change it, then send again.";
 var DECISION_REFUSALS = /* @__PURE__ */ new Set(["not_open", "expired", "subject_changed", "not_eligible"]);
+var REFUSED_FIELDS = /* @__PURE__ */ new Set(["answers", "decision", "presented_digest", "approver_id", "reason"]);
+var FIELD_REASONS = /* @__PURE__ */ new Set([
+  "required",
+  "malformed",
+  "not_accepted",
+  "no_answers",
+  "unknown_question",
+  "repeated_question",
+  "unanswered_given",
+  "unknown_choice",
+  "free_text_not_allowed",
+  "empty_free_text",
+  "free_text_too_long"
+]);
 var KIND_WORD = /^[a-z][a-z_]{0,63}$/;
 function rpcFailure(error48) {
   const failure2 = error48;
@@ -28397,6 +28421,15 @@ var isDenied2 = (error48) => {
   const { code: code4, kind } = rpcFailure(error48);
   return error48?.httpStatus === 403 || code4 === -32030 || kind === "access_denied";
 };
+function refusedField(value) {
+  const raw = record7(value);
+  const name2 = raw?.name;
+  if (name2 === "answer") {
+    const questionId = text4(raw?.question_id);
+    return questionId ? { name: name2, questionId } : void 0;
+  }
+  return typeof name2 === "string" && REFUSED_FIELDS.has(name2) ? { name: name2 } : void 0;
+}
 function questionSetRefusal(error48) {
   const { code: code4, kind, message, data } = rpcFailure(error48);
   const refusal = (name2, detail) => ({ kind: name2, words: QUESTION_SET_REFUSAL_WORDS[name2], ...detail ? { detail } : {} });
@@ -28405,6 +28438,11 @@ function questionSetRefusal(error48) {
     if (typeof token === "string" && DECISION_REFUSALS.has(token)) return refusal(token);
     return refusal("not_taken", typeof token === "string" && KIND_WORD.test(token) ? "The gateway's refusal: ".concat(token) : void 0);
   }
+  if (kind === "decision_field_invalid") {
+    const field = refusedField(data?.field);
+    const reason = typeof data?.reason === "string" && FIELD_REASONS.has(data.reason) ? data.reason : void 0;
+    if (field && reason) return { ...refusal("field_invalid", message), field, reason };
+  }
   const failure2 = error48;
   if (failure2?.transportFailure === "caller_unknown" || failure2?.transportFailure === "sign_in_redirect" || failure2?.httpStatus === 401 || kind === "unauthenticated") return refusal("not_sent");
   if (kind === "caller_changed" || kind === "caller_not_current") return refusal(kind);
@@ -28412,6 +28450,17 @@ function questionSetRefusal(error48) {
   if (isDenied2(error48)) return refusal("access_denied");
   if (code4 === -32602) return refusal("not_accepted", message);
   return null;
+}
+function questionSetRefusedAnswer(set3, refusal) {
+  if (refusal?.kind !== "field_invalid" || refusal.field?.name !== "answer") return null;
+  const questionId = refusal.field.questionId;
+  if (!set3.questions.some((question) => question.id === questionId)) return null;
+  return { questionId, words: refusal.reason && QUESTION_ANSWER_REFUSAL_WORDS[refusal.reason] || QUESTION_ANSWER_REFUSED };
+}
+function sameQuestionAnswer(left, right) {
+  if (!left || !right) return left === right;
+  if (left.kind === "choice") return right.kind === "choice" && left.choiceId === right.choiceId;
+  return right.kind === "free_text" && left.text.trim() === right.text.trim();
 }
 function unavailableCapability2(error48) {
   const failure2 = error48;
@@ -28760,6 +28809,9 @@ var ALERT_REFUSAL_WORDS = {
   subject_changed: "This alert changed after you opened it, so nothing was sent. Read it again, then acknowledge it.",
   not_eligible: "You are not one of the people who can acknowledge this alert, so nothing was sent. Ask an administrator if you should be.",
   not_taken: "The gateway did not take this acknowledgement, so nothing was sent. Try again; if it happens again, tell an administrator.",
+  // An acknowledgement holds nothing a person fills in: a field the
+  // gateway names in one is not theirs to correct.
+  field_invalid: "The gateway did not accept this acknowledgement, so nothing was sent. Try again; if it happens again, tell an administrator.",
   not_accepted: "The gateway did not accept this acknowledgement, so nothing was sent. Try again; if it happens again, tell an administrator.",
   approver_unauthenticated: "Only a signed-in person can acknowledge an alert, so nothing was sent. Sign in as yourself, then acknowledge it again.",
   access_denied: "You no longer have permission to acknowledge alerts here, so nothing was sent. Ask an administrator for the permission to decide, then acknowledge it again.",
@@ -34828,88 +34880,102 @@ var NOTICE_WORDS2 = {
 var FREE_TEXT_COUNTER_FROM = 200;
 var SOMETHING_ELSE = "Write my own reply";
 var ACTED_FOCUS_MS2 = 5e3;
-function QuestionGroup({ setId, question, answer, disabled, onChange }) {
+function QuestionGroup({ setId, question, answer, disabled, refused: refused2, onChange }) {
   const name2 = React5.useId();
   const counterId = React5.useId();
+  const refusedId = React5.useId();
   const group = React5.useRef(null);
   const freeText = answer?.kind === "free_text" ? answer.text : null;
   const bytes = freeText === null ? 0 : utf8ByteLength(freeText.trim());
   const tooLong = bytes > FREE_TEXT_MAX_BYTES;
   const counted = bytes >= FREE_TEXT_COUNTER_FROM;
   const more = question.omittedChoices ?? 0;
-  return /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)("fieldset", { ref: group, className: "cc-question", disabled, "data-testid": "question:".concat(setId, ":").concat(question.id), children: [
-    /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("legend", { className: "cc-question__prompt", children: question.prompt }),
-    /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)("div", { className: "cc-question__choices", children: [
-      question.choices.map((choice) => /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)("label", { className: "cc-question__choice", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(
-          "input",
+  const described = [refused2 ? refusedId : "", counted ? counterId : ""].filter(Boolean).join(" ");
+  return /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)(
+    "fieldset",
+    {
+      ref: group,
+      className: "cc-question",
+      disabled,
+      "aria-describedby": refused2 ? refusedId : void 0,
+      "data-refused": refused2 ? "true" : void 0,
+      "data-testid": "question:".concat(setId, ":").concat(question.id),
+      children: [
+        /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("legend", { className: "cc-question__prompt", children: question.prompt }),
+        refused2 ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("p", { id: refusedId, className: "cc-question__refused", "data-testid": "question-refused:".concat(setId, ":").concat(question.id), children: refused2 }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)("div", { className: "cc-question__choices", children: [
+          question.choices.map((choice) => /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)("label", { className: "cc-question__choice", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(
+              "input",
+              {
+                type: "radio",
+                name: name2,
+                value: choice.id,
+                disabled,
+                checked: answer?.kind === "choice" && answer.choiceId === choice.id,
+                onChange: () => onChange({ kind: "choice", choiceId: choice.id })
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("span", { className: "cc-question__label", children: choice.label }),
+            question.recommended === choice.id ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(Chip, { tone: "info", className: "cc-question__recommended", children: "Recommended" }) : null
+          ] }, choice.id)),
+          question.allowFreeText ? /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)("label", { className: "cc-question__choice", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(
+              "input",
+              {
+                type: "radio",
+                name: name2,
+                value: "",
+                disabled,
+                checked: freeText !== null,
+                onChange: () => onChange({ kind: "free_text", text: "" })
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("span", { className: "cc-question__label", children: SOMETHING_ELSE })
+          ] }) : null
+        ] }),
+        freeText !== null ? /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)("div", { className: "cc-question__free", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(
+            "textarea",
+            {
+              className: "cc-input cc-question__free-text",
+              rows: 2,
+              value: freeText,
+              disabled,
+              "aria-label": "Your answer to: ".concat(question.prompt),
+              "aria-describedby": described || void 0,
+              "aria-invalid": tooLong || Boolean(refused2) || void 0,
+              onChange: (event) => onChange({ kind: "free_text", text: event.target.value })
+            }
+          ),
+          counted ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(
+            "span",
+            {
+              id: counterId,
+              className: "cc-question__count",
+              "data-tone": tooLong ? "crit" : void 0,
+              "data-testid": "question-free-count:".concat(setId, ":").concat(question.id),
+              children: "".concat(tooLong ? "Too long: " : "").concat(bytes, " of ").concat(FREE_TEXT_MAX_BYTES, " bytes")
+            }
+          ) : null
+        ] }) : null,
+        more > 0 ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("p", { className: "cc-question__more", children: "".concat(more, " more ").concat(more === 1 ? "choice is" : "choices are", " not shown.") }) : null,
+        answer && !disabled ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(
+          "button",
           {
-            type: "radio",
-            name: name2,
-            value: choice.id,
-            disabled,
-            checked: answer?.kind === "choice" && answer.choiceId === choice.id,
-            onChange: () => onChange({ kind: "choice", choiceId: choice.id })
+            type: "button",
+            className: "cc-question__clear",
+            "aria-label": "Clear the answer to: ".concat(question.prompt),
+            onClick: () => {
+              onChange(void 0);
+              group.current?.querySelector("input[type='radio']")?.focus();
+            },
+            children: "Clear"
           }
-        ),
-        /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("span", { className: "cc-question__label", children: choice.label }),
-        question.recommended === choice.id ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(Chip, { tone: "info", className: "cc-question__recommended", children: "Recommended" }) : null
-      ] }, choice.id)),
-      question.allowFreeText ? /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)("label", { className: "cc-question__choice", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(
-          "input",
-          {
-            type: "radio",
-            name: name2,
-            value: "",
-            disabled,
-            checked: freeText !== null,
-            onChange: () => onChange({ kind: "free_text", text: "" })
-          }
-        ),
-        /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("span", { className: "cc-question__label", children: SOMETHING_ELSE })
-      ] }) : null
-    ] }),
-    freeText !== null ? /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)("div", { className: "cc-question__free", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(
-        "textarea",
-        {
-          className: "cc-input cc-question__free-text",
-          rows: 2,
-          value: freeText,
-          disabled,
-          "aria-label": "Your answer to: ".concat(question.prompt),
-          "aria-describedby": counted ? counterId : void 0,
-          "aria-invalid": tooLong || void 0,
-          onChange: (event) => onChange({ kind: "free_text", text: event.target.value })
-        }
-      ),
-      counted ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(
-        "span",
-        {
-          id: counterId,
-          className: "cc-question__count",
-          "data-tone": tooLong ? "crit" : void 0,
-          "data-testid": "question-free-count:".concat(setId, ":").concat(question.id),
-          children: "".concat(tooLong ? "Too long: " : "").concat(bytes, " of ").concat(FREE_TEXT_MAX_BYTES, " bytes")
-        }
-      ) : null
-    ] }) : null,
-    more > 0 ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("p", { className: "cc-question__more", children: "".concat(more, " more ").concat(more === 1 ? "choice is" : "choices are", " not shown.") }) : null,
-    answer && !disabled ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(
-      "button",
-      {
-        type: "button",
-        className: "cc-question__clear",
-        "aria-label": "Clear the answer to: ".concat(question.prompt),
-        onClick: () => {
-          onChange(void 0);
-          group.current?.querySelector("input[type='radio']")?.focus();
-        },
-        children: "Clear"
-      }
-    ) : null
-  ] });
+        ) : null
+      ]
+    }
+  );
 }
 function AnswerSummary({ set: set3, answers, testId }) {
   return /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("dl", { className: "cc-question-set__summary", "data-testid": testId ?? "question-set-summary:".concat(set3.pendingId), children: set3.questions.map((question) => {
@@ -34920,6 +34986,9 @@ function AnswerSummary({ set: set3, answers, testId }) {
       /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("dd", { className: cx("cc-question-set__sent", !answer && "is-empty"), children: words3 })
     ] }, question.id);
   }) });
+}
+function ownAnswer(answers, questionId) {
+  return Object.prototype.hasOwnProperty.call(answers, questionId) ? answers[questionId] : void 0;
 }
 function AnswerByChip({ deadlineAtMs, now: now3, testId }) {
   if (now3 < deadlineAtMs) return /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(DeadlineChip, { deadlineAtMs, now: now3, testId });
@@ -34952,6 +35021,8 @@ function QuestionSetCard({ set: set3, resourceStatus, readFailed = false, decisi
   const editable2 = open && !readOnly && !partial2 && (state === "pending" || state === "failed" || state === "refused");
   const answers = questionSetAnswersOffered(set3, draft);
   const sendable = editable2 && questionSetAnswersSendable(set3, answers);
+  const named = state === "refused" ? questionSetRefusedAnswer(set3, refusal) : null;
+  const marked = named && decision?.answers && sameQuestionAnswer(ownAnswer(answers, named.questionId), ownAnswer(decision.answers, named.questionId)) ? named : null;
   const title = set3.title || "Questions from ".concat(agentName);
   const waiting = open && set3.createdAtMs !== void 0 ? formatDuration(Math.max(0, now3 - set3.createdAtMs)) : "";
   const openChat = navigation?.openAgent && agentOpenable(identity, directory) ? () => navigation.openAgent?.(identity, "chat") : null;
@@ -34967,6 +35038,16 @@ function QuestionSetCard({ set: set3, resourceStatus, readFailed = false, decisi
     if (state === "submitting" && acted !== null && Date.now() - acted < ACTED_FOCUS_MS2) sentenceRef.current?.focus();
   }, [state]);
   const cardRef = React5.useRef(null);
+  const sentHere = React5.useRef(false);
+  const markedQuestion = marked?.questionId;
+  React5.useEffect(() => {
+    if (state === "submitting") return;
+    const sent = sentHere.current;
+    sentHere.current = false;
+    if (state !== "refused" || !sent || markedQuestion === void 0) return;
+    const group = cardRef.current?.querySelector("[data-refused='true']");
+    (group?.querySelector("textarea") ?? group?.querySelector("input:checked") ?? group?.querySelector("input"))?.focus();
+  }, [state, markedQuestion]);
   const leave = React5.useRef({ slot, onLeaveFocused });
   leave.current = { slot, onLeaveFocused };
   React5.useLayoutEffect(() => () => {
@@ -35020,6 +35101,7 @@ function QuestionSetCard({ set: set3, resourceStatus, readFailed = false, decisi
           question,
           answer: answers[question.id],
           disabled: !editable2,
+          refused: marked?.questionId === question.id ? marked.words : void 0,
           onChange: (answer) => change(question.id, answer)
         },
         question.id
@@ -35036,6 +35118,7 @@ function QuestionSetCard({ set: set3, resourceStatus, readFailed = false, decisi
             "data-testid": "question-set-send:".concat(set3.pendingId),
             onClick: () => {
               actedAtMs.current = Date.now();
+              sentHere.current = true;
               void onAnswer(set3.pendingId, answers);
             },
             children: "Send answers"
@@ -100652,7 +100735,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "1ac26ee26ad7".trim() : "";
+  const named = true ? "448a4e5b9cdd".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

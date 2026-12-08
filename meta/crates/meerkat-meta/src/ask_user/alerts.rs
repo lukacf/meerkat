@@ -24,7 +24,10 @@
 //!   one decision: an approval that carries no answer. That approval is the
 //!   acknowledgement: who gave it, the digest of what they were shown and
 //!   when are the decision's own human evidence. Showing an alert is never
-//!   recorded as reading it.
+//!   recorded as reading it. A request for an open alert that is at fault
+//!   in one field names that field, typed ([`super::decide_field`]), as a
+//!   question set's does; an alert that is no longer open is answered with
+//!   the decision's own refusal before any field is read.
 //! - **Notice.** The kind's executor is driven beside the questions'
 //!   (`spawn_member_decisions_driver`); the end of an alert reaches the
 //!   member that raised it as a keyed send (key [`alert_user_notice_key`])
@@ -55,6 +58,7 @@ use meerkat_runtime::decision::{DecisionError, DecisionRefusal};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use super::decide_field::{self, DecideField, DecideFieldInvalid, DecideFieldReason};
 use super::{AskUserSlot, MemberKeyedNotices, QuestionSetEvent, asker_requester, is_decision_id};
 use crate::durable_decisions::RuntimeDecisions;
 
@@ -310,16 +314,24 @@ impl HeldAlert {
         self.row.descriptor.created_at_ms
     }
 
+    /// The decision's refusal of an alert that, as this read found it, is
+    /// no longer open (`not_open`: a read that finds an alert past its
+    /// deadline records its expiry). A route asks before it reads any field
+    /// of a request: an alert that takes no acknowledgement takes no
+    /// correction either, so the refusal of a request for it names no field.
+    pub(crate) fn not_open(&self) -> Option<DecisionRefusal> {
+        (self.row.state.phase != DecisionPhase::Open).then_some(DecisionRefusal::NotOpen)
+    }
+
     /// Why the alert, as this read found it, would not take an
     /// acknowledgement on the digest `presented`: the refusal the decision
-    /// itself gives a decide of an alert that is no longer open (`not_open`:
-    /// a read that finds an alert past its deadline records its expiry) or
-    /// on another digest than the alert's (`subject_changed`). A route asks
-    /// before it records anything for a request; the hand-off decides
-    /// again.
+    /// itself gives a decide of an alert that is no longer open
+    /// ([`Self::not_open`]) or on another digest than the alert's
+    /// (`subject_changed`). A route asks before it records anything for a
+    /// request; the hand-off decides again.
     pub(crate) fn refuses(&self, presented: &Sha256Digest) -> Option<AlertRefusal> {
-        if self.row.state.phase != DecisionPhase::Open {
-            return Some(AlertRefusal::Refused(DecisionRefusal::NotOpen));
+        if let Some(refusal) = self.not_open() {
+            return Some(AlertRefusal::Refused(refusal));
         }
         if *presented != self.row.descriptor.subject_digest {
             return Some(AlertRefusal::Refused(DecisionRefusal::SubjectChanged));
@@ -446,22 +458,20 @@ pub(crate) fn held_alert(decisions: &RuntimeDecisions, pending_id: &str) -> Opti
 /// carries: the alert's `subject_digest` as the person was shown it.
 ///
 /// # Errors
-/// The sentence that says what the request lacks or gets wrong, for an
-/// invalid params answer: a missing or malformed `presented_digest`, and
-/// `answers` (an acknowledgement carries none).
-pub(crate) fn acknowledgement_request(params: &Value) -> Result<Sha256Digest, String> {
-    let Some(digest) = params.get("presented_digest").and_then(Value::as_str) else {
-        return Err(
-            "presented_digest required: the subject_digest of the alert as it was shown".to_owned(),
-        );
-    };
-    let digest =
-        Sha256Digest::new(digest).map_err(|error| format!("invalid presented_digest: {error}"))?;
+/// The field the request lacks or gets wrong, with the sentence that says
+/// so, for an invalid params answer that names it: a missing or malformed
+/// `presented_digest`, and `answers` (an acknowledgement carries none).
+pub(crate) fn acknowledgement_request(params: &Value) -> Result<Sha256Digest, DecideFieldInvalid> {
+    let digest = decide_field::presented_digest(params, "alert")?;
     if params
         .get("answers")
         .is_some_and(|answers| !answers.is_null())
     {
-        return Err("an acknowledgement of an alert carries no answers".to_owned());
+        return Err(DecideFieldInvalid::new(
+            DecideField::Answers,
+            DecideFieldReason::NotAccepted,
+            "an acknowledgement of an alert carries no answers",
+        ));
     }
     Ok(digest)
 }

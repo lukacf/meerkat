@@ -52,7 +52,11 @@
 //!   answer to the decision owner, for `meta/gating/decide` on the Console
 //!   and on stdio. Its match on the decision's kind is closed: a decision of
 //!   any other kind is `QuestionSetRefusal::NotAQuestionSet`, which each
-//!   route answers as it answers an unknown pending id.
+//!   route answers as it answers an unknown pending id. A request for an
+//!   open set that is at fault in one field names that field, typed
+//!   ([`decide_field`]), records nothing and leaves the set as it was held:
+//!   the same set takes the corrected request. A set that is no longer open
+//!   is answered with the decision's own refusal before any field is read.
 //! - **Notice.** The kind's executor is driven for the runtime from its first
 //!   set on (an executor claim creates files, so none is made before)
 //!   (`spawn_ask_user_driver`); the end of a set reaches its asker as a
@@ -99,6 +103,9 @@ use crate::durable_decisions::{DecisionExecutorDriver, RuntimeDecisions};
 use crate::mob_handle_runtime::{MobRuntime, PreBuildHook};
 
 pub mod alerts;
+pub(crate) mod decide_field;
+
+use decide_field::{DecideField, DecideFieldInvalid, DecideFieldReason};
 
 /// The `kind` of a decided question set in a `meta/gating/decide` result.
 pub const QUESTION_SET_RESULT_KIND: &str = "question_set";
@@ -1215,32 +1222,59 @@ impl HeldQuestionSet {
         self.row.descriptor.created_at_ms
     }
 
+    /// The decision's refusal of a set that, as this read found it, is no
+    /// longer open (`not_open`: a read that finds a set past its deadline
+    /// records its expiry). A route asks before it reads any field of a
+    /// request: a set that takes no decision takes no correction either, so
+    /// the refusal of a request for it names no field.
+    pub(crate) fn not_open(&self) -> Option<DecisionRefusal> {
+        (self.row.state.phase != DecisionPhase::Open).then_some(DecisionRefusal::NotOpen)
+    }
+
+    /// The answers `verdict` gives the set, valid for it (`None` for a
+    /// dismissal), when the set, as this read found it, takes `verdict` on
+    /// the digest `presented`.
+    ///
+    /// # Errors
+    /// In this order: the refusal the decision itself gives a decide of a
+    /// set that is no longer open ([`Self::not_open`]) or on another digest
+    /// than the set's (`subject_changed`); then the answer that is not
+    /// valid for the set, as the field it is ([`QuestionSetRefusal::Field`]),
+    /// or as its sentence where the rule names no field.
+    fn admits(
+        &self,
+        verdict: &QuestionSetVerdict,
+        presented: &Sha256Digest,
+    ) -> Result<Option<AskUserAnswers>, QuestionSetRefusal> {
+        if let Some(refusal) = self.not_open() {
+            return Err(QuestionSetRefusal::Refused(refusal));
+        }
+        if *presented != self.row.descriptor.subject_digest {
+            return Err(QuestionSetRefusal::Refused(DecisionRefusal::SubjectChanged));
+        }
+        match verdict {
+            QuestionSetVerdict::Answer(answers) => {
+                AskUserAnswers::for_set(&self.body.questions, answers.clone())
+                    .map(Some)
+                    .map_err(|error| match DecideFieldInvalid::of_answers(&error) {
+                        Some(field) => QuestionSetRefusal::Field(field),
+                        None => QuestionSetRefusal::Invalid(error.to_string()),
+                    })
+            }
+            QuestionSetVerdict::Dismiss => Ok(None),
+        }
+    }
+
     /// Why the set, as this read found it, would not take `verdict` on the
-    /// digest `presented`: the refusal the decision itself gives a decide
-    /// of a set that is no longer open (`not_open`: a read that finds a set
-    /// past its deadline records its expiry) or on another digest than the
-    /// set's (`subject_changed`), or answers that are not valid for the
-    /// set. A route asks before it records anything for a request; the
-    /// hand-off decides again.
+    /// digest `presented` ([`Self::admits`]). A route asks before it
+    /// records anything for a request; the hand-off decides again, by the
+    /// same checks in the same order.
     pub(crate) fn refuses(
         &self,
         verdict: &QuestionSetVerdict,
         presented: &Sha256Digest,
     ) -> Option<QuestionSetRefusal> {
-        if self.row.state.phase != DecisionPhase::Open {
-            return Some(QuestionSetRefusal::Refused(DecisionRefusal::NotOpen));
-        }
-        if *presented != self.row.descriptor.subject_digest {
-            return Some(QuestionSetRefusal::Refused(DecisionRefusal::SubjectChanged));
-        }
-        match verdict {
-            QuestionSetVerdict::Answer(answers) => {
-                AskUserAnswers::for_set(&self.body.questions, answers.clone())
-                    .err()
-                    .map(|error| QuestionSetRefusal::Invalid(error.to_string()))
-            }
-            QuestionSetVerdict::Dismiss => None,
-        }
+        self.admits(verdict, presented).err()
     }
 
     /// The set as `meta/gating/questions` lists it.
@@ -1393,40 +1427,71 @@ pub(crate) enum QuestionSetChoice {
 /// carries for a question set.
 ///
 /// # Errors
-/// The sentence that says what the request lacks or gets wrong, for an
-/// invalid params answer: a missing or malformed `presented_digest`, an
-/// answer without `answers`, `answers` that do not parse, and a dismissal
-/// that carries answers.
+/// The field the request lacks or gets wrong, with the sentence that says
+/// so, for an invalid params answer that names it: a missing or malformed
+/// `presented_digest`, an answer without `answers`, `answers` that do not
+/// parse, and a dismissal that carries answers.
 pub(crate) fn question_set_request(
     choice: QuestionSetChoice,
     params: &Value,
-) -> Result<(QuestionSetVerdict, Sha256Digest), String> {
-    let Some(digest) = params.get("presented_digest").and_then(Value::as_str) else {
-        return Err(
-            "presented_digest required: the subject_digest of the question set as it was shown"
-                .to_owned(),
-        );
-    };
-    let digest =
-        Sha256Digest::new(digest).map_err(|error| format!("invalid presented_digest: {error}"))?;
+) -> Result<(QuestionSetVerdict, Sha256Digest), DecideFieldInvalid> {
+    let digest = decide_field::presented_digest(params, "question set")?;
     let answers = params.get("answers").filter(|answers| !answers.is_null());
     let verdict = match (choice, answers) {
-        (QuestionSetChoice::Answer, Some(answers)) => QuestionSetVerdict::Answer(
-            serde_json::from_value(answers.clone())
-                .map_err(|error| format!("invalid answers: {error}"))?,
-        ),
+        (QuestionSetChoice::Answer, Some(answers)) => {
+            QuestionSetVerdict::Answer(listed_answers(answers)?)
+        }
         (QuestionSetChoice::Answer, None) => {
-            return Err(
-                "answers required: an approving decision of a question set carries its answers"
-                    .to_owned(),
-            );
+            return Err(DecideFieldInvalid::new(
+                DecideField::Answers,
+                DecideFieldReason::Required,
+                "answers required: an approving decision of a question set carries its answers",
+            ));
         }
         (QuestionSetChoice::Dismiss, None) => QuestionSetVerdict::Dismiss,
         (QuestionSetChoice::Dismiss, Some(_)) => {
-            return Err("a dismissal carries no answers".to_owned());
+            return Err(DecideFieldInvalid::new(
+                DecideField::Answers,
+                DecideFieldReason::NotAccepted,
+                "a dismissal carries no answers",
+            ));
         }
     };
     Ok((verdict, digest))
+}
+
+/// The answers a decide request lists, each read as one question's answer.
+///
+/// # Errors
+/// What does not read as one: the entry, named by the question it answers
+/// where it names one, and otherwise the list itself.
+fn listed_answers(answers: &Value) -> Result<Vec<AskUserQuestionAnswer>, DecideFieldInvalid> {
+    let malformed = |field: DecideField, error: serde_json::Error| {
+        DecideFieldInvalid::new(
+            field,
+            DecideFieldReason::Malformed,
+            format!("invalid answers: {error}"),
+        )
+    };
+    let Value::Array(entries) = answers else {
+        // No list: the sentence is the one the whole value's reading gives.
+        return serde_json::from_value(answers.clone())
+            .map_err(|error| malformed(DecideField::Answers, error));
+    };
+    entries
+        .iter()
+        .map(|entry| {
+            serde_json::from_value(entry.clone()).map_err(|error| {
+                let field = match entry.get("question_id").and_then(Value::as_str) {
+                    Some(question_id) => DecideField::Answer {
+                        question_id: question_id.to_owned(),
+                    },
+                    None => DecideField::Answers,
+                };
+                malformed(field, error)
+            })
+        })
+        .collect()
 }
 
 /// The authenticated event a person's decision of a question set arrived
@@ -1502,8 +1567,12 @@ pub(crate) enum QuestionSetRefusal {
     /// The id names no question set: a route answers it as it answers an
     /// unknown pending id, and the decision it names, if any, is untouched.
     NotAQuestionSet,
-    /// The request is at fault: an invalid params answer with this
-    /// sentence.
+    /// The request is at fault in one field, which is named: an invalid
+    /// params answer with the field's sentence and its typed data. The set
+    /// is as it was held and takes the corrected request.
+    Field(DecideFieldInvalid),
+    /// The request is at fault in a way that names no field: an invalid
+    /// params answer with this sentence.
     Invalid(String),
     /// The decision itself refused the answer (it is no longer open, the
     /// digest is not the set's, ...): a route answers it typed, in the form
@@ -1573,11 +1642,14 @@ pub(crate) fn question_set_asker(row: &StoredDecision) -> QuestionSetAsker {
 /// The match on the decision's kind is closed: only a decision of kind
 /// `ask_user.questions` proceeds, and every other kind is
 /// [`QuestionSetRefusal::NotAQuestionSet`] with the decision untouched. For
-/// a question set, the answers are validated against the held set, carried
-/// as typed data in the human evidence, and the decision is decided for the
-/// set's approver id with a presentation that shows every canonical part of
-/// its rendering at the event's observed time. `eligibility` is checked by
-/// the owner when the decision commits.
+/// a question set, the request is first judged as a route judges it before
+/// it records anything (`HeldQuestionSet::refuses`: the set is open, the
+/// digest is the set's, the answers are valid for the held set), so a set
+/// that is no longer open answers its own refusal whatever the answers are;
+/// the answers are then carried as typed data in the human evidence, and
+/// the decision is decided for the set's approver id with a presentation
+/// that shows every canonical part of its rendering at the event's observed
+/// time. `eligibility` is checked by the owner when the decision commits.
 ///
 /// # Errors
 /// [`QuestionSetRefusal`].
@@ -1596,13 +1668,7 @@ pub(crate) fn answer_question_set(
         Err(error) => return Err(QuestionSetRefusal::Failed(error.to_string())),
     };
     let set = HeldQuestionSet::of(row)?;
-    let answers = match decide.verdict {
-        QuestionSetVerdict::Answer(answers) => Some(
-            AskUserAnswers::for_set(&set.body.questions, answers)
-                .map_err(|error| invalid(&error))?,
-        ),
-        QuestionSetVerdict::Dismiss => None,
-    };
+    let answers = set.admits(&decide.verdict, &decide.presented_digest)?;
     let QuestionSetEvent {
         approver,
         channel,

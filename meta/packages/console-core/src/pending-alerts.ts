@@ -185,6 +185,9 @@ export const ALERT_REFUSAL_WORDS: Readonly<Record<AlertRefusalKind, string>> = {
   subject_changed: "This alert changed after you opened it, so nothing was sent. Read it again, then acknowledge it.",
   not_eligible: "You are not one of the people who can acknowledge this alert, so nothing was sent. Ask an administrator if you should be.",
   not_taken: "The gateway did not take this acknowledgement, so nothing was sent. Try again; if it happens again, tell an administrator.",
+  // An acknowledgement holds nothing a person fills in: a field the
+  // gateway names in one is not theirs to correct.
+  field_invalid: "The gateway did not accept this acknowledgement, so nothing was sent. Try again; if it happens again, tell an administrator.",
   not_accepted: "The gateway did not accept this acknowledgement, so nothing was sent. Try again; if it happens again, tell an administrator.",
   approver_unauthenticated: "Only a signed-in person can acknowledge an alert, so nothing was sent. Sign in as yourself, then acknowledge it again.",
   access_denied: "You no longer have permission to acknowledge alerts here, so nothing was sent. Ask an administrator for the permission to decide, then acknowledge it again.",

@@ -63,8 +63,12 @@ export interface QuestionSetDismissParams {
  * - `subject_changed`, `not_eligible`: the decision's typed refusal; the
  *   set stays listed.
  * - `not_taken`: any other typed refusal of the decision.
- * - `not_accepted`: invalid params without the typed refusal, for a set
- *   the gateway still lists.
+ * - `field_invalid`: the gateway's typed refusal of a reply that is at
+ *   fault in one field, which it names with the rule the field breaks. The
+ *   set is still open as it was, and takes the corrected reply.
+ * - `not_accepted`: invalid params without a typed refusal, or with one
+ *   whose field or rule this console does not know by name, for a set the
+ *   gateway still lists.
  * - `approver_unauthenticated`, `access_denied`: the person (not signed in
  *   as a person; lost the permission to decide).
  * - `caller_changed`, `caller_not_current`: the request's caller.
@@ -72,8 +76,18 @@ export interface QuestionSetDismissParams {
  *   console did not know whom it sends for and sent nothing, a sign-in
  *   page answered instead of the gateway, or the login had ended). */
 export type QuestionSetRefusalKind =
-  | "not_open" | "expired" | "subject_changed" | "not_eligible" | "not_taken" | "not_accepted"
+  | "not_open" | "expired" | "subject_changed" | "not_eligible" | "not_taken" | "field_invalid" | "not_accepted"
   | "approver_unauthenticated" | "access_denied" | "caller_changed" | "caller_not_current" | "not_sent";
+/** The field of a reply the gateway named as the one at fault: the answer
+ * to one question, or another field of the request by its name. */
+export type QuestionSetRefusedField =
+  | { name: "answer"; questionId: string }
+  | { name: "answers" | "decision" | "presented_digest" | "approver_id" | "reason" };
+/** The rule a named field breaks, as the gateway writes it. */
+export type QuestionSetFieldReason =
+  | "required" | "malformed" | "not_accepted" | "no_answers"
+  | "unknown_question" | "repeated_question" | "unanswered_given" | "unknown_choice"
+  | "free_text_not_allowed" | "empty_free_text" | "free_text_too_long";
 /** A decision the gateway refused: nothing was sent to the agent. */
 export interface QuestionSetRefusal {
   kind: QuestionSetRefusalKind;
@@ -84,6 +98,10 @@ export interface QuestionSetRefusal {
    * this console does not know by name (the gateway's message for one
    * carries the decision's id). */
   detail?: string;
+  /** For `field_invalid`, and only for it: the field the gateway named. */
+  field?: QuestionSetRefusedField;
+  /** For `field_invalid`, and only for it: the rule the field breaks. */
+  reason?: QuestionSetFieldReason;
 }
 export interface QuestionSetDecisionState {
   /** Unavailable means a typed capability refusal before dispatch; refused a
@@ -351,6 +369,7 @@ export const QUESTION_SET_REFUSAL_WORDS: Readonly<Record<QuestionSetRefusalKind,
   subject_changed: "These questions changed after you opened them, so nothing was sent. Read them again, then answer.",
   not_eligible: "You are not one of the people who can answer this question, so nothing was sent. Ask an administrator if you should be.",
   not_taken: "The gateway did not take this reply, so nothing was sent. Try again; if it happens again, tell an administrator.",
+  field_invalid: "Part of this reply was not accepted, so nothing was sent. Correct it, then send again.",
   not_accepted: "The gateway did not accept this reply, so nothing was sent. Check it, then send again.",
   approver_unauthenticated: "Only a signed-in person can answer, so nothing was sent. Sign in as yourself, then send again.",
   access_denied: "You no longer have permission to answer questions here, so nothing was sent. Ask an administrator for the permission to decide, then send again.",
@@ -358,9 +377,28 @@ export const QUESTION_SET_REFUSAL_WORDS: Readonly<Record<QuestionSetRefusalKind,
   caller_not_current: "Your sign-in ended before the reply was sent, so nothing was changed. Sign in again, then send again.",
   not_sent: "This reply was not accepted. Nothing was changed. Sign in again if you are asked to, then send again.",
 };
+/** What a card says at the question whose answer the gateway named, by the
+ * rule the answer breaks. An answer refused by a rule that is not listed
+ * here reads as `QUESTION_ANSWER_REFUSED`. */
+export const QUESTION_ANSWER_REFUSAL_WORDS: Readonly<Partial<Record<QuestionSetFieldReason, string>>> = {
+  unknown_choice: "This choice is not one of the question's choices. Pick one of them, then send again.",
+  free_text_not_allowed: "This question takes no written reply. Pick one of its choices, then send again.",
+  empty_free_text: "The written reply is empty. Write a reply or pick a choice, then send again.",
+  free_text_too_long: `The written reply is too long: it may hold at most ${FREE_TEXT_MAX_BYTES} bytes. Shorten it, then send again.`,
+  repeated_question: "This question was answered twice in one reply. Answer it once, then send again.",
+  unanswered_given: "This question was sent as unanswered. Answer it or clear it, then send again.",
+};
+export const QUESTION_ANSWER_REFUSED = "This answer was not accepted. Change it, then send again.";
 /** The typed refusals of the decision itself that this console reads by
  * name; every other one reads as `not_taken`. */
 const DECISION_REFUSALS: ReadonlySet<string> = new Set(["not_open", "expired", "subject_changed", "not_eligible"]);
+/** The fields of a decide request, other than one question's answer, and
+ * the rules a field breaks, that this console reads by name. */
+const REFUSED_FIELDS: ReadonlySet<string> = new Set(["answers", "decision", "presented_digest", "approver_id", "reason"]);
+const FIELD_REASONS: ReadonlySet<string> = new Set([
+  "required", "malformed", "not_accepted", "no_answers", "unknown_question", "repeated_question", "unanswered_given",
+  "unknown_choice", "free_text_not_allowed", "empty_free_text", "free_text_too_long",
+]);
 /** A refusal kind as the gateway writes one: a short word. Anything else
  * is not shown. */
 const KIND_WORD = /^[a-z][a-z_]{0,63}$/;
@@ -376,10 +414,27 @@ const isDenied = (error: unknown) => {
   const { code, kind } = rpcFailure(error);
   return (error as RpcFailure | null)?.httpStatus === 403 || code === -32030 || kind === "access_denied";
 };
+/** The field a `decision_field_invalid` refusal names, when this console
+ * knows it by name: one question's answer with the question's id, or
+ * another field of the request. Anything else is no field, and the refusal
+ * that carries it is not read as one of a field. */
+function refusedField(value: unknown): QuestionSetRefusedField | undefined {
+  const raw = record(value);
+  const name = raw?.name;
+  if (name === "answer") {
+    const questionId = text(raw?.question_id);
+    return questionId ? { name, questionId } : undefined;
+  }
+  return typeof name === "string" && REFUSED_FIELDS.has(name) ? { name } as QuestionSetRefusedField : undefined;
+}
 /** A refusal the gateway states (nothing was decided), or null when the
  * outcome is uncertain. A decide the set itself refuses carries
  * `data.kind = "decision_refused"` and the refusal as an object tagged by
- * `kind` (`data.decision_refusal.kind`). */
+ * `kind` (`data.decision_refusal.kind`). A reply at fault in one field
+ * carries `data.kind = "decision_field_invalid"` with the field
+ * (`data.field`, tagged by `name`) and the rule it breaks (`data.reason`);
+ * with a field or a rule this console does not know it reads as
+ * `not_accepted`, the gateway's sentence kept. */
 export function questionSetRefusal(error: unknown): QuestionSetRefusal | null {
   const { code, kind, message, data } = rpcFailure(error);
   const refusal = (name: QuestionSetRefusalKind, detail?: string): QuestionSetRefusal => (
@@ -391,6 +446,15 @@ export function questionSetRefusal(error: unknown): QuestionSetRefusal | null {
     // A refusal this console does not know by name: its kind is all that
     // is kept. The gateway's message for it names the decision by its id.
     return refusal("not_taken", typeof token === "string" && KIND_WORD.test(token) ? `The gateway's refusal: ${token}` : undefined);
+  }
+  // A reply at fault in one field, which the gateway names: the set is
+  // still open as it was. A field or a rule this console does not know by
+  // name (one a later gateway writes) is never read as another: such a
+  // refusal reads below as the plain one it was before fields were named.
+  if (kind === "decision_field_invalid") {
+    const field = refusedField(data?.field);
+    const reason = typeof data?.reason === "string" && FIELD_REASONS.has(data.reason) ? data.reason as QuestionSetFieldReason : undefined;
+    if (field && reason) return { ...refusal("field_invalid", message), field, reason };
   }
   // The request never reached the gateway's decide: the console sent
   // nothing (it did not know whom it sends for), a sign-in page answered in
@@ -407,6 +471,21 @@ export function questionSetRefusal(error: unknown): QuestionSetRefusal | null {
   // or an id that is not pending. The next read tells them apart.
   if (code === -32602) return refusal("not_accepted", message);
   return null;
+}
+/** The question of `set` whose answer a refusal names, and what a card
+ * says at it. Null for a refusal that names no answer, and for the answer
+ * to a question the set does not show: nothing is marked then. */
+export function questionSetRefusedAnswer(set: QuestionSet, refusal: QuestionSetRefusal | undefined): { questionId: string; words: string } | null {
+  if (refusal?.kind !== "field_invalid" || refusal.field?.name !== "answer") return null;
+  const questionId = refusal.field.questionId;
+  if (!set.questions.some((question) => question.id === questionId)) return null;
+  return { questionId, words: (refusal.reason && QUESTION_ANSWER_REFUSAL_WORDS[refusal.reason]) || QUESTION_ANSWER_REFUSED };
+}
+/** Whether two answers to one question are the same answer. */
+export function sameQuestionAnswer(left: QuestionAnswer | undefined, right: QuestionAnswer | undefined): boolean {
+  if (!left || !right) return left === right;
+  if (left.kind === "choice") return right.kind === "choice" && left.choiceId === right.choiceId;
+  return right.kind === "free_text" && left.text.trim() === right.text.trim();
 }
 function unavailableCapability(error: unknown): { method: string; availableMethods: readonly string[] } | null {
   const failure = error as { kind?: unknown; method?: unknown; availableMethods?: unknown } | null;

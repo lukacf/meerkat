@@ -2733,6 +2733,155 @@ async fn an_alert_that_is_not_open_names_no_field() {
     );
 }
 
+/// The typed data of a refusal that names a field is the kind, the field
+/// tagged by its name and the rule's token, and nothing else; its JSON-RPC
+/// error is invalid params with the route's sentence.
+#[test]
+fn the_data_of_a_field_refusal_names_the_field_and_the_rule() {
+    use crate::ask_user::decide_field::{DecideField, DecideFieldInvalid};
+    use meerkat_core::ask_user::AskUserInvalid;
+    let unknown_choice = AskUserInvalid::UnknownChoice {
+        question_id: "region".to_owned(),
+        choice_id: "mars".to_owned(),
+    };
+    let invalid = DecideFieldInvalid::of_answers(&unknown_choice).expect("an answer's rule");
+    assert_eq!(
+        invalid.data(),
+        field_invalid(answer_field("region"), "unknown_choice")
+    );
+    assert_eq!(invalid.sentence(), unknown_choice.to_string());
+    let error = invalid.rpc_error("the route's sentence");
+    assert_eq!(error.code, -32602);
+    assert_eq!(error.message, "the route's sentence");
+    assert_eq!(error.data, Some(invalid.data()));
+    for (field, name) in [
+        (DecideField::Decision, "decision"),
+        (DecideField::PresentedDigest, "presented_digest"),
+        (DecideField::Answers, "answers"),
+        (DecideField::ApproverId, "approver_id"),
+        (DecideField::Reason, "reason"),
+    ] {
+        assert_eq!(
+            serde_json::to_value(field).expect("a field"),
+            request_field(name)
+        );
+    }
+}
+
+/// Every rule of a person's answers names its field. A rule of a question
+/// set or of a timeout names none: it is no field of an answer, and it is
+/// never given one.
+#[test]
+fn only_a_rule_of_the_answers_names_a_field() {
+    use crate::ask_user::decide_field::DecideFieldInvalid;
+    use meerkat_core::ask_user::AskUserInvalid;
+    let question = || "q1".to_owned();
+    let of_answers = [
+        (
+            AskUserInvalid::NoAnswers,
+            field_invalid(request_field("answers"), "no_answers"),
+        ),
+        (
+            AskUserInvalid::UnknownQuestion {
+                question_id: question(),
+            },
+            field_invalid(answer_field("q1"), "unknown_question"),
+        ),
+        (
+            AskUserInvalid::RepeatedQuestion {
+                question_id: question(),
+            },
+            field_invalid(answer_field("q1"), "repeated_question"),
+        ),
+        (
+            AskUserInvalid::UnansweredGiven {
+                question_id: question(),
+            },
+            field_invalid(answer_field("q1"), "unanswered_given"),
+        ),
+        (
+            AskUserInvalid::UnknownChoice {
+                question_id: question(),
+                choice_id: "z".to_owned(),
+            },
+            field_invalid(answer_field("q1"), "unknown_choice"),
+        ),
+        (
+            AskUserInvalid::FreeTextNotAllowed {
+                question_id: question(),
+            },
+            field_invalid(answer_field("q1"), "free_text_not_allowed"),
+        ),
+        (
+            AskUserInvalid::EmptyFreeText {
+                question_id: question(),
+            },
+            field_invalid(answer_field("q1"), "empty_free_text"),
+        ),
+        (
+            AskUserInvalid::FreeTextTooLong {
+                question_id: question(),
+                bytes: 281,
+            },
+            field_invalid(answer_field("q1"), "free_text_too_long"),
+        ),
+    ];
+    for (error, data) in of_answers {
+        let invalid = DecideFieldInvalid::of_answers(&error)
+            .unwrap_or_else(|| panic!("{error} names a field"));
+        assert_eq!(invalid.data(), data, "{error}");
+        assert_eq!(invalid.sentence(), error.to_string());
+    }
+    for error in [
+        AskUserInvalid::QuestionCount { count: 0 },
+        AskUserInvalid::TimeoutOutOfRange { seconds: 1 },
+        AskUserInvalid::EmptyPrompt {
+            question_id: question(),
+        },
+    ] {
+        assert_eq!(DecideFieldInvalid::of_answers(&error), None, "{error}");
+    }
+}
+
+/// The presented digest of a decide is read, or named: `required` where
+/// the request carries none, `malformed` where it carries a value that is
+/// no digest, with the sentence each had before.
+#[test]
+fn the_presented_digest_is_read_or_named() {
+    use crate::ask_user::decide_field::presented_digest;
+    let digest = Sha256Digest::of(b"shown").to_string();
+    assert_eq!(
+        presented_digest(&json!({ "presented_digest": digest }), "alert")
+            .map(|read| read.to_string()),
+        Ok(digest)
+    );
+    let required = "presented_digest required: the subject_digest of the alert as it was shown";
+    for (params, reason) in [
+        (json!({}), "required"),
+        (json!({ "presented_digest": null }), "required"),
+        (json!({ "presented_digest": 7 }), "malformed"),
+    ] {
+        let invalid = presented_digest(&params, "alert").expect_err("no digest");
+        assert_eq!(
+            invalid.data(),
+            field_invalid(request_field("presented_digest"), reason),
+            "{params}"
+        );
+        assert_eq!(invalid.sentence(), required, "{params}");
+    }
+    let none =
+        presented_digest(&json!({ "presented_digest": "abc" }), "alert").expect_err("no digest");
+    assert_eq!(
+        none.data(),
+        field_invalid(request_field("presented_digest"), "malformed")
+    );
+    assert!(
+        none.sentence().starts_with("invalid presented_digest: "),
+        "{}",
+        none.sentence()
+    );
+}
+
 /// `meta/gating/questions`: the wire object of each open set, exact, the
 /// soonest deadline first; the stdio read lists every set.
 #[tokio::test]

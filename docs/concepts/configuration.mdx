@@ -741,6 +741,12 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
   [native governed embedding](/rust/native-authorization)), and the absolute
   working directory of the command hooks and MCP stdio servers it confines.
 
+On macOS, unrestricted networking also permits the system DNS resolver,
+system CA files and the native trust evaluation service used to verify TLS
+certificates. These compatibility allowances are absent with denied
+networking. They do not grant the keychain service, other Unix sockets or
+additional writable paths; filesystem exclusions still apply.
+
 Confinement applies to launched processes only. The file tools (`apply_patch`,
 `view_image`, `blob_save_file`, `blob_load_file`) run inside the host and are
 not confined, so a `custom` requirement for `shell` whose `write` list leaves

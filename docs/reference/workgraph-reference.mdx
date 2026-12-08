@@ -3204,7 +3204,7 @@ given outside its place in the order above is the caller's fault
 ### What an agent is told about work orders
 
 An agent whose tools include the order tools is told how to use them by the
-product itself. The text is the builtin skill `work-orders` (about 590
+product itself. The text is the builtin skill `work-orders` (about 600
 tokens), and it is versioned: `WORK_ORDER_GUIDANCE_VERSIONS` in
 `meerkat-workgraph` holds each version with the digest of its text. No host,
 mob definition or caller passes it. The factory gives it automatically only
@@ -3213,6 +3213,14 @@ get, pending, accept, decline, close and list for orders, plus
 `workgraph_add_evidence` for the item. Keeping `workgraph_order_offer` alone
 is not enough. A host callback with the same name as a missing native tool
 does not substitute for it.
+
+The text bounds the two reads an agent could repeat. An offerer reads its
+order again when it is told of it or asked about it. An acceptor reads the
+offers made to it (`workgraph_order_pending`) once when its turn begins and
+when a party tells it of an order. Neither read is made in a loop: an offer
+and a closure wake nobody, and the text tells each party to tell the other
+in a message. A host whose own instructions name these tools should keep to
+the same occasions.
 
 - **A new session** reads the text in its first prompt, as a preloaded skill,
   and its build records `work-orders` among the session's active skills. A

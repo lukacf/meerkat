@@ -696,6 +696,35 @@ def main():
         },
         modules=with_area,
     )
+    # A name inside the braces of a `use`, or on a later line of one, is no
+    # bare name: it continues the path before it, so it names the module
+    # that path leads to, whatever the file declares itself. Read as the
+    # file's own, a part build without that module would not compile.
+    calls_outer = f"#[cfg(test)]\npub fn peek() {{\n    outer_probe();\n}}\n\n#[cfg(test)]\nmod tests {{\n{probe}}}\n"
+    for form, use, line in (
+        ("on one line", "use super::{tests::probe as outer_probe};", 2),
+        ("over several lines", "use super::{\n    tests::probe as outer_probe,\n};", 3),
+        ("from the crate root", "use crate::area::{tests::probe as outer_probe};", 2),
+        ("without braces, on the line after the path begins", "use super::\n    tests::probe as outer_probe;", 3),
+    ):
+        refused(
+            f"a name that continues the path of a use, {form}, names the module the path leads to",
+            area,
+            f"area.rs:tests (part 2) is named at area/inner.rs:{line}, outside every test module: it must stay ungated",
+            extra={"area.rs": gated_area, "area/tests.rs": "pub fn probe() {}\n\n" + TESTS, "area/inner.rs": f"#[cfg(test)]\n{use}\n\n{calls_outer}"},
+            modules=with_area,
+        )
+    accepted(
+        "a use that begins with the bare name, in a file that declares its own module of that name, names that one",
+        area,
+        says=["part 2: 2 modules, 6 lines, 2 tests"],
+        extra={
+            "area.rs": gated_area,
+            "area/tests.rs": TESTS,
+            "area/inner.rs": f"#[cfg(test)]\nuse tests::probe as own_probe;\n\n#[cfg(test)]\npub fn peek() {{\n    own_probe();\n}}\n\n#[cfg(test)]\nmod tests {{\n{probe}}}\n",
+        },
+        modules=with_area,
+    )
 
     # apply: the missing lines in order, after what the tool does not judge;
     # a file a build of the package reads leaves the list.

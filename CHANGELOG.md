@@ -61,6 +61,12 @@ them.
   reference store behind a handle whose acquire stops before the store
   decides it, or between its grant and the handle's answer.
 
+- `meerkat-core`: the documentation of `HostStore::acquire_fence` and the
+  host store reference say that a store whose acquire takes several store
+  calls may keep the progress of an unfinished acquire in its handle and go
+  on with it in the handle's next `acquire_fence` call, and under which
+  conditions. No obligation changes.
+
 ### Fixed
 
 - Replaying the same `RecoverRosterMemberRetiring` signal now leaves the

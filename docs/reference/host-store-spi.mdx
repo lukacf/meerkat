@@ -488,6 +488,14 @@ timeout. Core copes with one that does (see
 [Core's Writer Rules](#core%E2%80%99s-writer-rules)) by waiting out its lease, but a
 takeover it grants after Core's next successful acquire stops the realm.
 
+A store whose acquire takes several store calls may keep the progress of an
+unfinished acquire in its handle and go on with it in the handle's next
+`acquire_fence` call. Nothing of it advances between calls, the call that
+answers the grant is the one that wrote it (so its lease, `superseded_lease`
+and any `Held` answer are read in that call), an error answer means the
+acquire holds no token, and each call applies its own mode to what the store
+shows then.
+
 ### Core's Writer Rules
 
 The store relies on Core keeping these rules:

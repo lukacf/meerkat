@@ -995,6 +995,15 @@ pub trait HostStore: Send + Sync {
     /// [`AcquireMode::Exclusive`], a live holder makes it answer
     /// [`HostStoreError::Held`]; with [`AcquireMode::Takeover`], the grant
     /// carries what remained of that holder's recorded lease.
+    ///
+    /// A store whose acquire takes several store calls may keep the progress
+    /// of an unfinished acquire in its handle and go on with it in the
+    /// handle's next `acquire_fence` call. Nothing of it advances between
+    /// calls, the call that answers the grant is the one that wrote it (so
+    /// its lease, [`FenceGrant::superseded_lease`] and any
+    /// [`HostStoreError::Held`] answer are read in that call), an error
+    /// answer means the acquire holds no token, and each call applies its
+    /// own mode to what the store shows then.
     async fn acquire_fence(&self, mode: AcquireMode) -> Result<FenceGrant, HostStoreError>;
 
     /// Confirm that no token higher than `token` exists, and record a new

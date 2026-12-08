@@ -824,6 +824,7 @@ test_suite(
         "//crates/meerkat-mcp:account_selection_test",
         "//crates/meerkat-mcp:m6_composition_test",
         "//crates/meerkat-mcp:m6_staged_boundary_test",
+        "//crates/meerkat-mcp:macos_confined_node_test",
         "//crates/meerkat-mcp:meerkat_mcp_unit_test",
         "//crates/meerkat-mcp:session_expiry_replay_test",
         "//crates/meerkat-memory:meerkat_memory_unit_test",

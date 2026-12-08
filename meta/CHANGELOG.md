@@ -9,6 +9,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Python and TypeScript SDKs: token usage is typed on the two completion
+  events. `usage` on `run_completed` is the session's total to date, not
+  this run's share, and `usage` on `turn_completed` is one model call's
+  counters. A host reads both from the agent stream and the mob stream
+  (`subscribe_agent` and `subscribe_mob`, `subscribeAgent` and
+  `subscribeMob`) without the raw event; until now the typed events
+  dropped the member. Both SDKs export `TurnUsage`, `CumulativeUsage` and
+  `ProviderTokenAccounting`.
+  - The two values have a type each, named as on the wire.
+    `TurnCompleted.usage` is a `TurnUsage`: that call's counters and, in
+    `accounting`, the provider, the model and the input presented to the
+    model. A run that calls tools has one `turn_completed` for every model
+    call. `RunCompleted.usage` is a `CumulativeUsage`: the same counters
+    for the session, and no `accounting`.
+  - A session's first run: the total equals the run. Later runs: the total
+    also holds the session's earlier runs, and a member's runs share its
+    session. Take the latest value and never add two. The SDKs do not
+    make a run's share for you, because the runtime publishes none: add
+    `accounting.presented_tokens` and `output_tokens` over the run's turn
+    events. The SDK pages have a worked example.
+  - Missing is not zero. A turn whose provider reported no usage has no
+    `usage` (`None` in Python, absent in TypeScript), and an optional
+    counter that was not reported stays unreported; a reported `0` stays
+    `0`. The gateway always sends the session's total on `run_completed`,
+    so on a session with no measured call that total reads zero: missing
+    and zero are told apart on the turn events, not on the total.
+  - The SDKs compute nothing. A supplied usage that does not fit (a counter
+    that is not a non-negative integer, a required counter missing, an
+    incomplete accounting on a call, and in TypeScript a counter above
+    `Number.MAX_SAFE_INTEGER`) is left out: the event is delivered with
+    its other fields, the stream goes on, and the SDK warns once for that
+    event (the `meerkat_meta` logger in Python, `console.warn` in
+    TypeScript). Members a newer gateway adds are ignored.
+  - Nothing changes on the wire or in the gateway. In Python `usage` is
+    the last field of `RunCompleted` and `TurnCompleted`, so positional
+    construction and positional patterns keep their meaning. See
+    [Token usage on completion events](docs/sdks/python.mdx#token-usage-on-completion-events)
+    and [Token usage payload](docs/concepts/events.mdx#token-usage-payload).
 - Host tools: the time limit of a host tool call is stated and readable.
   The gateway waits 120 seconds for the host's answer to
   `callback/call_tool`, as before. It now advertises that limit as
@@ -23,6 +61,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   [How long a tool call may take](docs/sdks/python.mdx#how-long-a-tool-call-may-take).
 
 ### Fixed
+
+- Console: `meta/capabilities` on `/console/rpc` now lists a method that
+  acts on one agent to a caller whose access rule gives its action through
+  a resource selector (`agents`, `roles`, `match_labels` or `mobs`). The
+  methods are the changes and reads of one long-term agent
+  (`meta/identity/update`, `archive`, `unarchive`, `adopt`, `remove`, `get`,
+  `tools` and `plan`) and the methods that make a member under a name the
+  request gives it (`meta/ensure_member`, `meta/spawn_helper`,
+  `meta/attach_existing_session`, `meta/fork_member` and
+  `meta/fork_helper`). They were listed to an administrator, and to any
+  other caller only by a rule with no selector, though the gateway served
+  the call of a caller whose rule selects the agent. The stock Console
+  sends a command only when its method is listed, so for such a person a
+  change of an agent the rule selects ended in the browser with nothing
+  sent; a client that called the method without reading the list was
+  served. A mob other than the default one was affected for every person
+  who is no administrator: a rule reaches such a mob only by listing it in
+  `mobs`, which is a selector, so the list followed only what a rule with
+  no selector gave that person in the default mob. Such a method is now
+  listed to a caller an allow rule gives its action, whatever the rule
+  selects, and `meta/identity/plan` also to a caller who is listed a create
+  or a change it could plan. A caller a `deny` rule with no selector takes
+  the action from is not listed the method, since that rule refuses the
+  action on every agent; a `deny` rule with a selector is not read for the
+  list, so a caller it refuses on every agent an allow selects is listed
+  the method and refused at the call. Every call is judged on the agent it
+  names, as before, and no method is taken from a list. A Console whose
+  access rules are not enforced, or that has no access configuration,
+  lists what it listed. `meta/identity/list`, `directory`, `operation` and
+  `withdraw` name no agent and are still listed only to a caller who views
+  agents by a rule with no selector; the stock Console's edit form and its
+  read of a change that waits for a decision use them.
 
 - Host tools: a host tool call that outlasts its time limit is no longer cut
   silently. Until now the gateway ended a call of a session builder's tool

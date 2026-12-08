@@ -508,6 +508,21 @@ rust-cache holds only the
 registry, because per-lane target caches exceeded the repository's 10 GB
 cache limit in one pull request:
 
+The separate `macos-confinement-check.yml` workflow runs actual Seatbelt
+acceptance on `macos-15`, on pull requests affecting its sandbox, MCP, Core
+or build inputs, nightly at 04:23 UTC, and on manual dispatch. Its two jobs
+run `make test-macos-confinement` with `MACOS_CONFINEMENT_SUITE=sandbox` or
+`node` (the local default runs both). The sandbox job runs the native process,
+compiled-policy and bootstrap suites, then three explicit DNS and TLS cases:
+permitted name lookup and denied networking, system certificate verification,
+and refusal of a local untrusted certificate after a successful explicit-CA
+control. The Node job initializes a real confined MCP server, enumerates and
+calls its tool, and checks that permitted file operations work while outside
+reads and writes fail. Both jobs lint their macOS test code and retain logs.
+Missing tools, failed host prerequisites, empty selections and failed launches
+fail the job; these ignored tests are not covered by a Linux test pass. This
+workflow reports separately from `ci.yml` and the release attestation.
+
 What runs where (`pull_request` is budgeted; `push: main` is not; a push to a
 `release/**` integration branch runs the same push-only lanes as `main`, so
 reverse-dependency suites run on every release merge, but only `main` writes
@@ -1025,8 +1040,9 @@ that a build that outgrows a hosted runner pages or fails with its log and
 does not take the runner with it, and prints a memory reading into the
 step's log every 60 seconds and once more when the build has ended
 (`scripts/sample-build-memory`). Where the swap cannot be topped up it sets
-no limit either and says so in a warning: the limit takes 2 GiB of the
-runner's memory from the build, and only the swap makes up for it.
+no limit either and says so in a warning and in the step summary, with the
+reason: the limit takes 2 GiB of the runner's memory from the build, and
+only the swap makes up for it.
 `scripts/test_run_memory_limited.py` holds the script's contract and runs
 with the release doctor's contract test on every pull request.
 

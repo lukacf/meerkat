@@ -65,7 +65,8 @@ pub trait ArtifactStoreFactory: Send + Sync {
 /// reference store it is another handle on one shared instance. A process
 /// that stopped also acquires the fence again on its own handle, as Core's
 /// writer does after a failed renew, and must then load and list what other
-/// handles committed meanwhile.
+/// handles committed meanwhile. One row drops such an acquire part way, as
+/// Core drops one at its timeout, and acquires again on the same handle.
 ///
 /// The realm starts empty: no scopes and no fence token acquired.
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]

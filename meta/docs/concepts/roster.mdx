@@ -220,11 +220,17 @@ the roster and on every send:
   nothing is dropped, but the member answers in order.
 - Autonomous inbox delivery carries no user-channel work boundary, so meerkat
   refuses injected context and completion-bearing sends on that path. Meta
-  therefore skips ambient per-turn agent-memory recall for `autonomous_host`
-  members with the typed reason `runtime_mode_autonomous_host` (the turn still
-  runs, without memory). Ambient per-turn memory requires
-  `runtime_mode = "turn_driven"` until meerkat's carrier change lands; the
-  Unreleased entry in the repository `CHANGELOG.md` records this.
+  therefore skips ambient per-turn agent-memory recall for generic SDK/work
+  delivery to `autonomous_host` members with the typed reason
+  `runtime_mode_autonomous_host` (the turn still runs, without memory); use
+  `runtime_mode = "turn_driven"` when those turns need it. Non-steer local
+  canonical console-human input follows a separate preparation path and can
+  carry configured typed injected context for `autonomous_host` too. This
+  exception does not cover arbitrary external bindings, and steer input
+  bypasses injection in either mode (see
+  [Agent memory injection](/reference/configuration#agent-memory-injection)).
+  Meta's changelog records the skip under 0.8.31, in the entry
+  "Autonomous-host members no longer lose the whole turn to memory injection".
 - `turn_driven` members run exactly one turn per delivered input and sit idle
   between inputs. It is the mode meerkat's tracked, completion-bearing turn
   carriers support; on `autonomous_host` those are refused with `tracked turn

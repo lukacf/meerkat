@@ -1191,6 +1191,14 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
     );
     assert!(gate.get("continue-on-error").is_none());
     assert!(job.get("continue-on-error").is_none());
+    assert!(
+        gate["steps"][0].get("if").is_none(),
+        "the aggregate gate step must always evaluate group results"
+    );
+    assert!(
+        gate["steps"][0].get("continue-on-error").is_none(),
+        "a failed aggregate gate step must fail its job"
+    );
     let env = job["env"].as_object().expect("companion environment");
     for (name, value) in [
         ("TLC_RUN_CAP_SECS", "3300"),
@@ -1218,6 +1226,14 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
         .iter()
         .find(|step| step["run"].as_str() == Some("make machine-verify-exclusivity"))
         .expect("the real TLC step");
+    assert!(
+        run_step.get("if").is_none(),
+        "the group TLC step must run for every matrix row"
+    );
+    assert!(
+        run_step.get("continue-on-error").is_none(),
+        "a failed group TLC step must fail its job"
+    );
     assert_eq!(
         run_step["env"]["JAVA_TOOL_OPTIONS"].as_str(),
         Some("${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}"),

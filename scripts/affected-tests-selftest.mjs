@@ -910,6 +910,15 @@ check("end to end: an emitter change runs both isolated no-op fixture modes", ()
   }
 });
 
+check("end to end: an exclusivity fixture-only edit keeps both isolated no-op modes", () => {
+  const out = cli("--", "tests/fixtures/machine-dsl-tests/tests/transition_exclusivity.rs");
+  assert.equal(out.status, 0, out.stderr);
+  assert.ok(runsWithFeatures(out.stdout, "machine-dsl-tests", "transition_exclusivity", ["transition-exclusivity-checks"]), out.stdout.join("\n"));
+  for (const mode of ["feature-off", "debug-assertions-off"]) {
+    assert.ok(out.stdout.includes(`bash scripts/check-transition-exclusivity-mode ${mode}`), out.stdout.join("\n"));
+  }
+});
+
 check("end to end: a machine DSL change regenerates and runs the machine's TLC", () => {
   const dsl = readdirSync(resolve(repo, DSL_DIR)).filter((file) => file.endsWith(".rs")).map((file) => `${DSL_DIR}${file}`);
   const path = dsl.find((candidate) => {

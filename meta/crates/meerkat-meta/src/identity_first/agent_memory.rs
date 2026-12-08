@@ -3723,6 +3723,727 @@ mod tests {
         Ok(())
     }
 
+    /// Whole-word matching of the contextual recall, row by row.
+    ///
+    /// Each row goes through the two functions production calls: the
+    /// selection that both store recalls end in ([`select_recall_records`])
+    /// and the reading of a text's terms that the per-turn injection makes of
+    /// a turn ([`terms_from_value`]). A row's text is the body of the only
+    /// record, and nothing else of that record can match. A whole-word hit in
+    /// a body scores the selection's minimum and a query that is only a part
+    /// of a word scores under it, so the record is selected exactly when the
+    /// query is a whole word of the text.
+    ///
+    /// Every row is printed (`WORD-MATCH ...`), so a run with `--no-capture`
+    /// shows what each row came to, not only the rows that differ.
+    mod word_matching {
+        use super::*;
+
+        /// One query against one text.
+        struct Row {
+            label: &'static str,
+            query: &'static str,
+            text: &'static str,
+            /// Whether the query is a whole word of the text.
+            whole_word: bool,
+            /// The one term the query reads as; empty when it reads as none.
+            term: &'static str,
+        }
+
+        const fn row(
+            label: &'static str,
+            query: &'static str,
+            text: &'static str,
+            whole_word: bool,
+            term: &'static str,
+        ) -> Row {
+            Row {
+                label,
+                query,
+                text,
+                whole_word,
+                term,
+            }
+        }
+
+        /// One query against a record that holds the word in its title or in
+        /// a tag, with a body that holds nothing of the query.
+        struct FieldRow {
+            label: &'static str,
+            query: &'static str,
+            title: &'static str,
+            tags: &'static [&'static str],
+            selected: bool,
+        }
+
+        /// A text and the terms it reads as.
+        type TextTerms = (&'static str, &'static [&'static str]);
+
+        /// What matching does today for words of ASCII letters. These rows
+        /// hold before and after words with other letters are matched.
+        const ASCII_ROWS: &[Row] = &[
+            row(
+                "word in a sentence",
+                "passport",
+                "The passport is in the blue travel folder.",
+                true,
+                "passport",
+            ),
+            row(
+                "upper-case query",
+                "PASSPORT",
+                "The passport is in the blue travel folder.",
+                true,
+                "passport",
+            ),
+            row(
+                "upper-case text",
+                "passport",
+                "PASSPORT IS HERE",
+                true,
+                "passport",
+            ),
+            row(
+                "word next to punctuation",
+                "passport",
+                "Where is it? (passport), he said.",
+                true,
+                "passport",
+            ),
+            row(
+                "word at the start of the text",
+                "passport",
+                "passport first",
+                true,
+                "passport",
+            ),
+            row(
+                "word at the end of the text",
+                "passport",
+                "last is the passport",
+                true,
+                "passport",
+            ),
+            row(
+                "word is the whole text",
+                "passport",
+                "passport",
+                true,
+                "passport",
+            ),
+            row(
+                "word between typographic quotes and a dash",
+                "passport",
+                "He said \u{201d}passport\u{201d} \u{2013} twice",
+                true,
+                "passport",
+            ),
+            row(
+                "words joined by a no-break space",
+                "passport",
+                "the passport\u{a0}office",
+                true,
+                "passport",
+            ),
+            row(
+                "query is the start of a longer word",
+                "pass",
+                "The passport is here",
+                false,
+                "pass",
+            ),
+            row(
+                "query of six letters is the start of a longer word",
+                "passpo",
+                "The passport is here",
+                false,
+                "passpo",
+            ),
+            row(
+                "query is the end of a longer word",
+                "sport",
+                "The passport is here",
+                false,
+                "sport",
+            ),
+            row(
+                "a word of the text is a part of the query",
+                "passports",
+                "The passport is here",
+                false,
+                "passports",
+            ),
+            row(
+                "a part of a hyphenated word",
+                "follow",
+                "A follow-up is due",
+                false,
+                "follow",
+            ),
+            row(
+                "a hyphenated word as a whole",
+                "follow-up",
+                "A follow-up is due",
+                true,
+                "follow-up",
+            ),
+            row(
+                "a name with an underscore as a whole",
+                "snake_case",
+                "Use snake_case here",
+                true,
+                "snake_case",
+            ),
+            row(
+                "a word with digits",
+                "101b",
+                "Room 101b upstairs",
+                true,
+                "101b",
+            ),
+            row(
+                "a two-letter word is no term",
+                "ox",
+                "An ox is at it",
+                false,
+                "",
+            ),
+            row("a stopword is no term", "where", "where and the", false, ""),
+        ];
+
+        const ASCII_FIELD_ROWS: &[FieldRow] = &[
+            FieldRow {
+                label: "a word of the title",
+                query: "travel",
+                title: "Travel plan",
+                tags: &[],
+                selected: true,
+            },
+            FieldRow {
+                label: "a tag",
+                query: "travel",
+                title: "Plan",
+                tags: &["Travel"],
+                selected: true,
+            },
+            FieldRow {
+                label: "a part of a word of the title",
+                query: "trave",
+                title: "Travel plan",
+                tags: &[],
+                selected: false,
+            },
+        ];
+
+        const ASCII_TEXTS: &[TextTerms] = &[
+            ("Where did I put my passport?", &["passport"]),
+            (
+                "I need the passport for travel",
+                &["need", "passport", "travel"],
+            ),
+            (
+                "follow-up snake_case Room 101b",
+                &["101b", "follow-up", "room", "snake_case"],
+            ),
+        ];
+
+        /// Words with a-ring, a-umlaut and o-umlaut, written precomposed.
+        const LETTER_ROWS: &[Row] = &[
+            row(
+                "a-ring and a-umlaut inside a word",
+                "blåbär",
+                "Vi plockade blåbär i skogen",
+                true,
+                "blåbär",
+            ),
+            row(
+                "o-umlaut inside a word",
+                "höst",
+                "En kall höst kom tidigt",
+                true,
+                "höst",
+            ),
+            row(
+                "upper-case query, lower-case text",
+                "BLÅBÄR",
+                "Vi plockade blåbär i skogen",
+                true,
+                "blåbär",
+            ),
+            row(
+                "lower-case query, upper-case text",
+                "höst",
+                "HÖST OCH VINTER",
+                true,
+                "höst",
+            ),
+            row(
+                "title-case query, lower-case text",
+                "Östersund",
+                "östersund ligger norrut",
+                true,
+                "östersund",
+            ),
+            row(
+                "capital A-ring opens the text",
+                "ålder",
+                "Ålder spelar ingen roll",
+                true,
+                "ålder",
+            ),
+            row(
+                "capital A-umlaut opens a word",
+                "älg",
+                "En Älg stod vid vägen",
+                true,
+                "älg",
+            ),
+            row(
+                "capital O-umlaut opens the last word",
+                "östersund",
+                "Tåget går till Östersund",
+                true,
+                "östersund",
+            ),
+            row(
+                "word before a comma",
+                "blåbär",
+                "Glöm inte: blåbär, hallon och grädde.",
+                true,
+                "blåbär",
+            ),
+            row(
+                "word in parentheses",
+                "höst",
+                "Säsong (höst) enligt planen",
+                true,
+                "höst",
+            ),
+            row(
+                "word before a full stop",
+                "höst",
+                "Det blir en lång höst.",
+                true,
+                "höst",
+            ),
+            row(
+                "word before a question mark",
+                "blåbär",
+                "Var är mina blåbär?",
+                true,
+                "blåbär",
+            ),
+            row(
+                "word between typographic quotes",
+                "höst",
+                "Hon sa \u{201d}höst\u{201d} igår",
+                true,
+                "höst",
+            ),
+            row(
+                "word at the start of the text",
+                "blåbär",
+                "Blåbär finns i frysen",
+                true,
+                "blåbär",
+            ),
+            row(
+                "word at the end of the text",
+                "blåbär",
+                "I frysen finns blåbär",
+                true,
+                "blåbär",
+            ),
+            row("word is the whole text", "höst", "höst", true, "höst"),
+            row(
+                "word that ends in o-umlaut, at the end of the text",
+                "sjö",
+                "En stuga vid en sjö",
+                true,
+                "sjö",
+            ),
+            row(
+                "word that starts with o-umlaut",
+                "ödla",
+                "En ödla på stenen",
+                true,
+                "ödla",
+            ),
+            row(
+                "an ASCII word beside such a word",
+                "passport",
+                "passport blåbär",
+                true,
+                "passport",
+            ),
+            row(
+                "query is the start of a longer word",
+                "höst",
+                "Det var en höstlig dag",
+                false,
+                "höst",
+            ),
+            row(
+                "query is the end of a longer word",
+                "bär",
+                "Vi plockade blåbär",
+                false,
+                "bär",
+            ),
+            row(
+                "query is the middle of a longer word",
+                "gås",
+                "Ett smörgåsbord",
+                false,
+                "gås",
+            ),
+            row(
+                "a word of the text is a part of the query",
+                "höstlig",
+                "En kall höst",
+                false,
+                "höstlig",
+            ),
+            row(
+                "the rest of a word after o-umlaut is no word",
+                "stlig",
+                "Det var en höstlig dag",
+                false,
+                "stlig",
+            ),
+            row(
+                "the rest of a word after a-ring is no word",
+                "sbord",
+                "Ett smörgåsbord",
+                false,
+                "sbord",
+            ),
+            row(
+                "a two-letter word is no term",
+                "år",
+                "Ett år har gått",
+                false,
+                "",
+            ),
+        ];
+
+        const LETTER_FIELD_ROWS: &[FieldRow] = &[
+            FieldRow {
+                label: "a word of the title",
+                query: "höst",
+                title: "Höst i fjällen",
+                tags: &[],
+                selected: true,
+            },
+            FieldRow {
+                label: "a tag",
+                query: "höst",
+                title: "Plan",
+                tags: &["Höst"],
+                selected: true,
+            },
+            FieldRow {
+                label: "a part of a word of the title",
+                query: "höst",
+                title: "Höstplan för fjällen",
+                tags: &[],
+                selected: false,
+            },
+        ];
+
+        const LETTER_TEXTS: &[TextTerms] = &[
+            (
+                "Höst, blåbär och smörgåsbord!",
+                &["blåbär", "höst", "och", "smörgåsbord"],
+            ),
+            ("Var är mina blåbär?", &["blåbär", "mina", "var"]),
+            ("ÅÄÖ åäö", &["åäö"]),
+        ];
+
+        /// Letters of other alphabets: the rule is the letter, not a list of
+        /// three.
+        const OTHER_ALPHABET_ROWS: &[Row] = &[
+            row(
+                "e-acute, capital in the text",
+                "café",
+                "Vi ses på Café Opera",
+                true,
+                "café",
+            ),
+            row(
+                "u-umlaut, upper-case text",
+                "müller",
+                "Herr MÜLLER ringde",
+                true,
+                "müller",
+            ),
+            row(
+                "Cyrillic, upper-case text",
+                "москва",
+                "Поезд в МОСКВА прибыл",
+                true,
+                "москва",
+            ),
+        ];
+
+        /// The same letters written as a base letter and a combining mark
+        /// (`a` + U+030A, `a` + U+0308, `o` + U+0308) against the precomposed
+        /// ones: one word however it is written.
+        const COMBINING_ROWS: &[Row] = &[
+            row(
+                "precomposed query, combining text",
+                "blåbär",
+                "Vi plockade bla\u{30a}ba\u{308}r i skogen",
+                true,
+                "blåbär",
+            ),
+            row(
+                "combining query, precomposed text",
+                "bla\u{30a}ba\u{308}r",
+                "Vi plockade blåbär i skogen",
+                true,
+                "blåbär",
+            ),
+            row(
+                "combining query, combining text",
+                "bla\u{30a}ba\u{308}r",
+                "Vi plockade bla\u{30a}ba\u{308}r i skogen",
+                true,
+                "blåbär",
+            ),
+            row(
+                "precomposed query, combining o-umlaut in the text",
+                "höst",
+                "En kall ho\u{308}st kom tidigt",
+                true,
+                "höst",
+            ),
+            row(
+                "precomposed query, upper-case combining text",
+                "blåbär",
+                "BLA\u{30a}BA\u{308}R I FRYSEN",
+                true,
+                "blåbär",
+            ),
+            row(
+                "combining query is the start of a longer word",
+                "ho\u{308}st",
+                "Det var en ho\u{308}stlig dag",
+                false,
+                "höst",
+            ),
+            row(
+                "the letters before a combining mark are no word",
+                "bla",
+                "Vi plockade bla\u{30a}ba\u{308}r",
+                false,
+                "bla",
+            ),
+        ];
+
+        const COMBINING_TEXTS: &[TextTerms] = &[
+            ("bla\u{30a}ba\u{308}r", &["blåbär"]),
+            ("HO\u{308}ST", &["höst"]),
+        ];
+
+        fn recall_request(query: &str) -> Result<AgentMemoryRecallRequest, Box<dyn Error>> {
+            Ok(AgentMemoryRecallRequest {
+                identity: identity()?,
+                realm: "default".to_string(),
+                query_text: Some(query.to_string()),
+                query_terms: Vec::new(),
+                selection: AgentMemorySelection::Contextual,
+                max_entries: 8,
+            })
+        }
+
+        fn one_record(title: &str, body: &str, tags: &[&str]) -> AgentMemoryRecord {
+            AgentMemoryRecord {
+                memory_id: "mem-row".to_string(),
+                title: title.to_string(),
+                body: body.to_string(),
+                tags: tags.iter().map(|tag| (*tag).to_string()).collect(),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            }
+        }
+
+        /// Whether the production selection selects `record` for `query`,
+        /// and the score it gave the record.
+        fn selection_of(
+            query: &str,
+            record: AgentMemoryRecord,
+        ) -> Result<(bool, usize), Box<dyn Error>> {
+            let request = recall_request(query)?;
+            let score = record_relevance_score(&record, &recall_query_terms(&request));
+            let selected = select_recall_records(vec![record], &request);
+            Ok((selected.len() == 1, score))
+        }
+
+        fn expectation(matches: bool) -> &'static str {
+            if matches {
+                "a whole-word match"
+            } else {
+                "no match"
+            }
+        }
+
+        fn observation(selected: bool) -> &'static str {
+            if selected { "selected" } else { "not selected" }
+        }
+
+        /// Print one row, and keep it when it differs.
+        fn report(differing: &mut Vec<String>, line: String, wrong: &[&str]) {
+            if wrong.is_empty() {
+                eprintln!("WORD-MATCH as expected | {line}");
+            } else {
+                let line = format!("{line} | differs in {}", wrong.join(", "));
+                eprintln!("WORD-MATCH DIFFERS | {line}");
+                differing.push(line);
+            }
+        }
+
+        /// Run `rows`, and answer the ones that differ from what they expect.
+        fn differing_rows(table: &str, rows: &[Row]) -> Result<Vec<String>, Box<dyn Error>> {
+            let mut differing = Vec::new();
+            for row in rows {
+                let query_terms = terms_from_value(row.query);
+                let text_terms = terms_from_value(row.text);
+                let (selected, score) = selection_of(row.query, one_record("Row", row.text, &[]))?;
+                let expected_terms: BTreeSet<String> = if row.term.is_empty() {
+                    BTreeSet::new()
+                } else {
+                    BTreeSet::from([row.term.to_string()])
+                };
+                let mut wrong = Vec::new();
+                if query_terms != expected_terms {
+                    wrong.push("the query's terms");
+                }
+                if !row.term.is_empty() && text_terms.contains(row.term) != row.whole_word {
+                    wrong.push("the text's terms");
+                }
+                if selected != row.whole_word {
+                    wrong.push("the selection");
+                }
+                let line = format!(
+                    "{table} | {} | query {:?} reads as {query_terms:?} | text {:?} reads as \
+                     {text_terms:?} | expected {} | {} with score {score}",
+                    row.label,
+                    row.query,
+                    row.text,
+                    expectation(row.whole_word),
+                    observation(selected),
+                );
+                report(&mut differing, line, &wrong);
+            }
+            Ok(differing)
+        }
+
+        /// Run `rows` against a title or a tag, and answer the ones that
+        /// differ.
+        fn differing_fields(table: &str, rows: &[FieldRow]) -> Result<Vec<String>, Box<dyn Error>> {
+            let mut differing = Vec::new();
+            for row in rows {
+                let (selected, score) =
+                    selection_of(row.query, one_record(row.title, "Planen", row.tags))?;
+                let line = format!(
+                    "{table} | {} | query {:?} | title {:?} | tags {:?} | expected {} | {} with \
+                     score {score}",
+                    row.label,
+                    row.query,
+                    row.title,
+                    row.tags,
+                    expectation(row.selected),
+                    observation(selected),
+                );
+                let wrong: &[&str] = if selected == row.selected {
+                    &[]
+                } else {
+                    &["the selection"]
+                };
+                report(&mut differing, line, wrong);
+            }
+            Ok(differing)
+        }
+
+        /// Read the terms of each text, and answer the texts whose terms
+        /// differ.
+        fn differing_texts(table: &str, texts: &[TextTerms]) -> Vec<String> {
+            let mut differing = Vec::new();
+            for (text, expected) in texts {
+                let terms = terms_from_value(text);
+                let expected: BTreeSet<String> =
+                    expected.iter().map(|term| (*term).to_string()).collect();
+                let line = format!(
+                    "{table} | the terms of a text | text {text:?} reads as {terms:?} | expected \
+                     {expected:?}"
+                );
+                let wrong: &[&str] = if terms == expected {
+                    &[]
+                } else {
+                    &["the text's terms"]
+                };
+                report(&mut differing, line, wrong);
+            }
+            differing
+        }
+
+        fn assert_none_differ(checked: usize, differing: &[String]) {
+            assert!(
+                differing.is_empty(),
+                "{} of {checked} rows differ:\n{}",
+                differing.len(),
+                differing.join("\n")
+            );
+        }
+
+        #[test]
+        fn ascii_words_match_as_whole_words() -> Result<(), Box<dyn Error>> {
+            let mut differing = differing_rows("ascii", ASCII_ROWS)?;
+            differing.extend(differing_fields("ascii", ASCII_FIELD_ROWS)?);
+            differing.extend(differing_texts("ascii", ASCII_TEXTS));
+            assert_none_differ(
+                ASCII_ROWS.len() + ASCII_FIELD_ROWS.len() + ASCII_TEXTS.len(),
+                &differing,
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn words_with_letters_outside_ascii_match_as_whole_words() -> Result<(), Box<dyn Error>> {
+            // The rows are written with precomposed letters.
+            assert_eq!("blåbär".chars().count(), 6);
+            assert_eq!("höst".chars().count(), 4);
+            let mut differing = differing_rows("letters", LETTER_ROWS)?;
+            differing.extend(differing_fields("letters", LETTER_FIELD_ROWS)?);
+            differing.extend(differing_texts("letters", LETTER_TEXTS));
+            assert_none_differ(
+                LETTER_ROWS.len() + LETTER_FIELD_ROWS.len() + LETTER_TEXTS.len(),
+                &differing,
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn words_of_other_alphabets_match_as_whole_words() -> Result<(), Box<dyn Error>> {
+            let differing = differing_rows("other alphabets", OTHER_ALPHABET_ROWS)?;
+            assert_none_differ(OTHER_ALPHABET_ROWS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn combining_forms_match_as_their_precomposed_letters() -> Result<(), Box<dyn Error>> {
+            // The combining rows hold a base letter and a mark: two
+            // characters where the precomposed letter is one.
+            assert_eq!("bla\u{30a}ba\u{308}r".chars().count(), 8);
+            assert_eq!("ho\u{308}st".chars().count(), 5);
+            let mut differing = differing_rows("combining forms", COMBINING_ROWS)?;
+            differing.extend(differing_texts("combining forms", COMBINING_TEXTS));
+            assert_none_differ(COMBINING_ROWS.len() + COMBINING_TEXTS.len(), &differing);
+            Ok(())
+        }
+    }
+
     #[test]
     fn memory_ids_are_unique_for_identical_content() {
         let ids = (0..1_024)

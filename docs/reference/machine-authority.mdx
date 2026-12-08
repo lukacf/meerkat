@@ -961,10 +961,25 @@ ratchet rejects increases; lower its ceiling when coverage improves.
 
 The action-firing ratchet separately starts at 209 pairs with neither arm
 firing for MeerkatMachine, 100 for MobMachine and 4 for WorkGraphLifecycleMachine
-(zero for every other machine): 313 of 380 in total. The independent review
-observed 67 pairs with at least one arm firing, including 33 with both. This
+(zero for every other machine): 313 of 380 in total. Combining the original
+census with the supplemental delivery run below gives 67 pairs with at least
+one arm firing, including 53 with both; other machines reuse the original
+census. This
 is a different measurement from the 298 pairs blocked by empty domains.
 The nightly lane does not claim that all 380 pairs have been exercised.
+
+DetachedJobMachine has a supplemental CI-profile run with `StringValues =
+{"terminal"}`. The existing `{"alpha"}` run remains: it reaches notification
+delivery, but cannot select the literal terminal delivery ID. The additional
+run keeps the entire model, companion, initialization, next relation, original
+invariants and `CiStateConstraint`. It requires all 20 apply/replay actions
+across Succeeded, Failed, Cancelled, WorkerLost and NeedsAttention to generate
+checked successors, including notification IDs that collide with the terminal
+ID. The combined evidence reaches both actions of all 20 invariant-attributed
+delivery pairs. These remain bounded checks; the baseline is unchanged.
+The remaining-machines group runs controls that reject the original domain's
+missing action coverage and a planted sequence-guard overlap which that domain
+does not expose.
 
 To run the generator's positive and deliberately overlapping controls with
 TLC installed on `PATH` (or selected by `MEERKAT_TLC_BIN`):

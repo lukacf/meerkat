@@ -931,6 +931,9 @@ jobs:
       # for the generic semantic and OOM controls; they run only in that group.
       # Local model seconds: Meerkat 19.85, Mob 19.25, WorkGraph 889.06,
       # SessionDocument 709.41, remaining 25 machines 2012.59.
+      # The remaining group reserves another 10 local seconds for the
+      # DetachedJob delivery witness (initially 1.27 s) and controls (5.14 s).
+      # Its rounded 135-minute limit still exceeds 1.3x the slow projection.
       # These remain projections until the grouped jobs run hosted.
       # A job timeout is cancellation, never a pass; a TLC cap is INCOMPLETE.
       TLC_RUN_CAP_SECS: "3300"
@@ -992,6 +995,14 @@ jobs:
         env:
           JAVA_TOOL_OPTIONS: ${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}
         run: make machine-verify-exclusivity
+
+      - name: Detached delivery witness controls
+        if: ${{ matrix.group == 'remaining' }}
+        env:
+          JAVA_TOOL_OPTIONS: ${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}
+        run: >-
+          ./scripts/repo-cargo nextest run -p xtask --features machine-authority
+          --lib detached_delivery_ --no-tests=fail --test-threads=1
 
   machine-verify-exclusivity-aggregate:
     name: Transition exclusivity TLC gate

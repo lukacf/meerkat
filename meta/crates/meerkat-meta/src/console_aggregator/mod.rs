@@ -275,6 +275,9 @@ type NoticeObservationCache =
     BoundedProjectionCache<(String, String, String), RuntimeNoticeObservation>;
 type StatusUnknownRedrives =
     BTreeMap<(uuid::Uuid, String, String, String), tokio::sync::oneshot::Sender<()>>;
+/// By runtime key and session, the notice attempts (run and input) a
+/// session's passes read on a finalized input.
+type FinalizedNoticeAttempts = BTreeMap<(String, String), BTreeSet<(uuid::Uuid, uuid::Uuid)>>;
 
 /// Which console aggregator a value names among the aggregators of this
 /// process: one per registry of served runtimes (a policy view has its own).
@@ -381,8 +384,7 @@ struct AggregatorInner {
     /// or dropped here for one, and every end of a registration leaves the
     /// registry before it drops its entries here: nothing is kept for a
     /// registration that has dropped them.
-    finalized_notice_attempts:
-        std::sync::Mutex<BTreeMap<(String, String), BTreeSet<(uuid::Uuid, uuid::Uuid)>>>,
+    finalized_notice_attempts: std::sync::Mutex<FinalizedNoticeAttempts>,
     /// Retry keys with an armed status-unknown re-drive (one waiter per key):
     /// an idle member whose status read did not answer emits no event of its
     /// own, so its next typed change re-drives the retained retry instead of
@@ -11342,16 +11344,26 @@ const SESSION_PASS_FLOOR_LONGEST: Duration = SESSION_HISTORY_DISCOVERY_INTERVAL;
 /// reads. A pass that the gates stopped took next to nothing and keeps the
 /// next one away for as little.
 fn session_pass_floor(session_id: &str, pass_took: Duration) -> Duration {
-    // A row's passes keep the floor only where the row asks for it.
-    #[cfg(test)]
-    if !session_pass_floors::kept_for(session_id) {
+    if !session_keeps_pass_floor(session_id) {
         return Duration::ZERO;
     }
-    #[cfg(not(test))]
-    let _ = session_id;
     pass_took
         .saturating_mul(SESSION_PASS_FLOOR_MULTIPLE)
         .min(SESSION_PASS_FLOOR_LONGEST)
+}
+
+/// Whether the event passes of `session_id` keep their floor: every
+/// session's do.
+#[cfg(not(test))]
+fn session_keeps_pass_floor(_session_id: &str) -> bool {
+    true
+}
+
+/// Whether the event passes of `session_id` keep their floor: in a row,
+/// only where the row asks for it ([`session_pass_floors`]).
+#[cfg(test)]
+fn session_keeps_pass_floor(session_id: &str) -> bool {
+    session_pass_floors::kept_for(session_id)
 }
 
 /// Run the pass an event asked of `target`'s session, in the session's one
@@ -11412,7 +11424,7 @@ async fn run_targeted_session_history_backfill(
                     // The pass that answers a forced request is forced,
                     // whatever is asked after it.
                     let force_refresh =
-                        force_refresh || owed.as_ref().is_some_and(|owed| owed.force_refresh);
+                        force_refresh || owed.as_ref().is_some_and(|pass| pass.force_refresh);
                     *owed = Some(OwedSessionPass {
                         target,
                         force_refresh,

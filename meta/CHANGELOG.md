@@ -7,8 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Storage doctor: the finding for a registered backup
+  (`*.pre-<version>-<timestamp>`) or a quarantined file
+  (`*.corrupt-<digits>`) now gives the file's size and age, the two numbers
+  `meta_gateway storage-prune` prints for it, and names that verb with the
+  state directory to give it. For such a file in the directory of the
+  hosted mobs' stores (`mobs/`), which the verb does not list, the finding
+  says so. The findings' codes (`backup-artifact`, `quarantine-artifact`)
+  and severity are unchanged; only the message text is new.
+
 ### Fixed
 
+- `meta_gateway identity-census` copies only the files it reads. Its
+  scratch copy held every top-level file of the state directory but the
+  registered backups, the quarantined files and the `-shm` indexes, so it
+  also copied the stores the census never opens: the Console log and the
+  metadata, schedule, WorkGraph, council, mob announcement and
+  extension-state stores, each with its log. On a directory with a large
+  Console log the scratch location needed that much room, and the run took
+  the time of the copy. Those stores are now left out, each with its `-wal`
+  and `-journal`; `runtime.sqlite`, the mob store, the continuity and
+  sessions databases and the directory's other files are copied as before,
+  and the report is unchanged. A Console log the census cannot read no
+  longer refuses it (`scratch_copy_failed`).
+  - A run that is killed leaves its scratch directory behind, as it always
+    did: `meta-identity-census-*` in the temporary directory, or
+    `.meta-identity-census-*` under `--scratch-dir`. The same holds for
+    `meta_gateway storage-migrate-native` (`.meta-storage-migrate-native-*`
+    in the state directory's parent, or under `--scratch-dir`). The verbs'
+    usage texts and the
+    [0.9.4 upgrade guide](docs/guides/upgrading-to-0-9-4.mdx) now say so.
+  - [Back up or move a gateway state directory](docs/guides/deployment.mdx#back-up-or-move-a-gateway-state-directory)
+    now says to look at the registered backups with
+    `meta_gateway storage-prune` before copying a state directory: a copy
+    of the whole directory copies them too.
 - Agent memory: a contextual recall reads words with letters outside
   ASCII as whole words, which changes the records it selects for such
   text. Until now every character outside ASCII ended a word. A query made

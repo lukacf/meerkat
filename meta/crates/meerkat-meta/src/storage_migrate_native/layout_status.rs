@@ -345,17 +345,59 @@ fn is_known_state_file(name: &str) -> bool {
         || name.ends_with(".native-retire")
         || crate::storage_migrate::is_registered_backup_artifact_name(name)
         || crate::storage_migrate::is_registered_quarantine_artifact_name(name)
-        || [
-            RUNTIME_DB_FILE_NAME,
-            EVENT_LOG_DB_FILE_NAME,
-            EXTENSION_STATE_DB_FILE_NAME,
-            MOB_ANNOUNCEMENTS_DB_FILE_NAME,
-            WORKGRAPH_ADMISSION_SIDECAR_FILE,
-        ]
-        .contains(&name)
+        || is_layout_database_name(name)
+}
+
+/// Whether `name` is a name a 0.9.3 or 0.9.4 layout gives a database: each
+/// slot's canonical and legacy spellings, `runtime.sqlite`,
+/// `event_log.sqlite3`, the extension-state database, the mob announcement
+/// database and the workgraph admission sidecar.
+fn is_layout_database_name(name: &str) -> bool {
+    [
+        RUNTIME_DB_FILE_NAME,
+        EVENT_LOG_DB_FILE_NAME,
+        EXTENSION_STATE_DB_FILE_NAME,
+        MOB_ANNOUNCEMENTS_DB_FILE_NAME,
+        WORKGRAPH_ADMISSION_SIDECAR_FILE,
+    ]
+    .contains(&name)
         || DatabaseSlot::ALL
             .into_iter()
             .any(|slot| spellings(slot).any(|spelling| spelling == name))
+}
+
+/// Whether `name` is a database of the layout that is read by its name when
+/// a state directory is read offline: the continuity and sessions databases
+/// under every spelling and `runtime.sqlite`, which [`native_layout_status`]
+/// probes and the identity census reads, and `event_log.sqlite3`, the mob
+/// store a gateway keeps in its state directory, which the census reads.
+fn is_database_read_by_name(name: &str) -> bool {
+    name == RUNTIME_DB_FILE_NAME
+        || name == EVENT_LOG_DB_FILE_NAME
+        || [DatabaseSlot::Continuity, DatabaseSlot::Sessions]
+            .into_iter()
+            .any(|slot| spellings(slot).any(|spelling| spelling == name))
+}
+
+/// Whether `name` is a store of the layout that neither
+/// [`native_layout_status`] nor the identity census opens, or the log or the
+/// journal SQLite keeps beside one: a database the layout names
+/// ([`is_layout_database_name`]) that is not read by its name
+/// ([`is_database_read_by_name`]). Today those are the Console log, the
+/// metadata, schedule, WorkGraph and council stores, the mob announcement
+/// and extension-state databases and the workgraph admission sidecar, and a
+/// file under an agent-memory root's name. A copy of a state directory made
+/// for those two readers leaves such a file out: the scan skips every one
+/// of them by name ([`is_known_state_file`]), so it answers the same over
+/// the copy. The set is what is left of the names the layout knows, so a
+/// store a later layout names is left out too, unless it joins the names
+/// read.
+pub(crate) fn is_store_file_no_offline_reader_opens(name: &str) -> bool {
+    let store = name
+        .strip_suffix("-wal")
+        .or_else(|| name.strip_suffix("-journal"))
+        .unwrap_or(name);
+    is_layout_database_name(store) && !is_database_read_by_name(store)
 }
 
 /// Whether the file starts with the 16-byte SQLite header.
@@ -906,6 +948,59 @@ mod tests {
             unrecognized_session_databases(path).unwrap().as_slice(),
             [UnrecognizedFile::Unreadable { file, .. }] if file == "broken.db"
         ));
+    }
+
+    /// A copy of a state directory made for the offline readers leaves out
+    /// exactly the databases the layout names and neither reader opens by
+    /// name, each with its log and journal. The scan skips every one of
+    /// them by name, so it answers the same over the copy; a file under a
+    /// name the layout does not know is never left out, since the scan
+    /// looks into it.
+    #[test]
+    fn what_an_offline_copy_leaves_out_is_named_by_the_layout_and_read_by_no_one() {
+        let read_by_name = [
+            "runtime.sqlite",
+            "event_log.sqlite3",
+            "continuity.sqlite3",
+            "continuity.db",
+            "identity_continuity.sqlite",
+            "sessions.sqlite3",
+            "sessions.db",
+            "sessions.sqlite",
+        ];
+        let named_by_the_layout: Vec<&str> = DatabaseSlot::ALL
+            .into_iter()
+            .flat_map(spellings)
+            .chain([
+                EXTENSION_STATE_DB_FILE_NAME,
+                MOB_ANNOUNCEMENTS_DB_FILE_NAME,
+                WORKGRAPH_ADMISSION_SIDECAR_FILE,
+            ])
+            .collect();
+        for name in read_by_name {
+            assert!(named_by_the_layout.contains(&name), "{name}");
+        }
+        for name in named_by_the_layout {
+            for suffix in ["", "-wal", "-journal"] {
+                let file = format!("{name}{suffix}");
+                assert_eq!(
+                    is_store_file_no_offline_reader_opens(&file),
+                    !read_by_name.contains(&name),
+                    "{file}"
+                );
+                assert!(is_known_state_file(&file), "{file}");
+            }
+        }
+        for unknown in [
+            "stray.sqlite",
+            "stray.sqlite-wal",
+            "mob.sqlite3",
+            "notes.txt",
+            "meta_console.sqlite3.bak",
+            "meta_console.sqlite3-shm",
+        ] {
+            assert!(!is_store_file_no_offline_reader_opens(unknown), "{unknown}");
+        }
     }
 
     /// The census and the startup predicate reach the scan through the one

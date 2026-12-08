@@ -306,6 +306,16 @@ present. Restore them together from the same copy. A clean shutdown does not
 guarantee that all committed data has moved from the write-ahead log into the
 main database file.
 
+Before you copy, look at what the directory still holds from earlier
+maintenance. The backups a storage migration keeps
+(`<file>.pre-<version>-<timestamp>`, with or without a further suffix) and
+the files a store set aside as corrupt (`<file>.corrupt-<digits>`) stay in
+the state directory until you remove them, and a copy of the whole directory
+copies them too. `meta_gateway storage-prune --state-dir <dir>` lists them
+with their size and age and removes nothing; with `--apply` it removes those
+at least `--older-than-days` old (30 by default, `0` for all), except a copy
+of the first-boot manifest while that manifest is still pending.
+
 A database and the `-wal` and `-shm` files that SQLite keeps beside it (its
 write-ahead log and that log's index) are one store, and a mob's store is
 such a database too. Put back exactly the set of files the copy holds for a

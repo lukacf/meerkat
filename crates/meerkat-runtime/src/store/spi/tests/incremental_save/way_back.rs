@@ -929,6 +929,161 @@ async fn an_examination_reads_the_rows_of_a_session_at_rest_and_none_of_its_docu
     assert!(host_image(&host) == before, "and writes nothing");
 }
 
+// What is remembered of a session found whole ends when its body loads. A
+// session saved before the declaration is examined at rest: found whole, and
+// not read again by the next examination. Its body then loads: the session
+// is saved again under the declaration, which cuts its document into
+// segments, and archived, so its body leaves memory. The next examination
+// reads the session again and finds its segments.
+#[tokio::test]
+async fn a_session_found_whole_is_examined_again_once_its_body_was_loaded() {
+    let host = Arc::new(TestHost::new());
+    let opened = open(&host).await;
+    let mut session = long_session(4, 64 * 1024);
+    let runtime_id = LogicalRuntimeId::for_session(session.id());
+    commit_base(&opened.1, &runtime_id, &session).await;
+
+    host.declare_segmented_documents(true);
+    let opened = reopen(&host, opened).await;
+    let row_reads = |host: &TestHost| {
+        host.take_calls()
+            .into_iter()
+            .filter(|call| matches!(call, HostCall::ReadRows { .. }))
+            .count()
+    };
+    host.take_calls();
+    let listing = opened
+        .1
+        .sessions_holding_segments()
+        .await
+        .expect("the listing answers");
+    assert!(listing.is_clear(), "{listing:?}");
+    assert_eq!(listing.whole, 1);
+    assert!(row_reads(&host) > 0, "the session's rows were read");
+    let listing = opened
+        .1
+        .sessions_holding_segments()
+        .await
+        .expect("the listing answers again");
+    assert!(listing.is_clear(), "{listing:?}");
+    assert_eq!(row_reads(&host), 0, "a session found whole is remembered");
+
+    session
+        .set_lifecycle_terminal(SessionLifecycleTerminal::Archived)
+        .expect("the terminal is set");
+    commit_base(&opened.1, &runtime_id, &session).await;
+    assert!(
+        !opened.1.runtime_loaded_for_test(&runtime_id.0).await,
+        "the archived session's body left memory"
+    );
+    let form = stored_form(&host, &runtime_id);
+    assert!(
+        form.session_manifest && form.segments > 0,
+        "the save under the declaration cut the document: {form:?}"
+    );
+
+    let listing = opened
+        .1
+        .sessions_holding_segments()
+        .await
+        .expect("the listing answers a third time");
+    assert_eq!(
+        listing.segmented,
+        vec![runtime_id],
+        "the session is read again and its segments are found"
+    );
+    assert_eq!(listing.whole, 0);
+}
+
+// The read of a session at rest can fail where a load of its body would: a
+// row that does not decode, and a typed conflict the store answers for the
+// scope once the open has listed it. Each such session is named as not
+// examined by the listing and as not saved by the call, with the cause, and
+// the conflicted one is quarantined as a load quarantines it. The session
+// beside them is examined and saved.
+#[tokio::test]
+async fn a_session_whose_rows_do_not_read_is_named_and_never_taken_as_whole() {
+    let host = segmented_host();
+    let opened = open(&host).await;
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let session = long_session(3, 64 * 1024);
+        let id = LogicalRuntimeId::for_session(session.id());
+        commit_base(&opened.1, &id, &session).await;
+        ids.push(id);
+    }
+    let [undecodable_id, conflicted_id, sound_id] = ids.as_slice() else {
+        unreachable!("three sessions");
+    };
+    drop(opened);
+
+    host.alter_rows(
+        ScopeKind::Session,
+        &runtime_scope_prefix(undecodable_id),
+        |_, row| {
+            row.clear();
+            row.extend_from_slice(b"not a row");
+        },
+    )
+    .expect("the session's scope is on the host");
+    host.conflict_scope_after_listing(ScopeKind::Session, &runtime_scope_prefix(conflicted_id))
+        .expect("one conflicted scope");
+    host.declare_segmented_documents(false);
+    host.expire_lease();
+    let opened = open(&host).await;
+    let unread = in_id_order(vec![undecodable_id.clone(), conflicted_id.clone()]);
+
+    let listing = opened
+        .1
+        .sessions_holding_segments()
+        .await
+        .expect("the listing answers");
+    assert_eq!(listing.segmented, vec![sound_id.clone()]);
+    assert_eq!(listing.whole, 0);
+    assert_eq!(
+        listing
+            .unexamined
+            .iter()
+            .map(|refusal| refusal.runtime_id.clone())
+            .collect::<Vec<_>>(),
+        unread,
+        "{listing:?}"
+    );
+    assert!(
+        listing
+            .unexamined
+            .iter()
+            .all(|refusal| !refusal.cause.is_empty()),
+        "each with its cause: {listing:?}"
+    );
+    assert!(
+        opened
+            .0
+            .quarantined_scopes()
+            .iter()
+            .any(|quarantined| quarantined.scope.contains(conflicted_id.0.as_str())),
+        "the conflicted session is quarantined, as a load quarantines it"
+    );
+
+    let report = opened
+        .1
+        .save_session_documents_whole()
+        .await
+        .expect("the call answers");
+    assert_eq!(report.saved, vec![sound_id.clone()]);
+    assert_eq!(
+        report
+            .not_saved
+            .iter()
+            .map(|refusal| refusal.runtime_id.clone())
+            .collect::<Vec<_>>(),
+        unread,
+        "{report:?}"
+    );
+    assert!(!report.is_clear());
+    assert_eq!(stored_form(&host, sound_id), whole_form(false));
+}
+
 // A journal checkpoint after the declaration was withdrawn, over a scope
 // that still holds manifests. A run's rounds under the declaration go on
 // until the scope's next commit is a checkpoint; the scope then holds the

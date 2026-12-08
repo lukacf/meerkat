@@ -127,13 +127,13 @@ pub trait HostStoreFactory: Send + Sync {
     /// (twice for a store whose refused renew leaves a lease that other
     /// processes count).
     ///
-    /// The default names none. A drop at the first wait costs a store
-    /// nothing, but an acquire that first waits before it has read or
-    /// written anything is then dropped with nothing kept, and the row sees
-    /// no part of what its handle keeps of an acquire that got further. A
-    /// store whose acquire takes several store calls names the points where
-    /// that acquire stands between them: after a number of wakes, or after
-    /// a time on its own backend.
+    /// The default names none, and the row then costs a store what it did:
+    /// one pass, at the acquire's first wait. But an acquire that first
+    /// waits before it has read or written anything is dropped there with
+    /// nothing kept, and the row sees no part of what its handle keeps of an
+    /// acquire that got further. A store whose acquire takes several store
+    /// calls names the points where that acquire stands between them: after
+    /// a number of wakes, or after a time on its own backend.
     fn further_acquire_drops(&self) -> Vec<AcquireDrop> {
         Vec::new()
     }

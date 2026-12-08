@@ -1614,27 +1614,36 @@ async fn a_drop_after_a_time_reaches_an_acquire_between_its_store_calls() {
 
 // A store may complete a request its caller dropped, however late. Here it
 // grants the acquire the first pass dropped once the second pass has let
-// every lease lapse: the second pass's own acquire is then held by that
-// grant before its drop point. The holder takes the fence over, and the
-// store passes.
+// every lease lapse. Where the second pass's own acquire gets as far as its
+// read, it is held by that grant before its drop point: the holder takes the
+// fence over. Where it is dropped at its first wait again, the holder's own
+// token is fenced out naming that grant. The store passes both ways.
 #[tokio::test]
 async fn an_acquire_granted_after_an_earlier_pass_dropped_it_passes_the_host_store_chapter() {
     let shape = Shape::leaving(Leaves::NothingGrantedAtTheNextLapse).waiting_before_its_read();
-    let factory = SteppedAcquireFactory::new(shape).dropping_at(&[AcquireDrop::AfterWakes(1)]);
-    chapters::host_store(&factory)
-        .await
-        .unwrap_or_else(|failure| panic!("{shape:?} must satisfy the chapter: {failure}"));
-    assert_eq!(factory.seen.granted_late.load(Ordering::SeqCst), 1);
-    assert!(
-        said(
-            &factory,
-            2,
-            "an acquire dropped in an earlier pass was granted; a takeover answered token"
+    for (point, second_pass) in [
+        (
+            AcquireDrop::AfterWakes(1),
+            "an acquire dropped in an earlier pass was granted; a takeover answered token",
         ),
-        "{:?}",
-        factory.notes_of("pass 2: ")
-    );
-    assert_eq!(factory.seen.lapses.load(Ordering::SeqCst), 5);
+        (AcquireDrop::FirstWait, "answered FencedOut naming token"),
+    ] {
+        let factory = SteppedAcquireFactory::new(shape).dropping_at(&[point]);
+        chapters::host_store(&factory)
+            .await
+            .unwrap_or_else(|failure| panic!("{point}: {shape:?} must pass: {failure}"));
+        assert_eq!(
+            factory.seen.granted_late.load(Ordering::SeqCst),
+            1,
+            "{point}"
+        );
+        assert!(
+            said(&factory, 2, second_pass),
+            "{point}: {:?}",
+            factory.notes_of("pass 2: ")
+        );
+        assert_eq!(factory.seen.lapses.load(Ordering::SeqCst), 5, "{point}");
+    }
 }
 
 // In the first pass no acquire was dropped before, so an exclusive acquire

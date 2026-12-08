@@ -47,6 +47,8 @@ mod mob_holding_rows;
 mod never_delivered_rows;
 #[path = "wait_host_tests/observed_again_rows.rs"]
 mod observed_again_rows;
+#[path = "wait_host_tests/plain_named_holder_rows.rs"]
+mod plain_named_holder_rows;
 #[path = "wait_host_tests/reserved_runnable_rows.rs"]
 mod reserved_runnable_rows;
 #[path = "wait_host_tests/timer_removal_rows.rs"]

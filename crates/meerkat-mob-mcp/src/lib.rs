@@ -22492,6 +22492,11 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     mod member_inbox_wire_rows;
 
+    // The holder of an item that a claim names by its name alone, woken at
+    // a wait's deadline through the real mob host.
+    #[cfg(not(target_arch = "wasm32"))]
+    mod plain_named_holder_rows;
+
     /// Debug-stack budget for the console observation path.
     ///
     /// Hosts call `mob_handles_snapshot` deep inside request handlers on a

@@ -8662,7 +8662,7 @@ mod tests {
                 "-p",
                 "meerkat-authorization",
                 "--features",
-                "workspace-tests",
+                "transition-exclusivity-checks,workspace-tests",
                 "--test",
                 "native_governed_loop",
                 INNER,

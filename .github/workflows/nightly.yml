@@ -864,7 +864,7 @@ jobs:
       matrix:
         include:
           - group: meerkat
-            timeout_minutes: 80
+            timeout_minutes: 85
             machines:
               - meerkat_machine
           - group: mob
@@ -950,6 +950,8 @@ jobs:
       # the slow-runner projection plus setup/margin needs an 80-minute group.
       # Run-start release coverage and its four TLC cases reserve another 75
       # local seconds; the existing 80-minute group still covers the projection.
+      # Routing handoff adds an 11-second witness and 82-second controls.
+      # Reserve 100 more local seconds; the slow projection needs 85 minutes.
       # These remain projections until the grouped jobs run hosted.
       # A job timeout is cancellation, never a pass; a TLC cap is INCOMPLETE.
       TLC_RUN_CAP_SECS: "3300"

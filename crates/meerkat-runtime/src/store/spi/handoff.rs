@@ -35,8 +35,17 @@
 //! ([`super::realm::SpiRealm::lock_scopes_for`]). A call whose wait for a
 //! scope lasts is reported with that holder ([`ScopeWait`]), so a stalled
 //! process says who holds what.
+//!
+//! For an adapter's gate it keeps the call that has the gate whole and the
+//! calls queued to have it whole ([`HandoffRecord::try_whole`],
+//! [`HandoffRecord::try_or_queue_whole`]). A call that waits for a share
+//! says which of them it waits behind ([`GateShareWait`]), and a call that
+//! waits for the gate whole says which call has held a scope longest
+//! ([`GateWholeWait`]): the calls inside the gate are the ones that hold
+//! scopes. Calls that only take a share are not recorded, so a share costs
+//! what it did.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, PoisonError};
@@ -58,11 +67,16 @@ pub(crate) enum LockKey {
 
 impl LockKey {
     pub(crate) fn gate(gate: &Arc<RwLock<()>>) -> Self {
-        Self::Gate(Arc::as_ptr(gate) as usize)
+        Self::Gate(gate_key(gate))
     }
 }
 
-/// The store call that holds a scope, and since when.
+/// An adapter's gate as the record keeps it: the address of its lock.
+fn gate_key(gate: &Arc<RwLock<()>>) -> usize {
+    Arc::as_ptr(gate) as usize
+}
+
+/// A store call that holds a lock, or waits for one, and since when.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Holder {
     pub(crate) call: &'static str,
@@ -75,6 +89,10 @@ impl Holder {
             call,
             since: tokio::time::Instant::now(),
         }
+    }
+
+    fn millis(&self) -> u128 {
+        self.since.elapsed().as_millis()
     }
 }
 
@@ -112,16 +130,112 @@ impl std::fmt::Display for ScopeWait<'_> {
                 "{} held by {} for {} ms",
                 self.id,
                 holder.call,
-                holder.since.elapsed().as_millis()
+                holder.millis()
             ),
             None => write!(f, "{} held by a call this store does not name", self.id),
         }
     }
 }
 
-/// How many calls are queued, per lock, and which named call holds a scope.
-/// A lock with no queue has no entry, and neither has a scope that no named
-/// call holds.
+/// A call's wait for a share of an adapter's gate, as a line about it names
+/// it: the call that has the gate whole or, with none, the call that has
+/// waited longest to have it whole (a share queues behind it). Read when
+/// the line is written.
+pub(crate) struct GateShareWait<'a> {
+    record: &'a HandoffRecord,
+    gate: usize,
+}
+
+impl<'a> GateShareWait<'a> {
+    pub(crate) fn new(record: &'a HandoffRecord, gate: &Arc<RwLock<()>>) -> Self {
+        Self {
+            record,
+            gate: gate_key(gate),
+        }
+    }
+}
+
+impl std::fmt::Display for GateShareWait<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.record.whole_of(self.gate) {
+            (Some(holder), _) => write!(
+                f,
+                "the gate, held whole by {} for {} ms",
+                holder.call,
+                holder.millis()
+            ),
+            (None, Some(waiting)) => write!(
+                f,
+                "the gate, which {} has waited {} ms to take whole",
+                waiting.call,
+                waiting.millis()
+            ),
+            (None, None) => f.write_str("the gate"),
+        }
+    }
+}
+
+/// A call's wait for an adapter's gate whole, as a line about it names it:
+/// another call that has the gate whole or, with none, the calls inside the
+/// gate, of which it names the one that has held a scope longest. Read when
+/// the line is written.
+pub(crate) struct GateWholeWait<'a> {
+    record: &'a HandoffRecord,
+    gate: usize,
+}
+
+impl<'a> GateWholeWait<'a> {
+    pub(crate) fn new(record: &'a HandoffRecord, gate: &Arc<RwLock<()>>) -> Self {
+        Self {
+            record,
+            gate: gate_key(gate),
+        }
+    }
+}
+
+impl std::fmt::Display for GateWholeWait<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let (Some(holder), _) = self.record.whole_of(self.gate) {
+            return write!(
+                f,
+                "the gate, held whole by {} for {} ms",
+                holder.call,
+                holder.millis()
+            );
+        }
+        match self.record.longest_held_scope() {
+            Some(holder) => write!(
+                f,
+                "the gate, behind the calls inside it: {} has held a scope for {} ms",
+                holder.call,
+                holder.millis()
+            ),
+            None => f.write_str("the gate, behind the calls inside it"),
+        }
+    }
+}
+
+/// Who has an adapter's gate whole, and which calls are queued to have it
+/// whole.
+#[derive(Debug, Default)]
+struct GateWhole {
+    holder: Option<Holder>,
+    /// By arrival: the first is the one a share queues behind.
+    waiting: BTreeMap<u64, Holder>,
+}
+
+/// One call's place among those queued for a gate whole.
+#[derive(Debug, Clone, Copy)]
+struct WholeWait {
+    gate: usize,
+    arrival: u64,
+    call: &'static str,
+}
+
+/// How many calls are queued, per lock, and which named call holds a scope
+/// or has, or waits to have, a gate whole. A lock with no queue has no
+/// entry, and neither has a scope that no named call holds, or a gate that
+/// no call has or waits to have whole.
 #[derive(Debug, Default)]
 struct Queues {
     scopes: HashMap<ScopeId, usize>,
@@ -131,6 +245,11 @@ struct Queues {
     /// ([`HandoffRecord::release`]). A scope taken without a name is not
     /// recorded: its guard may be dropped where this record does not see it.
     holders: HashMap<usize, Holder>,
+    /// By the gate ([`gate_key`]).
+    whole: HashMap<usize, GateWhole>,
+    /// How many calls have queued for a gate whole so far: the next one's
+    /// place in [`GateWhole::waiting`].
+    arrivals: u64,
 }
 
 impl Queues {
@@ -168,7 +287,48 @@ impl Queues {
     }
 
     fn has_gate(&self, gate: &Arc<RwLock<()>>) -> bool {
-        self.gates.contains_key(&(Arc::as_ptr(gate) as usize))
+        self.gates.contains_key(&gate_key(gate))
+    }
+
+    /// `call` has `gate` whole from now on.
+    fn whole_taken(&mut self, gate: usize, holder: Holder) {
+        self.whole.entry(gate).or_default().holder = Some(holder);
+    }
+
+    /// `gate` is whole no more.
+    fn whole_released(&mut self, gate: usize) {
+        if let Some(whole) = self.whole.get_mut(&gate) {
+            whole.holder = None;
+            if whole.waiting.is_empty() {
+                self.whole.remove(&gate);
+            }
+        }
+    }
+
+    /// A call queues for `gate` whole: its place among the waiting ones.
+    fn whole_queued(&mut self, gate: usize, waiting: Holder) -> WholeWait {
+        self.arrivals += 1;
+        let arrival = self.arrivals;
+        self.whole
+            .entry(gate)
+            .or_default()
+            .waiting
+            .insert(arrival, waiting);
+        WholeWait {
+            gate,
+            arrival,
+            call: waiting.call,
+        }
+    }
+
+    /// The call at `wait` waits for its gate whole no more.
+    fn whole_left(&mut self, wait: &WholeWait) {
+        if let Some(whole) = self.whole.get_mut(&wait.gate) {
+            whole.waiting.remove(&wait.arrival);
+            if whole.holder.is_none() && whole.waiting.is_empty() {
+                self.whole.remove(&wait.gate);
+            }
+        }
     }
 }
 
@@ -202,7 +362,84 @@ impl HandoffRecord {
             record: self,
             key: Some(key),
             holds_as: None,
+            whole: None,
         })
+    }
+
+    /// Take `gate` whole with `try_now` when it is free, for the store call
+    /// `call`, which is recorded as having it until
+    /// [`Self::release_whole`].
+    pub(crate) fn try_whole<G>(
+        &self,
+        gate: &Arc<RwLock<()>>,
+        call: &'static str,
+        try_now: impl FnOnce() -> Option<G>,
+    ) -> Option<G> {
+        let holder = Holder::now(call);
+        let mut queues = self.queues();
+        let taken = try_now()?;
+        queues.whole_taken(gate_key(gate), holder);
+        Some(taken)
+    }
+
+    /// [`Self::try_whole`], and when `gate` is taken this call is counted
+    /// as queued for it and recorded as waiting to have it whole: the
+    /// answer waits in the gate's queue ([`Queued::wait`]).
+    pub(crate) fn try_or_queue_whole<G>(
+        &self,
+        gate: &Arc<RwLock<()>>,
+        call: &'static str,
+        try_now: impl FnOnce() -> Option<G>,
+    ) -> Result<G, Queued<'_>> {
+        let now = Holder::now(call);
+        let gate = gate_key(gate);
+        let mut queues = self.queues();
+        // Tried under the record's mutex: see the module documentation.
+        if let Some(taken) = try_now() {
+            queues.whole_taken(gate, now);
+            return Ok(taken);
+        }
+        let key = LockKey::Gate(gate);
+        queues.join(&key);
+        let whole = queues.whole_queued(gate, now);
+        Err(Queued {
+            record: self,
+            key: Some(key),
+            holds_as: None,
+            whole: Some(whole),
+        })
+    }
+
+    /// The call that has `gate` whole, and the call that has waited longest
+    /// to have it whole.
+    fn whole_of(&self, gate: usize) -> (Option<Holder>, Option<Holder>) {
+        let queues = self.queues();
+        match queues.whole.get(&gate) {
+            Some(whole) => (whole.holder, whole.waiting.values().next().copied()),
+            None => (None, None),
+        }
+    }
+
+    /// [`Self::whole_of`] by the calls' names.
+    #[cfg(test)]
+    pub(crate) fn whole_of_gate(
+        &self,
+        gate: &Arc<RwLock<()>>,
+    ) -> (Option<&'static str>, Option<&'static str>) {
+        let (holder, waiting) = self.whole_of(gate_key(gate));
+        (
+            holder.map(|holder| holder.call),
+            waiting.map(|waiting| waiting.call),
+        )
+    }
+
+    /// The named call that has held a scope of this realm longest.
+    fn longest_held_scope(&self) -> Option<Holder> {
+        self.queues()
+            .holders
+            .values()
+            .min_by_key(|holder| holder.since)
+            .copied()
     }
 
     /// [`Self::try_or_queue`] for the scope `id`, whose cell is `cell`. A
@@ -231,6 +468,7 @@ impl HandoffRecord {
             record: self,
             key: Some(key),
             holds_as: call.map(|call| (cell_key(cell), call)),
+            whole: None,
         })
     }
 
@@ -281,11 +519,14 @@ impl HandoffRecord {
         }));
     }
 
-    /// Let go of a gate held exclusive, as [`Self::release`] does.
+    /// Let go of a gate held exclusive, as [`Self::release`] does. The call
+    /// recorded as having it whole has it no more.
     pub(crate) fn release_whole(&self, gate: OwnedRwLockWriteGuard<()>) {
         {
-            let queues = self.queues();
-            if !queues.has_gate(OwnedRwLockWriteGuard::rwlock(&gate)) {
+            let mut queues = self.queues();
+            let lock = OwnedRwLockWriteGuard::rwlock(&gate);
+            queues.whole_released(gate_key(lock));
+            if !queues.has_gate(lock) {
                 drop(gate);
                 return;
             }
@@ -312,6 +553,8 @@ pub(crate) struct Queued<'a> {
     /// The scope's cell and the name this call holds it under once it has
     /// it.
     holds_as: Option<(usize, &'static str)>,
+    /// This call's place among those queued for a gate whole.
+    whole: Option<WholeWait>,
 }
 
 impl<'a> Queued<'a> {
@@ -329,10 +572,14 @@ impl<'a> Queued<'a> {
     /// Take this call out of the count; whether other calls are still
     /// queued for the lock.
     fn leave(&mut self) -> bool {
-        match self.key.take() {
-            Some(key) => self.record.queues().leave(&key),
-            None => false,
+        let Some(key) = self.key.take() else {
+            return false;
+        };
+        let mut queues = self.record.queues();
+        if let Some(whole) = self.whole.take() {
+            queues.whole_left(&whole);
         }
+        queues.leave(&key)
     }
 
     /// Take this call out of the count as the lock's new holder.
@@ -341,10 +588,18 @@ impl<'a> Queued<'a> {
             return;
         };
         let holder = self.holds_as.map(|(cell, call)| (cell, Holder::now(call)));
+        let whole = self
+            .whole
+            .take()
+            .map(|whole| (whole, Holder::now(whole.call)));
         let mut queues = self.record.queues();
         queues.leave(&key);
         if let Some((cell, holder)) = holder {
             queues.holders.insert(cell, holder);
+        }
+        if let Some((whole, holder)) = whole {
+            queues.whole_left(&whole);
+            queues.whole_taken(whole.gate, holder);
         }
     }
 }

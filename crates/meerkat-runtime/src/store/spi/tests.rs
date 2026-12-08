@@ -1386,10 +1386,12 @@ fn the_store_gate_is_taken_exclusive_only_through_exclusive_gate() {
 }
 
 // A store call of the runtime adapter locks its scopes through `call`,
-// `mutate` or `mob_host_scopes` and gives them the name of its own method:
-// a call that waits for one of those scopes is told that name
-// (`handoff.rs`). A method that passes another method's name, or none,
-// fails here.
+// `mutate` or `mob_host_scopes`, or takes the gate whole through
+// `cross_scope_read`, `cross_scope_read_per_runtime` or `exclusive_gate`,
+// and gives the helper the name of its own method: a call that waits for
+// one of those scopes, or for the gate, is told that name (`handoff.rs`). A
+// method that passes another method's name, or none, fails here, and so
+// does a helper that calls another and does not pass its `name` on.
 #[test]
 fn every_store_call_names_its_own_method_to_the_scopes_it_locks() {
     let source = include_str!("runtime.rs");
@@ -1399,7 +1401,14 @@ fn every_store_call_names_its_own_method_to_the_scopes_it_locks() {
     for &(arguments, _) in &calls {
         let method = source_guard::enclosing_fn(&code, arguments);
         let named = source_guard::first_string_argument(source, arguments);
-        if method.is_none() || named != method {
+        let in_a_helper =
+            method.is_some_and(|method| source_guard::STORE_CALL_HELPERS.contains(&method));
+        let right = if in_a_helper {
+            source_guard::passes_its_name_on(source, arguments)
+        } else {
+            method.is_some() && named == method
+        };
+        if !right {
             misnamed.push(format!(
                 "runtime.rs:{} in fn {} names {}",
                 source_guard::line(&code, arguments),
@@ -1561,8 +1570,16 @@ mod source_guard {
             .collect()
     }
 
-    /// The helpers through which a store call locks its scopes.
-    pub(super) const STORE_CALL_HELPERS: [&str; 3] = ["call", "mutate", "mob_host_scopes"];
+    /// The helpers through which a store call locks its scopes or takes the
+    /// gate whole.
+    pub(super) const STORE_CALL_HELPERS: [&str; 6] = [
+        "call",
+        "mutate",
+        "mob_host_scopes",
+        "cross_scope_read",
+        "cross_scope_read_per_runtime",
+        "exclusive_gate",
+    ];
 
     /// Every call of such a helper on `self` in `code` (`self.<helper>(`,
     /// whitespace between the tokens allowed): where its arguments start,
@@ -1595,7 +1612,16 @@ mod source_guard {
     pub(super) fn first_string_argument(source: &str, arguments: usize) -> Option<&str> {
         let literal = source.get(arguments..)?.trim_start().strip_prefix('"')?;
         let (name, after) = literal.split_once('"')?;
-        after.trim_start().starts_with(',').then_some(name)
+        after.trim_start().starts_with([',', ')']).then_some(name)
+    }
+
+    /// Whether the first argument of a call whose arguments start at
+    /// `arguments` is the caller's own `name`.
+    pub(super) fn passes_its_name_on(source: &str, arguments: usize) -> bool {
+        source
+            .get(arguments..)
+            .and_then(|rest| rest.trim_start().strip_prefix("name"))
+            .is_some_and(|after| after.trim_start().starts_with([',', ')']))
     }
 
     /// Just past the brace that closes the one at `open`.

@@ -400,3 +400,90 @@ async fn a_call_that_waits_for_the_image_names_the_custody_that_holds_it() {
     drop(custody);
     reader.await.unwrap().expect("the read answers");
 }
+
+// The record names the call that has the gate whole from its take to its
+// release, and a call that waits to have it whole only while it is queued.
+#[tokio::test]
+async fn the_gate_names_who_has_it_whole_and_who_waits_to() {
+    let host = Arc::new(TestHost::new());
+    let (_realm, store) = open(&host).await;
+    let store = Arc::new(store);
+    assert_eq!(store.whole_gate_calls_for_test(), (None, None));
+
+    let whole = store.hold_whole_gate_for_test().await;
+    assert_eq!(
+        store.whole_gate_calls_for_test(),
+        (Some("hold_whole_gate_for_test"), None)
+    );
+    let listing = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move { store.list_runtime_delivery_authorities().await })
+    };
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        store.whole_gate_calls_for_test(),
+        (
+            Some("hold_whole_gate_for_test"),
+            Some("list_runtime_delivery_authorities")
+        ),
+        "the queued read is named as waiting, behind the call that has the gate"
+    );
+
+    drop(whole);
+    listing.await.unwrap().expect("the listing answers");
+    assert_eq!(
+        store.whole_gate_calls_for_test(),
+        (None, None),
+        "a gate let go names no call"
+    );
+}
+
+// A read that leaves the gate's queue, because its bound passed or because
+// it was dropped, is named as waiting no more.
+#[tokio::test(start_paused = true)]
+async fn a_read_that_leaves_the_gates_queue_is_named_as_waiting_no_more() {
+    let host = Arc::new(TestHost::new());
+    let (realm, store) = open(&host).await;
+    let store = Arc::new(store);
+    let waiting = Some("list_runtime_delivery_authorities");
+
+    // A call that stays inside: the read queues behind it.
+    let inside = store
+        .locked_for_test(&[ScopeId::new(RUNTIME_FAMILY, "stays-inside")])
+        .await
+        .expect("the call's locks");
+    let listing = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move { store.list_runtime_delivery_authorities().await })
+    };
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(store.whole_gate_calls_for_test(), (None, waiting));
+
+    // Its first bound passes: it is out of the queue for a moment, then in
+    // it again.
+    let bound = realm.timing().max_commit_latency();
+    tokio::time::sleep(bound + Duration::from_millis(25)).await;
+    assert_eq!(
+        store.whole_gate_calls_for_test(),
+        (None, None),
+        "a read that stepped out of the queue is still named as waiting"
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(store.whole_gate_calls_for_test(), (None, waiting));
+
+    listing.abort();
+    assert!(
+        listing.await.is_err_and(|ended| ended.is_cancelled()),
+        "the queued read is dropped"
+    );
+    assert_eq!(
+        store.whole_gate_calls_for_test(),
+        (None, None),
+        "a dropped read is still named as waiting"
+    );
+    drop(inside);
+}

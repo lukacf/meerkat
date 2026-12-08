@@ -75,7 +75,7 @@ use meerkat_core::lifecycle::{InputId, RunBoundaryReceipt, RunId};
 use tokio::sync::RwLock;
 
 use super::SpiError;
-use super::handoff::LockKey;
+use super::handoff::{GateShareWait, GateWholeWait, LockKey};
 use super::realm::{
     ArmedScopes, ScopeCell, ScopeDelta, ScopeFamily, ScopeGuard, ScopeId, ScopeState, SpiRealm,
 };
@@ -137,6 +137,14 @@ const GATE_QUEUE_BOUND_GROWTH: u32 = 2;
 /// lower, the others wait less and the read gives way sooner under steady
 /// overlap.
 const GATE_QUEUE_BOUND_CAP_ROUNDS: u32 = 4;
+
+/// The step a call's wait for a share of the gate is reported as when it
+/// lasts ([`meerkat_core::slow_await::warn_if_slow`]).
+const GATE_SHARE_WAIT_STEP: &str = "host store: wait for a share of the runtime store's gate";
+
+/// The step a cross-scope read's wait for the gate whole is reported as
+/// when it lasts.
+const GATE_WHOLE_WAIT_STEP: &str = "host store: wait for the runtime store's gate, whole";
 
 /// One runtime: a session scope. Its head pins the catalog entry, the
 /// machine lifecycle, the delivery authority and the boot facts; its rows
@@ -821,7 +829,8 @@ impl SpiRuntimeStore {
     /// Take the store's gate shared, as every call does: at once when no
     /// cross-scope read holds it or waits for it, and otherwise counted in
     /// the realm's hand-over record while this call is in the gate's queue
-    /// ([`super::handoff`]).
+    /// ([`super::handoff`]). A wait that lasts is reported, with the call
+    /// that has the gate whole or waits to have it.
     async fn shared_gate(&self) -> tokio::sync::OwnedRwLockReadGuard<()> {
         let taken = self.realm.handoff().try_or_queue(
             || Arc::clone(&self.gate).try_read_owned().ok(),
@@ -830,9 +839,13 @@ impl SpiRuntimeStore {
         match taken {
             Ok(share) => share,
             Err(queued) => {
-                queued
-                    .wait(Box::pin(Arc::clone(&self.gate).read_owned()))
-                    .await
+                let wait = GateShareWait::new(self.realm.handoff(), &self.gate);
+                meerkat_core::slow_await::warn_if_slow(
+                    &wait,
+                    GATE_SHARE_WAIT_STEP,
+                    Box::pin(queued.wait(Box::pin(Arc::clone(&self.gate).read_owned()))),
+                )
+                .await
             }
         }
     }
@@ -1005,52 +1018,75 @@ impl SpiRuntimeStore {
     /// While it is in the gate's queue the read is counted in the realm's
     /// hand-over record ([`super::handoff`]); leaving the queue drops that
     /// wait, on the release thread when calls are queued behind it.
-    async fn exclusive_gate(&self) -> WholeGate {
-        let mut slow = self.realm.slow_settles();
-        // Once the settle count can change no more, only the read's own
-        // bound takes it out of the queue.
-        let mut settles_gone = false;
-        let first_bound = self.realm.timing().max_commit_latency() * GATE_QUEUE_FIRST_BOUND_COMMITS;
-        let longest_bound = first_bound * GATE_QUEUE_BOUND_CAP_ROUNDS;
-        let mut bound = first_bound;
-        loop {
-            if let Ok(gate) = Arc::clone(&self.gate).try_write_owned() {
-                return self.whole(gate);
-            }
-            if settles_gone || *slow.borrow_and_update() == 0 {
-                let queued = match self.realm.handoff().try_or_queue(
-                    || Arc::clone(&self.gate).try_write_owned().ok(),
-                    || LockKey::gate(&self.gate),
-                ) {
-                    Ok(gate) => return self.whole(gate),
-                    Err(queued) => queued,
-                };
-                let mut wait = queued.wait(Box::pin(Arc::clone(&self.gate).write_owned()));
-                let left = tokio::select! {
-                    biased;
-                    gate = &mut wait => return self.whole(gate),
-                    // A settle turned slow. The watch's guard stays inside
-                    // this future (it is not `Send`).
-                    gone = async { slow.wait_for(|count| *count > 0).await.is_err() },
-                        if !settles_gone => LeftQueue::SlowSettle { gone },
-                    () = tokio::time::sleep(bound) => LeftQueue::BoundPassed,
-                };
-                // Out of the queue: the calls queued behind this read start.
-                drop(wait);
-                match left {
-                    LeftQueue::SlowSettle { gone } => settles_gone = gone,
-                    LeftQueue::BoundPassed => {
-                        tokio::time::sleep(SLOW_SETTLE_RETRY).await;
-                        bound = (bound * GATE_QUEUE_BOUND_GROWTH).min(longest_bound);
+    ///
+    /// `name` is the calling method's: the record keeps it as the call that
+    /// has the gate whole, or waits to have it, and a call that waits for a
+    /// share is told it. The read's own wait, over all its rounds, is
+    /// reported when it lasts, with the call inside the gate that has held
+    /// a scope longest.
+    async fn exclusive_gate(&self, name: &'static str) -> WholeGate {
+        let taken = self.realm.handoff().try_whole(&self.gate, name, || {
+            Arc::clone(&self.gate).try_write_owned().ok()
+        });
+        if let Some(gate) = taken {
+            return self.whole(gate);
+        }
+        let rounds = async {
+            let mut slow = self.realm.slow_settles();
+            // Once the settle count can change no more, only the read's own
+            // bound takes it out of the queue.
+            let mut settles_gone = false;
+            let first_bound =
+                self.realm.timing().max_commit_latency() * GATE_QUEUE_FIRST_BOUND_COMMITS;
+            let longest_bound = first_bound * GATE_QUEUE_BOUND_CAP_ROUNDS;
+            let mut bound = first_bound;
+            loop {
+                let taken = self.realm.handoff().try_whole(&self.gate, name, || {
+                    Arc::clone(&self.gate).try_write_owned().ok()
+                });
+                if let Some(gate) = taken {
+                    return self.whole(gate);
+                }
+                if settles_gone || *slow.borrow_and_update() == 0 {
+                    let queued =
+                        match self
+                            .realm
+                            .handoff()
+                            .try_or_queue_whole(&self.gate, name, || {
+                                Arc::clone(&self.gate).try_write_owned().ok()
+                            }) {
+                            Ok(gate) => return self.whole(gate),
+                            Err(queued) => queued,
+                        };
+                    let mut wait = queued.wait(Box::pin(Arc::clone(&self.gate).write_owned()));
+                    let left = tokio::select! {
+                        biased;
+                        gate = &mut wait => return self.whole(gate),
+                        // A settle turned slow. The watch's guard stays inside
+                        // this future (it is not `Send`).
+                        gone = async { slow.wait_for(|count| *count > 0).await.is_err() },
+                            if !settles_gone => LeftQueue::SlowSettle { gone },
+                        () = tokio::time::sleep(bound) => LeftQueue::BoundPassed,
+                    };
+                    // Out of the queue: the calls queued behind this read start.
+                    drop(wait);
+                    match left {
+                        LeftQueue::SlowSettle { gone } => settles_gone = gone,
+                        LeftQueue::BoundPassed => {
+                            tokio::time::sleep(SLOW_SETTLE_RETRY).await;
+                            bound = (bound * GATE_QUEUE_BOUND_GROWTH).min(longest_bound);
+                        }
+                    }
+                } else {
+                    tokio::select! {
+                        changed = slow.changed() => settles_gone = changed.is_err(),
+                        () = tokio::time::sleep(SLOW_SETTLE_RETRY) => {}
                     }
                 }
-            } else {
-                tokio::select! {
-                    changed = slow.changed() => settles_gone = changed.is_err(),
-                    () = tokio::time::sleep(SLOW_SETTLE_RETRY) => {}
-                }
             }
-        }
+        };
+        let wait = GateWholeWait::new(self.realm.handoff(), &self.gate);
+        meerkat_core::slow_await::warn_if_slow(&wait, GATE_WHOLE_WAIT_STEP, Box::pin(rounds)).await
     }
 
     fn whole(&self, gate: tokio::sync::OwnedRwLockWriteGuard<()>) -> WholeGate {
@@ -1063,9 +1099,11 @@ impl SpiRuntimeStore {
     /// A cross-scope read of the memory of `families`: exclusive gate (no
     /// commit in flight), and refused typed while the realm, or a scope of
     /// one of those families, is poisoned or quarantined
-    /// ([`SpiRealm::check_cross_scope_read_of`]).
+    /// ([`SpiRealm::check_cross_scope_read_of`]). `name` is the calling
+    /// method's, as for [`Self::exclusive_gate`].
     async fn cross_scope_read<T, F>(
         &self,
+        name: &'static str,
         families: &[ScopeFamily],
         op: F,
     ) -> Result<T, RuntimeStoreError>
@@ -1073,7 +1111,7 @@ impl SpiRuntimeStore {
         F: std::future::Future<Output = Result<T, RuntimeStoreError>> + Send,
         T: Send,
     {
-        let _gate = self.exclusive_gate().await;
+        let _gate = self.exclusive_gate(name).await;
         self.realm
             .check_cross_scope_read_of(families)
             .map_err(SpiError::into_read)?;
@@ -1090,15 +1128,17 @@ impl SpiRuntimeStore {
     /// never left out. A quarantined runtime the realm cannot name by its id
     /// (its store name hashes the id, and no call named it yet) comes in the
     /// third part, by its scope's name: the read answers every other runtime.
+    /// `name` is the calling method's, as for [`Self::exclusive_gate`].
     async fn cross_scope_read_per_runtime<T, F>(
         &self,
+        name: &'static str,
         op: F,
     ) -> Result<(T, Vec<(ScopeId, RefusedScope)>, Vec<RefusedScope>), RuntimeStoreError>
     where
         F: std::future::Future<Output = Result<T, RuntimeStoreError>> + Send,
         T: Send,
     {
-        let _gate = self.exclusive_gate().await;
+        let _gate = self.exclusive_gate(name).await;
         self.realm.check_realm().map_err(SpiError::into_read)?;
         let (refused, unnamed) = self.realm.refused_scopes_of(RUNTIME_FAMILY);
         let answer = Self::read_memory(op).await?;
@@ -1445,7 +1485,13 @@ impl SpiRuntimeStore {
 
     /// Hold the gate whole, as a cross-scope read does while it runs.
     pub(crate) async fn hold_whole_gate_for_test(&self) -> impl Drop + Send + '_ {
-        self.exclusive_gate().await
+        self.exclusive_gate("hold_whole_gate_for_test").await
+    }
+
+    /// The method that has the gate whole, and the method that has waited
+    /// longest to have it whole, as the realm's hand-over record keeps them.
+    pub(crate) fn whole_gate_calls_for_test(&self) -> (Option<&'static str>, Option<&'static str>) {
+        self.realm.handoff().whole_of_gate(&self.gate)
     }
 }
 
@@ -1503,9 +1549,17 @@ impl RuntimeSessionAuthorityOps for SpiRuntimeStore {
         self.realm
             .check_cross_scope_read_of(&[RUNTIME_FAMILY])
             .map_err(SpiError::into_write)?;
-        let gate = Arc::clone(&self.gate).try_write_owned().map_err(|_| {
-            RuntimeStoreError::WriteFailed("controller administration memory writer is busy".into())
-        })?;
+        let gate = self
+            .realm
+            .handoff()
+            .try_whole(&self.gate, "try_controller_mutation_custody", || {
+                Arc::clone(&self.gate).try_write_owned().ok()
+            })
+            .ok_or_else(|| {
+                RuntimeStoreError::WriteFailed(
+                    "controller administration memory writer is busy".into(),
+                )
+            })?;
         let gate = self.whole(gate);
         let inner =
             <InMemoryRuntimeStore as RuntimeSessionAuthorityOps>::try_controller_mutation_custody(
@@ -1732,7 +1786,7 @@ impl RuntimeSessionAuthorityOps for SpiRuntimeStore {
         &self,
         filter: meerkat_core::SessionFilter,
     ) -> Result<Vec<crate::store::RuntimeSessionCatalogEntry>, RuntimeStoreError> {
-        self.cross_scope_read(&[RUNTIME_FAMILY], <InMemoryRuntimeStore as RuntimeSessionAuthorityOps>::list_runtime_session_catalog_entries(&self.memory, filter)).await
+        self.cross_scope_read("list_runtime_session_catalog_entries", &[RUNTIME_FAMILY], <InMemoryRuntimeStore as RuntimeSessionAuthorityOps>::list_runtime_session_catalog_entries(&self.memory, filter)).await
     }
 
     async fn load_committed_whole_blob_bytes(
@@ -2071,6 +2125,7 @@ impl RuntimeStore for SpiRuntimeStore {
         &self,
     ) -> Result<Vec<(LogicalRuntimeId, RuntimeDeliveryAuthorityRecord)>, RuntimeStoreError> {
         self.cross_scope_read(
+            "list_runtime_delivery_authorities",
             &[RUNTIME_FAMILY],
             <InMemoryRuntimeStore as RuntimeStore>::list_runtime_delivery_authorities(&self.memory),
         )
@@ -2089,6 +2144,7 @@ impl RuntimeStore for SpiRuntimeStore {
     ) -> Result<RuntimeDeliveryAuthorityListing, RuntimeStoreError> {
         let (mut records, refused, unnamed) = self
             .cross_scope_read_per_runtime(
+                "list_runtime_delivery_authorities_or_unavailable",
                 <InMemoryRuntimeStore as RuntimeStore>::list_runtime_delivery_authorities(
                     &self.memory,
                 ),
@@ -2136,6 +2192,7 @@ impl RuntimeStore for SpiRuntimeStore {
     ) -> Result<Vec<LogicalRuntimeId>, RuntimeStoreError> {
         let (mut listed, refused, _unnamed) = self
             .cross_scope_read_per_runtime(
+                "list_runtimes_with_recovery_work",
                 <InMemoryRuntimeStore as RuntimeStore>::list_runtimes_with_recovery_work(
                     &self.memory,
                 ),
@@ -3020,7 +3077,7 @@ impl RuntimeStore for SpiRuntimeStore {
     /// refused typed only while a binding record scope is poisoned or
     /// quarantined.
     async fn list_mob_host_bindings(&self) -> Result<Vec<(String, Vec<u8>)>, RuntimeStoreError> {
-        let _gate = self.exclusive_gate().await;
+        let _gate = self.exclusive_gate("list_mob_host_bindings").await;
         self.realm
             .check_cross_scope_read_of(&[MOB_HOST_BINDING_FAMILY])
             .map_err(SpiError::into_read)?;
@@ -3142,7 +3199,7 @@ impl RuntimeStore for SpiRuntimeStore {
     /// exclusive: refused typed only while a revocation record scope is
     /// poisoned or quarantined.
     async fn list_mob_host_revocations(&self) -> Result<Vec<(String, Vec<u8>)>, RuntimeStoreError> {
-        let _gate = self.exclusive_gate().await;
+        let _gate = self.exclusive_gate("list_mob_host_revocations").await;
         self.realm
             .check_cross_scope_read_of(&[MOB_HOST_REVOCATION_FAMILY])
             .map_err(SpiError::into_read)?;

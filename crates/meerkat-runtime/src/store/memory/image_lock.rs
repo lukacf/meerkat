@@ -19,16 +19,25 @@
 //! The guard of a step is not `Send`. A step that awaited while it held the
 //! image would make its call's future not `Send`, and the store's calls must
 //! be: the compiler refuses such a step.
+//!
+//! A call's wait for the end of a custody is a watched await: when it lasts
+//! it is reported, with how long the custody has held the image.
 
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, PoisonError, TryLockError};
+
+use meerkat_core::time_compat::Instant;
 
 use crate::store::release_thread::ReleaseThread;
 use crate::tokio::sync::Notify;
 
+/// The step a call's wait for the end of a custody is reported as when it
+/// lasts ([`meerkat_core::slow_await::warn_if_slow`]).
+const CUSTODY_WAIT_STEP: &str = "runtime store: wait for the end of a controller custody";
+
 /// The image, and what the lock knows of a custody.
 struct Slot<T> {
-    /// A custody holds the image: no step starts.
-    custody: bool,
+    /// A custody holds the image, since then: no step starts.
+    custody: Option<Instant>,
     /// How many calls wait to be told that the custody ended. Counted under
     /// the slot's mutex, so the custody's end reads it exactly.
     waiting: usize,
@@ -53,7 +62,7 @@ impl<T> ImageLock<T> {
     pub(crate) fn new(image: T) -> Self {
         Self {
             slot: StdMutex::new(Slot {
-                custody: false,
+                custody: None,
                 waiting: 0,
                 #[cfg(test)]
                 steps_left_for_test: None,
@@ -69,24 +78,23 @@ impl<T> ImageLock<T> {
 
     /// Take the image for one step. Waits only while a custody holds it.
     pub(crate) async fn lock(&self) -> ImageGuard<'_, T> {
-        let mut call = WaitingCall {
-            lock: self,
-            counted: false,
-        };
+        let mut call = WaitingCall::new(self);
         // Most calls meet no custody and listen for nothing.
         if let Some(slot) = call.look() {
             return ImageGuard { slot };
         }
         loop {
-            let ended = self.custody_ended.notified();
-            let mut ended = std::pin::pin!(ended);
+            let mut ended = Box::pin(self.custody_ended.notified());
             // Listening before the look: a custody that ends between the
             // look and the wait still tells this call.
             ended.as_mut().enable();
             if let Some(slot) = call.look() {
                 return ImageGuard { slot };
             }
-            ended.await;
+            let wait = CustodyWait {
+                since: call.custody_since,
+            };
+            meerkat_core::slow_await::warn_if_slow(&wait, CUSTODY_WAIT_STEP, ended).await;
         }
     }
 
@@ -98,26 +106,23 @@ impl<T> ImageLock<T> {
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(TryLockError::WouldBlock) => return None,
         };
-        if slot.custody {
+        if slot.custody.is_some() {
             return None;
         }
-        slot.custody = true;
+        slot.custody = Some(Instant::now());
         Some(ImageCustody { lock: self })
     }
 
     /// Start a custody of the image, after any custody that holds it.
     #[cfg(test)]
     pub(crate) async fn custody(&self) -> ImageCustody<'_, T> {
-        let mut call = WaitingCall {
-            lock: self,
-            counted: false,
-        };
+        let mut call = WaitingCall::new(self);
         loop {
             let ended = self.custody_ended.notified();
             let mut ended = std::pin::pin!(ended);
             ended.as_mut().enable();
             if let Some(mut slot) = call.look() {
-                slot.custody = true;
+                slot.custody = Some(Instant::now());
                 return ImageCustody { lock: self };
             }
             ended.await;
@@ -127,7 +132,7 @@ impl<T> ImageLock<T> {
     /// Whether a custody holds the image now.
     #[cfg(test)]
     pub(crate) fn in_custody(&self) -> bool {
-        self.slot().custody
+        self.slot().custody.is_some()
     }
 
     /// Whether a step has the image now.
@@ -157,9 +162,20 @@ impl<T> ImageLock<T> {
 struct WaitingCall<'a, T> {
     lock: &'a ImageLock<T>,
     counted: bool,
+    /// Since when the custody that kept this call out at its last look has
+    /// held the image.
+    custody_since: Option<Instant>,
 }
 
 impl<'a, T> WaitingCall<'a, T> {
+    fn new(lock: &'a ImageLock<T>) -> Self {
+        Self {
+            lock,
+            counted: false,
+            custody_since: None,
+        }
+    }
+
     /// The image when no custody holds it. Otherwise the call is counted as
     /// waiting, until its next look or its drop.
     fn look(&mut self) -> Option<StdMutexGuard<'a, Slot<T>>> {
@@ -168,7 +184,8 @@ impl<'a, T> WaitingCall<'a, T> {
             slot.waiting = slot.waiting.saturating_sub(1);
             self.counted = false;
         }
-        if slot.custody {
+        self.custody_since = slot.custody;
+        if slot.custody.is_some() {
             slot.waiting += 1;
             self.counted = true;
             return None;
@@ -193,6 +210,25 @@ impl<T> Drop for WaitingCall<'_, T> {
         if self.counted {
             let mut slot = self.lock.slot();
             slot.waiting = slot.waiting.saturating_sub(1);
+        }
+    }
+}
+
+/// A call's wait for the end of a custody, as a line about it names it: the
+/// image, and for how long the custody has held it.
+struct CustodyWait {
+    since: Option<Instant>,
+}
+
+impl std::fmt::Display for CustodyWait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.since {
+            Some(since) => write!(
+                f,
+                "the in-memory image, in a controller custody for {} ms",
+                since.elapsed().as_millis()
+            ),
+            None => f.write_str("the in-memory image"),
         }
     }
 }
@@ -232,7 +268,7 @@ impl<T> Drop for ImageCustody<'_, T> {
     fn drop(&mut self) {
         let waiting = {
             let mut slot = self.lock.slot();
-            slot.custody = false;
+            slot.custody = None;
             slot.waiting
         };
         // A call counted as waiting listens already, or looks again before

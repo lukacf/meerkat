@@ -212,6 +212,7 @@ pub fn start_meta_runtime_with_options(
         gating_audit: Vec::new(),
         gating_resolution_observers: GatingResolutionObservers::default(),
         gating_notice_queue: Vec::new(),
+        gating_notices_held: Vec::new(),
         gating_escalation_routes: GatingEscalationRoutes::default(),
         gating_changes: tokio::sync::broadcast::channel(64).0,
         gating_retention: RecordRetention::Process,

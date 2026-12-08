@@ -1846,14 +1846,22 @@ impl UnifiedRuntime {
     /// Register an observer for gating pending-entry resolutions
     /// (decisions and timeout fallbacks) — the seam the memory steward's
     /// gated promotions commit through (§10.2).
+    ///
+    /// The first observer is told at once of the timeouts the launch
+    /// applied when it restored its gating state: that restore runs before
+    /// any observer exists, and its notices are held for this one.
     pub async fn register_gating_resolution_observer(
         &self,
         observer: Arc<dyn crate::runtime::GatingResolutionObserver>,
     ) {
-        self.module_runtime
-            .lock()
-            .await
-            .register_gating_resolution_observer(observer);
+        let due = {
+            let mut owner = self.module_runtime.lock().await;
+            owner.register_gating_resolution_observer(observer);
+            owner.gating_notices_due()
+        };
+        // Delivered after the owner's lock is released: an observer may
+        // take other owners.
+        due.deliver();
     }
 
     /// Test builds only: how many gating-resolution observers are

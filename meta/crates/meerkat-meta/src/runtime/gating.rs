@@ -381,7 +381,15 @@ impl MetaRuntimeHandle {
             .collect();
         self.gating_audit = snapshot.audit;
         self.refresh_gating_timeouts();
-        self.flush_gating_notices();
+        // A launch restores before any observer of resolutions exists. The
+        // notices of the timeouts just applied are held for the first
+        // observer, not delivered to nobody.
+        if self.gating_resolution_observers.is_empty() {
+            self.gating_notices_held
+                .append(&mut self.gating_notice_queue);
+        } else {
+            self.flush_gating_notices();
+        }
         Ok(())
     }
 
@@ -1194,10 +1202,24 @@ impl MetaRuntimeHandle {
     }
 
     fn take_gating_notices(&mut self) -> GatingNoticeBatch {
-        GatingNoticeBatch {
-            notices: std::mem::take(&mut self.gating_notice_queue),
-            observers: self.gating_resolution_observers.observers(),
-        }
+        let observers = self.gating_resolution_observers.observers();
+        // The notices a restore held go out with the first batch an
+        // observer can receive, ahead of the notices made since.
+        let mut notices = if observers.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.gating_notices_held)
+        };
+        notices.append(&mut self.gating_notice_queue);
+        GatingNoticeBatch { notices, observers }
+    }
+
+    /// The notices this owner has for its observers now, the ones a restore
+    /// held for the first observer among them. For the caller that just
+    /// registered an observer under the owner's lock: it delivers the batch
+    /// once it has released the lock.
+    pub(crate) fn gating_notices_due(&mut self) -> GatingNoticeBatch {
+        self.take_gating_notices()
     }
 
     fn decide_gating_action_as(

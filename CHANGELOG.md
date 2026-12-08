@@ -135,6 +135,14 @@ them.
   a latent behavior of the public machine API; the runtime currently has no
   caller of this signal.
 
+- A push's `Published floor` job is no longer cancelled while it is still
+  building. After a Core release a product's floor compiles the registry
+  copies of the new version with a cold cache. Connect's floor, which
+  builds 39 published crates, did not finish inside the lane's 60 minutes
+  on such a run and was cancelled; the `CI gate` requires the lane, so a
+  cancelled floor fails the run whatever else passed. A push or a dispatch
+  now gives the job 180 minutes, and a pull request keeps 60. CI only.
+
 - Replayed assistant transcript deltas for discarded realtime responses are
   ignored as duplicates instead of returning an ambiguous-transition error.
   **Store compatibility:** these accepted duplicate events are now persisted in

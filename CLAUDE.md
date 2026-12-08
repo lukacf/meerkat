@@ -810,7 +810,18 @@ and its CI must be green before a release tag (`require_ci_green`):
   its package or skips itself when a binary is missing, every workspace-only
   test file is left out in both the crate's `[package] exclude` and
   `ci/standalone-workspace-only.toml`, and a crate whose tests need features
-  or a stack prints the exact `cargo test` command in its README).
+  or a stack prints the exact `cargo test` command in its README). It also
+  lints the workflow files (`make workflow-lint`, with the sha256-pinned
+  actionlint `scripts/install-actionlint.sh` installs): every file under
+  `.github/workflows`, and through them the metadata and inputs of the local
+  actions they use, fails on an expression that names a context its key does
+  not have (GitHub refuses such a file whole, so a scheduled or dispatch-only
+  workflow would not start), an unknown key, a `needs` on a missing job, an
+  undeclared input of a local action or a reusable workflow, and a
+  configuration variable `.github/actionlint.yaml` does not list. The same
+  command must first fail on each fixture defect under
+  `scripts/tests/fixtures/workflow-lint`; it reads neither the steps inside
+  a composite action nor the `run:` scripts.
 - `ci-lanes-selftest` (`make ci-lanes-selftest`) and
   `path-classifier-selftest` (`make path-classifier-selftest`) (always): the
   planner self-tests, each in a job of its own beside `fmt-governance`; like

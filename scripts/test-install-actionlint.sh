@@ -541,6 +541,19 @@ check "lint-env-missing: an ACTIONLINT that is no executable is refused" exit_is
 check "lint-env-missing: and named" has_line stderr "workflow-lint: ACTIONLINT=$TEST_ROOT/no-such-binary is not an executable"
 check "lint-env-missing: the binary on PATH is not used instead" never_ran
 
+# No cache directory to look in (neither XDG_CACHE_HOME nor HOME): the
+# binary on PATH is still taken, and without one the refusal says so.
+run_lint lint-no-home plain "$STANDINS/pinned" HOME=
+check "lint-no-home: without a cache directory the binary on PATH is taken" exit_is 0
+check "lint-no-home: it linted" ran_is "pinned -version token=
+pinned ${OPTIONS} token="
+
+run_lint lint-no-home-no-binary plain - HOME=
+check "lint-no-home-no-binary: without a cache directory and a binary the lint refuses" exit_is 2
+check "lint-no-home-no-binary: it says where it looked" has_line stderr \
+  "workflow-lint: actionlint ${version} is not installed (not at the installer's directory, not on PATH). ${hint}"
+check "lint-no-home-no-binary: it says nothing was checked" not_checked
+
 run_lint lint-files plain "$STANDINS/pinned" STUB_ACTIONLINT_EXIT=1 -- one.yml "two files.yml"
 check "lint-files: findings in named files are exit 1" exit_is 1
 check "lint-files: the files follow the same options" ran_is "pinned -version token=

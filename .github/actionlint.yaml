@@ -1,0 +1,54 @@
+# Configuration of the workflow lint: `make workflow-lint`
+# (scripts/workflow-lint.sh) runs actionlint, the release
+# scripts/install-actionlint.sh pins, over every file under .github/workflows
+# with this file.
+
+# Every configuration variable (`vars.<NAME>`) a workflow or a local action
+# reads. With this list a name that is not on it is a finding. Without it a
+# misspelled name passes: on GitHub a name no variable has evaluates to an
+# empty string, and the condition or the value that reads it changes without
+# an error. A change that reads a new variable adds its name here.
+config-variables:
+  - MEERKAT_BUILDBUDDY_BATCH_JOBS
+  - MEERKAT_BUILDBUDDY_CI_IMAGE
+  - MEERKAT_BUILDBUDDY_CI_JOBS
+  - MEERKAT_BUILDBUDDY_EXECUTOR_IMAGE
+  - MEERKAT_BUILDBUDDY_EXECUTOR_POOL
+  - MEERKAT_CI_META_UNIT_RUNNER
+  - MEERKAT_CI_PUSH_RUNNER
+  - MEERKAT_CI_RUNNER
+  - MEERKAT_GCP_BUILDBUDDY_BOOT_DISK_GB
+  - MEERKAT_GCP_BUILDBUDDY_CACHE_DISK_GB
+  - MEERKAT_GCP_BUILDBUDDY_CACHE_DISK_TYPE
+  - MEERKAT_GCP_BUILDBUDDY_CONTROL_DATA_DISK_GB
+  - MEERKAT_GCP_BUILDBUDDY_CONTROL_IMAGE
+  - MEERKAT_GCP_BUILDBUDDY_CONTROL_INSTANCE
+  - MEERKAT_GCP_BUILDBUDDY_CONTROL_MACHINE_TYPE
+  - MEERKAT_GCP_BUILDBUDDY_DOWN_MODE
+  - MEERKAT_GCP_BUILDBUDDY_ENABLED
+  - MEERKAT_GCP_BUILDBUDDY_MACHINE_TYPE
+  - MEERKAT_GCP_BUILDBUDDY_MIG
+  - MEERKAT_GCP_BUILDBUDDY_TARGET_SIZE
+  - MEERKAT_GCP_BUILDBUDDY_WAIT_ON_DOWN
+  - MEERKAT_GCP_BUILDBUDDY_WAIT_TIMEOUT
+  - MEERKAT_GCP_PROJECT_ID
+  - MEERKAT_GCP_REGION
+  - MEERKAT_GCP_SERVICE_ACCOUNT
+  - MEERKAT_GCP_WORKLOAD_IDENTITY_PROVIDER
+  - MEERKAT_GCP_ZONE
+  - MEERKAT_RELEASE_BUILDBUDDY
+  - MEERKAT_RELEASE_BUILDBUDDY_JOBS
+  - MEERKAT_SCCACHE_GCS_BUCKET
+
+# Findings that are not defects, each with its reason. A pattern is a regular
+# expression over the finding's message, and applies to its file only.
+paths:
+  .github/workflows/release.yml:
+    ignore:
+      # The full-graph validation job passes the string 'false' to
+      # buildbuddy.yml's `repository_cache` input, whose type is string
+      # ('restore' or 'false'). The value is quoted, so it is a YAML string
+      # and GitHub passes a string. The linter types the text of the value,
+      # whatever the quotes, and so reports a boolean given to a string
+      # input.
+      - 'input "repository_cache" is typed as string by reusable workflow "\./\.github/workflows/buildbuddy\.yml"\. bool value cannot be assigned'

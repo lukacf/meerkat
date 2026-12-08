@@ -16,7 +16,9 @@ name: CI
 #   fmt-governance  - always: fmt, docs, semver self-test, version parity,
 #                     lock consistency, release-tooling self-tests, and the
 #                     ripgrep tombstone scans (legacy surface names,
-#                     session-control routes, deprecated backend)
+#                     session-control routes, deprecated backend), plus the
+#                     workflow lint (make workflow-lint: every workflow file,
+#                     with the pinned actionlint)
 #   ci-lanes-selftest - always, beside fmt-governance: make
 #                     ci-lanes-selftest (the lane classifier, the gate's
 #                     consistency with the job conditions, release-projection
@@ -618,6 +620,25 @@ jobs:
           shared-key: ci-registry
           cache-targets: "false"
           cache-on-failure: true
+
+      # No pull request runs nightly.yml, release.yml or another scheduled or
+      # dispatch-only workflow, and GitHub refuses a whole workflow file for
+      # one expression that names a context its key does not have (the
+      # `runner` context in a job-level `env`, say): the first sign would be
+      # a run that does not start. So every workflow file is linted here, and
+      # through them the metadata and inputs of the local actions they use.
+      # scripts/install-actionlint.sh takes the pinned actionlint release
+      # (through the API with the job's own token first, then the release
+      # URL) and unpacks it only once its sha256 matches. `make workflow-lint`
+      # first requires the lint to fail on each fixture defect under
+      # scripts/tests/fixtures/workflow-lint, then lints the tree.
+      - name: Install the pinned workflow linter
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/install-actionlint.sh
+
+      - name: Workflow files pass the linter
+        run: make workflow-lint
 
       - name: Format check
         run: make fmt-check

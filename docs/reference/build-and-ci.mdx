@@ -482,7 +482,7 @@ the exact-tree attestation; nightly and the release tag carry the rest):
 | Lane | `pull_request` | `push: main` | nightly | release tag |
 | --- | --- | --- | --- | --- |
 | `changes`: classify the diff with `scripts/ci-cargo-lanes.mjs --event <event>`; a `Cargo.lock`-only global change is scoped to the members that resolve a changed lock entry; a push to `main` diffs against the last main commit whose run completed green with an attestation (`scripts/ci-push-base.mjs`, run by the payload base's own copy of `scripts/ci-push-plan-base.mjs` from HEAD's first parent only when that parent is the payload base, its answer accepted only as an ancestor of HEAD), or plans the whole workspace without one or for a push of several commits | yes | yes | - | - |
-| `fmt-governance`: fmt, docs, semver self-test, version parity, lock consistency, generated BUILD freshness (`node scripts/generate-bazel-rust-builds.mjs --check`), release config, ripgrep tombstone scans (legacy surface, session-control routes, deprecated backend) | yes | yes | - | - |
+| `fmt-governance`: fmt, docs, semver self-test, version parity, lock consistency, generated BUILD freshness (`node scripts/generate-bazel-rust-builds.mjs --check`), release config, ripgrep tombstone scans (legacy surface, session-control routes, deprecated backend), the [workflow lint](#workflow-lint) (`make workflow-lint`) | yes | yes | - | - |
 | `ci-lanes-selftest` and `path-classifier-selftest`: the lane and path classifier self-tests (`make ci-lanes-selftest`, `make path-classifier-selftest`), each in a job of its own beside `fmt-governance` | yes | yes | - | - |
 | `ratchets`: schema/SDK/RPC/REST freshness when contract paths changed; machine and protocol drift when machine authority changed; machine poster coverage and freshness when machine authority or a poster input (`scripts/machine-posters-changed`) changed; the runtime authority bypass audit (`runtime-authority-bypass`, which reads every production Rust source of the workspace) when Rust, machine authority or a dogma document changed | yes | yes | - | - |
 | `governance-gates`: the typed governance gates (`rmat-audit`, whose three audits run concurrently, and `seam-inventory`), and beside it `governance-docs-gate` (`machine-authority-docs-gate`), when machine authority or a dogma document changed | yes | yes | - | - |
@@ -727,6 +727,28 @@ PRs and failed runs emit no such attestation.
 `.github/workflows/cargo.yml` remains a separate reusable/manual workflow with
 its own `Cargo lane gate`; it is a diagnostic fallback, not the per-push job
 graph.
+
+### Workflow lint
+
+No pull request runs `nightly.yml`, `release.yml` or another scheduled or
+dispatch-only workflow, and GitHub refuses a whole workflow file for one
+expression that names a context its key does not have (the `runner` context
+in a job-level `env`, for one): the first sign would be a run that does not
+start. `make workflow-lint`, a step of `fmt-governance`, runs
+[actionlint](https://github.com/rhysd/actionlint) over every file under
+`.github/workflows`, and through them over the metadata and inputs of the
+local actions they use. It fails on such an expression, an unknown key, a
+`needs` on a job that does not exist, an input a local action or a reusable
+workflow does not declare, and a configuration variable
+`.github/actionlint.yaml` does not list (that file also holds the ignores,
+each with its reason). Before it lints the tree, the same command has to fail
+on each fixture defect under `scripts/tests/fixtures/workflow-lint`.
+
+`scripts/install-actionlint.sh` installs the one release the check runs,
+verified against a pinned sha256, on Linux and macOS; without that binary the
+target fails and says so. The lint does not read the steps inside a composite
+action, and its shellcheck and pyflakes integrations are off, so `run:`
+scripts are not checked.
 
 ### Known limits
 

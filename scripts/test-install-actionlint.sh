@@ -670,6 +670,19 @@ cat > "$blocked_workflows/indented.yml" <<'EOF'
     pull_request_target: {}
   jobs: {}
 EOF
+cat > "$blocked_workflows/next-line-flow-sequence.yml" <<'EOF'
+name: Flow sequence on the line after the key
+on:
+  [push, pull_request_target]
+jobs: {}
+EOF
+cat > "$blocked_workflows/next-line-flow-mapping.yml" <<'EOF'
+name: Flow mapping on the lines after the key
+on:
+  { push: {},
+    pull_request_target: {} }
+jobs: {}
+EOF
 cat > "$blocked_workflows/elsewhere.yml" <<'EOF'
 # pull_request_target is not an event of this workflow
 name: Elsewhere
@@ -707,11 +720,11 @@ run_lint lint-blocked-event blocked-event "$STANDINS/pinned"
 check "lint-blocked-event: a workflow started by the blocked event is exit 1" exit_is 1
 for found in "mapping.yml:5:3" "scalar.yml:2:5" "flow-sequence.yml:2:12" "block-sequence.yml:4:5" \
   "unindented-sequence.yml:4:3" "quoted.yml:3:3" "flow-mapping.yml:2:16" "spread-flow.yml:4:3" \
-  "commented.yml:4:3" "indented.yml:3:5"; do
+  "commented.yml:4:3" "indented.yml:3:5" "next-line-flow-sequence.yml:3:10" "next-line-flow-mapping.yml:4:5"; do
   check "lint-blocked-event: found at ${found}" has_line stdout ".github/workflows/${found}: ${blocked}"
 done
 check "lint-blocked-event: and nowhere else (a comment, an input, a variable, a condition, a script, a nested \`on\`, a longer name)" \
-  test "$(grep -c -F '[blocked-event]' "$case_dir/stdout")" = 10
+  test "$(grep -c -F '[blocked-event]' "$case_dir/stdout")" = 12
 check "lint-blocked-event: the verdict says the check failed" has_line stderr \
   "workflow-lint: the findings above fail the check (actionlint ${version}); a finding of the linter that is not a defect gets an ignore in .github/actionlint.yaml, with its reason"
 

@@ -301,6 +301,22 @@ g commit -qam moved-into-tests
 [[ "$(classify "$(g rev-parse HEAD)")" == 0 ]] \
   || fail "live state renamed out of a compiled file into a test file classified not live"
 
+# The same question asked of this checkout: the file whose names started
+# those runs is in no scenario binary; the module that declares it and the
+# scenarios' own source are.
+test_only="${ROOT}/scripts/live-gate-test-only"
+if git -C "$ROOT" rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
+  out_of_build="$(cd "$ROOT" && "$test_only" HEAD \
+    crates/meerkat-runtime/src/meerkat_machine_tests.rs \
+    crates/meerkat-runtime/src/meerkat_machine/mod.rs \
+    tests/integration/tests/gpt_live_public_e2e.rs)" \
+    || fail "scripts/live-gate-test-only failed on this checkout"
+  [[ "$out_of_build" == crates/meerkat-runtime/src/meerkat_machine_tests.rs ]] \
+    || fail "of the runtime's machine tests, the module that declares them and the scenarios' source, only the first should be out of every scenario build; got: ${out_of_build}"
+else
+  echo "live_gate_selftest: ${ROOT} is no git checkout; the row that asks about this checkout did not run" >&2
+fi
+
 # An unknown revision is an error, never "not live".
 [[ "$(classify deadbeefdeadbeef)" == 2 ]] || fail "an unknown revision did not fail closed"
 

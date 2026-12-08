@@ -28,11 +28,14 @@ counted with the modules of every part.
 
 Only a test build reads a test module's files: the compiler does not look
 for the file of a `mod` that its cfg leaves out. So the crate's package
-leaves them out. With `package_manifest` in the list, this tool keeps the
-manifest's `[package] exclude` equal to the files of the library's test
-modules, but the ones `packaged_test_files` states with the reason the
-package needs them. A manifest that `apply` rewrote is a changed input of
-the Bazel module lock (`make buildbuddy-lock-update`).
+leaves them out. With `package_manifest` in the list, this tool checks that
+the manifest's `[package] exclude` leaves out every file of the library's
+test modules, but the ones `packaged_test_files` states with the reason the
+package needs them, and nothing that a build reads. The list names
+patterns, so a new test module file with a usual name (`a_tests.rs`, a file
+in a `tests` directory) is covered as it stands; for a file no pattern
+covers `apply` writes a line. A manifest that `apply` rewrote is a changed
+input of the Bazel module lock (`make buildbuddy-lock-update`).
 
     unit-test-parts.py check     the tree is consistent and matches the list
     unit-test-parts.py apply     assign what is unassigned, write gates + list
@@ -43,7 +46,8 @@ the Bazel module lock (`make buildbuddy-lock-update`).
     unit-test-parts.py filter N  print the nextest filter of part N's row
                                  (nothing for the first part), from the list
 
-Rules (check fails on each; apply restores the first six):
+Rules (check fails on each; apply restores the first six, but it renames no
+file):
   - a module that names a gated module (`super::NAME`, `NAME::item`, ...) is
     gated to the same part: a part's build leaves the other parts' modules
     out, so a use from another part or from ungated code would not compile;
@@ -63,14 +67,16 @@ Rules (check fails on each; apply restores the first six):
     of its own among the module's attributes) or a line of the crate root's
     lint attribute: a part attribute this tool cannot attach to such a module
     would compile in one part and be in no later part's filter;
-  - the package's exclude list names every file of a test module of the
+  - the package's exclude list leaves out every file of a test module of the
     library, its own and the ones declared inside it, whatever its test
-    attribute says beside `test`, and no other Rust source of the crate: a
-    build of the package would not find that one;
-  - no code outside a test module includes a test module file the package
-    leaves out (`include_str!` and its kin, of a path written out), and no
-    bin target loads one as a module of its own: state such a file in
-    `packaged_test_files`;
+    attribute says beside `test`, by a pattern or by a line of its own, and
+    no Rust source that a build reads: a build of the package would not find
+    that one. A source a build reads whose name a pattern matches is
+    renamed, or listed as `!path` after the pattern;
+  - no code outside a test module includes a file the package leaves out
+    (`include_str!` and its kin, of a path written out), and no bin target
+    loads a test module file as a module of its own: state such a test
+    module file in `packaged_test_files`;
   - every `mod` of the crate is read. check, plan and apply stop on a module
     declared inside a macro or a block, a `mod NAME;` that resolves to no
     file or to a file another `mod` loads, a source file no `mod` reaches, a
@@ -341,9 +347,24 @@ class Source:
 class Package:
     """The `[package] exclude` list of the crate's manifest, as this tool reads and writes it.
 
-    One entry a line between `exclude = [` and `]`, each a whole path from
-    the crate root: a file (`/src/a_tests.rs`) or a directory (`/tests/`).
+    One entry a line between `exclude = [` and `]`. Cargo reads each entry
+    as a gitignore pattern, and the last entry that names a file decides.
+    This tool reads the forms below and stops on any other, so that what
+    it says the package leaves out is what Cargo leaves out:
+      - a whole path from the crate root: a file (`/src/a_tests.rs`), or a
+        directory with a closing `/` (`/tests/`);
+      - a name at any depth under a directory, `*` standing for any run of
+        characters within the name: every file or directory of that name
+        (`/src/**/*_tests.rs`), or with a closing `/` only a directory
+        (`/src/**/tests/`);
+      - `!` before a whole file path: the package holds that file although
+        a name before it leaves it out.
     """
+
+    FORMS = (
+        "this tool reads a whole path from the crate root (a file, or a directory with a closing `/`), a name at any "
+        "depth under a directory (`/src/**/*_tests.rs`, `/src/**/tests/`), and `!` before a whole file path"
+    )
 
     def __init__(self, config):
         self.path = os.path.join(ROOT, config["package_manifest"])
@@ -363,19 +384,48 @@ class Package:
         if not isinstance(declared, list) or written != declared:
             raise SystemExit(
                 f"unit-test-parts: {self.name} `[package] exclude` is not a list this tool reads: `exclude = [`, then one "
-                'quoted path and a comma on each line (`    "/src/a_tests.rs",`), then `]`'
+                'quoted entry and a comma on each line (`    "/src/a_tests.rs",`), then `]`'
             )
-        for entry in declared:
-            if not entry.startswith("/") or re.search(r"[*?\[\]!{}]", entry):
-                raise SystemExit(
-                    f"unit-test-parts: {self.name} `[package] exclude` holds {entry!r}: this tool reads a whole path "
-                    "from the crate root, a file or a directory with a closing `/`"
-                )
         self.entries = declared
+        self.rules = [self.rule(entry) for entry in declared]
+
+    def rule(self, entry):
+        """One entry in the form this tool reads it."""
+        keep = entry.startswith("!")
+        text = entry[1:] if keep else entry
+        if re.fullmatch(r"(?:/[^/*?\[\]!{}]+)+/?", text) and not (keep and text.endswith("/")):
+            return {"text": entry, "kind": "keep" if keep else "dir" if text.endswith("/") else "file", "path": text}
+        named = None if keep else re.fullmatch(r"((?:/[^/*?\[\]!{}]+)+/)\*\*/([^/?\[\]!{}]+)(/?)", text)
+        if named and "**" not in named.group(2):
+            name = re.compile("".join("[^/]*" if char == "*" else re.escape(char) for char in named.group(2)))
+            return {"text": entry, "kind": "name", "base": named.group(1), "name": name, "dirs": bool(named.group(3))}
+        raise SystemExit(f"unit-test-parts: {self.name} `[package] exclude` holds {entry!r}: {self.FORMS}")
+
+    @staticmethod
+    def reach(rule, path):
+        """How an entry leaves the file at this package path out: "file" by the file itself, "above" by a directory over it, or None."""
+        if rule["kind"] == "file":
+            return "file" if path == rule["path"] else None
+        if rule["kind"] == "dir":
+            return "above" if path.startswith(rule["path"]) else None
+        if rule["kind"] == "name" and path.startswith(rule["base"]):
+            *above, last = path[len(rule["base"]):].split("/")
+            if any(rule["name"].fullmatch(segment) for segment in above):
+                return "above"
+            if not rule["dirs"] and rule["name"].fullmatch(last):
+                return "file"
+        return None
 
     def covers(self, path):
-        """Whether the list leaves the file at this package path out."""
-        return any(path == entry or (entry.endswith("/") and path.startswith(entry)) for entry in self.entries)
+        """The entry by which the list leaves the file at this package path out, or None: the last entry that names the file decides."""
+        found = None
+        for rule in self.rules:
+            if rule["kind"] == "keep":
+                if rule["path"] == path:
+                    found = None
+            elif self.reach(rule, path):
+                found = rule
+        return found
 
     def write(self, entries):
         self.lines[self.first + 1:self.last] = [f'    "{entry}",' for entry in entries]
@@ -602,15 +652,26 @@ class Tree:
             for module in self.found
         )
 
+    def package_path(self, path):
+        """A file's path in the package (`/src/a.rs`), or None for a file outside the crate."""
+        inside = os.path.relpath(path, self.package.crate)
+        return None if inside.startswith("..") else "/" + inside.replace(os.sep, "/")
+
     def test_files(self):
         """The files only a test build reads, by their path in the package: every file a test module of the library loads."""
-        crate = self.package.crate
         return {
-            "/" + os.path.relpath(path, crate).replace(os.sep, "/"): module
+            self.package_path(path): module
             for module in [*self.candidates, *self.support]
             for path in sorted(module["own"])
-            if not os.path.relpath(path, crate).startswith("..")
+            if self.package_path(path)
         }
+
+    def build_files(self):
+        """The Rust sources a build without tests reads, by their path in the package: what the library and the bin targets load outside every test module."""
+        test_only = set()
+        for module in self.found:
+            test_only |= module["own"]
+        return {self.package_path(path) for path in self.reached if path not in test_only and self.package_path(path)}
 
     def uses_of(self, candidate):
         """The sites outside the module's own lines that seem to name it."""
@@ -721,21 +782,33 @@ def stated_test_files(tree):
 def package_list(tree):
     """The `[package] exclude` list apply writes.
 
-    What this tool does not judge stays as written (a directory, a file that
-    is no Rust source of the crate); then every test module file, sorted,
-    but the ones a stated reason keeps in the package.
+    What this tool does not write stays as written: a directory, a name, a
+    file that is no Rust source of the crate. Then every test module file
+    those do not cover, sorted, but the ones a stated reason keeps in the
+    package. Last the `!` entries: a stated test module file that a name
+    matches, and a listed file that is no test module file.
     """
     package = tree.package
     stated, _wrong = stated_test_files(tree)
+    tests = tree.test_files()
     kept = [
-        entry for entry in package.entries
-        if entry.endswith("/") or (os.path.exists(os.path.join(package.crate, entry[1:])) and os.path.join(package.crate, entry[1:]) not in tree.files)
+        rule for rule in package.rules
+        if rule["kind"] in ("dir", "name")
+        or (rule["kind"] == "file" and os.path.exists(os.path.join(package.crate, rule["path"][1:])) and os.path.join(package.crate, rule["path"][1:]) not in tree.files)
     ]
-    files = sorted(
-        path for path in tree.test_files()
-        if path not in stated and not any(entry.endswith("/") and path.startswith(entry) for entry in kept)
-    )
-    return [*kept, *files]
+
+    def by_name(path):
+        # A name leaves the file itself out, and no directory over it is left out.
+        reached = [package.reach(rule, path) for rule in kept]
+        return "above" not in reached and any(rule["kind"] == "name" and how == "file" for rule, how in zip(kept, reached))
+
+    files = sorted(path for path in tests if path not in stated and not any(package.reach(rule, path) for rule in kept))
+    keeps = {path for path in stated if path in tests and by_name(path)}
+    for rule in package.rules:
+        path = rule["path"] if rule["kind"] == "keep" else None
+        if path and path not in tests and os.path.isfile(os.path.join(package.crate, path[1:])) and by_name(path):
+            keeps.add(path)
+    return [*(rule["text"] for rule in kept), *files, *(f"!{path}" for path in sorted(keeps))]
 
 
 def package_problems(tree):
@@ -744,7 +817,8 @@ def package_problems(tree):
     A test module's files are read by a test build only: the compiler does
     not look for the file of a `mod` its cfg leaves out, whatever the test
     attribute says beside `test`. So the package leaves every one of them
-    out, and nothing a build without tests reads may be among them.
+    out, and nothing a build without tests reads may be among what the list
+    leaves out, by a line or by a name.
     """
     if tree.package is None:
         return []
@@ -752,10 +826,14 @@ def package_problems(tree):
     stated, found = stated_test_files(tree)
     tests = tree.test_files()
     for path, module in tests.items():
+        by = package.covers(path)
         if path in stated:
-            if package.covers(path):
-                found.append(f"{path} is in `packaged_test_files` and in {package.name} `[package] exclude`: the package holds a file or leaves it out")
-        elif not package.covers(path):
+            if by:
+                found.append(
+                    f"{path} is in `packaged_test_files` and in {package.name} `[package] exclude` (`{by['text']}`): the package "
+                    "holds a file or leaves it out"
+                )
+        elif not by:
             found.append(
                 f"{path} is a file of the test module {module['key']} and the package holds it: only a test build reads it. "
                 f"Run `scripts/unit-test-parts.py apply`, which adds it to {package.name} `[package] exclude`, or state in "
@@ -764,23 +842,64 @@ def package_problems(tree):
     for path in stated:
         if path not in tests:
             found.append(f"`packaged_test_files` names {path}, which is no file of a test module")
-    for entry in package.entries:
-        absolute = os.path.join(package.crate, entry[1:])
-        if entry.endswith("/") or entry in tests:
+    for index, rule in enumerate(package.rules):
+        if rule["kind"] not in ("file", "keep"):
             continue
-        if not os.path.exists(absolute):
-            found.append(f"{package.name} `[package] exclude` names {entry}, which does not exist")
-        elif absolute in tree.files:
-            found.append(f"{package.name} `[package] exclude` names {entry}, which is no file of a test module: a build of the package would not find it")
+        entry, path = rule["text"], rule["path"]
+        absolute = os.path.join(package.crate, path[1:])
+        if rule["kind"] == "file":
+            if path in tests:
+                continue
+            if os.path.isdir(absolute):
+                found.append(f"{package.name} `[package] exclude` names {entry}, a directory: write it with a closing `/`")
+            elif not os.path.exists(absolute):
+                found.append(f"{package.name} `[package] exclude` names {entry}, which does not exist")
+            elif absolute in tree.files:
+                found.append(f"{package.name} `[package] exclude` names {entry}, which is no file of a test module: a build of the package would not find it")
+            continue
+        # A `!` entry: the package holds a file whose name an entry before it leaves out.
+        over = next((other for other in package.rules if other["kind"] != "keep" and package.reach(other, path) == "above"), None)
+        if not os.path.isfile(absolute):
+            found.append(f"{package.name} `[package] exclude` names {entry}, which is no file")
+        elif over:
+            found.append(
+                f"{package.name} `[package] exclude` names {entry} under a directory it leaves out (`{over['text']}`): this tool "
+                "reads `!` only for a file that a name leaves out"
+            )
+        elif not any(other["kind"] == "name" and package.reach(other, path) == "file" for other in package.rules[:index]):
+            found.append(f"{package.name} `[package] exclude` names {entry}, which no name before it leaves out")
     # What a build without tests reads must stay in the package.
+    for path in sorted(tree.build_files()):
+        by = package.covers(path)
+        if by is None or by["kind"] == "file":
+            continue  # a whole path is refused above
+        if package.reach(by, path) == "above":
+            found.append(
+                f"{path} is no file of a test module and {package.name} `[package] exclude` leaves its directory out (`{by['text']}`): "
+                "a build of the package would not find it. Move it out of that directory"
+            )
+        else:
+            found.append(
+                f"{path} is no file of a test module and {package.name} `[package] exclude` leaves it out (`{by['text']}`): "
+                f"a build of the package would not find it. Rename it, or list it in that exclude as `!{path}` after `{by['text']}`"
+            )
     left_out = {os.path.join(package.crate, path[1:]): path for path in tests if path not in stated}
     for path in sorted(tree.sources):
         for line, written in tree.sources[path].includes:
+            if tree.in_test_module(path, line):
+                continue
             target = os.path.normpath(os.path.join(os.path.dirname(path), written))
-            if target in left_out and not tree.in_test_module(path, line):
+            inside = tree.package_path(target)
+            by = package.covers(inside) if inside else None
+            if target in left_out:
                 found.append(
                     f"{tree.rel(path)}:{line + 1} includes {left_out[target]}, a test module file, from code outside every test "
                     "module: a build of the package would not find it. Include it from a test module, or state the file in `packaged_test_files`"
+                )
+            elif by:
+                found.append(
+                    f"{tree.rel(path)}:{line + 1} includes {inside}, which {package.name} `[package] exclude` leaves out (`{by['text']}`), "
+                    "from code outside every test module: a build of the package would not find it"
                 )
     for path, line, target in tree.bin_loads:
         if target in left_out:

@@ -12,7 +12,7 @@ with the features they exercise and the 8 MiB thread stack the Meerkat
 workspace runs them with (they are not checked at Rust's 2 MiB default):
 
 ```bash
-RUST_MIN_STACK=8388608 cargo test --features test-support,sqlite-store,live,local-authorization
+RUST_MIN_STACK=8388608 cargo test --features transition-exclusivity-checks,test-support,sqlite-store,live,local-authorization
 ```
 
 Plain `cargo test` builds too; it runs only the tests the default features

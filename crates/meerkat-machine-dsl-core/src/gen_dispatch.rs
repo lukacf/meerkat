@@ -730,6 +730,39 @@ fn gen_transition_chain(
     }
 }
 
+/// A debug-only check over the original pre-state, before any arm updates it.
+/// Unguarded arms are enabled too, matching the schema/TLA interpretation.
+/// Keep names in the diagnostic, but allocate only on an assertion failure.
+fn gen_exclusivity_check(
+    def: &MachineDef,
+    transitions: &[&&TransitionDef],
+    conditions: &[TokenStream],
+    trigger: &TokenStream,
+) -> TokenStream {
+    if !cfg!(feature = "transition-exclusivity-checks") || transitions.len() < 2 {
+        return TokenStream::new();
+    }
+    let machine = def.name.to_string();
+    let names = transitions.iter().map(|t| t.name.to_string());
+    let enabled = format_ident!(
+        "__enabled_transitions",
+        span = proc_macro2::Span::mixed_site()
+    );
+    quote! {
+        #[cfg(debug_assertions)]
+        {
+            let #enabled = [#((#conditions, #names)),*];
+            debug_assert!(
+                #enabled.iter().filter(|(enabled, _)| *enabled).count() <= 1,
+                "ambiguous transitions in {} for {} at {:?}: {:?}",
+                #machine, #trigger, from_phase,
+                #enabled.iter().filter_map(|(enabled, name)| enabled.then_some(*name))
+                    .collect::<::std::vec::Vec<_>>()
+            );
+        }
+    }
+}
+
 /// A chain with strict map reads (#1811). Each arm's condition is bound
 /// first (guards are pure), and a strict arm misses when its lazy
 /// definedness predicate fails, recording the absent field. With no arm
@@ -743,6 +776,7 @@ fn gen_strict_transition_chain(
     trigger: TokenStream,
 ) -> TokenStream {
     let mut bindings = Vec::new();
+    let mut conditions = Vec::new();
     let mut arms = Vec::new();
     let mut has_unguarded = false;
     for (i, t) in transitions.iter().enumerate() {
@@ -763,7 +797,7 @@ fn gen_strict_transition_chain(
                         .unwrap_or_else(|| "map".to_string());
                     quote! {
                         if #defined {
-                            #combined
+                            (#combined)
                         } else {
                             if __absent_field.is_none() {
                                 __absent_field = ::core::option::Option::Some(#field);
@@ -775,12 +809,14 @@ fn gen_strict_transition_chain(
                 None => combined,
             };
             bindings.push(quote! { let #arm: bool = #cond; });
+            conditions.push(quote! { #arm });
             if i == 0 {
                 arms.push(quote! { if #arm { #body } });
             } else {
                 arms.push(quote! { else if #arm { #body } });
             }
         } else {
+            conditions.push(quote! { true });
             has_unguarded = true;
             arms.push(quote! { else { #body } });
         }
@@ -800,6 +836,7 @@ fn gen_strict_transition_chain(
             });
         } });
     }
+    let exclusivity = gen_exclusivity_check(def, transitions, &conditions, &trigger);
     quote! {
         let __absent_map_key = |field: &'static str| #error_name::AbsentMapKey {
             phase: from_phase,
@@ -808,6 +845,7 @@ fn gen_strict_transition_chain(
         };
         let mut __absent_field: ::core::option::Option<&'static str> = ::core::option::Option::None;
         #(#bindings)*
+        #exclusivity
         #(#arms)*
     }
 }
@@ -842,6 +880,8 @@ fn gen_transition_chain_inner(
             gen_transition_body(def, t)
         }
     } else {
+        let mut bindings = Vec::new();
+        let mut conditions = Vec::new();
         let mut arms = Vec::new();
         for (i, t) in transitions.iter().enumerate() {
             let body = gen_transition_body(def, t);
@@ -852,12 +892,33 @@ fn gen_transition_chain_inner(
                     .map(|g| gen_expr(&g.expr, FieldPrefix::AuthorityState))
                     .collect();
                 let combined = quote! { #(#guard_exprs)&&* };
-                if i == 0 {
-                    arms.push(quote! { if #combined { #body } });
+                let condition = if cfg!(feature = "transition-exclusivity-checks") {
+                    let arm = format_ident!("__arm_{}", i, span = proc_macro2::Span::mixed_site());
+                    bindings.push(quote! {
+                        #[cfg(debug_assertions)]
+                        let #arm: bool = #combined;
+                    });
+                    conditions.push(quote! { #arm });
+                    // Opt-in debug builds evaluate each arm once. Release
+                    // and ordinary builds retain lazy first-match guards.
+                    quote! {
+                        {
+                            #[cfg(debug_assertions)]
+                            { #arm }
+                            #[cfg(not(debug_assertions))]
+                            { (#combined) }
+                        }
+                    }
                 } else {
-                    arms.push(quote! { else if #combined { #body } });
+                    combined
+                };
+                if i == 0 {
+                    arms.push(quote! { if #condition { #body } });
+                } else {
+                    arms.push(quote! { else if #condition { #body } });
                 }
             } else {
+                conditions.push(quote! { true });
                 arms.push(quote! { else { #body } });
             }
         }
@@ -870,7 +931,12 @@ fn gen_transition_chain_inner(
                 });
             } });
         }
-        quote! { #(#arms)* }
+        let exclusivity = gen_exclusivity_check(def, transitions, &conditions, &trigger);
+        quote! {
+            #(#bindings)*
+            #exclusivity
+            #(#arms)*
+        }
     }
 }
 

@@ -89,8 +89,10 @@ A host store can declare segmented session documents
 session's document as segments in the session's own scope, and a commit
 writes the segments the round changed and a small manifest, in one batch,
 however long the session is. The declaration is off by default, because
-0.9.21 and earlier cannot read a session saved that way: see
-[Session Documents](/reference/host-store-spi#session-documents).
+0.9.21 and earlier cannot read a session saved that way. A host that
+declared it and goes back to such a release first withdraws the declaration
+and saves every session document whole again with one call: see
+[Going Back To A Release Without Segments](/reference/host-store-spi#going-back-to-a-release-without-segments).
 
 ## After A Crash
 

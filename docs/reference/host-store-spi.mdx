@@ -180,7 +180,9 @@ The declaration decides only what a save writes:
   at the run's next round commit, the committed document at the run's
   boundary. A re-base of the session's scope (see [Retention](#retention))
   writes every entry, so it writes both in the declared form too. A session
-  nobody runs keeps the form it has.
+  nobody runs keeps the form it has, until the call that saves every
+  document whole (see
+  [Going Back To A Release Without Segments](#going-back-to-a-release-without-segments)).
 - The store's obligations do not change, and no conformance row depends on
   the layout. Core's large-document check
   (`meerkat_runtime::store::spi::chapter::large_documents`, built with that
@@ -188,26 +190,12 @@ The declaration decides only what a save writes:
   and the reference store of `meerkat-store-conformance` declares one with
   `InMemoryHostStore::with_session_document_layout`.
 
-**Declare it once you no longer go back.** A release that does not know the
-segmented form (0.9.21 and earlier) refuses a session saved in it: a read of
-that session fails naming the entry group `sg`, and when recovery must act on
-that session at open (a run was in flight, or inputs were queued; see
-[What Core Reads](#what-core-reads)) the open of the realm fails.
-
-Before you go back to such a release:
-
-1. Withdraw the declaration (answer `Whole` again) and restart on the release
-   that reads segments.
-2. Let every session that was saved under the declaration be saved once more.
-   A turn does it: the candidate goes back to the whole form at the turn's
-   first round commit, the committed document at its boundary, and the
-   segments leave the session's scope with them. Let the runs that recovery
-   resumes at that restart finish, so that no session with work at open still
-   holds segments.
-3. A session not saved since the withdrawal keeps its segments. The older
-   release refuses it, as above, until a release that reads segments has
-   saved it again; nothing of it is lost meanwhile. Core has no listing of
-   the sessions that still hold segments.
+**Declare it knowing the way back.** A release that does not know the
+segmented form (0.9.21 and earlier) cannot read a session saved in it, and
+withdrawing the declaration does not by itself bring back the sessions that
+no turn saves again. Before you go back to such a release, save every
+document whole first: see
+[Going Back To A Release Without Segments](#going-back-to-a-release-without-segments).
 
 What the segmented form costs:
 
@@ -241,6 +229,75 @@ session's scope, and a save holds the scope until its batch settled. A read
 of a session's state therefore still queues behind a save in flight. With
 segmented documents that save is one small batch, where a whole document
 takes its chunk batches and then the commit batch.
+
+### Going Back To A Release Without Segments
+
+A release that does not know the segmented form (0.9.21 and earlier) cannot
+read a session saved in it. For a realm in which sessions still hold
+segments, going back to such a release costs this:
+
+- **The realm may not open.** When recovery must act on such a session at
+  open (a run was in flight, or inputs were queued; see
+  [What Core Reads](#what-core-reads)), its body is read at open, the
+  importer refuses the entry group `sg`, and the open of the realm fails.
+- **One read takes the realm's listings down.** Where the realm opens, the
+  first read of such a session fails as stored data that does not import,
+  and that failure poisons the session's scope. From then on the session
+  refuses every call, and so do the reads that answer for every session of
+  the realm: the session listing, the delivery authority listing and the
+  controller custody. They refuse for the whole realm until the process
+  restarts, and the next read of such a session does it again.
+- **Nothing is destroyed.** The older release writes nothing to a session it
+  cannot read. A release that reads segments opens the realm again and reads
+  every session.
+
+A turn saves only the session it runs in: the candidate goes back to the
+whole form at the turn's first round commit after the withdrawal, the
+committed document at its boundary. No turn saves an archived session, or
+the session of a retired or destroyed member, again. Without the steps below
+the declaration is one way for those sessions: they keep their segments for
+good, and nothing a release without segments does brings them back.
+
+Before you go back, save every document whole with the release that reads
+segments:
+
+1. Withdraw the declaration (answer `Whole` again) and restart on the release
+   that reads segments. The save is refused while the store declares
+   `Segmented`, since the next save would cut the documents again.
+2. Call `SpiRuntimeStore::save_session_documents_whole()` in the process that
+   holds the realm; with Meta it is
+   `HostStoreMetaStorageProvider::save_session_documents_whole()`, also on
+   its `HostStoreRealm`. Nothing calls it at an open. It examines every
+   session of the realm, archived ones and the sessions of retired or
+   destroyed members included, and saves each one that holds segments whole
+   in one batch. That batch re-bases the session's scope (see
+   [Retention](#retention)): the manifests, the segments and every row that
+   carried one leave the store with it, so the store holds a session in one
+   form or the other, never between. A session in the middle of a run is
+   saved like any other.
+3. Read the answer. `saved` names the sessions it saved, and `not_saved`
+   names each session it could not examine or save, with the cause: a scope
+   the store refuses (poisoned or quarantined), a document that does not hold
+   together, a batch that did not land. A session whose batch did not land
+   refuses every call until the realm is reopened, as after any batch that
+   did not land: restart and call again. The call can be made as often as
+   needed, and after an interruption it saves what is left.
+4. Go back once `is_clear()` answers true. `sessions_holding_segments()`
+   answers the same question without writing anything, at any time, also
+   while the store still declares `Segmented`: it lists the sessions that
+   hold segments and the ones it could not examine.
+
+What the two calls need of the store: for a session that is not in memory,
+one read of its rows and none of its documents (a whole document above
+256 KiB sits in a chunk, which this read does not open); for each session
+that holds segments, one load of its body and one save that writes its
+documents whole. The first call after a restart therefore reads the rows of
+every session at rest, since Core keeps no list of the sessions that hold
+segments. The calls work through the sessions up to 16 at once, each under
+its own scope as any call on it, and they remember a session they found
+whole until its body is loaded, so a second call does not read it again. A
+session the save rewrote is in memory afterwards, as after any call on it;
+an archived session's body leaves memory again once its batch landed.
 
 ## Errors
 
@@ -857,7 +914,10 @@ scope, so they count in that bound: before a re-base the scope's visible rows
 can reach about four times the document, most of it superseded segments, and
 the re-base writes the document's segments again, through chunk batches when
 they do not fit one batch. A load reads such a chunk beside the scope's rows
-until the next re-base replaces it.
+until the next re-base replaces it. One re-base does not wait for that bound:
+the call that saves segmented documents whole re-bases each session it saves,
+so that no row that carried a segment stays in the store (see
+[Going Back To A Release Without Segments](#going-back-to-a-release-without-segments)).
 
 Core re-bases only a scope it has opened. A dormant member's scope keeps its
 rows until the member is woken and commits again; Core does not read them

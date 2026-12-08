@@ -1103,6 +1103,57 @@ async fn a_lifted_member_whose_session_is_written_during_its_resume_is_retried_a
     assert_left_dormant_with_its_retry(&resumed, &written).await;
 }
 
+/// An eager start restores its members as it starts. A member whose session
+/// is written after every resume verdict of that restore is left Dormant by
+/// it, never Broken, and the start answers: the member is its own outcome.
+/// Once the session rests, the member's next wake builds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_eager_start_whose_members_session_is_written_during_its_resume_does_not_break_it() {
+    let (service, storage, member, session) =
+        seat_member_with_provider_params_then_crash(false).await;
+    service.write_after_next_resume_verdicts_of(&session, u64::MAX);
+
+    let resumed = tokio::time::timeout(
+        ROW_STEP,
+        Box::pin(
+            MobBuilder::for_resume(storage)
+                .with_session_service(service.clone())
+                .with_member_restore_policy(MemberRestorePolicy::Eager)
+                .resume(),
+        ),
+    )
+    .await
+    .expect("the start answers")
+    .expect("the start succeeds");
+    service.write_after_next_resume_verdicts_of(&session, 0);
+    assert_eq!(
+        resumed.status().await.expect("the started mob answers"),
+        MobState::Running
+    );
+    let status = resumed
+        .member_status(&member)
+        .await
+        .expect("the member's status");
+    assert_ne!(
+        status.status,
+        crate::runtime::handle::MobMemberStatus::Broken,
+        "a session written while its member is restored never breaks the member: {status:?}"
+    );
+    assert!(
+        status.error.is_none(),
+        "the member carries no restore failure: {status:?}"
+    );
+
+    tokio::time::timeout(ROW_STEP, resumed.ensure_member_live(&member))
+        .await
+        .expect("the member's next wake answers")
+        .expect("the member's next wake builds it");
+    assert_eq!(
+        phase_of(&resumed, &member),
+        Some(dsl::MemberMaterializationPhase::Live)
+    );
+}
+
 /// A wake whose provision meets a session that is busy now (the build of
 /// its durable session answers busy) ends for a retry: the member is dormant
 /// again, never broken, and once the session is free its next wake in the

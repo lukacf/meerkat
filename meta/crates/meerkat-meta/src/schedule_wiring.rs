@@ -2275,7 +2275,9 @@ impl EndedPrivateMemberSchedules {
     /// be that later member's. `false` for a follower that reads no roster
     /// or no record, and where the roster holds no member under the name.
     /// A roster that cannot be read answers `true`: the record is not taken
-    /// to be current.
+    /// to be current. So does a mob that does not say within
+    /// [`HOLDER_READ_WAIT`] which member holds the name: it is not waited
+    /// for longer.
     ///
     /// The roster is read where it is loaded and nothing is loaded for it:
     /// the launch's own mob through the handle the follower was given, and
@@ -2294,22 +2296,27 @@ impl EndedPrivateMemberSchedules {
             return false;
         };
         let roster_id = crate::member_comms_id::roster_member_id_for_supplied_id(&ended.member);
-        let held = if launch_mob.mob_id().as_str() == ended.mob_id {
-            launch_mob.get_member(&roster_id).await
-        } else {
-            match owners.loaded_mob(&ended.mob_id).await {
-                Ok(Some(handle)) => handle.get_member(&roster_id).await,
-                Ok(None) => return false,
-                Err(_) => return true,
+        let behind = async {
+            let held = if launch_mob.mob_id().as_str() == ended.mob_id {
+                launch_mob.get_member(&roster_id).await
+            } else {
+                match owners.loaded_mob(&ended.mob_id).await {
+                    Ok(Some(handle)) => handle.get_member(&roster_id).await,
+                    Ok(None) => return false,
+                    Err(_) => return true,
+                }
+            };
+            match held {
+                Ok(Some(entry)) => {
+                    owners.has_not_read_up_to(&ended.mob_id, &ended.member, entry.generation)
+                }
+                Ok(None) => false,
+                Err(_) => true,
             }
         };
-        match held {
-            Ok(Some(entry)) => {
-                owners.has_not_read_up_to(&ended.mob_id, &ended.member, entry.generation)
-            }
-            Ok(None) => false,
-            Err(_) => true,
-        }
+        tokio::time::timeout(HOLDER_READ_WAIT, behind)
+            .await
+            .unwrap_or(true)
     }
 
     /// Whether `schedule`, which names the ended member `ended` in the form
@@ -2586,7 +2593,9 @@ impl crate::private_owners::PrivateMemberEndFollower for EndedPrivateMemberSched
 /// [`crate::private_owners::PrivateOwners::read_on_up_to`]), once for the
 /// ask, and answers from the record as it stands then. A fire is kept for
 /// this only where those rows cannot be read at that ask, or are more than
-/// one read takes; the read goes on at the next ask. A record that has
+/// one read takes, or the mob does not say within [`HOLDER_READ_WAIT`]
+/// which member holds the name and what its journal holds; the read goes on
+/// at the next ask. A record that has
 /// noted no seating under the name is read as it stands, and a guard built
 /// without the resolver of the host's mobs reads no roster. A composition
 /// that
@@ -2600,6 +2609,35 @@ pub(crate) struct EndedHolderFires {
     /// The resolver of the mobs the host serves beside its launch mob
     /// ([`Self::over_host_mobs`]); `None` reads the launch's own mob only.
     host_mobs: Option<crate::unified_runtime::MobResolver>,
+    /// The longest one read waits for a mob to say which member holds a
+    /// name now and to hand over the rows of its journal the record reads
+    /// on ([`HOLDER_READ_WAIT`]).
+    holder_read_wait: std::time::Duration,
+    /// Test builds only: while set, the mob does not say which member holds
+    /// a name ([`Self::stall_roster_reads_in_tests`]).
+    #[cfg(test)]
+    roster_reads_stall: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// The longest a fire addressed to a name, and the follower of a private
+/// member's end, wait for a mob to say which member holds a name now and,
+/// for a fire, to hand over the rows of its journal the record reads on. A
+/// mob that does not answer within it is not waited for: the fire is kept,
+/// and the follower takes the record as not current.
+const HOLDER_READ_WAIT: std::time::Duration = crate::private_owners::FIRST_READ_WAIT;
+
+/// What the record's read of a mob's journal up to the member that holds a
+/// name now came to ([`EndedHolderFires::read_up_to_the_holder`]).
+enum ReadUpTo {
+    /// The record can be asked: it has read up to that member, or the
+    /// roster holds no member under the name, or the guard reads no roster.
+    Read,
+    /// More rows lie before that member than one read takes.
+    More,
+    /// The mob's journal could not be read.
+    JournalUnread,
+    /// The member the roster holds under the name could not be read.
+    HolderUnread,
 }
 
 impl EndedHolderFires {
@@ -2613,7 +2651,28 @@ impl EndedHolderFires {
             owners: owners.downgrade(),
             default_mob,
             host_mobs: None,
+            holder_read_wait: HOLDER_READ_WAIT,
+            #[cfg(test)]
+            roster_reads_stall: Arc::default(),
         }
+    }
+
+    /// Test builds only: this guard waits at most `wait` for a mob, in
+    /// place of [`HOLDER_READ_WAIT`].
+    #[cfg(test)]
+    pub(crate) fn waiting_at_most_in_tests(mut self, wait: std::time::Duration) -> Self {
+        self.holder_read_wait = wait;
+        self
+    }
+
+    /// Test builds only: from here on the mob does not say to this guard
+    /// which member holds a name, as a mob whose actor does not answer,
+    /// until the flag handed back is cleared.
+    #[cfg(test)]
+    pub(crate) fn stall_roster_reads_in_tests(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.roster_reads_stall
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Arc::clone(&self.roster_reads_stall)
     }
 
     /// This guard, reading also the fires addressed to members of the mobs
@@ -2673,6 +2732,14 @@ impl EndedHolderFires {
         };
         let roster_id = crate::member_comms_id::roster_member_id_for_supplied_id(member);
         let handle = resolved.mob_runtime().handle();
+        #[cfg(test)]
+        if self
+            .roster_reads_stall
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            // As a mob whose actor does not answer.
+            std::future::pending::<()>().await;
+        }
         match handle.get_member(&roster_id).await {
             Ok(Some(entry)) => HeldNow::Member(entry.generation, handle),
             Ok(None) => HeldNow::NoMember,
@@ -2683,6 +2750,39 @@ impl EndedHolderFires {
                 );
                 HeldNow::Unread
             }
+        }
+    }
+
+    /// Have the record read the journal of the mob `mob_id` up to the
+    /// member its roster holds under `member` now ([`Self::held_now`],
+    /// [`crate::private_owners::PrivateOwners::read_on_up_to`]): whether a
+    /// fire addressed to the name can be answered from the record then
+    /// ([`ReadUpTo`]). The caller bounds the wait for it.
+    async fn read_up_to_the_holder(
+        &self,
+        owners: &crate::private_owners::PrivateOwners,
+        mob_id: &str,
+        member: &str,
+    ) -> ReadUpTo {
+        match self.held_now(mob_id, member).await {
+            HeldNow::Member(generation, journal) => {
+                match owners
+                    .read_on_up_to(&journal, mob_id, member, generation)
+                    .await
+                {
+                    Ok(crate::private_owners::ReadOn::Read) => ReadUpTo::Read,
+                    Ok(crate::private_owners::ReadOn::More) => ReadUpTo::More,
+                    Err(error) => {
+                        tracing::debug!(
+                            %error,
+                            "a mob's journal could not be read on for a fire addressed to a name"
+                        );
+                        ReadUpTo::JournalUnread
+                    }
+                }
+            }
+            HeldNow::Unread => ReadUpTo::HolderUnread,
+            HeldNow::NoMember | HeldNow::NoRoster => ReadUpTo::Read,
         }
     }
 
@@ -2834,36 +2934,35 @@ impl EndedHolderFires {
         // and what it then says is answered as before. Where they cannot be
         // read, or are more than one read takes, nothing is answered from
         // the record, neither a delivery nor an end: the fire is kept, and
-        // the read goes on at the next ask.
-        match self.held_now(mob_id, member).await {
-            HeldNow::Member(generation, journal) => {
-                match owners
-                    .read_on_up_to(&journal, mob_id, member, generation)
-                    .await
-                {
-                    Ok(crate::private_owners::ReadOn::Read) => {}
-                    Ok(crate::private_owners::ReadOn::More) => {
-                        return kept(
-                            "the record of who held the name is still reading the mob's journal \
-                             up to the member that holds the name now",
-                        );
-                    }
-                    Err(error) => {
-                        tracing::debug!(
-                            %error,
-                            "a mob's journal could not be read on for a fire addressed to a name"
-                        );
-                        return kept(
-                            "the record of who held the name could not read the mob's journal up \
-                             to the member that holds the name now",
-                        );
-                    }
-                }
+        // the read goes on at the next ask. The mob is waited for a bounded
+        // time for both, the member its roster holds and the rows of its
+        // journal: a mob that does not answer within it leaves the fire
+        // kept too.
+        let read_up = tokio::time::timeout(
+            self.holder_read_wait,
+            self.read_up_to_the_holder(&owners, mob_id, member),
+        )
+        .await;
+        match read_up {
+            Ok(ReadUpTo::Read) => {}
+            Ok(ReadUpTo::More) => {
+                return kept(
+                    "the record of who held the name is still reading the mob's journal up to \
+                     the member that holds the name now",
+                );
             }
-            HeldNow::Unread => {
+            Ok(ReadUpTo::JournalUnread) => {
+                return kept(
+                    "the record of who held the name could not read the mob's journal up to the \
+                     member that holds the name now",
+                );
+            }
+            Ok(ReadUpTo::HolderUnread) => {
                 return kept("the member that holds the name now could not be read");
             }
-            HeldNow::NoMember | HeldNow::NoRoster => {}
+            Err(_not_in_time) => {
+                return kept("the mob did not say in time which member holds the name now");
+            }
         }
         // Ordinary fires can skip reading the schedule when no ended private
         // member is known. An expiry uses the journal's answer for its whole

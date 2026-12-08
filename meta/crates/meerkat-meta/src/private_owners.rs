@@ -1487,6 +1487,11 @@ struct Inner {
     /// still fail ([`PrivateOwners::fail_reads_on_in_tests`]).
     #[cfg(test)]
     reads_on_to_fail: std::sync::atomic::AtomicU32,
+    /// Test builds only: how many rows one page of a read on for a name
+    /// holds, in place of [`SEED_PAGE`]; zero for [`SEED_PAGE`]
+    /// ([`PrivateOwners::read_on_rows_a_page_in_tests`]).
+    #[cfg(test)]
+    read_on_rows_a_page: std::sync::atomic::AtomicUsize,
     /// Test builds only: where the seed stands still, once a test asked for
     /// it, after the mob set answered which mobs it manages.
     #[cfg(test)]
@@ -3238,6 +3243,17 @@ impl PrivateOwners {
         self.inner
             .reads_on_to_fail
             .store(reads, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test builds only: from here on one page of a read of a mob's journal
+    /// on for a name holds `rows` rows, in place of [`SEED_PAGE`]
+    /// ([`Self::read_on_up_to`]): a row's journal then holds more rows than
+    /// one read takes without holding thousands.
+    #[cfg(test)]
+    pub(crate) fn read_on_rows_a_page_in_tests(&self, rows: usize) {
+        self.inner
+            .read_on_rows_a_page
+            .store(rows, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Test builds only: how many of the reads
@@ -5472,8 +5488,9 @@ impl PrivateOwners {
     ///
     /// A journal that ends without a seating at `held_now` (one an earlier
     /// writer wrote) leaves the record as the journal has it. The cursor a
-    /// read reached is kept for the name, in memory, so the next read for
-    /// it starts there.
+    /// read reached is kept for the name after each page, in memory, so the
+    /// next read for it starts there, also where the caller stopped waiting
+    /// for this one.
     ///
     /// # Errors
     /// The journal could not be read.
@@ -5523,7 +5540,7 @@ impl PrivateOwners {
         let mut cursor = noted.max(reached);
         let mut ended = ReadOn::More;
         for _ in 0..READ_ON_PAGES {
-            let Some((steps, next)) = log.spawns_after(cursor, SEED_PAGE).await? else {
+            let Some((steps, next)) = log.spawns_after(cursor, self.read_on_page()).await? else {
                 ended = ReadOn::Read;
                 break;
             };
@@ -5533,13 +5550,32 @@ impl PrivateOwners {
                     self.note_a_journal_step_of(&step, &admitted_before);
                 }
             }
+            // Kept page by page: a caller that stops waiting for this read
+            // (a fire waits a bounded time for its mob) loses no page it
+            // has noted, and the next read goes on from here.
+            self.keep_the_read_on(key.clone(), cursor, &admitted_before);
             if !self.has_not_read_up_to(mob_id, name, held_now) {
                 ended = ReadOn::Read;
                 break;
             }
         }
-        self.keep_the_read_on(key, cursor, &admitted_before);
         Ok(ended)
+    }
+
+    /// How many rows one page of a read on holds ([`Self::read_on_up_to`]):
+    /// [`SEED_PAGE`].
+    fn read_on_page(&self) -> usize {
+        #[cfg(test)]
+        {
+            let rows = self
+                .inner
+                .read_on_rows_a_page
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if rows > 0 {
+                return rows;
+            }
+        }
+        SEED_PAGE
     }
 
     /// Keep the cursor a read on for the name `key` reached

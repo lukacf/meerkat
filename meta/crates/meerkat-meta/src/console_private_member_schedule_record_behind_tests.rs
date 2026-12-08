@@ -220,6 +220,38 @@ async fn an_occurrence_of(launch: &Launch, schedule: &str) -> meerkat::Occurrenc
         .occurrence_id
 }
 
+/// The launch's guard of the fires addressed to a name, composed as the
+/// gateway composes it.
+fn guard_of(launch: &Launch) -> crate::schedule_wiring::EndedHolderFires {
+    crate::schedule_wiring::EndedHolderFires::new(
+        launch.mob().private_owners(),
+        crate::member_key::DefaultMob::new(launch.mob().mob_id().clone()),
+    )
+    .over_host_mobs(launch.runtime.mob_resolver())
+}
+
+/// What `fires` reads now for a fire of `schedule` addressed to `name` in
+/// the launch's mob, on the occurrence `occurrence`: `deliver`, `kept` or
+/// `ended`.
+async fn reads(
+    fires: &crate::schedule_wiring::EndedHolderFires,
+    launch: &Launch,
+    schedule: &str,
+    occurrence: &meerkat::OccurrenceId,
+    name: &str,
+) -> &'static str {
+    let id = meerkat::ScheduleId::parse(schedule).expect("schedule id");
+    fires
+        .read_in_tests(
+            &launch.attached.service,
+            &id,
+            occurrence,
+            &launch.mob_id,
+            name,
+        )
+        .await
+}
+
 /// What the launch's guard of the fires addressed to a name reads now for
 /// a fire of `schedule` addressed to `name` in the launch's mob: `deliver`,
 /// `kept` or `ended`. It is the read the launch's schedule host makes
@@ -231,21 +263,7 @@ async fn guard_reads(
     occurrence: &meerkat::OccurrenceId,
     name: &str,
 ) -> &'static str {
-    let fires = crate::schedule_wiring::EndedHolderFires::new(
-        launch.mob().private_owners(),
-        crate::member_key::DefaultMob::new(launch.mob().mob_id().clone()),
-    )
-    .over_host_mobs(launch.runtime.mob_resolver());
-    let id = meerkat::ScheduleId::parse(schedule).expect("schedule id");
-    fires
-        .read_in_tests(
-            &launch.attached.service,
-            &id,
-            occurrence,
-            &launch.mob_id,
-            name,
-        )
-        .await
+    reads(&guard_of(launch), launch, schedule, occurrence, name).await
 }
 
 /// Whether a model request made after the first `since` holds `text`.
@@ -850,6 +868,188 @@ async fn a_fire_is_kept_while_the_journal_cannot_be_read_and_answered_once_it_ca
         "no model request made after the name was taken holds the ended member's schedule prompt",
     );
     reader.release(&launch, "journal-unread-mark").await;
+    launch.finish().await;
+}
+
+/// One read of a mob's journal for a fire takes a bounded number of rows.
+/// Where more rows than that lie between the newest seating the record has
+/// noted under the name and the member that holds it now, the fire is kept:
+/// nothing is delivered to the later member, and the schedule is neither
+/// ended nor dropped. The read goes on from where it stopped at the next
+/// ask, and the fire is then answered as before: it ends the schedule as
+/// the ended member's.
+///
+/// The row has one page of that read hold one row, seats and ends other
+/// members between the two seatings under the name, and makes every ask
+/// itself: the schedule comes due in no row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fire_is_kept_at_the_bound_of_one_read_and_answered_once_the_read_has_gone_on() {
+    const EARLIER: &str = "earlier";
+    const NAME: &str = "ledger";
+    const TEXT: &str = "a synthetic reminder for a member whose end lies many rows back";
+    let launch = boot("read-bound").await;
+    let reader = HeldReader::at(&launch, EARLIER).await;
+
+    // A member private to a person, whose seating the record has noted,
+    // with a schedule.
+    launch.expect(
+        seat_private(&launch, NAME).await,
+        "a private member is seated",
+    );
+    journal_followed(&launch, "read-bound-mark-1").await;
+    let schedule = schedule_for(&launch, NAME, TEXT, 3600, 3600).await;
+    let occurrence = an_occurrence_of(&launch, &schedule).await;
+
+    // An earlier private member ends: its end holds the reader.
+    launch.expect(
+        seat_private(&launch, EARLIER).await && ends(&launch, EARLIER).await,
+        "an earlier private member is seated and ends",
+    );
+    launch.expect(
+        reader.holds().await,
+        "the reader is held at the earlier member's end",
+    );
+
+    // The member with the schedule ends, other members are seated and end,
+    // and a shared member takes the name: the reader shows the record none
+    // of it.
+    launch.expect(
+        ends(&launch, NAME).await,
+        "the private member with the schedule ends",
+    );
+    for between in ["between-1", "between-2", "between-3"] {
+        launch.expect(
+            seat_shared(&launch, between).await && ends(&launch, between).await,
+            format!("another member is seated and ends ({between})"),
+        );
+    }
+    launch.expect(
+        seat_shared(&launch, NAME).await,
+        "a shared member is seated under the ended member's name",
+    );
+
+    // One read takes four pages of one row from here on.
+    launch
+        .mob()
+        .private_owners()
+        .read_on_rows_a_page_in_tests(1);
+    let first = guard_reads(&launch, &schedule, &occurrence, NAME).await;
+    let stored_at_the_bound = launch.phase(&schedule).await;
+    println!(
+        "ROW: with more rows before the later member than one read takes, the first fire reads \
+         {first:?}; the schedule is {stored_at_the_bound:?}; the record says the name is held by \
+         {:?}",
+        holder_noted(&launch, NAME)
+    );
+    launch.expect(
+        first == "kept",
+        format!("a fire is kept at the bound of one read (it reads {first:?})"),
+    );
+    launch.expect(
+        stored_at_the_bound == Some(SchedulePhase::Active),
+        format!("the kept fire's schedule is stored as it was (it is {stored_at_the_bound:?})"),
+    );
+
+    // The read goes on at each ask, from where the ask before stopped.
+    let (mut answer, mut asks) = (first, 1_u32);
+    while answer == "kept" && asks < 64 {
+        answer = guard_reads(&launch, &schedule, &occurrence, NAME).await;
+        asks += 1;
+    }
+    println!(
+        "ROW: ask {asks} reads {answer:?}; the schedule is {:?}; the record says the name is \
+         held by {:?}",
+        launch.phase(&schedule).await,
+        holder_noted(&launch, NAME)
+    );
+    launch.expect(
+        answer == "ended" && asks > 1,
+        format!(
+            "once the read has gone on to the later member the fire ends the ended member's \
+             schedule (ask {asks} reads {answer:?})"
+        ),
+    );
+    launch.expect(
+        launch.deleted(&schedule).await,
+        format!(
+            "the ended private member's schedule is deleted (it is {:?})",
+            launch.phase(&schedule).await
+        ),
+    );
+    launch.expect(
+        !text_since(&launch, 0, TEXT),
+        "no model request holds the ended private member's schedule text",
+    );
+    launch.expect(
+        reader.handed(NAME) == 0,
+        "the reader, still held, has handed over no end of the member with the schedule",
+    );
+    reader.release(&launch, "read-bound-mark-2").await;
+    launch.finish().await;
+}
+
+/// A fire addressed to a name waits a bounded time for its mob to say which
+/// member holds the name now. While the mob does not answer the fire is
+/// kept: nothing is delivered and nothing is ended, and the guard's read
+/// returns within its bound. Once the mob answers, the fire is read as
+/// before.
+///
+/// The row's guard waits a quarter of a second, and its roster's answer
+/// does not come until the row lets it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fire_is_kept_while_its_mob_does_not_say_in_time_who_holds_the_name() {
+    const NAME: &str = "desk";
+    const TEXT: &str = "a synthetic reminder for a member whose mob is slow to answer";
+    let launch = boot("slow-roster").await;
+    launch.shared("planner", NAME).await;
+    journal_followed(&launch, "slow-roster-mark").await;
+    let schedule = schedule_for(&launch, NAME, TEXT, 3600, 3600).await;
+    let occurrence = an_occurrence_of(&launch, &schedule).await;
+
+    let fires = guard_of(&launch).waiting_at_most_in_tests(Duration::from_millis(250));
+    let silent = fires.stall_roster_reads_in_tests();
+    let asked = std::time::Instant::now();
+    let while_silent = reads(&fires, &launch, &schedule, &occurrence, NAME).await;
+    let waited = asked.elapsed();
+    println!(
+        "ROW: while the mob does not say who holds the name the fire reads {while_silent:?}, \
+         after {waited:?}; the schedule is {:?}",
+        launch.phase(&schedule).await
+    );
+    launch.expect(
+        while_silent == "kept",
+        format!(
+            "a fire is kept while its mob does not say who holds the name (it reads \
+             {while_silent:?})"
+        ),
+    );
+    launch.expect(
+        waited < Duration::from_secs(30),
+        format!("the wait for the mob is bounded (the read took {waited:?})"),
+    );
+    launch.expect(
+        launch.phase(&schedule).await == Some(SchedulePhase::Active),
+        format!(
+            "the kept fire's schedule is stored as it was (it is {:?})",
+            launch.phase(&schedule).await
+        ),
+    );
+    launch.expect(
+        !text_since(&launch, 0, TEXT),
+        "nothing of the schedule is delivered while its fire is kept",
+    );
+
+    // The mob answers again.
+    silent.store(false, std::sync::atomic::Ordering::SeqCst);
+    let once_it_answers = reads(&fires, &launch, &schedule, &occurrence, NAME).await;
+    println!("ROW: once the mob answers the fire reads {once_it_answers:?}");
+    launch.expect(
+        once_it_answers == "deliver",
+        format!(
+            "once its mob says who holds the name, a fire for a member that holds its name is \
+             read as before (it reads {once_it_answers:?})"
+        ),
+    );
     launch.finish().await;
 }
 

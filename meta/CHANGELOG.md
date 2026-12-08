@@ -53,7 +53,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `host_tool_call_time_limit_ms` in the `accepted` answer of `meta/init`,
   and every `callback/call_tool` names what the call has left as
   `time_limit_ms` (less than the limit when the operator's
-  `tools.tool_timeouts` entry for the tool is shorter). The SDKs report the
+  `tools.tool_timeouts` entry for the tool is shorter). Both are additions
+  to the wire: a host that reads them by name is unaffected, and a host
+  that checks the params of `callback/call_tool` against a closed set of
+  members must allow the new one. The SDKs report the
   limit (`runtime.host_tool_call_time_limit_ms` in Python,
   `runtime.hostToolCallTimeLimitMs` in TypeScript) and pass the call to the
   tool handler: in Python to a handler that declares a `call` parameter

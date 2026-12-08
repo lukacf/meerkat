@@ -2652,3 +2652,228 @@ async fn a_prefix_of_delta_rows_alone_anchors_on_its_newest_row() -> ConsoleLogR
     );
     Ok(())
 }
+
+/// A registered runtime with no member, a console log over an observed
+/// store, and the session-history target of one session of it: what a row on
+/// a pass's notice attempt reads starts from.
+struct AttemptReadFixture {
+    _temp: tempfile::TempDir,
+    runtime: Arc<UnifiedRuntime>,
+    service: super::tests::DelayedHistorySessionService,
+    store: Arc<ObservedStore>,
+    aggregator: MetaConsoleAggregator,
+    session: SessionId,
+    target: SessionBackfillTarget,
+}
+
+impl AttemptReadFixture {
+    async fn new() -> ConsoleLogResult<Self> {
+        let (temp, runtime, service) = super::tests::build_stress_runtime(0, Duration::ZERO).await;
+        let session = SessionId::new();
+        let store = Arc::new(ObservedStore::new(Vec::new(), None));
+        let aggregator = MetaConsoleAggregator::new(store.clone());
+        let target = Self::register(&aggregator, &runtime, &session)?;
+        Ok(Self {
+            _temp: temp,
+            runtime,
+            service,
+            store,
+            aggregator,
+            session,
+            target,
+        })
+    }
+
+    /// Register the runtime under the fixture's key, as a registration of
+    /// its own, and answer the target of the session's pass under it.
+    fn register(
+        aggregator: &MetaConsoleAggregator,
+        runtime: &UnifiedRuntime,
+        session: &SessionId,
+    ) -> ConsoleLogResult<SessionBackfillTarget> {
+        let mut entry = super::tests::runtime_entry_for_test(RUNTIME, runtime);
+        entry.identity_namespace.clear();
+        let mut record = super::tests::identity_record_for_test(IDENTITY);
+        record.runtime_key = RUNTIME.into();
+        record.session_id = Some(session.to_string());
+        let target = SessionBackfillTarget {
+            assistant_refresh: AssistantHistoryRefreshReason::Recovery,
+            provenance: Some(captured_backfill_test_provenance(&entry, &record)),
+            entry: entry.clone(),
+            record,
+            session_id: session.to_string(),
+        };
+        aggregator
+            .inner
+            .runtimes
+            .write()
+            .map_err(|_| std::io::Error::other("runtime registration lock poisoned"))?
+            .insert(RUNTIME.into(), entry);
+        Ok(target)
+    }
+
+    /// Store the frames of `count` boundary appends of the session, each of
+    /// a run and an input of its own, numbered from `first`.
+    async fn append_attempts(&self, first: u128, count: u128) -> ConsoleLogResult<()> {
+        for index in first..first + count {
+            self.store
+                .append_if_absent(applied(
+                    &format!("applied-{index}"),
+                    &self.session,
+                    1_000_000 + index,
+                    2_000_000 + index,
+                ))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// One forced pass over the session, reading one history image.
+    async fn pass(&self) -> ConsoleLogResult<()> {
+        let history = [
+            Message::User(meerkat_core::types::UserMessage::compaction_summary(
+                "Context from runtime.",
+            )),
+            assistant_message("An answer the session holds.")?,
+        ];
+        script_backfill_pages(
+            &self.service,
+            [Some(backfill_test_page(&self.session, &history))],
+        );
+        backfill_one_session_history(self.aggregator.inner.clone(), self.target.clone(), true).await
+    }
+
+    /// How many attempts the passes so far asked the runtime about, in all.
+    fn asked(&self) -> usize {
+        crate::mob_handle_runtime::notice_attempt_reads::asked(&self.session.to_string())
+            .iter()
+            .sum()
+    }
+
+    /// The settled attempts the newest stored notice snapshot of the session
+    /// names.
+    async fn newest_snapshot_settled_attempts(&self) -> ConsoleLogResult<usize> {
+        let mut newest = None;
+        let mut after = None;
+        loop {
+            let page = self
+                .store
+                .inner
+                .query_frames(ConsoleTimelineQuery {
+                    after: after.clone(),
+                    limit: 1_000,
+                    ..Default::default()
+                })
+                .await?;
+            let Some(last) = page.frames.last() else {
+                break;
+            };
+            after = Some(last.cursor.clone());
+            let full = page.frames.len() == 1_000;
+            for frame in page.frames {
+                if frame.kind == "runtime_notice_snapshot" {
+                    newest = Some(frame);
+                }
+            }
+            if !full {
+                break;
+            }
+        }
+        let newest = newest.ok_or("no notice snapshot is stored")?;
+        Ok(newest.payload["settled_attempts"]
+            .as_array()
+            .ok_or("the notice snapshot names no settled attempts")?
+            .len())
+    }
+}
+
+/// A session's pass asks its runtime about every boundary append the
+/// session's frames name (each answer is read from the runtime store, with
+/// up to four store operations). An attempt whose input a pass read in a
+/// terminal phase with its completion finalized can read no other way again,
+/// so a later pass asks about it no more: what a pass reads follows the
+/// attempts still open, not every append the session ever took. The settled
+/// attempts a pass publishes stay whole.
+#[tokio::test]
+async fn a_pass_asks_once_about_a_notice_attempt_it_read_finalized() -> ConsoleLogResult<()> {
+    const ATTEMPTS: usize = 1_000;
+    let fixture = AttemptReadFixture::new().await?;
+    crate::mob_handle_runtime::notice_attempt_reads::answer_finalized(&fixture.session.to_string());
+    fixture.append_attempts(0, ATTEMPTS as u128).await?;
+
+    fixture.pass().await?;
+    let after_first = fixture.asked();
+    assert_eq!(
+        after_first, ATTEMPTS,
+        "the first pass asks about every attempt, once"
+    );
+    assert_eq!(fixture.newest_snapshot_settled_attempts().await?, ATTEMPTS);
+
+    fixture.pass().await?;
+    let after_second = fixture.asked();
+    assert_eq!(
+        after_second - after_first,
+        0,
+        "a later pass asks about no attempt an earlier pass read finalized"
+    );
+
+    fixture.append_attempts(ATTEMPTS as u128, 1).await?;
+    fixture.pass().await?;
+    assert_eq!(
+        fixture.asked() - after_second,
+        1,
+        "a new attempt is asked about, and it alone"
+    );
+    assert_eq!(
+        fixture.newest_snapshot_settled_attempts().await?,
+        ATTEMPTS + 1,
+        "the published settled attempts hold the ones read earlier and the new one"
+    );
+    fixture.runtime.mob_handle().stop().await?;
+    Ok(())
+}
+
+/// An attempt that is settled only for now (its input waits in the queue
+/// again, and a later run can take it up) is asked about by every pass.
+#[tokio::test]
+async fn a_pass_asks_again_about_a_notice_attempt_that_is_settled_only_for_now()
+-> ConsoleLogResult<()> {
+    const ATTEMPTS: usize = 3;
+    let fixture = AttemptReadFixture::new().await?;
+    crate::mob_handle_runtime::notice_attempt_reads::answer_requeued(&fixture.session.to_string());
+    fixture.append_attempts(0, ATTEMPTS as u128).await?;
+
+    fixture.pass().await?;
+    fixture.pass().await?;
+    assert_eq!(
+        crate::mob_handle_runtime::notice_attempt_reads::asked(&fixture.session.to_string()),
+        vec![ATTEMPTS, ATTEMPTS],
+        "each pass asks about every attempt no pass read finalized"
+    );
+    fixture.runtime.mob_handle().stop().await?;
+    Ok(())
+}
+
+/// What a registration's passes read of its sessions' attempts goes with the
+/// registration: the runtime registered next under the key may stand over
+/// another store, so its first pass asks about every attempt.
+#[tokio::test]
+async fn a_new_registration_asks_about_every_notice_attempt_again() -> ConsoleLogResult<()> {
+    const ATTEMPTS: usize = 3;
+    let mut fixture = AttemptReadFixture::new().await?;
+    crate::mob_handle_runtime::notice_attempt_reads::answer_finalized(&fixture.session.to_string());
+    fixture.append_attempts(0, ATTEMPTS as u128).await?;
+    fixture.pass().await?;
+
+    fixture.aggregator.unregister_runtime(RUNTIME);
+    fixture.target =
+        AttemptReadFixture::register(&fixture.aggregator, &fixture.runtime, &fixture.session)?;
+    fixture.pass().await?;
+    assert_eq!(
+        crate::mob_handle_runtime::notice_attempt_reads::asked(&fixture.session.to_string()),
+        vec![ATTEMPTS, ATTEMPTS],
+        "the registration that follows reads every attempt for itself"
+    );
+    fixture.runtime.mob_handle().stop().await?;
+    Ok(())
+}

@@ -218,6 +218,81 @@ pub(crate) fn durable_inputs_owe_work(
     Some(owes)
 }
 
+/// Test seam for [`MobRuntime::settled_notice_attempts`]: what the reads of
+/// a session's notice attempts answer in a row, in place of the durable
+/// runtime store, and how many attempts each read asked about. A session no
+/// row scripted is read from the store, as outside a test.
+#[cfg(test)]
+pub(crate) mod notice_attempt_reads {
+    use std::collections::{BTreeSet, HashMap};
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    /// What every read of a scripted session's attempts answers.
+    #[derive(Clone, Copy)]
+    enum Scripted {
+        /// Every attempt asked about is settled: its input stands in a
+        /// terminal phase with its completion finalized.
+        Finalized,
+        /// Every attempt asked about is settled for now: its input waits in
+        /// the queue again.
+        Requeued,
+    }
+
+    static SCRIPTED: LazyLock<Mutex<HashMap<String, Scripted>>> = LazyLock::new(Default::default);
+    static ASKED: LazyLock<Mutex<HashMap<String, Vec<usize>>>> = LazyLock::new(Default::default);
+
+    /// Answer every later read of `session_id`'s attempts as settled with
+    /// its input finalized.
+    pub(crate) fn answer_finalized(session_id: &str) {
+        script(session_id, Scripted::Finalized);
+    }
+
+    /// Answer every later read of `session_id`'s attempts as settled with
+    /// its input back in the queue.
+    pub(crate) fn answer_requeued(session_id: &str) {
+        script(session_id, Scripted::Requeued);
+    }
+
+    fn script(session_id: &str, scripted: Scripted) {
+        SCRIPTED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(session_id.to_string(), scripted);
+    }
+
+    /// How many attempts each read of `session_id` so far asked about,
+    /// oldest read first.
+    pub(crate) fn asked(session_id: &str) -> Vec<usize> {
+        ASKED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The scripted answer to a read of `attempts` of `session_id`, if a row
+    /// scripted the session. The read is counted.
+    pub(super) fn answer(
+        session_id: &str,
+        attempts: &BTreeSet<(String, String)>,
+    ) -> Option<BTreeSet<(String, String)>> {
+        let scripted = *SCRIPTED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(session_id)?;
+        ASKED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(session_id.to_string())
+            .or_default()
+            .push(attempts.len());
+        Some(match scripted {
+            Scripted::Finalized | Scripted::Requeued => attempts.clone(),
+        })
+    }
+}
+
 pub(crate) const DELEGATE_IDLE_RETIRE_SECS_LABEL: &str = "implicit_delegate_idle_retire_secs";
 pub(crate) const DELEGATE_IDLE_RETIRE_DISABLED_LABEL: &str = "disabled";
 
@@ -15885,6 +15960,10 @@ impl MobRuntime {
     ) -> BTreeSet<(String, String)> {
         use meerkat_runtime::input_state::InputLifecycleState;
         use meerkat_runtime::service_ext::SessionServiceRuntimeExt;
+        #[cfg(test)]
+        if let Some(scripted) = notice_attempt_reads::answer(session_id_str, attempts) {
+            return scripted;
+        }
         let mut settled = BTreeSet::new();
         let Ok(session_id) = meerkat_core::types::SessionId::parse(session_id_str) else {
             return settled;

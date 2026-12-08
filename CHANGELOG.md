@@ -66,8 +66,9 @@ them.
   commit sent again must not land. The row was not returned the token
   such an answer names, so it never presents that token for a renew and
   rests no step on it, and the commit and the renew may name different
-  tokens. After a refusal a new process acquires exclusively, and the
-  unfinished acquire must not stand in its way: it must be granted, or be
+  tokens. After a renew that did not succeed a new process acquires
+  exclusively, and the unfinished acquire must not stand in its way: it
+  must be granted, or be
   held by a token above the holder's, the dropped call's grant, and it
   then takes the fence over, so the lease of a token a call was returned
   is live in every case; where the refused renew left a lease that other
@@ -98,8 +99,9 @@ them.
   each answer it took, one line each: `HostStoreFactory::row_note`, a
   provided method that prints the line to standard error. The row can fail
   a store that passed the chapter before (see Upgrade notes). Each pass
-  calls `HostStoreFactory::lapse_fence_leases` once, and once more for a
-  store whose refused renew left a lease: with no further drop point that
+  calls `HostStoreFactory::lapse_fence_leases` once, once more for a store
+  whose refused renew left a lease, and once more for each start after a
+  late grant: with no further drop point that
   is four times in the chapter, or five, so a factory that waits leases out
   runs one lease longer, or two. The crate's tests run the reference store
   behind a handle whose acquire stops part way. Five shapes must pass: one
@@ -113,7 +115,9 @@ them.
   commit that was refused or one under a token no call was returned, or
   grant a token while no acquire of the row is unanswered. Handles that serve only the tokens their
   own acquires returned must pass, and so must handles that void the
-  grant of an acquire their caller dropped, whenever they void it. Where the handle's acquire waits before its read, as an acquire
+  grant of an acquire their caller dropped, whenever they void it. Whether
+  a store may void such a grant is for the contract to say, not for the
+  row. Where the handle's acquire waits before its read, as an acquire
   behind a network does, those handles pass at the first wait and fail at a
   further drop point, and a drop after a time reaches the `Unavailable`
   branch.

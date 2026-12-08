@@ -778,6 +778,12 @@ machine-verify-exclusivity: xtask-build
 			--lib mob_member_removal_tlc_controls; \
 	fi
 
+	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = mob ]; then \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib submit_rejection_tlc_controls; \
+	fi
+
 	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = remaining ]; then \
 		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
 			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \

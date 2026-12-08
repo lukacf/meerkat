@@ -107,6 +107,13 @@ them.
 
 ### Changed
 
+- Transition-exclusivity checking now connects strict and tolerant map reads
+  at known keys and carries equality through pure map reads and set membership.
+  This closes twelve Mob work-rejection proof gaps without changing runtime
+  guards or invariants. The maintained Mob TLC supplement requires checked
+  successors from all nine Running refusal classifications and exercises
+  missing-action and reachable-overlap controls.
+
 - **The self-tests that run on every CI event fit a pull request's budget
   again.** The two jobs that run the planner's self-tests on every event
   (`make ci-lanes-selftest`, `make path-classifier-selftest`) had grown to
@@ -161,7 +168,8 @@ them.
   a latent behavior of the public machine API; the runtime currently has no
   caller of this signal.
 
-- A mob create that answers an error leaves no mob behind. Through the
+- A failed hosted mob create now cleans up a written creation or, if that
+  cleanup fails, quarantines the retained store for this process. Through the
   hosted mob set (the mob tools, `mob/create`, mobpack creates, a
   session's delegation mob, temporary councils), a create that failed after
   it wrote the mob's creation record left that mob in its store: the next
@@ -221,6 +229,20 @@ them.
   `NotExternallyAddressable` for missing external or peer-only internal
   delivery, with `StaleSessionBinding` reserved for the remaining stale-session
   cases.
+
+- The mobs guide, the built-in tools reference and the documentation of
+  `MobHandle::member_recorded_progress` said more than the mob does. They
+  said that the mob records a member's work in flight and health class when
+  the member's status is read. The mob records them when a status read
+  (`MobHandle::member_status`, `mob_check_member`) observes the member: the
+  member's session answers the read within the short time the read waits
+  for it. A member in a turn answers only when the turn ends, so a status
+  read that meets it in a turn longer than that wait is answered with the
+  run state the runtime reports and health `unknown`, and records nothing.
+  `member_recorded_progress` and the `mob_member_load` tool then answer the
+  facts of the last status read that observed the member, and no observed
+  fact for a member none has observed, however often its status was read.
+  The three places now say so. Behaviour is unchanged.
 
 - The upgrade guide says what work orders add to the tools of a mob member
   on a Meerkat Meta gateway. A member that has the WorkGraph tools is

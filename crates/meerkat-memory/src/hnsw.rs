@@ -476,6 +476,12 @@ fn open_connection(path: &Path) -> Result<MemoryConn, MemoryStoreError> {
     })
 }
 
+/// Reads the rows whose projection cell an old binary left NULL. A search of
+/// `idx_memory_metadata_session_id` for NULL: with no such row it visits no
+/// row of any scope.
+const NULL_SESSION_ROWS_SQL: &str =
+    "SELECT point_id, metadata_json FROM memory_metadata WHERE session_id IS NULL";
+
 /// Idempotent NULL `session_id` backfill from the typed durable metadata.
 ///
 /// Old-binary writers INSERT with the original column list and leave the
@@ -487,6 +493,11 @@ fn open_connection(path: &Path) -> Result<MemoryConn, MemoryStoreError> {
 /// partial application outside a transaction is safe because the backfill is
 /// idempotent and re-run before every scoped read.
 ///
+/// A publisher (a finalization, an indexed batch) runs it too, inside its
+/// transaction and before it reads its scope's [`ScopeRowStamp`], so that the
+/// stamp counts the scope as a build of it selects it: a row healed there
+/// makes a live index that lacks it not current.
+///
 /// A NULL row whose `metadata_json` does not deserialize is deliberately a
 /// store-wide typed fault (it gates every scoped operation): the corrupt row
 /// cannot be attributed to any scope, so per-scope poisoning cannot contain
@@ -497,7 +508,7 @@ fn backfill_null_session_ids(conn: &Connection) -> Result<(), MemoryStoreError> 
     let mut null_rows = Vec::new();
     {
         let mut stmt = conn
-            .prepare("SELECT point_id, metadata_json FROM memory_metadata WHERE session_id IS NULL")
+            .prepare(NULL_SESSION_ROWS_SQL)
             .map_err(|e| MemoryStoreError::Storage(e.to_string()))?;
         let mapped = stmt
             .query_map([], |row| {
@@ -569,17 +580,27 @@ type MemoryHnswIndex = Hnsw<'static, f32, DistCosine>;
 /// database holds them: how many `memory_metadata` rows, and the highest
 /// point ID among them.
 ///
-/// A publisher adds its rows to a live index, instead of building the index
-/// again, only when the index's stamp equals the scope's stamp in the
-/// database, read in the publisher's own transaction before it writes. The
-/// two are equal exactly when the index holds the scope's rows. A row another
-/// writer added since the index last held them all has an ID above every
-/// earlier one (IDs are allocated upward and never reused), so it moves the
-/// highest ID; a row that left, with its whole scope or in the rollback of
-/// the batch that wrote it, moves the count; and so does a row an old binary
-/// wrote under an ID of its own choosing. A row counts whether or not its
-/// embedding can match: an unmatchable row has no point in the index and is a
-/// row all the same.
+/// A publisher adds its rows to a live index only when the index's stamp
+/// equals the scope's stamp in the database, read in the publisher's own
+/// transaction, after the legacy projection is healed and before it writes.
+/// The two are equal exactly when the index holds the scope's rows, by the
+/// store's rule that a point ID is issued once ([`allocate_point_ids`]). A
+/// row a store added since the index last held them all has an ID above
+/// every earlier one, so it moves the highest ID. A row that left, with its
+/// whole scope or in the rollback of the batch that wrote it, moves the
+/// count, and no row added later brings the count back without moving the
+/// highest ID. A row an old binary wrote is counted once its projection cell
+/// is healed, and moves the count. A row counts whether or not its embedding
+/// can match: an unmatchable row has no point in the index and is a row all
+/// the same.
+///
+/// The rule binds the writers that take their IDs from the allocator. An old
+/// binary counts IDs on its own. After a row left a loaded scope without the
+/// scope's tombstone, a later row can stand at or below the scope's highest
+/// ID only through such a binary (a row it writes, or an ID only it had
+/// issued), and that one case the stamp cannot tell from an index that is
+/// current. The typed [`MemoryStoreError::IndexDivergence`] fault rests on
+/// the same rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ScopeRowStamp {
     rows: i64,
@@ -983,8 +1004,36 @@ impl LiveScope {
     }
 }
 
+/// What a publisher establishes about its scope inside its transaction `tx`,
+/// before it writes a row: this store's live index of the scope and, for a
+/// loaded scope, the scope's row stamp.
+///
+/// The legacy projection is healed first (see
+/// [`backfill_null_session_ids`]), so the stamp counts the rows a build of the
+/// scope selects. A heal that fails on a row of an old binary that does not
+/// decode fails the publication before it writes anything, and unloads the
+/// scope: the store holds a row no scope can be given, so no index that
+/// predates the fault is served, and the scope's next use meets the same
+/// fault in its build.
+fn judge_scope_before_publication(
+    indices: &std::sync::RwLock<HashMap<SessionId, ScopedIndexState>>,
+    tx: &Transaction<'_>,
+    session_id: &SessionId,
+) -> Result<(LiveScope, Option<ScopeRowStamp>), MemoryStoreError> {
+    if let Err(error) = backfill_null_session_ids(tx) {
+        indices
+            .write()
+            .map_err(|_| MemoryStoreError::LockPoisoned)?
+            .remove(session_id);
+        return Err(error);
+    }
+    let live_scope = LiveScope::of(indices, session_id)?;
+    let rows_before = live_scope.rows_before_publication(tx, session_id)?;
+    Ok((live_scope, rows_before))
+}
+
 /// What a finalization does to its scope's live index once its rows are
-/// committed.
+/// committed. It never builds one.
 enum LiveIndexUpdate {
     /// The scope is not loaded in this store: nothing. Its first use builds
     /// the index from the database, the finalization's rows included.
@@ -998,24 +1047,27 @@ enum LiveIndexUpdate {
         rows: ScopeRowStamp,
     },
     /// The loaded index did not hold the scope's rows, or the scope is
-    /// poisoned: this index, built from the database, replaces it.
-    Rebuild(ScopedHnswIndex),
+    /// poisoned: the scope is unloaded, and its next use builds the index
+    /// from the database.
+    Unload,
 }
 
 impl HnswMemoryStore {
     /// Publish one staged durable batch, idempotently: its entries move into
     /// the ordinary memory tables and the stage flips to finalized in one
     /// SQLite transaction, then the scope's live index follows the committed
-    /// rows. The work follows the stage, not the scope:
+    /// rows. The work follows the stage, not the scope, and no index is
+    /// built here:
     ///
     /// - a scope this store has not loaded gets no index work: its first use
     ///   builds the index from the database, these rows included;
     /// - a loaded index that held exactly the scope's rows before this call
     ///   (see [`ScopeRowStamp`]) gains the stage's entries;
     /// - a loaded index that did not (another store over the same files
-    ///   wrote to the scope, or an earlier publication stopped between its
-    ///   commit and its index update) is built from the database again, and
-    ///   so is a poisoned scope.
+    ///   wrote to the scope, an old binary left a row in it, or an earlier
+    ///   publication stopped between its commit and its index update) is
+    ///   unloaded, and so is a poisoned scope: the scope's next use builds
+    ///   the index from the database, and reports what that build meets.
     ///
     /// Answers the batch's entry count and the records this call published:
     /// the stage's entries when it moved them, none when the stage was
@@ -1028,7 +1080,6 @@ impl HnswMemoryStore {
         let indices = Arc::clone(&self.indices);
         let projection = projection.clone();
         let embedding_model = Arc::clone(self.policy.embedding_model());
-        let hnsw_params = self.policy.hnsw_params();
         #[cfg(test)]
         let finalize_publish_pause = self
             .finalize_publish_pause
@@ -1075,11 +1126,11 @@ impl HnswMemoryStore {
                         .remove(projection.session_id());
                     return Ok((0, Vec::new()));
                 }
-                // What this store's live index of the scope holds, and the
-                // scope's rows before this call moves any.
-                let live_scope = LiveScope::of(&indices, projection.session_id())?;
-                let rows_before =
-                    live_scope.rows_before_publication(&tx, projection.session_id())?;
+                // The legacy projection healed, what this store's live index
+                // of the scope holds, and the scope's rows before this call
+                // moves any.
+                let (live_scope, rows_before) =
+                    judge_scope_before_publication(&indices, &tx, projection.session_id())?;
                 let (entries_json, indexed_entries_i64, state) = tx
                     .query_row(
                         "SELECT entries_json, indexed_entries, state FROM memory_compaction_stage \
@@ -1172,39 +1223,40 @@ impl HnswMemoryStore {
                     .map_err(|error| MemoryStoreError::Storage(error.to_string()))?;
 
                 // Cancellation-safe publication: this blocking owner continues
-                // after an awaiting future is dropped, and brings the live
-                // index up to the just-committed durable rows before
-                // returning. The moved entries are embedded here, after the
+                // after an awaiting future is dropped. The stage is finalized
+                // and its rows are committed; what follows only brings this
+                // store's live index of the scope after them, and builds
+                // nothing. The moved entries are embedded here, after the
                 // transaction and before the index lock is taken.
                 let update = match (live_scope, rows_before) {
-                    (LiveScope::Unloaded, _) => Ok(LiveIndexUpdate::None),
+                    (LiveScope::Unloaded, _) => LiveIndexUpdate::None,
                     (LiveScope::Loaded(held), Some(rows_before)) if held == rows_before => {
-                        moved_point_ids
+                        let points = moved_point_ids
                             .iter()
                             .zip(&published)
                             .map(|(point_id, record)| {
-                                usize::try_from(*point_id)
-                                    .map(|point_id| {
-                                        (point_id, embedding_model.embed(&record.content))
-                                    })
-                                    .map_err(|_| MemoryStoreError::PointIdOutOfRange)
+                                usize::try_from(*point_id).map(|point_id| {
+                                    (point_id, embedding_model.embed(&record.content))
+                                })
                             })
-                            .collect::<Result<Vec<_>, _>>()
-                            .map(|points| LiveIndexUpdate::Extend {
+                            .collect::<Result<Vec<_>, _>>();
+                        match points {
+                            Ok(points) => LiveIndexUpdate::Extend {
                                 held,
                                 points,
                                 rows: held.with_appended(&moved_point_ids),
-                            })
+                            },
+                            // A point ID the index cannot take. The rows are
+                            // committed, so the index would be short of them:
+                            // the scope's next build meets the row and
+                            // reports it.
+                            Err(_) => LiveIndexUpdate::Unload,
+                        }
                     }
-                    (LiveScope::Loaded(_) | LiveScope::Poisoned, _) => {
-                        rebuild_scoped_index_from_db(
-                            &conn,
-                            projection.session_id(),
-                            embedding_model.as_ref(),
-                            hnsw_params,
-                        )
-                        .map(LiveIndexUpdate::Rebuild)
-                    }
+                    // Not the rows the live index holds, or a poisoned scope:
+                    // the scope is unloaded and its next search builds it
+                    // from the database.
+                    (LiveScope::Loaded(_) | LiveScope::Poisoned, _) => LiveIndexUpdate::Unload,
                 };
                 #[cfg(test)]
                 if let Some(pause) = finalize_publish_pause {
@@ -1215,8 +1267,8 @@ impl HnswMemoryStore {
                     .write()
                     .map_err(|_| MemoryStoreError::LockPoisoned)?;
                 match update {
-                    Ok(LiveIndexUpdate::None) => {}
-                    Ok(LiveIndexUpdate::Extend { held, points, rows }) => {
+                    LiveIndexUpdate::None => {}
+                    LiveIndexUpdate::Extend { held, points, rows } => {
                         let extended = match live.get_mut(projection.session_id()) {
                             Some(ScopedIndexState::Live(index)) if index.rows == held => {
                                 for (point_id, embedding) in &points {
@@ -1237,15 +1289,8 @@ impl HnswMemoryStore {
                             live.remove(projection.session_id());
                         }
                     }
-                    Ok(LiveIndexUpdate::Rebuild(rebuilt)) => {
-                        live.insert(
-                            projection.session_id().clone(),
-                            ScopedIndexState::Live(rebuilt),
-                        );
-                    }
-                    Err(error) => {
-                        live.insert(projection.session_id().clone(), ScopedIndexState::Poisoned);
-                        return Err(error);
+                    LiveIndexUpdate::Unload => {
+                        live.remove(projection.session_id());
                     }
                 }
                 Ok((indexed_entries, published))
@@ -1613,11 +1658,11 @@ impl MemoryStore for HnswMemoryStore {
                     .remove(&session_id);
                 return Ok::<usize, MemoryStoreError>(0);
             }
-            // The scope's rows before this batch writes any, when this store
-            // holds a live index of the scope: the index is extended below
-            // only if these are the rows it holds.
-            let rows_before =
-                LiveScope::of(&indices, &session_id)?.rows_before_publication(&tx, &session_id)?;
+            // The legacy projection healed, and the scope's rows before this
+            // batch writes any, when this store holds a live index of the
+            // scope: the index is extended below only if these are the rows
+            // it holds.
+            let (_, rows_before) = judge_scope_before_publication(&indices, &tx, &session_id)?;
             // Transactional point-ID allocation: IDs come from the durable
             // allocator inside the same transaction as the row writes, so
             // concurrent instances over the same file can never allocate
@@ -3356,6 +3401,35 @@ mod tests {
         );
         assert!(
             plan[0].contains("USING COVERING INDEX idx_memory_metadata_session_id"),
+            "{plan:?}"
+        );
+    }
+
+    /// What a publisher reads to heal the legacy projection, before it reads
+    /// its scope's stamp, is a search of the projection's index for NULL:
+    /// with no row of an old binary to heal, it visits no row of any scope.
+    #[test]
+    fn the_legacy_heal_searches_the_projection_index_and_scans_no_scope() {
+        let dir = TempDir::new().unwrap();
+        let memory_dir = dir.path().join("memory");
+        drop(HnswMemoryStore::open(&memory_dir).unwrap());
+        let conn = Connection::open(memory_dir.join("memory.sqlite3")).unwrap();
+        let mut explain = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {NULL_SESSION_ROWS_SQL}"))
+            .unwrap();
+        let plan = explain
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            plan.len(),
+            1,
+            "one step, a search of the projection's index: {plan:?}"
+        );
+        assert!(
+            plan[0].starts_with("SEARCH")
+                && plan[0].contains("USING INDEX idx_memory_metadata_session_id"),
             "{plan:?}"
         );
     }

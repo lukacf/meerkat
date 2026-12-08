@@ -84,6 +84,403 @@ fn option_some(value: KernelValue) -> KernelValue {
     )]))
 }
 
+/// TLC found that a duplicate delta on a discarded response enabled both
+/// InvalidOrDuplicate and Discarded. Check the entire finite classifier,
+/// including parity with the production mutator's existing first-arm priority.
+#[test]
+fn realtime_assistant_delta_has_one_arm_and_preserves_duplicate_priority() {
+    use meerkat_machine_schema::catalog::dsl::dsl_session_document_machine;
+    use meerkat_machine_schema::catalog::dsl::session_document::{
+        RealtimeTranscriptLaneKind as Lane, SessionDocumentEffect as Effect,
+        SessionDocumentInput as Input, SessionDocumentMachineAuthority as Authority,
+        SessionDocumentMachineMutator as Mutator,
+    };
+
+    use meerkat_core::session_document::{
+        RealtimeTranscriptLaneKind as CoreLane, SessionDocumentEffect as CoreEffect,
+        SessionDocumentMachineAuthority as CoreAuthority,
+    };
+
+    let kernel = GeneratedMachineKernel::new(dsl_session_document_machine());
+    let state = kernel
+        .initial_state()
+        .expect("session document initial state");
+    let lanes = [
+        ("Display", Lane::Display, CoreLane::Display),
+        ("Spoken", Lane::Spoken, CoreLane::Spoken),
+        (
+            "SpokenUnmeasured",
+            Lane::SpokenUnmeasured,
+            CoreLane::SpokenUnmeasured,
+        ),
+    ];
+    for mask in 0_u8..128 {
+        let bit = |index: u8| mask & (1_u8 << index) != 0;
+        let valid = bit(0);
+        let discarded = bit(1);
+        let present = bit(2);
+        let seen = bit(3);
+        let has_text = bit(4);
+        let completed = bit(5);
+        let after_write = bit(6);
+        for (current_name, current_lane, core_current_lane) in lanes {
+            for (requested_name, requested_lane, core_requested_lane) in lanes {
+                let expected = if !valid || (present && seen) {
+                    "ResolveRealtimeAssistantDeltaInvalidOrDuplicate"
+                } else if discarded {
+                    "ResolveRealtimeAssistantDeltaDiscarded"
+                } else if has_text && current_lane != requested_lane {
+                    "ResolveRealtimeAssistantDeltaLaneConflict"
+                } else {
+                    "ResolveRealtimeAssistantDeltaAccepted"
+                };
+                let result = kernel
+                    .transition(
+                        &state,
+                        &KernelInput {
+                            variant: input("ResolveRealtimeAssistantDelta"),
+                            fields: BTreeMap::from([
+                                (field("response_id_valid"), KernelValue::Bool(valid)),
+                                (field("response_discarded"), KernelValue::Bool(discarded)),
+                                (field("delta_id_present"), KernelValue::Bool(present)),
+                                (field("delta_id_seen"), KernelValue::Bool(seen)),
+                                (field("item_has_text"), KernelValue::Bool(has_text)),
+                                (field("response_completed"), KernelValue::Bool(completed)),
+                                (
+                                    field("text_after_write_present"),
+                                    KernelValue::Bool(after_write),
+                                ),
+                                (
+                                    field("current_lane"),
+                                    named_variant("RealtimeTranscriptLaneKind", current_name),
+                                ),
+                                (
+                                    field("requested_lane"),
+                                    named_variant("RealtimeTranscriptLaneKind", requested_name),
+                                ),
+                            ]),
+                        },
+                    )
+                    .expect("every delta must enable exactly one arm");
+                assert_eq!(
+                    result.transition,
+                    transition(expected),
+                    "mask {mask}, lanes {current_name}/{requested_name}"
+                );
+
+                let mut authority = Authority::new();
+                let actual = Mutator::apply(
+                    &mut authority,
+                    Input::ResolveRealtimeAssistantDelta {
+                        response_id_valid: valid,
+                        response_discarded: discarded,
+                        delta_id_present: present,
+                        delta_id_seen: seen,
+                        item_has_text: has_text,
+                        current_lane,
+                        requested_lane,
+                        response_completed: completed,
+                        text_after_write_present: after_write,
+                    },
+                )
+                .expect("production classifier accepts every delta");
+                let [
+                    Effect::RealtimeTranscriptEventResolved {
+                        observe_item,
+                        observe_skipped,
+                        append_assistant_segment,
+                        materialize_ready_items,
+                        ..
+                    },
+                ] = actual.effects()
+                else {
+                    panic!("one transcript resolution effect")
+                };
+                // The generated Core protocol rejects multiple matching arms;
+                // unlike the DSL mutator, it never resolves one by order.
+                let core_effects = CoreAuthority::new()
+                    .resolve_realtime_assistant_delta(
+                        valid,
+                        discarded,
+                        present,
+                        seen,
+                        has_text,
+                        core_current_lane,
+                        core_requested_lane,
+                        completed,
+                        after_write,
+                    )
+                    .expect("Core protocol must accept exactly one delta classification");
+                let [
+                    CoreEffect::RealtimeTranscriptEventResolved {
+                        observe_item: core_observe_item,
+                        observe_skipped: core_observe_skipped,
+                        append_assistant_segment: core_append,
+                        materialize_ready_items: core_materialize,
+                        ..
+                    },
+                ] = core_effects.as_slice()
+                else {
+                    panic!("one Core transcript resolution effect")
+                };
+                assert_eq!(
+                    (
+                        *core_observe_item,
+                        *core_observe_skipped,
+                        *core_append,
+                        *core_materialize
+                    ),
+                    (
+                        *observe_item,
+                        *observe_skipped,
+                        *append_assistant_segment,
+                        *materialize_ready_items
+                    )
+                );
+                let invalid = !valid || (present && seen);
+                assert_eq!(*observe_item, !invalid && !discarded);
+                assert_eq!(*observe_skipped, !invalid && discarded);
+                assert_eq!(
+                    *append_assistant_segment,
+                    expected == "ResolveRealtimeAssistantDeltaAccepted"
+                );
+                assert_eq!(*materialize_ready_items, !invalid);
+            }
+        }
+    }
+}
+
+/// A stale expected session must not compete with an earlier refusal. TLC
+/// found all three overlaps after roster recovery: external addressability,
+/// peer-only internal delivery, and retirement. Reach those states through
+/// ordinary signals, then compare the exhaustive kernel with the mutator's
+/// existing refusal priority, including requests that need no refusal.
+#[test]
+fn mob_submit_rejection_has_one_arm_and_preserves_refusal_priority() {
+    use meerkat_machine_schema::catalog::dsl::mob_machine::{
+        AgentIdentity, AgentRuntimeId, FenceToken, Generation, MobMachineAuthority,
+        MobMachineEffect, MobMachineInput, MobMachineMutator, MobMachineSignal, SessionId,
+        SpawnPolicyRuntimeMode, SubmitWorkRejectReasonKind as Reason, WorkOrigin,
+    };
+
+    let kernel = GeneratedMachineKernel::new(mob_machine());
+    let mut ambiguities = Vec::new();
+    let mut checked = 0;
+    for externally_addressable in [false, true] {
+        // A fresh peer-only member, one with a recovered session, and a
+        // retiring peer-only member are all reachable without fabricated state.
+        for (bound, retiring) in [(false, false), (true, false), (false, true)] {
+            let mut authority = MobMachineAuthority::new();
+            let mut state = kernel.initial_state().expect("initial Mob state");
+            let mut advance = |name: &str, fields, actual_signal| {
+                state = kernel
+                    .transition_signal(
+                        &state,
+                        &KernelSignal {
+                            variant: signal(name),
+                            fields,
+                        },
+                    )
+                    .expect("the recovery/retirement signal has one arm")
+                    .next_state;
+                authority
+                    .apply_signal(actual_signal)
+                    .expect("mutator reaches the same state");
+            };
+            advance(
+                "RecoverRosterMember",
+                BTreeMap::from([
+                    (
+                        field("agent_identity"),
+                        named_string("AgentIdentity", "member"),
+                    ),
+                    (
+                        field("agent_runtime_id"),
+                        named_string("AgentRuntimeId", "runtime"),
+                    ),
+                    (field("fence_token"), named_u64("FenceToken", 1)),
+                    (field("generation"), named_u64("Generation", 1)),
+                    (field("profile_name"), KernelValue::String("worker".into())),
+                    (
+                        field("runtime_mode"),
+                        named_variant("SpawnPolicyRuntimeMode", "TurnDriven"),
+                    ),
+                    (
+                        field("external_addressable"),
+                        KernelValue::Bool(externally_addressable),
+                    ),
+                ]),
+                MobMachineSignal::RecoverRosterMember {
+                    agent_identity: AgentIdentity::from("member"),
+                    agent_runtime_id: AgentRuntimeId::from("runtime"),
+                    fence_token: FenceToken(1),
+                    generation: Generation(1),
+                    profile_name: "worker".into(),
+                    runtime_mode: SpawnPolicyRuntimeMode::TurnDriven,
+                    external_addressable: externally_addressable,
+                },
+            );
+            if bound {
+                advance(
+                    "RecoverMemberSessionBinding",
+                    BTreeMap::from([
+                        (
+                            field("agent_identity"),
+                            named_string("AgentIdentity", "member"),
+                        ),
+                        (
+                            field("agent_runtime_id"),
+                            named_string("AgentRuntimeId", "runtime"),
+                        ),
+                        (
+                            field("bridge_session_id"),
+                            named_string("SessionId", "current"),
+                        ),
+                        (field("replacing"), KernelValue::None),
+                    ]),
+                    MobMachineSignal::RecoverMemberSessionBinding {
+                        agent_identity: AgentIdentity::from("member"),
+                        agent_runtime_id: AgentRuntimeId::from("runtime"),
+                        bridge_session_id: SessionId::from("current"),
+                        replacing: None,
+                    },
+                );
+            }
+            if retiring {
+                advance(
+                    "RetireMember",
+                    BTreeMap::from([
+                        (
+                            field("agent_identity"),
+                            named_string("AgentIdentity", "member"),
+                        ),
+                        (
+                            field("agent_runtime_id"),
+                            named_string("AgentRuntimeId", "runtime"),
+                        ),
+                        (field("fence_token"), named_u64("FenceToken", 1)),
+                        (field("session_id"), KernelValue::None),
+                    ]),
+                    MobMachineSignal::RetireMember {
+                        agent_identity: AgentIdentity::from("member"),
+                        agent_runtime_id: AgentRuntimeId::from("runtime"),
+                        fence_token: FenceToken(1),
+                        session_id: None,
+                    },
+                );
+            }
+            for (origin_name, origin) in [
+                ("External", WorkOrigin::External),
+                ("Internal", WorkOrigin::Internal),
+                ("Ingest", WorkOrigin::Ingest),
+            ] {
+                for expected_session in [None, Some("current"), Some("stale")] {
+                    for fence in [1, 2] {
+                        checked += 1;
+                        let expected = if fence != 1 {
+                            Some(Reason::StaleFenceToken)
+                        } else if retiring {
+                            Some(Reason::MemberNotFound)
+                        } else if (origin == WorkOrigin::External && !externally_addressable)
+                            || (origin == WorkOrigin::Internal && !bound)
+                        {
+                            Some(Reason::NotExternallyAddressable)
+                        } else if expected_session.is_some()
+                            && expected_session != bound.then_some("current")
+                        {
+                            Some(Reason::StaleSessionBinding)
+                        } else {
+                            None
+                        };
+                        let result = kernel.transition(
+                            &state,
+                            &KernelInput {
+                                variant: input("ResolveSubmitWorkRejection"),
+                                fields: BTreeMap::from([
+                                    (
+                                        field("agent_identity"),
+                                        named_string("AgentIdentity", "member"),
+                                    ),
+                                    (
+                                        field("agent_runtime_id"),
+                                        named_string("AgentRuntimeId", "runtime"),
+                                    ),
+                                    (field("fence_token"), named_u64("FenceToken", fence)),
+                                    (
+                                        field("expected_session_id"),
+                                        expected_session.map_or(KernelValue::None, |s| {
+                                            option_some(named_string("SessionId", s))
+                                        }),
+                                    ),
+                                    (field("origin"), named_variant("WorkOrigin", origin_name)),
+                                ]),
+                            },
+                        );
+                        match result {
+                            Ok(result) => {
+                                assert_eq!(result.next_state, state, "a refusal changes no state");
+                                let [answer] = result.effects.as_slice() else {
+                                    panic!("one refusal effect")
+                                };
+                                assert_eq!(answer.variant, effect("SubmitWorkRejected"));
+                                let reason = expected.expect("a refusal is required");
+                                assert_eq!(
+                                    answer.fields.get(&field("reason")),
+                                    Some(&named_variant(
+                                        "SubmitWorkRejectReasonKind",
+                                        &format!("{reason:?}")
+                                    ))
+                                );
+                            }
+                            Err(TransitionRefusal::NoMatchingTransition { .. }) => {
+                                assert_eq!(expected, None);
+                            }
+                            Err(TransitionRefusal::AmbiguousTransition { transitions, .. }) => {
+                                ambiguities.push(format!("external={externally_addressable} bound={bound} retiring={retiring} origin={origin_name} expected_session={expected_session:?} fence={fence}: {transitions:?}"));
+                            }
+                            Err(error) => panic!("unexpected refusal: {error}"),
+                        }
+                        let before = authority.state().clone();
+                        let actual = MobMachineMutator::apply(
+                            &mut authority,
+                            MobMachineInput::ResolveSubmitWorkRejection {
+                                agent_identity: AgentIdentity::from("member"),
+                                agent_runtime_id: AgentRuntimeId::from("runtime"),
+                                fence_token: FenceToken(fence),
+                                expected_session_id: expected_session.map(SessionId::from),
+                                origin,
+                            },
+                        );
+                        match expected {
+                            Some(reason) => {
+                                let actual = actual.expect("the existing refusal still applies");
+                                let [
+                                    MobMachineEffect::SubmitWorkRejected {
+                                        reason: actual_reason,
+                                        ..
+                                    },
+                                ] = actual.effects()
+                                else {
+                                    panic!("one refusal effect")
+                                };
+                                assert_eq!(*actual_reason, reason);
+                            }
+                            None => assert!(actual.is_err(), "no refusal should be manufactured"),
+                        }
+                        assert_eq!(authority.state(), &before);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 108);
+    assert!(
+        ambiguities.is_empty(),
+        "refusal guards overlap:\n{}",
+        ambiguities.join("\n")
+    );
+}
+
 fn identity_reconciliation_fields(
     intent: &str,
     session_creation_receipt: &str,

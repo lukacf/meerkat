@@ -165,4 +165,103 @@ mod tests {
         assert!(matches!(classified, PlainLine::Structured(_)));
         assert!(classified.render().contains("42"));
     }
+
+    /// One line of the shape in RUSTSEC-2026-0650. serde_json reads an object
+    /// whose first key is its private RawValue token as the JSON text in that
+    /// key's value, so each layer holds the next one in a string, 120 arrays
+    /// further down: `layers` of them describe a value `layers * 120` arrays
+    /// deep, where the parser's nesting limit is 128.
+    fn nested_raw_value_line(layers: usize) -> String {
+        const TOKEN: &str = "$serde_json::private::RawValue";
+        const ARRAYS_PER_LAYER: usize = 120;
+        // A quote inside `depth` enclosing JSON strings: the quote itself,
+        // then its six-character unicode escape, then that escape with
+        // its backslash escaped the same way once for each further string.
+        fn quote(depth: usize) -> String {
+            match depth.checked_sub(1) {
+                None => "\"".to_string(),
+                Some(escaped_backslashes) => {
+                    format!("\\{}u0022", "u005c".repeat(escaped_backslashes))
+                }
+            }
+        }
+        let mut line = String::new();
+        for depth in 0..layers {
+            let quote = quote(depth);
+            line.push('{');
+            line.push_str(&quote);
+            line.push_str(TOKEN);
+            line.push_str(&quote);
+            line.push(':');
+            line.push_str(&quote);
+            line.push_str(&"[".repeat(ARRAYS_PER_LAYER));
+        }
+        line.push('1');
+        for depth in (0..layers).rev() {
+            line.push_str(&"]".repeat(ARRAYS_PER_LAYER));
+            line.push_str(&quote(depth));
+            line.push('}');
+        }
+        line
+    }
+
+    /// A line that nests the RawValue token in itself is no JSON value to the
+    /// parser (serde_json 1.0.157 and later), so it is text, like every other
+    /// line that does not parse. An earlier parser read these two layers as
+    /// 240 nested arrays, a structured payload past its own nesting limit.
+    #[test]
+    fn test_classify_nested_raw_value_token_is_text() {
+        let line = nested_raw_value_line(2);
+        assert_eq!(classify_plain_line(&line), PlainLine::Text(line));
+    }
+
+    /// Set in the child process in which
+    /// [`test_classify_deeply_nested_raw_value_token_returns_without_overflow`]
+    /// classifies its line.
+    const NESTED_LINE_CHILD: &str = "MEERKAT_COMMS_TEST_NESTED_LINE_CHILD";
+    /// Printed by that child, followed by what it classified the line as.
+    const NESTED_LINE_CLASSIFIED_AS: &str = "nested line classified as ";
+
+    /// The same shape 400 layers deep, the depth at which the advisory
+    /// overflows the stack: the classifier returns, and the line is text. The
+    /// line is classified in a child process of this test binary, so a parser
+    /// that follows the nesting ends that process and fails this test, not
+    /// the test binary.
+    #[test]
+    fn test_classify_deeply_nested_raw_value_token_returns_without_overflow() {
+        if std::env::var_os(NESTED_LINE_CHILD).is_some() {
+            let classified_as = match classify_plain_line(&nested_raw_value_line(400)) {
+                PlainLine::Empty => "empty",
+                PlainLine::Structured(_) => "structured",
+                PlainLine::Text(_) => "text",
+            };
+            println!("\n{NESTED_LINE_CLASSIFIED_AS}{classified_as}");
+            return;
+        }
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let test = "test_classify_deeply_nested_raw_value_token_returns_without_overflow";
+        #[allow(clippy::disallowed_methods)] // the test re-runs its own binary
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                format!("{module}::{test}").as_str(),
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(NESTED_LINE_CHILD, "1")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "the child process ended with {}\nstdout: {stdout}\nstderr: {stderr}",
+            output.status
+        );
+        assert!(
+            stdout.contains(&format!("{NESTED_LINE_CLASSIFIED_AS}text")),
+            "the child process did not classify the line as text\nstdout: {stdout}\nstderr: {stderr}"
+        );
+    }
 }

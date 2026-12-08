@@ -6,17 +6,19 @@
 //! `if / else if` chain in declaration order. TLA+'s `Next` is a disjunction,
 //! and the interpreter kernel refuses two matching arms as
 //! `AmbiguousTransition`. When two guards can hold together, declaration
-//! order silently decides what production does, while the model treats the
-//! input as nondeterministic.
+//! order silently decides what the DSL mutator does, while the model treats
+//! the input as nondeterministic. Core's generated protocol also refuses
+//! multiple matching arms.
 //!
 //! This contract groups every canonical machine's arms by source phase and
 //! trigger. Each pair in a group must be refuted structurally: one conjunct
-//! of each arm, and the two cannot both hold. The rules are sound and
-//! deliberately conservative:
+//! of each arm, and the two cannot both hold. The rules are deliberately
+//! conservative for well-typed DSL-lowered guards; Boolean-literal folding
+//! relies on the DSL's Boolean operand contract:
 //! - distinct constants of the same kind for the same subject;
 //! - `x` against `!x`, after `x == true` / `x == false` normalization;
 //! - `==` against `!=`, and order complements (`a < b` against `b <= a`);
-//! - case splits through `||`;
+//! - case splits through `||`, including negated conjunctions (De Morgan);
 //! - helper calls inlined with capture-avoiding substitution;
 //! - the lowered `m.get_cloned(k)` option view, rewritten to membership plus
 //!   the stored value;
@@ -68,14 +70,29 @@
 //! cursor (`refused_deliveries_are_committed_and_passed`), and settling needs
 //! a delivery above it.
 //!
-//! Follow-up (0.9.4): triage the `unproven-1811` entries (a checker gap, an
-//! undeclared invariant, or a real overlap), have TLC prove exclusivity for
-//! the groups that remain (`NoAmbiguousTransition` invariants), and assert
-//! exclusivity in the generated dispatch chain in debug builds.
+//! The Boolean-normalization work for 0.9.22 (on the 0.9.21 schema) refutes
+//! another 173 of the 557 baselined pairs at `db251010b4` by expanding negated
+//! helper conjunctions/disjunctions. The pass also normalizes comparison
+//! complements, but no removed pair requires that rule. No transition guards
+//! or declaration priorities changed in that pass. Its 384 remaining entries
+//! included all 21 invariant-attributed pairs, with none reclassified.
+//!
+//! The separate nightly lane checks the generated TLC companions with
+//! `NoAmbiguousTransition` under `exclusivity-ci.cfg`; deeper companion profiles
+//! are available for explicit local runs and are not selected by CI. The check
+//! found a duplicate-versus-discarded SessionDocument overlap; its guard fix
+//! removes one more entry, leaving 383. Three later Mob refusal exclusions
+//! bring the integrated baseline to 380. These bounded checks do not prove
+//! the remaining pairs exclusive in every runtime state. Helper substitution also renames
+//! quantified binders to avoid capturing argument bindings.
+//!
+//! Follow-up (0.9.22): triage the remaining `unproven-1811` entries (a checker
+//! gap, an undeclared invariant, or an overlap outside the explored bounds),
+//! and assert exclusivity in the generated dispatch chain in debug builds.
 
 use std::collections::BTreeSet;
 
-use meerkat_machine_schema::identity::TransitionId;
+use meerkat_machine_schema::identity::{FieldId, TransitionId};
 use meerkat_machine_schema::{
     Expr, HelperSchema, MachineSchema, TransitionSchema, TriggerMatch, canonical_machine_schemas,
 };
@@ -269,11 +286,186 @@ impl Refuter<'_> {
     }
 }
 
+/// Push negation through Boolean operators and comparison complements.
+/// Leaving `!(a && b)` opaque loses its contradiction with a positive helper
+/// call, whose body `conjuncts` has already flattened into separate facts.
 fn negate(expr: Expr) -> Expr {
     match expr {
+        Expr::Bool(value) => Expr::Bool(!value),
         Expr::Not(inner) => *inner,
+        Expr::And(terms) => Expr::Or(terms.into_iter().map(negate).collect()),
+        Expr::Or(terms) => Expr::And(terms.into_iter().map(negate).collect()),
+        Expr::Eq(left, right) => Expr::Neq(left, right),
+        Expr::Neq(left, right) => Expr::Eq(left, right),
+        Expr::Lt(left, right) => Expr::Gte(left, right),
+        Expr::Lte(left, right) => Expr::Gt(left, right),
+        Expr::Gt(left, right) => Expr::Lte(left, right),
+        Expr::Gte(left, right) => Expr::Lt(left, right),
         other => Expr::Not(Box::new(other)),
     }
+}
+
+/// A separate truth-table oracle: any satisfiable pair must remain unrefuted.
+/// In particular, negating a conjunction must not require *all* its terms to
+/// be false, and negating an inequality must retain the equality boundary.
+#[test]
+fn boolean_refutation_is_sound_on_truth_tables() {
+    fn evaluate(expr: &Expr, x: u64, y: u64) -> bool {
+        fn number(expr: &Expr, x: u64, y: u64) -> u64 {
+            match expr {
+                Expr::Binding(name) if name == "x" => x,
+                Expr::Binding(name) if name == "y" => y,
+                Expr::U64(value) => *value,
+                other => panic!("unsupported numeric truth-table expression: {other:?}"),
+            }
+        }
+        match expr {
+            Expr::Bool(value) => *value,
+            Expr::Not(inner) => !evaluate(inner, x, y),
+            Expr::And(terms) => terms.iter().all(|term| evaluate(term, x, y)),
+            Expr::Or(terms) => terms.iter().any(|term| evaluate(term, x, y)),
+            Expr::Eq(a, b) => number(a, x, y) == number(b, x, y),
+            Expr::Neq(a, b) => number(a, x, y) != number(b, x, y),
+            Expr::Lt(a, b) => number(a, x, y) < number(b, x, y),
+            Expr::Lte(a, b) => number(a, x, y) <= number(b, x, y),
+            Expr::Gt(a, b) => number(a, x, y) > number(b, x, y),
+            Expr::Gte(a, b) => number(a, x, y) >= number(b, x, y),
+            other => panic!("unsupported truth-table expression: {other:?}"),
+        }
+    }
+
+    let x = Box::new(Expr::Binding("x".into()));
+    let y = Box::new(Expr::Binding("y".into()));
+    let atoms = vec![
+        Expr::Bool(false),
+        Expr::Bool(true),
+        Expr::Eq(x.clone(), y.clone()),
+        Expr::Neq(x.clone(), y.clone()),
+        Expr::Lt(x.clone(), y.clone()),
+        Expr::Lte(x.clone(), y.clone()),
+        Expr::Gt(x.clone(), y.clone()),
+        Expr::Gte(x, y),
+    ];
+    let mut expressions = atoms.clone();
+    for a in &atoms {
+        for b in &atoms {
+            expressions.push(Expr::And(vec![a.clone(), b.clone()]));
+            expressions.push(Expr::Or(vec![a.clone(), b.clone()]));
+        }
+    }
+    for expr in expressions.clone() {
+        expressions.push(Expr::Not(Box::new(expr)));
+    }
+    let refuter = Refuter { helpers: &[] };
+    let facts: Vec<_> = expressions.iter().map(|expr| refuter.facts(expr)).collect();
+    let truth: Vec<_> = expressions
+        .iter()
+        .map(|expr| {
+            [0, 1, 2, u64::MAX]
+                .into_iter()
+                .flat_map(|x| [0, 1, 2, u64::MAX].into_iter().map(move |y| (x, y)))
+                .enumerate()
+                .fold(0_u16, |mask, (bit, (x, y))| {
+                    mask | (u16::from(evaluate(expr, x, y)) << bit)
+                })
+        })
+        .collect();
+    for (i, a) in expressions.iter().enumerate() {
+        assert!(
+            refuter.refutes(&facts[i], &refuter.facts(&Expr::Not(Box::new(a.clone())))),
+            "failed to separate a formula from its negation: {a:?}"
+        );
+        for (j, b) in expressions.iter().enumerate() {
+            if truth[i] & truth[j] != 0 {
+                assert!(
+                    !refuter.refutes(&facts[i], &facts[j]),
+                    "refuted a satisfiable pair: {a:?}, {b:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_helper_and_its_negation_are_exclusive_but_equal_guards_are_not() {
+    let mut machines = canonical_machine_schemas();
+    let machine = machine(&mut machines, "WorkExchangeLifecycleMachine");
+    let positive = arm(machine, "ClassifyLaunchStandsIdle").clone();
+    let negative = arm(machine, "ClassifyLaunchDoesNotStandIdle").clone();
+    let refuter = Refuter {
+        helpers: &machine.helpers,
+    };
+    let positive_guards = positive.guards.clone();
+    let positive = refuter.arm_facts(&positive);
+    let negative = refuter.arm_facts(&negative);
+    assert!(refuter.refutes(&positive, &negative));
+    // Removing the negation admits the same input to both arms.
+    assert!(!refuter.refutes(&positive, &positive));
+    arm(machine, "ClassifyLaunchDoesNotStandIdle").guards = positive_guards;
+    assert!(exclusivity_drift(&machines, BASELINE).new.iter().any(|pair| {
+        pair == "WorkExchangeLifecycleMachine Idle input:ClassifyLaunch ClassifyLaunchDoesNotStandIdle ClassifyLaunchStandsIdle"
+    }));
+}
+
+#[test]
+fn helper_substitution_does_not_capture_an_argument_binding() {
+    use meerkat_machine_schema::{FieldDisclosure, FieldSchema, Quantifier, TypeRef};
+    let quantified = |body| Expr::Quantified {
+        quantifier: Quantifier::Any,
+        binding: "x".into(),
+        over: Box::new(Expr::SeqLiteral(vec![Expr::Bool(false)])),
+        body: Box::new(body),
+    };
+    let helpers = [HelperSchema {
+        name: "constant_over_local".into(),
+        params: vec![FieldSchema {
+            name: FieldId::parse("p").expect("parameter"),
+            ty: TypeRef::Bool,
+            disclosure: FieldDisclosure::Visible,
+        }],
+        returns: TypeRef::Bool,
+        body: quantified(Expr::Binding("p".into())),
+    }];
+    let refuter = Refuter { helpers: &helpers };
+    let a = Expr::Call {
+        helper: "constant_over_local".into(),
+        args: vec![Expr::Binding("x".into())],
+    };
+    let b = Expr::Not(Box::new(quantified(Expr::Binding("x".into()))));
+    // At payload x=true, A is EXISTS local=false: true, while B is
+    // NOT(EXISTS local=false: local). Both hold; they must remain unproved.
+    assert!(!refuter.refutes(&refuter.facts(&a), &refuter.facts(&b)));
+}
+
+#[test]
+fn negated_compounds_only_imply_reads_required_on_every_successful_path() {
+    let refuter = Refuter { helpers: &[] };
+    let map = Box::new(Expr::Field(FieldId::parse("values").expect("field id")));
+    let key = Box::new(Expr::Binding("key".into()));
+    let absent = refuter.facts(&Expr::Not(Box::new(Expr::MapContainsKey {
+        map: map.clone(),
+        key: key.clone(),
+    })));
+    let strict_read = Expr::Eq(
+        Box::new(Expr::MapValue {
+            map: map.clone(),
+            key: key.clone(),
+        }),
+        Box::new(Expr::U64(1)),
+    );
+    let skip = Expr::Binding("skip".into());
+    // !(skip && m[key] == 1) succeeds with skip=false and an absent key.
+    let lazy = Expr::Not(Box::new(Expr::And(vec![skip.clone(), strict_read.clone()])));
+    assert!(!refuter.refutes(&refuter.facts(&lazy), &absent));
+    // !(skip || m[key] == 1) only succeeds after evaluating the strict read.
+    let required = Expr::Not(Box::new(Expr::Or(vec![skip.clone(), strict_read])));
+    assert!(refuter.refutes(&refuter.facts(&required), &absent));
+    // A lenient read does not require membership, even on a required path.
+    let lenient = Expr::Not(Box::new(Expr::Or(vec![
+        skip,
+        Expr::Eq(Box::new(Expr::MapGet { map, key }), Box::new(Expr::U64(1))),
+    ])));
+    assert!(!refuter.refutes(&refuter.facts(&lenient), &absent));
 }
 
 /// The `(map, key)` of the lowered `m.get_cloned(k)`:
@@ -373,6 +565,71 @@ fn strict_read_keys(expr: &Expr, out: &mut Vec<Expr>) {
 
 /// `expr` with each named parameter replaced by its argument, never inside
 /// a quantifier that rebinds the name.
+/// Any binding spelling, free or bound, when choosing an alpha-renamed local.
+fn mentions_binding_name(expr: &Expr, name: &str) -> bool {
+    let uses = |expr: &Expr| mentions_binding_name(expr, name);
+    match expr {
+        Expr::Binding(binding) => binding == name,
+        Expr::FieldAccess { base, .. }
+        | Expr::EnumVariantIs { value: base, .. }
+        | Expr::EnumStringSetPayload { value: base, .. }
+        | Expr::Not(base)
+        | Expr::Some(base)
+        | Expr::Len(base)
+        | Expr::Head(base)
+        | Expr::MapKeys(base)
+        | Expr::SeqElements(base) => uses(base),
+        Expr::Eq(a, b)
+        | Expr::Neq(a, b)
+        | Expr::Lt(a, b)
+        | Expr::Lte(a, b)
+        | Expr::Gt(a, b)
+        | Expr::Gte(a, b)
+        | Expr::Add(a, b)
+        | Expr::Sub(a, b)
+        | Expr::MapGet { map: a, key: b }
+        | Expr::MapValue { map: a, key: b }
+        | Expr::MapContainsKey { map: a, key: b }
+        | Expr::Contains {
+            collection: a,
+            value: b,
+        }
+        | Expr::Count {
+            collection: a,
+            value: b,
+        }
+        | Expr::SeqStartsWith { seq: a, prefix: b } => uses(a) || uses(b),
+        Expr::And(terms)
+        | Expr::Or(terms)
+        | Expr::SeqLiteral(terms)
+        | Expr::Call { args: terms, .. } => terms.iter().any(uses),
+        Expr::IfElse {
+            condition,
+            then_expr,
+            else_expr,
+        } => uses(condition) || uses(then_expr) || uses(else_expr),
+        Expr::MapLiteral(entries) => entries.iter().any(|(key, value)| uses(key) || uses(value)),
+        Expr::Quantified {
+            binding,
+            over,
+            body,
+            ..
+        } => binding == name || uses(over) || uses(body),
+        Expr::Bool(_)
+        | Expr::U64(_)
+        | Expr::U64Max
+        | Expr::String(_)
+        | Expr::NamedVariant { .. }
+        | Expr::EmptySet
+        | Expr::EmptyMap
+        | Expr::CurrentPhase
+        | Expr::Phase(_)
+        | Expr::Field(_)
+        | Expr::Variant(_)
+        | Expr::None => false,
+    }
+}
+
 fn substitute(expr: &Expr, params: &[(String, Expr)]) -> Expr {
     let sub = |inner: &Expr| Box::new(substitute(inner, params));
     let all = |items: &[Expr]| items.iter().map(|item| substitute(item, params)).collect();
@@ -488,11 +745,36 @@ fn substitute(expr: &Expr, params: &[(String, Expr)]) -> Expr {
                 .filter(|(param, _)| param != binding)
                 .cloned()
                 .collect();
+            // An argument's free name must not become bound by the helper's
+            // quantifier. Avoid both free names and nested binders when
+            // choosing the replacement, then rename before substituting.
+            let captures_argument = unshadowed
+                .iter()
+                .any(|(_, arg)| mentions_binding_name(arg, binding));
+            let (binding, body) = if captures_argument {
+                let mut suffix = 0;
+                let fresh = loop {
+                    let candidate = format!("{binding}__inline_{suffix}");
+                    if !mentions_binding_name(body, &candidate)
+                        && !mentions_binding_name(over, &candidate)
+                        && !unshadowed.iter().any(|(param, arg)| {
+                            param == &candidate || mentions_binding_name(arg, &candidate)
+                        })
+                    {
+                        break candidate;
+                    }
+                    suffix += 1;
+                };
+                let renamed = substitute(body, &[(binding.clone(), Expr::Binding(fresh.clone()))]);
+                (fresh, renamed)
+            } else {
+                (binding.clone(), (**body).clone())
+            };
             Expr::Quantified {
                 quantifier: quantifier.clone(),
-                binding: binding.clone(),
+                binding,
                 over: sub(over),
-                body: Box::new(substitute(body, &unshadowed)),
+                body: Box::new(substitute(&body, &unshadowed)),
             }
         }
     }
@@ -788,7 +1070,7 @@ fn same_trigger_arms_are_exclusive_or_baselined() {
 #[ignore = "prints the baseline for a reviewed update"]
 fn print_exclusivity_baseline() {
     let machines = canonical_machine_schemas();
-    let census = census(&machines);
+    let total = census(&machines);
     let reasons: std::collections::BTreeMap<ArmPair, String> =
         parse_baseline(BASELINE).into_iter().collect();
     // Under `--nocapture` libtest has already printed `test <name> ... `
@@ -796,11 +1078,22 @@ fn print_exclusivity_baseline() {
     println!();
     eprintln!(
         "# {} groups with more than one arm, {} pairs, {} unrefuted",
-        census.groups,
-        census.pairs,
-        census.unrefuted.len()
+        total.groups,
+        total.pairs,
+        total.unrefuted.len()
     );
-    for pair in &census.unrefuted {
+    for machine in &machines {
+        let count = census(std::slice::from_ref(machine));
+        eprintln!(
+            "# {}: {} groups, {} pairs, {} structurally refuted, {} unrefuted",
+            machine.machine,
+            count.groups,
+            count.pairs,
+            count.pairs - count.unrefuted.len(),
+            count.unrefuted.len()
+        );
+    }
+    for pair in &total.unrefuted {
         let reason = reasons.get(pair).map_or(UNPROVEN, String::as_str);
         println!("{pair} {reason}");
     }
@@ -1044,24 +1337,12 @@ ApprovalLifecycleMachine Ready input:DecideConsent DecideConsentRejectedAlreadyD
 ApprovalLifecycleMachine Ready input:DecideConsent DecideConsentRejectedAuthenticationRequired DecideConsentRejectedMissing unproven-1811
 ApprovalLifecycleMachine Ready input:DecideConsent DecideConsentRejectedExpired DecideConsentRejectedMissing unproven-1811
 ApprovalLifecycleMachine Ready input:DecideConsent DecideConsentRejectedMissing DecideConsentRejectedNotAllowed unproven-1811
-ApprovalLifecycleMachine Ready input:ReconcileApproval ReconcileAppliedApproved ReconcileRejectedInvalidRecord unproven-1811
-ApprovalLifecycleMachine Ready input:ReconcileApproval ReconcileAppliedCancelled ReconcileRejectedInvalidRecord unproven-1811
-ApprovalLifecycleMachine Ready input:ReconcileApproval ReconcileAppliedDenied ReconcileRejectedInvalidRecord unproven-1811
-ApprovalLifecycleMachine Ready input:ReconcileApproval ReconcileAppliedExpired ReconcileRejectedInvalidRecord unproven-1811
-ApprovalLifecycleMachine Ready input:ReconcileApproval ReconcileAppliedPending ReconcileRejectedInvalidRecord unproven-1811
-ApprovalLifecycleMachine Ready input:RestoreApproval RestoreApproved RestoreRejectedInvalidRecord unproven-1811
-ApprovalLifecycleMachine Ready input:RestoreApproval RestoreCancelled RestoreRejectedInvalidRecord unproven-1811
-ApprovalLifecycleMachine Ready input:RestoreApproval RestoreDenied RestoreRejectedInvalidRecord unproven-1811
-ApprovalLifecycleMachine Ready input:RestoreApproval RestoreExpired RestoreRejectedInvalidRecord unproven-1811
-ApprovalLifecycleMachine Ready input:RestoreApproval RestorePending RestoreRejectedInvalidRecord unproven-1811
 ApprovalLifecycleMachine Ready input:WithdrawConsent WithdrawConsentPending WithdrawConsentRejectedMissing unproven-1811
 ApprovalLifecycleMachine Ready input:WithdrawConsent WithdrawConsentRejectedMissing WithdrawConsentSettled unproven-1811
 AuthMachine Expiring input:ObserveCredentialFreshness ObserveCredentialFreshnessExpiredFromExpiring ObserveCredentialFreshnessExpiring unproven-1811
 AuthMachine Valid input:ObserveCredentialFreshness ObserveCredentialFreshnessExpiredFromValid ObserveCredentialFreshnessExpiringFromValid unproven-1811
 AuthMachine Valid input:ObserveCredentialFreshness ObserveCredentialFreshnessExpiredFromValid ObserveCredentialFreshnessValid unproven-1811
 AuthMachine Valid input:ObserveCredentialFreshness ObserveCredentialFreshnessExpiringFromValid ObserveCredentialFreshnessValid unproven-1811
-AuthMachine Valid input:ResolveOAuthLoginCredentialDisposition ResolveOAuthLoginCredentialDispositionRefreshDisallowedValidValid ResolveOAuthLoginCredentialDispositionUseCachedValid unproven-1811
-AuthMachine Valid input:ResolveOAuthLoginCredentialDisposition ResolveOAuthLoginCredentialDispositionRefreshValidValid ResolveOAuthLoginCredentialDispositionUseCachedValid unproven-1811
 DetachedJobMachine Cancelled input:MarkDeliveryApplied ApplyCancelledDelivery ApplyCancelledNotificationDelivery invariant:terminal_delivery_follows_every_notification
 DetachedJobMachine Cancelled input:MarkDeliveryApplied ApplyCancelledDelivery ObserveCancelledNotificationDeliveryAlreadyApplied invariant:terminal_delivery_follows_every_notification
 DetachedJobMachine Cancelled input:MarkDeliveryApplied ApplyCancelledNotificationDelivery ObserveCancelledDeliveryAlreadyApplied invariant:terminal_delivery_follows_every_notification
@@ -1085,7 +1366,6 @@ DetachedJobMachine WorkerLost input:MarkDeliveryApplied ObserveWorkerLostDeliver
 MeerkatMachine Attached input:AdmitModelRoutingAssistantTurn AdmitPendingFiniteSwitchTurnAttached DecrementFiniteSwitchTurnAttached unproven-1811
 MeerkatMachine Attached input:AdmitModelRoutingAssistantTurn AdmitPendingFiniteSwitchTurnAttached RestoreConsumedFiniteSwitchTurnAttached unproven-1811
 MeerkatMachine Attached input:AdvanceLiveAssistantPlaybackSegment AdvanceLiveAssistantPlaybackSegmentAttached ReplayLiveAssistantPlaybackSegmentAttached unproven-1811
-MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendAttached AuthorizeLiveContextAppendSupersededAttached unproven-1811
 MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByCloseAttached AuthorizeLiveContextAppendDeliveredReplayAttached unproven-1811
 MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationAttached AuthorizeLiveContextAppendDeferredByTurnAttached unproven-1811
 MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationAttached AuthorizeLiveContextAppendDeliveredReplayAttached unproven-1811
@@ -1102,10 +1382,6 @@ MeerkatMachine Attached input:ClassifyImageOperationTerminal ClassifyImageOperat
 MeerkatMachine Attached input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalCancelledAttached ClassifyImageOperationTerminalTimeoutAttached unproven-1811
 MeerkatMachine Attached input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalRefusedAttached ClassifyImageOperationTerminalTimeoutAttached unproven-1811
 MeerkatMachine Attached input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalSafetyFilteredAttached ClassifyImageOperationTerminalTimeoutAttached unproven-1811
-MeerkatMachine Attached input:ClassifyStopInputDisposition ClassifyStopInputDispositionAbandonAttached ClassifyStopInputDispositionKeepAttached unproven-1811
-MeerkatMachine Attached input:ClassifyStopInputDisposition ClassifyStopInputDispositionAbandonAttached ClassifyStopInputDispositionRetainAttached unproven-1811
-MeerkatMachine Attached input:ClassifyStopInputDisposition ClassifyStopInputDispositionAbandonAttached ClassifyStopInputDispositionRetainResumableAttached unproven-1811
-MeerkatMachine Attached input:ClassifyTerminalCompletionCorrelation ClassifyTerminalCompletionCorrelationAbandonedAttached ClassifyTerminalCompletionCorrelationRunAttached unproven-1811
 MeerkatMachine Attached input:DenyModelRoutingHandoff DenyModelRoutingHandoffAlreadyDeniedAttached DenyModelRoutingHandoffPendingAttached unproven-1811
 MeerkatMachine Attached input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedAttached ObserveSupervisorRotationNextPublishPendingAttached unproven-1811
 MeerkatMachine Attached input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedAttached ObserveSupervisorRotationNotFoundAttached unproven-1811
@@ -1119,13 +1395,9 @@ MeerkatMachine Attached input:RealizeModelRoutingHandoff RealizeModelRoutingHand
 MeerkatMachine Attached input:ReleaseRunStarts ReleaseRunStartsLastAttached ReleaseRunStartsStillHeldAttached unproven-1811
 MeerkatMachine Attached input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalDeniedAttached RequestFiniteSwitchTurnScopedConflictAttached unproven-1811
 MeerkatMachine Attached input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalUnavailableAttached RequestFiniteSwitchTurnScopedConflictAttached unproven-1811
-MeerkatMachine Attached input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionAcceptedAttached ResolveLiveWebrtcAnswerAdmissionChannelNotBoundAttached unproven-1811
 MeerkatMachine Attached input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionChannelNotBoundAttached ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedAttached unproven-1811
-MeerkatMachine Attached input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionChannelNotBoundAttached ResolveLiveWebrtcAnswerAdmissionTokenNotFoundAttached unproven-1811
 MeerkatMachine Attached input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedAttached ResolveLiveWebrtcAnswerAdmissionTokenNotFoundAttached unproven-1811
-MeerkatMachine Attached input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionAcceptedAttached ResolveLiveWebsocketTokenAdmissionChannelNotBoundAttached unproven-1811
 MeerkatMachine Attached input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionChannelNotBoundAttached ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedAttached unproven-1811
-MeerkatMachine Attached input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionChannelNotBoundAttached ResolveLiveWebsocketTokenAdmissionTokenNotFoundAttached unproven-1811
 MeerkatMachine Attached input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedAttached ResolveLiveWebsocketTokenAdmissionTokenNotFoundAttached unproven-1811
 MeerkatMachine Attached input:ResolveSupervisorAuthorizeAdmission ResolveSupervisorAuthorizeAdmissionIdempotentAckAttached ResolveSupervisorAuthorizeAdmissionProceedAttached unproven-1811
 MeerkatMachine Attached input:ResolveSupervisorAuthorizeAdmission ResolveSupervisorAuthorizeAdmissionIdempotentAckAttached ResolveSupervisorAuthorizeAdmissionStaleSupervisorAttached unproven-1811
@@ -1133,9 +1405,6 @@ MeerkatMachine Attached input:RevokeLiveChannelCloseCustody RevokeLiveChannelClo
 MeerkatMachine Attached input:SubmitSupervisorRotation SubmitSupervisorRotationAdoptCurrentAttached SubmitSupervisorRotationConflictAttached unproven-1811
 MeerkatMachine Attached input:SubmitSupervisorRotation SubmitSupervisorRotationAdoptCurrentAttached SubmitSupervisorRotationNewAttached unproven-1811
 MeerkatMachine Attached input:SubmitSupervisorRotation SubmitSupervisorRotationAdoptCurrentAttached SubmitSupervisorRotationPersistRejectedAttached unproven-1811
-MeerkatMachine Attached input:SubmitSupervisorRotation SubmitSupervisorRotationConflictAttached SubmitSupervisorRotationExistingCompletedAttached unproven-1811
-MeerkatMachine Attached input:SubmitSupervisorRotation SubmitSupervisorRotationConflictAttached SubmitSupervisorRotationExistingPendingAttached unproven-1811
-MeerkatMachine Attached input:SubmitSupervisorRotation SubmitSupervisorRotationConflictAttached SubmitSupervisorRotationExistingRejectedAttached unproven-1811
 MeerkatMachine Attached input:SubmitSupervisorRotation SubmitSupervisorRotationConflictAttached SubmitSupervisorRotationNewAttached unproven-1811
 MeerkatMachine Attached input:SubmitSupervisorRotation SubmitSupervisorRotationConflictAttached SubmitSupervisorRotationPersistPreflightRejectedAttached unproven-1811
 MeerkatMachine Attached input:SubmitSupervisorRotation SubmitSupervisorRotationConflictAttached SubmitSupervisorRotationPersistRejectedAttached unproven-1811
@@ -1156,9 +1425,6 @@ MeerkatMachine Destroyed input:ObserveSupervisorRotation ObserveSupervisorRotati
 MeerkatMachine Destroyed input:ObserveSupervisorRotation ObserveSupervisorRotationPreviousRevokePendingDestroyed ObserveSupervisorRotationRejectedDestroyed unproven-1811
 MeerkatMachine Destroyed input:ReleaseRunStarts ReleaseRunStartsLastDestroyed ReleaseRunStartsStillHeldDestroyed unproven-1811
 MeerkatMachine Destroyed input:ResolveSupervisorAuthorizeAdmission ResolveSupervisorAuthorizeAdmissionIdempotentAckDestroyed ResolveSupervisorAuthorizeAdmissionStaleSupervisorDestroyed unproven-1811
-MeerkatMachine Destroyed input:SubmitSupervisorRotation SubmitSupervisorRotationConflictDestroyed SubmitSupervisorRotationExistingCompletedDestroyed unproven-1811
-MeerkatMachine Destroyed input:SubmitSupervisorRotation SubmitSupervisorRotationConflictDestroyed SubmitSupervisorRotationExistingPendingDestroyed unproven-1811
-MeerkatMachine Destroyed input:SubmitSupervisorRotation SubmitSupervisorRotationConflictDestroyed SubmitSupervisorRotationExistingRejectedDestroyed unproven-1811
 MeerkatMachine Destroyed input:SubmitSupervisorRotation SubmitSupervisorRotationExistingCompletedDestroyed SubmitSupervisorRotationExistingPendingDestroyed unproven-1811
 MeerkatMachine Destroyed input:SubmitSupervisorRotation SubmitSupervisorRotationExistingCompletedDestroyed SubmitSupervisorRotationUnavailableDestroyed unproven-1811
 MeerkatMachine Destroyed input:SubmitSupervisorRotation SubmitSupervisorRotationExistingPendingDestroyed SubmitSupervisorRotationExistingRejectedDestroyed unproven-1811
@@ -1172,8 +1438,6 @@ MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendD
 MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationIdle AuthorizeLiveContextAppendSupersededIdle unproven-1811
 MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByRecoveryIdle AuthorizeLiveContextAppendDeliveredReplayIdle unproven-1811
 MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByTurnIdle AuthorizeLiveContextAppendDeliveredReplayIdle unproven-1811
-MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendIdle AuthorizeLiveContextAppendSupersededIdle unproven-1811
-MeerkatMachine Idle input:AuthorizeOperatorDurableTailRepair AuthorizeOperatorDurableTailRepairIdle AuthorizeOperatorDurableTailRepairRefuseIdle unproven-1811
 MeerkatMachine Idle input:BeginImageOperation BeginImageOperationApprovalDeniedIdle BeginImageOperationScopedConflictIdle unproven-1811
 MeerkatMachine Idle input:BeginImageOperation BeginImageOperationApprovalUnavailableIdle BeginImageOperationScopedConflictIdle unproven-1811
 MeerkatMachine Idle input:CancelLiveRecoveryObligation CancelLiveContextRecoveryObligationIdle CancelLiveDelegationResultRecoveryObligationIdle unproven-1811
@@ -1185,10 +1449,6 @@ MeerkatMachine Idle input:ClassifyImageOperationTerminal ClassifyImageOperationT
 MeerkatMachine Idle input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalRefusedIdle ClassifyImageOperationTerminalTimeoutIdle unproven-1811
 MeerkatMachine Idle input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalSafetyFilteredIdle ClassifyImageOperationTerminalTimeoutIdle unproven-1811
 MeerkatMachine Idle input:ClassifyRecoveredOperationRecord ClassifyRecoveredOperationRecordCapacitySlotDiscardIdle ClassifyRecoveredOperationRecordDiscardIdle unproven-1811
-MeerkatMachine Idle input:ClassifyStopInputDisposition ClassifyStopInputDispositionAbandonIdle ClassifyStopInputDispositionKeepIdle unproven-1811
-MeerkatMachine Idle input:ClassifyStopInputDisposition ClassifyStopInputDispositionAbandonIdle ClassifyStopInputDispositionRetainIdle unproven-1811
-MeerkatMachine Idle input:ClassifyStopInputDisposition ClassifyStopInputDispositionAbandonIdle ClassifyStopInputDispositionRetainResumableIdle unproven-1811
-MeerkatMachine Idle input:ClassifyTerminalCompletionCorrelation ClassifyTerminalCompletionCorrelationAbandonedIdle ClassifyTerminalCompletionCorrelationRunIdle unproven-1811
 MeerkatMachine Idle input:DenyModelRoutingHandoff DenyModelRoutingHandoffAlreadyDeniedIdle DenyModelRoutingHandoffPendingIdle unproven-1811
 MeerkatMachine Idle input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedIdle ObserveSupervisorRotationNextPublishPendingIdle unproven-1811
 MeerkatMachine Idle input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedIdle ObserveSupervisorRotationNotFoundIdle unproven-1811
@@ -1202,29 +1462,16 @@ MeerkatMachine Idle input:RealizeModelRoutingHandoff RealizeModelRoutingHandoffA
 MeerkatMachine Idle input:ReleaseRunStarts ReleaseRunStartsLastIdle ReleaseRunStartsStillHeldIdle unproven-1811
 MeerkatMachine Idle input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalDeniedIdle RequestFiniteSwitchTurnScopedConflictIdle unproven-1811
 MeerkatMachine Idle input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalUnavailableIdle RequestFiniteSwitchTurnScopedConflictIdle unproven-1811
-MeerkatMachine Idle input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionAcceptedIdle ResolveLiveWebrtcAnswerAdmissionChannelNotBoundIdle unproven-1811
 MeerkatMachine Idle input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionChannelNotBoundIdle ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedIdle unproven-1811
-MeerkatMachine Idle input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionChannelNotBoundIdle ResolveLiveWebrtcAnswerAdmissionTokenNotFoundIdle unproven-1811
 MeerkatMachine Idle input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedIdle ResolveLiveWebrtcAnswerAdmissionTokenNotFoundIdle unproven-1811
-MeerkatMachine Idle input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionAcceptedIdle ResolveLiveWebsocketTokenAdmissionChannelNotBoundIdle unproven-1811
 MeerkatMachine Idle input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionChannelNotBoundIdle ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedIdle unproven-1811
-MeerkatMachine Idle input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionChannelNotBoundIdle ResolveLiveWebsocketTokenAdmissionTokenNotFoundIdle unproven-1811
 MeerkatMachine Idle input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedIdle ResolveLiveWebsocketTokenAdmissionTokenNotFoundIdle unproven-1811
 MeerkatMachine Idle input:ResolveSupervisorAuthorizeAdmission ResolveSupervisorAuthorizeAdmissionIdempotentAckIdle ResolveSupervisorAuthorizeAdmissionProceedIdle unproven-1811
 MeerkatMachine Idle input:ResolveSupervisorAuthorizeAdmission ResolveSupervisorAuthorizeAdmissionIdempotentAckIdle ResolveSupervisorAuthorizeAdmissionStaleSupervisorIdle unproven-1811
-MeerkatMachine Idle input:ResolveVisibleRuntimePhase ResolveVisibleRuntimePhaseKeepDslNoRewriteIdle ResolveVisibleRuntimePhaseKeepDslVisibleRewriteIdle unproven-1811
-MeerkatMachine Idle input:ResolveVisibleRuntimePhase ResolveVisibleRuntimePhaseKeepDslNoRewriteIdle ResolveVisibleRuntimePhasePublishControlNoRewriteIdle unproven-1811
-MeerkatMachine Idle input:ResolveVisibleRuntimePhase ResolveVisibleRuntimePhaseKeepDslNoRewriteIdle ResolveVisibleRuntimePhasePublishControlVisibleRewriteIdle unproven-1811
-MeerkatMachine Idle input:ResolveVisibleRuntimePhase ResolveVisibleRuntimePhaseKeepDslVisibleRewriteIdle ResolveVisibleRuntimePhasePublishControlNoRewriteIdle unproven-1811
-MeerkatMachine Idle input:ResolveVisibleRuntimePhase ResolveVisibleRuntimePhaseKeepDslVisibleRewriteIdle ResolveVisibleRuntimePhasePublishControlVisibleRewriteIdle unproven-1811
-MeerkatMachine Idle input:ResolveVisibleRuntimePhase ResolveVisibleRuntimePhasePublishControlNoRewriteIdle ResolveVisibleRuntimePhasePublishControlVisibleRewriteIdle unproven-1811
 MeerkatMachine Idle input:RevokeLiveChannelCloseCustody RevokeLiveChannelCloseCustodyClosedReplayIdle RevokeLiveChannelCloseCustodyIdle unproven-1811
 MeerkatMachine Idle input:SubmitSupervisorRotation SubmitSupervisorRotationAdoptCurrentIdle SubmitSupervisorRotationConflictIdle unproven-1811
 MeerkatMachine Idle input:SubmitSupervisorRotation SubmitSupervisorRotationAdoptCurrentIdle SubmitSupervisorRotationNewIdle unproven-1811
 MeerkatMachine Idle input:SubmitSupervisorRotation SubmitSupervisorRotationAdoptCurrentIdle SubmitSupervisorRotationPersistRejectedIdle unproven-1811
-MeerkatMachine Idle input:SubmitSupervisorRotation SubmitSupervisorRotationConflictIdle SubmitSupervisorRotationExistingCompletedIdle unproven-1811
-MeerkatMachine Idle input:SubmitSupervisorRotation SubmitSupervisorRotationConflictIdle SubmitSupervisorRotationExistingPendingIdle unproven-1811
-MeerkatMachine Idle input:SubmitSupervisorRotation SubmitSupervisorRotationConflictIdle SubmitSupervisorRotationExistingRejectedIdle unproven-1811
 MeerkatMachine Idle input:SubmitSupervisorRotation SubmitSupervisorRotationConflictIdle SubmitSupervisorRotationNewIdle unproven-1811
 MeerkatMachine Idle input:SubmitSupervisorRotation SubmitSupervisorRotationConflictIdle SubmitSupervisorRotationPersistPreflightRejectedIdle unproven-1811
 MeerkatMachine Idle input:SubmitSupervisorRotation SubmitSupervisorRotationConflictIdle SubmitSupervisorRotationPersistRejectedIdle unproven-1811
@@ -1235,18 +1482,9 @@ MeerkatMachine Idle input:SubmitSupervisorRotation SubmitSupervisorRotationExist
 MeerkatMachine Idle input:SupersedeLiveInteraction SupersedeCompletedLiveInteractionDelegationWithCancellationIdle SupersedeLiveInteractionWithDelegationCancellationIdle unproven-1811
 MeerkatMachine Idle input:SupersedeLiveInteraction SupersedeCompletedLiveInteractionDelegationWithCancellationIdle SupersedeLiveInteractionWithoutDelegationCancellationIdle unproven-1811
 MeerkatMachine Idle input:SupersedeLiveInteraction SupersedeLiveInteractionWithDelegationCancellationIdle SupersedeLiveInteractionWithoutDelegationCancellationIdle unproven-1811
-MeerkatMachine Initializing input:ClassifyStopInputDisposition ClassifyStopInputDispositionAbandonInitializing ClassifyStopInputDispositionKeepInitializing unproven-1811
-MeerkatMachine Initializing input:ClassifyStopInputDisposition ClassifyStopInputDispositionAbandonInitializing ClassifyStopInputDispositionRetainInitializing unproven-1811
-MeerkatMachine Initializing input:ClassifyStopInputDisposition ClassifyStopInputDispositionAbandonInitializing ClassifyStopInputDispositionRetainResumableInitializing unproven-1811
-MeerkatMachine Initializing input:ClassifyTerminalCompletionCorrelation ClassifyTerminalCompletionCorrelationAbandonedInitializing ClassifyTerminalCompletionCorrelationRunInitializing unproven-1811
 MeerkatMachine Initializing input:ReleaseRunStarts ReleaseRunStartsLastInitializing ReleaseRunStartsStillHeldInitializing unproven-1811
 MeerkatMachine Retired input:ArchiveUnresolvedModelRoutingHandoff ArchiveUnresolvedModelRoutingHandoffAlreadyArchivedRetired ArchiveUnresolvedModelRoutingHandoffPendingRetired unproven-1811
-MeerkatMachine Retired input:AuthorizeOperatorDurableTailRepair AuthorizeOperatorDurableTailRepairRefuseRetired AuthorizeOperatorDurableTailRepairRetired unproven-1811
 MeerkatMachine Retired input:CancelLiveRecoveryObligation CancelLiveContextRecoveryObligationRetired CancelLiveDelegationResultRecoveryObligationRetired unproven-1811
-MeerkatMachine Retired input:ClassifyStopInputDisposition ClassifyStopInputDispositionAbandonRetired ClassifyStopInputDispositionKeepRetired unproven-1811
-MeerkatMachine Retired input:ClassifyStopInputDisposition ClassifyStopInputDispositionAbandonRetired ClassifyStopInputDispositionRetainResumableRetired unproven-1811
-MeerkatMachine Retired input:ClassifyStopInputDisposition ClassifyStopInputDispositionAbandonRetired ClassifyStopInputDispositionRetainRetired unproven-1811
-MeerkatMachine Retired input:ClassifyTerminalCompletionCorrelation ClassifyTerminalCompletionCorrelationAbandonedRetired ClassifyTerminalCompletionCorrelationRunRetired unproven-1811
 MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedRetired ObserveSupervisorRotationNextPublishPendingRetired unproven-1811
 MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedRetired ObserveSupervisorRotationNotFoundRetired unproven-1811
 MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedRetired ObserveSupervisorRotationPreviousRevokePendingRetired unproven-1811
@@ -1256,18 +1494,11 @@ MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotation
 MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotationNotFoundRetired ObserveSupervisorRotationRejectedRetired unproven-1811
 MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotationPreviousRevokePendingRetired ObserveSupervisorRotationRejectedRetired unproven-1811
 MeerkatMachine Retired input:ReleaseRunStarts ReleaseRunStartsLastRetired ReleaseRunStartsStillHeldRetired unproven-1811
-MeerkatMachine Retired input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionAcceptedRetired ResolveLiveWebrtcAnswerAdmissionChannelNotBoundRetired unproven-1811
 MeerkatMachine Retired input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionChannelNotBoundRetired ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedRetired unproven-1811
-MeerkatMachine Retired input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionChannelNotBoundRetired ResolveLiveWebrtcAnswerAdmissionTokenNotFoundRetired unproven-1811
 MeerkatMachine Retired input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedRetired ResolveLiveWebrtcAnswerAdmissionTokenNotFoundRetired unproven-1811
-MeerkatMachine Retired input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionAcceptedRetired ResolveLiveWebsocketTokenAdmissionChannelNotBoundRetired unproven-1811
 MeerkatMachine Retired input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionChannelNotBoundRetired ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedRetired unproven-1811
-MeerkatMachine Retired input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionChannelNotBoundRetired ResolveLiveWebsocketTokenAdmissionTokenNotFoundRetired unproven-1811
 MeerkatMachine Retired input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedRetired ResolveLiveWebsocketTokenAdmissionTokenNotFoundRetired unproven-1811
 MeerkatMachine Retired input:ResolveSupervisorAuthorizeAdmission ResolveSupervisorAuthorizeAdmissionIdempotentAckRetired ResolveSupervisorAuthorizeAdmissionStaleSupervisorRetired unproven-1811
-MeerkatMachine Retired input:SubmitSupervisorRotation SubmitSupervisorRotationConflictRetired SubmitSupervisorRotationExistingCompletedRetired unproven-1811
-MeerkatMachine Retired input:SubmitSupervisorRotation SubmitSupervisorRotationConflictRetired SubmitSupervisorRotationExistingPendingRetired unproven-1811
-MeerkatMachine Retired input:SubmitSupervisorRotation SubmitSupervisorRotationConflictRetired SubmitSupervisorRotationExistingRejectedRetired unproven-1811
 MeerkatMachine Retired input:SubmitSupervisorRotation SubmitSupervisorRotationExistingCompletedRetired SubmitSupervisorRotationExistingPendingRetired unproven-1811
 MeerkatMachine Retired input:SubmitSupervisorRotation SubmitSupervisorRotationExistingCompletedRetired SubmitSupervisorRotationUnavailableRetired unproven-1811
 MeerkatMachine Retired input:SubmitSupervisorRotation SubmitSupervisorRotationExistingPendingRetired SubmitSupervisorRotationExistingRejectedRetired unproven-1811
@@ -1281,7 +1512,6 @@ MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppe
 MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationRunning AuthorizeLiveContextAppendSupersededRunning unproven-1811
 MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByRecoveryRunning AuthorizeLiveContextAppendDeliveredReplayRunning unproven-1811
 MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByTurnRunning AuthorizeLiveContextAppendDeliveredReplayRunning unproven-1811
-MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendRunning AuthorizeLiveContextAppendSupersededRunning unproven-1811
 MeerkatMachine Running input:BeginImageOperation BeginImageOperationApprovalDeniedRunning BeginImageOperationScopedConflictRunning unproven-1811
 MeerkatMachine Running input:BeginImageOperation BeginImageOperationApprovalUnavailableRunning BeginImageOperationScopedConflictRunning unproven-1811
 MeerkatMachine Running input:CancelLiveRecoveryObligation CancelLiveContextRecoveryObligationRunning CancelLiveDelegationResultRecoveryObligationRunning unproven-1811
@@ -1292,10 +1522,6 @@ MeerkatMachine Running input:ClassifyImageOperationTerminal ClassifyImageOperati
 MeerkatMachine Running input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalCancelledRunning ClassifyImageOperationTerminalTimeoutRunning unproven-1811
 MeerkatMachine Running input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalRefusedRunning ClassifyImageOperationTerminalTimeoutRunning unproven-1811
 MeerkatMachine Running input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalSafetyFilteredRunning ClassifyImageOperationTerminalTimeoutRunning unproven-1811
-MeerkatMachine Running input:ClassifyStopInputDisposition ClassifyStopInputDispositionAbandonRunning ClassifyStopInputDispositionKeepRunning unproven-1811
-MeerkatMachine Running input:ClassifyStopInputDisposition ClassifyStopInputDispositionAbandonRunning ClassifyStopInputDispositionRetainResumableRunning unproven-1811
-MeerkatMachine Running input:ClassifyStopInputDisposition ClassifyStopInputDispositionAbandonRunning ClassifyStopInputDispositionRetainRunning unproven-1811
-MeerkatMachine Running input:ClassifyTerminalCompletionCorrelation ClassifyTerminalCompletionCorrelationAbandonedRunning ClassifyTerminalCompletionCorrelationRunRunning unproven-1811
 MeerkatMachine Running input:DenyModelRoutingHandoff DenyModelRoutingHandoffAlreadyDeniedRunning DenyModelRoutingHandoffPendingRunning unproven-1811
 MeerkatMachine Running input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedRunning ObserveSupervisorRotationNextPublishPendingRunning unproven-1811
 MeerkatMachine Running input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedRunning ObserveSupervisorRotationNotFoundRunning unproven-1811
@@ -1309,13 +1535,9 @@ MeerkatMachine Running input:RealizeModelRoutingHandoff RealizeModelRoutingHando
 MeerkatMachine Running input:ReleaseRunStarts ReleaseRunStartsLastRunning ReleaseRunStartsStillHeldRunning unproven-1811
 MeerkatMachine Running input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalDeniedRunning RequestFiniteSwitchTurnScopedConflictRunning unproven-1811
 MeerkatMachine Running input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalUnavailableRunning RequestFiniteSwitchTurnScopedConflictRunning unproven-1811
-MeerkatMachine Running input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionAcceptedRunning ResolveLiveWebrtcAnswerAdmissionChannelNotBoundRunning unproven-1811
 MeerkatMachine Running input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionChannelNotBoundRunning ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedRunning unproven-1811
-MeerkatMachine Running input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionChannelNotBoundRunning ResolveLiveWebrtcAnswerAdmissionTokenNotFoundRunning unproven-1811
 MeerkatMachine Running input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedRunning ResolveLiveWebrtcAnswerAdmissionTokenNotFoundRunning unproven-1811
-MeerkatMachine Running input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionAcceptedRunning ResolveLiveWebsocketTokenAdmissionChannelNotBoundRunning unproven-1811
 MeerkatMachine Running input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionChannelNotBoundRunning ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedRunning unproven-1811
-MeerkatMachine Running input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionChannelNotBoundRunning ResolveLiveWebsocketTokenAdmissionTokenNotFoundRunning unproven-1811
 MeerkatMachine Running input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedRunning ResolveLiveWebsocketTokenAdmissionTokenNotFoundRunning unproven-1811
 MeerkatMachine Running input:ResolveSupervisorAuthorizeAdmission ResolveSupervisorAuthorizeAdmissionIdempotentAckRunning ResolveSupervisorAuthorizeAdmissionProceedRunning unproven-1811
 MeerkatMachine Running input:ResolveSupervisorAuthorizeAdmission ResolveSupervisorAuthorizeAdmissionIdempotentAckRunning ResolveSupervisorAuthorizeAdmissionStaleSupervisorRunning unproven-1811
@@ -1323,9 +1545,6 @@ MeerkatMachine Running input:RevokeLiveChannelCloseCustody RevokeLiveChannelClos
 MeerkatMachine Running input:SubmitSupervisorRotation SubmitSupervisorRotationAdoptCurrentRunning SubmitSupervisorRotationConflictRunning unproven-1811
 MeerkatMachine Running input:SubmitSupervisorRotation SubmitSupervisorRotationAdoptCurrentRunning SubmitSupervisorRotationNewRunning unproven-1811
 MeerkatMachine Running input:SubmitSupervisorRotation SubmitSupervisorRotationAdoptCurrentRunning SubmitSupervisorRotationPersistRejectedRunning unproven-1811
-MeerkatMachine Running input:SubmitSupervisorRotation SubmitSupervisorRotationConflictRunning SubmitSupervisorRotationExistingCompletedRunning unproven-1811
-MeerkatMachine Running input:SubmitSupervisorRotation SubmitSupervisorRotationConflictRunning SubmitSupervisorRotationExistingPendingRunning unproven-1811
-MeerkatMachine Running input:SubmitSupervisorRotation SubmitSupervisorRotationConflictRunning SubmitSupervisorRotationExistingRejectedRunning unproven-1811
 MeerkatMachine Running input:SubmitSupervisorRotation SubmitSupervisorRotationConflictRunning SubmitSupervisorRotationNewRunning unproven-1811
 MeerkatMachine Running input:SubmitSupervisorRotation SubmitSupervisorRotationConflictRunning SubmitSupervisorRotationPersistPreflightRejectedRunning unproven-1811
 MeerkatMachine Running input:SubmitSupervisorRotation SubmitSupervisorRotationConflictRunning SubmitSupervisorRotationPersistRejectedRunning unproven-1811
@@ -1337,10 +1556,6 @@ MeerkatMachine Running input:SupersedeLiveInteraction SupersedeCompletedLiveInte
 MeerkatMachine Running input:SupersedeLiveInteraction SupersedeCompletedLiveInteractionDelegationWithCancellationRunning SupersedeLiveInteractionWithoutDelegationCancellationRunning unproven-1811
 MeerkatMachine Running input:SupersedeLiveInteraction SupersedeLiveInteractionWithDelegationCancellationRunning SupersedeLiveInteractionWithoutDelegationCancellationRunning unproven-1811
 MeerkatMachine Stopped input:CancelLiveRecoveryObligation CancelLiveContextRecoveryObligationStopped CancelLiveDelegationResultRecoveryObligationStopped unproven-1811
-MeerkatMachine Stopped input:ClassifyStopInputDisposition ClassifyStopInputDispositionAbandonStopped ClassifyStopInputDispositionKeepStopped unproven-1811
-MeerkatMachine Stopped input:ClassifyStopInputDisposition ClassifyStopInputDispositionAbandonStopped ClassifyStopInputDispositionRetainResumableStopped unproven-1811
-MeerkatMachine Stopped input:ClassifyStopInputDisposition ClassifyStopInputDispositionAbandonStopped ClassifyStopInputDispositionRetainStopped unproven-1811
-MeerkatMachine Stopped input:ClassifyTerminalCompletionCorrelation ClassifyTerminalCompletionCorrelationAbandonedStopped ClassifyTerminalCompletionCorrelationRunStopped unproven-1811
 MeerkatMachine Stopped input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedStopped ObserveSupervisorRotationNextPublishPendingStopped unproven-1811
 MeerkatMachine Stopped input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedStopped ObserveSupervisorRotationNotFoundStopped unproven-1811
 MeerkatMachine Stopped input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedStopped ObserveSupervisorRotationPreviousRevokePendingStopped unproven-1811
@@ -1350,18 +1565,11 @@ MeerkatMachine Stopped input:ObserveSupervisorRotation ObserveSupervisorRotation
 MeerkatMachine Stopped input:ObserveSupervisorRotation ObserveSupervisorRotationNotFoundStopped ObserveSupervisorRotationRejectedStopped unproven-1811
 MeerkatMachine Stopped input:ObserveSupervisorRotation ObserveSupervisorRotationPreviousRevokePendingStopped ObserveSupervisorRotationRejectedStopped unproven-1811
 MeerkatMachine Stopped input:ReleaseRunStarts ReleaseRunStartsLastStopped ReleaseRunStartsStillHeldStopped unproven-1811
-MeerkatMachine Stopped input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionAcceptedStopped ResolveLiveWebrtcAnswerAdmissionChannelNotBoundStopped unproven-1811
 MeerkatMachine Stopped input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionChannelNotBoundStopped ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedStopped unproven-1811
-MeerkatMachine Stopped input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionChannelNotBoundStopped ResolveLiveWebrtcAnswerAdmissionTokenNotFoundStopped unproven-1811
 MeerkatMachine Stopped input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedStopped ResolveLiveWebrtcAnswerAdmissionTokenNotFoundStopped unproven-1811
-MeerkatMachine Stopped input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionAcceptedStopped ResolveLiveWebsocketTokenAdmissionChannelNotBoundStopped unproven-1811
 MeerkatMachine Stopped input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionChannelNotBoundStopped ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedStopped unproven-1811
-MeerkatMachine Stopped input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionChannelNotBoundStopped ResolveLiveWebsocketTokenAdmissionTokenNotFoundStopped unproven-1811
 MeerkatMachine Stopped input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedStopped ResolveLiveWebsocketTokenAdmissionTokenNotFoundStopped unproven-1811
 MeerkatMachine Stopped input:ResolveSupervisorAuthorizeAdmission ResolveSupervisorAuthorizeAdmissionIdempotentAckStopped ResolveSupervisorAuthorizeAdmissionStaleSupervisorStopped unproven-1811
-MeerkatMachine Stopped input:SubmitSupervisorRotation SubmitSupervisorRotationConflictStopped SubmitSupervisorRotationExistingCompletedStopped unproven-1811
-MeerkatMachine Stopped input:SubmitSupervisorRotation SubmitSupervisorRotationConflictStopped SubmitSupervisorRotationExistingPendingStopped unproven-1811
-MeerkatMachine Stopped input:SubmitSupervisorRotation SubmitSupervisorRotationConflictStopped SubmitSupervisorRotationExistingRejectedStopped unproven-1811
 MeerkatMachine Stopped input:SubmitSupervisorRotation SubmitSupervisorRotationExistingCompletedStopped SubmitSupervisorRotationExistingPendingStopped unproven-1811
 MeerkatMachine Stopped input:SubmitSupervisorRotation SubmitSupervisorRotationExistingCompletedStopped SubmitSupervisorRotationUnavailableStopped unproven-1811
 MeerkatMachine Stopped input:SubmitSupervisorRotation SubmitSupervisorRotationExistingPendingStopped SubmitSupervisorRotationExistingRejectedStopped unproven-1811
@@ -1423,11 +1631,8 @@ MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionCu
 MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionIdentityMember ResolveSubmitWorkRejectionStaleFenceToken unproven-1811
 MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionIdentityMemberUnreadableName ResolveSubmitWorkRejectionStaleFenceToken unproven-1811
 MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionNotExternallyAddressable ResolveSubmitWorkRejectionStaleFenceToken unproven-1811
-MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionNotExternallyAddressable ResolveSubmitWorkRejectionStaleSessionBinding unproven-1811
 MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionPeerOnlyNotExternallyAddressable ResolveSubmitWorkRejectionStaleFenceToken unproven-1811
-MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionPeerOnlyNotExternallyAddressable ResolveSubmitWorkRejectionStaleSessionBinding unproven-1811
 MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionRetiringAsMemberNotFound ResolveSubmitWorkRejectionStaleFenceToken unproven-1811
-MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionRetiringAsMemberNotFound ResolveSubmitWorkRejectionStaleSessionBinding unproven-1811
 MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionStaleFenceToken ResolveSubmitWorkRejectionStaleSessionBinding unproven-1811
 MobMachine Running input:Retire RetireRemoteConfirmedRevokedRunning RetireRemoteReleasingRunning unproven-1811
 MobMachine Running input:StartPlacedKickoff StartPlacedKickoffFinalReplayRunning StartPlacedKickoffFresh unproven-1811
@@ -1473,133 +1678,44 @@ MobMachine Running input:ResolveMemberDispatchAdmission ResolveMemberDispatchAdm
 MobMachine Running input:ResolveMemberDispatchAdmission ResolveMemberDispatchAdmissionInheritRunning ResolveMemberDispatchAdmissionNoneRequiredRunning unproven-1811
 MobMachine Stopped input:ResolveMemberDispatchAdmission ResolveMemberDispatchAdmissionAskHostStopped ResolveMemberDispatchAdmissionNoneRequiredStopped unproven-1811
 MobMachine Stopped input:ResolveMemberDispatchAdmission ResolveMemberDispatchAdmissionInheritStopped ResolveMemberDispatchAdmissionNoneRequiredStopped unproven-1811
-RuntimeDeliveryMachine Active input:ClassifyDeliveryStatus ClassifyAcknowledgedAhead ClassifyApplied unproven-1811
-RuntimeDeliveryMachine Active input:ClassifyDeliveryStatus ClassifyAcknowledgedAhead ClassifyMixed unproven-1811
 RuntimeDeliveryMachine Active input:ClassifyDeliveryStatus ClassifyAcknowledgedAhead ClassifyRefused unproven-1811
-RuntimeDeliveryMachine Active input:ClassifyDeliveryStatus ClassifyApplied ClassifyPending unproven-1811
-RuntimeDeliveryMachine Active input:ClassifyDeliveryStatus ClassifyMixed ClassifyPending unproven-1811
 RuntimeDeliveryMachine Active input:ClassifyDeliveryStatus ClassifyPending ClassifyRefused unproven-1811
 RuntimeDeliveryMachine Active input:FinishDeliveryRecipients FinishSettledDeliveryRecipients ObserveFinishedDeliveryRecipients unproven-1811
 RuntimeDeliveryMachine Active input:SettleRefusedDelivery ObserveAlreadyRefusedDelivery SettleRefusedDeliveryAtCursor invariant:refused_deliveries_are_committed_and_passed
-SessionDocumentMachine Ready input:AuthorizeSessionResumeOverrides AuthorizeSessionResumeOverridesAcceptRecomputeProvider AuthorizeSessionResumeOverridesAcceptRetainStored unproven-1811
-SessionDocumentMachine Ready input:AuthorizeSessionResumeOverrides AuthorizeSessionResumeOverridesAcceptRecomputeProvider AuthorizeSessionResumeOverridesRejectBuildOnlyAfterFirstTurn unproven-1811
-SessionDocumentMachine Ready input:AuthorizeSessionResumeOverrides AuthorizeSessionResumeOverridesAcceptRecomputeProviderWithSelfHostedOverride AuthorizeSessionResumeOverridesAcceptRetainStoredWithSelfHostedOverride unproven-1811
-SessionDocumentMachine Ready input:AuthorizeSessionResumeOverrides AuthorizeSessionResumeOverridesAcceptRecomputeProviderWithSelfHostedOverride AuthorizeSessionResumeOverridesRejectBuildOnlyAfterFirstTurn unproven-1811
-SessionDocumentMachine Ready input:AuthorizeSessionResumeOverrides AuthorizeSessionResumeOverridesAcceptRetainStored AuthorizeSessionResumeOverridesRejectBuildOnlyAfterFirstTurn unproven-1811
-SessionDocumentMachine Ready input:AuthorizeSessionResumeOverrides AuthorizeSessionResumeOverridesAcceptRetainStoredWithSelfHostedOverride AuthorizeSessionResumeOverridesRejectBuildOnlyAfterFirstTurn unproven-1811
-SessionDocumentMachine Ready input:AuthorizeSessionResumeOverrides AuthorizeSessionResumeOverridesAcceptUseOverride AuthorizeSessionResumeOverridesRejectBuildOnlyAfterFirstTurn unproven-1811
-SessionDocumentMachine Ready input:AuthorizeSessionResumeOverrides AuthorizeSessionResumeOverridesAcceptUseOverride AuthorizeSessionResumeOverridesRejectProviderRequiresModel unproven-1811
-SessionDocumentMachine Ready input:AuthorizeSessionResumeOverrides AuthorizeSessionResumeOverridesAcceptUseOverrideWithSelfHostedOverride AuthorizeSessionResumeOverridesRejectBuildOnlyAfterFirstTurn unproven-1811
-SessionDocumentMachine Ready input:AuthorizeSessionResumeOverrides AuthorizeSessionResumeOverridesAcceptUseOverrideWithSelfHostedOverride AuthorizeSessionResumeOverridesRejectProviderRequiresModel unproven-1811
-SessionDocumentMachine Ready input:AuthorizeSessionResumeOverrides AuthorizeSessionResumeOverridesRejectBuildOnlyAfterFirstTurn AuthorizeSessionResumeOverridesRejectProviderRequiresModel unproven-1811
-SessionDocumentMachine Ready input:ClassifyDurableTail ClassifyDurableTailAmbiguous ClassifyDurableTailCompleted unproven-1811
-SessionDocumentMachine Ready input:ResolveRealtimeAssistantDelta ResolveRealtimeAssistantDeltaAccepted ResolveRealtimeAssistantDeltaInvalidOrDuplicate unproven-1811
-SessionDocumentMachine Ready input:ResolveRealtimeAssistantDelta ResolveRealtimeAssistantDeltaDiscarded ResolveRealtimeAssistantDeltaInvalidOrDuplicate unproven-1811
-SessionDocumentMachine Ready input:ResolveRealtimeAssistantDelta ResolveRealtimeAssistantDeltaInvalidOrDuplicate ResolveRealtimeAssistantDeltaLaneConflict unproven-1811
-SessionDocumentMachine Ready input:StageSessionInitialPrompt StageSessionInitialPromptClear StageSessionInitialPromptStore unproven-1811
-WorkGraphLifecycleMachine Absent input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionAdmittedAbsent ClassifyConfirmationAdmissionPrincipalKindMismatchAbsent unproven-1811
-WorkGraphLifecycleMachine Absent input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionAdmittedAbsent ClassifyConfirmationAdmissionPrincipalRequiredAbsent unproven-1811
-WorkGraphLifecycleMachine Absent input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionAdmittedAbsent ClassifyConfirmationAdmissionSelfAttestEmptyAbsent unproven-1811
-WorkGraphLifecycleMachine Absent input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionAdmittedAbsent ClassifyConfirmationAdmissionSupervisorMismatchAbsent unproven-1811
 WorkGraphLifecycleMachine Absent input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindAbsent ClassifyConfirmationAdmissionPrincipalKindMismatchAbsent unproven-1811
 WorkGraphLifecycleMachine Absent input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindAbsent ClassifyConfirmationAdmissionPrincipalRequiredAbsent unproven-1811
 WorkGraphLifecycleMachine Absent input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindAbsent ClassifyConfirmationAdmissionSelfAttestEmptyAbsent unproven-1811
 WorkGraphLifecycleMachine Absent input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindAbsent ClassifyConfirmationAdmissionSupervisorMismatchAbsent unproven-1811
-WorkGraphLifecycleMachine Blocked input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionAdmittedBlocked ClassifyConfirmationAdmissionPrincipalKindMismatchBlocked unproven-1811
-WorkGraphLifecycleMachine Blocked input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionAdmittedBlocked ClassifyConfirmationAdmissionPrincipalRequiredBlocked unproven-1811
-WorkGraphLifecycleMachine Blocked input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionAdmittedBlocked ClassifyConfirmationAdmissionSelfAttestEmptyBlocked unproven-1811
-WorkGraphLifecycleMachine Blocked input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionAdmittedBlocked ClassifyConfirmationAdmissionSupervisorMismatchBlocked unproven-1811
 WorkGraphLifecycleMachine Blocked input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindBlocked ClassifyConfirmationAdmissionPrincipalKindMismatchBlocked unproven-1811
 WorkGraphLifecycleMachine Blocked input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindBlocked ClassifyConfirmationAdmissionPrincipalRequiredBlocked unproven-1811
 WorkGraphLifecycleMachine Blocked input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindBlocked ClassifyConfirmationAdmissionSelfAttestEmptyBlocked unproven-1811
 WorkGraphLifecycleMachine Blocked input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindBlocked ClassifyConfirmationAdmissionSupervisorMismatchBlocked unproven-1811
-WorkGraphLifecycleMachine Blocked input:PolicyEscalate PolicyEscalateBlockedAdmitted PolicyEscalateBlockedDenied unproven-1811
-WorkGraphLifecycleMachine Cancelled input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionAdmittedCancelled ClassifyConfirmationAdmissionPrincipalKindMismatchCancelled unproven-1811
-WorkGraphLifecycleMachine Cancelled input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionAdmittedCancelled ClassifyConfirmationAdmissionPrincipalRequiredCancelled unproven-1811
-WorkGraphLifecycleMachine Cancelled input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionAdmittedCancelled ClassifyConfirmationAdmissionSelfAttestEmptyCancelled unproven-1811
-WorkGraphLifecycleMachine Cancelled input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionAdmittedCancelled ClassifyConfirmationAdmissionSupervisorMismatchCancelled unproven-1811
 WorkGraphLifecycleMachine Cancelled input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindCancelled ClassifyConfirmationAdmissionPrincipalKindMismatchCancelled unproven-1811
 WorkGraphLifecycleMachine Cancelled input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindCancelled ClassifyConfirmationAdmissionPrincipalRequiredCancelled unproven-1811
 WorkGraphLifecycleMachine Cancelled input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindCancelled ClassifyConfirmationAdmissionSelfAttestEmptyCancelled unproven-1811
 WorkGraphLifecycleMachine Cancelled input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindCancelled ClassifyConfirmationAdmissionSupervisorMismatchCancelled unproven-1811
-WorkGraphLifecycleMachine Completed input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionAdmittedCompleted ClassifyConfirmationAdmissionPrincipalKindMismatchCompleted unproven-1811
-WorkGraphLifecycleMachine Completed input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionAdmittedCompleted ClassifyConfirmationAdmissionPrincipalRequiredCompleted unproven-1811
-WorkGraphLifecycleMachine Completed input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionAdmittedCompleted ClassifyConfirmationAdmissionSelfAttestEmptyCompleted unproven-1811
-WorkGraphLifecycleMachine Completed input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionAdmittedCompleted ClassifyConfirmationAdmissionSupervisorMismatchCompleted unproven-1811
 WorkGraphLifecycleMachine Completed input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindCompleted ClassifyConfirmationAdmissionPrincipalKindMismatchCompleted unproven-1811
 WorkGraphLifecycleMachine Completed input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindCompleted ClassifyConfirmationAdmissionPrincipalRequiredCompleted unproven-1811
 WorkGraphLifecycleMachine Completed input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindCompleted ClassifyConfirmationAdmissionSelfAttestEmptyCompleted unproven-1811
 WorkGraphLifecycleMachine Completed input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindCompleted ClassifyConfirmationAdmissionSupervisorMismatchCompleted unproven-1811
-WorkGraphLifecycleMachine Failed input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionAdmittedFailed ClassifyConfirmationAdmissionPrincipalKindMismatchFailed unproven-1811
-WorkGraphLifecycleMachine Failed input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionAdmittedFailed ClassifyConfirmationAdmissionPrincipalRequiredFailed unproven-1811
-WorkGraphLifecycleMachine Failed input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionAdmittedFailed ClassifyConfirmationAdmissionSelfAttestEmptyFailed unproven-1811
-WorkGraphLifecycleMachine Failed input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionAdmittedFailed ClassifyConfirmationAdmissionSupervisorMismatchFailed unproven-1811
 WorkGraphLifecycleMachine Failed input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindFailed ClassifyConfirmationAdmissionPrincipalKindMismatchFailed unproven-1811
 WorkGraphLifecycleMachine Failed input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindFailed ClassifyConfirmationAdmissionPrincipalRequiredFailed unproven-1811
 WorkGraphLifecycleMachine Failed input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindFailed ClassifyConfirmationAdmissionSelfAttestEmptyFailed unproven-1811
 WorkGraphLifecycleMachine Failed input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindFailed ClassifyConfirmationAdmissionSupervisorMismatchFailed unproven-1811
-WorkGraphLifecycleMachine InProgress input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionAdmittedInProgress ClassifyConfirmationAdmissionPrincipalKindMismatchInProgress unproven-1811
-WorkGraphLifecycleMachine InProgress input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionAdmittedInProgress ClassifyConfirmationAdmissionPrincipalRequiredInProgress unproven-1811
-WorkGraphLifecycleMachine InProgress input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionAdmittedInProgress ClassifyConfirmationAdmissionSelfAttestEmptyInProgress unproven-1811
-WorkGraphLifecycleMachine InProgress input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionAdmittedInProgress ClassifyConfirmationAdmissionSupervisorMismatchInProgress unproven-1811
 WorkGraphLifecycleMachine InProgress input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindInProgress ClassifyConfirmationAdmissionPrincipalKindMismatchInProgress unproven-1811
 WorkGraphLifecycleMachine InProgress input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindInProgress ClassifyConfirmationAdmissionPrincipalRequiredInProgress unproven-1811
 WorkGraphLifecycleMachine InProgress input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindInProgress ClassifyConfirmationAdmissionSelfAttestEmptyInProgress unproven-1811
 WorkGraphLifecycleMachine InProgress input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindInProgress ClassifyConfirmationAdmissionSupervisorMismatchInProgress unproven-1811
-WorkGraphLifecycleMachine InProgress input:PolicyEscalate PolicyEscalateInProgressAdmitted PolicyEscalateInProgressDenied unproven-1811
-WorkGraphLifecycleMachine Open input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionAdmittedOpen ClassifyConfirmationAdmissionPrincipalKindMismatchOpen unproven-1811
-WorkGraphLifecycleMachine Open input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionAdmittedOpen ClassifyConfirmationAdmissionPrincipalRequiredOpen unproven-1811
-WorkGraphLifecycleMachine Open input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionAdmittedOpen ClassifyConfirmationAdmissionSelfAttestEmptyOpen unproven-1811
-WorkGraphLifecycleMachine Open input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionAdmittedOpen ClassifyConfirmationAdmissionSupervisorMismatchOpen unproven-1811
 WorkGraphLifecycleMachine Open input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindOpen ClassifyConfirmationAdmissionPrincipalKindMismatchOpen unproven-1811
 WorkGraphLifecycleMachine Open input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindOpen ClassifyConfirmationAdmissionPrincipalRequiredOpen unproven-1811
 WorkGraphLifecycleMachine Open input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindOpen ClassifyConfirmationAdmissionSelfAttestEmptyOpen unproven-1811
 WorkGraphLifecycleMachine Open input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindOpen ClassifyConfirmationAdmissionSupervisorMismatchOpen unproven-1811
-WorkGraphLifecycleMachine Open input:PolicyEscalate PolicyEscalateOpenAdmitted PolicyEscalateOpenDenied unproven-1811
-# The declared rows and exchange machines of the work order lifecycle: the pairs below are not
-# classified yet. The rules cannot refute them structurally (most split on the helper predicates
-# of a declaration's rows), and no invariant of either machine is named for them here.
-WorkDeclaredRowsLifecycleMachine Read input:Declare DeclareNameInUse DeclareReleaseOwed unproven-1811
-WorkDeclaredRowsLifecycleMachine Read input:Declare DeclareNameInUse DeclareReplacing unproven-1811
-WorkDeclaredRowsLifecycleMachine Read input:Declare DeclareNameInUse DeclareRowReference unproven-1811
-WorkDeclaredRowsLifecycleMachine Read input:Declare DeclareNameInUse DeclareUnchanged unproven-1811
-WorkDeclaredRowsLifecycleMachine Read input:Declare DeclareReleaseOwed DeclareReplacing unproven-1811
-WorkDeclaredRowsLifecycleMachine Read input:Declare DeclareReleaseOwed DeclareRowReference unproven-1811
-WorkDeclaredRowsLifecycleMachine Read input:Declare DeclareReleaseOwed DeclareUnchanged unproven-1811
-WorkDeclaredRowsLifecycleMachine Read input:Declare DeclareReplacing DeclareUnchanged unproven-1811
-WorkDeclaredRowsLifecycleMachine Read input:Declare DeclareRowReference DeclareUnchanged unproven-1811
+# One declared-rows release pair and four exchange declaration/revision pairs remain.
+# The structural rules do not yet refute them and no separating invariant is named here.
+# Their bounded TLC companion checks do not establish exclusivity in every runtime state.
 WorkDeclaredRowsLifecycleMachine Read input:ReleaseWithMob ReleaseOwed ReleaseRows unproven-1811
-WorkExchangeLifecycleMachine Declaring input:ClassifyLaunch ClassifyLaunchDoesNotStandDeclaring ClassifyLaunchStandsDeclaring unproven-1811
-WorkExchangeLifecycleMachine Declaring input:ClassifySever ClassifySeverMayBeAskedDeclaring ClassifySeverMustNotBeAskedDeclaring unproven-1811
-WorkExchangeLifecycleMachine Declaring input:ClassifyUse ClassifyUseAdmittedDeclaring ClassifyUseNotAdmittedDeclaring unproven-1811
-WorkExchangeLifecycleMachine Declaring input:ClassifyUse ClassifyUseNotAdmittedDeclaring ClassifyUseUndecidedDeclaring unproven-1811
-WorkExchangeLifecycleMachine Declaring input:DeclareRow DeclareRowDiffers DeclareRowKept unproven-1811
-WorkExchangeLifecycleMachine Declaring input:DeclareRow DeclareRowKept DeclareRowStaged unproven-1811
-WorkExchangeLifecycleMachine Declaring input:DeclareRow DeclareRowKept DeclareRowStaleReference unproven-1811
-WorkExchangeLifecycleMachine Declaring input:DeclareRow DeclareRowStaged DeclareRowStaleReference unproven-1811
 WorkExchangeLifecycleMachine Idle input:BeginDeclaration ApplyRollback ApplyWithoutRevision unproven-1811
 WorkExchangeLifecycleMachine Idle input:BeginDeclaration ApplyWithoutRevision BeginApply unproven-1811
 WorkExchangeLifecycleMachine Idle input:BeginDeclaration BeginLaunch LaunchWithoutRevision unproven-1811
 WorkExchangeLifecycleMachine Idle input:BeginDeclaration LaunchOlderThanApplied LaunchWithoutRevision unproven-1811
-WorkExchangeLifecycleMachine Idle input:ClassifyLaunch ClassifyLaunchDoesNotStandIdle ClassifyLaunchStandsIdle unproven-1811
-WorkExchangeLifecycleMachine Idle input:ClassifySever ClassifySeverMayBeAskedIdle ClassifySeverMustNotBeAskedIdle unproven-1811
-WorkExchangeLifecycleMachine Idle input:ClassifyUse ClassifyUseAdmittedIdle ClassifyUseNotAdmittedIdle unproven-1811
-WorkExchangeLifecycleMachine Idle input:ClassifyUse ClassifyUseNotAdmittedIdle ClassifyUseUndecidedIdle unproven-1811
-WorkExchangeLifecycleMachine Marked input:ClassifyLaunch ClassifyLaunchDoesNotStandMarked ClassifyLaunchStandsMarked unproven-1811
-WorkExchangeLifecycleMachine Marked input:ClassifySever ClassifySeverMayBeAskedMarked ClassifySeverMustNotBeAskedMarked unproven-1811
-WorkExchangeLifecycleMachine Marked input:ClassifyUse ClassifyUseAdmittedMarked ClassifyUseNotAdmittedMarked unproven-1811
-WorkExchangeLifecycleMachine Marked input:ClassifyUse ClassifyUseNotAdmittedMarked ClassifyUseUndecidedMarked unproven-1811
-WorkExchangeLifecycleMachine Reading input:AdoptRow AdoptRowInForce AdoptRowInForceMalformed unproven-1811
-WorkExchangeLifecycleMachine Reading input:AdoptRow AdoptRowWithdrawn AdoptRowWithdrawnMalformed unproven-1811
-WorkExchangeLifecycleMachine Reading input:AdoptSettled AdoptSettled AdoptSettledMalformed unproven-1811
-WorkExchangeLifecycleMachine Reading input:EndRecordRead EndRecordRead EndRecordReadUnreadable unproven-1811
-WorkExchangeLifecycleMachine Reading input:EndRecordRead EndRecordReadCandidate EndRecordReadUnreadableCandidate unproven-1811
-WorkExchangeLifecycleMachine Settling input:ClassifyLaunch ClassifyLaunchDoesNotStandSettling ClassifyLaunchStandsSettling unproven-1811
-WorkExchangeLifecycleMachine Settling input:ClassifySever ClassifySeverMayBeAskedSettling ClassifySeverMustNotBeAskedSettling unproven-1811
-WorkExchangeLifecycleMachine Settling input:ClassifyUse ClassifyUseAdmittedSettling ClassifyUseNotAdmittedSettling unproven-1811
-WorkExchangeLifecycleMachine Settling input:ClassifyUse ClassifyUseNotAdmittedSettling ClassifyUseUndecidedSettling unproven-1811
-WorkExchangeLifecycleMachine Unresolved input:ClassifyLaunch ClassifyLaunchDoesNotStandUnresolved ClassifyLaunchStandsUnresolved unproven-1811
-WorkExchangeLifecycleMachine Unresolved input:ClassifySever ClassifySeverMayBeAskedUnresolved ClassifySeverMustNotBeAskedUnresolved unproven-1811
-WorkExchangeLifecycleMachine Unresolved input:ClassifyUse ClassifyUseAdmittedUnresolved ClassifyUseNotAdmittedUnresolved unproven-1811
-WorkExchangeLifecycleMachine Unresolved input:ClassifyUse ClassifyUseNotAdmittedUnresolved ClassifyUseUndecidedUnresolved unproven-1811
 ";

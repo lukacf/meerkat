@@ -265,7 +265,7 @@ serde = { version = "1", features = ["derive"] }
 # YAML: pure Rust, no `unsafe`. A caret requirement: Cargo unifies it with
 # Meerkat Core's exact pin, and Cargo.lock holds the version.
 serde-saphyr = { version = "2.0.0", default-features = false, features = ["deserialize"] }
-serde_json = "1"
+serde_json = "1.0.157"
 uuid = { version = "1", features = ["v5"] }
 schemars = "1.2.1"
 toml = "0.8"
@@ -451,7 +451,7 @@ name = "access_control_console"
 path = "../../examples/005-access-control-pack/server.rs"
 
 [dev-dependencies]
-serde_json = "1"
+serde_json = "1.0.157"
 # Process CPU-time deltas (never wall clock) for the idle-CPU regression
 # gate (tests/idle_cpu_gate.rs); safe wrapper because unsafe_code is forbidden.
 cpu-time = "1"

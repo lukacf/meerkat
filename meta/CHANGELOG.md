@@ -33,6 +33,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   changes, and tags are stored as before. See
   [Reading agent memory](docs/concepts/memory.mdx#reading-agent-memory).
 
+### Security
+
+- `serde_json` is updated from 1.0.154 to 1.0.157 for RUSTSEC-2026-0649 and
+  RUSTSEC-2026-0650 (Core's changelog has the detail). Meta's crates that
+  state the requirement themselves (`meerkat-meta`, `meta-extension-state`
+  and `meta-store-conformance`) now require `serde_json` 1.0.157; they
+  accepted any 1.x release, so a build that resolves `serde_json` with a
+  lock of its own could keep an earlier version.
+
 ## [0.9.21] - 2026-12-07
 
 ### Breaking

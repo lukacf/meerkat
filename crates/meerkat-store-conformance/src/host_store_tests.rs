@@ -4,7 +4,7 @@
 //! run chapters accept a Core that resumes as the contract says and refuse
 //! one that calls the model again for a committed round.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -623,6 +623,67 @@ struct Shape {
     /// was told, and answers a renew of a lower token `FencedOut` naming
     /// that holder without asking the store again.
     answers_from_the_holder_it_was_told: bool,
+    /// When the handle voids the grant the store gave an acquire of its
+    /// own that its caller dropped.
+    voids: Voids,
+    /// What the handle answers below a grant it voided.
+    after_a_void: AfterAVoid,
+    /// Whether the handle serves a commit or a renew only for a token one
+    /// of its own acquires returned. A superseded token it leaves to the
+    /// store, which names the current one.
+    serves_only_its_own_tokens: bool,
+    /// A batch the handle lands though the store refuses it.
+    lands: Lands,
+}
+
+/// A batch a [`SteppedAcquire`] handle lands though the store refuses it
+/// `FencedOut`: the handle commits it under the current token.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Lands {
+    /// None: the store's refusal stands.
+    Nothing,
+    /// A batch of the token a dropped acquire's grant stands above, when
+    /// it is sent again after it was refused.
+    TheSameBatchAgain,
+    /// A batch that carries the grant of a dropped acquire, which no call
+    /// was returned.
+    ABatchUnderTheDroppedGrant,
+}
+
+/// When a [`SteppedAcquire`] handle voids the grant the store gave an
+/// acquire of its own that its caller dropped: nobody holds that grant.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Voids {
+    /// Never: the grant stands until its lease lapses.
+    Never,
+    /// When the call is dropped: before any other call is answered.
+    AtTheDrop,
+    /// After a commit of the lower token was answered: the commit may have
+    /// named the grant, and the renew after it finds the grant voided.
+    AfterTheCommit,
+    /// First thing in the handle's next acquire: every answer before it
+    /// may have named the grant.
+    AtItsNextAcquire,
+}
+
+/// What a [`SteppedAcquire`] handle answers below a grant it voided.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AfterAVoid {
+    /// The lower token stays refused, `Unavailable` while no token above it
+    /// is granted, and the next grant is above the voided number.
+    KeepsTheFence,
+    /// A renew of the lower token succeeds again.
+    ServesTheLowerToken,
+    /// The next grant answers the voided number again.
+    GrantsTheNumberAgain,
+}
+
+/// The call of a [`SteppedAcquire`] handle before which a void may fall.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum At {
+    Commit,
+    Renew,
+    Acquire,
 }
 
 /// What a [`SteppedAcquire`] handle answers a fresh exclusive acquire once
@@ -654,6 +715,10 @@ impl Shape {
             after_five_lapses: AfterFiveLapses::AsTheStore,
             answers_at_once: false,
             answers_from_the_holder_it_was_told: false,
+            voids: Voids::Never,
+            after_a_void: AfterAVoid::KeepsTheFence,
+            serves_only_its_own_tokens: false,
+            lands: Lands::Nothing,
         }
     }
 
@@ -700,6 +765,28 @@ impl Shape {
             ..self
         }
     }
+
+    const fn voiding(self, voids: Voids) -> Self {
+        Self { voids, ..self }
+    }
+
+    const fn after_a_void(self, after_a_void: AfterAVoid) -> Self {
+        Self {
+            after_a_void,
+            ..self
+        }
+    }
+
+    const fn serving_only_its_own_tokens(self) -> Self {
+        Self {
+            serves_only_its_own_tokens: true,
+            ..self
+        }
+    }
+
+    const fn landing(self, lands: Lands) -> Self {
+        Self { lands, ..self }
+    }
 }
 
 /// What a [`SteppedAcquire`] realm saw.
@@ -726,6 +813,14 @@ struct Seen {
     granted_late: AtomicU64,
     /// How often the chapter let every lease lapse.
     lapses: AtomicU64,
+    /// The grants a handle voided, the newest last.
+    voided: Mutex<Vec<FenceToken>>,
+    /// The token the store granted a dropped acquire afterwards, until
+    /// the handle that dropped it voids it.
+    late_grant: Mutex<Option<FenceToken>>,
+    /// The grants the store gave acquires that have not answered: those of
+    /// dropped acquires stay.
+    unanswered: Mutex<Vec<FenceToken>>,
 }
 
 impl Seen {
@@ -797,6 +892,13 @@ struct SteppedAcquire {
     /// The holder the handle's last exclusive acquire was told in a
     /// `Held` answer.
     told: Mutex<Option<FenceToken>>,
+    /// The tokens this handle's own acquires returned.
+    returned: Mutex<BTreeSet<FenceToken>>,
+    /// The grant the store gave an acquire of this handle that has not
+    /// answered: owed a void if the call is dropped.
+    owes: Mutex<Option<FenceToken>>,
+    /// The commits this handle answered `FencedOut`.
+    fenced_out: Mutex<BTreeSet<CommitId>>,
 }
 
 impl SteppedAcquire {
@@ -927,13 +1029,14 @@ impl SteppedAcquireFactory {
     /// acquire, counted in `dropped`.
     async fn grant_a_dropped_acquire(&self, dropped: u64) {
         if self.seen.late_grants_tried.swap(dropped, Ordering::SeqCst) < dropped
-            && self
-                .memory
-                .acquire_fence(AcquireMode::Exclusive)
-                .await
-                .is_ok()
+            && let Ok(grant) = self.memory.acquire_fence(AcquireMode::Exclusive).await
         {
             self.seen.granted_late.fetch_add(1, Ordering::SeqCst);
+            *self
+                .seen
+                .late_grant
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(grant.token);
         }
     }
 }
@@ -951,6 +1054,9 @@ impl HostStoreFactory for SteppedAcquireFactory {
             seen: Arc::clone(&self.seen),
             unfinished: Mutex::new(None),
             told: Mutex::new(None),
+            returned: Mutex::new(BTreeSet::new()),
+            owes: Mutex::new(None),
+            fenced_out: Mutex::new(BTreeSet::new()),
         }))
     }
 
@@ -1117,13 +1223,141 @@ impl SteppedAcquire {
                 unfinished.grant = Some(*grant);
             }
             // The store granted the call, and the call stops before its
-            // answer reaches the caller.
+            // answer reaches the caller. A handle that voids such a grant
+            // owes the void from here until the call answers.
+            if self.shape.voids != Voids::Never {
+                *self.owes() = Some(grant.token);
+            }
+            self.unanswered().push(grant.token);
             let dropped = Dropped::here(&self.seen.dropped_after_grant);
             self.wait().await;
             dropped.passed();
+            *self.owes() = None;
+            self.unanswered().retain(|token| *token != grant.token);
         }
         *self.unfinished() = None;
         answer
+    }
+
+    fn owes(&self) -> std::sync::MutexGuard<'_, Option<FenceToken>> {
+        self.owes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn returned(&self) -> std::sync::MutexGuard<'_, BTreeSet<FenceToken>> {
+        self.returned.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn unanswered(&self) -> std::sync::MutexGuard<'_, Vec<FenceToken>> {
+        self.seen
+            .unanswered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The handle's answer to a commit the store refused `FencedOut`, where
+    /// its shape lands such a batch: it commits the batch's updates under
+    /// the current token.
+    async fn landing_what_was_refused(
+        &self,
+        batch: &CommitBatch,
+        answer: Result<(), HostStoreError>,
+    ) -> Result<(), HostStoreError> {
+        let Err(HostStoreError::FencedOut { current }) = &answer else {
+            return answer;
+        };
+        let again = !self
+            .fenced_out
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(batch.commit_id().clone());
+        let below_a_dropped_grant = self.unanswered().iter().any(|grant| *grant > batch.fence());
+        let under_a_dropped_grant = self.unanswered().contains(&batch.fence());
+        let lands = match self.shape.lands {
+            Lands::Nothing => false,
+            Lands::TheSameBatchAgain => again && below_a_dropped_grant,
+            Lands::ABatchUnderTheDroppedGrant => under_a_dropped_grant,
+        };
+        if !lands {
+            return answer;
+        }
+        let as_current = CommitBatch::try_new(
+            batch.commit_id().clone(),
+            *current,
+            batch.updates().to_vec(),
+        )?;
+        self.inner.commit(&as_current).await
+    }
+
+    fn voided(&self) -> std::sync::MutexGuard<'_, Vec<FenceToken>> {
+        self.seen
+            .voided
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Voids the grant the store gave this handle's dropped acquire, once
+    /// the shape's moment for it has come: at `call`, before the call is
+    /// answered. The grant is the one the dropped call was given, or the
+    /// one the store gave it afterwards where the call left only a mark.
+    fn void_what_it_owes(&self, call: At) {
+        let due = match (self.shape.voids, call) {
+            (Voids::Never, _)
+            | (Voids::AfterTheCommit, At::Commit)
+            | (Voids::AtItsNextAcquire, At::Commit | At::Renew) => false,
+            (Voids::AtTheDrop, _)
+            | (Voids::AfterTheCommit, At::Renew | At::Acquire)
+            | (Voids::AtItsNextAcquire, At::Acquire) => true,
+        };
+        if !due {
+            return;
+        }
+        let late = if self.unfinished().is_some() {
+            self.seen
+                .late_grant
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+        } else {
+            None
+        };
+        let owed = self.owes().take().or(late);
+        if let Some(token) = owed {
+            self.voided().push(token);
+            if self.inner.fence().0 == token {
+                // No token above it is granted: its lease ends with it.
+                self.inner.lapse_fence_leases();
+            }
+        }
+    }
+
+    /// The store's answer to a commit or a renew of a lower token, as the
+    /// handle gives it on: where the store names a grant the handle voided,
+    /// no token above the lower one is granted any more.
+    fn below_a_void(
+        &self,
+        answer: Result<(), HostStoreError>,
+        call: Call,
+    ) -> Result<(), HostStoreError> {
+        match answer {
+            Err(HostStoreError::FencedOut { current }) if self.voided().contains(&current) => {
+                match (self.shape.after_a_void, call) {
+                    (AfterAVoid::ServesTheLowerToken, Call::Renew) => Ok(()),
+                    _ => Err(HostStoreError::Unavailable(format!(
+                        "the grant of token {current} was voided, and no token above it is granted"
+                    ))),
+                }
+            }
+            answer => answer,
+        }
+    }
+
+    /// The refusal of a handle that serves only its own tokens: `token` is
+    /// not one its acquires returned, and no higher token is granted.
+    fn not_its_own(&self, token: FenceToken) -> Option<HostStoreError> {
+        (self.shape.serves_only_its_own_tokens
+            && !self.returned().contains(&token)
+            && self.inner.fence().0 <= token)
+            .then(|| HostStoreError::Invalid(format!("this handle was not returned token {token}")))
     }
 
     fn told(&self) -> std::sync::MutexGuard<'_, Option<FenceToken>> {
@@ -1134,14 +1368,33 @@ impl SteppedAcquire {
 #[async_trait]
 impl HostStore for SteppedAcquire {
     async fn acquire_fence(&self, mode: AcquireMode) -> Result<FenceGrant, HostStoreError> {
+        self.void_what_it_owes(At::Acquire);
         let answer = self.stepped_acquire(mode).await;
         if let Err(HostStoreError::Held { holder, .. }) = &answer {
             *self.told() = Some(*holder);
+        }
+        // A store that answers a voided number again, once.
+        let answer = match answer {
+            Ok(grant) if self.shape.after_a_void == AfterAVoid::GrantsTheNumberAgain => {
+                let again = self.voided().pop();
+                Ok(FenceGrant {
+                    token: again.unwrap_or(grant.token),
+                    ..grant
+                })
+            }
+            answer => answer,
+        };
+        if let Ok(grant) = &answer {
+            self.returned().insert(grant.token);
         }
         answer
     }
 
     async fn renew_fence(&self, token: FenceToken) -> Result<(), HostStoreError> {
+        self.void_what_it_owes(At::Renew);
+        if let Some(refusal) = self.not_its_own(token) {
+            return Err(refusal);
+        }
         let told = *self.told();
         if self.shape.answers_from_the_holder_it_was_told
             && let Some(told) = told
@@ -1161,7 +1414,8 @@ impl HostStore for SteppedAcquire {
             }
             return Err(answer);
         }
-        self.inner.renew_fence(token).await
+        let answer = self.inner.renew_fence(token).await;
+        self.below_a_void(answer, Call::Renew)
     }
 
     fn fence_timing(&self) -> FenceTiming {
@@ -1191,10 +1445,16 @@ impl HostStore for SteppedAcquire {
     }
 
     async fn commit(&self, batch: &CommitBatch) -> Result<(), HostStoreError> {
+        self.void_what_it_owes(At::Commit);
+        if let Some(refusal) = self.not_its_own(batch.fence()) {
+            return Err(refusal);
+        }
         if let Some(answer) = self.old_token_answer(batch.fence(), Call::Commit) {
             return Err(answer);
         }
-        self.inner.commit(batch).await
+        let answer = self.inner.commit(batch).await;
+        let answer = self.landing_what_was_refused(batch, answer).await;
+        self.below_a_void(answer, Call::Commit)
     }
 }
 
@@ -1229,7 +1489,7 @@ async fn fails_the_dropped_acquire_row(shape: Shape, old_token: &str, why: &str)
     assert_eq!(failure.chapter(), "host_store", "{shape:?}");
     assert_eq!(failure.step(), "an_acquire_dropped_part_way", "{shape:?}");
     assert!(
-        failure.detail().contains(why),
+        says(failure.detail(), why),
         "{shape:?} fails for another reason: {}",
         failure.detail()
     );
@@ -1306,40 +1566,41 @@ async fn store_granting_a_dropped_acquire_before_the_next_process_passes_the_hos
 }
 
 // The same store answering `FencedOut` instead, naming the token its
-// unfinished acquire would be granted: nobody was granted that token, so it
-// does not renew as the current token does.
+// unfinished acquire would be granted: nobody was granted that token, so the
+// next process is granted that very number, which is not above every token
+// the store named.
 #[tokio::test]
 async fn store_naming_an_ungranted_token_below_an_unfinished_acquire_fails_the_host_store_chapter()
 {
     fails_the_dropped_acquire_row(
         Shape::leaving(Leaves::Mark).answering(OldToken::NamesAnUngrantedToken),
         "fenced out naming no grant",
-        "FencedOut names a token the store granted",
+        "above every token the store named",
     )
     .await;
 }
 
 // The same store naming that token to a commit only and serving the renew
-// after it: a commit refused `FencedOut` says that a higher token is
-// granted, so the renew of the same token cannot be served.
+// after it: a token that was answered `FencedOut` is never accepted again.
 #[tokio::test]
 async fn store_fencing_out_a_commit_and_serving_the_renew_fails_the_host_store_chapter() {
     fails_the_dropped_acquire_row(
         Shape::leaving(Leaves::Mark).answering(OldToken::NamesAnUngrantedTokenAtCommit),
         "fenced out naming no grant",
-        "so a higher token is granted, yet the renew",
+        "is never accepted again",
     )
     .await;
 }
 
-// The same store naming, to the renew, a token below the one it named to the
-// commit before it: the granted token never goes down.
+// The same store naming, to the renew, another token than the one it named
+// to the commit before it: two tokens that no call was returned, and one
+// acquire dropped.
 #[tokio::test]
 async fn store_naming_a_lower_token_to_the_renew_fails_the_host_store_chapter() {
     fails_the_dropped_acquire_row(
         Shape::leaving(Leaves::Mark).answering(OldToken::NamesALowerTokenAtRenew),
         "fenced out naming no grant",
-        "is below the token its commit was refused for",
+        "no dropped acquire accounts for | above every token the store named",
     )
     .await;
 }
@@ -1415,10 +1676,17 @@ async fn store_naming_an_ungranted_token_as_the_holder_fails_the_host_store_chap
         fails_the_dropped_acquire_row(
             shape.keeping(Keeps::MarkAsHolder),
             old_token,
-            "above every token the store named before it",
+            "above every token the store named",
         )
         .await;
     }
+}
+
+/// Whether `detail` holds one of the reasons in `why`, which are separated
+/// by " | ": a handle can fail for one reason or another, by how many
+/// acquires the row had dropped before.
+fn says(detail: &str, why: &str) -> bool {
+    why.split(" | ").any(|reason| detail.contains(reason))
 }
 
 /// Whether the dropped-acquire row said, in its pass `pass`, a line that
@@ -1446,26 +1714,23 @@ fn handles_the_row_fails() -> Vec<(Shape, &'static str, &'static str)> {
         (
             unfinished.answering(OldToken::NamesAnUngrantedToken),
             "fenced out naming no grant",
-            "FencedOut names a token the store granted",
+            "above every token the store named",
         ),
         (
             unfinished.answering(OldToken::NamesAnUngrantedTokenAtCommit),
             "fenced out naming no grant",
-            "so a higher token is granted, yet the renew",
+            "is never accepted again",
         ),
         (
             unfinished.answering(OldToken::NamesALowerTokenAtRenew),
             "fenced out naming no grant",
-            "is below the token its commit was refused for",
+            "no dropped acquire accounts for | above every token the store named",
         ),
     ];
     for (keeps, why) in [
         (Keeps::Decision, "applies its own mode"),
         (Keeps::Lease, "remaining lease"),
-        (
-            Keeps::MarkAsHolder,
-            "above every token the store named before it",
-        ),
+        (Keeps::MarkAsHolder, "above every token the store named"),
     ] {
         for (shape, old_token) in every_answer_to_the_holders_token() {
             handles.push((shape.keeping(keeps), old_token, why));
@@ -1532,7 +1797,7 @@ async fn a_further_drop_point_reaches_what_a_handle_keeps() {
             .expect_err(&format!("{shape:?} must fail at the further drop point"));
         assert_eq!(failure.step(), "an_acquire_dropped_part_way", "{shape:?}");
         assert!(
-            failure.detail().contains(why),
+            says(failure.detail(), why),
             "{shape:?} fails for another reason: {}",
             failure.detail()
         );
@@ -1781,7 +2046,7 @@ async fn a_late_grant_does_not_hide_a_further_drop_point() {
             .expect_err(&format!("{shape:?} must fail behind a late grant"));
         assert_eq!(failure.step(), "an_acquire_dropped_part_way", "{shape:?}");
         assert!(
-            failure.detail().contains(why),
+            says(failure.detail(), why),
             "{shape:?} fails for another reason: {}",
             failure.detail()
         );
@@ -1805,10 +2070,7 @@ async fn a_dropped_acquire_granted_late_does_not_hide_what_a_handle_keeps() {
     for (keeps, why) in [
         (Keeps::Decision, "applies its own mode"),
         (Keeps::Lease, "remaining lease"),
-        (
-            Keeps::MarkAsHolder,
-            "above every token the store named before it",
-        ),
+        (Keeps::MarkAsHolder, "above every token the store named"),
     ] {
         let shape = Shape::leaving(Leaves::NothingGrantedAtTheNextLapse)
             .keeping(keeps)
@@ -1819,7 +2081,7 @@ async fn a_dropped_acquire_granted_late_does_not_hide_what_a_handle_keeps() {
             .expect_err(&format!("{shape:?} must fail behind a late grant"));
         assert_eq!(failure.step(), "an_acquire_dropped_part_way", "{shape:?}");
         assert!(
-            failure.detail().contains(why),
+            says(failure.detail(), why),
             "{shape:?} fails for another reason: {}",
             failure.detail()
         );
@@ -2025,9 +2287,9 @@ async fn store_naming_the_holder_it_was_told_after_a_takeover_fails_the_host_sto
     assert_eq!(factory.seen.granted_late.load(Ordering::SeqCst), 1);
 }
 
-// In a later pass the same answer is taken only from a store that granted
-// the token it names. A handle that answers `Held` there naming a token
-// nobody was granted fails: the token does not renew as the current one.
+// In a later pass a handle that answers `Held` there, naming a token nobody
+// was granted, fails at the takeover that follows: the store grants that
+// very number, which is not above every token it named.
 #[tokio::test]
 async fn store_naming_an_ungranted_holder_before_a_later_drop_point_fails_the_host_store_chapter() {
     let shape = Shape::leaving(Leaves::Nothing)
@@ -2041,7 +2303,7 @@ async fn store_naming_an_ungranted_holder_before_a_later_drop_point_fails_the_ho
     assert!(
         failure
             .detail()
-            .contains("Held names a token the store granted"),
+            .contains("above every token the store named"),
         "{}",
         failure.detail()
     );
@@ -2050,6 +2312,196 @@ async fn store_naming_an_ungranted_holder_before_a_later_drop_point_fails_the_ho
         "{:?}",
         factory.notes_of("pass 1: ")
     );
+}
+
+// Core presents a token only on the handle whose acquire returned it, and
+// the row does the same. Behind these handles a commit or a renew of a token
+// the handle was not returned is refused as `Invalid`, unless a higher token
+// is granted (the store then names that one). The store passes where the
+// dropped acquire was granted and named, and where an earlier pass's dropped
+// acquire holds the fence before a drop point.
+#[tokio::test]
+async fn store_whose_handles_serve_only_their_own_tokens_passes_the_host_store_chapter() {
+    let shape = Shape::leaving(Leaves::Grant).serving_only_its_own_tokens();
+    let factory = SteppedAcquireFactory::new(shape);
+    chapters::host_store(&factory)
+        .await
+        .unwrap_or_else(|failure| panic!("{shape:?} must satisfy the chapter: {failure}"));
+    assert!(
+        said(&factory, 1, "answered FencedOut naming token")
+            && said(&factory, 1, "a new process's takeover answered token"),
+        "{:?}",
+        factory.notes_of("pass 1: ")
+    );
+
+    let shape = Shape::leaving(Leaves::NothingGrantedAtTheNextLapse)
+        .waiting_before_its_read()
+        .serving_only_its_own_tokens();
+    let factory = SteppedAcquireFactory::new(shape).dropping_at(&[AcquireDrop::AfterWakes(1)]);
+    chapters::host_store(&factory)
+        .await
+        .unwrap_or_else(|failure| panic!("{shape:?} must satisfy the chapter: {failure}"));
+    assert!(
+        said(
+            &factory,
+            2,
+            "an acquire dropped in an earlier pass was granted"
+        ) && said(&factory, 2, "the acquire was dropped after 1 wake"),
+        "{:?}",
+        factory.notes_of("pass 2: ")
+    );
+}
+
+// A grant that no call was returned is held by nobody, and a handle may void
+// it. The row rests no step on such a grant: whenever the store voids it,
+// before any answer named it or after, the store passes. The lower token
+// stays refused throughout, and every later grant is above the voided one.
+#[tokio::test]
+async fn store_voiding_a_grant_no_call_was_returned_passes_the_host_store_chapter() {
+    let granted = Shape::leaving(Leaves::Grant);
+    let granted_later =
+        Shape::leaving(Leaves::MarkGrantedLater).answering(OldToken::UnavailableUntilGranted);
+    for (shape, says) in [
+        // Voided when the call is dropped: no answer names it.
+        (
+            granted.voiding(Voids::AtTheDrop),
+            vec![
+                "a commit of the holder's token 26 answered Unavailable",
+                "a renew of the holder's token 26 answered Unavailable",
+                "a new process's exclusive acquire was granted token",
+            ],
+        ),
+        // Named to the commit, voided, and the renew answers another kind.
+        (
+            granted.voiding(Voids::AfterTheCommit),
+            vec![
+                "a commit of the holder's token 26 answered FencedOut naming token 27",
+                "a renew of the holder's token 26 answered Unavailable",
+                "the same commit again was refused",
+                "a new process's exclusive acquire was granted token 28",
+            ],
+        ),
+        // Named to the commit, the renew and the next process, and voided
+        // first thing in the handle's next acquire.
+        (
+            granted.voiding(Voids::AtItsNextAcquire),
+            vec![
+                "a renew of the holder's token 26 answered FencedOut naming token 27",
+                "a new process's exclusive acquire was held by token 27",
+                "a new process's takeover answered token 28",
+                "the handle's exclusive acquire was held by token 28",
+            ],
+        ),
+        // Granted by the store after the drop, named to the next process,
+        // and voided first thing in the handle's next acquire.
+        (
+            granted_later.voiding(Voids::AtItsNextAcquire),
+            vec![
+                "a renew of the holder's token 26 answered Unavailable",
+                "a new process's exclusive acquire was held by token 27",
+                "a new process's takeover answered token 28",
+                "the handle's exclusive acquire was held by token 28",
+            ],
+        ),
+    ] {
+        let factory = SteppedAcquireFactory::new(shape);
+        chapters::host_store(&factory)
+            .await
+            .unwrap_or_else(|failure| panic!("{shape:?} must satisfy the chapter: {failure}"));
+        for fragment in says {
+            assert!(
+                said(&factory, 1, fragment),
+                "{shape:?}: the pass says {fragment:?}: {:?}",
+                factory.notes_of("pass 1: ")
+            );
+        }
+        assert_eq!(
+            factory
+                .seen
+                .voided
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_slice(),
+            [FenceToken::new(27)],
+            "{shape:?}: the handle voided the dropped acquire's grant"
+        );
+        assert!(
+            said(
+                &factory,
+                1,
+                "a renew of the superseded token 26 answered FencedOut naming the takeover's token"
+            ),
+            "{shape:?}: {:?}",
+            factory.notes_of("pass 1: ")
+        );
+    }
+}
+
+// What a void must not do. A token that was answered `FencedOut` is never
+// accepted again: a store that serves its renew once the grant above it is
+// voided fails. And a voided number is never granted again: a store whose
+// next grant answers the number it named fails.
+#[tokio::test]
+async fn store_undoing_a_fenced_out_token_or_a_named_number_fails_the_host_store_chapter() {
+    let named_then_voided = Shape::leaving(Leaves::Grant).voiding(Voids::AfterTheCommit);
+    for (shape, why) in [
+        (
+            named_then_voided.after_a_void(AfterAVoid::ServesTheLowerToken),
+            "is never accepted again",
+        ),
+        (
+            named_then_voided.after_a_void(AfterAVoid::GrantsTheNumberAgain),
+            "above every token the store named",
+        ),
+    ] {
+        let factory = SteppedAcquireFactory::new(shape);
+        let failure = chapters::host_store(&factory)
+            .await
+            .expect_err(&format!("{shape:?} must fail the chapter"));
+        assert_eq!(failure.step(), "an_acquire_dropped_part_way", "{shape:?}");
+        assert!(
+            says(failure.detail(), why),
+            "{shape:?} fails for another reason: {}",
+            failure.detail()
+        );
+        assert!(
+            said(
+                &factory,
+                1,
+                "a commit of the holder's token 26 answered FencedOut naming token 27"
+            ),
+            "{shape:?}: {:?}",
+            factory.notes_of("pass 1: ")
+        );
+    }
+}
+
+// A commit that was answered `FencedOut` applies nothing, however often it is
+// sent, and a token that no call was returned admits no commit once a higher
+// token was returned. A handle that lands the same batch when it is sent
+// again fails, and so does one that lands a batch carrying the dropped
+// acquire's grant after the takeover.
+#[tokio::test]
+async fn store_landing_a_commit_it_refused_or_one_under_an_unreturned_token_fails() {
+    for (lands, why) in [
+        (Lands::TheSameBatchAgain, "is never accepted again"),
+        (
+            Lands::ABatchUnderTheDroppedGrant,
+            "which no call was returned, must not land",
+        ),
+    ] {
+        let shape = Shape::leaving(Leaves::Grant).landing(lands);
+        let factory = SteppedAcquireFactory::new(shape);
+        let failure = chapters::host_store(&factory)
+            .await
+            .expect_err(&format!("{shape:?} must fail the chapter"));
+        assert_eq!(failure.step(), "an_acquire_dropped_part_way", "{shape:?}");
+        assert!(
+            says(failure.detail(), why),
+            "{shape:?} fails for another reason: {}",
+            failure.detail()
+        );
+    }
 }
 
 #[tokio::test]

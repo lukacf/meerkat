@@ -279,6 +279,13 @@ check_remote_headers() {
   else
     bad "${label}: the helper or its directory was not removed after the run"
   fi
+  # Bazel keeps a helper's answer in its server across commands, for 30
+  # minutes unless told otherwise, whatever helper a later command names.
+  if [[ "$(grep -cxF -- "--credential_helper_cache_duration=1s" "${out}/bazelargv.${n}")" == "1" ]]; then
+    ok "${label}: Bazel is told to keep the helper's answer for one second"
+  else
+    bad "${label}: Bazel is not told to keep the helper's answer for one second only (a later command of the same server would send this run's headers)"
+  fi
 }
 
 reset_out() { rm -f "${work}/out/"*; }
@@ -415,6 +422,45 @@ if ls "${work}/tmp" | grep -q 'meerkat-buildbuddy-auth'; then
   bad "unencodable API key: the private directory was left behind"
 else
   ok "unencodable API key: nothing private is left behind"
+fi
+
+# The helper's answer carries a value as a JSON string written without
+# escapes, so a quote or a backslash alone is refused as well: neither value
+# below holds whitespace.
+for unencodable in "quote:fake\"quoted${nonce}" "backslash:fake\\back${nonce}"; do
+  reset_out
+  if run_launcher BUILDBUDDY_BAZEL_COMMAND=build BUILDBUDDY_NO_CACHE_REPAIR=1 \
+    BUILDBUDDY_API_KEY="${unencodable#*:}" \
+    scripts/buildbuddy-bazel-poc //crates/meerkat-core:meerkat_core >"${work}/run.log" 2>&1; then
+    bad "unencodable API key: a value with a ${unencodable%%:*} was forwarded"
+  elif compgen -G "${work}/out/env.*" >/dev/null; then
+    bad "unencodable API key: the client was invoked for a value with a ${unencodable%%:*}"
+  elif grep -q "the x-buildbuddy-api-key remote header value is empty or contains" "${work}/run.log" \
+    && ! contains "${work}/run.log" "${nonce}"; then
+    ok "unencodable API key: a value with a ${unencodable%%:*} and no whitespace is refused, without its value, and no client run"
+  else
+    bad "unencodable API key: a value with a ${unencodable%%:*} was refused without the expected error"
+  fi
+done
+
+# A caller's `--` ends the options: a helper option after it would be read as
+# a target, and Bazel would have no credentials for the run.
+echo "buildbuddy-bazel-poc, the helper options stay before a caller's --:"
+reset_out
+if run_launcher BUILDBUDDY_BAZEL_COMMAND=build BUILDBUDDY_NO_CACHE_REPAIR=1 \
+  scripts/buildbuddy-bazel-poc -- //crates/meerkat-core:meerkat_core >"${work}/run.log" 2>&1; then
+  separator_at="$(grep -nxF -- "--" "${work}/out/argv.1" | head -n 1 | cut -d: -f1)"
+  last_helper_option_at="$(grep -nE -- '^--credential_helper(=|_cache_duration=)' "${work}/out/argv.1" | tail -n 1 | cut -d: -f1)"
+  helper_options="$(grep -cE -- '^--credential_helper(=|_cache_duration=)' "${work}/out/argv.1")"
+  if [[ -z "${separator_at}" ]]; then
+    bad "helper options before --: the caller's -- did not reach the client"
+  elif [[ "${helper_options}" -ge 2 && "${last_helper_option_at}" -lt "${separator_at}" ]]; then
+    ok "helper options before --: the helper and its cache duration are among the command's options, before the caller's --"
+  else
+    bad "helper options before --: a credential helper option is missing or follows the caller's -- (Bazel would read it as a target)"
+  fi
+else
+  bad "helper options before --: launcher exited non-zero"
 fi
 
 echo "buildbuddy-bazel-poc, a client without the sidecar switch is refused:"

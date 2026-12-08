@@ -5,21 +5,23 @@ The script tops up swap, starts the memory readings, moves itself into a
 control group with a hard limit and runs a command there. Each of those needs
 the machine's own files and sudo, so every row runs a copy of the script
 whose four machine paths (the control group root, /proc/meminfo, /proc/swaps
-and the swap file) point at scratch files, beside the unchanged sampler, with
-stand-ins on PATH: a sudo that refuses or that acts as the calling user on
-those scratch files, a df that reports the free space the row names, and a ps
-that lists no process, so the sampler reads none of the host's. Where the
-script's next step depends on what the kernel did, the sudo stand-in does the
-same to the scratch files: a file switched on as swap joins the machine's
-total, less the page mkswap keeps, and a removed control group takes its own
-files with it. Nothing else in the copy differs from the script.
+and the swap file) point at scratch files, beside a copy of the sampler whose
+one path for the kernel's counters (/proc/vmstat) does, with stand-ins on
+PATH: a sudo that refuses or that acts as the calling user on those scratch
+files, a df that reports the free space the row names, and a ps that lists no
+process, so the sampler reads none of the host's. Where the script's next
+step depends on what the kernel did, the sudo stand-in does the same to the
+scratch files: a file switched on as swap joins the machine's total, less the
+page mkswap keeps, and a removed control group takes its own files with it.
+Nothing else in the copies differs from the scripts.
 """
 
 from pathlib import Path
 import os
-import shutil
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -94,6 +96,29 @@ esac
 NOTHING = "#!/usr/bin/env bash\nexit 0\n"
 
 
+def group_outlives(group, seconds):
+    """Whether a process of the process group is still there after `seconds`."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            os.killpg(group, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        if time.monotonic() >= deadline:
+            return True
+        time.sleep(0.05)
+
+
+def end_group(group):
+    """Ends what is left of a process group that is known to be there."""
+    try:
+        os.killpg(group, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
 class Machine:
     """A scratch machine: its memory and swap, its control group root, the
     free space on its disk, and what its sudo does."""
@@ -119,6 +144,9 @@ class Machine:
         (self.files / "swaps").write_text(swaps)
         (self.files / "cgroup" / "cgroup.controllers").write_text("cpuset cpu io memory pids\n")
         (self.files / "cgroup" / "cgroup.subtree_control").write_text("cpu memory pids\n")
+        # The kernel's count of the processes it killed for want of memory.
+        self.vmstat = self.files / "vmstat"
+        self.vmstat.write_text("nr_free_pages 1\noom_kill 0\n")
         for name, text in (("sudo", SUDO), ("df", DF), ("ps", NOTHING), ("free", NOTHING)):
             (self.bin / name).write_text(text)
             (self.bin / name).chmod(0o755)
@@ -135,15 +163,37 @@ class Machine:
             text = text.replace(real, str(scratch))
         (self.scripts / "run-memory-limited").write_text(text)
         if sampler:
-            shutil.copy(SAMPLER, self.scripts / "sample-build-memory")
+            # The sampler's copy differs in one path: the kernel's counters.
+            text = SAMPLER.read_text()
+            if "/proc/vmstat" not in text:
+                raise AssertionError("scripts/sample-build-memory no longer names /proc/vmstat")
+            (self.scripts / "sample-build-memory").write_text(text.replace("/proc/vmstat", str(self.vmstat)))
 
-    def run(self, *command, summary=True, label=LABEL):
+    def environment(self, summary=True):
         environment = {key: value for key, value in os.environ.items() if key != "GITHUB_STEP_SUMMARY"}
         environment.update(PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}", RUNNER_TEMP=str(self.temp))
         if summary:
             environment["GITHUB_STEP_SUMMARY"] = str(self.summary)
-        return subprocess.run(["bash", str(self.scripts / "run-memory-limited"), label, *command], env=environment,
-                              capture_output=True, text=True, timeout=120, check=False)
+        return environment
+
+    def run(self, *command, summary=True, label=LABEL, timeout=30):
+        """Runs the script in a process group of its own, so that the row
+        fails, with what the script printed, when the script has not ended
+        in time or when a process of it is still there 5 s after it ended."""
+        process = subprocess.Popen(["bash", str(self.scripts / "run-memory-limited"), label, *command],
+                                   env=self.environment(summary), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   text=True, start_new_session=True)
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            end_group(process.pid)
+            stdout, stderr = process.communicate()
+            raise AssertionError(f"the script had not ended after {timeout} s; it printed:\n{stdout}{stderr}") from None
+        if group_outlives(process.pid, seconds=5):
+            end_group(process.pid)
+            raise AssertionError(f"a process of the script was still there 5 s after it ended; it printed:\n"
+                                 f"{stdout}{stderr}")
+        return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
 
     def sudo_calls(self):
         return (self.bin / "sudo-calls").read_text().splitlines()
@@ -285,20 +335,86 @@ class RunMemoryLimitedTests(unittest.TestCase):
         reading taken when the build has ended."""
         machine = self.machine()
         group = machine.group
-        # What the kernel leaves in the group's files when it kills one of
-        # its processes: written a second into the build, after the first
-        # reading.
+        # What the kernel leaves behind when it kills a process of the group:
+        # written a second into the build, after the first reading.
         script = (f"sleep 1; printf 'anon 1073741824\\n' > {group}/memory.stat; echo 0 > {group}/memory.swap.current; "
                   f"printf 'some avg10=0.00 avg60=0.00 avg300=0.00 total=0\\nfull avg10=0.00 avg60=0.00 avg300=0.00 "
                   f"total=0\\n' > {group}/memory.pressure; "
-                  f"printf 'low 0\\nhigh 0\\nmax 7\\noom 1\\noom_kill 1\\n' > {group}/memory.events; exit 137")
+                  f"printf 'low 0\\nhigh 0\\nmax 7\\noom 1\\noom_kill 1\\n' > {group}/memory.events; "
+                  f"printf 'nr_free_pages 1\\noom_kill 1\\n' > {machine.vmstat}; exit 137")
         result = machine.run("sh", "-c", script)
         self.assertEqual(result.returncode, 137)
         readings = [line for line in result.stdout.splitlines() if line.startswith("memory ") and "available" in line]
-        self.assertGreaterEqual(len(readings), 2, result.stdout)
-        self.assertIn("1 of its processes killed", readings[-1])
-        self.assertIn("1 of its processes killed", machine.summary.read_text())
+        self.assertEqual(len(readings), 2, result.stdout)
+        self.assertIn(" 0 OOM kills,", readings[0])
+        self.assertIn(" 1 OOM kills,", readings[1])
+        self.assertIn("1 of its processes killed", readings[1])
+        summary = machine.summary.read_text()
+        self.assertIn("2 samples from ", summary)
+        self.assertIn("- OOM kills: 1\n", summary)
+        self.assertIn("1 of its processes killed", summary)
         self.assertIn("oom_kill 1", result.stdout)
+
+    def test_the_last_reading_counts_kills_from_where_the_sampler_began(self):
+        """The last reading is taken by a process of its own, when the
+        sampler has been stopped. It finds the count the sampler began with
+        in the first sample, and reports no pressure level, since it cannot
+        know which the sampler has reported."""
+        machine = self.machine(sudo="refuse")
+        samples = machine.temp / "direct.tsv"
+        # A first sample, taken when the kernel's count stood at 4 and the
+        # sampler, which began at 4, had counted none. The count is 7 now.
+        samples.write_text("\t".join(["1765180800", "08:00:00Z", str(RUNNER_MEMORY_KIB), "15325508", "0", "0", "0", "0",
+                                      "0", "104857600", "none read", "", "", "", "", "4"]) + "\n")
+        machine.vmstat.write_text("nr_free_pages 1\noom_kill 7\n")
+        result = subprocess.run(["bash", str(machine.scripts / "sample-build-memory"), "once", LABEL, str(samples)],
+                                env=machine.environment(), capture_output=True, text=True, timeout=60, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(" 3 OOM kills,", result.stdout)
+        self.assertNotIn("::warning", result.stdout)
+        rows = [row.split("\t") for row in samples.read_text().splitlines()]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual((rows[1][8], rows[1][15]), ("3", "7"))
+        # Without a first sample it counts from now.
+        empty = machine.temp / "empty.tsv"
+        result = subprocess.run(["bash", str(machine.scripts / "sample-build-memory"), "once", LABEL, str(empty)],
+                                env=machine.environment(), capture_output=True, text=True, timeout=60, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(" 0 OOM kills,", result.stdout)
+        self.assertEqual(len(empty.read_text().splitlines()), 1)
+
+    def test_the_sampler_handles_no_signal_and_ends_at_once_when_terminated(self):
+        """The script that stops the sampler waits for it, so the sampler
+        must end whenever it is told to. bash can lose a trap handler (see
+        the next row), so the sampler has none."""
+        self.assertNotRegex(SAMPLER.read_text(), r"(?m)^\s*trap\b")
+        machine = self.machine(sudo="refuse")
+        process = subprocess.Popen(["bash", str(machine.scripts / "sample-build-memory"), "run", LABEL,
+                                    str(machine.temp / "direct.tsv"), "60"], env=machine.environment(),
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        try:
+            self.assertIn("available", process.stdout.readline())
+            process.send_signal(signal.SIGTERM)
+            self.assertEqual(process.wait(timeout=5), -signal.SIGTERM)
+        finally:
+            # The sleep it was in, or the sampler itself if it did not end.
+            end_group(process.pid)
+            process.communicate()
+
+    def test_the_script_ends_with_the_build_whatever_the_sampler_is_doing(self):
+        """The sampler used to stop through a trap handler. bash 5.2.21 loses
+        a handler when the signal arrives while one command substitution of
+        a command runs and another follows, and a reading is made of such
+        commands: the sampler ran on, and the script waited for it without
+        end, in about 6 of 100 builds that ended during the first reading.
+        Builds of 0 to 300 ms end at every moment of that reading. None may
+        hold the script, and none may leave a process behind."""
+        machine = self.machine(sudo="refuse")
+        for milliseconds in range(0, 301, 10):
+            with self.subTest(milliseconds=milliseconds):
+                result = machine.run("sleep", f"{milliseconds / 1000:.2f}", timeout=10)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertNotIn("Killed", result.stderr)
 
     def test_the_windows_build_runs_through_the_script(self):
         """The cross-build of the four Windows binaries is the build that

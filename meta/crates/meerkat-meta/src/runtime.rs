@@ -1348,7 +1348,10 @@ impl GatingNoticeBatch {
 /// closed instead of reusing, wrapping or saturating an identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GatingIdUnavailable {
-    /// No owner epoch: the platform's entropy source failed at boot.
+    /// No owner epoch. Either the platform's entropy source failed at boot,
+    /// or the owner belongs to a candidate launch: such an owner holds no
+    /// epoch, so a decision or a withdrawal made in the candidate's own
+    /// process is answered with this and leaves the request pending.
     EpochUnavailable,
     /// The owner's sequence cannot cover the operation.
     SequenceExhausted,

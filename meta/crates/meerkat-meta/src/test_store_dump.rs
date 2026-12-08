@@ -22,7 +22,11 @@ fn stored_value(value: rusqlite::types::ValueRef<'_>) -> String {
 /// every row it holds with the row's id, in the order of the ids (a table
 /// without row ids: its rows, sorted). It is read through a connection that
 /// cannot write. A launch that writes nothing to a store leaves this exactly
-/// as it was; a row replaced by an equal one shows too, by its id.
+/// as it was. The converse is weaker. A row deleted and inserted again with
+/// equal values shows by its new id where the table gives it one; it does
+/// not where the row was the table's last and its id is given again, or
+/// where the table has no row ids. An equal value written over a row in
+/// place (an upsert) shows nowhere.
 pub(crate) fn every_table_of(
     path: &Path,
 ) -> Result<BTreeMap<String, Vec<String>>, Box<dyn std::error::Error>> {

@@ -654,6 +654,49 @@ def main():
     )
     accepted("an include whose path is not one string written out, in a test module", LIB, extra={"two_tests.rs": TESTS + built}, excluded=both)
 
+    # A bare `NAME::` names the module NAME of the scope it stands in. A file
+    # that declares its own `tests` and calls `tests::probe()` does not name
+    # the `tests` of the module above it, so it does not hold that one in
+    # every part.
+    area = LIB + "\npub mod area;\n"
+    gated_area = f"pub mod inner;\n\n#[cfg(test)]\n{GATE}\nmod tests;\n"
+    with_area = {"1": ["one_tests"], "2": ["area::tests", "two_tests"]}
+    probe = "    pub fn probe() {}\n\n    #[test]\n    fn runs() {}\n"
+    own = f"#[cfg(test)]\npub fn peek() {{\n    tests::probe();\n}}\n\n#[cfg(test)]\nmod tests {{\n{probe}}}\n"
+    accepted(
+        "a bare name in a file that declares its own module of that name does not name the one above",
+        area,
+        says=["part 2: 2 modules, 6 lines, 2 tests"],
+        extra={"area.rs": gated_area, "area/tests.rs": TESTS, "area/inner.rs": own},
+        modules=with_area,
+    )
+    wrapped = "mod wrap {\n" + "".join(f"    {line}\n" if line else "\n" for line in own.rstrip("\n").split("\n")) + "}\n"
+    accepted(
+        "a bare name in an inline module that declares its own module of that name does not name the one above",
+        area,
+        says=["part 2: 2 modules, 6 lines, 2 tests"],
+        extra={"area.rs": gated_area, "area/tests.rs": TESTS, "area/inner.rs": wrapped},
+        modules=with_area,
+    )
+    refused(
+        "a bare name in the file that declares the module names it",
+        area,
+        "area.rs:tests (part 2) is named at area.rs:9, outside every test module: it must stay ungated",
+        extra={"area.rs": gated_area + "\n#[cfg(test)]\npub fn peek() {\n    tests::probe();\n}\n", "area/tests.rs": "pub fn probe() {}\n\n" + TESTS, "area/inner.rs": "pub fn inner() {}\n"},
+        modules=with_area,
+    )
+    refused(
+        "a bare name in an inline module that declares no module of that name names the one above",
+        area,
+        "area.rs:tests (part 2) is named at area/inner.rs:4, outside every test module: it must stay ungated",
+        extra={
+            "area.rs": gated_area,
+            "area/tests.rs": TESTS,
+            "area/inner.rs": f"mod wrap {{\n    #[cfg(test)]\n    pub fn peek() {{\n        tests::probe();\n    }}\n}}\n\n#[cfg(test)]\nmod tests {{\n{probe}}}\n",
+        },
+        modules=with_area,
+    )
+
     # apply: the missing lines in order, after what the tool does not judge;
     # a file a build of the package reads leaves the list.
     fixture = Crate(tool, LIB + "\n#[cfg(test)]\nmod three_tests;\n", excluded=["/tests/", "/src/plain.rs", "/src/two_tests.rs"], **third)

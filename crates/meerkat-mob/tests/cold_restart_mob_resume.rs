@@ -16091,7 +16091,7 @@ async fn an_instruction_recorded_during_a_members_resume_is_resumed_over(head_ca
     start.sessions.serve_resume_verdicts();
     gate.add_permits(1);
 
-    let woken = tokio::time::timeout(Duration::from_secs(60), waking)
+    let woken = tokio::time::timeout(Duration::from_mins(1), waking)
         .await
         .expect("the wake answers")
         .expect("the wake's task ends");
@@ -16149,7 +16149,7 @@ async fn a_member_whose_session_changes_at_every_resume_verdict_is_retried(head_
     let mut generations = Vec::new();
     let first = loop {
         let written = generations.len() as u64;
-        let answered = tokio::time::timeout(Duration::from_secs(60), async {
+        let answered = tokio::time::timeout(Duration::from_mins(1), async {
             loop {
                 if waking.is_finished() {
                     return true;
@@ -16179,7 +16179,7 @@ async fn a_member_whose_session_changes_at_every_resume_verdict_is_retried(head_
     // The session is at rest: the member's next wake, in this same process,
     // resumes it.
     let retried = tokio::time::timeout(
-        Duration::from_secs(60),
+        Duration::from_mins(1),
         start.handle.ensure_member_live(&start.worker),
     )
     .await

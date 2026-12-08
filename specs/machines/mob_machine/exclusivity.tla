@@ -7549,21 +7549,25 @@ GuardEnabled_AuthorizeMobEventRouterMemberRemovalUnboundDestroyed(agent_identity
 GuardEnabled_AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveRunning(agent_identity) ==
     /\ phase = "Running"
     /\ ((agent_identity \in DOMAIN identity_to_runtime) = TRUE)
+    /\ (mob_machine_identity_has_session_binding(member_session_bindings, agent_identity) = TRUE)
     /\ ((agent_identity \in DOMAIN identity_to_runtime) /\ (((identity_to_runtime)[agent_identity] \in live_runtime_ids) = FALSE))
 
 GuardEnabled_AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveStopped(agent_identity) ==
     /\ phase = "Stopped"
     /\ ((agent_identity \in DOMAIN identity_to_runtime) = TRUE)
+    /\ (mob_machine_identity_has_session_binding(member_session_bindings, agent_identity) = TRUE)
     /\ ((agent_identity \in DOMAIN identity_to_runtime) /\ (((identity_to_runtime)[agent_identity] \in live_runtime_ids) = FALSE))
 
 GuardEnabled_AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveCompleted(agent_identity) ==
     /\ phase = "Completed"
     /\ ((agent_identity \in DOMAIN identity_to_runtime) = TRUE)
+    /\ (mob_machine_identity_has_session_binding(member_session_bindings, agent_identity) = TRUE)
     /\ ((agent_identity \in DOMAIN identity_to_runtime) /\ (((identity_to_runtime)[agent_identity] \in live_runtime_ids) = FALSE))
 
 GuardEnabled_AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveDestroyed(agent_identity) ==
     /\ phase = "Destroyed"
     /\ ((agent_identity \in DOMAIN identity_to_runtime) = TRUE)
+    /\ (mob_machine_identity_has_session_binding(member_session_bindings, agent_identity) = TRUE)
     /\ ((agent_identity \in DOMAIN identity_to_runtime) /\ (((identity_to_runtime)[agent_identity] \in live_runtime_ids) = FALSE))
 
 GuardEnabled_ShutdownRunning ==

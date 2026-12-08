@@ -953,18 +953,18 @@ several phases does not establish which shared phase was exercised. The seven
 machines requiring all-transition coverage retain that separate successor
 gate.
 
-The CI profile currently leaves 198 unresolved MeerkatMachine pairs and 99
+The CI profile currently leaves 198 unresolved MeerkatMachine pairs and 95
 MobMachine pairs blocked by empty domains. Every other machine has a zero
 allowance. The Mob count includes 47 pairs whose record domains alias empty
 operators, not just literal empty sets in the configuration. A per-machine
 ratchet rejects increases; lower its ceiling when coverage improves.
 
 The action-firing ratchet separately starts at 209 pairs with neither arm
-firing for MeerkatMachine, 99 for MobMachine and 4 for WorkGraphLifecycleMachine
-(zero for every other machine): 312 of 379 in total. The independent review
+firing for MeerkatMachine, 95 for MobMachine and 4 for WorkGraphLifecycleMachine
+(zero for every other machine): 308 of 375 in total. The independent review
 observed 67 pairs with at least one arm firing, including 33 with both. This
-is a different measurement from the 297 pairs blocked by empty domains.
-The nightly lane does not claim that all 379 pairs have been exercised.
+is a different measurement from the 293 pairs blocked by empty domains.
+The nightly lane does not claim that all 375 pairs have been exercised.
 
 To run the generator's positive and deliberately overlapping controls with
 TLC installed on `PATH` (or selected by `MEERKAT_TLC_BIN`):

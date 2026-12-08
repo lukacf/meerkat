@@ -12539,6 +12539,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeMobEventRouterMemberRemoval`(agent_identity)
 - Guards:
   - `identity_present`
+  - `session_bound`
   - `runtime_not_live`
 - Emits: `AuthorizeMobEventRouterMemberRemoval`
 - To: `Running`
@@ -12548,6 +12549,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeMobEventRouterMemberRemoval`(agent_identity)
 - Guards:
   - `identity_present`
+  - `session_bound`
   - `runtime_not_live`
 - Emits: `AuthorizeMobEventRouterMemberRemoval`
 - To: `Stopped`
@@ -12557,6 +12559,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeMobEventRouterMemberRemoval`(agent_identity)
 - Guards:
   - `identity_present`
+  - `session_bound`
   - `runtime_not_live`
 - Emits: `AuthorizeMobEventRouterMemberRemoval`
 - To: `Completed`
@@ -12566,6 +12569,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeMobEventRouterMemberRemoval`(agent_identity)
 - Guards:
   - `identity_present`
+  - `session_bound`
   - `runtime_not_live`
 - Emits: `AuthorizeMobEventRouterMemberRemoval`
 - To: `Destroyed`

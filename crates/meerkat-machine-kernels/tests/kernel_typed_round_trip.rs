@@ -84,6 +84,122 @@ fn option_some(value: KernelValue) -> KernelValue {
     )]))
 }
 
+/// Guard-level dispatch matrix, including the syntactic Destroyed arms.
+/// The mapped Destroyed fixtures are deliberately stronger than reachability:
+/// ordinary destruction clears the identity. TLC separately witnesses the
+/// overlap through real transitions in Running, Stopped and Completed.
+#[test]
+fn mob_router_member_removal_has_one_arm_in_each_phase() {
+    let kernel = GeneratedMachineKernel::new(mob_machine());
+    let mut failures = Vec::new();
+    let mut checked = 0;
+    for phase_name in ["Running", "Stopped", "Completed", "Destroyed"] {
+        for (present, bound, live, expected_arm) in [
+            (false, false, false, Some("Missing")),
+            (true, false, true, Some("Unbound")),
+            (true, true, true, None),
+            (true, false, false, Some("Unbound")),
+            (true, true, false, Some("RuntimeNotLive")),
+        ] {
+            checked += 1;
+            let identity = named_string("AgentIdentity", "member");
+            let runtime = named_string("AgentRuntimeId", "runtime");
+            let mut state = kernel.initial_state().expect("initial Mob state");
+            state.phase = phase(phase_name);
+            if present {
+                state.fields.insert(
+                    field("identity_to_runtime"),
+                    KernelValue::Map(BTreeMap::from([(identity.clone(), runtime.clone())])),
+                );
+            }
+            if bound {
+                state.fields.insert(
+                    field("member_session_bindings"),
+                    KernelValue::Map(BTreeMap::from([(
+                        identity.clone(),
+                        named_string("SessionId", "session"),
+                    )])),
+                );
+            }
+            if live {
+                state.fields.insert(
+                    field("live_runtime_ids"),
+                    KernelValue::Set(std::collections::BTreeSet::from([runtime])),
+                );
+            }
+            let result = kernel.transition(
+                &state,
+                &KernelInput {
+                    variant: input("AuthorizeMobEventRouterMemberRemoval"),
+                    fields: BTreeMap::from([(field("agent_identity"), identity.clone())]),
+                },
+            );
+            match (expected_arm, result) {
+                (Some(arm), Ok(result)) => {
+                    assert_eq!(result.transition, transition(&format!("AuthorizeMobEventRouterMemberRemoval{arm}{phase_name}")));
+                    assert_eq!(result.next_state, state, "authorization changes no field");
+                    assert_eq!(result.effects, vec![KernelEffect {
+                        variant: effect("AuthorizeMobEventRouterMemberRemoval"),
+                        fields: BTreeMap::from([(field("agent_identity"), identity)]),
+                    }]);
+                }
+                (None, Err(TransitionRefusal::NoMatchingTransition { .. })) => {}
+                (expected, actual) => failures.push(format!("phase={phase_name} present={present} bound={bound} live={live}, expected {expected:?}, got {actual:?}")),
+            }
+        }
+    }
+    assert_eq!(checked, 20);
+    assert!(
+        failures.is_empty(),
+        "removal authorization must have one arm or refuse a live bound member:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// A reachable native-dispatch witness for the two formerly agreeing arms.
+/// Keep this path in the suite that enables debug exclusivity assertions.
+#[test]
+fn mob_unbound_destroyed_runtime_removal_preserves_state_and_authorizes_once() {
+    use meerkat_machine_schema::catalog::dsl::mob_machine::{
+        AgentIdentity, AgentRuntimeId, FenceToken, Generation, MobMachineAuthority,
+        MobMachineEffect, MobMachineInput, MobMachineMutator, MobMachineSignal,
+        SpawnPolicyRuntimeMode,
+    };
+
+    let identity = AgentIdentity::from("member");
+    let runtime = AgentRuntimeId::from("runtime");
+    let mut authority = MobMachineAuthority::new();
+    authority
+        .apply_signal(MobMachineSignal::RecoverRosterMember {
+            agent_identity: identity.clone(),
+            agent_runtime_id: runtime.clone(),
+            fence_token: FenceToken(1),
+            generation: Generation(1),
+            profile_name: "worker".into(),
+            runtime_mode: SpawnPolicyRuntimeMode::TurnDriven,
+            external_addressable: false,
+        })
+        .expect("recover unbound member");
+    authority
+        .apply_signal(MobMachineSignal::ObserveRuntimeDestroyed {
+            agent_runtime_id: runtime,
+            fence_token: FenceToken(1),
+        })
+        .expect("observe the recovered runtime ending");
+    let before = authority.state().clone();
+    let removal = authority
+        .apply(MobMachineInput::AuthorizeMobEventRouterMemberRemoval {
+            agent_identity: identity.clone(),
+        })
+        .expect("authorize removal of the unbound, nonlive member");
+    assert_eq!(authority.state(), &before);
+    assert!(matches!(
+        removal.effects(),
+        [MobMachineEffect::AuthorizeMobEventRouterMemberRemoval { agent_identity }]
+            if agent_identity == &identity
+    ));
+}
+
 /// TLC found that a duplicate delta on a discarded response enabled both
 /// InvalidOrDuplicate and Discarded. Check the entire finite classifier,
 /// including parity with the production mutator's existing first-arm priority.

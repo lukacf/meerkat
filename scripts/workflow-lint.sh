@@ -48,18 +48,25 @@
 # Should a policy ever allow the event for a workflow file, that file is
 # named the same way, with the policy.
 #
-# These checks read lines, not YAML, so each reads one spelling of what it
-# checks and reports every other spelling as a finding, never as a pass:
-# - a step's `uses` is `uses: <target>` on one line (`[unread-uses]`: flow
-#   style, the value on the next line, a quoted key). The lines of a block
-#   scalar, a script say, are text and hold no step;
+# These checks read lines, not YAML. Each reads one spelling of what it
+# checks, and reports what a workflow is otherwise written with there as a
+# finding, never as a pass:
 # - an event of `on:` is a plain name, as a key, a sequence item or the
 #   scalar, or a name inside a flow collection (`[unread-on]`: a YAML escape,
 #   an alias, an anchor, a tag, a merge key, a block scalar, or no top-level
-#   `on:` in that form at all);
+#   `on:` in that form in the file's first YAML document);
 # - a line of the configuration is a plain key or a plain list item
 #   (`[unread-config]`: a quoted or escaped key would spell `paths` past the
-#   check above).
+#   check above);
+# - a step's `uses` is `uses: <target>` on one line (`[unread-uses]`: flow
+#   style, the value on the next line, a quoted key). The lines of a block
+#   scalar, a script say, are text and hold no step.
+# A line reader does not close this for a file written to be misread. It
+# does not see a `uses` key spelled with a YAML escape, written as a complex
+# key (`? uses`) or behind an anchor, a tag or an alias, nor a value that
+# goes on over the next line: such a step is read as none, or with the first
+# line of its value. And it takes a line that only looks like the top-level
+# `on:`, inside a quoted scalar that runs over lines, for that key.
 #
 # What is not read: the steps inside a composite action (the linter checks an
 # action's metadata and inputs only); the `run:` scripts (the shellcheck and
@@ -310,9 +317,13 @@ report_events() {
     indent=$((${#line} - ${#text}))
     case "${state}" in
       before)
-        # The indentation of the document's top-level keys is that of its
-        # first one.
-        if [[ "${text}" == "---" || "${text}" == "--- "* || "${text}" == "%"* ]]; then continue; fi
+        # Only the first YAML document of the file is the workflow: a marker
+        # after its first line ends the search. The indentation of the
+        # document's top-level keys is that of its first one.
+        if [[ "${line}" == "---" || "${line}" == "--- "* || "${line}" == "..." || "${line}" == "%"* ]]; then
+          if ((top < 0)); then continue; fi
+          break
+        fi
         if ((top < 0)); then top="${indent}"; fi
         if ((indent != top)) || ! [[ "${text}" =~ ${key_pattern} ]]; then continue; fi
         keyed=true

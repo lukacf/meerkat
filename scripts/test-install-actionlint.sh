@@ -44,10 +44,11 @@
 #   the tree and in named files; the event's name anywhere else is no
 #   finding; the one workflow the lint names as its known exception is a
 #   note, and a finding once it no longer names the event;
-# - exits 1 on what its own line readers do not read: a `uses` that is not
-#   `uses: <target>` on one line, an `on:` whose events are not plain names,
-#   a configuration line that is not a plain key or item. A line of a
-#   script is no step;
+# - exits 1 on what its own line readers do not read: a `uses` in flow style,
+#   with its value on the next line or with a quoted key, an `on:` whose
+#   events are not plain names or that is not in the file's first YAML
+#   document, a configuration line that is not a plain key or item. A line
+#   of a script is no step;
 # - gives every file that takes the tooling checkout to the linter on stdin,
 #   and takes only the linter's exit 1 for findings.
 #
@@ -893,10 +894,10 @@ run_lint lint-ignore-files ignore "$STANDINS/pinned" -- .github/workflows/build.
 check "lint-ignore-files: named files are held to the same configuration" exit_is 1
 
 # The lint's own checks read lines, so they read one spelling of each thing
-# and report every other spelling as one they do not read: a step whose
-# `uses:` is in flow style, has its value on the next line or a quoted key
-# is a finding, not a step the checks pass over. A line of a script that
-# looks like a step is no step.
+# and report the others a workflow is written with as ones they do not read:
+# a step whose `uses:` is in flow style, has its value on the next line or a
+# quoted key is a finding, not a step the checks pass over. A line of a
+# script that looks like a step is no step.
 unread_uses="this \`uses\` is not written as \`uses: <target>\` on one line, the only form this check reads [unread-uses]"
 make_repo unread-uses
 cat > "$TEST_ROOT/repo-unread-uses/.github/workflows/forms.yml" <<'EOF'

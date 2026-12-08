@@ -871,10 +871,15 @@ its one exception, prints it as a note, and fails once that workflow no
 longer names the event.
 
 The target's own checks read lines, not YAML. Each reads one spelling of
-what it checks and fails every other, so that nothing passes unread: a
-step's `uses` is `uses: <target>` on one line (not flow style, not with the
-value on the next line); an event of `on:` is a plain name; a line of
-`.github/actionlint.yaml` is a plain key or a plain list item.
+what it checks and fails the others a workflow is written with, so that a
+habit of writing does not pass unread: a step's `uses` is `uses: <target>`
+on one line (not flow style, not with the value on the next line, not with a
+quoted key); an event of `on:` is a plain name, in the file's first YAML
+document; a line of `.github/actionlint.yaml` is a plain key or a plain list
+item. A file written to be misread is not caught: a `uses` key spelled with a
+YAML escape, as a complex key or behind an anchor, a tag or an alias, a
+`uses` value that goes on over the next line, and a line inside a quoted
+scalar that only looks like the top-level `on:`.
 
 When the lint fails on a pull request, the step "Workflow files pass the
 linter" of the `Format` job fails, and with it `Builder check`. The step's

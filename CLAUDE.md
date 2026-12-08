@@ -858,8 +858,11 @@ release's product does not depend on (`require_ci_green`):
   named exception). That configuration may hold no ignore: the lint fails
   on a `paths` or `ignore` entry in it, and a finding is settled in the
   workflow file. The lint's own checks read lines, so each reads one
-  spelling and fails any other: a step's `uses: <target>` on one line, an
-  event as a plain name, a configuration line as a plain key or item. The
+  spelling and fails the others a workflow is written with: a step's
+  `uses: <target>` on one line (not flow style, not with the value on the
+  next line), an event as a plain name, a configuration line as a plain key
+  or item. A file written to be misread is not caught (a `uses` key spelled
+  with a YAML escape, say; the script's header names the forms). The
   same command must first fail on each fixture defect
   under `scripts/tests/fixtures/workflow-lint`. It does not read the steps
   inside a composite action, the `run:` scripts, the inputs of another

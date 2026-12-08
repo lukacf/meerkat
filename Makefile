@@ -657,11 +657,13 @@ deprecated-backend-gate:
 # The lint's own checks fail what the linter passes over: a `uses:` of a
 # local path that is no action or workflow of the tree, a local action no
 # workflow uses, an ignore in the lint's configuration, a workflow started
-# by `pull_request_target`, and any spelling of a step's `uses`, of an
-# event or of a configuration line that those checks do not read. Not
-# read: the steps inside a composite action,
-# the `run:` scripts, the inputs of another repository's action, and
-# whether a `secrets.` name exists.
+# by `pull_request_target`, and the other spellings a workflow is written
+# with where those checks read one (a step in flow style, a `uses` value on
+# the next line, an event that is no plain name, a configuration line that
+# is no plain key or item). Not read: the steps inside a composite action,
+# the `run:` scripts, the inputs of another repository's action, whether a
+# `secrets.` name exists, and a file written to be misread (the script's
+# header names the forms).
 # The target is a step of the required `Builder check` and of ci.yml's
 # Format + governance job.
 # The fixture test runs first: the same command must still fail on each

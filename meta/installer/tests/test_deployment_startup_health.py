@@ -81,7 +81,7 @@ async def fixture(tmp_path, monkeypatch):
     monkeypatch.setattr(module, "console_health_headers", lambda destination: {"Authorization": "Bearer " + TOKEN})
     consoles, servers, supervisors = [], [], []
 
-    async def create(responses, *, blocked=False, child_lifetime=60, readiness_extra=None, console_delay=0):
+    async def create(responses, *, blocked=False, child_release=False, readiness_extra=None, console_delay=0):
         console = ConsoleFixture(responses, blocked=blocked, delay=console_delay)
         server = await asyncio.start_server(console.handle, "127.0.0.1", 0)
         consoles.append(console)
@@ -103,13 +103,16 @@ async def fixture(tmp_path, monkeypatch):
         settings = destination / ".env"
         settings.write_text(settings.read_text().replace("MOBKIT_PORT=18088", "MOBKIT_PORT=" + str(port)))
         bootstrap = {"complete": True, "ready": True, "counts": {"broken": 0}, "identities": {"lead:main": {}}}
+        # With child_release the child lives until the row creates this file.
+        release = destination / "release-child"
         (destination / "app.py").write_text(
             "import json,os,time\n"
             f"payload={{'pid':os.getpid(),'bootstrap':{bootstrap!r},'console_url':'http://127.0.0.1:{port}/console',"
             f"**{dict(readiness_extra or {})!r}}}\n"
             "fd=int(os.environ['MOBKIT_LAUNCH_READY_FD'])\n"
             "os.write(fd,(json.dumps(payload)+'\\n').encode())\nos.close(fd)\n"
-            f"time.sleep({child_lifetime!r})\n")
+            + (f"while not os.path.exists({str(release)!r}):\n time.sleep(.01)\n" if child_release
+               else "time.sleep(60)\n"))
         supervisor = Supervisor(directory)
         supervisors.append(supervisor)
         return supervisor, definition, console
@@ -662,9 +665,18 @@ async def test_stop_interrupts_inflight_probe_without_waiting_for_deadline(fixtu
 
 
 async def test_child_exit_interrupts_inflight_probe_without_readiness(fixture):
-    supervisor, definition, console = await fixture([(200, {"identities": [{"identity": "lead:main"}]})], blocked=True, child_lifetime=0.15)
-    with pytest.raises(RuntimeError, match="child_exited"):
-        await asyncio.wait_for(supervisor.start(definition, on_ready=lambda: pytest.fail("must not publish ready")), 3)
+    supervisor, definition, console = await fixture([(200, {"identities": [{"identity": "lead:main"}]})], blocked=True,
+        child_release=True)
+    task = asyncio.create_task(supervisor.start(definition, on_ready=lambda: pytest.fail("must not publish ready")))
+    try:
+        await asyncio.wait_for(console.admitted.wait(), 30)
+        # The child exits only now, while the Console holds its probe.
+        (supervisor.destination / "release-child").touch()
+        with pytest.raises(RuntimeError, match="child_exited"):
+            await asyncio.wait_for(task, 3)
+    finally:
+        supervisor.stop.set()
+        await asyncio.gather(task, return_exceptions=True)
     receipt = assert_unready(supervisor)
     assert len(console.requests) == 1 and receipt["startup_console_health"]["category"] == "child_exited"
 

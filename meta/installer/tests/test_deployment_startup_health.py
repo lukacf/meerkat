@@ -18,9 +18,11 @@ TOKEN = "private-health-fixture-token"
 
 
 class ConsoleFixture:
-    def __init__(self, responses, *, blocked=False):
+    def __init__(self, responses, *, blocked=False, delay=0):
         self.responses = responses
         self.blocked = blocked
+        # Seconds between a request's arrival and its answer: a slow host.
+        self.delay = delay
         self.requests = []
         self.admitted = asyncio.Event()
         self.release = asyncio.Event()
@@ -35,6 +37,8 @@ class ConsoleFixture:
             self.admitted.set()
             if self.blocked:
                 await self.release.wait()
+            if self.delay:
+                await asyncio.sleep(self.delay)
             response = self.responses[min(len(self.requests) - 1, len(self.responses) - 1)]
             status, payload = response
             if b"Authorization: Bearer " + TOKEN.encode() not in request:
@@ -73,8 +77,8 @@ async def fixture(tmp_path, monkeypatch):
     monkeypatch.setattr(module, "console_health_headers", lambda destination: {"Authorization": "Bearer " + TOKEN})
     consoles, servers, supervisors = [], [], []
 
-    async def create(responses, *, blocked=False, child_lifetime=60, readiness_extra=None):
-        console = ConsoleFixture(responses, blocked=blocked)
+    async def create(responses, *, blocked=False, child_lifetime=60, readiness_extra=None, console_delay=0):
+        console = ConsoleFixture(responses, blocked=blocked, delay=console_delay)
         server = await asyncio.start_server(console.handle, "127.0.0.1", 0)
         consoles.append(console)
         servers.append(server)
@@ -435,6 +439,25 @@ async def test_delayed_authenticated_console_and_complete_identities_gate_ready(
     assert receipt["health"] == "ready"
     assert all(request.startswith(b"GET /console/identities ") for request in console.requests)
     assert TOKEN not in json.dumps(receipt) and "response content" not in json.dumps(receipt)
+    assert supervisor.child is None
+
+
+async def test_a_console_that_answers_late_still_gates_ready(fixture):
+    # A loaded host answers correctly, only late: here 0.3 seconds after the
+    # probe arrives. The start is healthy and waits for that answer.
+    supervisor, definition, console = await fixture([(200, {"identities": [{"identity": "lead:main"}]})],
+        console_delay=0.3)
+    published = []
+
+    def ready():
+        published.append(True)
+        supervisor.stop.set()
+
+    await asyncio.wait_for(supervisor.start(definition, on_ready=ready), 5)
+    receipt = read_receipt(supervisor.directory)
+    assert published == [True] and receipt["health"] == "ready"
+    assert receipt["startup_console_health"]["status"] == "pass"
+    assert receipt["startup_console_health"]["attempts"] == 1 and len(console.requests) == 1
     assert supervisor.child is None
 
 

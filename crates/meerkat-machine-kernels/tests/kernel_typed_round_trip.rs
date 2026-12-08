@@ -101,9 +101,9 @@ fn mob_submit_rejection_has_one_arm_and_preserves_refusal_priority() {
     let mut ambiguities = Vec::new();
     let mut checked = 0;
     for externally_addressable in [false, true] {
-        // A fresh peer-only member, one with a recovered session, and a
-        // retiring peer-only member are all reachable without fabricated state.
-        for (bound, retiring) in [(false, false), (true, false), (false, true)] {
+        // Peer-only and session-bound members, both live and retiring, are
+        // reachable through ordinary recovery and retirement signals.
+        for (bound, retiring) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut authority = MobMachineAuthority::new();
             let mut state = kernel.initial_state().expect("initial Mob state");
             let mut advance = |name: &str, fields, actual_signal| {
@@ -193,13 +193,20 @@ fn mob_submit_rejection_has_one_arm_and_preserves_refusal_priority() {
                             named_string("AgentRuntimeId", "runtime"),
                         ),
                         (field("fence_token"), named_u64("FenceToken", 1)),
-                        (field("session_id"), KernelValue::None),
+                        (
+                            field("session_id"),
+                            if bound {
+                                option_some(named_string("SessionId", "current"))
+                            } else {
+                                KernelValue::None
+                            },
+                        ),
                     ]),
                     MobMachineSignal::RetireMember {
                         agent_identity: AgentIdentity::from("member"),
                         agent_runtime_id: AgentRuntimeId::from("runtime"),
                         fence_token: FenceToken(1),
-                        session_id: None,
+                        session_id: bound.then(|| SessionId::from("current")),
                     },
                 );
             }
@@ -307,7 +314,7 @@ fn mob_submit_rejection_has_one_arm_and_preserves_refusal_priority() {
             }
         }
     }
-    assert_eq!(checked, 108);
+    assert_eq!(checked, 144);
     assert!(
         ambiguities.is_empty(),
         "refusal guards overlap:\n{}",

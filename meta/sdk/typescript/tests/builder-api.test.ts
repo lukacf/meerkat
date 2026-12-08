@@ -222,6 +222,16 @@ describe("MetaBuilder.agentMemory()", () => {
         }),
       /promotionGate got unsupported option\(s\): approvalRecipient/,
     );
+
+    // A gate that is no object is sent as given: the gateway refuses it at
+    // init, as it refuses every value of the option it cannot honour.
+    for (const gate of [null, ["archivist"], "archivist", 30]) {
+      const builder = Meta.builder();
+      builder.agentMemory({ steward: { promotionGate: gate as never } });
+      assert.deepEqual(builder._config.agentMemoryConfig, {
+        steward: { promotion_gate: gate },
+      });
+    }
   });
 
   it("serializes operatorScope to the gateway wire key", () => {

@@ -34151,6 +34151,58 @@ mod steward_promotion_gate_tests {
         fn memory_rows(&self) -> EveryRow {
             every_row_of(&self.store.path_for_realm(REALM))
         }
+
+        /// How the launch's memory store holds the proposal `proposal_id`:
+        /// its status.
+        fn proposal_status(&self, proposal_id: &str) -> String {
+            rusqlite::Connection::open(self.store.path_for_realm(REALM))
+                .expect("the realm's memory database")
+                .query_row(
+                    "SELECT status FROM proposals WHERE proposal_id = ?1",
+                    rusqlite::params![proposal_id],
+                    |row| row.get(0),
+                )
+                .unwrap_or_else(|error| panic!("the proposal {proposal_id}: {error}"))
+        }
+
+        /// Make the promotion that waits on `pending_id` as old as one the
+        /// store's own expiry reaches: it was asked `age` ago.
+        fn asked_long_ago(&self, pending_id: &str, age: Duration) {
+            let database = rusqlite::Connection::open(self.store.path_for_realm(REALM))
+                .expect("the realm's memory database");
+            database
+                .busy_timeout(Duration::from_secs(10))
+                .expect("a wait for the store's own writes");
+            let aged = database
+                .execute(
+                    "UPDATE pending_promotions SET created_at_ms = created_at_ms - ?1 \
+                     WHERE pending_id = ?2 AND status = 'pending'",
+                    rusqlite::params![
+                        i64::try_from(age.as_millis()).expect("an age in milliseconds"),
+                        pending_id
+                    ],
+                )
+                .expect("the promotion's age is written");
+            assert_eq!(aged, 1, "a promotion waits on {pending_id}");
+        }
+
+        /// Wait until the stored gating state holds the request
+        /// `pending_id` as pending: the launch's writer has written it.
+        async fn gate_is_stored(&self, pending_id: &str) {
+            crate::test_wait::poll_until(
+                "the gating state that holds the gate is stored",
+                crate::test_wait::STRUCTURAL_BACKSTOP,
+                async || {
+                    self.state
+                        .gating_state()
+                        .await
+                        .pending
+                        .iter()
+                        .any(|request| request.pending_id == pending_id)
+                },
+            )
+            .await;
+        }
     }
 
     /// A launch that says nothing of its promotion gates raises one as every
@@ -35424,6 +35476,249 @@ mod steward_promotion_gate_tests {
             vec![TITLE.to_string()],
             "nothing is published twice"
         );
+        let _ = launch.shut_down().await;
+    }
+
+    /// A promotion whose batch was published is published, whatever becomes
+    /// of its gate afterwards. A gateway of an earlier release that ended
+    /// between the commit of a batch and the settlement that followed left
+    /// a published record behind a promotion that still waits: the batch is
+    /// committed by hand here. Where the gate of such a promotion then ends
+    /// with no approval (it runs into its deadline, it is rejected, the
+    /// gating owner no longer knows it, or the store's own seven-day expiry
+    /// comes), the promotion is settled committed, at a start and where the
+    /// steward hears of the end. The record stays in the mob's shared
+    /// memory once, and its note stays tombstoned.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_published_promotion_is_settled_committed_whatever_end_its_gate_has() {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum End {
+            /// The gate's deadline passes while the gateway is down.
+            TimedOutWhileDown,
+            /// The gate is rejected and no steward hears of it.
+            RejectedUnheard,
+            /// The gating owner comes back holding nothing of the gate.
+            NotKnown,
+            /// The gate is rejected and the steward hears of it.
+            RejectedHeard,
+            /// The promotion outlives the store's own expiry, and a dream
+            /// applies it.
+            ExpiredByADream,
+        }
+        for end in [
+            End::TimedOutWhileDown,
+            End::RejectedUnheard,
+            End::NotKnown,
+            End::RejectedHeard,
+            End::ExpiredByADream,
+        ] {
+            let heard = matches!(end, End::RejectedHeard | End::ExpiredByADream);
+            let launch = Launch::start(
+                State::new(),
+                json!({}),
+                if heard {
+                    Steward::Listening
+                } else {
+                    Steward::NotListening
+                },
+            )
+            .await;
+            let (note, gate) = launch.raise(TITLE, BODY).await;
+            let pending_id = id_of(&gate);
+            launch.commit_staged_batch_of(&pending_id).await;
+            assert_eq!(launch.promotion(&pending_id), "pending", "{end:?}");
+            assert_eq!(
+                launch.shared_titles().await,
+                vec![TITLE.to_string()],
+                "{end:?}"
+            );
+
+            let launch = match end {
+                End::TimedOutWhileDown => {
+                    let state = launch.shut_down().await;
+                    let mut stored = state.gating_state().await;
+                    for request in &mut stored.pending {
+                        request.deadline_at_ms = request.created_at_ms;
+                    }
+                    state.store_gating_state(Some(&stored)).await;
+                    Launch::start(state, json!({}), Steward::Listening).await
+                }
+                End::RejectedUnheard => {
+                    let rejected = launch.decide(&pending_id, OTHER, "reject").await;
+                    assert!(rejected["error"].is_null(), "{rejected}");
+                    assert_eq!(launch.promotion(&pending_id), "pending");
+                    launch.restart().await
+                }
+                End::NotKnown => {
+                    let state = launch.shut_down().await;
+                    state.store_gating_state(None).await;
+                    Launch::start(state, json!({}), Steward::Listening).await
+                }
+                End::RejectedHeard => {
+                    let rejected = launch.decide(&pending_id, OTHER, "reject").await;
+                    assert!(rejected["error"].is_null(), "{rejected}");
+                    launch
+                }
+                End::ExpiredByADream => {
+                    launch.asked_long_ago(&pending_id, Duration::from_secs(8 * 24 * 60 * 60));
+                    let _ = launch.dream().await;
+                    launch
+                }
+            };
+            if heard {
+                launch.settled(&pending_id, "committed").await;
+            } else {
+                assert_eq!(launch.settled_at_start, 1, "{end:?}");
+            }
+            assert_eq!(
+                launch.promotion(&pending_id),
+                "committed",
+                "a published promotion is settled as published: {end:?}"
+            );
+            assert_eq!(
+                launch.shared_titles().await,
+                vec![TITLE.to_string()],
+                "the record is in the mob's shared memory once: {end:?}"
+            );
+            assert_eq!(
+                launch.record(&note).await.status,
+                RecordStatus::Tombstoned,
+                "{end:?}"
+            );
+            let _ = launch.shut_down().await;
+        }
+    }
+
+    /// The same for a promotion made from a proposal. A rejection of the
+    /// gate rejects the proposal of a promotion that was not published; the
+    /// proposal of one that was published is accepted, as its batch
+    /// published it, and a later dream that is asked the proposal's
+    /// promotion again raises no gate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_proposal_of_a_published_promotion_is_accepted_where_its_gate_is_rejected() {
+        let launch = Launch::start(State::new(), json!({}), Steward::NotListening).await;
+        let proposal = launch.propose(TITLE, BODY).await;
+        launch.model.promote_proposal(&proposal);
+        let run = launch.dream().await;
+        assert_eq!(run.verdicts.proposals_gated, 1, "{:?}", run.skips);
+        let pending_id = id_of(&launch.gate_of(&proposal).await);
+        launch.commit_staged_batch_of(&pending_id).await;
+        let rejected = launch.decide(&pending_id, OTHER, "reject").await;
+        assert!(rejected["error"].is_null(), "{rejected}");
+        assert_eq!(launch.promotion(&pending_id), "pending");
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+
+        let launch = launch.restart().await;
+        assert_eq!(
+            launch.promotion(&pending_id),
+            "committed",
+            "a published promotion is settled as published"
+        );
+        assert_eq!(launch.settled_at_start, 1);
+        assert_eq!(
+            launch.proposal_status(&proposal),
+            "accepted",
+            "the proposal was published, not rejected"
+        );
+
+        launch.model.promote_proposal(&proposal);
+        let run = launch.dream().await;
+        assert_eq!(run.verdicts.proposals_gated, 0, "{:?}", run.skips);
+        assert!(launch.pending().await.is_empty(), "no second gate");
+        assert_eq!(
+            launch.shared_titles().await,
+            vec![TITLE.to_string()],
+            "nothing is published twice"
+        );
+        let _ = launch.shut_down().await;
+    }
+
+    /// The record of an approval is stored before the approval is applied.
+    /// The gating state, which holds the row of the approval, is written by
+    /// a task of its own. While no write of that state can go on, an
+    /// approval that was decided publishes nothing: the stored state still
+    /// holds the gate as pending, and the promotion waits with its staged
+    /// batch. Once the write goes on, the stored state holds the approval
+    /// and the promotion is committed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_approval_is_applied_only_once_the_stored_gating_state_holds_it() {
+        let launch = Launch::first().await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        launch.gate_is_stored(&pending_id).await;
+        let writer = launch
+            .runtime
+            .gating_state_writer_for_test()
+            .await
+            .expect("the launch keeps its gating state across restarts");
+        let held = writer.hold_writes_for_test().await;
+        let decided = launch.decide(&pending_id, OTHER, "approve").await;
+        assert!(decided["error"].is_null(), "{decided}");
+        tokio::time::sleep(A_MOMENT).await;
+        launch.nothing_applied(&pending_id, &note).await;
+        assert!(
+            launch
+                .state
+                .gating_state()
+                .await
+                .pending
+                .iter()
+                .any(|request| request.pending_id == pending_id),
+            "the stored gating state does not hold the approval yet"
+        );
+
+        drop(held);
+        launch.settled(&pending_id, "committed").await;
+        let stored = launch.state.gating_state().await;
+        stored_row(&stored, "approval_decided", &pending_id);
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+        let _ = launch.shut_down().await;
+    }
+
+    /// A gateway that ends between an approval and the write of the gating
+    /// state that records it has published nothing. The launch is left
+    /// behind with its writes held, as a process that ended there leaves
+    /// its work, and the next start reads the gating state that was stored:
+    /// the gate still waits, the promotion waits with its staged batch, and
+    /// the mob's shared memory holds nothing. The gate is decided again and
+    /// the promotion is committed, once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_gateway_that_ends_before_an_approval_is_stored_has_published_nothing() {
+        let launch = Launch::with_gate(json!({ "approval_timeout_ms": HALF_AN_HOUR_MS })).await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        launch.gate_is_stored(&pending_id).await;
+        // The writer and the launch are never released: what waits on the
+        // held writes waits for good, as the work of a process that ended.
+        let writer: &'static Arc<crate::gating_persistence::GatingStatePersistence> =
+            Box::leak(Box::new(
+                launch
+                    .runtime
+                    .gating_state_writer_for_test()
+                    .await
+                    .expect("the launch keeps its gating state across restarts"),
+            ));
+        let held = writer.hold_writes_for_test().await;
+        let decided = launch.decide(&pending_id, OTHER, "approve").await;
+        assert!(decided["error"].is_null(), "{decided}");
+        tokio::time::sleep(A_MOMENT).await;
+        std::mem::forget(held);
+        let Launch { runtime, state, .. } = launch;
+        std::mem::forget(runtime);
+
+        let launch = Launch::start(state, json!({}), Steward::Listening).await;
+        assert_eq!(launch.settled_at_start, 0, "the gate still waits");
+        assert_eq!(
+            launch.pending().await,
+            vec![gate],
+            "the gate is restored as it was stored"
+        );
+        launch.nothing_applied(&pending_id, &note).await;
+
+        let decided = launch.decide(&pending_id, OTHER, "approve").await;
+        assert!(decided["error"].is_null(), "{decided}");
+        launch.settled(&pending_id, "committed").await;
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
         let _ = launch.shut_down().await;
     }
 

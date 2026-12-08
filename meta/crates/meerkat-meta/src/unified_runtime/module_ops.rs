@@ -287,6 +287,20 @@ impl UnifiedRuntime {
         *slot = Some(super::GatingPersistence { persistence, task });
     }
 
+    /// Test seam: the writer of this runtime's gating state, where the
+    /// runtime keeps that state across restarts. A row holds its writes
+    /// ([`crate::gating_persistence::GatingStatePersistence::hold_writes_for_test`]).
+    #[cfg(test)]
+    pub(crate) async fn gating_state_writer_for_test(
+        &self,
+    ) -> Option<std::sync::Arc<crate::gating_persistence::GatingStatePersistence>> {
+        self.gating_persistence
+            .lock()
+            .await
+            .as_ref()
+            .map(|kept| std::sync::Arc::clone(&kept.persistence))
+    }
+
     /// Stop writing the gating owner's state after every change, and write
     /// its last state once.
     pub(super) async fn stop_gating_persistence(&self) {

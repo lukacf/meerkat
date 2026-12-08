@@ -895,6 +895,15 @@ class TestBuilderChain:
                 steward={"promotion_gate": {"approval_recipient": "archivist"}}
             )
 
+        # A gate that is no mapping is sent as given: the gateway refuses it
+        # at init, as it refuses every value of the option it cannot honour.
+        for gate in (None, ["archivist"], "archivist", 30):
+            b = Meta.builder().agent_memory(steward={"promotion_gate": gate})
+            params = MetaRuntime(b._config)._build_init_params()
+            assert params["runtime_options"]["agent_memory"] == {
+                "steward": {"promotion_gate": gate},
+            }
+
     def test_agent_memory_operator_scope_serializes_to_gateway_wire_key(self):
         b = Meta.builder().agent_memory(store="sqlite", operator_scope="provisional")
         params = MetaRuntime(b._config)._build_init_params()

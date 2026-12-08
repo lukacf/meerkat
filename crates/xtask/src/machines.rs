@@ -37,6 +37,7 @@ use syn::visit::Visit;
 mod detached_delivery;
 mod exclusivity_groups;
 mod live_context_deferral;
+mod recovery_cancellation;
 
 #[derive(Debug, Clone, Args)]
 pub struct SelectionArgs {
@@ -621,6 +622,33 @@ fn run_tlc_lane(
                 }
                 capture.result = capture.result.and_then(|mut coverage| {
                     let witness_coverage = witness.result?.context("context-deferral coverage")?;
+                    merge_tlc_coverage(
+                        coverage.get_or_insert_with(TlcCoverageSummary::default),
+                        Some(&witness_coverage),
+                    );
+                    Ok(coverage)
+                });
+            }
+            if exclusivity
+                && matches!(profile, VerifyProfile::Ci)
+                && machine.schema.machine.as_str() == "MeerkatMachine"
+                && capture.result.is_ok()
+            {
+                let witness = recovery_cancellation::run(
+                    &machine_dir(root, &machine.slug),
+                    &machine.schema,
+                    job_budget,
+                );
+                // Keep the original payload-domain census separate from the
+                // explicit-payload witness. Only successful action hits join.
+                for line in witness.output.lines() {
+                    capture.output.push_str("[Recovery cancellation witness] ");
+                    capture.output.push_str(line);
+                    capture.output.push('\n');
+                }
+                capture.result = capture.result.and_then(|mut coverage| {
+                    let witness_coverage =
+                        witness.result?.context("recovery-cancellation coverage")?;
                     merge_tlc_coverage(
                         coverage.get_or_insert_with(TlcCoverageSummary::default),
                         Some(&witness_coverage),

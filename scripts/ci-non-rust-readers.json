@@ -2809,13 +2809,16 @@
         "tests": [
           "live_context_deferral_profile_preserves_model_and_invariants",
           "live_context_deferral_tlc_detects_missing_conversation_start",
-          "live_context_deferral_tlc_requires_every_phase"
+          "live_context_deferral_tlc_requires_every_phase",
+          "recovery_cancellation_profile_preserves_model_and_requires_scenario_successors",
+          "recovery_cancellation_tlc_controls"
         ],
         "features": [
           "machine-authority"
         ],
         "sources": [
-          "crates/xtask/src/machines/live_context_deferral.rs"
+          "crates/xtask/src/machines/live_context_deferral.rs",
+          "crates/xtask/src/machines/recovery_cancellation.rs"
         ]
       }
     ],
@@ -2840,13 +2843,16 @@
         "tests": [
           "live_context_deferral_profile_preserves_model_and_invariants",
           "live_context_deferral_tlc_detects_missing_conversation_start",
-          "live_context_deferral_tlc_requires_every_phase"
+          "live_context_deferral_tlc_requires_every_phase",
+          "recovery_cancellation_profile_preserves_model_and_requires_scenario_successors",
+          "recovery_cancellation_tlc_controls"
         ],
         "features": [
           "machine-authority"
         ],
         "sources": [
-          "crates/xtask/src/machines/live_context_deferral.rs"
+          "crates/xtask/src/machines/live_context_deferral.rs",
+          "crates/xtask/src/machines/recovery_cancellation.rs"
         ]
       }
     ],
@@ -2858,13 +2864,16 @@
         "tests": [
           "live_context_deferral_profile_preserves_model_and_invariants",
           "live_context_deferral_tlc_detects_missing_conversation_start",
-          "live_context_deferral_tlc_requires_every_phase"
+          "live_context_deferral_tlc_requires_every_phase",
+          "recovery_cancellation_profile_preserves_model_and_requires_scenario_successors",
+          "recovery_cancellation_tlc_controls"
         ],
         "features": [
           "machine-authority"
         ],
         "sources": [
-          "crates/xtask/src/machines/live_context_deferral.rs"
+          "crates/xtask/src/machines/live_context_deferral.rs",
+          "crates/xtask/src/machines/recovery_cancellation.rs"
         ]
       }
     ],
@@ -2888,10 +2897,13 @@
           "live_context_deferral_profile_preserves_model_and_invariants",
           "live_context_deferral_tlc_detects_missing_conversation_start",
           "live_context_deferral_tlc_requires_every_phase",
-          "output_paths_land_under_canonical_specs_dirs"
+          "output_paths_land_under_canonical_specs_dirs",
+          "recovery_cancellation_profile_preserves_model_and_requires_scenario_successors",
+          "recovery_cancellation_tlc_controls"
         ],
         "sources": [
           "crates/xtask/src/machines/live_context_deferral.rs",
+          "crates/xtask/src/machines/recovery_cancellation.rs",
           "crates/xtask/src/machines_tests.rs"
         ],
         "features": [

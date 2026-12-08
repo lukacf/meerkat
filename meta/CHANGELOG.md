@@ -91,6 +91,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   archived agents (and with it the unarchive), nor the read and the
   withdrawal of a change that waits for a decision.
 
+- **A scheduled fire addressed to a member by name is read against the
+  member that holds the name now.** A launch reads such a fire against its
+  record of who held each member name and when, which follows the mob's
+  journal. Where that record has not yet read the journal up to the member
+  that holds the name now, it reads those rows first, and the fire is then
+  delivered or ended as before, instead of being decided from the earlier
+  state. Where the journal cannot be read at that moment, or holds more
+  rows than one read takes (2,048), or the mob does not answer within five
+  seconds, the fire is kept and asked again, as where the record has not
+  read the journal at all; a Console caller's scheduled send that comes due
+  then is not sent for that occurrence. On a long journal a member seated
+  long ago and seated again just now can be thousands of rows from the row
+  the read starts at, so more than one ask is usual there; where the
+  launch's own reader of the journal stays behind for the whole misfire
+  window and more than about 12,000 rows are to be read, the fire ends as
+  misfired, with a warning, and the read goes on at the schedule's next
+  fire. The follower of a private member's end leaves a schedule created
+  after the retirement began as it is while the record has not read up to
+  the member that holds the name, and its fire is read anew.
+
 - Agent memory: a contextual recall reads words with letters outside
   ASCII as whole words, which changes the records it selects for such
   text. Until now every character outside ASCII ended a word. A query made

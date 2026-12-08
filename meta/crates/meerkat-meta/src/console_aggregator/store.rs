@@ -3217,6 +3217,10 @@ fn current_time_ms() -> u64 {
 
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
+mod page_read_worker_tests;
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::expect_used)]
 mod tests {
     use serde_json::json;

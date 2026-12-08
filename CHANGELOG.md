@@ -37,6 +37,33 @@ them.
 
 ### Fixed
 
+- A `delegate` whose helper finished its turn no longer loses the result
+  when the helper's retirement is slow. The call waits for that retirement
+  only as long as its own wait allows (its wait, plus the time it gives a
+  helper's end). A retirement that had not returned by then made the call
+  answer `delegate_helper_ended` with `helper: end_pending` and no result:
+  the finished turn was only logged, and a session whose first `delegate`
+  ended that way got no manage scope over its implicit mob. Such a call now
+  returns the helper's result. The result carries `helper: "end_pending"`
+  and a `system_notice` that says how to look at the helper
+  (`mob_check_member` answers `member_retired` once it is gone;
+  `mob_retire_member` retires it if it stays), it brings the manage scope as
+  every result does, so a session's first `delegate` gets it in this case
+  too, and the retirement goes on without the call. The caller gets no later
+  notice of the helper's end: the helper only stops being named in its peers
+  listing. A deployment that configures nothing sees a difference only where
+  a finished result was thrown away: a call whose helper's retirement
+  returns while it waits answers the result it always answered, with no
+  `helper` field, and a call whose wait ends before the helper's turn has
+  completed answers as before. A call whose helper's turn failed still
+  answers once the helper's retirement has returned. For Rust callers,
+  `DelegationExecutionService::execute_within` returns the completed outcome
+  in that case too, and the new
+  `DelegationExecutionOutcome::helper_retirement()` says what became of the
+  helper (`DelegationHelperRetirement::Retired`, `Failed` or `Pending`; the
+  serialized outcome gains `retirement_pending: true` in the `Pending` case
+  only).
+
 - Replaying the same `RecoverRosterMemberRetiring` signal now leaves the
   complete member state and topology epoch unchanged. The first recovery
   still marks the member retiring and advances the epoch once. This corrects

@@ -189,6 +189,16 @@ async fn a_completed_turn_is_answered_when_its_helpers_retirement_outlasts_the_c
         None,
         "a retirement that has not ended has not failed"
     );
+    assert_eq!(
+        outcome.helper_retirement(),
+        DelegationHelperRetirement::Pending,
+        "the answer says that the helper's retirement was still under way"
+    );
+    assert_eq!(
+        outcome_keys(&outcome),
+        ["retirement_pending", "spawn", "turn", "wired"],
+        "the serialized outcome says so too, and only then"
+    );
     assert!(
         is_member(&handle, &helper).await,
         "the helper's retirement is still held when the call is answered"
@@ -221,6 +231,10 @@ async fn a_completed_turn_whose_helper_is_retired_in_time_is_answered_as_before(
 
     assert_eq!(outcome.turn().result().result().text(), TASK);
     assert_eq!(outcome.retirement_error(), None);
+    assert_eq!(
+        outcome.helper_retirement(),
+        DelegationHelperRetirement::Retired
+    );
     assert!(
         !is_member(&handle, &helper).await,
         "the helper is retired when the call answers"
@@ -262,6 +276,10 @@ async fn a_completed_turn_whose_helpers_retirement_failed_in_time_carries_the_de
     assert!(
         outcome.retirement_error().is_some(),
         "a retirement that did not complete is the answer's debt"
+    );
+    assert_eq!(
+        outcome.helper_retirement(),
+        DelegationHelperRetirement::Failed
     );
     assert_eq!(
         outcome_keys(&outcome),

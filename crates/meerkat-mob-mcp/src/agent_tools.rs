@@ -2343,7 +2343,7 @@ impl AgentMobToolSurface {
         // the helper this call seated.
         let bounds =
             meerkat_mob::DelegationRunBounds::new(wait.remaining(entered), wait.end_within)
-                .for_caller(caller);
+                .for_caller(caller.clone());
         let execution = match DelegationExecutionService::new(handle.clone())
             .execute_within(request, bounds)
             .await
@@ -2371,16 +2371,66 @@ impl AgentMobToolSurface {
         result["retirement_error"] = json!(execution.retirement_error());
         wait.describe(&mut result);
 
+        let mut notices = Vec::new();
         if first_delegate {
-            let notice = "Implicit delegation mob created. The exact helper result was captured \
-                          before retirement; the implicit mob persists across turns.";
-            result["system_notice"] = json!(notice);
+            notices.push(
+                "Implicit delegation mob created. The exact helper result was captured before \
+                 retirement; the implicit mob persists across turns."
+                    .to_string(),
+            );
+        }
+        // The helper's turn completed, and its retirement had not ended when
+        // the call had to answer. The result is the helper's all the same;
+        // it says that the helper's end is still under way, and what the
+        // caller can do about the helper. No other result says anything of
+        // the helper's end.
+        if execution.helper_retirement() == meerkat_mob::DelegationHelperRetirement::Pending {
+            result["helper"] = json!(meerkat_mob::DelegationHelperEnd::EndPending.as_str());
+            let shown = handle
+                .members_hidden_from(caller.as_ref(), std::slice::from_ref(identity))
+                .await
+                .is_empty();
+            notices.push(Self::delegate_result_end_pending_notice(
+                mob_id, identity, shown,
+            ));
+        }
+        if !notices.is_empty() {
+            result["system_notice"] = json!(notices.join(" "));
         }
 
         self.record_successful_operator_action(&handle, call.name)
             .await;
 
         Self::encode_result_with_effects(call, result, session_effects)
+    }
+
+    /// What a `delegate` result says about a helper whose retirement had not
+    /// ended when the call had to answer (`helper` is `end_pending`): the
+    /// retirement goes on without the call, and how the caller looks at the
+    /// helper. A result brings the calling session the manage scope over its
+    /// implicit mob, so the member tools reach the helper unless the host's
+    /// member tool audience hides it from the caller (`shown` is false).
+    fn delegate_result_end_pending_notice(
+        mob_id: &MobId,
+        identity: &AgentIdentity,
+        shown: bool,
+    ) -> String {
+        if shown {
+            format!(
+                "The helper's retirement had not finished when this result was returned and goes \
+                 on without this call: mob_check_member with mob_id `{mob_id}` and member_id \
+                 `{identity}` answers member_retired once the helper is gone, and \
+                 mob_retire_member with the same ids retires it if it stays."
+            )
+        } else {
+            format!(
+                "The helper's retirement had not finished when this result was returned and goes \
+                 on without this call: mob_check_member and mob_retire_member do not reach the \
+                 helper for this session (the host's member tool audience does not show it the \
+                 helper), and mob_id `{mob_id}` and member_id `{identity}` are for the host, \
+                 which can retire the helper if it stays."
+            )
+        }
     }
 
     /// The answer of a `delegate` whose run in the mob `handle` serves has
@@ -4881,7 +4931,14 @@ fn build_tool_defs_with_profile_support(
              The call returns once the exact admitted helper turn reaches its committed \
              terminal boundary. result_label names the returned bounded result and \
              max_text_bytes sets its UTF-8 byte ceiling. The response includes explicit \
-             truncation state, exact session attribution, usage, and any retirement cleanup debt.\n\n\
+             truncation state, exact session attribution, usage, and any retirement cleanup debt. \
+             A helper whose turn completed is answered as a result whatever its retirement \
+             then does. When that retirement had not finished by the time the call had to \
+             answer, the result also carries helper end_pending and a system_notice (no \
+             other result has a helper field): the retirement goes on without the call, \
+             mob_check_member with the result's mob_id and the helper's member_id answers \
+             member_retired once the helper is gone, mob_retire_member with the same ids \
+             retires it if it stays, and you get no later notice of its end.\n\n\
              HOW LONG IT WAITS, AND WHAT HAPPENS THEN:\n\
              The call waits as long as the call itself may run (its tool deadline, less a \
              short margin). max_run_secs sets a shorter wait; a longer one is clamped to what \
@@ -10880,6 +10937,66 @@ mod tests {
                 "the delegate tool's description does not say `{needle}`"
             );
         }
+    }
+
+    /// A completed turn is the call's answer whatever the helper's
+    /// retirement does. The description says so, says what a result carries
+    /// when that retirement was still under way, and that no other result
+    /// has a `helper` field.
+    #[test]
+    fn the_delegate_description_says_that_a_completed_turn_is_always_answered_as_a_result() {
+        let defs = build_tool_defs();
+        let delegate = defs.iter().find(|d| d.name == "delegate").unwrap();
+        let text = delegate.description.as_str();
+        for needle in [
+            "A helper whose turn completed is answered as a result whatever its retirement then \
+             does",
+            "the result also carries helper end_pending and a system_notice",
+            "no other result has a helper field",
+            "answers member_retired once the helper is gone",
+            "you get no later notice of its end",
+        ] {
+            assert!(
+                text.contains(needle),
+                "the delegate tool's description does not say `{needle}`"
+            );
+        }
+    }
+
+    /// The notice of a result whose helper's retirement was still under way
+    /// says that the retirement goes on without the call, and what the
+    /// caller can do about the helper: the member tools with the ids when
+    /// they reach the helper, and that they do not when the host's member
+    /// tool audience hides the helper from the caller.
+    #[test]
+    fn a_result_whose_helpers_end_is_pending_says_what_the_caller_can_do() {
+        let mob_id = MobId::from("implicit-example");
+        let identity = AgentIdentity::from("helper-example");
+
+        let shown =
+            AgentMobToolSurface::delegate_result_end_pending_notice(&mob_id, &identity, true);
+        for needle in [
+            "goes on without this call",
+            "mob_check_member with mob_id `implicit-example` and member_id `helper-example`",
+            "answers member_retired once the helper is gone",
+            "mob_retire_member with the same ids retires it if it stays",
+        ] {
+            assert!(shown.contains(needle), "{needle} missing from: {shown}");
+        }
+
+        let hidden =
+            AgentMobToolSurface::delegate_result_end_pending_notice(&mob_id, &identity, false);
+        for needle in [
+            "goes on without this call",
+            "mob_check_member and mob_retire_member do not reach the helper for this session",
+            "mob_id `implicit-example` and member_id `helper-example` are for the host",
+        ] {
+            assert!(hidden.contains(needle), "{needle} missing from: {hidden}");
+        }
+        assert!(
+            !hidden.contains("answers member_retired"),
+            "a caller the helper is hidden from is not sent to the member tools: {hidden}"
+        );
     }
 
     /// The usage text keeps its released line for `delegate` and says the

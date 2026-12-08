@@ -529,9 +529,10 @@ pub use delegation::{
     BOUNDED_DELEGATION_REPORT_INSTRUCTION_V1, DelegationCancellationHandle,
     DelegationExecutionError, DelegationExecutionHandle, DelegationExecutionOutcome,
     DelegationExecutionRequest, DelegationExecutionService, DelegationExecutionSource,
-    DelegationHelperEnd, DelegationHelperEnded, DelegationMemberOptions, DelegationParentContext,
-    DelegationRunBounds, DelegationRunFailure, DelegationTerminalizedExecution,
-    DelegationTurnTerminal, LiveDelegationTerminalEvidence, render_bounded_delegation_task,
+    DelegationHelperEnd, DelegationHelperEnded, DelegationHelperRetirement,
+    DelegationMemberOptions, DelegationParentContext, DelegationRunBounds, DelegationRunFailure,
+    DelegationTerminalizedExecution, DelegationTurnTerminal, LiveDelegationTerminalEvidence,
+    render_bounded_delegation_task,
 };
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]

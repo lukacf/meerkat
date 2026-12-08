@@ -487,6 +487,23 @@ bounded result, and retires the helper. The tool owns its wait:
   call, and a later member under the same member id are not touched. A helper
   whose turn completed before the cancel reached it is answered as a completed
   call.
+- **A slow retirement does not cost a completed turn.** Once the helper's
+  turn has completed, the call returns its result, whatever the helper's
+  retirement then does. The call waits for that retirement as long as it
+  waits for any helper's end (its wait, plus three quarters of its margin): a
+  retirement that returns in that time is part of the result, so the helper
+  is gone when the call answers, or `retirement_error` says why it is not. A
+  retirement that has not returned by then does not cost the result: the
+  result carries `helper: "end_pending"`, its `system_notice` says how to
+  look at the helper (`mob_check_member` with the result's `mob_id` and the
+  helper's member id answers `member_retired` once it is gone, and
+  `mob_retire_member` retires it if it stays), and the retirement goes on
+  without the call. No other result carries a `helper` field. The caller
+  gets no later notice of the helper's end, after such a result or after an
+  `end_pending` error: the helper only stops being named in its peers
+  listing. A helper whose turn failed is still answered once its retirement
+  has returned, so a retirement that outlasts the wait answers such a call
+  `max_run_elapsed` with `end_pending`.
 - **Nesting.** A `delegate` that a helper makes inherits what the delegate
   above it has left: the bound on the helper's tool calls is the deadline its
   own `delegate` call reads, so each level waits less than the one above it

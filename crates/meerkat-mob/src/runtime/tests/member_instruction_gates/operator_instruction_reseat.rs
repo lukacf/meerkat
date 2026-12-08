@@ -202,7 +202,7 @@ impl Fixture {
 /// record cannot reach that conversation until the member's wake has loaded
 /// it (`session not found`, as a service whose host keeps the conversation
 /// archived until then answers), so the member is still owed when its first
-/// run wakes it, and the mob's next attempt is seconds away. That run's
+/// run wakes it, and the mob asks its session again only then. That run's
 /// first request carries the record's entry all the same: the wake records
 /// what the member is owed before the member is Live.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -210,11 +210,9 @@ async fn a_member_seated_on_its_conversation_runs_its_first_turn_under_the_recor
     let (fixture, session_id) = Fixture::unseated(ServiceDouble::RecordsNeedALiveActor, None).await;
     fixture.seat_dormant_under_the_record(&session_id).await;
 
-    // The mob's delivery owner works on the owed member from the seat on.
-    // Its attempts fail and back off (200 ms, doubling: they start about
-    // 0, 0.2, 0.6, 1.4, 3.0 and 6.2 s after the seat), so after this time
-    // the next one is about 2.2 s away: the wake and the run below are over
-    // before it.
+    // The mob's delivery owner asks the owed member's session at the seat.
+    // The answer is kept, and the record waits for the member's wake: the
+    // mob makes no attempt of its own before the wake and the run below.
     tokio::time::sleep(Duration::from_secs(4)).await;
     let before_wake = fixture.delivery_of(&fixture.identity).await;
     assert!(
@@ -787,11 +785,11 @@ async fn a_wake_closed_while_its_record_is_in_flight_settles_nothing() {
     fixture.finish().await;
 }
 
-/// A member whose record failed is owed and dormant again, and the mob's
-/// retry has backed off. The mob is stopped and lifted again, which
-/// materializes the dormant member itself, outside a delivery's wake: the
-/// mob tries the record at once when the member is Live again, not when its
-/// back-off is due.
+/// A member whose record failed is owed and dormant again: while it was
+/// Live the mob's retry backed off, and since its release its record waits
+/// for its wake. The mob is stopped and lifted again, which materializes
+/// the dormant member itself, outside a delivery's wake: the mob tries the
+/// record at once when the member is Live again, on no clock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lift_of_the_mob_tries_an_owed_members_record_at_once() {
     let (fixture, session_id) = Fixture::unseated_with(
@@ -820,10 +818,11 @@ async fn a_lift_of_the_mob_tries_an_owed_members_record_at_once() {
     .await
     .expect("the idle member is released");
 
-    // The mob's retry fails and backs off (200 ms, doubling): its attempts
-    // start about 0, 0.2, 0.6, 1.4, 3.0, 6.2 and 12.6 s after it was armed
-    // (at the seat, or about half a second later), so 14 s after the seat
-    // the next one is more than 11 s away.
+    // While the member was Live the mob's retry failed and backed off (200
+    // ms, doubling): its attempts start about 0, 0.2, 0.6, 1.4, 3.0, 6.2 and
+    // 12.6 s after it was armed, so 14 s after the seat a retry still on
+    // that clock is more than 11 s away. An attempt made since the release
+    // left the record waiting for the member's wake, on no clock at all.
     tokio::time::sleep_until(seated + Duration::from_secs(14)).await;
     let backed_off = fixture.delivery_of(&fixture.identity).await;
     assert!(
@@ -831,7 +830,7 @@ async fn a_lift_of_the_mob_tries_an_owed_members_record_at_once() {
             &backed_off,
             Some(MemberInstructionDeliveryState::Owed { .. })
         ),
-        "the member is owed and its retry has backed off: {backed_off:?}"
+        "the member is owed and nothing is about to try its record: {backed_off:?}"
     );
 
     fixture.handle.stop().await.expect("the mob stops");

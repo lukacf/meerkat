@@ -760,6 +760,13 @@ struct ScopedHnswIndex {
     /// The scope's durable rows this index holds. A publisher that adds
     /// points to the index moves it with them.
     rows: ScopeRowStamp,
+    /// Set while a finalization that has answered its caller is still adding
+    /// its stage's points (see [`CatchUp`]). The rows are committed, so a
+    /// search must not answer from the index as it stands: it waits for the
+    /// publication lock, which the finalization holds until the points are
+    /// in. Set and cleared under the index map's write lock, and read by a
+    /// search under the same read lock it searches the index under.
+    catching_up: bool,
     #[cfg(test)]
     max_elements_hint: usize,
 }
@@ -770,6 +777,7 @@ impl ScopedHnswIndex {
         Self {
             index: new_hnsw_index(max_elements_hint, params),
             rows,
+            catching_up: false,
             #[cfg(test)]
             max_elements_hint,
         }
@@ -815,6 +823,10 @@ pub struct HnswMemoryStore {
     finalize_publish_pause: std::sync::Mutex<Option<Arc<BlockingMutationPause>>>,
     #[cfg(test)]
     finalize_catch_up_pause: std::sync::Mutex<Option<Arc<BlockingMutationPause>>>,
+    /// Test-only: the next finalization's catch-up stops before it adds a
+    /// point, as one whose index lock was poisoned would.
+    #[cfg(test)]
+    finalize_catch_up_stop: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for HnswMemoryStore {
@@ -868,6 +880,8 @@ impl HnswMemoryStore {
             finalize_publish_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
             finalize_catch_up_pause: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            finalize_catch_up_stop: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -876,15 +890,26 @@ impl HnswMemoryStore {
         &self.path
     }
 
+    /// Test-only: wait until no publication is in flight, so a count read
+    /// after a finalization answered includes the points it was still adding.
+    #[cfg(test)]
+    fn settle(&self) {
+        while self.insert_lock.try_lock().is_err() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     #[cfg(test)]
     #[allow(clippy::unwrap_used)]
     fn hnsw_index_count(&self) -> usize {
+        self.settle();
         self.indices.read().unwrap().len()
     }
 
     #[cfg(test)]
     #[allow(clippy::unwrap_used)]
     fn hnsw_point_count(&self) -> usize {
+        self.settle();
         self.indices
             .read()
             .unwrap()
@@ -899,6 +924,7 @@ impl HnswMemoryStore {
     #[cfg(test)]
     #[allow(clippy::unwrap_used)]
     fn hnsw_index_hints(&self) -> Vec<usize> {
+        self.settle();
         self.indices
             .read()
             .unwrap()
@@ -949,6 +975,14 @@ impl HnswMemoryStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&pause));
         pause
     }
+
+    /// Test-only: make the next finalization's catch-up stop before it adds
+    /// a point.
+    #[cfg(test)]
+    fn arm_finalize_catch_up_stop(&self) {
+        self.finalize_catch_up_stop
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// This store's live index of a scope, as a publisher finds it under the
@@ -979,6 +1013,10 @@ impl LiveScope {
             {
                 None => Self::Unloaded,
                 Some(ScopedIndexState::Poisoned) => Self::Poisoned,
+                // A mark no finalization holds any more: its catch-up stopped
+                // and could not unload the scope. The index is short of its
+                // rows, so it is built again, as a poisoned scope is.
+                Some(ScopedIndexState::Live(index)) if index.catching_up => Self::Poisoned,
                 Some(ScopedIndexState::Live(index)) => Self::Loaded(index.rows),
             },
         )
@@ -1018,6 +1056,247 @@ enum LiveIndexUpdate {
     Rebuild(ScopedHnswIndex),
 }
 
+/// A stage as its finalization's transaction left it, and what the scope's
+/// live index needs after it.
+struct CommittedStage {
+    /// The entries the stage holds, whether this call moved them or an
+    /// earlier one did.
+    indexed_entries: usize,
+    /// The records this call moved into the memory tables.
+    published: Vec<MemoryRecord>,
+    /// `None` when the scope was dropped: its index went with it.
+    update: Option<Result<LiveIndexUpdate, MemoryStoreError>>,
+}
+
+/// The durable half of a finalization: move the stage's entries into the
+/// ordinary memory tables and flip the stage to finalized in one SQLite
+/// transaction, then say what the scope's live index needs. Runs on the
+/// blocking owner, under the publication lock.
+fn commit_compaction_stage(
+    db_path: &Path,
+    indices: &std::sync::RwLock<HashMap<SessionId, ScopedIndexState>>,
+    projection: &CompactionProjectionId,
+    embedding_model: &dyn EmbeddingModel,
+    hnsw_params: HnswParams,
+) -> Result<CommittedStage, MemoryStoreError> {
+    let mut conn = open_connection(db_path)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| MemoryStoreError::Storage(error.to_string()))?;
+    if scope_is_tombstoned(&tx, projection.session_id())? {
+        // The RuntimeStore may still carry a pending outbox row when session
+        // deletion wins. Return a successful zero publication so that
+        // authority can acknowledge/clear the outbox, while defensively
+        // purging any stale rows left by an interleaving or older writer.
+        backfill_null_session_ids(&tx)?;
+        let session_param = projection.session_id().to_string();
+        tx.execute(
+            "DELETE FROM memory_text WHERE point_id IN \
+             (SELECT point_id FROM memory_metadata WHERE session_id = ?1)",
+            params![session_param],
+        )
+        .map_err(|error| MemoryStoreError::Storage(error.to_string()))?;
+        tx.execute(
+            "DELETE FROM memory_metadata WHERE session_id = ?1",
+            params![session_param],
+        )
+        .map_err(|error| MemoryStoreError::Storage(error.to_string()))?;
+        tx.execute(
+            "DELETE FROM memory_compaction_stage WHERE session_id = ?1",
+            params![session_param],
+        )
+        .map_err(|error| MemoryStoreError::Storage(error.to_string()))?;
+        tx.commit()
+            .map_err(|error| MemoryStoreError::Storage(error.to_string()))?;
+        indices
+            .write()
+            .map_err(|_| MemoryStoreError::LockPoisoned)?
+            .remove(projection.session_id());
+        return Ok(CommittedStage {
+            indexed_entries: 0,
+            published: Vec::new(),
+            update: None,
+        });
+    }
+    // What this store's live index of the scope holds, and the scope's rows
+    // before this call moves any.
+    let live_scope = LiveScope::of(indices, projection.session_id())?;
+    let rows_before = live_scope.rows_before_publication(&tx, projection.session_id())?;
+    let (entries_json, indexed_entries_i64, state) = tx
+        .query_row(
+            "SELECT entries_json, indexed_entries, state FROM memory_compaction_stage \
+             WHERE session_id = ?1 AND parent_revision = ?2 AND revision = ?3 \
+               AND commit_fingerprint = ?4",
+            params![
+                projection.session_id().to_string(),
+                projection.parent_revision(),
+                projection.revision(),
+                projection.commit_fingerprint(),
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|error| MemoryStoreError::Storage(error.to_string()))?
+        .ok_or_else(|| {
+            MemoryStoreError::Storage(format!(
+                "missing durable compaction stage for committed rewrite {}",
+                projection.revision()
+            ))
+        })?;
+    let indexed_entries =
+        usize::try_from(indexed_entries_i64).map_err(|_| MemoryStoreError::PointIdOutOfRange)?;
+    // What this call publishes, answered to a caller that reads the batch
+    // (`finalize_compaction_batch_reporting`): the stage's entries, moved out
+    // once their rows are written, and the point IDs their rows took.
+    let mut published = Vec::new();
+    let mut moved_point_ids = Vec::new();
+    if state == "staged" {
+        let entries: Vec<DurableCompactionStageEntry> = serde_json::from_slice(&entries_json)
+            .map_err(|error| MemoryStoreError::Embedding(error.to_string()))?;
+        if entries.len() != indexed_entries {
+            return Err(MemoryStoreError::Storage(
+                "durable compaction stage entry count is corrupt".to_string(),
+            ));
+        }
+        let point_ids = allocate_point_ids(&tx, indexed_entries)?;
+        let session_param = projection.session_id().to_string();
+        for (point_id, entry) in point_ids.iter().zip(&entries) {
+            let metadata_json = serde_json::to_vec(&entry.metadata)
+                .map_err(|error| MemoryStoreError::Embedding(error.to_string()))?;
+            tx.execute(
+                "INSERT INTO memory_metadata (point_id, metadata_json, session_id) \
+                 VALUES (?1, ?2, ?3)",
+                params![point_id, metadata_json, session_param],
+            )
+            .map_err(|error| MemoryStoreError::Storage(error.to_string()))?;
+            tx.execute(
+                "INSERT INTO memory_text (point_id, content) VALUES (?1, ?2)",
+                params![point_id, entry.content.as_bytes()],
+            )
+            .map_err(|error| MemoryStoreError::Storage(error.to_string()))?;
+        }
+        tx.execute(
+            "UPDATE memory_compaction_stage \
+             SET state = 'finalized', entries_json = ?5 \
+             WHERE session_id = ?1 AND parent_revision = ?2 AND revision = ?3 \
+               AND commit_fingerprint = ?4",
+            params![
+                projection.session_id().to_string(),
+                projection.parent_revision(),
+                projection.revision(),
+                projection.commit_fingerprint(),
+                b"[]".as_slice(),
+            ],
+        )
+        .map_err(|error| MemoryStoreError::Storage(error.to_string()))?;
+        published = entries
+            .into_iter()
+            .map(|entry| MemoryRecord {
+                content: entry.content,
+                metadata: entry.metadata,
+            })
+            .collect();
+        moved_point_ids = point_ids;
+    } else if state != "finalized" {
+        return Err(MemoryStoreError::Storage(format!(
+            "unknown durable compaction stage state '{state}'"
+        )));
+    }
+    tx.commit()
+        .map_err(|error| MemoryStoreError::Storage(error.to_string()))?;
+
+    // The moved entries are embedded here, after the transaction and before
+    // any index lock is taken.
+    let update = match (live_scope, rows_before) {
+        (LiveScope::Unloaded, _) => Ok(LiveIndexUpdate::None),
+        (LiveScope::Loaded(held), Some(rows_before)) if held == rows_before => moved_point_ids
+            .iter()
+            .zip(&published)
+            .map(|(point_id, record)| {
+                usize::try_from(*point_id)
+                    .map(|point_id| (point_id, embedding_model.embed(&record.content)))
+                    .map_err(|_| MemoryStoreError::PointIdOutOfRange)
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(|points| LiveIndexUpdate::Extend {
+                held,
+                points,
+                rows: held.with_appended(&moved_point_ids),
+            }),
+        (LiveScope::Loaded(_) | LiveScope::Poisoned, _) => rebuild_scoped_index_from_db(
+            &conn,
+            projection.session_id(),
+            embedding_model,
+            hnsw_params,
+        )
+        .map(LiveIndexUpdate::Rebuild),
+    };
+    Ok(CommittedStage {
+        indexed_entries,
+        published,
+        update: Some(update),
+    })
+}
+
+/// The catch-up of a loaded index after its finalization answered: the
+/// stage's points are added under the index map's shared lock, so searches of
+/// other scopes go on, then the index's stamp moves and its mark is cleared.
+/// Dropped before that (a poisoned lock, a panic in the index library), it
+/// unloads the scope, so no index stays short of its rows: the scope's next
+/// use builds it from the database.
+struct CatchUp<'a> {
+    indices: &'a std::sync::RwLock<HashMap<SessionId, ScopedIndexState>>,
+    session_id: &'a SessionId,
+    complete: bool,
+}
+
+impl CatchUp<'_> {
+    fn add(mut self, points: &[(usize, Vec<f32>)], rows: ScopeRowStamp) {
+        {
+            let Ok(live) = self.indices.read() else {
+                return;
+            };
+            // Absent only when a search that met the scope's tombstone
+            // unloaded it meanwhile: nothing to add to.
+            if let Some(ScopedIndexState::Live(index)) = live.get(self.session_id) {
+                for (point_id, embedding) in points {
+                    index.insert(embedding, *point_id);
+                }
+            }
+        }
+        let Ok(mut live) = self.indices.write() else {
+            return;
+        };
+        if let Some(ScopedIndexState::Live(index)) = live.get_mut(self.session_id) {
+            index.rows = rows;
+            index.catching_up = false;
+        }
+        self.complete = true;
+    }
+}
+
+impl Drop for CatchUp<'_> {
+    fn drop(&mut self) {
+        if self.complete {
+            return;
+        }
+        if let Ok(mut live) = self.indices.write() {
+            live.remove(self.session_id);
+        }
+        tracing::warn!(
+            session_id = %self.session_id,
+            "a compaction finalization did not finish adding its stage to the live memory \
+             index; the scope is unloaded and its next use builds the index from the database"
+        );
+    }
+}
+
 impl HnswMemoryStore {
     /// Publish one staged durable batch, idempotently: its entries move into
     /// the ordinary memory tables and the stage flips to finalized in one
@@ -1032,6 +1311,13 @@ impl HnswMemoryStore {
     ///   wrote to the scope, or an earlier publication stopped between its
     ///   commit and its index update) is built from the database again, and
     ///   so is a poisoned scope.
+    ///
+    /// The call answers once the rows are committed and, where the index is
+    /// built again, once that is done and its error known. Where it extends
+    /// a loaded index it answers first and then adds the stage's points,
+    /// still under the publication lock: a search of that scope waits for
+    /// that lock meanwhile (see [`CatchUp`]), so no search answers without
+    /// rows this call has reported.
     ///
     /// Answers the batch's entry count and the records this call published:
     /// the stage's entries when it moved them, none when the stage was
@@ -1057,233 +1343,130 @@ impl HnswMemoryStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+        #[cfg(test)]
+        let finalize_catch_up_stop = self
+            .finalize_catch_up_stop
+            .swap(false, std::sync::atomic::Ordering::AcqRel);
+        // The blocking owner answers through this channel, not through its
+        // return: where it has points to add it outlives its answer. An
+        // awaiting future that was dropped receives nothing, and the owner
+        // finishes its work all the same.
+        let (answer, answered) = tokio::sync::oneshot::channel();
         let publication_guard = Arc::clone(&self.insert_lock).lock_owned().await;
-        tokio::task::spawn_blocking(
-            move || -> Result<(usize, Vec<MemoryRecord>), MemoryStoreError> {
-                let _publication_guard = publication_guard;
-                let mut conn = open_connection(&db_path)?;
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(|error| MemoryStoreError::Storage(error.to_string()))?;
-                if scope_is_tombstoned(&tx, projection.session_id())? {
-                    // The RuntimeStore may still carry a pending outbox row
-                    // when session deletion wins. Return a successful zero
-                    // publication so that authority can acknowledge/clear the
-                    // outbox, while defensively purging any stale rows left by
-                    // an interleaving or older writer.
-                    backfill_null_session_ids(&tx)?;
-                    let session_param = projection.session_id().to_string();
-                    tx.execute(
-                        "DELETE FROM memory_text WHERE point_id IN \
-                         (SELECT point_id FROM memory_metadata WHERE session_id = ?1)",
-                        params![session_param],
-                    )
-                    .map_err(|error| MemoryStoreError::Storage(error.to_string()))?;
-                    tx.execute(
-                        "DELETE FROM memory_metadata WHERE session_id = ?1",
-                        params![session_param],
-                    )
-                    .map_err(|error| MemoryStoreError::Storage(error.to_string()))?;
-                    tx.execute(
-                        "DELETE FROM memory_compaction_stage WHERE session_id = ?1",
-                        params![session_param],
-                    )
-                    .map_err(|error| MemoryStoreError::Storage(error.to_string()))?;
-                    tx.commit()
-                        .map_err(|error| MemoryStoreError::Storage(error.to_string()))?;
-                    indices
+        let owner = tokio::task::spawn_blocking(move || {
+            let _publication_guard = publication_guard;
+            let session_id = projection.session_id();
+            let CommittedStage {
+                indexed_entries,
+                published,
+                update,
+            } = match commit_compaction_stage(
+                &db_path,
+                &indices,
+                &projection,
+                embedding_model.as_ref(),
+                hnsw_params,
+            ) {
+                Ok(committed) => committed,
+                Err(error) => {
+                    let _ = answer.send(Err(error));
+                    return;
+                }
+            };
+            let Some(update) = update else {
+                let _ = answer.send(Ok((indexed_entries, published)));
+                return;
+            };
+            // Cancellation-safe publication: this blocking owner continues
+            // after an awaiting future is dropped, and brings the live index
+            // up to the just-committed durable rows.
+            #[cfg(test)]
+            if let Some(pause) = finalize_publish_pause {
+                pause.reached.wait();
+                pause.release.wait();
+            }
+            let (held, points, rows) = match update {
+                Ok(LiveIndexUpdate::None) => {
+                    let _ = answer.send(Ok((indexed_entries, published)));
+                    return;
+                }
+                Ok(LiveIndexUpdate::Rebuild(rebuilt)) => {
+                    let installed = indices
                         .write()
-                        .map_err(|_| MemoryStoreError::LockPoisoned)?
-                        .remove(projection.session_id());
-                    return Ok((0, Vec::new()));
+                        .map_err(|_| MemoryStoreError::LockPoisoned)
+                        .map(|mut live| {
+                            live.insert(session_id.clone(), ScopedIndexState::Live(rebuilt));
+                        });
+                    let _ = answer.send(installed.map(|()| (indexed_entries, published)));
+                    return;
                 }
-                // What this store's live index of the scope holds, and the
-                // scope's rows before this call moves any.
-                let live_scope = LiveScope::of(&indices, projection.session_id())?;
-                let rows_before =
-                    live_scope.rows_before_publication(&tx, projection.session_id())?;
-                let (entries_json, indexed_entries_i64, state) = tx
-                    .query_row(
-                        "SELECT entries_json, indexed_entries, state FROM memory_compaction_stage \
-                         WHERE session_id = ?1 AND parent_revision = ?2 AND revision = ?3 \
-                           AND commit_fingerprint = ?4",
-                        params![
-                            projection.session_id().to_string(),
-                            projection.parent_revision(),
-                            projection.revision(),
-                            projection.commit_fingerprint(),
-                        ],
-                        |row| {
-                            Ok((
-                                row.get::<_, Vec<u8>>(0)?,
-                                row.get::<_, i64>(1)?,
-                                row.get::<_, String>(2)?,
-                            ))
-                        },
-                    )
-                    .optional()
-                    .map_err(|error| MemoryStoreError::Storage(error.to_string()))?
-                    .ok_or_else(|| {
-                        MemoryStoreError::Storage(format!(
-                            "missing durable compaction stage for committed rewrite {}",
-                            projection.revision()
-                        ))
-                    })?;
-                let indexed_entries = usize::try_from(indexed_entries_i64)
-                    .map_err(|_| MemoryStoreError::PointIdOutOfRange)?;
-                // What this call publishes, answered to a caller that reads
-                // the batch (`finalize_compaction_batch_reporting`): the
-                // stage's entries, moved out once their rows are written,
-                // and the point IDs their rows took.
-                let mut published = Vec::new();
-                let mut moved_point_ids = Vec::new();
-                if state == "staged" {
-                    let entries: Vec<DurableCompactionStageEntry> =
-                        serde_json::from_slice(&entries_json)
-                            .map_err(|error| MemoryStoreError::Embedding(error.to_string()))?;
-                    if entries.len() != indexed_entries {
-                        return Err(MemoryStoreError::Storage(
-                            "durable compaction stage entry count is corrupt".to_string(),
-                        ));
-                    }
-                    let point_ids = allocate_point_ids(&tx, indexed_entries)?;
-                    let session_param = projection.session_id().to_string();
-                    for (point_id, entry) in point_ids.iter().zip(&entries) {
-                        let metadata_json = serde_json::to_vec(&entry.metadata)
-                            .map_err(|error| MemoryStoreError::Embedding(error.to_string()))?;
-                        tx.execute(
-                            "INSERT INTO memory_metadata (point_id, metadata_json, session_id) \
-                             VALUES (?1, ?2, ?3)",
-                            params![point_id, metadata_json, session_param],
-                        )
-                        .map_err(|error| MemoryStoreError::Storage(error.to_string()))?;
-                        tx.execute(
-                            "INSERT INTO memory_text (point_id, content) VALUES (?1, ?2)",
-                            params![point_id, entry.content.as_bytes()],
-                        )
-                        .map_err(|error| MemoryStoreError::Storage(error.to_string()))?;
-                    }
-                    tx.execute(
-                        "UPDATE memory_compaction_stage \
-                         SET state = 'finalized', entries_json = ?5 \
-                         WHERE session_id = ?1 AND parent_revision = ?2 AND revision = ?3 \
-                           AND commit_fingerprint = ?4",
-                        params![
-                            projection.session_id().to_string(),
-                            projection.parent_revision(),
-                            projection.revision(),
-                            projection.commit_fingerprint(),
-                            b"[]".as_slice(),
-                        ],
-                    )
-                    .map_err(|error| MemoryStoreError::Storage(error.to_string()))?;
-                    published = entries
-                        .into_iter()
-                        .map(|entry| MemoryRecord {
-                            content: entry.content,
-                            metadata: entry.metadata,
-                        })
-                        .collect();
-                    moved_point_ids = point_ids;
-                } else if state != "finalized" {
-                    return Err(MemoryStoreError::Storage(format!(
-                        "unknown durable compaction stage state '{state}'"
-                    )));
+                Err(error) => {
+                    let poisoned = indices
+                        .write()
+                        .map_err(|_| MemoryStoreError::LockPoisoned)
+                        .map(|mut live| {
+                            live.insert(session_id.clone(), ScopedIndexState::Poisoned);
+                        });
+                    let _ = answer.send(Err(poisoned.err().unwrap_or(error)));
+                    return;
                 }
-                tx.commit()
-                    .map_err(|error| MemoryStoreError::Storage(error.to_string()))?;
-
-                // Cancellation-safe publication: this blocking owner continues
-                // after an awaiting future is dropped, and brings the live
-                // index up to the just-committed durable rows before
-                // returning. The moved entries are embedded here, after the
-                // transaction and before the index lock is taken.
-                let update = match (live_scope, rows_before) {
-                    (LiveScope::Unloaded, _) => Ok(LiveIndexUpdate::None),
-                    (LiveScope::Loaded(held), Some(rows_before)) if held == rows_before => {
-                        moved_point_ids
-                            .iter()
-                            .zip(&published)
-                            .map(|(point_id, record)| {
-                                usize::try_from(*point_id)
-                                    .map(|point_id| {
-                                        (point_id, embedding_model.embed(&record.content))
-                                    })
-                                    .map_err(|_| MemoryStoreError::PointIdOutOfRange)
-                            })
-                            .collect::<Result<Vec<_>, _>>()
-                            .map(|points| LiveIndexUpdate::Extend {
-                                held,
-                                points,
-                                rows: held.with_appended(&moved_point_ids),
-                            })
-                    }
-                    (LiveScope::Loaded(_) | LiveScope::Poisoned, _) => {
-                        rebuild_scoped_index_from_db(
-                            &conn,
-                            projection.session_id(),
-                            embedding_model.as_ref(),
-                            hnsw_params,
-                        )
-                        .map(LiveIndexUpdate::Rebuild)
-                    }
+                Ok(LiveIndexUpdate::Extend { held, points, rows }) => (held, points, rows),
+            };
+            // Mark the index before answering. From the answer on a search
+            // of this scope must wait for the points, and it reads the mark
+            // under the lock it reads the index under.
+            let marked = match indices.write() {
+                Err(_) => {
+                    let _ = answer.send(Err(MemoryStoreError::LockPoisoned));
+                    return;
+                }
+                Ok(mut live) => {
+                    let marked = match live.get_mut(session_id) {
+                        Some(ScopedIndexState::Live(index)) if index.rows == held => {
+                            index.catching_up = !points.is_empty();
+                            Some(index.catching_up)
+                        }
+                        // The scope was unloaded meanwhile (a search that
+                        // met its tombstone does that): nothing to extend.
+                        None => Some(false),
+                        Some(_) => None,
+                    };
+                    marked.unwrap_or_else(|| {
+                        // Not the index this update was prepared for.
+                        // Unload it: the next use builds the scope from the
+                        // database.
+                        live.remove(session_id);
+                        false
+                    })
+                }
+            };
+            let _ = answer.send(Ok((indexed_entries, published)));
+            if marked {
+                let catch_up = CatchUp {
+                    indices: &indices,
+                    session_id,
+                    complete: false,
                 };
                 #[cfg(test)]
-                if let Some(pause) = finalize_publish_pause {
+                if let Some(pause) = finalize_catch_up_pause {
                     pause.reached.wait();
                     pause.release.wait();
                 }
                 #[cfg(test)]
-                if let (Some(pause), Ok(LiveIndexUpdate::Extend { .. })) =
-                    (finalize_catch_up_pause, &update)
-                {
-                    pause.reached.wait();
-                    pause.release.wait();
+                if finalize_catch_up_stop {
+                    return;
                 }
-                let mut live = indices
-                    .write()
-                    .map_err(|_| MemoryStoreError::LockPoisoned)?;
-                match update {
-                    Ok(LiveIndexUpdate::None) => {}
-                    Ok(LiveIndexUpdate::Extend { held, points, rows }) => {
-                        let extended = match live.get_mut(projection.session_id()) {
-                            Some(ScopedIndexState::Live(index)) if index.rows == held => {
-                                for (point_id, embedding) in &points {
-                                    index.insert(embedding, *point_id);
-                                }
-                                index.rows = rows;
-                                true
-                            }
-                            // The scope was unloaded meanwhile (a search that
-                            // met its tombstone does that): nothing to extend.
-                            None => true,
-                            Some(_) => false,
-                        };
-                        if !extended {
-                            // Not the index this update was prepared for.
-                            // Unload it: the next use builds the scope from
-                            // the database.
-                            live.remove(projection.session_id());
-                        }
-                    }
-                    Ok(LiveIndexUpdate::Rebuild(rebuilt)) => {
-                        live.insert(
-                            projection.session_id().clone(),
-                            ScopedIndexState::Live(rebuilt),
-                        );
-                    }
-                    Err(error) => {
-                        live.insert(projection.session_id().clone(), ScopedIndexState::Poisoned);
-                        return Err(error);
-                    }
-                }
-                Ok((indexed_entries, published))
-            },
-        )
-        .await
-        .map_err(|error| {
-            MemoryStoreError::TaskJoin(format!("finalize task join failed: {error}"))
-        })?
+                catch_up.add(&points, rows);
+            }
+        });
+        match answered.await {
+            Ok(answer) => answer,
+            // The owner ended without answering: it panicked.
+            Err(_) => Err(MemoryStoreError::TaskJoin(match owner.await {
+                Err(error) => format!("finalize task join failed: {error}"),
+                Ok(()) => "finalize task ended without an answer".to_string(),
+            })),
+        }
     }
 }
 
@@ -1832,7 +2015,9 @@ impl MemoryStore for HnswMemoryStore {
         // insert lock. An unloaded scope reports back instead of loading
         // inline: the lazy rebuild-and-publish must be serialized with the
         // index/drop publishers (below), or a rebuild snapshot taken while a
-        // batch commit is in flight would publish a stale live index.
+        // batch commit is in flight would publish a stale live index. So
+        // does a scope whose index a finalization is still adding points to:
+        // the second pass waits for the lock that finalization holds.
         match self.search_pass(scope, query, limit, None).await? {
             Some(results) => Ok(results),
             None => {
@@ -1872,9 +2057,11 @@ impl MemoryStore for HnswMemoryStore {
 impl HnswMemoryStore {
     /// One search attempt over the scope's live index.
     ///
-    /// Returns `Ok(None)` when the scope has no live index and
-    /// `load_if_missing` is false — the caller then retries under the insert
-    /// lock so the lazy rebuild is serialized with the index/drop publishers.
+    /// Returns `Ok(None)` when `load_if_missing` is false and the scope has
+    /// no live index, or has one a finalization is still adding points to:
+    /// the caller then retries under the insert lock, so the lazy rebuild is
+    /// serialized with the index/drop publishers and the search waits for
+    /// the finalization's points.
     async fn search_pass(
         &self,
         scope: &MemorySearchScope,
@@ -1930,6 +2117,12 @@ impl HnswMemoryStore {
                     Some(ScopedIndexState::Poisoned) => {
                         return Err(MemoryStoreError::ScopePoisoned);
                     }
+                    // A finalization that has answered its caller is still
+                    // adding its stage's points: the index is not served as
+                    // it stands. The caller comes back under the publication
+                    // lock, which that finalization holds until the points
+                    // are in.
+                    Some(ScopedIndexState::Live(index)) if index.catching_up => None,
                     Some(ScopedIndexState::Live(index)) => {
                         Some(index.index.search(&embedding, limit, limit.max(ef_search)))
                     }
@@ -1956,6 +2149,15 @@ impl HnswMemoryStore {
                     let mut indices = indices
                         .write()
                         .map_err(|_| MemoryStoreError::LockPoisoned)?;
+                    // Under the publication lock no finalization is adding
+                    // points. An index that is still marked is one a stopped
+                    // catch-up could not unload: it is replaced, not served.
+                    if matches!(
+                        indices.get(scope.session_id()),
+                        Some(ScopedIndexState::Live(index)) if index.catching_up
+                    ) {
+                        indices.remove(scope.session_id());
+                    }
                     match indices
                         .entry(scope.session_id().clone())
                         .or_insert(ScopedIndexState::Live(rebuilt))
@@ -3949,6 +4151,57 @@ mod tests {
             Some(entry_text("other", 2))
         );
         assert_eq!(store.hnsw_point_count(), 47);
+    }
+
+    /// A catch-up that stops before it has added its points leaves no index
+    /// short of its rows: the scope is unloaded, and its next search builds
+    /// the index from the database, the stage's rows included. The
+    /// finalization itself has answered: its rows are committed.
+    #[tokio::test]
+    async fn a_catch_up_that_stops_leaves_the_scope_to_its_next_load() {
+        let dir = TempDir::new().unwrap();
+        let memory_dir = dir.path().join("memory");
+        let session_id = SessionId::new();
+        let scope = MemorySearchScope::for_session(session_id.clone());
+        let projection = compaction_projection(&session_id, "parent-stopped", "revision-stopped");
+        let store = HnswMemoryStore::open(&memory_dir).unwrap();
+        store
+            .index_scoped_batch(entry_batch(&session_id, "earlier", 30))
+            .await
+            .unwrap();
+        store
+            .stage_compaction_batch(projection.clone(), entry_batch(&session_id, "staged", 12))
+            .await
+            .unwrap();
+
+        store.arm_finalize_catch_up_stop();
+        let receipt = store.finalize_compaction_batch(&projection).await.unwrap();
+        assert_eq!(receipt.indexed_entries, 12);
+        assert_eq!(
+            store.hnsw_index_count(),
+            0,
+            "the scope whose catch-up stopped is unloaded"
+        );
+        for (group, index) in [("staged", 7), ("earlier", 3)] {
+            assert_eq!(
+                nearest(&store, &scope, &entry_text(group, index)).await,
+                entry_text(group, index)
+            );
+        }
+        assert_eq!(store.hnsw_point_count(), 42);
+
+        // The next finalization finds a loaded and current index again.
+        let next = compaction_projection(&session_id, "parent-next", "revision-next");
+        store
+            .stage_compaction_batch(next.clone(), entry_batch(&session_id, "later", 4))
+            .await
+            .unwrap();
+        store.finalize_compaction_batch(&next).await.unwrap();
+        assert_eq!(store.hnsw_point_count(), 46);
+        assert_eq!(
+            nearest(&store, &scope, &entry_text("later", 2)).await,
+            entry_text("later", 2)
+        );
     }
 
     #[tokio::test]

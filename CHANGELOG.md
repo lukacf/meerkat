@@ -179,9 +179,12 @@ them.
   rows to an index that is loaded and holds the session's rows (about 12 ms
   a row at 10,000 rows in the same measurement), and does no index work for
   a session whose index is not loaded: that session's first memory search
-  loads it, as before. An index that another process's writes have left
-  behind is still built again. Search results and the stored format are
-  unchanged.
+  loads it, as before. It answers once the rows are committed: the session
+  settles and takes its next work then, the rows are added to the loaded
+  index behind the answer, and a memory search of that session waits for
+  them instead of answering without them. An index that another process's
+  writes have left behind is still built again, before the answer. Search
+  results and the stored format are unchanged.
 
 ### Security
 

@@ -5143,6 +5143,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Running`
 - On: `RecoverRosterMemberRetiring`(agent_identity, agent_runtime_id, fence_token, generation, session_id, host_id)
 - Guards:
+  - `not_already_retiring`
   - `runtime_recovered`
   - `identity_matches`
   - `generation_matches`

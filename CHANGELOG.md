@@ -106,14 +106,17 @@ them.
   `SpiRuntimeStore::save_session_documents_whole`. It is refused while the
   store declares the segmented layout, and nothing calls it at an open. It
   examines every session of the realm (a session that is not in memory
-  costs a read of its rows and none of its documents, so the first call
-  after a restart reads the rows of every session at rest) and saves each
-  one that holds segments whole in one batch that re-bases the session's
-  scope, so that the manifests, the segments and every row that carried one
-  leave the store with it; a session in the middle of a run is saved like
-  any other. Its answer (`WholeDocumentsReport`) names the sessions it
-  saved and each session it could not examine or save, with the cause, and
-  it can be called again at any time.
+  costs a read of its rows and of no chunk, so the first call after a
+  restart reads the rows of every session at rest and no whole document
+  above 256 KiB) and saves each one that holds segments whole in one batch
+  that re-bases the session's scope, so that the manifests, the segments and
+  every row that carried one leave the store with it; a session in the
+  middle of a run is saved like any other. Its answer
+  (`WholeDocumentsReport`) names the sessions it saved and each session it
+  could not examine or save, with the cause, and it can be called again at
+  any time. A session whose batch did not land refuses until the realm is
+  reopened, and the realm's listings with it, so make the call when the
+  process can be restarted.
   `SpiRuntimeStore::sessions_holding_segments` lists the sessions that hold
   segments without writing anything (`SegmentedSessions`). See "Session
   Documents" in `docs/reference/host-store-spi.mdx`.

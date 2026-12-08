@@ -988,7 +988,12 @@ pub enum HostStoreError {
 ///
 /// The declaration decides only what a save writes. Core reads both forms
 /// whatever is declared, so a host may change it between two opens: each
-/// session takes the declared form at its next save.
+/// session takes the declared form at its next save. Withdrawing the
+/// declaration is therefore not enough to go back to a release that reads
+/// only whole documents: a session that no turn saves again (an archived
+/// one, a retired or destroyed member's) keeps its segments until the host
+/// has them saved whole. The host store reference says how, under "Going
+/// Back To A Release Without Segments".
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SessionDocumentLayout {
@@ -1000,8 +1005,10 @@ pub enum SessionDocumentLayout {
     /// of the session's scope under its digest, and a small manifest that
     /// names them in order. A save appends the segments the scope does not
     /// hold yet and the manifest, so its cost follows what changed, not the
-    /// length of the session. A release that does not know this form refuses
-    /// a session saved in it.
+    /// length of the session. A release that does not know this form cannot
+    /// read a session saved in it, and withdrawing the declaration does not
+    /// by itself bring every session back to the whole form (see the type's
+    /// documentation).
     Segmented,
 }
 
@@ -1073,7 +1080,9 @@ pub trait HostStore: Send + Sync {
     /// that may open the realm runs a release that reads it: from then on a
     /// save of a long session writes what the save changed. This is a
     /// declaration, not an obligation: the store keeps the same opaque heads
-    /// and rows either way.
+    /// and rows either way. Withdrawing it later is not enough to go back to
+    /// a release that reads only whole documents (see
+    /// [`SessionDocumentLayout`]).
     fn session_document_layout(&self) -> SessionDocumentLayout {
         SessionDocumentLayout::Whole
     }

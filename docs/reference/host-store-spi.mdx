@@ -208,7 +208,12 @@ What the segmented form costs:
   hands the document on. A manifest that names a segment the scope does not
   hold, a segment that differs from its digest, a manifest whose length does
   not match its segments, and a manifest of a form the release does not know
-  each refuse the session as corrupt, typed, with nothing put together.
+  each refuse the session as corrupt, typed, with nothing put together. The
+  session's scope is not poisoned by it, as it is not by a damaged chunk of a
+  whole document: a later read of the session fails the same way, and the
+  answers for the realm as a whole (the session listing, the delivery
+  authority listing, the controller custody) hold. When recovery must act on
+  such a session at open, the open of the realm fails.
 
 Measured on Core's in-memory test store, with rounds that each append about
 1 KiB to the session. Bytes are the heads and rows of the batches a save
@@ -270,7 +275,8 @@ segments:
    its `HostStoreRealm`. Nothing calls it at an open. It examines every
    session of the realm, archived ones and the sessions of retired or
    destroyed members included, and saves each one that holds segments whole
-   in one batch. That batch re-bases the session's scope (see
+   in one batch (after the chunk batches of a document above 256 KiB). That
+   batch re-bases the session's scope (see
    [Retention](#retention)): the manifests, the segments and every row that
    carried one leave the store with it, so the store holds a session in one
    form or the other, never between. A session in the middle of a run is
@@ -280,24 +286,39 @@ segments:
    the store refuses (poisoned or quarantined), a document that does not hold
    together, a batch that did not land. A session whose batch did not land
    refuses every call until the realm is reopened, as after any batch that
-   did not land: restart and call again. The call can be made as often as
-   needed, and after an interruption it saves what is left.
+   did not land, and while a session's scope refuses that way the session
+   listing, the delivery authority listing and the controller custody refuse
+   for the whole realm. So make the call when the process can be restarted:
+   after such a failure, restart and call again. The call can be made as
+   often as needed, and after an interruption it saves what is left.
 4. Go back once `is_clear()` answers true. `sessions_holding_segments()`
    answers the same question without writing anything, at any time, also
    while the store still declares `Segmented`: it lists the sessions that
-   hold segments and the ones it could not examine.
+   hold segments and the ones it could not examine. A session that can never
+   be saved (its document does not hold together, or its scope stays
+   quarantined) stays in `not_saved`, and the answer never turns clear.
+   Going back with it costs, for that one session, what is described above:
+   the older release does not open the realm if recovery must act on it, and
+   otherwise loses its three realm-wide answers at each read of it until a
+   restart. Repair it in the store first, or go back knowing that.
 
 What the two calls need of the store: for a session that is not in memory,
-one read of its rows and none of its documents (a whole document above
-256 KiB sits in a chunk, which this read does not open); for each session
-that holds segments, one load of its body and one save that writes its
-documents whole. The first call after a restart therefore reads the rows of
-every session at rest, since Core keeps no list of the sessions that hold
-segments. The calls work through the sessions up to 16 at once, each under
-its own scope as any call on it, and they remember a session they found
-whole until its body is loaded, so a second call does not read it again. A
-session the save rewrote is in memory afterwards, as after any call on it;
-an archived session's body leaves memory again once its batch landed.
+one read of its rows and of no chunk, so a whole document above 256 KiB,
+which sits in a chunk, is not read; for each session that holds segments,
+one load of its body and one save that writes its documents whole. The first
+call after a restart therefore reads the rows of every session at rest,
+since Core keeps no list of the sessions that hold segments. The calls work
+through the sessions up to 16 at once, each under its own scope as any call
+on it, and they remember a session they found whole until its body is
+loaded, so a second call does not read it again.
+
+After the save, memory holds the documents of every session it saved that
+is not archived (an idle session's, a retired or destroyed member's), as
+after any call on them, until the restart. An archived session's body leaves
+memory again once its batch landed, and a session found whole is not loaded
+at all. A process that is ended for lack of memory during the call loses
+nothing: each session is saved in one batch, and the next call saves what is
+left.
 
 ## Errors
 

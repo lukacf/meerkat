@@ -440,8 +440,10 @@ impl HostStoreRealm {
     ///
     /// Every session of the realm is examined, archived ones and the
     /// sessions of retired or destroyed members included. A session that is
-    /// not in memory costs a read of its journal rows and none of its
-    /// documents. A session the store refuses is named in
+    /// not in memory costs a read of its journal rows and of no chunk (a
+    /// whole document above 256 KiB sits in a chunk and is not read), so the
+    /// first call after a restart reads the rows of every session at rest.
+    /// A session the store refuses is named in
     /// [`SegmentedSessions::unexamined`], never left out.
     ///
     /// # Errors
@@ -475,6 +477,14 @@ impl HostStoreRealm {
     /// included; it names the sessions it saved and each one it could not
     /// save, with the cause. It can be made again at any time, and after an
     /// interruption it saves what is left. Nothing calls it at an open.
+    ///
+    /// A session whose batch did not land refuses every call until the realm
+    /// is reopened, as after any batch that did not land, and
+    /// [`HostStoreReadiness`] names its scope. While it refuses, the realm's
+    /// session listing, delivery authority listing and controller custody
+    /// refuse too, so make the call when the process can be restarted. After
+    /// the call, memory holds the documents of every session it saved that
+    /// is not archived, until the restart.
     ///
     /// # Errors
     /// A store that still declares the segmented layout, a realm that

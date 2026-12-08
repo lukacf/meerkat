@@ -428,7 +428,9 @@ such a release: withdraw the declaration, restart, and call
 `provider.save_session_documents_whole()` (also on the provider's
 `HostStoreRealm`). It saves every document the realm still holds as segments
 whole and names the sessions it saved and the ones it could not save; go
-back once its answer's `is_clear()` is true.
+back once its answer's `is_clear()` is true. Make the call when the process
+can be restarted: a session whose batch did not land refuses until the
+restart, and `provider.readiness()` names its scope.
 `provider.sessions_holding_segments()` lists the sessions that still hold
 segments, without writing anything.
 

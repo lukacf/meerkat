@@ -239,6 +239,18 @@ them.
   delivery, with `StaleSessionBinding` reserved for the remaining stale-session
   cases.
 
+- A mob created for an owner session is stored with its owner or not at
+  all. A create that binds its mob to an owner session (a session's own
+  mob, its delegation mob, a temporary council's mob) wrote the mob's
+  creation and that binding in two steps. A create that was interrupted
+  between the two (the host stopped, or the second write failed) left a
+  stored mob that had lost its owner: the next start restored it as a mob
+  no session owns. The two are now written in one step, in every store
+  (SQLite, in memory, external storage), so after such an interruption the
+  create left nothing or everything. The stored events, their order and
+  their cursors are unchanged. A store that already holds a mob without its
+  owner is not repaired by this change.
+
 - The mobs guide, the built-in tools reference and the documentation of
   `MobHandle::member_recorded_progress` said more than the mob does. They
   said that the mob records a member's work in flight and health class when

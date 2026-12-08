@@ -306,3 +306,129 @@ async fn a_resume_recovers_the_owner_binding_written_with_the_creation() {
     );
     resumed.shutdown().await.expect("shutdown the resumed mob");
 }
+
+/// The stores' own seam, on SQLite and in memory. A creation handed to a
+/// store with its owner binding is appended whole: the creation at the
+/// log's first cursor, the binding at the second, and a live subscriber
+/// receives the two in that order. A second event that is not that mob's
+/// owner binding refuses the creation before anything is written.
+#[tokio::test]
+async fn a_store_takes_a_creation_and_its_owner_binding_together_or_refuses_both() {
+    let directory = tempfile::tempdir().expect("binding fixture");
+    let storages = [
+        (
+            "on SQLite",
+            MobStorage::persistent(directory.path().join("mob.sqlite3"))
+                .expect("durable mob store"),
+        ),
+        ("in memory", MobStorage::in_memory()),
+    ];
+    for (store, storage) in storages {
+        let definition = definition_for_binding_row("stored");
+        let mob_id = definition.id.clone();
+        let owner = SessionId::new();
+        let created = NewMobEvent {
+            mob_id: mob_id.clone(),
+            timestamp: None,
+            kind: MobEventKind::MobCreated {
+                definition: Box::new(definition),
+            },
+        };
+        let owner_binding_of = |mob_id: &MobId| NewMobEvent {
+            mob_id: mob_id.clone(),
+            timestamp: None,
+            kind: MobEventKind::MobOwnerBridgeSessionBound {
+                bridge_session_id: owner.clone(),
+                destroy_on_owner_archive: true,
+                implicit_delegation_mob: false,
+            },
+        };
+
+        let not_this_mobs_binding = [
+            (
+                "another mob's owner binding",
+                owner_binding_of(&MobId::from("another-mob")),
+            ),
+            (
+                "an event that is no owner binding",
+                NewMobEvent {
+                    mob_id: mob_id.clone(),
+                    timestamp: None,
+                    kind: MobEventKind::MobCompleted,
+                },
+            ),
+        ];
+        for (what, second) in not_this_mobs_binding {
+            let refused = storage
+                .events
+                .append_creation(
+                    created.clone(),
+                    Some(second),
+                    meerkat_core::service::MobIncarnationId::mint(),
+                    &crate::MobProvenance::Host,
+                )
+                .await;
+            assert!(
+                matches!(&refused, Err(MobStoreError::Internal(_))),
+                "a creation with {what} is refused {store}: {refused:?}"
+            );
+            assert!(
+                storage
+                    .is_event_log_empty()
+                    .await
+                    .expect("event log emptiness"),
+                "a creation refused for {what} wrote an event {store}"
+            );
+            assert_eq!(
+                storage
+                    .unfinalized_creation_mob()
+                    .await
+                    .expect("creation record read"),
+                None,
+                "a creation refused for {what} wrote its record {store}"
+            );
+        }
+
+        let mut live = storage.events.subscribe().expect("subscribe to the store");
+        let stored = storage
+            .events
+            .append_creation(
+                created,
+                Some(owner_binding_of(&mob_id)),
+                meerkat_core::service::MobIncarnationId::mint(),
+                &crate::MobProvenance::Host,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("the creation is appended {store}: {error}"));
+        assert_eq!(
+            stored.cursor, 1,
+            "the store answers the stored MobCreated {store}"
+        );
+        assert_eq!(
+            first_two_events(&storage).await,
+            CREATION_WITH_OWNER,
+            "the creation and its owner binding {store}"
+        );
+        assert_eq!(
+            storage
+                .unfinalized_creation_mob()
+                .await
+                .expect("creation record read"),
+            Some(mob_id),
+            "the creation record {store}"
+        );
+        let mut received = Vec::new();
+        for _ in 0..2 {
+            let event = tokio::time::timeout(Duration::from_secs(10), live.recv())
+                .await
+                .unwrap_or_else(|_| panic!("a live event arrives {store}"))
+                .unwrap_or_else(|error| panic!("a live event {store}: {error}"));
+            received.push(event);
+        }
+        assert_eq!(
+            cursors_and_kinds(&received),
+            CREATION_WITH_OWNER,
+            "a subscriber receives the creation, then its owner binding {store}"
+        );
+    }
+}

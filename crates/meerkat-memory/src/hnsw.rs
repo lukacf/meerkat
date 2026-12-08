@@ -492,6 +492,8 @@ fn open_connection(path: &Path) -> Result<MemoryConn, MemoryStoreError> {
 /// Nothing is stored: the count lives in this process, so it knows the
 /// heals of this process only. It is read and moved without any lock of a
 /// store; the registry's own lock is held for one lookup at a store's open.
+/// A file is found there by its canonical path, so two paths that reach one
+/// file by a hard link are two files to the count.
 #[derive(Clone)]
 struct HealGeneration(Arc<std::sync::atomic::AtomicU64>);
 

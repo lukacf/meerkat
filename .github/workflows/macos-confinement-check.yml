@@ -67,6 +67,27 @@ jobs:
           shared-key: macos-confinement-${{ matrix.suite }}
           cache-bin: "false"
           cache-on-failure: true
+      - name: Native trust service metadata
+        if: ${{ matrix.suite == 'sandbox' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            /usr/bin/sw_vers
+            /usr/bin/curl --version
+            for plist in /System/Library/LaunchAgents/com.apple.TrustEvaluationAgent.plist /System/Library/LaunchDaemons/com.apple.TrustEvaluationAgent.system.plist; do
+              if [[ -f "$plist" ]]; then
+                /usr/bin/plutil -p "$plist"
+              else
+                echo "Not installed: $plist"
+              fi
+            done
+            if /usr/bin/man -w 8 TrustEvaluationAgent; then
+              MANPAGER=cat /usr/bin/man 8 TrustEvaluationAgent
+            else
+              echo 'No installed TrustEvaluationAgent manual page'
+            fi
+          } 2>&1 | tee "${RUNNER_TEMP}/macos-confinement-platform.log"
       - name: Actual confined launches
         shell: bash
         run: |

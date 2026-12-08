@@ -55,13 +55,14 @@ const BASELINE: &str = r#"(version 1)
 // verify a server certificate: the system resolver's socket and service name
 // (a lookup is answered by that daemon, not by an IP socket of the process)
 // and the system certificate authority files. Apple's native TLS verification
-// also calls its trust evaluation service; CA files alone do not enable that
+// also calls TrustEvaluationAgent (observed by the native acceptance lane);
+// CA files alone do not enable that
 // backend. No keychain service or other Unix socket is granted. Whether the
 // resolver asks for its socket, service name or both differs between macOS
 // versions, so both are named.
 const RESOLVER_SOCKET_PATH: &str = "/private/var/run/mDNSResponder";
 const RESOLVER_SERVICE_NAME: &str = "com.apple.dnssd.service";
-const TRUST_SERVICE_NAME: &str = "com.apple.trustd.agent";
+const TRUST_SERVICE_NAME: &str = "com.apple.TrustEvaluationAgent";
 const SYSTEM_CA_DIRECTORY: &str = "/private/etc/ssl";
 
 fn quote(value: &str) -> Result<String, ConfinementRefusal> {
@@ -539,7 +540,8 @@ mod tests {
     const RESOLVER_SOCKET: &str = "(allow network-outbound (remote unix-socket (literal \"/private/var/run/mDNSResponder\")))\n";
     const RESOLVER_SERVICE: &str =
         "(allow mach-lookup (global-name \"com.apple.dnssd.service\"))\n";
-    const TRUST_SERVICE: &str = "(allow mach-lookup (global-name \"com.apple.trustd.agent\"))\n";
+    const TRUST_SERVICE: &str =
+        "(allow mach-lookup (global-name \"com.apple.TrustEvaluationAgent\"))\n";
     const SYSTEM_CA_FILES: &str = "(allow file-read* (require-any (literal \"/private/etc/ssl\") (subpath \"/private/etc/ssl\")))\n";
 
     /// IP access without name resolution reaches addresses only. A launch

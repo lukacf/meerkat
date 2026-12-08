@@ -280,6 +280,8 @@ A member private to a person (its roster labels carry `console.private_to`: a Co
 
 A member that is not a registered agent and is not private to a person keeps its agent memory under its member name: a member created later under the same name continues that memory. Give such members names you do not reuse for unrelated work.
 
+Where the memory steward is enabled, the tool has two more actions, `verdicts` and `keep`, with which a member reads and answers the open verdicts of the steward's usage audit on its own records: see [Usage-audit verdicts](#usage-audit-verdicts). Without a steward the tool is exactly as described above.
+
 ## Content trust and session taint
 
 A memory tool that can be poisoned by prompt injection is worse than no memory tool, so the recorder ships with a deterministic firewall:
@@ -342,6 +344,33 @@ A limit is not a privacy boundary between the identities of one gateway. One dre
 
 With or without a limit, a dream writes only into a scope it covers; a create into any other scope is dropped. A per-mob dream (`per_mob`), for one, writes only into its own mob's scope and its members' scopes.
 
+## Usage-audit verdicts
+
+In a dream, the memory steward's usage audit judges the records that were put into turns. A record that no reply depended on gets a `dead_weight` verdict, and the verdict stays open until something settles it. A verdict judges one revision of a record, and three things settle it:
+
+- **The record is rewritten.** An update that takes effect replaces the judged revision, and the store settles every open verdict on that revision in the transaction that replaces it, whoever rewrote the record: the member's own `update`, a host's update call or the steward. An update that is held for review replaces nothing, so the verdict stays open until the edit is released.
+- **The record is forgotten.** A forget settles them the same way, whoever asked for it: the member's own `forget`, `meta/agent_memory/forget` and `forget_in_scope`, the memory panel's **Remove**, a steward tombstone, or the step that sets the notes of a plain member name aside.
+- **The record is kept.** The record's keeper answers that it stays as it is, and says why.
+
+A settled verdict records what happened (`kept` with the reason, `superseded` with the revision that replaced the judged one, or `tombstoned`), who did it and when. It is no longer listed as open: not in the memory panel (`meta/memory/panel/audit_verdicts`) and not to the member.
+
+A verdict the audit queues on a revision that was already replaced or forgotten is stored settled. A memory database written before verdicts were settled this way can hold open verdicts on such revisions. They are settled when the realm's database is opened: at most 4,096 per open, the oldest first, with one log line that says how many and whether more remain for the next open. What happened is read from the record's status and the time from the record; nobody is named as the one who did it, because nobody was recorded. An open never settles a verdict on a record that is still active.
+
+The usage audit does not judge a revision again once its keeper answered `keep`: the answer stands for as long as that revision is the record's content. When the record is rewritten, the new revision is judged like any other.
+
+### A member answers its own verdicts
+
+Where the memory steward is enabled (`agent_memory.steward.enabled` on the gateway, `persistent_agent_memory_stack` with its steward enabled on the Rust builder), the `memory` tool has two more actions:
+
+- `verdicts` lists the member's own records that an open `dead_weight` verdict stands against, the one that has waited longest first. It answers `{records, next_cursor}`: a page of at most `max_entries` records (by default the configured `max_entries`, at most 32) and the `next_cursor` to pass back as `cursor` for the next page (`null` on the last one). Each record is whole, as `recall` answers it, with `created_at_ms`, its `usage` (`injected_count`, `turn_injections`, `last_injected_at_ms`, `explicit_recall_count`, `last_recalled_at_ms`, `judged_useful_count`) and the `verdict` (`verdict`, `times_judged`, `first_judged_at_ms`, `last_judged_at_ms`). The usage figures count the record's current revision. Listing is no recall: it changes no usage counter.
+- `keep` with `memory_id` and `reason` settles the open `dead_weight` verdicts of that record with the reason and the member's name. The reason is at most 400 bytes and is refused where a record's text would be (a secret pattern). A record that no open verdict stands against is answered as such, and nothing is settled.
+
+Both read and write the scope the host bound the tool to, the member's own identity scope. No argument names another scope, so a member is shown no record of another member, and a `keep` that names one is answered as an id no record of its scope has, like a `forget`. The steward's own rationale for a verdict is not shown to the member: a model wrote it over transcripts that can hold untrusted content, and a verdict records nothing that says its words are free of it.
+
+Without a steward nothing queues a verdict, and the tool is the one described under [The `memory` recorder tool](#the-memory-recorder-tool): the same name, description and input schema, and the two action names are answered as actions it does not have. A member private to a person and a Console side chat keep that tool either way; their verdicts are settled by an update or a forget like any other.
+
+Rust hosts reach the same two calls on the provider: `AgentMemoryProvider::open_verdicts` and `AgentMemoryProvider::keep_record`, for a scope and with the resolver the host names (`supports_verdict_review` says whether a provider has them; the bundled SQLite store does). A page read there carries each verdict whole, the steward's rationale included. That rationale is model-written text over transcripts that can include untrusted content, so a host that shows it to a member must treat it as untrusted. A keep's reason is the answering model's own text and is no more trusted than that.
+
 ## Removing and purging records
 
 Three calls take a record out of what agents are given, in two steps. They reach an identity's scope, a mob's scope and the realm's scope. A person's operator-scoped record can be neither removed nor purged by them.
@@ -364,7 +393,7 @@ A member that is private to a person and is not a registered agent keeps its mem
 
 A note that was set aside from a plain member name is no member's memory. Under the name it was set aside from, a host purges it, and retires it where it is not retired yet; on the Console an access administrator alone does, and anybody else's request changes nothing. `forget_in_scope` reaches neither kind of record.
 
-What a purge blanks, in one transaction: the record's title, description, body and tags, and the free text of its verification claim; the same in every earlier version the record replaced (each `update` leaves one); and the rationale text in those records' own audit rows, the op's and a quarantine reviewer's. The content digest column of each blanked record is set to a fixed value. The rows stay, with their ids, scope, kind, trust, status and timestamps, so references to them stay valid, and one audit row per record blanked records the purge and who made it. `purged_ids` lists every record that was blanked.
+What a purge blanks, in one transaction: the record's title, description, body and tags, and the free text of its verification claim; the same in every earlier version the record replaced (each `update` leaves one); the rationale text in those records' own audit rows, the op's and a quarantine reviewer's; and the reason of each `keep` that settled a usage-audit verdict on one of them (who kept it, and when, stay). The content digest column of each blanked record is set to a fixed value. The rows stay, with their ids, scope, kind, trust, status and timestamps, so references to them stay valid, and one audit row per record blanked records the purge and who made it. `purged_ids` lists every record that was blanked.
 
 The SQLite store follows committed replacements, including when an older version has since been retired. A quarantined update that did not replace its prior does not bring that prior into the purge. If the store cannot establish the history, the purge fails without blanking any revision. The record's id is kept, and an id made by the store was derived from the title and body the record was created with.
 

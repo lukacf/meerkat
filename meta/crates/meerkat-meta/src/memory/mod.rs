@@ -26,6 +26,7 @@ pub mod sqlite_store;
 pub mod staged;
 pub mod steward;
 pub mod taint;
+pub mod verdicts;
 
 pub use capabilities::{
     DreamAuditVerdict, DreamRunAudit, EvidenceRefResolver, GATED_PROMOTION_EXPIRY_MS,
@@ -85,4 +86,8 @@ pub use taint::{
     CompactionResetSink, ContentTrustConfig, LlmWriteGate, MemberAgentEventSink,
     SessionTaintTracker, TaintLlmWriteGate, TaintObserverGuard, TaintState, ToolContentTrust,
     spawn_member_event_observer, spawn_taint_observer,
+};
+pub use verdicts::{
+    DEAD_WEIGHT_VERDICT, MAX_KEEP_REASON_BYTES, MAX_OPEN_VERDICTS_PAGE, OpenVerdictCursor,
+    OpenVerdictsPage, ReadResolution, RecordUnderVerdict, VerdictKeepReceipt, VerdictResolution,
 };

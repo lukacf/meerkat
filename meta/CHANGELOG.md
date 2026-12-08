@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- A member can read and answer the memory steward's usage-audit verdicts on its own records. Where the steward is enabled, the `memory` tool has two more actions: `verdicts` lists, in pages, the member's own records that an open `dead_weight` verdict stands against, each whole with its usage figures, and `keep` with a `reason` settles the open verdicts of one record with that reason and the member's name. Both act on the scope the host bound the tool to, so a member reads and settles nothing of another member, and the steward's own rationale is not shown to it. The usage audit does not judge a kept revision again until the record is rewritten, and a purge blanks the reason of a keep with the record it is about. Without a steward the tool's name, description and input schema are unchanged. See [Usage-audit verdicts](docs/concepts/memory.mdx#usage-audit-verdicts).
+- Rust: `AgentMemoryProvider::open_verdicts`, `keep_record` and `supports_verdict_review`, and `StewardStore::kept_revisions`, are provided methods (the bundled SQLite store implements them), with the types of `memory::verdicts` (`VerdictResolution`, `ReadResolution`, `OpenVerdictsPage`, `RecordUnderVerdict`, `OpenVerdictCursor`, `VerdictKeepReceipt`). A custom provider or steward store compiles unchanged and offers none of it.
+
+### Fixed
+
+- An open usage-audit verdict is settled when its record is rewritten or forgotten, in the transaction that changes the record and whoever changes it: the member's `memory` tool, a host call, the memory panel or the steward. Before, it stayed open, and the list of open verdicts (`meta/memory/panel/audit_verdicts`) kept naming records that no longer held the judged text. An update that is held for review settles nothing until it is released. A verdict queued on a revision that was already replaced or forgotten is stored settled. A settled verdict records what happened, who did it and when; the memory database keeps its schema version.
+- When a realm's memory database is opened, open verdicts on records that were rewritten or forgotten earlier are settled from the record's status: at most 4,096 per open, the oldest first, with one log line that says how many. This is the one change a deployment sees without anybody acting, and it applies to a store an earlier release wrote. No verdict on a record that is still active is changed by it.
+
 ### Security
 
 - `serde_json` is updated from 1.0.154 to 1.0.157 for RUSTSEC-2026-0649 and

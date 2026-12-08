@@ -776,6 +776,52 @@ pub trait AgentMemoryProvider: Send + Sync {
         false
     }
 
+    // ---- open usage-audit verdicts and the keeper's answer ----
+    //
+    // A steward's usage audit queues a verdict on a record that was put
+    // into turns while no reply depended on it
+    // ([`crate::memory::verdicts`]). A record's keeper reads the open ones
+    // of a scope and answers them. Default-unsupported, like the surfaces
+    // above.
+
+    /// One page of the active records of `scope` that an open dead-weight
+    /// verdict of the usage audit stands against, each whole with its usage
+    /// and its open verdicts: the record that has waited longest first,
+    /// starting after `after`, at most `limit` records. The read marks no
+    /// recall on a record it shows.
+    async fn open_verdicts(
+        &self,
+        _scope: &MemoryScope,
+        _after: Option<crate::memory::verdicts::OpenVerdictCursor>,
+        _limit: usize,
+    ) -> Result<crate::memory::verdicts::OpenVerdictsPage, AgentMemoryError> {
+        Err(AgentMemoryError::Unsupported(
+            "provider keeps no usage-audit verdicts".to_string(),
+        ))
+    }
+
+    /// The keeper's answer that the record `memory_id` names in `scope` is
+    /// kept: every open dead-weight verdict on its active revision is
+    /// settled with `reason` and `resolved_by`. `None` when `memory_id`
+    /// names no record of `scope` that has an active revision (an id no
+    /// record has, a record of another scope, a forgotten one); a record no
+    /// open verdict stands against answers a receipt that settled none.
+    async fn keep_record(
+        &self,
+        _scope: &MemoryScope,
+        _memory_id: &str,
+        _reason: &str,
+        _resolved_by: crate::memory::records::MemoryAuthor,
+    ) -> Result<Option<crate::memory::verdicts::VerdictKeepReceipt>, AgentMemoryError> {
+        Err(AgentMemoryError::Unsupported(
+            "provider keeps no usage-audit verdicts".to_string(),
+        ))
+    }
+
+    fn supports_verdict_review(&self) -> bool {
+        false
+    }
+
     // ------------------------------------------------------------------
     // Judgment-plane capability accessors (M4 de-weld). These replace the
     // old `as_sqlite_store()` downcast: wiring probes for the ABSTRACT
@@ -839,6 +885,10 @@ pub struct AgentMemoryCustomizer {
     /// Which agents are listed their own memory only
     /// ([`Self::with_own_memory_only`]); none without it.
     own_memory_only: Option<crate::memory::own_memory_only::OwnMemoryOnly>,
+    /// Whether the `memory` tool of the agents it builds has the two
+    /// actions over the usage audit's verdicts
+    /// ([`Self::with_verdict_review`]).
+    verdict_review: bool,
 }
 
 /// Ambient per-turn memory injection plus inbound defanging. Thin caller
@@ -1310,6 +1360,7 @@ impl AgentMemoryCustomizer {
             coordinator: RecallCoordinator::new(provider, config),
             profile_memory_policy: BTreeMap::new(),
             own_memory_only: None,
+            verdict_review: false,
         }
     }
 
@@ -1323,7 +1374,22 @@ impl AgentMemoryCustomizer {
             coordinator: RecallCoordinator::new(provider, config),
             profile_memory_policy: BTreeMap::new(),
             own_memory_only: None,
+            verdict_review: false,
         }
+    }
+
+    /// Give the `memory` tool of the agents this customizer builds the two
+    /// actions over the usage audit's verdicts: `verdicts`, which lists the
+    /// agent's own records an open dead-weight verdict stands against, and
+    /// `keep`, which answers one. The gateway's compositions say so where
+    /// the steward of the agents' realm is enabled: only a steward queues a
+    /// verdict. Without it (the default), and over a provider that keeps no
+    /// verdicts, the tool is the one a build without the two actions has:
+    /// the same name, description and input schema.
+    #[must_use]
+    pub(crate) fn with_verdict_review(mut self, offered: bool) -> Self {
+        self.verdict_review = offered;
+        self
     }
 
     /// The agents that are listed their own memory only: the memory index
@@ -1602,7 +1668,8 @@ impl AgentCustomizer for AgentMemoryCustomizer {
                     .runtime_services
                     .mob_handle()
                     .map(|handle| handle.mob_id().as_str().to_string()),
-            );
+            )
+            .offering_verdict_review(self.verdict_review);
             let inner_tools = draft.local_external_tools.dispatcher();
             draft.local_external_tools = super::types::LocalExternalToolOverlay::new(Arc::new(
                 RecorderToolDispatcher::new(inner_tools, recorder),
@@ -1860,6 +1927,83 @@ fn memory_tool_def() -> meerkat_core::ToolDef {
     }
 }
 
+/// What the description of a `memory` tool gains with the two actions over
+/// the usage audit's verdicts: it follows the description every `memory`
+/// tool has.
+const VERDICT_REVIEW_DESCRIPTION: &str = " `verdicts` lists, in pages, the records of yours that \
+     the memory steward's usage audit judged dead weight (put into your turns while no reply \
+     depended on them), each whole with its usage figures; pass its `next_cursor` back as \
+     `cursor` to read on. Answer each one: `update` it, `forget` it, or `keep` it with a \
+     `reason`. Each of the three settles the verdict.";
+
+/// The input schema of a `memory` tool with the two actions over the usage
+/// audit's verdicts: [`memory_tool_input_schema`] with their two names
+/// among the actions, their two arguments, and the two arguments they
+/// share with other actions described for them too. Everything else is that
+/// schema's.
+fn memory_tool_input_schema_with_verdict_review() -> serde_json::Value {
+    let mut schema = memory_tool_input_schema();
+    let Some(properties) = schema
+        .get_mut("properties")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return schema;
+    };
+    if let Some(actions) = properties
+        .get_mut("action")
+        .and_then(|action| action.get_mut("enum"))
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        actions.push("verdicts".into());
+        actions.push("keep".into());
+    }
+    for (argument, description) in [
+        (
+            "memory_id",
+            "The record's id (update/forget/keep; in recall, to read that one record whole). A \
+             record keeps its id across updates.",
+        ),
+        (
+            "max_entries",
+            "Recall result cap; in verdicts, the page size.",
+        ),
+    ] {
+        if let Some(described) = properties
+            .get_mut(argument)
+            .and_then(|argument| argument.get_mut("description"))
+        {
+            *described = description.into();
+        }
+    }
+    properties.insert(
+        "cursor".to_string(),
+        serde_json::json!({
+            "type": "string",
+            "description": "Where the last `verdicts` page ended: its `next_cursor`, as it was \
+                            given. Omit to read from the start."
+        }),
+    );
+    properties.insert(
+        "reason".to_string(),
+        serde_json::json!({
+            "type": "string",
+            "description": "Why the record is kept (required for keep)."
+        }),
+    );
+    schema
+}
+
+/// The `memory` tool with the two actions over the usage audit's verdicts
+/// (`verdicts`, `keep`): [`memory_tool_def`] with the sentence that says
+/// what they do and the schema that takes them. Its name and its provenance
+/// are that tool's, so a session's record of the tool names both.
+fn memory_tool_def_with_verdict_review() -> meerkat_core::ToolDef {
+    let mut def = memory_tool_def();
+    def.description.push_str(VERDICT_REVIEW_DESCRIPTION);
+    def.input_schema = memory_tool_input_schema_with_verdict_review();
+    def
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MemoryToolArgs {
@@ -1886,6 +2030,72 @@ struct MemoryToolArgs {
     max_entries: Option<usize>,
 }
 
+/// What a `verdicts` or a `keep` call names beside the arguments every
+/// `memory` call can name.
+#[derive(Default)]
+struct VerdictReviewArgs {
+    cursor: Option<String>,
+    reason: Option<String>,
+}
+
+/// The arguments of a call of a `memory` tool that has the two actions over
+/// the usage audit's verdicts: [`MemoryToolArgs`] and theirs. A tool
+/// without the two actions takes [`MemoryToolArgs`] alone, and refuses
+/// theirs as it refuses any name it does not know.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemoryToolArgsWithVerdictReview {
+    action: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    epistemic: Option<String>,
+    #[serde(default)]
+    verification_evidence: Option<String>,
+    #[serde(default)]
+    memory_id: Option<String>,
+    #[serde(default)]
+    query_text: Option<String>,
+    #[serde(default)]
+    max_entries: Option<usize>,
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+impl MemoryToolArgsWithVerdictReview {
+    fn split(self) -> (MemoryToolArgs, VerdictReviewArgs) {
+        (
+            MemoryToolArgs {
+                action: self.action,
+                title: self.title,
+                body: self.body,
+                description: self.description,
+                tags: self.tags,
+                kind: self.kind,
+                epistemic: self.epistemic,
+                verification_evidence: self.verification_evidence,
+                memory_id: self.memory_id,
+                query_text: self.query_text,
+                max_entries: self.max_entries,
+            },
+            VerdictReviewArgs {
+                cursor: self.cursor,
+                reason: self.reason,
+            },
+        )
+    }
+}
+
 /// Per-build Recorder state (§8.2). One instance per materialized member;
 /// the identity and realm are pinned at build time so a compromised model
 /// cannot re-target another identity's scope through arguments.
@@ -1897,6 +2107,10 @@ pub(crate) struct MemoryRecorder {
     mob: Option<String>,
     /// Where the member's own records are kept.
     keeping: RecorderKeeping,
+    /// Whether the tool has the two actions over the usage audit's verdicts
+    /// on the member's own records (`verdicts`, `keep`): its composition
+    /// offers them and the provider keeps such verdicts.
+    verdict_review: bool,
 }
 
 /// Where a recorder keeps its member's own records. The author of every
@@ -1955,6 +2169,57 @@ impl MemoryRecorder {
             identity,
             mob,
             keeping: RecorderKeeping::Fixed(MemberMemoryKept::UnderItsName),
+            verdict_review: false,
+        }
+    }
+
+    /// This recorder, with the two actions over the usage audit's verdicts
+    /// on the member's own records (`verdicts` and `keep`) when `offered`
+    /// and the provider keeps such verdicts. A composition offers them
+    /// where the memory steward is enabled, which alone queues a verdict;
+    /// a recorder that is not offered them serves the `memory` tool as it
+    /// is without them ([`memory_tool_def`]), and so does a rebinding
+    /// recorder ([`RecorderToolDispatcher::rebinding`]).
+    pub(crate) fn offering_verdict_review(mut self, offered: bool) -> Self {
+        self.verdict_review = offered && self.provider.supports_verdict_review();
+        self
+    }
+
+    /// The `memory` tool this recorder serves.
+    fn tool_def(&self) -> meerkat_core::ToolDef {
+        if self.verdict_review {
+            memory_tool_def_with_verdict_review()
+        } else {
+            memory_tool_def()
+        }
+    }
+
+    /// The arguments of a `memory` call: the ones every `memory` tool
+    /// takes, and the two a tool with the actions over verdicts takes
+    /// beside them. A tool without those actions reads the call as it
+    /// always did, and refuses their arguments as names it does not know.
+    fn call_args(
+        &self,
+        call: meerkat_core::types::ToolCallView<'_>,
+    ) -> Result<(MemoryToolArgs, VerdictReviewArgs), serde_json::Error> {
+        if self.verdict_review {
+            call.parse_args::<MemoryToolArgsWithVerdictReview>()
+                .map(MemoryToolArgsWithVerdictReview::split)
+        } else {
+            call.parse_args::<MemoryToolArgs>()
+                .map(|args| (args, VerdictReviewArgs::default()))
+        }
+    }
+
+    /// What a call is told whose action this recorder's tool does not have.
+    fn unknown_action(&self, action: &str) -> String {
+        if self.verdict_review {
+            format!(
+                "unknown action '{action}' (expected remember, update, forget, recall, \
+                 propose_to_mob, verdicts, or keep)"
+            )
+        } else {
+            unknown_memory_action(action)
         }
     }
 
@@ -2023,7 +2288,12 @@ impl MemoryRecorder {
                 self.mob_scope().ok_or_else(propose_outside_mob)?,
                 meerkat_core::MemoryOperation::Propose,
             ),
-            other => return Err(unknown_memory_action(other)),
+            // The open verdicts on the member's own records are read from
+            // the scope those records are kept in, and a keep answers one
+            // there.
+            "verdicts" if self.verdict_review => (own_scope, meerkat_core::MemoryOperation::Read),
+            "keep" if self.verdict_review => (own_scope, meerkat_core::MemoryOperation::Write),
+            other => return Err(self.unknown_action(other)),
         };
         Ok(meerkat_core::ToolOperationTarget::MemoryOperation {
             scope: scope.operation_scope_ref(),
@@ -2168,9 +2438,16 @@ impl MemoryRecorder {
     /// One record as the `recall` action renders it: the whole record under
     /// its record id.
     fn render_whole_record(whole: &crate::memory::records::WholeMemoryRecord) -> serde_json::Value {
-        let record = &whole.record;
+        Self::render_record_under(&whole.record_id, &whole.record)
+    }
+
+    /// The revision `record` of a record, rendered whole under `record_id`.
+    fn render_record_under(
+        record_id: &str,
+        record: &crate::memory::records::MemoryRecord,
+    ) -> serde_json::Value {
         let mut rendered = serde_json::json!({
-            "memory_id": whole.record_id,
+            "memory_id": record_id,
             "kind": record.kind.as_str(),
             "title": record.title,
             "description": record.description,
@@ -2185,6 +2462,48 @@ impl MemoryRecorder {
             fields.insert(
                 "verification_evidence".to_string(),
                 serde_json::Value::String(claim.checked.clone()),
+            );
+        }
+        rendered
+    }
+
+    /// One record under an open verdict as the `verdicts` action renders
+    /// it: the whole record under its record id, as `recall` renders it,
+    /// with when it was first written, how it was used, and what the usage
+    /// audit judged, when and how often. The audit's own words about the
+    /// record are left out: a model wrote them over transcripts that can
+    /// hold untrusted content, and a verdict records nothing that says its
+    /// words are free of it.
+    fn render_record_under_verdict(
+        under: &crate::memory::verdicts::RecordUnderVerdict,
+    ) -> serde_json::Value {
+        let mut rendered = Self::render_record_under(&under.record_id, &under.record);
+        let usage = &under.record.usage;
+        let judged_at = under.verdicts.iter().map(|verdict| verdict.created_at_ms);
+        if let Some(fields) = rendered.as_object_mut() {
+            fields.insert(
+                "created_at_ms".to_string(),
+                under.first_written_at_ms.into(),
+            );
+            fields.insert(
+                "usage".to_string(),
+                serde_json::json!({
+                    "injected_count": usage.injected_count,
+                    "turn_injections": under.turn_injections,
+                    "last_injected_at_ms": usage.last_injected_at_ms,
+                    "explicit_recall_count": usage.explicit_recall_count,
+                    "last_recalled_at_ms": usage.last_recalled_at_ms,
+                    "judged_useful_count": usage.judged_useful_count,
+                }),
+            );
+            fields.insert(
+                "verdict".to_string(),
+                serde_json::json!({
+                    "verdict": crate::memory::verdicts::DEAD_WEIGHT_VERDICT,
+                    "times_judged": under.verdicts.len(),
+                    "first_judged_at_ms": judged_at.clone().min(),
+                    "last_judged_at_ms": judged_at.max(),
+                }),
             );
         }
         rendered
@@ -2243,6 +2562,7 @@ impl MemoryRecorder {
     async fn handle(
         &self,
         args: MemoryToolArgs,
+        review: VerdictReviewArgs,
         operator_requester: Option<&meerkat_core::PrincipalRef>,
     ) -> Result<String, MemoryToolFailure> {
         // Every action reads or writes the scope the member's own records
@@ -2460,7 +2780,96 @@ impl MemoryRecorder {
                      and commit it before it becomes shared memory."
                 ))
             }
-            other => Err(unknown_memory_action(other).into()),
+            "verdicts" if self.verdict_review => {
+                // The records of the member's own scope that an open verdict
+                // of the usage audit stands against, a page at a time. The
+                // read is no recall: it marks no usage on what it shows.
+                let after = match review
+                    .cursor
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|cursor| !cursor.is_empty())
+                {
+                    None => None,
+                    Some(cursor) => Some(
+                        crate::memory::verdicts::OpenVerdictCursor::decode(cursor).ok_or_else(
+                            || {
+                                "`cursor` is not one a `verdicts` page answered: pass a page's \
+                                 `next_cursor` as it was given, or omit it to read from the start"
+                                    .to_string()
+                            },
+                        )?,
+                    ),
+                };
+                let read_on = after.is_some();
+                let limit = args
+                    .max_entries
+                    .unwrap_or(self.config.max_entries)
+                    .clamp(1, crate::memory::verdicts::MAX_OPEN_VERDICTS_PAGE);
+                let page = self
+                    .provider
+                    .open_verdicts(&own_scope, after, limit)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                if page.records.is_empty() {
+                    return Ok(if read_on {
+                        "No further record of yours is under an open verdict.".to_string()
+                    } else {
+                        "No record of yours is under an open verdict.".to_string()
+                    });
+                }
+                let records: Vec<serde_json::Value> = page
+                    .records
+                    .iter()
+                    .map(Self::render_record_under_verdict)
+                    .collect();
+                let rendered = serde_json::json!({
+                    "records": records,
+                    "next_cursor": page
+                        .next
+                        .as_ref()
+                        .map(crate::memory::verdicts::OpenVerdictCursor::encode),
+                });
+                serde_json::to_string_pretty(&rendered)
+                    .map_err(|err| MemoryToolFailure::Failed(err.to_string()))
+            }
+            "keep" if self.verdict_review => {
+                let memory_id = args
+                    .memory_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| "`memory_id` is required for action \"keep\"".to_string())?;
+                let reason = review
+                    .reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|reason| !reason.is_empty())
+                    .ok_or_else(|| {
+                        "`reason` is required for action \"keep\": say why the record is kept"
+                            .to_string()
+                    })?;
+                // The id names the record, whichever revision's id the call
+                // holds; the answer is recorded as this member's.
+                let receipt = self
+                    .provider
+                    .keep_record(&own_scope, memory_id, reason, self.author())
+                    .await
+                    .map_err(|err| err.to_string())?
+                    .ok_or_else(|| format!("memory {memory_id} was not found in your scope"))?;
+                if receipt.settled == 0 {
+                    Ok(format!(
+                        "Memory {} has no open verdict: nothing was settled.",
+                        receipt.record_id
+                    ))
+                } else {
+                    Ok(format!(
+                        "Kept memory {}: its open verdict is settled with your reason.",
+                        receipt.record_id
+                    ))
+                }
+            }
+            other => Err(self.unknown_action(other).into()),
         }
     }
 }
@@ -2672,10 +3081,14 @@ impl RecorderToolDispatcher {
         &self,
         call: meerkat_core::types::ToolCallView<'_>,
     ) -> Result<meerkat_core::ToolOperationTarget, String> {
-        let args: MemoryToolArgs = call.parse_args().map_err(|err| err.to_string())?;
-        self.recorder_now()
-            .ok_or_else(|| format!("no `{MEMORY_TOOL_NAME}` tool is offered"))?
-            .operation_target(&args.action)
+        let Some(recorder) = self.recorder_now() else {
+            // No recorder reads the call: its arguments are the ones every
+            // `memory` tool takes, and the tool is not offered.
+            let _: MemoryToolArgs = call.parse_args().map_err(|err| err.to_string())?;
+            return Err(format!("no `{MEMORY_TOOL_NAME}` tool is offered"));
+        };
+        let (args, _) = recorder.call_args(call).map_err(|err| err.to_string())?;
+        recorder.operation_target(&args.action)
     }
 
     /// Whether this recorder resolved `plan` for exactly the `memory` call's
@@ -2717,7 +3130,9 @@ impl RecorderToolDispatcher {
                 tools.push(tool.clone());
             }
         }
-        let memory_tool = Arc::new(memory_tool_def());
+        // The tool this recorder serves: with the two actions over the usage
+        // audit's verdicts where the recorder is offered them.
+        let memory_tool = Arc::new(recorder.tool_def());
         tools.push(Arc::clone(&memory_tool));
         Self::composed(
             inner,
@@ -3057,12 +3472,12 @@ impl meerkat_core::agent::AgentToolDispatcher for RecorderToolDispatcher {
                 name: call.name.to_string(),
             });
         };
-        let args: MemoryToolArgs =
-            call.parse_args()
-                .map_err(|err| meerkat_core::error::ToolError::InvalidArguments {
-                    name: MEMORY_TOOL_NAME.to_string(),
-                    reason: err.to_string(),
-                })?;
+        let (args, review) = recorder.call_args(call).map_err(|err| {
+            meerkat_core::error::ToolError::InvalidArguments {
+                name: MEMORY_TOOL_NAME.to_string(),
+                reason: err.to_string(),
+            }
+        })?;
         // Governed work reaches memory only when its prepared authorization
         // names exactly this call's memory operation, so a wrapper that
         // forwards this dispatch but resolved its own plan never writes.
@@ -3080,7 +3495,7 @@ impl meerkat_core::agent::AgentToolDispatcher for RecorderToolDispatcher {
         } else {
             context.direct_requester()
         };
-        let (text, is_error) = match recorder.handle(args, operator_requester).await {
+        let (text, is_error) = match recorder.handle(args, review, operator_requester).await {
             Ok(text) => (text, false),
             Err(MemoryToolFailure::Failed(text)) => (text, true),
             // A person's own fact this run cannot file: a typed tool error.
@@ -3601,6 +4016,10 @@ fn stable_suffix(title: &str, body: &str) -> String {
     }
     format!("{hash:016x}")
 }
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
+mod verdict_tool_tests;
 
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]

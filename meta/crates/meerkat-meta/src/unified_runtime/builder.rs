@@ -847,6 +847,17 @@ impl UnifiedRuntimeBuilder {
         self
     }
 
+    /// Whether this launch declared a memory steward
+    /// ([`Self::persistent_agent_memory_stack`] with its steward enabled).
+    /// Only a steward's usage audit queues a verdict on a record, so only
+    /// then is an agent's `memory` tool given the two actions over those
+    /// verdicts.
+    fn declares_a_memory_steward(&self) -> bool {
+        self.agent_memory_engines
+            .as_ref()
+            .is_some_and(|engines| engines.steward.enabled)
+    }
+
     fn composed_agent_customizer(
         &self,
         memory_provider: Option<Arc<dyn AgentMemoryProvider>>,
@@ -856,14 +867,17 @@ impl UnifiedRuntimeBuilder {
             // The one constructor of the customizer that builds a mob's
             // agents with that mob's memory. This launch mob's agents are
             // listed no shared memory, as before.
-            Some(provider) => Some(Arc::new(crate::gateway_wiring::mob_memory_customizer(
-                self.agent_customizer.clone(),
-                provider,
-                self.agent_memory_config.clone().unwrap_or_default(),
-                self.agent_memory_profile_policy.clone(),
-                None,
-                own_memory_only,
-            ))),
+            Some(provider) => Some(Arc::new(
+                crate::gateway_wiring::mob_memory_customizer(
+                    self.agent_customizer.clone(),
+                    provider,
+                    self.agent_memory_config.clone().unwrap_or_default(),
+                    self.agent_memory_profile_policy.clone(),
+                    None,
+                    own_memory_only,
+                )
+                .with_verdict_review(self.declares_a_memory_steward()),
+            )),
             None => self.agent_customizer.clone(),
         }
     }
@@ -2278,7 +2292,8 @@ impl UnifiedRuntimeBuilder {
                             provider.clone(),
                             self.agent_memory_config.clone().unwrap_or_default(),
                         )
-                        .with_private_owners(private_owners),
+                        .with_private_owners(private_owners)
+                        .with_verdict_review(self.declares_a_memory_steward()),
                     ),
                 ));
         }

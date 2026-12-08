@@ -23249,15 +23249,19 @@ external_addressable = true
                 // The launch mob's agents are built with the launch mob's
                 // memory, and who of them is listed its own memory only is
                 // read from the launch mob's own records, through its
-                // identity runtime.
-                Some(Arc::new(launch_mob_memory_customizer(
-                    base_customizer.clone(),
-                    provider,
-                    agent_memory.config.clone(),
-                    own_memory_only_profiles.clone(),
-                    &runtime.mob_handle(),
-                    &irt,
-                )))
+                // identity runtime. Where the launch runs a steward, its
+                // usage audit queues the verdicts these agents answer.
+                Some(Arc::new(
+                    launch_mob_memory_customizer(
+                        base_customizer.clone(),
+                        provider,
+                        agent_memory.config.clone(),
+                        own_memory_only_profiles.clone(),
+                        &runtime.mob_handle(),
+                        &irt,
+                    )
+                    .with_verdict_review(agent_memory_steward.is_some()),
+                ))
             } else {
                 base_customizer.clone()
             };

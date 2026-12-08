@@ -56,6 +56,7 @@ use super::staged::{
     validate_batch,
 };
 
+mod audit_verdicts;
 pub(crate) mod purge;
 mod set_aside;
 
@@ -1662,6 +1663,10 @@ impl SqliteAgentMemoryStore {
             params![(now.saturating_sub(STAGE_GC_MAX_AGE_MS)) as i64],
         )
         .map_err(sql_err)?;
+        // Open usage-audit verdicts on revisions that were superseded or
+        // tombstoned before (a writer that settled none left them) are
+        // settled from the record's status: a bounded number per open.
+        audit_verdicts::settle_retired_at_open(&mut conn, realm)?;
         self.import_markdown_realm(&mut conn, realm)?;
         let shared = Arc::new(Mutex::new(conn));
         connections.insert(realm.to_string(), shared.clone());
@@ -3233,6 +3238,41 @@ impl AgentMemoryProvider for SqliteAgentMemoryStore {
         true
     }
 
+    async fn open_verdicts(
+        &self,
+        scope: &MemoryScope,
+        after: Option<crate::memory::verdicts::OpenVerdictCursor>,
+        limit: usize,
+    ) -> Result<crate::memory::verdicts::OpenVerdictsPage, AgentMemoryError> {
+        let store = self.clone();
+        let scope = scope.clone();
+        run_blocking(move || store.open_verdicts_blocking(&scope, after.as_ref(), limit)).await
+    }
+
+    async fn keep_record(
+        &self,
+        scope: &MemoryScope,
+        memory_id: &str,
+        reason: &str,
+        resolved_by: MemoryAuthor,
+    ) -> Result<Option<crate::memory::verdicts::VerdictKeepReceipt>, AgentMemoryError> {
+        let memory_id = memory_id.trim().to_string();
+        if memory_id.is_empty() {
+            return Err(AgentMemoryError::InvalidRecord(
+                "memory_id must not be empty".to_string(),
+            ));
+        }
+        let store = self.clone();
+        let scope = scope.clone();
+        let reason = reason.to_string();
+        run_blocking(move || store.keep_record_blocking(&scope, &memory_id, &reason, resolved_by))
+            .await
+    }
+
+    fn supports_verdict_review(&self) -> bool {
+        true
+    }
+
     fn as_taintable(&self) -> Option<Arc<dyn TaintableStore>> {
         Some(Arc::new(self.clone()))
     }
@@ -3934,17 +3974,34 @@ impl StewardStore for SqliteAgentMemoryStore {
         let now = now_ms();
         run_blocking(move || {
             store.with_realm_conn(&realm, |conn| {
+                // One transaction: a verdict of this run on a revision that
+                // was superseded or tombstoned before is settled with the
+                // write that queues it, so no reader is shown it open.
+                let tx = conn.transaction().map_err(sql_err)?;
                 for (record_id, verdict, rationale) in &verdicts {
-                    conn.execute(
+                    tx.execute(
                         "INSERT OR REPLACE INTO dream_audit_verdicts                          (run_id, record_id, verdict, rationale, created_at_ms)                          VALUES (?1, ?2, ?3, ?4, ?5)",
                         rusqlite::params![run_id, record_id, verdict, rationale, now],
                     )
                     .map_err(sql_err)?;
                 }
+                audit_verdicts::settle_retired(&tx, Some(run_id.as_str()), verdicts.len())?;
+                tx.commit().map_err(sql_err)?;
                 Ok(())
             })
         })
         .await
+    }
+
+    async fn kept_revisions(
+        &self,
+        realm: &str,
+        revisions: &[String],
+    ) -> Result<std::collections::BTreeSet<String>, AgentMemoryError> {
+        let store = self.clone();
+        let realm = realm.to_string();
+        let revisions = revisions.to_vec();
+        run_blocking(move || store.kept_revisions_blocking(&realm, &revisions)).await
     }
 }
 
@@ -4800,6 +4857,10 @@ fn apply_batch_in_tx(
     let mut memory_ids = Vec::with_capacity(batch.ops.len());
     for (op_index, op) in batch.ops.iter().enumerate() {
         let memory_id = apply_op(conn, batch, op, quarantine, now)?;
+        // An op that retires a revision settles the open usage-audit
+        // verdicts on it here, in the transaction that retires it, so every
+        // caller of a batch settles them and none has to.
+        audit_verdicts::settle_for_op(conn, batch, op, &memory_id, quarantine.is_some(), now)?;
         if let StagedOp::Create { scope, .. } = op {
             mark_identity_scope_kept_apart(conn, scope, now)?;
         }

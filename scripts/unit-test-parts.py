@@ -96,7 +96,9 @@ References are found by name, without expanding macros: a use this misses is
 a compile error of a part build, and a name matched by accident only keeps
 two modules together. A bare `NAME::` is read in the scope it stands in:
 where the file, or the inline module around the line, declares a module
-NAME of its own, the name is that module's and no use of another.
+NAME of its own, the name is that module's and no use of another. A name in
+the braces of a `use`, or on a later line of one, is not bare: it continues
+the path before it and is read as a use.
 Test-only items that are no modules (a `#[cfg(test)]` function or impl
 beside product code, a test function outside every test module) compile in
 every part and are not counted.
@@ -252,8 +254,11 @@ class Source:
         self.tests = []    # the line of each test attribute
         self.includes = []  # (line, path as written) of each include!, include_str! and include_bytes! of one string
         self.unread_includes = []  # the line of each include whose path is not one string written out
+        self.use_first = set()  # the line on which a `use` begins
+        self.use_more = set()   # the lines a `use` runs on to after its first
         self.read(tree, 0, len(self.tokens), self.items, self.inner, None)
         self.read_includes()
+        self.read_uses()
 
     def attribute(self, tree, sharp, bracket):
         """The attribute whose `#` is token `sharp` and whose `[` is token `bracket`."""
@@ -336,6 +341,27 @@ class Source:
                 self.includes.append((tokens[at][2], inside[0][1][1:-1]))
             else:
                 self.unread_includes.append(tokens[at][2])
+
+    def read_uses(self):
+        """The lines of each `use` declaration: the one it begins on, and the ones it runs on to."""
+        tokens, match = self.tokens, self.match
+        at = 0
+        while at < len(tokens):
+            # `use<..>` in a bound is no declaration.
+            if tokens[at][0] == "word" and tokens[at][1] == "use" and at + 1 < len(tokens) and tokens[at + 1][1] != "<":
+                end = at + 1
+                while end < len(tokens) and tokens[end][1] != ";":
+                    if tokens[end][0] == "punct" and tokens[end][1] in OPEN:
+                        # The braces of a use tree follow `::` or the keyword; any other group ends the reading.
+                        if tokens[end][1] != "{" or not (tokens[end - 1][1] == ":" or end - 1 == at):
+                            break
+                        end = match[end]
+                    end += 1
+                last = tokens[min(end, len(tokens) - 1)][3]
+                self.use_first.add(tokens[at][2])
+                self.use_more.update(range(tokens[at][2] + 1, last + 1))
+                at = end
+            at += 1
 
     def module(self, tree, at, items, blocked):
         """The `mod` at token `at`; returns the token to read on from."""
@@ -726,6 +752,24 @@ class Tree:
         declared = next((item for item in items if item["name"] == candidate["name"]), None)
         return declared is not None and not (path == candidate["path"] and declared["line"] == candidate["decl_line"])
 
+    def bare_use(self, path, index, line, bare, candidate):
+        """Whether a `NAME::` on this line that no path leads to is a use of the candidate.
+
+        In the braces of a `use`, and on a later line of one, the name is not
+        bare: it continues the path before it (`use super::{NAME::item};`),
+        so it is read as a use, as every such name was before the own-scope
+        rule. Elsewhere the scope decides.
+        """
+        source = self.sources[path]
+        for found in bare.finditer(line):
+            if index in source.use_more:
+                return True
+            if index in source.use_first and line.count("{", 0, found.start()) > line.count("}", 0, found.start()):
+                return True
+            if not self.names_another(path, index, candidate):
+                return True
+        return False
+
     def uses_of(self, candidate):
         """The sites outside the module's own lines that seem to name it."""
         name = candidate["name"]
@@ -758,7 +802,7 @@ class Tree:
                 if line.lstrip().startswith("//"):
                     continue
                 if near:
-                    named = led.search(line) or (bare.search(line) and not self.names_another(path, index, candidate))
+                    named = led.search(line) or self.bare_use(path, index, line, bare, candidate)
                 else:
                     named = far.search(line)
                 if named:

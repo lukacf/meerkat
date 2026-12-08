@@ -23,6 +23,7 @@
 //! - helper calls inlined with capture-avoiding substitution;
 //! - the lowered `m.get_cloned(k)` option view, rewritten to membership plus
 //!   the stored value;
+//! - binder-independent scalar conditions implied by a positive existential;
 //! - definedness of strict map reads (`MapValue`, #1811 part a), which every
 //!   executor refuses for an absent key, so an arm that reads `m[k]` strictly
 //!   only fires with `k` present.
@@ -32,8 +33,8 @@
 //!
 //! A pair these rules cannot refute must be listed in [`BASELINE`] with its
 //! reason:
-//! - `invariant:<name>`: disjoint by an invariant the machine declares, which
-//!   TLC checks;
+//! - `invariant:<name>[+<name>...]`: disjoint by the conjunction of the named
+//!   invariants the machine declares, which TLC checks;
 //! - `unproven-1811`: not yet classified.
 //!
 //! The contract fails on a new unrefuted pair, on a stale entry (now
@@ -51,7 +52,7 @@
 //! machine declares, or an `unproven-1811` the reviewer accepts. A renamed
 //! arm reprints as a new `unproven-1811` pair and loses its reason, so
 //! re-attach the `invariant:` reasons of renamed arms. The contract checks
-//! only that an `invariant:<name>` is declared, not that it separates the
+//! only that every named invariant is declared, not that they separate the
 //! pair; that argument belongs to the review.
 //!
 //! At introduction (base `d7916d84`) there were 1,045 groups with more than
@@ -70,6 +71,18 @@
 //! is an `invariant:` entry too: a refused delivery is at or below the applied
 //! cursor (`refused_deliveries_are_committed_and_passed`), and settling needs
 //! a delivery above it.
+//!
+//! Finishing a recipient group needs its delivery sequence above the cursor
+//! and an existing recipient binding. Observing its completed summary needs
+//! a group outcome. `recipient_groups_pass_only_after_every_recipient_settles`
+//! equates that outcome's presence with a sequence at or below the cursor
+//! for every bound delivery, so those two arms are disjoint too.
+//!
+//! Consent's missing-record arm needs an id absent from `approval_ids`; its
+//! linked arms need a key in `approval_consent_review`. The link-bijection
+//! invariant gives that key an entry in `approval_consent`, and the consent
+//! domain invariant puts that entry in `approval_ids`. Both invariants are
+//! needed for this argument; naming the link invariant alone is insufficient.
 //!
 //! Context append deferred by a provider turn requires a turn bound to the
 //! channel; deferral by conversation requires that channel's conversation not
@@ -99,10 +112,13 @@
 //! Retaining conjunction context while splitting cases, expanding Boolean
 //! conditionals, joining equality classes, expanding arbitrary option-view
 //! comparisons, and intersecting literal bounds refute another 76 pairs.
-//! Together with landed guard fixes, 290 pairs remain. This checker change
+//! Together with landed guard fixes, that left 290 pairs. This checker change
 //! alters no guard, invariant attribution, or TLC input. Search
 //! limits return "unproven"; they never supply an exclusivity proof. These
 //! additional structural proofs are not additional reachable-state coverage.
+//! Extracting free scalar conditions from positive existential bodies closes
+//! the WorkDeclaredRows release pair, leaving 289. Negated and universal
+//! quantifiers, bound values and tolerant reads supply no new facts.
 //!
 //! Follow-up (0.9.22): triage the remaining `unproven-1811` entries (a checker
 //! gap, an undeclared invariant, or an overlap outside the explored bounds),
@@ -371,6 +387,20 @@ impl Refuter<'_> {
         let mut implied = Vec::new();
         for fact in &facts {
             strict_read_keys(fact, &mut implied);
+            if let Expr::Quantified {
+                quantifier: meerkat_machine_schema::Quantifier::Any,
+                binding,
+                body,
+                ..
+            } = fact
+            {
+                // Only a positive existential implies conditions of one
+                // successful body evaluation. Keep its binder private and do
+                // not bring the body's tolerant reads into strict context.
+                let expanded = self.expand_boolean(body, 0);
+                let necessary = existential_scalar_conditions(&expanded, binding);
+                self.conjuncts(&necessary, &mut implied);
+            }
         }
         for fact in implied {
             if !facts.contains(&fact) {
@@ -465,6 +495,60 @@ impl Refuter<'_> {
             }
             self.refutes_with_budget(&branch, remaining, depth + 1)
         })
+    }
+}
+
+/// A weakening of a Boolean body: replace binder-dependent or non-scalar
+/// atoms with true, preserving conjunction/disjunction. A witness satisfying
+/// the body therefore satisfies this condition without exposing its value.
+/// Called only on positive Any facts, never underneath a negation or All.
+fn existential_scalar_conditions(expr: &Expr, binding: &str) -> Expr {
+    match expr {
+        Expr::And(terms) => Expr::And(
+            terms
+                .iter()
+                .map(|term| existential_scalar_conditions(term, binding))
+                .collect(),
+        ),
+        Expr::Or(terms) => Expr::Or(
+            terms
+                .iter()
+                .map(|term| existential_scalar_conditions(term, binding))
+                .collect(),
+        ),
+        _ if scalar_boolean_atom(expr) && !mentions_binding_name(expr, binding) => expr.clone(),
+        _ => Expr::Bool(true),
+    }
+}
+
+fn scalar_boolean_atom(expr: &Expr) -> bool {
+    let value = |expr: &Expr| {
+        matches!(
+            expr,
+            Expr::Bool(_)
+                | Expr::U64(_)
+                | Expr::U64Max
+                | Expr::String(_)
+                | Expr::NamedVariant { .. }
+                | Expr::CurrentPhase
+                | Expr::Phase(_)
+                | Expr::Field(_)
+                | Expr::Binding(_)
+                | Expr::Variant(_)
+        )
+    };
+    match expr {
+        Expr::Bool(_) | Expr::Field(_) | Expr::Binding(_) => true,
+        Expr::Eq(left, right)
+        | Expr::Neq(left, right)
+        | Expr::Lt(left, right)
+        | Expr::Lte(left, right)
+        | Expr::Gt(left, right)
+        | Expr::Gte(left, right) => value(left) && value(right),
+        Expr::Not(inner) => scalar_boolean_atom(inner),
+        // Map/option reads, collection operations, opaque helpers and nested
+        // quantifiers retain their original scope; none supplies a new fact.
+        _ => false,
     }
 }
 
@@ -663,6 +747,11 @@ fn helper_substitution_does_not_capture_an_argument_binding() {
     // At payload x=true, A is EXISTS local=false: true, while B is
     // NOT(EXISTS local=false: local). Both hold; they must remain unproved.
     assert!(!refuter.refutes(&refuter.facts(&a), &refuter.facts(&b)));
+    // The alpha-renamed local must not erase the free argument's condition.
+    assert!(refuter.refutes(
+        &refuter.facts(&a),
+        &refuter.facts(&negate(Expr::Binding("x".into())))
+    ));
 }
 
 #[test]
@@ -1268,6 +1357,22 @@ struct Drift {
     unjustified: Vec<String>,
 }
 
+fn declares_invariant_reason(machine: &MachineSchema, reason: &str) -> bool {
+    let Some(names) = reason.strip_prefix(INVARIANT_PREFIX) else {
+        return false;
+    };
+    let names = names.split('+').collect::<Vec<_>>();
+    let distinct = names.iter().copied().collect::<BTreeSet<_>>();
+    names.len() == distinct.len()
+        && names.iter().all(|name| {
+            !name.is_empty()
+                && machine
+                    .invariants
+                    .iter()
+                    .any(|invariant| invariant.name == *name)
+        })
+}
+
 fn exclusivity_drift(machines: &[MachineSchema], baseline: &str) -> Drift {
     let unrefuted = census(machines).unrefuted;
     let entries = parse_baseline(baseline);
@@ -1285,17 +1390,10 @@ fn exclusivity_drift(machines: &[MachineSchema], baseline: &str) -> Drift {
             drift.stale.push(pair.to_string());
         }
         let justified = reason == UNPROVEN
-            || reason.strip_prefix(INVARIANT_PREFIX).is_some_and(|name| {
-                machines
-                    .iter()
-                    .find(|machine| machine.machine.as_str() == pair.machine)
-                    .is_some_and(|machine| {
-                        machine
-                            .invariants
-                            .iter()
-                            .any(|invariant| invariant.name == name)
-                    })
-            });
+            || machines
+                .iter()
+                .find(|machine| machine.machine.as_str() == pair.machine)
+                .is_some_and(|machine| declares_invariant_reason(machine, reason));
         if !justified {
             drift.unjustified.push(format!("{pair} {reason}"));
         }
@@ -1569,6 +1667,52 @@ fn an_undeclared_baseline_invariant_is_refused() {
     assert!(drift.new.is_empty() && drift.stale.is_empty());
 }
 
+#[test]
+fn conjunctive_invariant_reasons_require_every_distinct_declared_member() {
+    let mut machine = meerkat_machine_schema::catalog::dsl::dsl_approval_lifecycle_machine();
+    let domain = "approval_consent_covers_exactly_the_approval_ids";
+    let link = "consent_link_is_a_bijection_over_live_attempts";
+    let reason = format!("{INVARIANT_PREFIX}{domain}+{link}");
+    assert!(declares_invariant_reason(&machine, &reason));
+    assert!(declares_invariant_reason(
+        &machine,
+        &format!("{INVARIANT_PREFIX}{domain}")
+    ));
+    for invalid in [
+        String::new(),
+        format!("+{domain}"),
+        format!("{domain}+"),
+        format!("{domain}++{link}"),
+        format!("{domain}+{domain}"),
+        format!("{domain}+no_such_invariant"),
+        format!("no_such_invariant+{link}"),
+    ] {
+        assert!(
+            !declares_invariant_reason(&machine, &format!("{INVARIANT_PREFIX}{invalid}")),
+            "accepted malformed or undeclared conjunction: {invalid}"
+        );
+    }
+    let invariants = machine.invariants.clone();
+    for missing in [domain, link] {
+        machine.invariants = invariants.clone();
+        machine
+            .invariants
+            .retain(|invariant| invariant.name != missing);
+        assert!(!declares_invariant_reason(&machine, &reason));
+        let drift = exclusivity_drift(&[machine.clone()], BASELINE);
+        let consent = drift
+            .unjustified
+            .iter()
+            .filter(|entry| entry.starts_with("ApprovalLifecycleMachine "))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            consent.len(),
+            8,
+            "every attributed consent pair needs {missing}"
+        );
+    }
+}
+
 /// A baseline entry for a refutable pair is stale and refused.
 #[test]
 fn a_stale_baseline_entry_is_refused() {
@@ -1582,14 +1726,14 @@ fn a_stale_baseline_entry_is_refused() {
 /// `machine phase trigger first second reason`. A line that starts with `#`
 /// is a comment on the entries below it.
 const BASELINE: &str = r"
-ApprovalLifecycleMachine Ready input:DecideConsent DecideConsentApprove DecideConsentRejectedMissing unproven-1811
-ApprovalLifecycleMachine Ready input:DecideConsent DecideConsentDeny DecideConsentRejectedMissing unproven-1811
-ApprovalLifecycleMachine Ready input:DecideConsent DecideConsentRejectedAlreadyDecided DecideConsentRejectedMissing unproven-1811
-ApprovalLifecycleMachine Ready input:DecideConsent DecideConsentRejectedAuthenticationRequired DecideConsentRejectedMissing unproven-1811
-ApprovalLifecycleMachine Ready input:DecideConsent DecideConsentRejectedExpired DecideConsentRejectedMissing unproven-1811
-ApprovalLifecycleMachine Ready input:DecideConsent DecideConsentRejectedMissing DecideConsentRejectedNotAllowed unproven-1811
-ApprovalLifecycleMachine Ready input:WithdrawConsent WithdrawConsentPending WithdrawConsentRejectedMissing unproven-1811
-ApprovalLifecycleMachine Ready input:WithdrawConsent WithdrawConsentRejectedMissing WithdrawConsentSettled unproven-1811
+ApprovalLifecycleMachine Ready input:DecideConsent DecideConsentApprove DecideConsentRejectedMissing invariant:approval_consent_covers_exactly_the_approval_ids+consent_link_is_a_bijection_over_live_attempts
+ApprovalLifecycleMachine Ready input:DecideConsent DecideConsentDeny DecideConsentRejectedMissing invariant:approval_consent_covers_exactly_the_approval_ids+consent_link_is_a_bijection_over_live_attempts
+ApprovalLifecycleMachine Ready input:DecideConsent DecideConsentRejectedAlreadyDecided DecideConsentRejectedMissing invariant:approval_consent_covers_exactly_the_approval_ids+consent_link_is_a_bijection_over_live_attempts
+ApprovalLifecycleMachine Ready input:DecideConsent DecideConsentRejectedAuthenticationRequired DecideConsentRejectedMissing invariant:approval_consent_covers_exactly_the_approval_ids+consent_link_is_a_bijection_over_live_attempts
+ApprovalLifecycleMachine Ready input:DecideConsent DecideConsentRejectedExpired DecideConsentRejectedMissing invariant:approval_consent_covers_exactly_the_approval_ids+consent_link_is_a_bijection_over_live_attempts
+ApprovalLifecycleMachine Ready input:DecideConsent DecideConsentRejectedMissing DecideConsentRejectedNotAllowed invariant:approval_consent_covers_exactly_the_approval_ids+consent_link_is_a_bijection_over_live_attempts
+ApprovalLifecycleMachine Ready input:WithdrawConsent WithdrawConsentPending WithdrawConsentRejectedMissing invariant:approval_consent_covers_exactly_the_approval_ids+consent_link_is_a_bijection_over_live_attempts
+ApprovalLifecycleMachine Ready input:WithdrawConsent WithdrawConsentRejectedMissing WithdrawConsentSettled invariant:approval_consent_covers_exactly_the_approval_ids+consent_link_is_a_bijection_over_live_attempts
 DetachedJobMachine Cancelled input:MarkDeliveryApplied ApplyCancelledDelivery ApplyCancelledNotificationDelivery invariant:terminal_delivery_follows_every_notification
 DetachedJobMachine Cancelled input:MarkDeliveryApplied ApplyCancelledDelivery ObserveCancelledNotificationDeliveryAlreadyApplied invariant:terminal_delivery_follows_every_notification
 DetachedJobMachine Cancelled input:MarkDeliveryApplied ApplyCancelledNotificationDelivery ObserveCancelledDeliveryAlreadyApplied invariant:terminal_delivery_follows_every_notification
@@ -1869,12 +2013,8 @@ MobMachine Stopped input:ResolveRemoteTurnObligation ResolveRemoteTurnObligation
 MobMachine Stopped input:Retire RetireRemoteConfirmedRevokedStopped RetireRemoteReleasingStopped unproven-1811
 MobMachine Stopped input:StartPlacedKickoff StartPlacedKickoffPendingReplayStopped StartPlacedKickoffResolvedReplayStopped unproven-1811
 MobMachine Stopped signal:AdmitDestroyMemberRetire AdmitDestroyMemberRetireConfirmedRevokedStopped AdmitDestroyMemberRetireRemoteStopped unproven-1811
-RuntimeDeliveryMachine Active input:FinishDeliveryRecipients FinishSettledDeliveryRecipients ObserveFinishedDeliveryRecipients unproven-1811
+RuntimeDeliveryMachine Active input:FinishDeliveryRecipients FinishSettledDeliveryRecipients ObserveFinishedDeliveryRecipients invariant:recipient_groups_pass_only_after_every_recipient_settles
 RuntimeDeliveryMachine Active input:SettleRefusedDelivery ObserveAlreadyRefusedDelivery SettleRefusedDeliveryAtCursor invariant:refused_deliveries_are_committed_and_passed
-# One declared-rows release pair remains. The structural rules do not yet refute
-# it and no separating invariant is named here. Its bounded TLC companion checks
-# do not establish exclusivity in every runtime state.
-WorkDeclaredRowsLifecycleMachine Read input:ReleaseWithMob ReleaseOwed ReleaseRows unproven-1811
 ";
 
 #[cfg(test)]
@@ -2189,6 +2329,269 @@ mod extension_controls {
                 }
             }
         }
+    }
+}
+
+mod existential_controls {
+    use super::*;
+    use meerkat_machine_schema::Quantifier;
+    use std::collections::BTreeMap;
+
+    fn binding(name: &str) -> Expr {
+        Expr::Binding(name.into())
+    }
+
+    fn quantified(kind: Quantifier, name: &str, values: &[bool], body: Expr) -> Expr {
+        Expr::Quantified {
+            quantifier: kind,
+            binding: name.into(),
+            over: Box::new(Expr::SeqLiteral(
+                values.iter().copied().map(Expr::Bool).collect(),
+            )),
+            body: Box::new(body),
+        }
+    }
+
+    fn refutes(a: &Expr, b: &Expr) -> bool {
+        let refuter = Refuter { helpers: &[] };
+        refuter.refutes(&refuter.facts(a), &refuter.facts(b))
+    }
+
+    #[test]
+    fn a_positive_existential_implies_its_free_scalar_conditions() {
+        let body = Expr::And(vec![binding("row"), binding("p")]);
+        let exists = quantified(Quantifier::Any, "row", &[false, true], body);
+        assert!(refutes(&exists, &negate(binding("p"))));
+        assert!(!refutes(&exists, &binding("p")));
+        assert!(refutes(
+            &Expr::Eq(Box::new(exists), Box::new(Expr::Bool(true))),
+            &negate(binding("p"))
+        ));
+        // A binder-dependent alternative can succeed without p.
+        let either = quantified(
+            Quantifier::Any,
+            "row",
+            &[true],
+            Expr::Or(vec![binding("row"), binding("p")]),
+        );
+        assert!(!refutes(&either, &negate(binding("p"))));
+    }
+
+    #[test]
+    fn work_declared_release_pair_is_separated_without_an_invariant() {
+        let schema =
+            meerkat_machine_schema::catalog::dsl::dsl_work_declared_rows_lifecycle_machine();
+        let refuter = Refuter {
+            helpers: &schema.helpers,
+        };
+        let facts = |name| {
+            refuter.arm_facts(
+                schema
+                    .transitions
+                    .iter()
+                    .find(|t| t.name.as_str() == name)
+                    .expect("arm"),
+            )
+        };
+        assert!(refuter.refutes(&facts("ReleaseOwed"), &facts("ReleaseRows")));
+        let mut mutant = schema.clone();
+        let helper = mutant
+            .helpers
+            .iter_mut()
+            .find(|h| h.name == "released_with_mob")
+            .expect("helper");
+        let Expr::And(terms) = &mut helper.body else {
+            panic!("conjunction")
+        };
+        let before = terms.len();
+        terms.retain(|term| !mentions_binding_name(term, "mob_now"));
+        assert_eq!(
+            terms.len() + 1,
+            before,
+            "remove exactly the standing-condition guard"
+        );
+        let refuter = Refuter {
+            helpers: &mutant.helpers,
+        };
+        let facts = |name| {
+            refuter.arm_facts(
+                mutant
+                    .transitions
+                    .iter()
+                    .find(|t| t.name.as_str() == name)
+                    .expect("arm"),
+            )
+        };
+        assert!(
+            !refuter.refutes(&facts("ReleaseOwed"), &facts("ReleaseRows")),
+            "without the separating condition the pair must remain open"
+        );
+    }
+
+    #[test]
+    fn quantifier_reads_do_not_gain_strict_presence_facts() {
+        let map = Box::new(binding("m"));
+        let key = Box::new(Expr::U64(0));
+        let absent = negate(Expr::MapContainsKey {
+            map: map.clone(),
+            key: key.clone(),
+        });
+        for read in [
+            Expr::MapValue {
+                map: map.clone(),
+                key: key.clone(),
+            },
+            Expr::MapGet { map, key },
+        ] {
+            // Inside a quantifier an absent read is tolerant. Whether the
+            // backend returns zero or None, it is not the number one.
+            let exists = quantified(
+                Quantifier::Any,
+                "row",
+                &[true],
+                Expr::Neq(Box::new(read), Box::new(Expr::U64(1))),
+            );
+            assert!(!refutes(&exists, &absent));
+        }
+    }
+
+    // Independent finite Boolean evaluator: bind each witness in its own
+    // environment, including nested quantifiers and shadowing. Empty Any is
+    // false; empty All is true. It does not use refuter normalization.
+    fn truth(expr: &Expr, values: &BTreeMap<String, bool>) -> bool {
+        match expr {
+            Expr::Bool(value) => *value,
+            Expr::Binding(name) => *values.get(name).expect("Boolean binding"),
+            Expr::Not(inner) => !truth(inner, values),
+            Expr::And(terms) => terms.iter().all(|term| truth(term, values)),
+            Expr::Or(terms) => terms.iter().any(|term| truth(term, values)),
+            Expr::Eq(left, right) => truth(left, values) == truth(right, values),
+            Expr::Neq(left, right) => truth(left, values) != truth(right, values),
+            Expr::IfElse {
+                condition,
+                then_expr,
+                else_expr,
+            } => truth(
+                if truth(condition, values) {
+                    then_expr
+                } else {
+                    else_expr
+                },
+                values,
+            ),
+            Expr::Quantified {
+                quantifier,
+                binding,
+                over,
+                body,
+            } => {
+                let Expr::SeqLiteral(domain) = &**over else {
+                    panic!("literal domain")
+                };
+                let satisfies = |value: &Expr| {
+                    let mut local = values.clone();
+                    local.insert(binding.clone(), truth(value, values));
+                    truth(body, &local)
+                };
+                match quantifier {
+                    Quantifier::Any => domain.iter().any(satisfies),
+                    Quantifier::All => domain.iter().all(satisfies),
+                }
+            }
+            other => panic!("unsupported Boolean expression: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn quantified_rules_preserve_every_concrete_shared_boolean_witness() {
+        let p = binding("p");
+        let x = binding("x");
+        let bodies = [
+            p.clone(),
+            x.clone(),
+            negate(p.clone()),
+            negate(x.clone()),
+            Expr::And(vec![p.clone(), x.clone()]),
+            Expr::Or(vec![p.clone(), x.clone()]),
+            Expr::And(vec![p.clone(), negate(x.clone())]),
+            Expr::Or(vec![negate(p.clone()), x.clone()]),
+            Expr::Eq(Box::new(p.clone()), Box::new(x.clone())),
+            Expr::IfElse {
+                condition: Box::new(x.clone()),
+                then_expr: Box::new(p.clone()),
+                else_expr: Box::new(negate(p.clone())),
+            },
+            quantified(
+                Quantifier::Any,
+                "x",
+                &[false, true],
+                Expr::And(vec![p.clone(), x.clone()]),
+            ),
+            quantified(Quantifier::All, "x", &[], p.clone()),
+        ];
+        let mut expressions = vec![
+            Expr::Bool(true),
+            Expr::Bool(false),
+            p.clone(),
+            x.clone(),
+            negate(p),
+            negate(x),
+        ];
+        for kind in [Quantifier::Any, Quantifier::All] {
+            for name in ["x", "p"] {
+                for domain in [&[][..], &[false][..], &[true][..], &[false, true][..]] {
+                    for body in &bodies {
+                        let q = quantified(kind.clone(), name, domain, body.clone());
+                        expressions.extend([
+                            q.clone(),
+                            negate(q.clone()),
+                            Expr::Eq(Box::new(q), Box::new(Expr::Bool(false))),
+                        ]);
+                    }
+                }
+            }
+        }
+        let environments = [(false, false), (false, true), (true, false), (true, true)]
+            .map(|(p, x)| BTreeMap::from([("p".into(), p), ("x".into(), x)]));
+        let witnesses = expressions
+            .iter()
+            .map(|expr| {
+                environments
+                    .iter()
+                    .enumerate()
+                    .fold(0_u8, |mask, (i, env)| {
+                        mask | (u8::from(truth(expr, env)) << i)
+                    })
+            })
+            .collect::<Vec<_>>();
+        let refuter = Refuter { helpers: &[] };
+        let facts = expressions
+            .iter()
+            .map(|expr| refuter.facts(expr))
+            .collect::<Vec<_>>();
+        let mut shared = 0;
+        for i in 0..expressions.len() {
+            for j in 0..=i {
+                if witnesses[i] & witnesses[j] != 0 {
+                    shared += 1;
+                    assert!(
+                        !refuter.refutes(&facts[i], &facts[j]),
+                        "refuted jointly true quantified guards: {:?}, {:?}",
+                        expressions[i],
+                        expressions[j]
+                    );
+                }
+            }
+        }
+        assert!(
+            shared > 10_000,
+            "exercise independent witnesses, shadowing, empty and negative quantifiers"
+        );
+        eprintln!(
+            "existential Boolean controls: {} expressions, {} environments, {shared} jointly satisfiable pairs",
+            expressions.len(),
+            environments.len()
+        );
     }
 }
 

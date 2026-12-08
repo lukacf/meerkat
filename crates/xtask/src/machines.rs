@@ -37,6 +37,7 @@ use syn::visit::Visit;
 mod detached_delivery;
 mod exclusivity_groups;
 mod live_context_deferral;
+mod mob_member_removal;
 mod recovery_cancellation;
 
 #[derive(Debug, Clone, Args)]
@@ -575,7 +576,10 @@ fn run_tlc_lane(
                     || (exclusivity
                         && (has_unresolved_exclusivity_pairs(&machine.schema, &baseline)
                             || (matches!(profile, VerifyProfile::Ci)
-                                && machine.schema.machine.as_str() == "MobMachine"))),
+                                && matches!(
+                                    machine.schema.machine.as_str(),
+                                    "MobMachine" | "WorkDeclaredRowsLifecycleMachine"
+                                )))),
             );
             if exclusivity
                 && matches!(profile, VerifyProfile::Ci)
@@ -707,6 +711,32 @@ fn run_tlc_lane(
                     Ok(coverage)
                 });
             }
+            if exclusivity
+                && matches!(profile, VerifyProfile::Ci)
+                && machine.schema.machine.as_str() == "MobMachine"
+                && capture.result.is_ok()
+            {
+                let witness = mob_member_removal::run(
+                    &machine_dir(root, &machine.slug),
+                    &machine.schema,
+                    job_budget,
+                );
+                // Keep explicit-input reachability separate from the canonical
+                // domain census; merge only successful checked-action evidence.
+                for line in witness.output.lines() {
+                    capture.output.push_str("[Mob member-removal witness] ");
+                    capture.output.push_str(line);
+                    capture.output.push('\n');
+                }
+                capture.result = capture.result.and_then(|mut coverage| {
+                    let witness_coverage = witness.result?.context("member-removal coverage")?;
+                    merge_tlc_coverage(
+                        coverage.get_or_insert_with(TlcCoverageSummary::default),
+                        Some(&witness_coverage),
+                    );
+                    Ok(coverage)
+                });
+            }
             capture.result = capture.result.and_then(|mut coverage| {
                 if exclusivity
                     && matches!(profile, VerifyProfile::Ci)
@@ -717,6 +747,17 @@ fn run_tlc_lane(
                         coverage
                             .as_ref()
                             .context("Mob kickoff TLC counters missing")?,
+                    )?;
+                }
+                if exclusivity
+                    && matches!(profile, VerifyProfile::Ci)
+                    && machine.schema.machine.as_str() == "WorkDeclaredRowsLifecycleMachine"
+                {
+                    ensure_work_declared_release_coverage(
+                        &machine.schema,
+                        coverage
+                            .as_ref()
+                            .context("declared-rows release TLC counters missing")?,
                     )?;
                 }
                 if exclusivity && let Some(coverage) = &mut coverage {
@@ -976,6 +1017,28 @@ const WORKGRAPH_CLAIM_WITNESS_ACTIONS: &[&str] = &[
     "ClassifyConfirmationAdmissionSelfAttestEmptyInProgress",
     "ClassifyConfirmationAdmissionSupervisorMismatchInProgress",
 ];
+
+// Keep both release paths covered after the structural checker closes the
+// machine's last unresolved pair. A static proof is not reachability evidence.
+fn ensure_work_declared_release_coverage(
+    schema: &MachineSchema,
+    coverage: &TlcCoverageSummary,
+) -> Result<()> {
+    let wrappers = machine_exclusivity_transition_names(schema)?;
+    for action in ["ReleaseOwed", "ReleaseRows"] {
+        let wrapper = wrappers.get(action).with_context(|| {
+            format!("declared-rows release action {action} missing from catalog")
+        })?;
+        if coverage
+            .counts_by_operator
+            .get(wrapper)
+            .is_none_or(|counts| counts.evaluations == 0)
+        {
+            bail!("declared-rows release did not generate a checked successor for {action}");
+        }
+    }
+    Ok(())
+}
 
 fn ensure_mob_kickoff_exclusivity_coverage(
     schema: &MachineSchema,

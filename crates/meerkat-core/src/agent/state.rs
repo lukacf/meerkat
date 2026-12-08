@@ -815,12 +815,17 @@ fn is_synthetic_notice(message: &Message, kind: SystemNoticeKind) -> bool {
     matches!(message, Message::SystemNotice(notice) if notice.kind == kind)
 }
 
+/// The deferred tools the deferred catalog notice may name: the session
+/// tools for the model that wait behind the catalog and are not in the
+/// request. A tool whose audience leaves the model out is none of them, as
+/// it is in no model request, no search answer and no accepted load.
 fn hidden_deferred_catalog_names(
     catalog: &[crate::ToolCatalogEntry],
     visible_names: &BTreeSet<crate::types::ToolName>,
 ) -> BTreeSet<crate::types::ToolName> {
     catalog
         .iter()
+        .filter(|entry| entry.tool.audience.allows_model())
         .filter(|entry| entry.plane == ToolPlaneClass::Session)
         .filter(|entry| {
             matches!(

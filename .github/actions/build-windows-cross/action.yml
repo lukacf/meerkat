@@ -92,7 +92,7 @@ runs:
     # machine catalog (meerkat-machine-schema) holds 10.7 GiB while it
     # analyses the crate, and during code generation more the more threads it
     # gets (15.7 GiB at four jobs, about 8 GiB at two); rustc for
-    # meerkat-runtime 10.6 GiB and for meerkat-mob 12.9 GiB. Cargo starts a
+    # meerkat-runtime 10.8 GiB and for meerkat-mob 12.9 GiB. Cargo starts a
     # dependent crate as soon as its dependency's metadata exists, so they
     # overlap: the catalog and runtime side by side held 23 to 24 GiB at
     # four jobs, with 0.7 GiB of memory left available and 9.9 of 11 GiB of
@@ -139,9 +139,10 @@ runs:
         # CPU and at least one: two on the 4-vCPU, 16 GB hosted runner
         # (15.6 GiB reported), where Cargo's default is four. A machine with
         # 7 GiB or more per CPU keeps one job per CPU.
-        # Four jobs are not faster on the hosted runner: the catalog and
-        # meerkat-runtime then overlap in full and the machine pages (see
-        # the swap step), where two jobs put 2 GiB into swap at that point.
+        # Four jobs are not faster on the hosted runner (builds of 83 and 100
+        # minutes against 86 and 90 at two): the catalog and meerkat-runtime
+        # then overlap in full and the machine pages (see the swap step),
+        # where two jobs put 2 to 4 GiB into swap at that point.
         # Two jobs do not make the build fit either: of the first builds at
         # two jobs, two lost their runner about 71 minutes in, one of them a
         # build of the rkat binary alone. What keeps the runner is the
@@ -183,8 +184,8 @@ runs:
         # on such runners (run 47963387826 and 47964136043):
         # - 22 GiB, more than the memory and less than memory plus swap, no
         #   limit: the machine stopped answering within a minute. It sent no
-        #   further reading, and its step, due after ten minutes, did not
-        #   end: the state in which GitHub gives a runner up as lost.
+        #   further reading, its step, due after ten minutes, never ended,
+        #   and GitHub ended the job at its 40-minute limit, without a log.
         # - 32 GiB, more than memory plus swap, no limit: within three minutes
         #   "The runner has received a shutdown signal", the ending of the
         #   release build that died 41 minutes in on 2026-12-07.
@@ -219,7 +220,7 @@ runs:
         fi
         # One command for the four packages. Beyond the catalog,
         # meerkat-runtime and meerkat-mob nothing in this build is large:
-        # the other libraries held up to 4.5 GiB, rkat's own rustc 4.2 GiB,
+        # the other libraries held up to 4.5 GiB, rkat's own rustc 4 to 5 GiB,
         # the three smaller binaries and their linker under 3 GiB each
         # (readings of 2026-12-08), so building the binaries apart from each
         # other, in one job or in four, would not change what the build

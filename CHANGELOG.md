@@ -37,6 +37,10 @@ them.
 
 ### Added
 
+- The exclusivity checker proves fifteen supervisor epoch pairs using known
+  optional payloads and strict-order irreflexivity. The baseline drops to 200
+  with no runtime guard or invariant change; premise-removal controls and an
+  independent finite oracle guard against assuming an absent option is present.
 - Machine verification exercises 88 placed-kickoff actions, including late
   host outcomes after cancellation, with seven real TLC control runs. Native
   checks attribute 25 replay pairs to existing custody and retained-binding

@@ -134,3 +134,76 @@ fn a_disabled_stage_does_not_make_an_invalid_guidance_valid() {
         assert!(err.contains("at most 4096 bytes"), "{stage}: {err}");
     }
 }
+
+/// The guidance of each stage, as the gateway reads `agent_memory` into
+/// the options its engines are built with: (the distiller's, the
+/// steward's).
+fn guidance_read(
+    agent_memory: Value,
+) -> (
+    Option<crate::memory::StageGuidance>,
+    Option<crate::memory::StageGuidance>,
+) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let options = parse_gateway_runtime_options(
+        &json!({ "runtime_options": { "agent_memory": agent_memory } }),
+        Some(tmp.path()),
+    )
+    .unwrap_or_else(|err| panic!("{err}"))
+    .agent_memory
+    .expect("agent memory")
+    .engines_options;
+    (options.distiller.guidance, options.steward.guidance)
+}
+
+/// Each stage's guidance reaches the options of that stage's engine, the
+/// text with the white space around it left out, and a stage whose block
+/// names none gets none.
+#[test]
+fn a_stages_guidance_reaches_the_options_of_its_engine() {
+    let for_distiller = "Delivery dates belong in the order system, not in memory.";
+    let for_steward = "Supplier contacts belong in memory. Meeting notes belong in the wiki.";
+    let guidance = |text: &str| Some(crate::memory::StageGuidance::new(text).expect("guidance"));
+
+    assert_eq!(
+        guidance_read(json!({
+            "distiller": { "guidance": format!("\n  {for_distiller}\n") },
+            "steward": { "guidance": for_steward },
+        })),
+        (guidance(for_distiller), guidance(for_steward))
+    );
+    assert_eq!(
+        guidance_read(json!({ "distiller": { "guidance": for_distiller }, "steward": true })),
+        (guidance(for_distiller), None)
+    );
+    assert_eq!(
+        guidance_read(json!({ "distiller": {}, "steward": { "guidance": for_steward } })),
+        (None, guidance(for_steward))
+    );
+    // A stage that is switched off keeps the guidance its block names: the
+    // key is read whatever `enabled` says.
+    assert_eq!(
+        guidance_read(json!({
+            "steward": { "enabled": false, "guidance": for_steward },
+        })),
+        (None, guidance(for_steward))
+    );
+}
+
+/// A launch that names no guidance has engines without any: the object
+/// form without the key, the boolean forms of a stage, and `true`.
+#[test]
+fn a_launch_that_names_no_guidance_has_none() {
+    for agent_memory in [
+        json!(true),
+        json!({}),
+        json!({ "distiller": true, "steward": false }),
+        json!({ "distiller": { "runs_per_hour": 6 }, "steward": { "runs_per_day": 4 } }),
+    ] {
+        assert_eq!(
+            guidance_read(agent_memory.clone()),
+            (None, None),
+            "{agent_memory}"
+        );
+    }
+}

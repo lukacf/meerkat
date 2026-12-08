@@ -73,6 +73,7 @@ const CONTENT_TRUST_KEYS = new Set([
 
 const DISTILLER_KEYS = new Set([
   "enabled",
+  "guidance",
   "runsPerHour",
   "minInteractions",
   "model",
@@ -81,6 +82,7 @@ const DISTILLER_KEYS = new Set([
 const STEWARD_KEYS = new Set([
   "enabled",
   "cadence",
+  "guidance",
   "model",
   "perMob",
   "runsPerDay",
@@ -963,6 +965,16 @@ export class MetaBuilder {
       ownMemoryOnlyProfiles?: string[];
       distiller?: boolean | {
         enabled?: boolean;
+        /**
+         * What belongs in agent memory in this deployment and what belongs
+         * in another system the deployment has (an order system, a wiki, a
+         * ticket tracker): the last section of the stage's prompt. At most
+         * 4096 bytes of UTF-8; the gateway refuses a longer one whole at
+         * init, and an empty one. A stage without it sends the prompt it
+         * always sent. A run under guidance names it by a `sha256:` version
+         * of the text.
+         */
+        guidance?: string;
         runsPerHour?: number;
         minInteractions?: number;
         model?: string;
@@ -970,6 +982,11 @@ export class MetaBuilder {
       steward?: boolean | {
         enabled?: boolean;
         cadence?: string;
+        /**
+         * As the distiller's `guidance`: the last section of the two prompts
+         * of a dream that decide what memory keeps.
+         */
+        guidance?: string;
         model?: string;
         perMob?: boolean;
         runsPerDay?: number;
@@ -1085,6 +1102,10 @@ export class MetaBuilder {
         if (config.distiller.enabled !== undefined) {
           distiller.enabled = config.distiller.enabled;
         }
+        if (config.distiller.guidance !== undefined) {
+          // Forwarded as given: the gateway validates it.
+          distiller.guidance = config.distiller.guidance;
+        }
         if (config.distiller.runsPerHour !== undefined) {
           distiller.runs_per_hour = config.distiller.runsPerHour;
         }
@@ -1108,6 +1129,9 @@ export class MetaBuilder {
         }
         if (config.steward.cadence !== undefined) {
           steward.cadence = config.steward.cadence;
+        }
+        if (config.steward.guidance !== undefined) {
+          steward.guidance = config.steward.guidance;
         }
         if (config.steward.model !== undefined) {
           steward.model = config.steward.model;

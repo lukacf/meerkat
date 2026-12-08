@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- A deployment can tell the distiller and the memory steward what belongs in
+  agent memory and what belongs in another system it has.
+  `agent_memory.distiller.guidance` and `agent_memory.steward.guidance` each
+  take a text of at most 4096 bytes of UTF-8. The stage places it as the last
+  section of its prompt, between `<deployment_guidance>` marker lines: the
+  distiller with every extraction, the steward with the consolidate prompt
+  and each exit interview of a dream, in the launch mob and in every mob the
+  launch hosts. The section tells the model to follow the text where it and
+  the stage's own instructions differ on what to keep. The text is a host
+  declaration: the launch configuration sets it, and no agent, tool or
+  Console call does. A longer text is refused whole at init (`-32602`) and
+  never cut; an empty one, one that is no string and one that holds a
+  section marker are refused too, also for a stage that is switched off. A
+  stage without the key sends its prompt unchanged, byte for byte. A run
+  names the guidance it ran under by a `sha256:` version of the text, never
+  by the text: a completed dream keeps `guidance: { version, bytes }` in its
+  run detail (`meta/memory/panel/dream_runs` and the
+  `memory.dream.completed` event), and the log line of a completed distill
+  run or dream names the version. The version is on the run's log line; a
+  stored distill run record is a follow-up. The Python and TypeScript
+  builders take the key in both blocks. What a model then keeps or leaves
+  out is the model's judgment. See
+  [Deployment guidance for the distiller and the steward](docs/concepts/memory.mdx#deployment-guidance-for-the-distiller-and-the-steward).
+- Rust API of `meerkat-meta`, memory engines: `StageGuidance` (one fallible
+  constructor), `StageGuidanceError`, `MAX_STAGE_GUIDANCE_BYTES`,
+  `DistillerOptions`, `StewardOptions` and `MemoryEnginesOptions`; the
+  option types and the error are non-exhaustive. One new entry per door:
+  `UnifiedRuntimeBuilder::memory_engines_options`,
+  `HostMobEngines::with_options`,
+  `memory_wiring::attach_memory_engines_with_options`,
+  `DistillerEngine::with_options` and `StewardEngine::with_options`, with
+  `guidance()` on both engines. `DistillerConfig`, `StewardConfig` and
+  `MemoryEnginesConfig` keep their members.
+
 ### Fixed
 
 - Agent memory: a contextual recall reads words with letters outside

@@ -312,17 +312,17 @@ pub use member_mcp_custody::{
 };
 pub use memory::{
     CompactionResetSink, ContentTrustConfig, DispatchTaintSlot, DistillCause, DistillerConfig,
-    DistillerEngine, DreamOutcome, DreamRun, HygieneCause, HygieneOutcome, HygienistConfig,
-    HygienistEngine, ManifestTier, MemberAgentEventSink, MemoryConflictBridge, MemoryEventSink,
-    MemoryGatingBridge, MemoryKind, MemoryPanelStore, MemoryRecord, MemoryScope,
+    DistillerEngine, DistillerOptions, DreamOutcome, DreamRun, HygieneCause, HygieneOutcome,
+    HygienistConfig, HygienistEngine, ManifestTier, MemberAgentEventSink, MemoryConflictBridge,
+    MemoryEventSink, MemoryGatingBridge, MemoryKind, MemoryPanelStore, MemoryRecord, MemoryScope,
     MemorySpawnCustomizer, MemoryTimelineEvent, MobPurposeSource, NewMemoryRecord,
     PromotionGateResolver, QuarantineDecision, QuarantineReviewError, QuarantineReviewOutcome,
     QuarantineReviewRefusal, QuarantineReviewRequest, QuarantineReviewer, RecordMeta,
     ReviewDecision, ReviewedRecordReceipt, SessionStoreEvidenceResolver, SessionTaintTracker,
-    SqliteAgentMemoryStore, StagedMemoryStore, StagedMutationBatch, StagedOp, StewardConfig,
-    StewardEngine, StewardStore, StewardTriggers, StewardWriteScopes, TaintLlmWriteGate,
-    TaintObserverGuard, TaintableStore, TrustTier, spawn_member_event_observer,
-    spawn_taint_observer,
+    SqliteAgentMemoryStore, StageGuidance, StageGuidanceError, StagedMemoryStore,
+    StagedMutationBatch, StagedOp, StewardConfig, StewardEngine, StewardOptions, StewardStore,
+    StewardTriggers, StewardWriteScopes, TaintLlmWriteGate, TaintObserverGuard, TaintableStore,
+    TrustTier, spawn_member_event_observer, spawn_taint_observer,
 };
 pub use mob_handle_runtime::{
     AfterCreateHook, CapabilityFlags, MobBootstrapOptions, MobBootstrapSpec, MobRuntime,

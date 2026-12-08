@@ -392,6 +392,10 @@ struct GatewayAgentMemoryOptions {
     /// Meta, policy from the app).
     steward: crate::memory::steward::StewardConfig,
     steward_write_scopes: crate::memory::StewardWriteScopes,
+    /// What each engine is given beside its block's config: the
+    /// `guidance` of `agent_memory.distiller` and of `agent_memory.steward`.
+    /// None by default.
+    engines_options: crate::memory_wiring::MemoryEnginesOptions,
     /// `agent_memory.own_memory_only_profiles`: the profiles whose agents
     /// are listed their own memory only
     /// ([`crate::memory::own_memory_only`]), as the host wrote them. None
@@ -12814,6 +12818,7 @@ fn parse_gateway_agent_memory_config(
             distiller: crate::memory::distiller::DistillerConfig::default(),
             steward: crate::memory::steward::StewardConfig::default(),
             steward_write_scopes: crate::memory::StewardWriteScopes::All,
+            engines_options: crate::memory_wiring::MemoryEnginesOptions::default(),
             own_memory_only_profiles: Vec::new(),
         }));
     }
@@ -13117,6 +13122,14 @@ fn parse_gateway_agent_memory_config(
         ),
         Some(value) => parse_gateway_steward_config(value)?,
     };
+    // Each stage's deployment guidance, a key of the stage's own block.
+    let mut engines_options = crate::memory_wiring::MemoryEnginesOptions::default();
+    if let Some(block) = object.get("distiller") {
+        engines_options.distiller.guidance = parse_gateway_stage_guidance("distiller", block)?;
+    }
+    if let Some(block) = object.get("steward") {
+        engines_options.steward.guidance = parse_gateway_stage_guidance("steward", block)?;
+    }
     // §8.6 Hygienist is parked. Keep only the disabled compatibility forms;
     // any activation intent is a typed invalid-params refusal.
     if let Some(value) = object.get("hygienist") {
@@ -13211,8 +13224,32 @@ fn parse_gateway_agent_memory_config(
         distiller,
         steward,
         steward_write_scopes,
+        engines_options,
         own_memory_only_profiles,
     }))
+}
+
+/// A stage block's `guidance`
+/// (`runtime_options.agent_memory.<stage>.guidance`): the deployment's
+/// guidance for that stage. An absent key, and a block that is a boolean,
+/// give the stage none. A value that is no string is refused, and so is a
+/// text that is empty, longer than the bound or holds a marker of its
+/// section ([`crate::memory::StageGuidance::new`]): refused whole, never
+/// cut. It is read whether or not the block enables its stage, so a
+/// disabled stage does not make an invalid text valid.
+fn parse_gateway_stage_guidance(
+    stage: &str,
+    block: &Value,
+) -> Result<Option<crate::memory::StageGuidance>, String> {
+    let Some(value) = block.as_object().and_then(|block| block.get("guidance")) else {
+        return Ok(None);
+    };
+    let text = value
+        .as_str()
+        .ok_or_else(|| format!("runtime_options.agent_memory.{stage}.guidance must be a string"))?;
+    crate::memory::StageGuidance::new(text)
+        .map(Some)
+        .map_err(|err| format!("runtime_options.agent_memory.{stage}.guidance: {err}"))
 }
 
 /// Fail-loud parse of `runtime_options.agent_memory.distiller` (§8.4):
@@ -13235,6 +13272,7 @@ fn parse_gateway_distiller_config(
         "min_interactions",
         "model",
         "max_output_tokens",
+        "guidance",
     ];
     let unsupported = object
         .keys()
@@ -13341,6 +13379,7 @@ fn parse_gateway_steward_config(
         "min_signals",
         "max_output_tokens",
         "write_scopes",
+        "guidance",
     ];
     let unsupported = object
         .keys()
@@ -23058,6 +23097,7 @@ external_addressable = true
                         provider_auth_persistence.clone(),
                         crate::memory_wiring::MemoryStackOver {
                             steward_write_scopes: agent_memory.steward_write_scopes,
+                            engines_options: agent_memory.engines_options.clone(),
                             taint: None,
                             transcripts: memory_transcripts,
                             #[cfg(test)]
@@ -23508,6 +23548,7 @@ external_addressable = true
                                 sessions,
                             )
                             .with_steward_write_scopes(agent_memory.steward_write_scopes)
+                            .with_options(agent_memory.engines_options.clone())
                             .with_provider_auth(provider_auth_persistence.clone())
                         });
                     crate::gateway_wiring::HostMobMemory::new(

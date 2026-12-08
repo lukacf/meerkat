@@ -859,6 +859,22 @@ class TestBuilderChain:
             "steward": {"enabled": True},
         }
 
+    def test_agent_memory_stage_guidance_passes_through_as_given(self):
+        guidance = "Delivery dates belong in the order system, not in memory."
+        for stage in ("distiller", "steward"):
+            b = Meta.builder().agent_memory(**{stage: {"guidance": guidance}})
+            params = MetaRuntime(b._config)._build_init_params()
+            assert params["runtime_options"]["agent_memory"] == {
+                stage: {"guidance": guidance},
+            }
+
+            # A stage block without the key sends none.
+            b = Meta.builder().agent_memory(**{stage: {"enabled": True}})
+            params = MetaRuntime(b._config)._build_init_params()
+            assert params["runtime_options"]["agent_memory"] == {
+                stage: {"enabled": True},
+            }
+
     def test_agent_memory_operator_scope_serializes_to_gateway_wire_key(self):
         b = Meta.builder().agent_memory(store="sqlite", operator_scope="provisional")
         params = MetaRuntime(b._config)._build_init_params()

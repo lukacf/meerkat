@@ -247,6 +247,9 @@ pub struct HostMobMemory {
 pub struct HostMobEngines {
     pub(crate) config: crate::memory_wiring::MemoryEnginesConfig,
     steward_write_scopes: crate::memory::StewardWriteScopes,
+    /// What each engine of every such mob is given beside its config
+    /// ([`Self::with_options`]).
+    options: crate::memory_wiring::MemoryEnginesOptions,
     pub(crate) persistent_state: std::path::PathBuf,
     pub(crate) sessions: Arc<dyn meerkat::SessionStore>,
     pub(crate) provider_auth: Option<meerkat::ProviderAuthPersistence>,
@@ -268,6 +271,7 @@ impl HostMobEngines {
         Self {
             config,
             steward_write_scopes: crate::memory::StewardWriteScopes::All,
+            options: crate::memory_wiring::MemoryEnginesOptions::default(),
             persistent_state,
             sessions,
             provider_auth: None,
@@ -280,6 +284,16 @@ impl HostMobEngines {
     #[must_use]
     pub fn with_steward_write_scopes(mut self, scopes: crate::memory::StewardWriteScopes) -> Self {
         self.steward_write_scopes = scopes;
+        self
+    }
+
+    /// Give the launch's engine options, such as each stage's deployment
+    /// guidance, to the engines of every hosted mob as they are built: a
+    /// hosted mob's distiller and steward then run under the guidance the
+    /// launch mob's do.
+    #[must_use]
+    pub fn with_options(mut self, options: crate::memory_wiring::MemoryEnginesOptions) -> Self {
+        self.options = options;
         self
     }
 
@@ -505,6 +519,9 @@ impl HostMobMemory {
                 crate::memory_wiring::MemoryStackOver {
                     steward_write_scopes: engines
                         .map(|engines| engines.steward_write_scopes)
+                        .unwrap_or_default(),
+                    engines_options: engines
+                        .map(|engines| engines.options.clone())
                         .unwrap_or_default(),
                     taint: self
                         .slots

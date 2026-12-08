@@ -91,6 +91,7 @@ use crate::memory::distiller::TranscriptSource;
 use crate::memory::events::{MemoryEventSink, MemoryTimelineEvent};
 use crate::memory::factory_handle::FactoryModelClientHandle;
 use crate::memory::guards::{BackgroundBudget, BackgroundBudgetConfig};
+use crate::memory::guidance::{StageGuidance, with_guidance};
 use crate::memory::records::{
     EvidenceRef, ManifestTier, MemoryAuthor, MemoryKind, MemoryRecord, MemoryScope,
     NewMemoryRecord, RecordMeta, RecordStatus, TrustTier,
@@ -567,6 +568,29 @@ pub struct StewardConfig {
     /// [`DistillerConfig`]: crate::memory::distiller::DistillerConfig
     /// [`HygienistConfig`]: crate::memory::hygienist::HygienistConfig
     pub max_output_tokens: Option<u32>,
+}
+
+/// What a Steward is given beside its [`StewardConfig`] and its write
+/// limit. The default is a Steward with none of it; a new option is a new
+/// member here, set with a method of its own.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct StewardOptions {
+    /// The deployment's guidance for this stage: what belongs in agent
+    /// memory in this deployment and what belongs elsewhere. Placed as the
+    /// last section of the two prompts in which a dream judges what to
+    /// keep: consolidation, and the exit interview of a retired identity.
+    /// `None`: both are the prompts a Steward without options sends.
+    pub guidance: Option<StageGuidance>,
+}
+
+impl StewardOptions {
+    /// These options with `guidance` as the stage's guidance.
+    #[must_use]
+    pub fn with_guidance(mut self, guidance: StageGuidance) -> Self {
+        self.guidance = Some(guidance);
+        self
+    }
 }
 
 /// The steward's write limit (`agent_memory.steward.write_scopes`): a
@@ -1225,6 +1249,9 @@ pub struct StewardEngine {
     profile: StewardProfile,
     config: StewardConfig,
     write_scopes: StewardWriteScopes,
+    /// What the engine was given beside its config and its write limit
+    /// ([`Self::with_options`]).
+    options: StewardOptions,
     handle: Arc<dyn StewardClientHandle>,
     store: Arc<dyn StewardStore>,
     transcripts: Arc<dyn TranscriptSource>,
@@ -1280,6 +1307,7 @@ impl StewardEngine {
             realm: realm.into(),
             operator_routing: false,
             write_scopes: StewardWriteScopes::All,
+            options: StewardOptions::default(),
             signals: AtomicU64::new(0),
             run_counter: AtomicU64::new(0),
         }
@@ -1310,6 +1338,33 @@ impl StewardEngine {
     pub fn with_write_scopes(mut self, write_scopes: StewardWriteScopes) -> Self {
         self.write_scopes = write_scopes;
         self
+    }
+
+    /// This engine with `options` in the place of the ones it has. An
+    /// engine that is given none runs as [`Self::new`] made it. The write
+    /// limit is no part of the options ([`Self::with_write_scopes`]).
+    #[must_use]
+    pub fn with_options(mut self, options: StewardOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    /// The deployment's guidance the consolidation prompt and the exit
+    /// interview prompt of this engine's dreams end with, if it was given
+    /// one.
+    pub fn guidance(&self) -> Option<&StageGuidance> {
+        self.options.guidance.as_ref()
+    }
+
+    /// The detail a dream's run sheet and its completed event hold: the
+    /// run's own, and under guidance the guidance the dream ran under, by
+    /// version and size. A dream without guidance has no such member.
+    fn run_detail(&self, run: &DreamRun) -> serde_json::Value {
+        let mut detail = run.detail();
+        if let (Some(guidance), Some(members)) = (self.guidance(), detail.as_object_mut()) {
+            members.insert("guidance".to_string(), guidance.run_detail());
+        }
+        detail
     }
 
     pub fn with_gating(mut self, gating: Arc<dyn MemoryGatingBridge>) -> Self {
@@ -1530,13 +1585,14 @@ impl StewardEngine {
                     run_id = %run.run_id,
                     ops_committed = run.ops_committed,
                     skips = run.skips.len(),
+                    guidance_version = self.guidance().map(StageGuidance::version),
                     "agent memory steward: dream completed"
                 );
                 self.emit(MemoryTimelineEvent::DreamCompleted {
                     realm: self.realm.clone(),
                     run_id: run.run_id.clone(),
                     ops_committed: run.ops_committed,
-                    detail: run.detail(),
+                    detail: self.run_detail(run),
                 });
             }
         }
@@ -1694,7 +1750,7 @@ impl StewardEngine {
             realm: self.realm.clone(),
             run_id: run.run_id.clone(),
             ops_committed: run.ops_committed,
-            detail: run.detail(),
+            detail: self.run_detail(run),
         });
     }
 
@@ -1885,25 +1941,29 @@ impl StewardEngine {
                 .push(format!("audit-verdict persistence failed: {err}"));
         }
 
-        // Consolidate.
+        // Consolidate. The deployment's guidance, where the engine was given
+        // one, is the last section of this prompt.
         let mob_context_text = self.render_mob_context_for(partition);
         let consolidate_template = self.profile.phase_template("consolidate")?;
-        let consolidate_prompt = crate::memory::prompt_render::fill(
-            &consolidate_template,
-            &[
-                ("{{mob_context}}", mob_context_text.as_str()),
-                ("{{overview}}", orient.text.as_str()),
-                ("{{signals}}", signals_text.as_str()),
-                ("{{usage_verdicts}}", usage_text.as_str()),
-                (
-                    "{{gathered}}",
-                    if gathered.is_empty() {
-                        "(nothing gathered)"
-                    } else {
-                        gathered.as_str()
-                    },
-                ),
-            ],
+        let consolidate_prompt = with_guidance(
+            self.guidance(),
+            crate::memory::prompt_render::fill(
+                &consolidate_template,
+                &[
+                    ("{{mob_context}}", mob_context_text.as_str()),
+                    ("{{overview}}", orient.text.as_str()),
+                    ("{{signals}}", signals_text.as_str()),
+                    ("{{usage_verdicts}}", usage_text.as_str()),
+                    (
+                        "{{gathered}}",
+                        if gathered.is_empty() {
+                            "(nothing gathered)"
+                        } else {
+                            gathered.as_str()
+                        },
+                    ),
+                ],
+            ),
         );
         let reply: ConsolidateReply = self
             .structured_call(
@@ -2132,7 +2192,7 @@ impl StewardEngine {
                     started_at_ms,
                     completed_at_ms: now_ms(),
                     ops_committed: run.ops_committed as u64,
-                    detail: run.detail().to_string(),
+                    detail: self.run_detail(run).to_string(),
                 },
             )
             .await
@@ -4739,13 +4799,18 @@ impl StewardEngine {
             "identity '{}' (retired: {})",
             harvest.identity, harvest.cause
         );
-        let prompt = crate::memory::prompt_render::fill(
-            template,
-            &[
-                ("{{mob_context}}", mob_context_text),
-                ("{{identity}}", identity_text.as_str()),
-                ("{{records}}", records_text.as_str()),
-            ],
+        // The deployment's guidance, where the engine was given one, is the
+        // last section of the interview's prompt.
+        let prompt = with_guidance(
+            self.guidance(),
+            crate::memory::prompt_render::fill(
+                template,
+                &[
+                    ("{{mob_context}}", mob_context_text),
+                    ("{{identity}}", identity_text.as_str()),
+                    ("{{records}}", records_text.as_str()),
+                ],
+            ),
         );
         let verdicts: Vec<HarvestVerdict> = self
             .structured_call(

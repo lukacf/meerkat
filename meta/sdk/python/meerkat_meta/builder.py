@@ -689,6 +689,15 @@ class MetaBuilder:
         agent is listed, not a boundary between tenants, and it takes effect
         at an agent's next new session. The gateway refuses the start when a
         listed name is no profile of the launch mob.
+
+        ``distiller`` and ``steward`` each take a ``guidance`` text: what
+        belongs in agent memory in this deployment and what belongs in
+        another system the deployment has (an order system, a wiki, a ticket
+        tracker). It is the last section of the stage's prompt. It holds at
+        most 4096 bytes of UTF-8; the gateway refuses a longer one whole at
+        init, and an empty one or one that is no string. A stage without
+        the key sends the prompt it always sent. A run under guidance names
+        it by a ``sha256:`` version of the text.
         """
         if kwargs:
             if config is not True:
@@ -824,6 +833,7 @@ class MetaBuilder:
                     set(distiller)
                     - {
                         "enabled",
+                        "guidance",
                         "runs_per_hour",
                         "runsPerHour",
                         "min_interactions",
@@ -842,6 +852,11 @@ class MetaBuilder:
                 distiller_wire: dict[str, Any] = {}
                 if "enabled" in distiller:
                     distiller_wire["enabled"] = distiller["enabled"]
+                # What belongs in agent memory in this deployment and what
+                # belongs elsewhere, as the last section of the stage's
+                # prompt. Forwarded as given: the gateway validates it.
+                if "guidance" in distiller:
+                    distiller_wire["guidance"] = distiller["guidance"]
                 if "max_output_tokens" in distiller:
                     distiller_wire["max_output_tokens"] = distiller["max_output_tokens"]
                 elif "maxOutputTokens" in distiller:
@@ -867,6 +882,7 @@ class MetaBuilder:
                     - {
                         "enabled",
                         "cadence",
+                        "guidance",
                         "model",
                         "per_mob",
                         "perMob",
@@ -890,6 +906,10 @@ class MetaBuilder:
                     steward_wire["enabled"] = steward["enabled"]
                 if "cadence" in steward:
                     steward_wire["cadence"] = steward["cadence"]
+                # As the distiller's: the last section of the two prompts
+                # of a dream that decide what memory keeps.
+                if "guidance" in steward:
+                    steward_wire["guidance"] = steward["guidance"]
                 if "model" in steward:
                     steward_wire["model"] = steward["model"]
                 if "per_mob" in steward:

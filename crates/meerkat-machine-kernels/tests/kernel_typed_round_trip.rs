@@ -84,6 +84,172 @@ fn option_some(value: KernelValue) -> KernelValue {
     )]))
 }
 
+/// TLC found that a duplicate delta on a discarded response enabled both
+/// InvalidOrDuplicate and Discarded. Check the entire finite classifier,
+/// including parity with the production mutator's existing first-arm priority.
+#[test]
+fn realtime_assistant_delta_has_one_arm_and_preserves_duplicate_priority() {
+    use meerkat_machine_schema::catalog::dsl::dsl_session_document_machine;
+    use meerkat_machine_schema::catalog::dsl::session_document::{
+        RealtimeTranscriptLaneKind as Lane, SessionDocumentEffect as Effect,
+        SessionDocumentInput as Input, SessionDocumentMachineAuthority as Authority,
+        SessionDocumentMachineMutator as Mutator,
+    };
+
+    use meerkat_core::session_document::{
+        RealtimeTranscriptLaneKind as CoreLane, SessionDocumentEffect as CoreEffect,
+        SessionDocumentMachineAuthority as CoreAuthority,
+    };
+
+    let kernel = GeneratedMachineKernel::new(dsl_session_document_machine());
+    let state = kernel
+        .initial_state()
+        .expect("session document initial state");
+    let lanes = [
+        ("Display", Lane::Display, CoreLane::Display),
+        ("Spoken", Lane::Spoken, CoreLane::Spoken),
+        (
+            "SpokenUnmeasured",
+            Lane::SpokenUnmeasured,
+            CoreLane::SpokenUnmeasured,
+        ),
+    ];
+    for mask in 0_u8..128 {
+        let bit = |index: u8| mask & (1_u8 << index) != 0;
+        let valid = bit(0);
+        let discarded = bit(1);
+        let present = bit(2);
+        let seen = bit(3);
+        let has_text = bit(4);
+        let completed = bit(5);
+        let after_write = bit(6);
+        for (current_name, current_lane, core_current_lane) in lanes {
+            for (requested_name, requested_lane, core_requested_lane) in lanes {
+                let expected = if !valid || (present && seen) {
+                    "ResolveRealtimeAssistantDeltaInvalidOrDuplicate"
+                } else if discarded {
+                    "ResolveRealtimeAssistantDeltaDiscarded"
+                } else if has_text && current_lane != requested_lane {
+                    "ResolveRealtimeAssistantDeltaLaneConflict"
+                } else {
+                    "ResolveRealtimeAssistantDeltaAccepted"
+                };
+                let result = kernel
+                    .transition(
+                        &state,
+                        &KernelInput {
+                            variant: input("ResolveRealtimeAssistantDelta"),
+                            fields: BTreeMap::from([
+                                (field("response_id_valid"), KernelValue::Bool(valid)),
+                                (field("response_discarded"), KernelValue::Bool(discarded)),
+                                (field("delta_id_present"), KernelValue::Bool(present)),
+                                (field("delta_id_seen"), KernelValue::Bool(seen)),
+                                (field("item_has_text"), KernelValue::Bool(has_text)),
+                                (field("response_completed"), KernelValue::Bool(completed)),
+                                (
+                                    field("text_after_write_present"),
+                                    KernelValue::Bool(after_write),
+                                ),
+                                (
+                                    field("current_lane"),
+                                    named_variant("RealtimeTranscriptLaneKind", current_name),
+                                ),
+                                (
+                                    field("requested_lane"),
+                                    named_variant("RealtimeTranscriptLaneKind", requested_name),
+                                ),
+                            ]),
+                        },
+                    )
+                    .expect("every delta must enable exactly one arm");
+                assert_eq!(
+                    result.transition,
+                    transition(expected),
+                    "mask {mask}, lanes {current_name}/{requested_name}"
+                );
+
+                let mut authority = Authority::new();
+                let actual = Mutator::apply(
+                    &mut authority,
+                    Input::ResolveRealtimeAssistantDelta {
+                        response_id_valid: valid,
+                        response_discarded: discarded,
+                        delta_id_present: present,
+                        delta_id_seen: seen,
+                        item_has_text: has_text,
+                        current_lane,
+                        requested_lane,
+                        response_completed: completed,
+                        text_after_write_present: after_write,
+                    },
+                )
+                .expect("production classifier accepts every delta");
+                let [
+                    Effect::RealtimeTranscriptEventResolved {
+                        observe_item,
+                        observe_skipped,
+                        append_assistant_segment,
+                        materialize_ready_items,
+                        ..
+                    },
+                ] = actual.effects()
+                else {
+                    panic!("one transcript resolution effect")
+                };
+                // The generated Core protocol rejects multiple matching arms;
+                // unlike the DSL mutator, it never resolves one by order.
+                let core_effects = CoreAuthority::new()
+                    .resolve_realtime_assistant_delta(
+                        valid,
+                        discarded,
+                        present,
+                        seen,
+                        has_text,
+                        core_current_lane,
+                        core_requested_lane,
+                        completed,
+                        after_write,
+                    )
+                    .expect("Core protocol must accept exactly one delta classification");
+                let [
+                    CoreEffect::RealtimeTranscriptEventResolved {
+                        observe_item: core_observe_item,
+                        observe_skipped: core_observe_skipped,
+                        append_assistant_segment: core_append,
+                        materialize_ready_items: core_materialize,
+                        ..
+                    },
+                ] = core_effects.as_slice()
+                else {
+                    panic!("one Core transcript resolution effect")
+                };
+                assert_eq!(
+                    (
+                        *core_observe_item,
+                        *core_observe_skipped,
+                        *core_append,
+                        *core_materialize
+                    ),
+                    (
+                        *observe_item,
+                        *observe_skipped,
+                        *append_assistant_segment,
+                        *materialize_ready_items
+                    )
+                );
+                let invalid = !valid || (present && seen);
+                assert_eq!(*observe_item, !invalid && !discarded);
+                assert_eq!(*observe_skipped, !invalid && discarded);
+                assert_eq!(
+                    *append_assistant_segment,
+                    expected == "ResolveRealtimeAssistantDeltaAccepted"
+                );
+                assert_eq!(*materialize_ready_items, !invalid);
+            }
+        }
+    }
+}
+
 /// A stale expected session must not compete with an earlier refusal. TLC
 /// found all three overlaps after roster recovery: external addressability,
 /// peer-only internal delivery, and retirement. Reach those states through
@@ -499,6 +665,123 @@ fn commit_membership_ack_fields() -> Vec<(FieldId, KernelValue)> {
         (field("provision_operation_id"), KernelValue::None),
         (field("definition_wiring_exempt"), KernelValue::Bool(false)),
     ]
+}
+
+#[test]
+fn mob_progress_option_order_matches_the_dsl_mutator() {
+    use meerkat_machine_schema::catalog::dsl::mob_machine::{
+        AgentIdentity, MobMachineAuthority, MobMachineInput, MobMachineMutator,
+    };
+
+    let kernel = GeneratedMachineKernel::new(mob_machine());
+    let mut state = kernel.initial_state().expect("initial state");
+    let mut authority = MobMachineAuthority::new();
+    // Cover all seven progress arms, including the first observation with
+    // no timestamp, an equal timestamp, a stale timestamp, and u64's edge.
+    for (member, at, open, token, arm) in [
+        ("worker", 1_000, true, "first", "ChangedOpen"),
+        ("worker", 1_000, true, "first", "UnchangedOpenHealthy"),
+        ("worker", 61_000, true, "first", "UnchangedOpenDegraded"),
+        ("worker", 301_000, true, "first", "UnchangedOpenWedged"),
+        ("worker", 60_000, false, "stale", "Stale"),
+        ("worker", 301_000, false, "first", "UnchangedIdle"),
+        ("worker", 301_001, false, "next", "ChangedIdle"),
+        ("edge", u64::MAX - 1, true, "edge", "ChangedOpen"),
+        ("edge", u64::MAX, true, "edge", "UnchangedOpenHealthy"),
+        ("edge", u64::MAX - 1, false, "stale", "Stale"),
+    ] {
+        let identity = AgentIdentity::from(member);
+        let key = named_string("AgentIdentity", member);
+        let in_flight = u64::from(open);
+        let outcome = kernel
+            .transition(
+                &state,
+                &KernelInput {
+                    variant: input("ObserveMemberProgress"),
+                    fields: BTreeMap::from([
+                        (field("agent_identity"), key.clone()),
+                        (field("run_open"), KernelValue::Bool(open)),
+                        (field("in_flight_work"), KernelValue::U64(in_flight)),
+                        (field("progress_token"), KernelValue::String(token.into())),
+                        (field("observed_at_ms"), KernelValue::U64(at)),
+                    ]),
+                },
+            )
+            .expect("progress observation is accepted");
+        assert_eq!(
+            outcome.transition,
+            transition(&format!("ObserveMemberProgress{arm}Running"))
+        );
+        assert!(outcome.effects.is_empty());
+        if arm == "Stale" {
+            assert_eq!(
+                outcome.next_state, state,
+                "a stale observation changes nothing"
+            );
+        }
+        state = outcome.next_state;
+        let applied = MobMachineMutator::apply(
+            &mut authority,
+            MobMachineInput::ObserveMemberProgress {
+                agent_identity: identity.clone(),
+                run_open: open,
+                in_flight_work: in_flight,
+                progress_token: token.into(),
+                observed_at_ms: at,
+            },
+        )
+        .expect("DSL progress observation is accepted");
+        assert!(applied.effects().is_empty());
+        let typed = authority.state();
+        // Compare every state field this input can update, not just which
+        // arm the interpreter reports. The first observation must populate
+        // these maps instead of silently taking the stale/no-op arm.
+        for (name, expected) in [
+            (
+                "member_last_observed_at_ms",
+                KernelValue::U64(typed.member_last_observed_at_ms[&identity]),
+            ),
+            (
+                "member_last_progress_at_ms",
+                KernelValue::U64(typed.member_last_progress_at_ms[&identity]),
+            ),
+            (
+                "member_last_progress_event",
+                named_variant(
+                    "MemberProgressEventKind",
+                    &format!("{:?}", typed.member_last_progress_event[&identity]),
+                ),
+            ),
+            (
+                "member_health_class",
+                named_variant(
+                    "MemberHealthClass",
+                    &format!("{:?}", typed.member_health_class[&identity]),
+                ),
+            ),
+            (
+                "member_run_open",
+                KernelValue::Bool(typed.member_run_open[&identity]),
+            ),
+            (
+                "member_in_flight_work",
+                KernelValue::U64(typed.member_in_flight_work[&identity]),
+            ),
+            (
+                "member_progress_tokens",
+                KernelValue::String(typed.member_progress_tokens[&identity].clone()),
+            ),
+        ] {
+            let KernelValue::Map(actual) = &state.fields[&field(name)] else {
+                panic!("{name} must be a map");
+            };
+            assert_eq!(
+                actual.get(&key),
+                Some(&expected),
+                "{name} at {member}/{at}/{arm}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1281,7 +1564,7 @@ fn mob_retiring_recovery_replay_changes_no_state_and_emits_nothing() {
                 assert!(second.effects.is_empty(), "kernel replay emits no effect");
             }
             Err(error) => {
-                failures.push(format!("bound={bound}: exhaustive replay refused: {error}"))
+                failures.push(format!("bound={bound}: exhaustive replay refused: {error}"));
             }
         }
     }

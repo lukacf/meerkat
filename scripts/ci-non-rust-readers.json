@@ -3073,6 +3073,16 @@
       "why": "Lowers the configured workspace confinement for the host's runtime workspace; reads nothing in the checkout."
     },
     {
+      "source": "crates/xtask/src/machines_tests.rs",
+      "literal": "specs/machines/grant_authority",
+      "why": "Constructs a disposable fixture below a tempdir in companion_profiles_are_known_but_unknown_configs_still_fail; creates and scans only that fixture, not repository files."
+    },
+    {
+      "source": "crates/xtask/tests/ci_gate_requires_rmat.rs",
+      "literal": "./.github/actions/setup-cargo-tool-ci",
+      "why": "Compared with the `uses:` value of a nightly.yml step; the test reads nightly.yml, not the setup action contents."
+    },
+    {
       "source": "crates/xtask/tests/ci_gate_requires_rmat.rs",
       "literal": "./.github/workflows/buildbuddy.yml",
       "why": "Compared with the `uses:` value of a nightly.yml job; the test reads nightly.yml, not the called workflow."

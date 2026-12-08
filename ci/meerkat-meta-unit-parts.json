@@ -84,6 +84,7 @@
       "memory::records::tests",
       "memory::secrets::tests",
       "memory::spawn_customizer::tests",
+      "memory::sqlite_store::verdict_settle_tests",
       "mob_activation_retry::tests",
       "mob_announcements::native::reading_tests",
       "mob_handle_runtime::runtime_delivery::tests",

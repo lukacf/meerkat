@@ -6252,6 +6252,10 @@ fn mint_token(prefix: &str) -> String {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
+mod verdict_settle_tests;
+
+#[cfg(test)]
 #[allow(
     clippy::await_holding_lock,
     clippy::cloned_ref_to_slice_refs,

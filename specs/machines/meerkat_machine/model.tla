@@ -5068,6 +5068,7 @@ ClassifyImageOperationTerminalCancelledIdle(operation_id, observation, http_stat
     /\ (operation_id \in DOMAIN model_routing_image_operation_phases)
     /\ (observation = "ProviderHttpError")
     /\ (http_status_code = Some(499))
+    /\ ((http_status_code # Some(408)) /\ (http_status_code # Some(504)) /\ (error_code # "GeminiDeadlineExceeded"))
     /\ phase' = "Idle"
     /\ model_step_count' = model_step_count + 1
     /\ model_routing_image_classified_terminals' = MapSet(model_routing_image_classified_terminals, operation_id, "Cancelled")
@@ -5080,6 +5081,7 @@ ClassifyImageOperationTerminalCancelledAttached(operation_id, observation, http_
     /\ (operation_id \in DOMAIN model_routing_image_operation_phases)
     /\ (observation = "ProviderHttpError")
     /\ (http_status_code = Some(499))
+    /\ ((http_status_code # Some(408)) /\ (http_status_code # Some(504)) /\ (error_code # "GeminiDeadlineExceeded"))
     /\ phase' = "Attached"
     /\ model_step_count' = model_step_count + 1
     /\ model_routing_image_classified_terminals' = MapSet(model_routing_image_classified_terminals, operation_id, "Cancelled")
@@ -5092,6 +5094,7 @@ ClassifyImageOperationTerminalCancelledRunning(operation_id, observation, http_s
     /\ (operation_id \in DOMAIN model_routing_image_operation_phases)
     /\ (observation = "ProviderHttpError")
     /\ (http_status_code = Some(499))
+    /\ ((http_status_code # Some(408)) /\ (http_status_code # Some(504)) /\ (error_code # "GeminiDeadlineExceeded"))
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
     /\ model_routing_image_classified_terminals' = MapSet(model_routing_image_classified_terminals, operation_id, "Cancelled")
@@ -5104,6 +5107,8 @@ ClassifyImageOperationTerminalSafetyFilteredIdle(operation_id, observation, http
     /\ (operation_id \in DOMAIN model_routing_image_operation_phases)
     /\ (IF (observation = "ProviderHttpError") THEN TRUE ELSE (observation = "ProviderNativeError"))
     /\ (IF (error_code = "OpenAiContentFilter") THEN TRUE ELSE (error_code = "GeminiSafety"))
+    /\ ((http_status_code # Some(408)) /\ (http_status_code # Some(504)) /\ (error_code # "GeminiDeadlineExceeded"))
+    /\ (IF (observation # "ProviderHttpError") THEN TRUE ELSE (http_status_code # Some(499)))
     /\ phase' = "Idle"
     /\ model_step_count' = model_step_count + 1
     /\ model_routing_image_classified_terminals' = MapSet(model_routing_image_classified_terminals, operation_id, "SafetyFiltered")
@@ -5116,6 +5121,8 @@ ClassifyImageOperationTerminalSafetyFilteredAttached(operation_id, observation, 
     /\ (operation_id \in DOMAIN model_routing_image_operation_phases)
     /\ (IF (observation = "ProviderHttpError") THEN TRUE ELSE (observation = "ProviderNativeError"))
     /\ (IF (error_code = "OpenAiContentFilter") THEN TRUE ELSE (error_code = "GeminiSafety"))
+    /\ ((http_status_code # Some(408)) /\ (http_status_code # Some(504)) /\ (error_code # "GeminiDeadlineExceeded"))
+    /\ (IF (observation # "ProviderHttpError") THEN TRUE ELSE (http_status_code # Some(499)))
     /\ phase' = "Attached"
     /\ model_step_count' = model_step_count + 1
     /\ model_routing_image_classified_terminals' = MapSet(model_routing_image_classified_terminals, operation_id, "SafetyFiltered")
@@ -5128,6 +5135,8 @@ ClassifyImageOperationTerminalSafetyFilteredRunning(operation_id, observation, h
     /\ (operation_id \in DOMAIN model_routing_image_operation_phases)
     /\ (IF (observation = "ProviderHttpError") THEN TRUE ELSE (observation = "ProviderNativeError"))
     /\ (IF (error_code = "OpenAiContentFilter") THEN TRUE ELSE (error_code = "GeminiSafety"))
+    /\ ((http_status_code # Some(408)) /\ (http_status_code # Some(504)) /\ (error_code # "GeminiDeadlineExceeded"))
+    /\ (IF (observation # "ProviderHttpError") THEN TRUE ELSE (http_status_code # Some(499)))
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
     /\ model_routing_image_classified_terminals' = MapSet(model_routing_image_classified_terminals, operation_id, "SafetyFiltered")
@@ -5140,6 +5149,8 @@ ClassifyImageOperationTerminalRefusedIdle(operation_id, observation, http_status
     /\ (operation_id \in DOMAIN model_routing_image_operation_phases)
     /\ (IF (observation = "ProviderHttpError") THEN TRUE ELSE (observation = "ProviderNativeError"))
     /\ (IF (error_code = "OpenAiModelRefusal") THEN TRUE ELSE (error_code = "GeminiModelRefusal"))
+    /\ ((http_status_code # Some(408)) /\ (http_status_code # Some(504)) /\ (error_code # "GeminiDeadlineExceeded"))
+    /\ (IF (observation # "ProviderHttpError") THEN TRUE ELSE (http_status_code # Some(499)))
     /\ phase' = "Idle"
     /\ model_step_count' = model_step_count + 1
     /\ model_routing_image_classified_terminals' = MapSet(model_routing_image_classified_terminals, operation_id, "RefusedByProvider")
@@ -5152,6 +5163,8 @@ ClassifyImageOperationTerminalRefusedAttached(operation_id, observation, http_st
     /\ (operation_id \in DOMAIN model_routing_image_operation_phases)
     /\ (IF (observation = "ProviderHttpError") THEN TRUE ELSE (observation = "ProviderNativeError"))
     /\ (IF (error_code = "OpenAiModelRefusal") THEN TRUE ELSE (error_code = "GeminiModelRefusal"))
+    /\ ((http_status_code # Some(408)) /\ (http_status_code # Some(504)) /\ (error_code # "GeminiDeadlineExceeded"))
+    /\ (IF (observation # "ProviderHttpError") THEN TRUE ELSE (http_status_code # Some(499)))
     /\ phase' = "Attached"
     /\ model_step_count' = model_step_count + 1
     /\ model_routing_image_classified_terminals' = MapSet(model_routing_image_classified_terminals, operation_id, "RefusedByProvider")
@@ -5164,6 +5177,8 @@ ClassifyImageOperationTerminalRefusedRunning(operation_id, observation, http_sta
     /\ (operation_id \in DOMAIN model_routing_image_operation_phases)
     /\ (IF (observation = "ProviderHttpError") THEN TRUE ELSE (observation = "ProviderNativeError"))
     /\ (IF (error_code = "OpenAiModelRefusal") THEN TRUE ELSE (error_code = "GeminiModelRefusal"))
+    /\ ((http_status_code # Some(408)) /\ (http_status_code # Some(504)) /\ (error_code # "GeminiDeadlineExceeded"))
+    /\ (IF (observation # "ProviderHttpError") THEN TRUE ELSE (http_status_code # Some(499)))
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
     /\ model_routing_image_classified_terminals' = MapSet(model_routing_image_classified_terminals, operation_id, "RefusedByProvider")

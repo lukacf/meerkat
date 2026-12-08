@@ -119,6 +119,10 @@ test-mcp-confinement-positive:
 	suite "-p meerkat-tools --lib" '$(CONFINEMENT_SHELL_POSITIVE)' $(CONFINEMENT_SHELL_POSITIVE_COUNT); \
 	exit $$status
 
+.PHONY: test-macos-confinement
+test-macos-confinement:
+	@scripts/test-macos-confinement
+
 # Integration-fast tests only (no unit tests). The `int` cargo alias excludes
 # the dedicated e2e lane binaries since those have their own Makefile targets
 # and scenario-test timeouts incompatible with the integration-fast lane's
@@ -693,10 +697,34 @@ machine-verify-exclusivity: xtask-build
 			--lib recovery_cancellation_tlc_controls; \
 	fi
 
+	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = meerkat ]; then \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib image_terminal_tlc_controls; \
+	fi
+
+	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = meerkat ]; then \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib run_start_release_tlc_controls; \
+	fi
+
+	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = meerkat ]; then \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib routing_handoff_tlc_controls; \
+	fi
+
 	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = mob ]; then \
 		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
 			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
 			--lib mob_member_removal_tlc_controls; \
+	fi
+
+	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = remaining ]; then \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib work_declared_release_tlc_controls; \
 	fi
 
 # Deep-profile TLC (deep.cfg, -coverage 1, every witness with its completion

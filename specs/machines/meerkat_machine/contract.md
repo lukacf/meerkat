@@ -4289,6 +4289,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `operation_recorded`
   - `provider_http_error`
   - `cancelled_status`
+  - `not_timeout`
 - Emits: `ImageOperationTerminalClassified`
 - To: `Idle`
 
@@ -4299,6 +4300,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `operation_recorded`
   - `provider_http_error`
   - `cancelled_status`
+  - `not_timeout`
 - Emits: `ImageOperationTerminalClassified`
 - To: `Attached`
 
@@ -4309,6 +4311,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `operation_recorded`
   - `provider_http_error`
   - `cancelled_status`
+  - `not_timeout`
 - Emits: `ImageOperationTerminalClassified`
 - To: `Running`
 
@@ -4319,6 +4322,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `operation_recorded`
   - `provider_error_observation`
   - `safety_code`
+  - `not_timeout`
+  - `not_cancelled`
 - Emits: `ImageOperationTerminalClassified`
 - To: `Idle`
 
@@ -4329,6 +4334,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `operation_recorded`
   - `provider_error_observation`
   - `safety_code`
+  - `not_timeout`
+  - `not_cancelled`
 - Emits: `ImageOperationTerminalClassified`
 - To: `Attached`
 
@@ -4339,6 +4346,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `operation_recorded`
   - `provider_error_observation`
   - `safety_code`
+  - `not_timeout`
+  - `not_cancelled`
 - Emits: `ImageOperationTerminalClassified`
 - To: `Running`
 
@@ -4349,6 +4358,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `operation_recorded`
   - `provider_error_observation`
   - `refusal_code`
+  - `not_timeout`
+  - `not_cancelled`
 - Emits: `ImageOperationTerminalClassified`
 - To: `Idle`
 
@@ -4359,6 +4370,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `operation_recorded`
   - `provider_error_observation`
   - `refusal_code`
+  - `not_timeout`
+  - `not_cancelled`
 - Emits: `ImageOperationTerminalClassified`
 - To: `Attached`
 
@@ -4369,6 +4382,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `operation_recorded`
   - `provider_error_observation`
   - `refusal_code`
+  - `not_timeout`
+  - `not_cancelled`
 - Emits: `ImageOperationTerminalClassified`
 - To: `Running`
 

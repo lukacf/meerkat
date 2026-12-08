@@ -23,6 +23,7 @@
 //! - helper calls inlined with capture-avoiding substitution;
 //! - the lowered `m.get_cloned(k)` option view, rewritten to membership plus
 //!   the stored value;
+//! - binder-independent scalar conditions implied by a positive existential;
 //! - definedness of strict map reads (`MapValue`, #1811 part a), which every
 //!   executor refuses for an absent key, so an arm that reads `m[k]` strictly
 //!   only fires with `k` present.
@@ -111,10 +112,21 @@
 //! Retaining conjunction context while splitting cases, expanding Boolean
 //! conditionals, joining equality classes, expanding arbitrary option-view
 //! comparisons, and intersecting literal bounds refute another 76 pairs.
-//! Together with landed guard fixes, 290 pairs remain. This checker change
+//! Together with landed guard fixes, that left 290 pairs. This checker change
 //! alters no guard, invariant attribution, or TLC input. Search
 //! limits return "unproven"; they never supply an exclusivity proof. These
 //! additional structural proofs are not additional reachable-state coverage.
+//! Extracting free scalar conditions from positive existential bodies closes
+//! the WorkDeclaredRows release pair, leaving 289. Negated and universal
+//! quantifiers, bound values and tolerant reads supply no new facts.
+//! Image terminal guards then preserve existing dispatch priority while
+//! removing fifteen real overlaps, leaving 274 pairs. Their supplemental
+//! TLC witness still requires all 24 family/phase actions to execute.
+//! Universal/existential bodies over one identical domain share the
+//! existential witness. Capture-avoiding alpha-renaming and a pointwise
+//! contradiction prove seven run-start release pairs and one host-bind pair,
+//! leaving 266. Neither two independent existentials nor two potentially
+//! empty universals imply that shared witness. No runtime guards change.
 //!
 //! Follow-up (0.9.22): triage the remaining `unproven-1811` entries (a checker
 //! gap, an undeclared invariant, or an overlap outside the explored bounds),
@@ -383,6 +395,20 @@ impl Refuter<'_> {
         let mut implied = Vec::new();
         for fact in &facts {
             strict_read_keys(fact, &mut implied);
+            if let Expr::Quantified {
+                quantifier: meerkat_machine_schema::Quantifier::Any,
+                binding,
+                body,
+                ..
+            } = fact
+            {
+                // Only a positive existential implies conditions of one
+                // successful body evaluation. Keep its binder private and do
+                // not bring the body's tolerant reads into strict context.
+                let expanded = self.expand_boolean(body, 0);
+                let necessary = existential_scalar_conditions(&expanded, binding);
+                self.conjuncts(&necessary, &mut implied);
+            }
         }
         for fact in implied {
             if !facts.contains(&fact) {
@@ -480,12 +506,71 @@ impl Refuter<'_> {
     }
 }
 
+/// A weakening of a Boolean body: replace binder-dependent or non-scalar
+/// atoms with true, preserving conjunction/disjunction. A witness satisfying
+/// the body therefore satisfies this condition without exposing its value.
+/// Called only on positive Any facts, never underneath a negation or All.
+fn existential_scalar_conditions(expr: &Expr, binding: &str) -> Expr {
+    match expr {
+        Expr::And(terms) => Expr::And(
+            terms
+                .iter()
+                .map(|term| existential_scalar_conditions(term, binding))
+                .collect(),
+        ),
+        Expr::Or(terms) => Expr::Or(
+            terms
+                .iter()
+                .map(|term| existential_scalar_conditions(term, binding))
+                .collect(),
+        ),
+        _ if scalar_boolean_atom(expr) && !mentions_binding_name(expr, binding) => expr.clone(),
+        _ => Expr::Bool(true),
+    }
+}
+
+fn scalar_boolean_atom(expr: &Expr) -> bool {
+    let value = |expr: &Expr| {
+        matches!(
+            expr,
+            Expr::Bool(_)
+                | Expr::U64(_)
+                | Expr::U64Max
+                | Expr::String(_)
+                | Expr::NamedVariant { .. }
+                | Expr::CurrentPhase
+                | Expr::Phase(_)
+                | Expr::Field(_)
+                | Expr::Binding(_)
+                | Expr::Variant(_)
+        )
+    };
+    match expr {
+        Expr::Bool(_) | Expr::Field(_) | Expr::Binding(_) => true,
+        Expr::Eq(left, right)
+        | Expr::Neq(left, right)
+        | Expr::Lt(left, right)
+        | Expr::Lte(left, right)
+        | Expr::Gt(left, right)
+        | Expr::Gte(left, right) => value(left) && value(right),
+        Expr::Not(inner) => scalar_boolean_atom(inner),
+        // Map/option reads, collection operations, opaque helpers and nested
+        // quantifiers retain their original scope; none supplies a new fact.
+        _ => false,
+    }
+}
+
 /// Equal terms form equivalence classes. A class cannot contain distinct
 /// literals, and a disequality cannot relate two members of the same class.
 fn equality_facts_conflict(facts: &[Expr]) -> bool {
     fn term<'a>(terms: &mut Vec<&'a Expr>, parents: &mut Vec<usize>, value: &'a Expr) -> usize {
         if let Some(index) = terms.iter().position(|known| *known == value) {
             return index;
+        }
+        // Register each record projection's base, including nested fields.
+        // Do not descend into quantifiers or infer a record from its fields.
+        if let Expr::FieldAccess { base, .. } = value {
+            term(terms, parents, base);
         }
         let index = terms.len();
         terms.push(value);
@@ -501,6 +586,13 @@ fn equality_facts_conflict(facts: &[Expr]) -> bool {
     }
     let mut terms = Vec::new();
     let mut parents = Vec::new();
+    // Include disequality-only projections before closing congruence.
+    for fact in facts {
+        if let Expr::Eq(a, b) | Expr::Neq(a, b) = fact {
+            term(&mut terms, &mut parents, a);
+            term(&mut terms, &mut parents, b);
+        }
+    }
     for fact in facts {
         if let Expr::Eq(a, b) = fact {
             let a = term(&mut terms, &mut parents, a);
@@ -508,6 +600,42 @@ fn equality_facts_conflict(facts: &[Expr]) -> bool {
             let a = root(&mut parents, a);
             let b = root(&mut parents, b);
             parents[a] = b;
+        }
+    }
+    let projections = terms
+        .iter()
+        .enumerate()
+        .filter_map(|(index, expr)| match expr {
+            Expr::FieldAccess { base, field } => Some((
+                index,
+                terms
+                    .iter()
+                    .position(|term| **term == **base)
+                    .expect("registered base"),
+                field,
+            )),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    loop {
+        let mut changed = false;
+        for (i, (projection_a, base_a, field_a)) in projections.iter().enumerate() {
+            for (projection_b, base_b, field_b) in &projections[i + 1..] {
+                if field_a == field_b && root(&mut parents, *base_a) == root(&mut parents, *base_b)
+                {
+                    let a = root(&mut parents, *projection_a);
+                    let b = root(&mut parents, *projection_b);
+                    if a != b {
+                        parents[a] = b;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        // Each successful pass merges classes, so nested projections reach
+        // a finite fixed point. Equal fields never imply equal records.
+        if !changed {
+            break;
         }
     }
     for fact in facts {
@@ -675,6 +803,11 @@ fn helper_substitution_does_not_capture_an_argument_binding() {
     // At payload x=true, A is EXISTS local=false: true, while B is
     // NOT(EXISTS local=false: local). Both hold; they must remain unproved.
     assert!(!refuter.refutes(&refuter.facts(&a), &refuter.facts(&b)));
+    // The alpha-renamed local must not erase the free argument's condition.
+    assert!(refuter.refutes(
+        &refuter.facts(&a),
+        &refuter.facts(&negate(Expr::Binding("x".into())))
+    ));
 }
 
 #[test]
@@ -1101,6 +1234,9 @@ fn contradict(a: &Expr, b: &Expr) -> bool {
     {
         return true;
     }
+    if quantified_bodies_conflict(a, b) {
+        return true;
+    }
     if matches!(a, Expr::Bool(false)) || matches!(b, Expr::Bool(false)) {
         return true;
     }
@@ -1154,6 +1290,52 @@ fn contradict(a: &Expr, b: &Expr) -> bool {
         }
     }
     false
+}
+
+/// A universal and an existential over the same domain share the
+/// existential's witness. If their bodies cannot both hold at that witness,
+/// the quantified facts conflict. Two existentials may use different
+/// witnesses; two universals may both hold over an empty domain.
+///
+/// Compare bodies only after capture-avoiding alpha-renaming. Do not extract
+/// strict-read or binder-dependent facts from either tolerant body.
+fn quantified_bodies_conflict(a: &Expr, b: &Expr) -> bool {
+    use meerkat_machine_schema::Quantifier::{All, Any};
+    let (
+        Expr::Quantified {
+            quantifier: kind_a,
+            binding: name_a,
+            over: domain_a,
+            body: body_a,
+        },
+        Expr::Quantified {
+            quantifier: kind_b,
+            binding: name_b,
+            over: domain_b,
+            body: body_b,
+        },
+    ) = (a, b)
+    else {
+        return false;
+    };
+    if !matches!((kind_a, kind_b), (All, Any) | (Any, All)) || domain_a != domain_b {
+        return false;
+    }
+    let mut suffix = 0;
+    let fresh = loop {
+        let candidate = format!("__exclusive_witness_{suffix}");
+        if [a, b]
+            .iter()
+            .all(|expr| !mentions_binding_name(expr, &candidate))
+        {
+            break Expr::Binding(candidate);
+        }
+        suffix += 1;
+    };
+    contradict(
+        &substitute(body_a, &[(name_a.clone(), fresh.clone())]),
+        &substitute(body_b, &[(name_b.clone(), fresh)]),
+    )
 }
 
 /// A deliberately wider-than-u64 interval avoids overflow at zero/MAX and
@@ -1687,13 +1869,6 @@ MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextApp
 MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByTurnAttached AuthorizeLiveContextAppendDeliveredReplayAttached unproven-1811
 MeerkatMachine Attached input:BeginImageOperation BeginImageOperationApprovalDeniedAttached BeginImageOperationScopedConflictAttached unproven-1811
 MeerkatMachine Attached input:BeginImageOperation BeginImageOperationApprovalUnavailableAttached BeginImageOperationScopedConflictAttached unproven-1811
-MeerkatMachine Attached input:ClaimModelRoutingHandoff ClaimModelRoutingHandoffAlreadyClaimedAttached ClaimModelRoutingHandoffImportedAttached unproven-1811
-MeerkatMachine Attached input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalCancelledAttached ClassifyImageOperationTerminalRefusedAttached unproven-1811
-MeerkatMachine Attached input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalCancelledAttached ClassifyImageOperationTerminalSafetyFilteredAttached unproven-1811
-MeerkatMachine Attached input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalCancelledAttached ClassifyImageOperationTerminalTimeoutAttached unproven-1811
-MeerkatMachine Attached input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalRefusedAttached ClassifyImageOperationTerminalTimeoutAttached unproven-1811
-MeerkatMachine Attached input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalSafetyFilteredAttached ClassifyImageOperationTerminalTimeoutAttached unproven-1811
-MeerkatMachine Attached input:DenyModelRoutingHandoff DenyModelRoutingHandoffAlreadyDeniedAttached DenyModelRoutingHandoffPendingAttached unproven-1811
 MeerkatMachine Attached input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedAttached ObserveSupervisorRotationNextPublishPendingAttached unproven-1811
 MeerkatMachine Attached input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedAttached ObserveSupervisorRotationNotFoundAttached unproven-1811
 MeerkatMachine Attached input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedAttached ObserveSupervisorRotationPreviousRevokePendingAttached unproven-1811
@@ -1702,8 +1877,6 @@ MeerkatMachine Attached input:ObserveSupervisorRotation ObserveSupervisorRotatio
 MeerkatMachine Attached input:ObserveSupervisorRotation ObserveSupervisorRotationNotFoundAttached ObserveSupervisorRotationPreviousRevokePendingAttached unproven-1811
 MeerkatMachine Attached input:ObserveSupervisorRotation ObserveSupervisorRotationNotFoundAttached ObserveSupervisorRotationRejectedAttached unproven-1811
 MeerkatMachine Attached input:ObserveSupervisorRotation ObserveSupervisorRotationPreviousRevokePendingAttached ObserveSupervisorRotationRejectedAttached unproven-1811
-MeerkatMachine Attached input:RealizeModelRoutingHandoff RealizeModelRoutingHandoffAlreadyRealizedAttached RealizeModelRoutingHandoffClaimedAttached unproven-1811
-MeerkatMachine Attached input:ReleaseRunStarts ReleaseRunStartsLastAttached ReleaseRunStartsStillHeldAttached unproven-1811
 MeerkatMachine Attached input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalDeniedAttached RequestFiniteSwitchTurnScopedConflictAttached unproven-1811
 MeerkatMachine Attached input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalUnavailableAttached RequestFiniteSwitchTurnScopedConflictAttached unproven-1811
 MeerkatMachine Attached input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionChannelNotBoundAttached ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedAttached unproven-1811
@@ -1728,7 +1901,6 @@ MeerkatMachine Destroyed input:ObserveSupervisorRotation ObserveSupervisorRotati
 MeerkatMachine Destroyed input:ObserveSupervisorRotation ObserveSupervisorRotationNotFoundDestroyed ObserveSupervisorRotationPreviousRevokePendingDestroyed unproven-1811
 MeerkatMachine Destroyed input:ObserveSupervisorRotation ObserveSupervisorRotationNotFoundDestroyed ObserveSupervisorRotationRejectedDestroyed unproven-1811
 MeerkatMachine Destroyed input:ObserveSupervisorRotation ObserveSupervisorRotationPreviousRevokePendingDestroyed ObserveSupervisorRotationRejectedDestroyed unproven-1811
-MeerkatMachine Destroyed input:ReleaseRunStarts ReleaseRunStartsLastDestroyed ReleaseRunStartsStillHeldDestroyed unproven-1811
 MeerkatMachine Destroyed input:ResolveSupervisorAuthorizeAdmission ResolveSupervisorAuthorizeAdmissionIdempotentAckDestroyed ResolveSupervisorAuthorizeAdmissionStaleSupervisorDestroyed unproven-1811
 MeerkatMachine Destroyed input:SubmitSupervisorRotation SubmitSupervisorRotationExistingCompletedDestroyed SubmitSupervisorRotationExistingPendingDestroyed unproven-1811
 MeerkatMachine Destroyed input:SubmitSupervisorRotation SubmitSupervisorRotationExistingCompletedDestroyed SubmitSupervisorRotationUnavailableDestroyed unproven-1811
@@ -1744,13 +1916,6 @@ MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendD
 MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByTurnIdle AuthorizeLiveContextAppendDeliveredReplayIdle unproven-1811
 MeerkatMachine Idle input:BeginImageOperation BeginImageOperationApprovalDeniedIdle BeginImageOperationScopedConflictIdle unproven-1811
 MeerkatMachine Idle input:BeginImageOperation BeginImageOperationApprovalUnavailableIdle BeginImageOperationScopedConflictIdle unproven-1811
-MeerkatMachine Idle input:ClaimModelRoutingHandoff ClaimModelRoutingHandoffAlreadyClaimedIdle ClaimModelRoutingHandoffImportedIdle unproven-1811
-MeerkatMachine Idle input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalCancelledIdle ClassifyImageOperationTerminalRefusedIdle unproven-1811
-MeerkatMachine Idle input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalCancelledIdle ClassifyImageOperationTerminalSafetyFilteredIdle unproven-1811
-MeerkatMachine Idle input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalCancelledIdle ClassifyImageOperationTerminalTimeoutIdle unproven-1811
-MeerkatMachine Idle input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalRefusedIdle ClassifyImageOperationTerminalTimeoutIdle unproven-1811
-MeerkatMachine Idle input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalSafetyFilteredIdle ClassifyImageOperationTerminalTimeoutIdle unproven-1811
-MeerkatMachine Idle input:DenyModelRoutingHandoff DenyModelRoutingHandoffAlreadyDeniedIdle DenyModelRoutingHandoffPendingIdle unproven-1811
 MeerkatMachine Idle input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedIdle ObserveSupervisorRotationNextPublishPendingIdle unproven-1811
 MeerkatMachine Idle input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedIdle ObserveSupervisorRotationNotFoundIdle unproven-1811
 MeerkatMachine Idle input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedIdle ObserveSupervisorRotationPreviousRevokePendingIdle unproven-1811
@@ -1759,8 +1924,6 @@ MeerkatMachine Idle input:ObserveSupervisorRotation ObserveSupervisorRotationNex
 MeerkatMachine Idle input:ObserveSupervisorRotation ObserveSupervisorRotationNotFoundIdle ObserveSupervisorRotationPreviousRevokePendingIdle unproven-1811
 MeerkatMachine Idle input:ObserveSupervisorRotation ObserveSupervisorRotationNotFoundIdle ObserveSupervisorRotationRejectedIdle unproven-1811
 MeerkatMachine Idle input:ObserveSupervisorRotation ObserveSupervisorRotationPreviousRevokePendingIdle ObserveSupervisorRotationRejectedIdle unproven-1811
-MeerkatMachine Idle input:RealizeModelRoutingHandoff RealizeModelRoutingHandoffAlreadyRealizedIdle RealizeModelRoutingHandoffClaimedIdle unproven-1811
-MeerkatMachine Idle input:ReleaseRunStarts ReleaseRunStartsLastIdle ReleaseRunStartsStillHeldIdle unproven-1811
 MeerkatMachine Idle input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalDeniedIdle RequestFiniteSwitchTurnScopedConflictIdle unproven-1811
 MeerkatMachine Idle input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalUnavailableIdle RequestFiniteSwitchTurnScopedConflictIdle unproven-1811
 MeerkatMachine Idle input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionChannelNotBoundIdle ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedIdle unproven-1811
@@ -1777,8 +1940,6 @@ MeerkatMachine Idle input:SubmitSupervisorRotation SubmitSupervisorRotationExist
 MeerkatMachine Idle input:SubmitSupervisorRotation SubmitSupervisorRotationExistingPendingIdle SubmitSupervisorRotationExistingRejectedIdle unproven-1811
 MeerkatMachine Idle input:SubmitSupervisorRotation SubmitSupervisorRotationExistingRejectedIdle SubmitSupervisorRotationUnavailableIdle unproven-1811
 MeerkatMachine Idle input:SupersedeLiveInteraction SupersedeLiveInteractionWithDelegationCancellationIdle SupersedeLiveInteractionWithoutDelegationCancellationIdle unproven-1811
-MeerkatMachine Initializing input:ReleaseRunStarts ReleaseRunStartsLastInitializing ReleaseRunStartsStillHeldInitializing unproven-1811
-MeerkatMachine Retired input:ArchiveUnresolvedModelRoutingHandoff ArchiveUnresolvedModelRoutingHandoffAlreadyArchivedRetired ArchiveUnresolvedModelRoutingHandoffPendingRetired unproven-1811
 MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedRetired ObserveSupervisorRotationNextPublishPendingRetired unproven-1811
 MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedRetired ObserveSupervisorRotationNotFoundRetired unproven-1811
 MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedRetired ObserveSupervisorRotationPreviousRevokePendingRetired unproven-1811
@@ -1787,7 +1948,6 @@ MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotation
 MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotationNotFoundRetired ObserveSupervisorRotationPreviousRevokePendingRetired unproven-1811
 MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotationNotFoundRetired ObserveSupervisorRotationRejectedRetired unproven-1811
 MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotationPreviousRevokePendingRetired ObserveSupervisorRotationRejectedRetired unproven-1811
-MeerkatMachine Retired input:ReleaseRunStarts ReleaseRunStartsLastRetired ReleaseRunStartsStillHeldRetired unproven-1811
 MeerkatMachine Retired input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionChannelNotBoundRetired ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedRetired unproven-1811
 MeerkatMachine Retired input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedRetired ResolveLiveWebrtcAnswerAdmissionTokenNotFoundRetired unproven-1811
 MeerkatMachine Retired input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionChannelNotBoundRetired ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedRetired unproven-1811
@@ -1807,13 +1967,6 @@ MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppe
 MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByTurnRunning AuthorizeLiveContextAppendDeliveredReplayRunning unproven-1811
 MeerkatMachine Running input:BeginImageOperation BeginImageOperationApprovalDeniedRunning BeginImageOperationScopedConflictRunning unproven-1811
 MeerkatMachine Running input:BeginImageOperation BeginImageOperationApprovalUnavailableRunning BeginImageOperationScopedConflictRunning unproven-1811
-MeerkatMachine Running input:ClaimModelRoutingHandoff ClaimModelRoutingHandoffAlreadyClaimedRunning ClaimModelRoutingHandoffImportedRunning unproven-1811
-MeerkatMachine Running input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalCancelledRunning ClassifyImageOperationTerminalRefusedRunning unproven-1811
-MeerkatMachine Running input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalCancelledRunning ClassifyImageOperationTerminalSafetyFilteredRunning unproven-1811
-MeerkatMachine Running input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalCancelledRunning ClassifyImageOperationTerminalTimeoutRunning unproven-1811
-MeerkatMachine Running input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalRefusedRunning ClassifyImageOperationTerminalTimeoutRunning unproven-1811
-MeerkatMachine Running input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalSafetyFilteredRunning ClassifyImageOperationTerminalTimeoutRunning unproven-1811
-MeerkatMachine Running input:DenyModelRoutingHandoff DenyModelRoutingHandoffAlreadyDeniedRunning DenyModelRoutingHandoffPendingRunning unproven-1811
 MeerkatMachine Running input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedRunning ObserveSupervisorRotationNextPublishPendingRunning unproven-1811
 MeerkatMachine Running input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedRunning ObserveSupervisorRotationNotFoundRunning unproven-1811
 MeerkatMachine Running input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedRunning ObserveSupervisorRotationPreviousRevokePendingRunning unproven-1811
@@ -1822,8 +1975,6 @@ MeerkatMachine Running input:ObserveSupervisorRotation ObserveSupervisorRotation
 MeerkatMachine Running input:ObserveSupervisorRotation ObserveSupervisorRotationNotFoundRunning ObserveSupervisorRotationPreviousRevokePendingRunning unproven-1811
 MeerkatMachine Running input:ObserveSupervisorRotation ObserveSupervisorRotationNotFoundRunning ObserveSupervisorRotationRejectedRunning unproven-1811
 MeerkatMachine Running input:ObserveSupervisorRotation ObserveSupervisorRotationPreviousRevokePendingRunning ObserveSupervisorRotationRejectedRunning unproven-1811
-MeerkatMachine Running input:RealizeModelRoutingHandoff RealizeModelRoutingHandoffAlreadyRealizedRunning RealizeModelRoutingHandoffClaimedRunning unproven-1811
-MeerkatMachine Running input:ReleaseRunStarts ReleaseRunStartsLastRunning ReleaseRunStartsStillHeldRunning unproven-1811
 MeerkatMachine Running input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalDeniedRunning RequestFiniteSwitchTurnScopedConflictRunning unproven-1811
 MeerkatMachine Running input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalUnavailableRunning RequestFiniteSwitchTurnScopedConflictRunning unproven-1811
 MeerkatMachine Running input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionChannelNotBoundRunning ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedRunning unproven-1811
@@ -1848,7 +1999,6 @@ MeerkatMachine Stopped input:ObserveSupervisorRotation ObserveSupervisorRotation
 MeerkatMachine Stopped input:ObserveSupervisorRotation ObserveSupervisorRotationNotFoundStopped ObserveSupervisorRotationPreviousRevokePendingStopped unproven-1811
 MeerkatMachine Stopped input:ObserveSupervisorRotation ObserveSupervisorRotationNotFoundStopped ObserveSupervisorRotationRejectedStopped unproven-1811
 MeerkatMachine Stopped input:ObserveSupervisorRotation ObserveSupervisorRotationPreviousRevokePendingStopped ObserveSupervisorRotationRejectedStopped unproven-1811
-MeerkatMachine Stopped input:ReleaseRunStarts ReleaseRunStartsLastStopped ReleaseRunStartsStillHeldStopped unproven-1811
 MeerkatMachine Stopped input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionChannelNotBoundStopped ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedStopped unproven-1811
 MeerkatMachine Stopped input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedStopped ResolveLiveWebrtcAnswerAdmissionTokenNotFoundStopped unproven-1811
 MeerkatMachine Stopped input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionChannelNotBoundStopped ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedStopped unproven-1811
@@ -1877,7 +2027,6 @@ MobMachine Completed input:ResolveRemoteTurnObligation ResolveRemoteTurnObligati
 MobMachine Completed input:StartPlacedKickoff StartPlacedKickoffPendingReplayCompleted StartPlacedKickoffResolvedReplayCompleted unproven-1811
 MobMachine Destroyed input:CommitRemoteTurnOutcome CommitRemoteTurnOutcomePendingDestroyed CommitRemoteTurnOutcomeReplayDestroyed unproven-1811
 MobMachine Destroyed input:ResolveRemoteTurnObligation ResolveRemoteTurnObligationCommittedDestroyed ResolveRemoteTurnObligationReplayDestroyed unproven-1811
-MobMachine Running input:BeginHostBind BeginHostBindFreshReplacement BeginHostBindFreshUnplaced unproven-1811
 MobMachine Running input:CommitRemoteTurnOutcome CommitRemoteTurnOutcomePendingRunning CommitRemoteTurnOutcomeReplayRunning unproven-1811
 MobMachine Running input:KickoffMarkStarting KickoffMarkStarting KickoffMarkStartingReplayRunning unproven-1811
 MobMachine Running input:RecordPlacedCompletionObligation RecordPlacedCompletionObligationFresh RecordPlacedCompletionObligationPendingReplayRunning unproven-1811
@@ -1938,10 +2087,6 @@ MobMachine Stopped input:StartPlacedKickoff StartPlacedKickoffPendingReplayStopp
 MobMachine Stopped signal:AdmitDestroyMemberRetire AdmitDestroyMemberRetireConfirmedRevokedStopped AdmitDestroyMemberRetireRemoteStopped unproven-1811
 RuntimeDeliveryMachine Active input:FinishDeliveryRecipients FinishSettledDeliveryRecipients ObserveFinishedDeliveryRecipients invariant:recipient_groups_pass_only_after_every_recipient_settles
 RuntimeDeliveryMachine Active input:SettleRefusedDelivery ObserveAlreadyRefusedDelivery SettleRefusedDeliveryAtCursor invariant:refused_deliveries_are_committed_and_passed
-# One declared-rows release pair remains. The structural rules do not yet refute
-# it and no separating invariant is named here. Its bounded TLC companion checks
-# do not establish exclusivity in every runtime state.
-WorkDeclaredRowsLifecycleMachine Read input:ReleaseWithMob ReleaseOwed ReleaseRows unproven-1811
 ";
 
 #[cfg(test)]
@@ -2256,6 +2401,394 @@ mod extension_controls {
                 }
             }
         }
+    }
+}
+
+mod existential_controls {
+    use super::*;
+    use meerkat_machine_schema::Quantifier;
+    use std::collections::BTreeMap;
+
+    fn binding(name: &str) -> Expr {
+        Expr::Binding(name.into())
+    }
+
+    fn quantified(kind: Quantifier, name: &str, values: &[bool], body: Expr) -> Expr {
+        Expr::Quantified {
+            quantifier: kind,
+            binding: name.into(),
+            over: Box::new(Expr::SeqLiteral(
+                values.iter().copied().map(Expr::Bool).collect(),
+            )),
+            body: Box::new(body),
+        }
+    }
+
+    fn refutes(a: &Expr, b: &Expr) -> bool {
+        let refuter = Refuter { helpers: &[] };
+        refuter.refutes(&refuter.facts(a), &refuter.facts(b))
+    }
+
+    #[test]
+    fn a_positive_existential_implies_its_free_scalar_conditions() {
+        let body = Expr::And(vec![binding("row"), binding("p")]);
+        let exists = quantified(Quantifier::Any, "row", &[false, true], body);
+        assert!(refutes(&exists, &negate(binding("p"))));
+        assert!(!refutes(&exists, &binding("p")));
+        assert!(refutes(
+            &Expr::Eq(Box::new(exists), Box::new(Expr::Bool(true))),
+            &negate(binding("p"))
+        ));
+        // A binder-dependent alternative can succeed without p.
+        let either = quantified(
+            Quantifier::Any,
+            "row",
+            &[true],
+            Expr::Or(vec![binding("row"), binding("p")]),
+        );
+        assert!(!refutes(&either, &negate(binding("p"))));
+    }
+
+    #[test]
+    fn work_declared_release_pair_is_separated_without_an_invariant() {
+        let schema =
+            meerkat_machine_schema::catalog::dsl::dsl_work_declared_rows_lifecycle_machine();
+        let refuter = Refuter {
+            helpers: &schema.helpers,
+        };
+        let facts = |name| {
+            refuter.arm_facts(
+                schema
+                    .transitions
+                    .iter()
+                    .find(|t| t.name.as_str() == name)
+                    .expect("arm"),
+            )
+        };
+        assert!(refuter.refutes(&facts("ReleaseOwed"), &facts("ReleaseRows")));
+        let mut mutant = schema.clone();
+        let helper = mutant
+            .helpers
+            .iter_mut()
+            .find(|h| h.name == "released_with_mob")
+            .expect("helper");
+        let Expr::And(terms) = &mut helper.body else {
+            panic!("conjunction")
+        };
+        let before = terms.len();
+        terms.retain(|term| !mentions_binding_name(term, "mob_now"));
+        assert_eq!(
+            terms.len() + 1,
+            before,
+            "remove exactly the standing-condition guard"
+        );
+        let refuter = Refuter {
+            helpers: &mutant.helpers,
+        };
+        let facts = |name| {
+            refuter.arm_facts(
+                mutant
+                    .transitions
+                    .iter()
+                    .find(|t| t.name.as_str() == name)
+                    .expect("arm"),
+            )
+        };
+        assert!(
+            !refuter.refutes(&facts("ReleaseOwed"), &facts("ReleaseRows")),
+            "without the separating condition the pair must remain open"
+        );
+    }
+
+    #[test]
+    fn universal_and_existential_complements_share_only_one_witness() {
+        for domain in [&[][..], &[false][..], &[true][..], &[false, true][..]] {
+            let all = quantified(Quantifier::All, "x", domain, binding("x"));
+            let contrary = quantified(Quantifier::Any, "y", domain, negate(binding("y")));
+            assert!(refutes(&all, &contrary));
+            assert!(refutes(&contrary, &all));
+        }
+        let any_true = quantified(Quantifier::Any, "x", &[false, true], binding("x"));
+        let any_false = quantified(Quantifier::Any, "y", &[false, true], negate(binding("y")));
+        assert!(!refutes(&any_true, &any_false));
+        let all_true = quantified(Quantifier::All, "x", &[], binding("x"));
+        let all_false = quantified(Quantifier::All, "y", &[], negate(binding("y")));
+        assert!(!refutes(&all_true, &all_false));
+        assert!(!refutes(
+            &quantified(Quantifier::All, "x", &[true], binding("x")),
+            &quantified(Quantifier::Any, "y", &[false], negate(binding("y"))),
+        ));
+        // Free names stay free: x on the right is not that quantifier's y.
+        assert!(!refutes(
+            &quantified(Quantifier::All, "x", &[true], binding("x")),
+            &quantified(Quantifier::Any, "y", &[true], negate(binding("x"))),
+        ));
+        // A nested binder shadows x, even when both outer binders are x.
+        assert!(!refutes(
+            &quantified(Quantifier::All, "x", &[true], binding("x")),
+            &quantified(
+                Quantifier::Any,
+                "x",
+                &[true],
+                quantified(Quantifier::Any, "x", &[false], negate(binding("x")))
+            ),
+        ));
+        // A free name matching the first fresh-name candidate must not be captured.
+        assert!(!refutes(
+            &quantified(Quantifier::All, "x", &[true], binding("x")),
+            &quantified(
+                Quantifier::Any,
+                "y",
+                &[true],
+                negate(binding("__exclusive_witness_0"))
+            ),
+        ));
+    }
+
+    #[test]
+    fn release_run_starts_complements_are_proved_in_every_phase() {
+        let schema = meerkat_machine_schema::catalog::dsl::dsl_meerkat_machine();
+        let refuter = Refuter {
+            helpers: &schema.helpers,
+        };
+        for phase in [
+            "Initializing",
+            "Idle",
+            "Attached",
+            "Running",
+            "Retired",
+            "Stopped",
+            "Destroyed",
+        ] {
+            let arm = |family| {
+                schema
+                    .transitions
+                    .iter()
+                    .find(|t| t.name.as_str() == format!("{family}{phase}"))
+                    .expect("release arm")
+            };
+            let last = arm("ReleaseRunStartsLast");
+            let held = arm("ReleaseRunStartsStillHeld");
+            assert!(refuter.refutes(&refuter.arm_facts(last), &refuter.arm_facts(held)));
+            let mut overlap = held.clone();
+            let guard = overlap
+                .guards
+                .iter_mut()
+                .find(|guard| matches!(guard.expr, Expr::Quantified { .. }))
+                .expect("existential guard");
+            let Expr::Quantified { body, .. } = &mut guard.expr else {
+                unreachable!()
+            };
+            let Expr::Neq(left, right) = &**body else {
+                panic!("inequality body")
+            };
+            **body = Expr::Eq(left.clone(), right.clone());
+            assert!(
+                !refuter.refutes(&refuter.arm_facts(last), &refuter.arm_facts(&overlap)),
+                "a singleton equal hold enables both mutant arms in {phase}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_bind_placement_complements_do_not_export_tolerant_reads() {
+        let schema = meerkat_machine_schema::catalog::dsl::dsl_mob_machine();
+        let refuter = Refuter {
+            helpers: &schema.helpers,
+        };
+        let arm = |name| {
+            schema
+                .transitions
+                .iter()
+                .find(|t| t.name.as_str() == name)
+                .expect("host bind arm")
+        };
+        let replacement = arm("BeginHostBindFreshReplacement");
+        let unplaced = arm("BeginHostBindFreshUnplaced");
+        assert!(refuter.refutes(
+            &refuter.arm_facts(replacement),
+            &refuter.arm_facts(unplaced)
+        ));
+        let mut mixed = unplaced.clone();
+        let guard = mixed
+            .guards
+            .iter_mut()
+            .find(|guard| matches!(guard.expr, Expr::Quantified { .. }))
+            .expect("universal guard");
+        let Expr::Quantified { quantifier, .. } = &mut guard.expr else {
+            unreachable!()
+        };
+        *quantifier = Quantifier::Any;
+        assert!(
+            !refuter.refutes(&refuter.arm_facts(replacement), &refuter.arm_facts(&mixed)),
+            "different retained placements can witness both existential arms"
+        );
+    }
+
+    #[test]
+    fn quantifier_reads_do_not_gain_strict_presence_facts() {
+        let map = Box::new(binding("m"));
+        let key = Box::new(Expr::U64(0));
+        let absent = negate(Expr::MapContainsKey {
+            map: map.clone(),
+            key: key.clone(),
+        });
+        for read in [
+            Expr::MapValue {
+                map: map.clone(),
+                key: key.clone(),
+            },
+            Expr::MapGet { map, key },
+        ] {
+            // Inside a quantifier an absent read is tolerant. Whether the
+            // backend returns zero or None, it is not the number one.
+            let exists = quantified(
+                Quantifier::Any,
+                "row",
+                &[true],
+                Expr::Neq(Box::new(read), Box::new(Expr::U64(1))),
+            );
+            assert!(!refutes(&exists, &absent));
+        }
+    }
+
+    // Independent finite Boolean evaluator: bind each witness in its own
+    // environment, including nested quantifiers and shadowing. Empty Any is
+    // false; empty All is true. It does not use refuter normalization.
+    fn truth(expr: &Expr, values: &BTreeMap<String, bool>) -> bool {
+        match expr {
+            Expr::Bool(value) => *value,
+            Expr::Binding(name) => *values.get(name).expect("Boolean binding"),
+            Expr::Not(inner) => !truth(inner, values),
+            Expr::And(terms) => terms.iter().all(|term| truth(term, values)),
+            Expr::Or(terms) => terms.iter().any(|term| truth(term, values)),
+            Expr::Eq(left, right) => truth(left, values) == truth(right, values),
+            Expr::Neq(left, right) => truth(left, values) != truth(right, values),
+            Expr::IfElse {
+                condition,
+                then_expr,
+                else_expr,
+            } => truth(
+                if truth(condition, values) {
+                    then_expr
+                } else {
+                    else_expr
+                },
+                values,
+            ),
+            Expr::Quantified {
+                quantifier,
+                binding,
+                over,
+                body,
+            } => {
+                let Expr::SeqLiteral(domain) = &**over else {
+                    panic!("literal domain")
+                };
+                let satisfies = |value: &Expr| {
+                    let mut local = values.clone();
+                    local.insert(binding.clone(), truth(value, values));
+                    truth(body, &local)
+                };
+                match quantifier {
+                    Quantifier::Any => domain.iter().any(satisfies),
+                    Quantifier::All => domain.iter().all(satisfies),
+                }
+            }
+            other => panic!("unsupported Boolean expression: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn quantified_rules_preserve_every_concrete_shared_boolean_witness() {
+        let p = binding("p");
+        let x = binding("x");
+        let bodies = [
+            p.clone(),
+            x.clone(),
+            negate(p.clone()),
+            negate(x.clone()),
+            Expr::And(vec![p.clone(), x.clone()]),
+            Expr::Or(vec![p.clone(), x.clone()]),
+            Expr::And(vec![p.clone(), negate(x.clone())]),
+            Expr::Or(vec![negate(p.clone()), x.clone()]),
+            Expr::Eq(Box::new(p.clone()), Box::new(x.clone())),
+            Expr::IfElse {
+                condition: Box::new(x.clone()),
+                then_expr: Box::new(p.clone()),
+                else_expr: Box::new(negate(p.clone())),
+            },
+            quantified(
+                Quantifier::Any,
+                "x",
+                &[false, true],
+                Expr::And(vec![p.clone(), x.clone()]),
+            ),
+            quantified(Quantifier::All, "x", &[], p.clone()),
+        ];
+        let mut expressions = vec![
+            Expr::Bool(true),
+            Expr::Bool(false),
+            p.clone(),
+            x.clone(),
+            negate(p),
+            negate(x),
+        ];
+        for kind in [Quantifier::Any, Quantifier::All] {
+            for name in ["x", "p"] {
+                for domain in [&[][..], &[false][..], &[true][..], &[false, true][..]] {
+                    for body in &bodies {
+                        let q = quantified(kind.clone(), name, domain, body.clone());
+                        expressions.extend([
+                            q.clone(),
+                            negate(q.clone()),
+                            Expr::Eq(Box::new(q), Box::new(Expr::Bool(false))),
+                        ]);
+                    }
+                }
+            }
+        }
+        let environments = [(false, false), (false, true), (true, false), (true, true)]
+            .map(|(p, x)| BTreeMap::from([("p".into(), p), ("x".into(), x)]));
+        let witnesses = expressions
+            .iter()
+            .map(|expr| {
+                environments
+                    .iter()
+                    .enumerate()
+                    .fold(0_u8, |mask, (i, env)| {
+                        mask | (u8::from(truth(expr, env)) << i)
+                    })
+            })
+            .collect::<Vec<_>>();
+        let refuter = Refuter { helpers: &[] };
+        let facts = expressions
+            .iter()
+            .map(|expr| refuter.facts(expr))
+            .collect::<Vec<_>>();
+        let mut shared = 0;
+        for i in 0..expressions.len() {
+            for j in 0..=i {
+                if witnesses[i] & witnesses[j] != 0 {
+                    shared += 1;
+                    assert!(
+                        !refuter.refutes(&facts[i], &facts[j]),
+                        "refuted jointly true quantified guards: {:?}, {:?}",
+                        expressions[i],
+                        expressions[j]
+                    );
+                }
+            }
+        }
+        assert!(
+            shared > 10_000,
+            "exercise independent witnesses, shadowing, empty and negative quantifiers"
+        );
+        eprintln!(
+            "existential Boolean controls: {} expressions, {} environments, {shared} jointly satisfiable pairs",
+            expressions.len(),
+            environments.len()
+        );
     }
 }
 
@@ -2580,5 +3113,254 @@ mod boolean_operand_contract {
             ),
             0
         ));
+    }
+}
+
+mod record_congruence_controls {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn binding(name: &str) -> Expr {
+        Expr::Binding(name.into())
+    }
+    fn field(base: Expr, name: &str) -> Expr {
+        Expr::FieldAccess {
+            base: Box::new(base),
+            field: FieldId::parse(name).expect("field"),
+        }
+    }
+    fn eq(a: Expr, b: Expr) -> Expr {
+        Expr::Eq(Box::new(a), Box::new(b))
+    }
+    fn neq(a: Expr, b: Expr) -> Expr {
+        Expr::Neq(Box::new(a), Box::new(b))
+    }
+    fn refutes(a: &Expr, b: &Expr) -> bool {
+        let refuter = Refuter { helpers: &[] };
+        refuter.refutes(&refuter.facts(a), &refuter.facts(b))
+    }
+
+    #[test]
+    fn equal_records_have_equal_matching_fields_and_nested_projections() {
+        let same = eq(binding("a"), binding("b"));
+        assert!(refutes(
+            &same,
+            &neq(field(binding("a"), "phase"), field(binding("b"), "phase"))
+        ));
+        assert!(refutes(
+            &same,
+            &Expr::And(vec![
+                eq(field(binding("a"), "phase"), Expr::U64(0)),
+                eq(field(binding("b"), "phase"), Expr::U64(1)),
+            ])
+        ));
+        let nested = |name| field(field(binding(name), "inner"), "phase");
+        assert!(refutes(&same, &neq(nested("a"), nested("b"))));
+        assert!(!refutes(
+            &same,
+            &neq(field(binding("a"), "phase"), field(binding("b"), "rank"))
+        ));
+        // Equal projections do not make their parent records equal.
+        assert!(!refutes(
+            &eq(field(binding("a"), "phase"), field(binding("b"), "phase")),
+            &neq(binding("a"), binding("b")),
+        ));
+        assert!(!refutes(&Expr::Bool(true), &neq(nested("a"), nested("b"))));
+        let chained = Expr::And(vec![same, eq(binding("b"), binding("c"))]);
+        assert!(refutes(&chained, &neq(nested("a"), nested("c"))));
+    }
+
+    #[test]
+    fn routing_pairs_need_the_same_record_identity() {
+        let schema = meerkat_machine_schema::catalog::dsl::dsl_meerkat_machine();
+        let refuter = Refuter {
+            helpers: &schema.helpers,
+        };
+        for (forward, replay, phases) in [
+            (
+                "ClaimModelRoutingHandoffImported",
+                "ClaimModelRoutingHandoffAlreadyClaimed",
+                &["Idle", "Attached", "Running"][..],
+            ),
+            (
+                "RealizeModelRoutingHandoffClaimed",
+                "RealizeModelRoutingHandoffAlreadyRealized",
+                &["Idle", "Attached", "Running"][..],
+            ),
+            (
+                "DenyModelRoutingHandoffPending",
+                "DenyModelRoutingHandoffAlreadyDenied",
+                &["Idle", "Attached", "Running"][..],
+            ),
+            (
+                "ArchiveUnresolvedModelRoutingHandoffPending",
+                "ArchiveUnresolvedModelRoutingHandoffAlreadyArchived",
+                &["Retired"][..],
+            ),
+        ] {
+            for phase in phases {
+                let arm = |family| {
+                    let name = format!("{family}{phase}");
+                    schema
+                        .transitions
+                        .iter()
+                        .find(|t| t.name.as_str() == name)
+                        .expect("handoff arm")
+                };
+                let forward = arm(forward);
+                let replay = arm(replay);
+                assert!(refuter.refutes(&refuter.arm_facts(forward), &refuter.arm_facts(replay)));
+                let mut unrelated = replay.clone();
+                let count = unrelated.guards.len();
+                unrelated
+                    .guards
+                    .retain(|guard| !mentions_field(&guard.expr, "model_routing_handoff"));
+                assert_eq!(unrelated.guards.len() + 1, count);
+                assert!(
+                    !refuter.refutes(&refuter.arm_facts(forward), &refuter.arm_facts(&unrelated)),
+                    "without stored-record identity distinct phase projections can overlap: {}",
+                    replay.name
+                );
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Value {
+        Bool(bool),
+        Number(u64),
+        Record(BTreeMap<String, Value>),
+    }
+    fn record(bits: u64) -> Value {
+        Value::Record(BTreeMap::from([
+            ("phase".into(), Value::Number(bits & 1)),
+            ("rank".into(), Value::Number(bits >> 1)),
+            (
+                "inner".into(),
+                Value::Record(BTreeMap::from([("phase".into(), Value::Number(bits >> 1))])),
+            ),
+        ]))
+    }
+    // Evaluate original records and projections independently of the refuter's
+    // equality classes. Missing fields are undefined, not invented equalities.
+    fn evaluate(expr: &Expr, env: &BTreeMap<String, Value>) -> Option<Value> {
+        let eval = |expr| evaluate(expr, env);
+        let truth = |expr| match eval(expr)? {
+            Value::Bool(v) => Some(v),
+            _ => None,
+        };
+        match expr {
+            Expr::Bool(value) => Some(Value::Bool(*value)),
+            Expr::U64(value) => Some(Value::Number(*value)),
+            Expr::Binding(name) => env.get(name).cloned(),
+            Expr::FieldAccess { base, field } => match eval(base)? {
+                Value::Record(fields) => fields.get(field.as_str()).cloned(),
+                _ => None,
+            },
+            Expr::Eq(a, b) => Some(Value::Bool(eval(a)? == eval(b)?)),
+            Expr::Neq(a, b) => Some(Value::Bool(eval(a)? != eval(b)?)),
+            Expr::Not(inner) => Some(Value::Bool(!truth(inner)?)),
+            Expr::And(terms) => {
+                for term in terms {
+                    if !truth(term)? {
+                        return Some(Value::Bool(false));
+                    }
+                }
+                Some(Value::Bool(true))
+            }
+            Expr::Or(terms) => {
+                for term in terms {
+                    if truth(term)? {
+                        return Some(Value::Bool(true));
+                    }
+                }
+                Some(Value::Bool(false))
+            }
+            other => panic!("unsupported record expression: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn record_rules_preserve_every_concrete_shared_witness() {
+        let mut expressions = vec![Expr::Bool(true), Expr::Bool(false)];
+        for a in ["a", "b", "c"] {
+            for b in ["a", "b", "c"] {
+                expressions.push(eq(binding(a), binding(b)));
+                expressions.push(neq(binding(a), binding(b)));
+                for name in ["phase", "rank"] {
+                    expressions.push(eq(field(binding(a), name), field(binding(b), name)));
+                    expressions.push(neq(field(binding(a), name), field(binding(b), name)));
+                }
+            }
+            for path in [
+                vec!["phase"],
+                vec!["rank"],
+                vec!["inner", "phase"],
+                vec!["absent"],
+            ] {
+                let projection = path.iter().fold(binding(a), |base, name| field(base, name));
+                for value in [0, 1] {
+                    expressions.push(eq(projection.clone(), Expr::U64(value)));
+                    expressions.push(neq(projection.clone(), Expr::U64(value)));
+                    expressions.push(Expr::And(vec![
+                        eq(binding(a), binding("b")),
+                        eq(projection.clone(), Expr::U64(value)),
+                    ]));
+                }
+            }
+        }
+        expressions.push(Expr::And(vec![
+            eq(binding("a"), binding("b")),
+            eq(binding("b"), binding("c")),
+        ]));
+        expressions.push(Expr::And(vec![
+            Expr::Or(vec![
+                eq(binding("a"), binding("b")),
+                eq(binding("c"), binding("b")),
+            ]),
+            eq(field(binding("a"), "phase"), Expr::U64(0)),
+            eq(field(binding("c"), "phase"), Expr::U64(0)),
+        ]));
+        let mut witnesses = vec![0_u64; expressions.len()];
+        for a in 0..4 {
+            for b in 0..4 {
+                for c in 0..4 {
+                    let env = BTreeMap::from([
+                        ("a".into(), record(a)),
+                        ("b".into(), record(b)),
+                        ("c".into(), record(c)),
+                    ]);
+                    for (i, expr) in expressions.iter().enumerate() {
+                        if evaluate(expr, &env) == Some(Value::Bool(true)) {
+                            witnesses[i] |= 1_u64 << (a * 16 + b * 4 + c);
+                        }
+                    }
+                }
+            }
+        }
+        let refuter = Refuter { helpers: &[] };
+        let facts = expressions
+            .iter()
+            .map(|expr| refuter.facts(expr))
+            .collect::<Vec<_>>();
+        let mut shared = 0;
+        for i in 0..expressions.len() {
+            for j in 0..=i {
+                if witnesses[i] & witnesses[j] != 0 {
+                    shared += 1;
+                    assert!(
+                        !refuter.refutes(&facts[i], &facts[j]),
+                        "refuted jointly true record guards: {:?}, {:?}",
+                        expressions[i],
+                        expressions[j]
+                    );
+                }
+            }
+        }
+        assert!(shared > 1_000);
+        eprintln!(
+            "record congruence controls: {} expressions, 64 environments, {shared} jointly satisfiable pairs",
+            expressions.len()
+        );
     }
 }

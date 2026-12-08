@@ -416,12 +416,13 @@ async fn memory_start(
 /// it, which is the memory steward's own text about the record
 /// ([`SqliteAgentMemoryStore::blank_rationale_left_on_purged_records`]).
 ///
-/// Every start of a launch that speaks for its composition does this, and
-/// finds nothing once it is done. A launch that does not speak for its
-/// composition reads and writes nothing here, as with the first start's
-/// step, and leaves it to the launch that does. A store that cannot do it
-/// now does not refuse the launch: the Memory panel lists no verdict of a
-/// purged record, and the next start tries again.
+/// Every start of a launch that speaks for its composition does this: it
+/// counts what is left, which writes nothing, and blanks it where there is
+/// any. A launch that does not speak for its composition reads and writes
+/// nothing here, as with the first start's step, and leaves it to the
+/// launch that does. A store that cannot do it now does not refuse the
+/// launch: the Memory panel lists no verdict of a purged record, and the
+/// next start tries again.
 async fn blank_rationale_left_on_purged_records(
     store: &SqliteAgentMemoryStore,
     realm: &str,
@@ -435,8 +436,20 @@ async fn blank_rationale_left_on_purged_records(
         );
         return;
     }
+    let left = match store.rationale_left_on_purged_records(realm).await {
+        Ok(0) => return,
+        Ok(left) => left,
+        Err(error) => {
+            tracing::warn!(
+                realm,
+                %error,
+                "agent memory: the usage-audit rationale earlier purges left on purged records \
+                 could not be counted at this start; the next start tries again"
+            );
+            return;
+        }
+    };
     match store.blank_rationale_left_on_purged_records(realm).await {
-        Ok(0) => {}
         Ok(blanked) => tracing::info!(
             realm,
             blanked,
@@ -445,6 +458,7 @@ async fn blank_rationale_left_on_purged_records(
         ),
         Err(error) => tracing::warn!(
             realm,
+            left,
             %error,
             "agent memory: the usage-audit rationale earlier purges left on purged records was \
              not blanked at this start; the next start tries again"

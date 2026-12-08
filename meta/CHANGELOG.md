@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- A purge of a forgotten memory record (`meta/agent_memory/purge`) now also
+  blanks the rationale of the memory steward's usage-audit verdicts on that
+  record and on the earlier versions it replaced. The rationale is the
+  steward's own text about a record it judged dead weight and can restate
+  the record. Until now a purge left it in the realm's memory database:
+  the documentation listed it as a limit of a purge, among the things a
+  purge does not touch. A pending promotion's rationale and a dream's run
+  notes are still not touched.
+- The Console's Memory panel no longer lists a usage-audit verdict of a
+  record that was forgotten or purged (`meta/memory/panel/audit_verdicts`),
+  and such verdicts take no place in the list's `limit`. Until now it
+  listed them, with the steward's rationale, to callers who may read the
+  record's scope, also after the record was purged. Forgetting still
+  erases nothing: the verdict's row and its rationale stay in the realm's
+  memory database until the record is purged, as the record's own text
+  does.
+- Rationale that earlier purges left is blanked for the launch's memory
+  realm at the next start of a launch that speaks for its composition (a
+  candidate launch reads and writes nothing for it), and in any realm by
+  the next purge made there. Nothing changes in the stored shape: a
+  blanked rationale is an empty text in the same column, and an earlier
+  release reads it as such.
+
 ### Fixed
 
 - Agent memory: a contextual recall reads words with letters outside
@@ -116,26 +141,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and `meta-store-conformance`) now require `serde_json` 1.0.157; they
   accepted any 1.x release, so a build that resolves `serde_json` with a
   lock of its own could keep an earlier version.
-- A purge of a forgotten memory record (`meta/agent_memory/purge`) now also
-  blanks the rationale of the memory steward's usage-audit verdicts on that
-  record and on the earlier versions it replaced. The rationale is the
-  steward's own text about a record it judged dead weight and can restate
-  the record. Until now a purge left it in the realm's memory database,
-  which the documentation listed among the things a purge does not touch,
-  and the Console's Memory panel kept listing the verdict with its
-  rationale (`meta/memory/panel/audit_verdicts`) to callers who may read
-  the record's scope.
-- The Memory panel's list of open usage-audit verdicts no longer names a
-  record that was forgotten or purged, and such verdicts take no place in
-  the list's `limit`. Forgetting still erases nothing: the verdict's row
-  and its rationale stay in the realm's memory database until the record
-  is purged, as the record's own text does.
-- Rationale that earlier purges left is blanked for the launch's memory
-  realm at the next start of a launch that speaks for its composition (a
-  candidate launch reads and writes nothing for it), and in any realm by
-  the next purge made there. Nothing changes in the stored shape: a
-  blanked rationale is an empty text in the same column, and an earlier
-  release reads it as such.
 
 ## [0.9.21] - 2026-12-07
 

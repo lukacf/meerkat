@@ -154,6 +154,22 @@ impl SqliteAgentMemoryStore {
         })
     }
 
+    /// How many usage-audit verdicts on a purged record still hold a
+    /// rationale in the realm file of `realm`
+    /// ([`rationale_of_purged_records`]): what a purge that blanked no such
+    /// rationale left behind. Reads only.
+    pub(crate) async fn rationale_left_on_purged_records(
+        &self,
+        realm: &str,
+    ) -> Result<usize, AgentMemoryError> {
+        let store = self.clone();
+        let realm = realm.to_string();
+        run_blocking(move || {
+            store.with_realm_conn(&realm, |conn| rationale_of_purged_records(conn))
+        })
+        .await
+    }
+
     /// Blank, in the realm file of `realm`, the rationale of every
     /// usage-audit verdict on a purged record
     /// ([`blank_rationale_of_purged_records`]): what a purge that blanked
@@ -328,6 +344,15 @@ fn blank_text_field(field: Option<&mut serde_json::Value>) -> bool {
     }
 }
 
+/// The verdicts whose rationale a purge blanks, as a condition on
+/// `dream_audit_verdicts`: a rationale that still holds text, on a purged
+/// record ([`is_purged`]).
+const RATIONALE_OF_A_PURGED_RECORD_SQL: &str = "rationale <> '' AND EXISTS (\
+     SELECT 1 FROM records AS purged \
+     WHERE purged.memory_id = dream_audit_verdicts.record_id \
+       AND purged.status_kind IN ('tombstoned', 'superseded') \
+       AND purged.title = '' AND purged.body = '')";
+
 /// Blank the rationale of every usage-audit verdict on a purged record of
 /// this realm file ([`is_purged`]): the memory steward's words about a
 /// record it judged dead weight, which can restate the record. The verdict
@@ -335,15 +360,30 @@ fn blank_text_field(field: Option<&mut serde_json::Value>) -> bool {
 /// blanked; a call that finds none changes nothing.
 fn blank_rationale_of_purged_records(conn: &Connection) -> Result<usize, AgentMemoryError> {
     conn.execute(
-        "UPDATE dream_audit_verdicts SET rationale = '' \
-         WHERE rationale <> '' AND EXISTS (\
-             SELECT 1 FROM records AS purged \
-             WHERE purged.memory_id = dream_audit_verdicts.record_id \
-               AND purged.status_kind IN ('tombstoned', 'superseded') \
-               AND purged.title = '' AND purged.body = '')",
+        &format!(
+            "UPDATE dream_audit_verdicts SET rationale = '' \
+             WHERE {RATIONALE_OF_A_PURGED_RECORD_SQL}"
+        ),
         [],
     )
     .map_err(sql_err)
+}
+
+/// How many usage-audit verdicts on a purged record of this realm file
+/// still hold a rationale: what [`blank_rationale_of_purged_records`] would
+/// blank. Reads only.
+fn rationale_of_purged_records(conn: &Connection) -> Result<usize, AgentMemoryError> {
+    let left: i64 = conn
+        .query_row(
+            &format!(
+                "SELECT COUNT(*) FROM dream_audit_verdicts \
+                 WHERE {RATIONALE_OF_A_PURGED_RECORD_SQL}"
+            ),
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)?;
+    Ok(usize::try_from(left).unwrap_or(0))
 }
 
 #[cfg(test)]

@@ -9492,6 +9492,75 @@ mod tests {
         assert!(taken.is_ok(), "another label is taken: {taken:?}");
     }
 
+    /// A REALM A TURN NAMES IS ALSO THE SCHEDULE'S OWN. A session's turn that
+    /// names its own realm writes a schedule only where that realm is the
+    /// realm the schedule service stands in. Over a service that stands in
+    /// another realm, or states none, the call is refused as the other
+    /// members a turn may not write are, and nothing is stored, so no
+    /// schedule is stored whose fire could never build its session. A spec
+    /// that names no realm is taken on each.
+    #[tokio::test]
+    async fn a_sessions_create_spec_names_no_realm_but_the_schedules_own() {
+        let realm = |slug: &str| meerkat_core::RealmId::parse(slug).unwrap();
+        let writer = SessionId::new();
+        let stated = || {
+            turn_of(&writer)
+                .with_host_default_build_stated()
+                .with_live_tool_narrowing(Some(false))
+                .with_session_realm_stated(Some(realm("writers")))
+        };
+        let naming = |named: Option<&str>| {
+            let mut create = json!({ "model": "claude-sonnet-4-5" });
+            if let Some(named) = named {
+                create["realm_id"] = json!(named);
+            }
+            session_creating_request_with(create)
+        };
+        for (case, schedules_realm, taken) in [
+            (
+                "a service that stands in the writer's realm",
+                Some("writers"),
+                true,
+            ),
+            (
+                "a service that stands in another realm",
+                Some("home"),
+                false,
+            ),
+            ("a service that states no realm", None, false),
+        ] {
+            let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+            service.stand_in_realm(schedules_realm.map(realm));
+            let tools = ScheduleToolDispatcher::new(service.clone());
+
+            let own = judged_call(
+                &tools,
+                &stated(),
+                "meerkat_schedule_create",
+                naming(Some("writers")),
+            )
+            .await;
+            if taken {
+                assert!(own.is_ok(), "{case}: the writer's own realm: {own:?}");
+            } else {
+                assert!(
+                    is_session_spec_refusal(&own),
+                    "{case}: the writer's own realm: {own:?}"
+                );
+                assert!(
+                    service.list().await.unwrap().is_empty(),
+                    "{case}: nothing is stored"
+                );
+            }
+            let none =
+                judged_call(&tools, &stated(), "meerkat_schedule_create", naming(None)).await;
+            assert!(
+                none.is_ok(),
+                "{case}: a spec that names no realm is taken: {none:?}"
+            );
+        }
+    }
+
     /// A host that allows it by name lets every session's turn write, update
     /// and resume a schedule that creates a session, with no statement about
     /// the writer; the host can take the allowance back.

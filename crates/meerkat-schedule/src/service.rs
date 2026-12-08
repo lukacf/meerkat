@@ -5425,6 +5425,80 @@ mod tests {
         }
     }
 
+    /// A REALM IN A CREATE SPEC IS THE SCHEDULE'S OWN OR NONE, AT THE WRITE.
+    /// A service takes no create and no update whose create spec names a
+    /// realm that is not the realm the service stands in: the write is
+    /// refused as an invalid schedule that names the member, and nothing is
+    /// stored or changed, so no schedule is stored whose fire could never
+    /// build its session. A spec that names that realm, and one that names
+    /// none, are taken. Where the service states no realm, a spec that names
+    /// none is taken and one that names any realm is refused.
+    #[tokio::test]
+    async fn a_service_takes_no_create_spec_that_names_a_realm_other_than_its_own() {
+        let realm = |slug: &str| meerkat_core::RealmId::parse(slug).expect("realm id");
+        let request = |name: &str, named: Option<&str>| {
+            let mut request = interval_request(name, Utc::now(), 3600, 1);
+            request.target = session_created_from(|spec| {
+                spec.realm_id = named.map(str::to_string);
+            });
+            request
+        };
+        let names_the_member = |answer: &Result<Schedule, ScheduleDomainError>| {
+            matches!(
+                answer,
+                Err(ScheduleDomainError::InvalidSchedule(text)) if text.contains("realm_id")
+            )
+        };
+        for (case, stated, named, taken) in [
+            ("none named, a realm stated", Some("home"), None, true),
+            (
+                "the service's own realm named",
+                Some("home"),
+                Some("home"),
+                true,
+            ),
+            ("another realm named", Some("home"), Some("another"), false),
+            ("none named, none stated", None, None, true),
+            ("a realm named, none stated", None, Some("home"), false),
+        ] {
+            let service = ScheduleService::new(Arc::new(MemoryScheduleStore::new()));
+            service.stand_in_realm(stated.map(realm));
+            let own = service
+                .create(request("names-no-realm", None))
+                .await
+                .expect("a spec that names no realm is taken");
+
+            let created = service.create(request("names-a-realm", named)).await;
+            let updated = service
+                .update(
+                    &own.schedule_id,
+                    UpdateScheduleRequest {
+                        target: Some(request("names-a-realm", named).target),
+                        ..UpdateScheduleRequest::default()
+                    },
+                )
+                .await;
+            if taken {
+                assert!(created.is_ok(), "{case}: a create is taken: {created:?}");
+                assert!(updated.is_ok(), "{case}: an update is taken: {updated:?}");
+            } else {
+                assert!(
+                    names_the_member(&created),
+                    "{case}: a create is refused naming the member: {created:?}"
+                );
+                assert!(
+                    names_the_member(&updated),
+                    "{case}: an update is refused naming the member: {updated:?}"
+                );
+                assert_eq!(
+                    service.list().await.expect("list"),
+                    vec![own],
+                    "{case}: nothing is stored and nothing is changed"
+                );
+            }
+        }
+    }
+
     /// A create-time identity judgement a test fixes.
     struct FixedIdentityProbe(IdentityTargetDeliverability);
 

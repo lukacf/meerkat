@@ -439,3 +439,65 @@ describe("a gateway newer than this SDK", () => {
     assert.deepEqual(read, { inputTokens: 300, outputTokens: 40 });
   });
 });
+
+describe("counters outside the exact integer range", () => {
+  // The runtime's counters are unsigned 64-bit integers. Above 2^53 - 1 the
+  // number JSON.parse returns is no longer the number that was sent: this
+  // one comes back as 18446744073709552000.
+  const SENT = "18446744073709551615";
+  const ROUNDED: [string, string][] = [
+    ["a required counter", `{"input_tokens":${SENT},"output_tokens":2}`],
+    ["an optional counter", `{"input_tokens":1,"output_tokens":2,"cache_read_tokens":${SENT}}`],
+    ["the presented input", `{"input_tokens":1,"output_tokens":2,"accounting":{` +
+      `"provider":"anthropic","model":"fixture-model","presented_tokens":${SENT},` +
+      `"convention":"anthropic_disjoint_input_components",` +
+      `"aggregation":"sum_disjoint_provider_components"}}`],
+  ];
+
+  for (const kind of ["turn_completed", "run_completed"] as const) {
+    it(`${kind} keeps the largest exact counter`, () => {
+      const { value: usage, said } = withWarnings(() => usageOf(terminal(kind, { usage: {
+        input_tokens: Number.MAX_SAFE_INTEGER, output_tokens: Number.MAX_SAFE_INTEGER - 1,
+      } })));
+      assert.deepEqual(said, []);
+      assert.equal(usage?.inputTokens, 9007199254740991);
+      assert.equal(usage?.outputTokens, 9007199254740990);
+    });
+
+    it(`${kind}: the first integer past the exact range does not fit`, () => {
+      const { value: usage, said } = withWarnings(
+        () => usageOf(terminal(kind, { usage: { input_tokens: 2 ** 53, output_tokens: 2 } })),
+      );
+      assert.equal(usage, undefined);
+      assert.equal(said.length, 1, "the usage left out is said once, not silently");
+    });
+
+    for (const [where, usage] of ROUNDED) {
+      for (const wrapper of ["agent", "mob"] as const) {
+        it(`${kind}: ${where} JSON.parse has rounded leaves the usage out on the ${wrapper} stream`, () => {
+          const payload = `{"type":"${kind}","stop_reason":"end_turn",` +
+            `"session_id":"session-1","result":"done","usage":${usage}}`;
+          const data = wrapper === "agent"
+            ? payload
+            : `{"member_id":"agent-1","timestamp_ms":7,"payload":${payload}}`;
+          const { value: envelope, said } = withWarnings(() => wrapper === "agent"
+            ? parseAgentEventFromSse({ id: null, event: kind, data })
+            : parseMobEventFromSse({ id: null, event: kind, data }));
+          const event = envelope.event;
+          assert.ok(isRunCompleted(event) || isTurnCompleted(event));
+          assert.equal(
+            event.usage, undefined,
+            "a counter that is no longer the number that was sent is not reported",
+          );
+          if (isRunCompleted(event)) {
+            assert.deepEqual([event.sessionId, event.result], ["session-1", "done"]);
+          } else {
+            assert.equal(event.stopReason, "end_turn");
+          }
+          assert.equal(said.length, 1, "the usage left out is said once, not silently");
+          assert.ok(said[0].includes(kind) && said[0].includes("usage"), said[0]);
+        });
+      }
+    }
+  }
+});

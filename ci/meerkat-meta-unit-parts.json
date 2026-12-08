@@ -249,6 +249,7 @@
       "rpc_gateway::identity_creation_launch_tests",
       "rpc_gateway::member_keyed_routing_config_tests",
       "rpc_gateway::native_host_cleanup_tests",
+      "rpc_gateway::steward_promotion_gate_tests",
       "rpc_gateway::strict_live_private_owner_tests",
       "rpc_gateway::tests",
       "run_members::tests",

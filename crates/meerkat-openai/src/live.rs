@@ -15721,6 +15721,39 @@ mod tests {
         assert_eq!(parsed["q"], serde_json::json!("hi"));
     }
 
+    /// Where a realtime tool call's arguments go: the value keeps a key the
+    /// JSON layer reserves for itself, and what takes the value next
+    /// refuses it (the stream adapter for the text adapter, the session's
+    /// tool dispatch for a realtime session). Arguments in which the
+    /// layer's own token is the first key of an object never reach the
+    /// value: they are a parse fault, like any that are not JSON.
+    #[test]
+    fn parse_tool_call_args_hands_a_reserved_key_on_to_the_check_that_follows() {
+        let value = parse_tool_call_args(
+            r#"{"q":"hi","$serde_json::private::RawValue":"{}"}"#,
+            "call_46",
+        )
+        .expect("the arguments parse");
+        assert_eq!(
+            meerkat_core::ToolArgumentsRefusal::of_value(&value),
+            Some(meerkat_core::ToolArgumentsRefusal::ReservedKey)
+        );
+
+        let err = parse_tool_call_args(
+            r#"{"$serde_json::private::RawValue":"{\"q\":\"hi\"}"}"#,
+            "call_47",
+        )
+        .expect_err("the layer does not carry such arguments");
+        assert!(
+            matches!(
+                &err,
+                LlmError::StreamParseError { message }
+                    if message.contains("invalid OpenAI tool call arguments JSON for call_47")
+            ),
+            "expected StreamParseError, got {err:?}"
+        );
+    }
+
     // Row #81: a function-call done event carrying malformed JSON must fail
     // the realtime tool-call boundary, not emit a `ToolCallRequested` whose
     // `arguments` is a `Value::String` blob.

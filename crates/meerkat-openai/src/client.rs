@@ -12664,6 +12664,130 @@ mod tests {
         assert_eq!(tool_completes[0].2, serde_json::json!({}));
     }
 
+    /// Where a function call's arguments go: the value of the streamed call
+    /// keeps a key the JSON layer reserves for itself, for the stream
+    /// adapter's check, and the final block carries the arguments as the
+    /// provider wrote them, for the agent loop's check. Both refuse them.
+    ///
+    /// Arguments in which the layer's own token is the first key of an
+    /// object reach neither: the response fails as one whose tool call
+    /// arguments are not JSON.
+    #[tokio::test]
+    async fn a_function_call_with_a_reserved_key_in_its_arguments_reaches_both_checks() {
+        fn payload(arguments: &str) -> String {
+            let done = serde_json::json!({
+                "type": "response.function_call_arguments.done",
+                "call_id": "call_1",
+                "name": "get_weather",
+                "arguments": arguments,
+            });
+            let completed = serde_json::json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [{
+                        "type": "function_call",
+                        "call_id": "call_1",
+                        "name": "get_weather",
+                        "arguments": arguments,
+                    }],
+                    "usage": { "input_tokens": 10, "output_tokens": 5 },
+                },
+            });
+            [
+                format!("data: {done}"),
+                format!("data: {completed}"),
+                "data: [DONE]".to_string(),
+                String::new(),
+            ]
+            .join("\n\n")
+        }
+        async fn events(arguments: &str) -> Vec<LlmEvent> {
+            let (base_url, server) = spawn_openai_stub_server(payload(arguments)).await;
+            let client = OpenAiClient::new_with_base_url("test-key".to_string(), base_url);
+            let request = LlmRequest::new(
+                "gpt-5-mini",
+                vec![Message::User(UserMessage::text("weather".to_string()))],
+            );
+            let mut stream = client.stream(&request);
+            let mut events = Vec::new();
+            while let Some(event) = stream.next().await {
+                let event = event.expect("stream event");
+                let done = matches!(event, LlmEvent::Done { .. });
+                events.push(event);
+                if done {
+                    break;
+                }
+            }
+            server.abort();
+            events
+        }
+
+        let refused = r#"{"location":"Tokyo","$serde_json::private::RawValue":"{}"}"#;
+        let seen = events(refused).await;
+        let streamed: Vec<&Value> = seen
+            .iter()
+            .filter_map(|event| match event {
+                LlmEvent::ToolCallComplete { args, .. } => Some(args),
+                _ => None,
+            })
+            .collect();
+        let [args] = streamed.as_slice() else {
+            panic!("one streamed call: {seen:?}");
+        };
+        assert_eq!(
+            meerkat_core::ToolArgumentsRefusal::of_value(args),
+            Some(meerkat_core::ToolArgumentsRefusal::ReservedKey),
+            "the value handed to the stream adapter keeps the key"
+        );
+        let final_calls: Vec<&serde_json::value::RawValue> = seen
+            .iter()
+            .filter_map(|event| match event {
+                LlmEvent::AssistantOutput { blocks } => Some(blocks),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|block| match block {
+                meerkat_core::AssistantBlock::ToolUse { args, .. } => Some(args.as_ref()),
+                _ => None,
+            })
+            .collect();
+        let [args] = final_calls.as_slice() else {
+            panic!("one call in the final blocks: {seen:?}");
+        };
+        assert_eq!(
+            args.get(),
+            refused,
+            "the final block carries the arguments as the provider wrote them"
+        );
+        assert_eq!(
+            meerkat_core::ToolArgumentsRefusal::of_raw_json(args),
+            Some(meerkat_core::ToolArgumentsRefusal::ReservedKey),
+            "which the agent loop's check refuses"
+        );
+
+        let own_token = r#"{"$serde_json::private::RawValue":"{\"location\":\"Tokyo\"}"}"#;
+        let seen = events(own_token).await;
+        assert!(
+            !seen
+                .iter()
+                .any(|event| matches!(event, LlmEvent::ToolCallComplete { .. })),
+            "no call is handed on: {seen:?}"
+        );
+        assert!(
+            matches!(
+                seen.last(),
+                Some(LlmEvent::Done {
+                    outcome: LlmDoneOutcome::Error {
+                        error: LlmError::StreamParseError { message },
+                    },
+                }) if message.contains("invalid OpenAI tool call arguments JSON")
+            ),
+            "the response fails as arguments that are not JSON: {:?}",
+            seen.last()
+        );
+    }
+
     #[tokio::test]
     async fn test_stream_malformed_function_call_arguments_done_fails_closed() {
         let payload = [

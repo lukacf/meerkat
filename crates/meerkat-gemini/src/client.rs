@@ -5748,6 +5748,83 @@ mod tests {
         );
     }
 
+    /// Where a function call's arguments go: the value read of them is
+    /// handed to the stream adapter, which refuses arguments that use a key
+    /// the JSON layer reserves for itself. The call is reported as refused,
+    /// with the size of its arguments, and its block holds neither the
+    /// arguments nor an empty object.
+    ///
+    /// Arguments in which the layer's own token is the first key of an
+    /// object never reach that value: the response fails as one that is
+    /// not JSON.
+    #[tokio::test]
+    async fn a_function_call_with_a_reserved_key_in_its_arguments_is_reported_refused() {
+        use meerkat_core::AgentLlmClient as _;
+
+        fn payload(arguments: &str) -> String {
+            format!(
+                "data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"functionCall\":{{\"name\":\"weather\",\"args\":{arguments}}}}}]}},\"finishReason\":\"STOP\"}}],\"usageMetadata\":{{\"promptTokenCount\":3,\"candidatesTokenCount\":4}}}}\n"
+            )
+        }
+
+        let refused = r#"{"city":"Oslo","$serde_json::private::RawValue":"{}"}"#;
+        let (base_url, handle) = spawn_gemini_stream_stub(
+            "gemini-3.5-flash",
+            payload(refused),
+            Arc::new(Mutex::new(Vec::new())),
+        )
+        .await;
+        let client = GeminiClient::new_with_base_url("test-key".to_string(), base_url);
+        let result = meerkat_llm_core::LlmClientAdapter::new(
+            Arc::new(client),
+            "gemini-3.5-flash".to_string(),
+        )
+        .stream_response(
+            &[Message::User(UserMessage::text("hello".to_string()))],
+            &[],
+            1024,
+            None,
+            None,
+        )
+        .await
+        .expect("the response is assembled");
+        handle.abort();
+        let [reported] = result.refused_tool_arguments() else {
+            panic!("one refused call: {:?}", result.refused_tool_arguments());
+        };
+        assert_eq!(
+            reported.refusal(),
+            &meerkat_core::ToolArgumentsRefusal::ReservedKey
+        );
+        assert_eq!(reported.arguments_bytes(), refused.len());
+        let [AssistantBlock::ToolUse { id, args, .. }] = result.blocks() else {
+            panic!("one tool-use block: {:?}", result.blocks());
+        };
+        assert_eq!(reported.tool_use_id(), id.as_str());
+        assert_eq!(args.get(), "null");
+
+        let own_token = r#"{"$serde_json::private::RawValue":"{\"city\":\"Oslo\"}"}"#;
+        let events = gemini_stream_events(payload(own_token)).await;
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, LlmEvent::ToolCallComplete { .. })),
+            "no call is handed on: {events:?}"
+        );
+        assert!(
+            matches!(
+                events.last(),
+                Some(LlmEvent::Done {
+                    outcome: LlmDoneOutcome::Error {
+                        error: LlmError::StreamParseError { message },
+                    },
+                }) if message.contains("invalid Gemini SSE data event JSON")
+            ),
+            "the response fails as one that is not JSON: {:?}",
+            events.last()
+        );
+    }
+
     /// Exercise provider parsing, block assembly, durable serialization, replay
     /// projection and the actual next HTTP request together.
     async fn function_call_id_roundtrip(chunks: Vec<Vec<Value>>) -> (Vec<AssistantBlock>, Value) {

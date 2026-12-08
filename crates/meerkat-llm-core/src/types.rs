@@ -1284,6 +1284,36 @@ mod tests {
         ));
     }
 
+    /// Where a buffered call's arguments go: the value this buffer reads of
+    /// them keeps a key the JSON layer reserves for itself, and the stream
+    /// adapter's check refuses that value. Arguments in which the layer's
+    /// own token is the first key of an object never reach the value: they
+    /// are a parse fault, like any that are not JSON.
+    #[test]
+    fn a_completed_buffer_hands_a_reserved_key_on_to_the_adapters_check()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut buffer = ToolCallBuffer::new("tc_1".to_string());
+        buffer.name = Some("probe".to_string());
+        buffer.args_json =
+            r#"{"path":"notes.txt","$serde_json::private::RawValue":"{}"}"#.to_string();
+        let completed = buffer.try_complete()?.ok_or("incomplete")?;
+        assert_eq!(
+            meerkat_core::ToolArgumentsRefusal::of_value(&completed.args),
+            Some(meerkat_core::ToolArgumentsRefusal::ReservedKey)
+        );
+
+        let mut buffer = ToolCallBuffer::new("tc_2".to_string());
+        buffer.name = Some("probe".to_string());
+        buffer.args_json =
+            r#"{"$serde_json::private::RawValue":"{\"path\":\"notes.txt\"}"}"#.to_string();
+        assert!(matches!(
+            buffer.try_complete(),
+            Err(LlmError::StreamParseError { message })
+                if message.contains("invalid tool call arguments JSON for tc_2")
+        ));
+        Ok(())
+    }
+
     #[test]
     fn test_tool_call_buffer_empty_args() -> Result<(), Box<dyn std::error::Error>> {
         let mut buffer = ToolCallBuffer::new("tc_1".to_string());

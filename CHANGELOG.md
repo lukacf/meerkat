@@ -82,6 +82,18 @@ them.
   behaviour is unchanged: an agent that loads the skill is told one more
   sentence.
 
+- A work order list that names a party (`workgraph_order_pending`,
+  `workgraph_order_list`, and the same reads of the order service) no longer
+  reads the orders of other parties in a SQLite WorkGraph store. The party is
+  now part of the store's query, as a first cut on the stored record, and the
+  comparison of the decoded parties still decides which orders are listed.
+  Before, every order of the realm and namespace in the asked states was
+  decoded and then compared: an order of another party that this build could
+  not decode failed every party's list, and a party that was offered nothing
+  paid for a decode of every undecided offer of the realm. A party whose own
+  order cannot be decoded is still told so, and so is a read that names no
+  party. Nothing stored changes.
+
 ### Security
 
 - `serde_json` is updated from 1.0.154 to 1.0.157 for RUSTSEC-2026-0649 and

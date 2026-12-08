@@ -529,9 +529,23 @@ async def test_pre_bootstrap_eof_cannot_retain_previous_ready_health(fixture):
     (200, {"identities": [{}]}, "invalid_response"),
 ])
 async def test_never_ready_is_bounded_and_reports_only_safe_diagnostic(fixture, monkeypatch, status, payload, category):
-    supervisor, definition, console = await fixture([(status, payload)],
-        console_start_timeout=EXPIRING_CONSOLE_START_WINDOW)
+    supervisor, definition, console = await fixture([(status, payload)])
     import launchkit.deployment_worker as module
+    loop = asyncio.get_running_loop()
+
+    class ProbeClock:
+        # The row decides when the window ends. Once the Console has been
+        # asked twice, the worker's startup deadline clock is past the window,
+        # however long the host took over the two probes. asyncio's own timers
+        # keep their real clock.
+        def time(self):
+            return loop.time() + (2 * CONSOLE_START_WINDOW if len(console.requests) >= 2 else 0)
+
+        def __getattr__(self, name):
+            return getattr(loop, name)
+
+    clock = ProbeClock()
+    monkeypatch.setattr(asyncio, "get_running_loop", lambda: clock)
     original = module.update_receipt
     observed = []
     def capture(directory, **changes):
@@ -543,10 +557,13 @@ async def test_never_ready_is_bounded_and_reports_only_safe_diagnostic(fixture, 
     before = time.monotonic()
     with pytest.raises(RuntimeError, match="actual Console identities health check failed") as error:
         await asyncio.wait_for(supervisor.start(definition, on_ready=lambda: published.append(True)), 3)
-    assert time.monotonic() - before < 2 and len(console.requests) >= 2
+    # The worker gives up at its first look at the clock after the window
+    # ended, and probes no more.
+    assert time.monotonic() - before < 2 and len(console.requests) == 2
     receipt = assert_unready(supervisor)
     assert not published and receipt["startup_console_health"]["status"] == "fail"
-    assert receipt["startup_console_health"]["category"] in {category, "timeout"}
+    assert receipt["startup_console_health"]["attempts"] == 2
+    assert receipt["startup_console_health"]["category"] == category
     assert any(value.get("category") == category for value in observed)
     if status != 200:
         assert any(value.get("http_status") == status for value in observed)

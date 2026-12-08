@@ -126,3 +126,12 @@ threads-required = "num-cpus"
 [[profile.default.overrides]]
 filter = 'package(meerkat-meta) & binary(sdk_productization)'
 slow-timeout = { period = "60s", terminate-after = 30 }
+
+# The host tool call limit rows: two of them wait the gateway's real
+# two-minute limit between a gateway boot and a shutdown, so they take two to
+# three minutes, and a row's own bounds add up to more than the 300-second
+# kill above. Ten minutes for this one binary, so that a row that fails says
+# what it found.
+[[profile.default.overrides]]
+filter = 'package(meerkat-meta) & binary(gateway_host_tool_call_limit)'
+slow-timeout = { period = "120s", terminate-after = 5 }

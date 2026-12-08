@@ -220,6 +220,15 @@ test-group = 'downstream-cargo-canary'
 filter = 'binary(long_run_conformance)'
 slow-timeout = { period = "120s", terminate-after = 10 }
 
+[[profile.default.overrides]]
+# Meta's host tool call limit rows: two of them wait the gateway's real
+# two-minute limit between a gateway boot and a shutdown, so they take two to
+# three minutes, and a row's own bounds add up to more than a profile's kill.
+# Ten minutes for this one binary, so that a row that fails says what it
+# found. The default profile's overrides apply to every profile.
+filter = 'package(meerkat-meta) & binary(gateway_host_tool_call_limit)'
+slow-timeout = { period = "120s", terminate-after = 5 }
+
 [[profile.fast.overrides]]
 # Mirrors the default override above, as the cohort overrides below do.
 filter = 'binary(agent_builder_policy_canary) and test(/^downstream_/)'

@@ -12468,6 +12468,9 @@ macro_rules! mob_catalog_machine_dsl {
         transition RecoverRosterMemberRetiringRunning {
             on signal RecoverRosterMemberRetiring { agent_identity, agent_runtime_id, fence_token, generation, session_id, host_id }
             guard { self.lifecycle_phase == Phase::Running }
+            // Exact recovery replay belongs to the no-op arm below. Advancing
+            // the topology epoch again would invalidate unchanged authority.
+            guard "not_already_retiring" { self.member_state_markers.get_cloned(agent_runtime_id) != Some(MobMemberState::Retiring) }
             guard "runtime_recovered" { self.live_runtime_ids.contains(agent_runtime_id) == true }
             guard "identity_matches" { self.identity_to_runtime.get_cloned(agent_identity) == Some(agent_runtime_id) }
             guard "generation_matches" { self.identity_runtime_generations.get_copied(agent_identity) == Some(generation) }

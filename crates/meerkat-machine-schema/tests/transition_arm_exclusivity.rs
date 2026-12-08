@@ -82,7 +82,8 @@
 //! are available for explicit local runs and are not selected by CI. The check
 //! found a duplicate-versus-discarded SessionDocument overlap; its guard fix
 //! removes one more entry, leaving 383. Three later Mob refusal exclusions
-//! bring the integrated baseline to 380. These bounded checks do not prove
+//! bring the baseline to 380; excluding exact retirement replays from fresh
+//! recovery removes one more pair, leaving 379. These bounded checks do not prove
 //! the remaining pairs exclusive in every runtime state. Helper substitution also renames
 //! quantified binders to avoid capturing argument bindings.
 //!
@@ -1642,7 +1643,6 @@ MobMachine Running signal:AdmitDestroyMemberRetire AdmitDestroyMemberRetireConfi
 MobMachine Running signal:RecoverMemberSessionBinding RecoverMemberSessionBindingAlreadyCurrentOwnerEndedRunning RecoverMemberSessionBindingReplacingOwnerEndedRunning unproven-1811
 MobMachine Running signal:RecoverMemberSessionBinding RecoverMemberSessionBindingAlreadyCurrentRunning RecoverMemberSessionBindingReplacingRunning unproven-1811
 MobMachine Running signal:RecoverRosterMemberRetirementStarted RecoverRosterMemberRetirementStartedReleasing RecoverRosterMemberRetirementStartedReleasingAlreadyApplied unproven-1811
-MobMachine Running signal:RecoverRosterMemberRetiring RecoverRosterMemberRetiringReplay RecoverRosterMemberRetiringRunning unproven-1811
 MobMachine Running signal:RetireMember RetireMemberRemote RetireMemberRemoteConfirmedRevoked unproven-1811
 MobMachine Stopped input:AuthorizeMobEventRouterMemberRemoval AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveStopped AuthorizeMobEventRouterMemberRemovalUnboundStopped unproven-1811
 MobMachine Stopped input:CommitRemoteTurnOutcome CommitRemoteTurnOutcomePendingStopped CommitRemoteTurnOutcomeReplayStopped unproven-1811

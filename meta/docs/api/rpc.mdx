@@ -75,6 +75,7 @@ not opt in never receives `accepted`.
        "init_state": "accepted",
        "init_id": "init-6f1c...",
        "provider_callback_timeout_ms": 130000,
+       "host_tool_call_time_limit_ms": 120000,
        "stdio_shutdown_handshake": true,
        "stdio_shutdown_horizon_ms": 432000
      }
@@ -83,7 +84,9 @@ not opt in never receives `accepted`.
 
    `accepted` is not readiness and carries no `http_base_url`. A refusal from
    those gates is still the plain JSON-RPC error response, and it means
-   nothing past them ran.
+   nothing past them ran. `host_tool_call_time_limit_ms` is how long the
+   gateway waits for the answer to one host tool call
+   (see [`callback/call_tool/cut`](#callback%2Fcall_tool%2Fcut)).
 
 2. **`meta/init_progress`** notifications, one per startup phase as it
    begins: `storage` (first touch of durable state), `owner_publication`
@@ -8791,6 +8794,52 @@ event is always logged on the gateway's stderr at ERROR (INFO for
 `actor_loop_recovered` and `mob_announcement_escalation_resolved`).
 `meta_gateway` emits no notifications. The variant
 table is in [Error hook and logging](/guides/unified-runtime#error-hook-and-logging).
+
+### `callback/call_tool/cut`
+
+A host tool call is the callback request `callback/call_tool`: the gateway
+asks the host to run one of its tools for an agent and waits for the answer.
+Its params are the build's `scope_id`, the `tool`, its `arguments`, the run's
+`requester` when it has one, and `time_limit_ms`: what the call has left,
+in milliseconds, at the moment the request is written.
+
+The wait ends at the narrowest time bound of the call. When it does, the
+gateway stops waiting, gives the agent a `timeout` tool result, logs one
+warning (`host tool call cut`), and sends this notification:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "callback/call_tool/cut",
+  "params": {
+    "callback_id": "cb-17",
+    "scope_id": "build-3",
+    "tool": "verify_plan",
+    "reason": "host_tool_call_time_limit",
+    "limit_ms": 120000
+  }
+}
+```
+
+`callback_id` is the `id` of the `callback/call_tool` request the gateway no
+longer waits for: an answer to it is ignored. `reason` says whose bound ended
+the call and `limit_ms` is that bound:
+
+| `reason` | The bound |
+|----------|-----------|
+| `host_tool_call_time_limit` | The gateway's host tool call time limit, the `host_tool_call_time_limit_ms` of the `accepted` init answer |
+| `tool_timeout` | The tool timeout of the host configuration for the agent (`tools.tool_timeouts.<tool>` or `tools.default_timeout`) |
+| `caller_wait` | What a caller the agent's session runs for had left |
+| `dispatch_deadline` | Another deadline of the call's dispatch |
+
+A client reads a reason it does not know as a cut all the same. A wait that
+ends for another cause (the run was interrupted, the gateway is stopping)
+sends no notification. The SDKs act on it themselves: see
+[How long a tool call may take](/sdks/python#how-long-a-tool-call-may-take).
+An SDK of an earlier release does not act on the notification (the Python
+SDK logs a warning that it does not know the method) and ignores the
+`time_limit_ms` member; its handler is then cancelled by the SDK's own
+125-second wait, as before.
 
 ---
 

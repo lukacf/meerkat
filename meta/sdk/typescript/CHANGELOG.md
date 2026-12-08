@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Added
+
+- The time limit of a host tool call is readable and its cut is typed.
+  `MetaRuntime.hostToolCallTimeLimitMs` is the limit the gateway advertised
+  (120000 with the stock gateway; `null` from a gateway that advertises
+  none). A tool handler's optional third argument is a `HostToolCall`:
+  `tool`, `timeLimitMs` (what the call had left when the gateway sent it)
+  and `signal`. When the gateway tells the host that it stopped waiting for
+  a call (`callback/call_tool/cut`), the SDK aborts `call.signal` with a
+  `HostToolCallCutError` (`reason`, `limitMs`, `tool`) and writes no answer,
+  not even a late one. The SDK's own 125-second wait for a handler stays as
+  the backstop under a gateway that tells of no cut, and aborts the signal
+  with the reason `host_completion_deadline`. `HostToolCallCutError`,
+  `HOST_TOOL_CALL_CUT_REASONS`, `parseHostToolCallCut` and the types
+  `HostToolCall` and `HostToolCallCut` are exported.
+
 ## 0.9.21
 
 A gateway with the next-run instruction change answers `applies_at_next_run`

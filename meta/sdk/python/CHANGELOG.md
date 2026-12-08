@@ -4,6 +4,22 @@ All notable changes to the Python SDK are documented here.
 
 ## Unreleased
 
+### Added
+
+- The time limit of a host tool call is readable and its cut is typed.
+  `MetaRuntime.host_tool_call_time_limit_ms` is the limit the gateway
+  advertised (120000 with the stock gateway; `None` from a gateway that
+  advertises none). A tool handler that declares a `call` parameter receives
+  a `HostToolCall`: `tool`, `time_limit_ms` (what the call had left when the
+  gateway sent it) and `cut`. When the gateway tells the host that it
+  stopped waiting for a call (`callback/call_tool/cut`), the SDK sets
+  `call.cut` (a `HostToolCallCut`: `reason`, `limit_ms`), cancels the
+  handler's task, logs one warning and sends no answer; a handler without a
+  `call` parameter is cancelled the same way. The SDK's own 125-second wait
+  for a handler stays as the backstop under a gateway that tells of no cut,
+  and sets `call.cut` with the reason `host_completion_deadline`.
+  `HostToolCall` and `HostToolCallCut` are exported.
+
 ## 0.9.21
 
 A gateway with the next-run instruction change answers `applies_at_next_run`

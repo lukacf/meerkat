@@ -2214,6 +2214,28 @@ shutdown protocol.
 If the gateway exhausts its runtime deadline, it reports incomplete cleanup;
 the SDK still reaps the bounded child process and then surfaces the failure.
 
+#### The time limit of a host tool call
+
+A tool the host serves (`callback/call_tool`) has a limit of its own, the
+host tool call time limit: 120 seconds from the dispatch of the agent's call.
+The gateway advertises it in the `accepted` answer of `meta/init`
+(`host_tool_call_time_limit_ms`), and every call names what it has left
+(`time_limit_ms`). At the limit the gateway itself stops waiting, before the
+SDK's 125-second wait and the 130-second wire deadline: the agent is given a
+`timeout` tool result whose `data` names the limit, the gateway logs one
+warning (`host tool call cut`, with `tool`, `limit_ms` and `reason`), and the
+host is told with a `callback/call_tool/cut` notification.
+
+The tool timeouts of the host configuration (`[tools] default_timeout` and
+`[tools.tool_timeouts]`, in the file `runtime_options.meerkat_config_path`
+names or in the native realm's configuration) bound a host tool as they bound
+every tool. A shorter one ends the call sooner, with the reason
+`tool_timeout`, and that cut is logged and told to the host in the same way.
+A longer one does not extend the limit: work that must outlast it is a
+detached tool. The handler's side is in the SDK guides
+([Python](/sdks/python#how-long-a-tool-call-may-take),
+[TypeScript](/sdks/typescript#how-long-a-tool-call-may-take)).
+
 #### Letting in-flight turns finish on shutdown
 
 By default a graceful shutdown does not wait for the turns members are

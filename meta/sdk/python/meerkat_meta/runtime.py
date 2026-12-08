@@ -183,12 +183,14 @@ from .models import DiscoverySpec
 from .types import (
     MemberRunStopReceipt,
     AgentMemoryForgetResult,
+    AgentMemoryKeepResult,
     AgentMemoryManifestResult,
     AgentMemoryPurgeResult,
     AgentMemoryRecallResult,
     AgentMemoryRecord,
     AgentMemoryRecordMeta,
     AgentMemoryUpdateResult,
+    AgentMemoryVerdictsPage,
     CallToolResult,
     CapabilitiesResult,
     FLOW_ROLE_TARGETS,
@@ -4873,6 +4875,72 @@ class MobHandle:
             params["realm"] = realm
         raw = await self._runtime._rpc("meta/agent_memory/purge", params)
         return AgentMemoryPurgeResult.from_dict(raw)
+
+    async def list_agent_memory_verdicts(
+        self,
+        identity: str,
+        *,
+        realm: str | None = None,
+        cursor: str | None = None,
+        limit: int | None = None,
+    ) -> AgentMemoryVerdictsPage:
+        """List an identity's records under an open usage-audit verdict.
+
+        The memory steward's usage audit queues a ``dead_weight`` verdict on
+        a record that was put into turns while no reply depended on it. A
+        page holds at most ``limit`` records (1 to 32, 16 by default), the
+        one that has waited longest first; pass a page's ``next_cursor``
+        back as ``cursor`` to read on. Each record is whole, with its usage
+        figures and its open verdicts.
+
+        A verdict's ``rationale`` is model-written text over transcripts
+        that can include untrusted content: treat it as untrusted where it
+        is shown to an agent.
+        """
+        params: dict[str, Any] = {"identity": identity}
+        if realm is not None:
+            params["realm"] = realm
+        if cursor is not None:
+            params["cursor"] = cursor
+        if limit is not None:
+            params["limit"] = limit
+        raw = await self._runtime._rpc("meta/agent_memory/verdicts", params)
+        return AgentMemoryVerdictsPage.from_dict(raw)
+
+    async def keep_agent_memory(
+        self,
+        identity: str,
+        record_id: str,
+        *,
+        reason: str,
+        resolver: str | None = None,
+        realm: str | None = None,
+    ) -> AgentMemoryKeepResult:
+        """Answer that an identity's record is kept, and say why.
+
+        Every open ``dead_weight`` verdict on the record's current version
+        is settled with ``reason`` (at most 400 bytes). ``record_id`` names
+        the record; any of its versions' ids names it. ``resolver`` says
+        who is recorded as having answered: ``"application"`` (the default)
+        or ``"member"``, the agent ``identity`` names. ``kept`` is false
+        when the id names no record of the identity with a current version.
+        A keep recorded as the member's is not applied while what that
+        identity writes is held for review: ``kept`` is false, nothing is
+        settled and ``not_applied`` says why. The application's keep is
+        always applied.
+        An update or a forget of the record settles its verdicts too.
+        """
+        params: dict[str, Any] = {
+            "identity": identity,
+            "record_id": record_id,
+            "reason": reason,
+        }
+        if resolver is not None:
+            params["resolver"] = resolver
+        if realm is not None:
+            params["realm"] = realm
+        raw = await self._runtime._rpc("meta/agent_memory/keep", params)
+        return AgentMemoryKeepResult.from_dict(raw)
 
     async def update_agent_memory(
         self,

@@ -280,6 +280,25 @@ the gating state follow the metadata store the same way: durable for
 `meta_gateway` with persistent sessions, kept for the process otherwise.
 Both reads report it as `retention`.
 
+### Session history during an active run
+
+A message or notice delivered during a run can be appended at a round
+boundary. In 0.9.21, background history reads asked the runtime store about
+every recorded append again. On main after 0.9.21, only unresolved appends
+need that lookup. Once a read sees a terminal input whose completion is
+finalized, its notice stays settled while the runtime remains registered
+and the member holds that session. A later failed lookup does not make it
+provisional again.
+
+Background reads for one session run one at a time, with at most one more
+pass queued. After a pass, the normal delay before another is four times the
+duration of the last pass, capped at five seconds. Consecutive retries because
+the Console log changed back off up to thirty seconds. These are delays
+between reads, not a deadline for a message to appear or for a tool round
+to finish. A restart still needs a first scan, evicted histories can be
+scanned again, and each pass still assembles the settled entries for its
+notice snapshots.
+
 ## Layout
 
 The console uses a configurable workbench layout built on the shared `ConsoleWorkbench` component:

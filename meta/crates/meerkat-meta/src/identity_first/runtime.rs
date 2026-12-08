@@ -151,6 +151,7 @@ mod launch_preview;
 mod launch_preview_tests;
 mod lifecycle_projection;
 mod memory_purge;
+mod memory_verdicts;
 mod records;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]

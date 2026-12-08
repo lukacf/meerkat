@@ -46,6 +46,7 @@ pub(crate) mod storage_methods;
 mod subscribe_methods;
 pub(crate) mod tool_grant_methods;
 pub(crate) mod topology_methods;
+pub(crate) mod verdict_methods;
 pub(crate) mod work_order_exchange_methods;
 pub(crate) mod work_order_methods;
 pub(crate) mod work_register_methods;
@@ -2284,6 +2285,7 @@ pub(crate) const CANDIDATE_LAUNCH_REFUSED_METHODS: &[&str] = &[
     "meta/agent_memory/update",
     "meta/agent_memory/forget",
     "meta/agent_memory/forget_in_scope",
+    "meta/agent_memory/keep",
     "meta/mob_labels/set",
     "meta/mob_labels/delete",
     "meta/run_labels/set",
@@ -3461,6 +3463,18 @@ async fn handle_unified_rpc_json_inner(
             // sets are (the process's, whatever mob a request names): named
             // last, after every method an earlier release named.
             methods.push("meta/gating/alerts");
+            // The open usage-audit verdicts on an identity's records and the
+            // answer that a record is kept: listed wherever the provider
+            // keeps such verdicts, with or without a steward (an empty page
+            // is a truthful answer), and named after every method an earlier
+            // release named.
+            if identity_ctx
+                .and_then(|ctx| ctx.agent_memory_provider.as_ref())
+                .is_some_and(|provider| provider.supports_verdict_review())
+            {
+                methods.push(verdict_methods::VERDICTS_METHOD);
+                methods.push(verdict_methods::KEEP_METHOD);
+            }
             // H1/H2 storage durability resolution — same object as
             // `meta/status`; `null` when the spec was composed externally
             // without a declaration.
@@ -4537,6 +4551,42 @@ async fn handle_unified_rpc_json_inner(
                 agent_memory_params_for(for_the_launch_mob, identity_runtime, &request.params)
                     .await;
             purge_methods::handle_purge(identity_runtime, &params, response_id).await
+        }
+        "meta/agent_memory/verdicts" => {
+            let identity_ctx = request_identity!();
+            let identity_runtime = match identity_ctx.map(|ctx| &*ctx.runtime) {
+                Some(identity_runtime) => identity_runtime,
+                None => {
+                    return maybe_error_response(
+                        is_notification,
+                        response_id,
+                        -32601,
+                        "agent memory is not configured".to_string(),
+                    );
+                }
+            };
+            let params =
+                agent_memory_params_for(for_the_launch_mob, identity_runtime, &request.params)
+                    .await;
+            verdict_methods::handle_verdicts(identity_runtime, &params, response_id).await
+        }
+        "meta/agent_memory/keep" => {
+            let identity_ctx = request_identity!();
+            let identity_runtime = match identity_ctx.map(|ctx| &*ctx.runtime) {
+                Some(identity_runtime) => identity_runtime,
+                None => {
+                    return maybe_error_response(
+                        is_notification,
+                        response_id,
+                        -32601,
+                        "agent memory is not configured".to_string(),
+                    );
+                }
+            };
+            let params =
+                agent_memory_params_for(for_the_launch_mob, identity_runtime, &request.params)
+                    .await;
+            verdict_methods::handle_keep(identity_runtime, &params, response_id).await
         }
         "meta/agent_memory/manifest" => {
             let identity_ctx = request_identity!();

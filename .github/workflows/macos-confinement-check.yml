@@ -1,10 +1,28 @@
 name: macOS confinement acceptance
 
-# Initial real-host qualification of roadmap 0.9.22 row 11. The draft's own
-# branch runs it while the acceptance cases and any measured fixes settle.
+# Seatbelt is exercised on macOS, with real DNS/TLS and a real Node MCP
+# connection. Linux compilation cannot execute these platform-gated cases.
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - '.github/workflows/macos-confinement-check.yml'
+      - '.github/actions/setup-rust-ci/**'
+      - '.cargo/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'Makefile'
+      - 'ci/products.json'
+      - 'scripts/test-macos-confinement'
+      - 'scripts/repo-cargo'
+      - 'scripts/core-workspace-args.mjs'
+      - 'scripts/ci-products.mjs'
+      - 'crates/meerkat-core/**'
+      - 'crates/meerkat-sandbox/**'
+      - 'crates/meerkat-mcp/**'
+  schedule:
+    - cron: '23 4 * * *'
   workflow_dispatch:
 
 concurrency:
@@ -17,7 +35,6 @@ permissions:
 jobs:
   acceptance:
     name: macOS confinement (${{ matrix.suite }})
-    if: github.event_name == 'workflow_dispatch' || github.head_ref == 'gcp2/v0922-macos-confined-runtime'
     runs-on: macos-15
     timeout-minutes: 50
     strategy:

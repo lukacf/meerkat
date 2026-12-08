@@ -38,7 +38,7 @@ them.
 ### Added
 
 - Machine verification exercises 43 placed-completion custody and replay
-  actions through the original lifecycle and recovery paths. Seven real TLC
+  actions through the original lifecycle and recovery paths. One positive TLC run checks those paths. Six negative
   controls detect missing replay/recovery coverage, broken partition or
   sequence updates, and overlapping replay guards. Eleven remaining guard
   pairs receive conditional proofs from the existing invariants, with native

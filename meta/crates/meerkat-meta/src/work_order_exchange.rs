@@ -5171,5 +5171,6 @@ impl ExchangeReading<'_> {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[path = "work_order_exchange_tests.rs"]
 mod tests;

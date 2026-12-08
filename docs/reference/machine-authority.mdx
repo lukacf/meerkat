@@ -959,9 +959,9 @@ allowance. The Mob count includes 47 pairs whose record domains alias empty
 operators, not just literal empty sets in the configuration. A per-machine
 ratchet rejects increases; lower its ceiling when coverage improves.
 
-The action-firing ratchet separately starts at 200 pairs with neither arm
+The shared CI/Deep action-firing ratchet allows 200 pairs with neither arm
 firing for MeerkatMachine, 95 for MobMachine and 4 for WorkGraphLifecycleMachine
-(zero for every other machine): 299 of 366 in total. The independent review
+(zero for every other machine): 299 of 366 in total. Before the context-deferral witness, the independent review
 observed 67 pairs with at least one arm firing, including 33 with both. This
 is a different measurement from the 284 pairs blocked by empty domains.
 The nightly lane does not claim that all 366 pairs have been exercised.
@@ -977,6 +977,36 @@ MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo test \
 
 The controls require the intended invariant violation for each defect; an
 unrelated parser error or failed process does not count as detecting it.
+
+MeerkatMachine also checks `live_provider_turn_requires_started_conversation`:
+recording a provider turn records the same channel's conversation start, and
+later actions only remove provider turns or add conversation-start facts.
+This separates context append deferred by a turn from append waiting for a
+conversation in Idle, Attached and Running. Those three baseline pairs name
+the invariant.
+
+A supplemental context-deferral witness starts at the original initialization,
+uses original lifecycle actions to construct an attached live channel, then
+branches into Idle, Attached and Running. In each phase it queues text-chat
+context, reaches conversation deferral, records a provider turn, and reaches
+turn deferral. It retains all generated invariants and Deep profile cardinality
+bounds, with a 24-step limit, unchanged CI parameter domains and explicit
+singleton payloads. The model and
+guards are unchanged; the supplemental next relation selects the witness
+paths. This checks these paths, not all live-channel states or input values.
+The original CI-profile run remains separate.
+With the witness, MeerkatMachine has 14 pairs with at least one arm firing,
+4 with both and 188 with neither, among its 202 unresolved pairs. This reaches
+an arm in 12 previously unfired pairs. The shared Deep-profile allowance stays
+at 200; the nine required witness actions have their own fail-closed gate.
+
+All nine phase-specific deferral/provider-start actions must generate checked
+successors. The controls demonstrate that removing the Running branch passes
+TLC's invariants but fails that reachability requirement, and omitting the
+conversation-start update fails the named invariant. The Meerkat group alone
+runs the controls with `--no-tests=fail`; its 45-minute budget reserves another
+100 local seconds for the witness and controls under the existing slow-runner
+projection and setup margin.
 
 The non-default `transition-exclusivity-checks` Cargo feature also checks
 generated Rust dispatch when debug assertions are enabled. It is forwarded by

@@ -1723,16 +1723,13 @@ A member whose profile holds the WorkGraph tools can also wait for a work
 item. `workgraph_wait` names the item and a deadline, and the member takes
 one turn when the item closes, or when the deadline passes while the item is
 still open. The waiter is the member that calls the tool, never an argument.
-When the deadline passes while a member of the item's mob holds the item,
-that member takes one turn too: a prompt that says a wait on the item it
-held then ended. It is woken whether its claim names it by its member owner
-key or, as a member that claims an item as itself writes it, by its name
-alone (`{"kind": "agent", "id": "<its name>"}`): the item is in the realm of
-the member's mob, and the gateway wakes the member of that mob the name
-names, through the mob's own lane, for the launch mob and for a mob the
-gateway serves beside it, if it can name the member within seven days after
-the deadline. On a gateway a plain name is resolved among the members of the
-mob that can hold work themselves. The member the claim names is woken, not
+At the deadline the item holder can also be owed a wake. On main after
+0.9.21, if the claim names the holder only by its agent name, an authoritative
+gateway can resolve it to one eligible member in the mob that owns the realm.
+It uses the delivery lane for the launch mob or a mob it serves beside it.
+It has up to seven days after the deadline to resolve a bare name. In 0.9.21
+that wake stayed owed. A candidate gateway runs no schedule host, so it
+neither delivers nor expires these wakes. The member the claim names is woken, not
 the member that made the call. A holder the gateway cannot wake takes no
 turn.
 Where it is named as a member (a name no member of that mob has, a member of

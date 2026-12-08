@@ -1868,6 +1868,93 @@ mod gating_identity_tests {
         assert_eq!(causes, vec!["timeout_fallback", "approval_decided"]);
     }
 
+    /// A request with a window longer than the default one waits for its own
+    /// deadline: it is still pending once the default window has passed and
+    /// one millisecond before its deadline, and at the deadline it ends as a
+    /// timeout, which approves nothing. The owner's clock is passed in, so
+    /// no time is waited for.
+    #[test]
+    fn a_request_with_a_long_window_is_pending_until_its_deadline() {
+        const WINDOW_MS: u64 = 30 * 60 * 1_000;
+
+        #[derive(Default)]
+        struct Notices(std::sync::Mutex<Vec<GatingResolutionNotice>>);
+        impl Notices {
+            fn delivered(&self) -> Vec<GatingResolutionNotice> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            }
+        }
+        impl GatingResolutionObserver for Notices {
+            fn on_gating_resolution(&self, notice: &GatingResolutionNotice) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(notice.clone());
+            }
+        }
+
+        let mut owner = owner();
+        let notices = Arc::new(Notices::default());
+        owner.register_gating_resolution_observer(notices.clone());
+        let mut request = r3();
+        request.approval_timeout_ms = Some(WINDOW_MS);
+        let pending_id = owner
+            .evaluate_gating_action(request)
+            .pending_id
+            .expect("pends");
+        let entry = owner
+            .gating_pending
+            .get(&pending_id)
+            .cloned()
+            .expect("the owner holds the request");
+        assert_eq!(entry.deadline_at_ms - entry.created_at_ms, WINDOW_MS);
+
+        for now_ms in [
+            entry.created_at_ms + GATING_APPROVAL_TIMEOUT_DEFAULT_MS + 1_000,
+            entry.deadline_at_ms - 1,
+        ] {
+            owner.refresh_gating_timeouts_at(now_ms);
+            owner.flush_gating_notices();
+            assert!(
+                owner.gating_pending.contains_key(&pending_id),
+                "the request is pending {} ms after it was made",
+                now_ms - entry.created_at_ms
+            );
+        }
+        assert!(
+            notices.delivered().is_empty(),
+            "nothing is settled before the deadline: {:?}",
+            notices.delivered()
+        );
+
+        owner.refresh_gating_timeouts_at(entry.deadline_at_ms);
+        owner.flush_gating_notices();
+        assert!(!owner.gating_pending.contains_key(&pending_id));
+        assert_eq!(
+            notices.delivered(),
+            vec![GatingResolutionNotice {
+                pending_id: pending_id.clone(),
+                action_id: entry.action_id.clone(),
+                approved: false,
+                next_pending_id: None,
+                cause: "timeout_fallback".to_string(),
+            }]
+        );
+        // An approval that arrives after the deadline finds no request.
+        assert_eq!(
+            owner.decide_gating_action(GatingDecideRequest {
+                pending_id: pending_id.clone(),
+                approver_id: "operator".to_string(),
+                decision: GatingDecision::Approve,
+                reason: None,
+            }),
+            Err(GatingDecideError::UnknownPendingId(pending_id))
+        );
+    }
+
     #[test]
     fn owner_without_an_epoch_cannot_mint() {
         let mut owner = owner();

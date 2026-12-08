@@ -236,6 +236,7 @@
       "rpc_gateway::identity_creation_launch_tests",
       "rpc_gateway::member_keyed_routing_config_tests",
       "rpc_gateway::native_host_cleanup_tests",
+      "rpc_gateway::steward_promotion_gate_tests",
       "rpc_gateway::tests",
       "run_members::tests",
       "runtime::console_ingress::identity_changes_flag_tests",

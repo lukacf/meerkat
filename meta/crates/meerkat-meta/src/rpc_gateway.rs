@@ -8578,6 +8578,115 @@ comms = true
         }
     }
 
+    /// `agent_memory.steward.promotion_gate` names who decides the steward's
+    /// promotion gates and how long one stays open. Each key may come alone
+    /// and an empty object is accepted; a value the gateway cannot honour is
+    /// refused at init, with the steward on or off, and never read as "no
+    /// approver" or clamped.
+    #[test]
+    fn gateway_steward_promotion_gate_parses_and_refuses_what_it_cannot_honour() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let parse = |steward: Value| {
+            parse_gateway_runtime_options(
+                &json!({
+                    "runtime_options": { "agent_memory": { "steward": steward } }
+                }),
+                Some(tmp.path()),
+            )
+            .map(|_| ())
+        };
+
+        for gate in [
+            json!({}),
+            json!({ "requested_approver": "archivist" }),
+            json!({ "approval_timeout_ms": 1_000 }),
+            json!({ "approval_timeout_ms": 604_800_000_u64 }),
+            json!({
+                "requested_approver": "role:memory-review",
+                "approval_timeout_ms": 1_800_000,
+            }),
+        ] {
+            for enabled in [false, true] {
+                parse(json!({ "enabled": enabled, "promotion_gate": gate.clone() }))
+                    .unwrap_or_else(|refusal| panic!("{gate}, enabled {enabled}: {refusal}"));
+            }
+        }
+
+        let gate = "runtime_options.agent_memory.steward.promotion_gate";
+        for (bad, refused_as) in [
+            (Value::Null, format!("{gate} must be an object")),
+            (json!("archivist"), format!("{gate} must be an object")),
+            (json!(["archivist"]), format!("{gate} must be an object")),
+            (
+                json!({ "approver": "archivist" }),
+                format!("unsupported {gate} fields: approver"),
+            ),
+            // The gate's recipient and channel are not named here.
+            (
+                json!({ "approval_recipient": "desk", "approval_channel": "mail" }),
+                format!("unsupported {gate} fields: approval_channel, approval_recipient"),
+            ),
+            (
+                json!({ "requested_approver": "" }),
+                format!("{gate}.requested_approver must be a non-empty string"),
+            ),
+            (
+                json!({ "requested_approver": " archivist" }),
+                format!("{gate}.requested_approver must be a non-empty string"),
+            ),
+            (
+                json!({ "requested_approver": 7 }),
+                format!("{gate}.requested_approver must be a non-empty string"),
+            ),
+            (
+                json!({ "requested_approver": null }),
+                format!("{gate}.requested_approver must be a non-empty string"),
+            ),
+            // The steward is the actor of its gates and approves none of them.
+            (
+                json!({ "requested_approver": "memory-steward:default" }),
+                format!("{gate}.requested_approver must not be the steward's own actor id"),
+            ),
+            (
+                json!({ "approval_timeout_ms": 999 }),
+                format!("{gate}.approval_timeout_ms must be an integer between 1000 and 604800000"),
+            ),
+            (
+                json!({ "approval_timeout_ms": 604_800_001_u64 }),
+                format!("{gate}.approval_timeout_ms must be an integer between 1000 and 604800000"),
+            ),
+            (
+                json!({ "approval_timeout_ms": 0 }),
+                format!("{gate}.approval_timeout_ms must be an integer between 1000 and 604800000"),
+            ),
+            (
+                json!({ "approval_timeout_ms": -60_000 }),
+                format!("{gate}.approval_timeout_ms must be an integer between 1000 and 604800000"),
+            ),
+            (
+                json!({ "approval_timeout_ms": 1_800_000.5 }),
+                format!("{gate}.approval_timeout_ms must be an integer between 1000 and 604800000"),
+            ),
+            (
+                json!({ "approval_timeout_ms": "30m" }),
+                format!("{gate}.approval_timeout_ms must be an integer between 1000 and 604800000"),
+            ),
+            (
+                json!({ "approval_timeout_ms": null }),
+                format!("{gate}.approval_timeout_ms must be an integer between 1000 and 604800000"),
+            ),
+        ] {
+            for enabled in [false, true] {
+                let refusal = parse(json!({ "enabled": enabled, "promotion_gate": bad.clone() }))
+                    .expect_err("a promotion gate the gateway cannot honour fails at init");
+                assert!(
+                    refusal.contains(&refused_as),
+                    "{bad}, enabled {enabled}: {refusal}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn gateway_steward_max_output_tokens_reaches_effective_memory_profile() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -32706,5 +32815,1419 @@ mod member_keyed_routing_config_tests {
                 .collect::<Vec<_>>(),
             [("plain", None), ("own", None), ("other", None)]
         );
+    }
+}
+
+/// The steward's promotion gates as a launch raises and settles them. Each
+/// row boots the gateway's stdio runtime composition over a state directory
+/// and wires, as the gateway's init does, the gateway's own gating bridge
+/// and the promotion resolver to a steward over the launch's memory store.
+/// A dream then asks the promotion of a note that waits for a review, and
+/// the row reads and decides the gate through the host's stdio door.
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod steward_promotion_gate_tests {
+    use std::sync::Mutex as StdMutex;
+
+    use meerkat_client::{LlmClient, LlmDoneOutcome, LlmError, LlmEvent, LlmRequest};
+
+    use super::*;
+    use crate::AgentMemoryProvider as _;
+    use crate::memory::capabilities::{StewardStore as _, TaintableStore as _};
+    use crate::memory::distiller::TranscriptSlice;
+    use crate::memory::records::{
+        ManifestTier, MemoryAuthor, MemoryKind, MemoryRecord, MemoryScope, NewMemoryRecord,
+        RecordStatus,
+    };
+    use crate::memory::steward::{DreamRun, MobContext};
+    use crate::memory::{
+        DistillerError, DreamOutcome, StewardClientHandle, StewardEngine, StewardError,
+        StewardProfile, TranscriptSource,
+    };
+    use crate::runtime::{
+        GatingDecideError, GatingDecideRequest, GatingDecider, GatingDecision, GatingStateSnapshot,
+    };
+
+    /// The realm of the launch's agent memory: the wire's default.
+    const REALM: &str = "default";
+    /// The agent whose notes wait for a review.
+    const AUTHOR: &str = "clerk";
+    /// The name the steward knows the launch's mob by.
+    const MOB: &str = "front-desk";
+    const TITLE: &str = "The archive desk closes at noon on Fridays";
+    const BODY: &str = "Requests handed in after noon on a Friday wait until Monday.";
+    /// Why the steward's model asks a promotion.
+    const RATIONALE: &str = "every agent of the mob hands requests to that desk";
+    /// Why the launch's store sets an agent's note aside: its `llm_writes`.
+    const SET_ASIDE_BECAUSE: &str = "llm_writes=quarantined policy";
+    /// The approver the rows configure, and another approver id.
+    const APPROVER: &str = "archivist";
+    const OTHER: &str = "registrar";
+    /// The host method that lists the promotions that wait.
+    const WAITING_PROMOTIONS: &str = "meta/agent_memory/pending_promotions";
+    /// The window the gating owner gives a request that names none.
+    const DEFAULT_WINDOW_MS: u64 = 60_000;
+    const HALF_AN_HOUR_MS: u64 = 30 * 60 * 1_000;
+
+    /// The steward's model. It answers every request with one object of
+    /// every shape a dream parses, whose verdicts ask the promotion of the
+    /// notes and the proposals the row named.
+    #[derive(Default)]
+    struct PromotingModel {
+        notes: StdMutex<Vec<String>>,
+        proposals: StdMutex<Vec<String>>,
+    }
+
+    impl PromotingModel {
+        /// From now on a dream asks the promotion of the note `record_id`.
+        fn promote(&self, record_id: &str) {
+            self.notes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(record_id.to_string());
+        }
+
+        /// From now on a dream asks the promotion of the proposal
+        /// `proposal_id`.
+        fn promote_proposal(&self, proposal_id: &str) {
+            self.proposals
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(proposal_id.to_string());
+        }
+
+        fn reply(&self) -> String {
+            let asked = |ids: &StdMutex<Vec<String>>, named_by: &str| {
+                ids.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+                    .map(|id| {
+                        json!({
+                            named_by: id,
+                            "verdict": "promote_pending_gate",
+                            "rationale": RATIONALE,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            };
+            json!({
+                "requests": [], "ops": [],
+                "proposal_verdicts": asked(&self.proposals, "proposal_id"),
+                "quarantine_verdicts": asked(&self.notes, "record_id"),
+                "open_loop_escalations": [], "contradictions": [], "working_set": []
+            })
+            .to_string()
+        }
+    }
+
+    #[async_trait]
+    impl LlmClient for PromotingModel {
+        fn project_replay_messages(
+            &self,
+            messages: &[meerkat_core::Message],
+        ) -> Result<Vec<meerkat_core::Message>, LlmError> {
+            Ok(messages.to_vec())
+        }
+
+        fn stream<'a>(&'a self, _request: &'a LlmRequest) -> meerkat_client::types::LlmStream<'a> {
+            Box::pin(futures::stream::iter(vec![
+                Ok(LlmEvent::TextDelta {
+                    delta: self.reply(),
+                    meta: None,
+                }),
+                Ok(LlmEvent::Done {
+                    outcome: LlmDoneOutcome::success(meerkat_core::StopReason::EndTurn),
+                }),
+            ]))
+        }
+
+        fn provider(&self) -> meerkat_core::Provider {
+            meerkat_core::Provider::OpenAI
+        }
+
+        async fn health_check(&self) -> Result<(), LlmError> {
+            Ok(())
+        }
+    }
+
+    /// The steward's model handle: one model, never resolved again.
+    struct OneModel(Arc<PromotingModel>);
+
+    #[async_trait]
+    impl StewardClientHandle for OneModel {
+        async fn client(&self) -> Result<Arc<dyn LlmClient>, StewardError> {
+            Ok(self.0.clone())
+        }
+        fn invalidate(&self) {}
+    }
+
+    struct NoTranscripts;
+
+    #[async_trait]
+    impl TranscriptSource for NoTranscripts {
+        async fn read(
+            &self,
+            _session_key: &str,
+            _from_index: u64,
+        ) -> Result<Option<TranscriptSlice>, DistillerError> {
+            Ok(None)
+        }
+    }
+
+    /// The launch's one mob, which a promotion that names no target goes to.
+    struct OneMob;
+
+    impl crate::MobPurposeSource for OneMob {
+        fn mob_contexts(&self) -> Vec<MobContext> {
+            vec![MobContext {
+                mob: MOB.to_string(),
+                purpose: None,
+                member_labels: Vec::new(),
+            }]
+        }
+    }
+
+    /// The gating bridge of a launch whose agent memory options are
+    /// `memory`, as the gateway's init builds it.
+    fn gating_bridge(
+        runtime: StewardLateRuntime,
+        _memory: &GatewayAgentMemoryOptions,
+    ) -> GatewayMemoryGatingBridge {
+        GatewayMemoryGatingBridge { runtime }
+    }
+
+    /// What the gateway's init does for its steward once its runtime
+    /// stands: from here on the steward hears of the end of each gate. The
+    /// number of promotions the start settled.
+    async fn serve_promotion_gates(
+        runtime: &Arc<UnifiedRuntime>,
+        steward: &Arc<StewardEngine>,
+    ) -> usize {
+        runtime
+            .register_gating_resolution_observer(Arc::new(crate::PromotionGateResolver::new(
+                Arc::clone(steward),
+                tokio::runtime::Handle::current(),
+            )))
+            .await;
+        0
+    }
+
+    /// What a launch keeps while its gateway is down: the state directory,
+    /// which holds the launch's memory store, and the metadata store the
+    /// gating owner's state is kept in.
+    struct State {
+        dir: tempfile::TempDir,
+        metadata: Arc<dyn PersistentMetadataStore>,
+    }
+
+    impl State {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().expect("a state directory");
+            let metadata: Arc<dyn PersistentMetadataStore> = Arc::new(
+                SqliteMetadataStore::open(dir.path().join("meta_metadata.sqlite3"))
+                    .expect("a metadata store"),
+            );
+            Self { dir, metadata }
+        }
+
+        /// The gating state the gateway that is down left stored.
+        async fn gating_state(&self) -> GatingStateSnapshot {
+            let stored = self
+                .metadata
+                .realm_document(crate::gating_persistence::GATING_STATE_DOCUMENT)
+                .await
+                .expect("the metadata store answers")
+                .expect("the gateway stored its gating state");
+            serde_json::from_str(&stored).expect("a gating state")
+        }
+
+        /// Replace the stored gating state; `None` removes it.
+        async fn store_gating_state(&self, state: Option<&GatingStateSnapshot>) {
+            let document =
+                state.map(|state| serde_json::to_string(state).expect("a gating state encodes"));
+            self.metadata
+                .set_realm_document(
+                    crate::gating_persistence::GATING_STATE_DOCUMENT,
+                    document.as_deref(),
+                )
+                .await
+                .expect("the metadata store takes the gating state");
+        }
+    }
+
+    /// Whether a launch wires its steward to the gating owner. A gateway
+    /// always does; a launch that does not stands for a gateway that ended
+    /// before its steward heard of the end of a gate.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Steward {
+        Listening,
+        NotListening,
+    }
+
+    /// A launch whose steward can ask a promotion and whose host can read
+    /// and decide it.
+    struct Launch {
+        runtime: Arc<UnifiedRuntime>,
+        identity_ctx: crate::rpc::IdentityFirstContext,
+        store: Arc<crate::SqliteAgentMemoryStore>,
+        steward: Arc<StewardEngine>,
+        model: Arc<PromotingModel>,
+        /// How many promotions this start settled.
+        settled_at_start: usize,
+        state: State,
+    }
+
+    /// The description the rows give a note titled `title`.
+    fn description_of(title: &str) -> String {
+        format!("what to know of: {title}")
+    }
+
+    fn note_of(title: &str, body: &str) -> NewMemoryRecord {
+        NewMemoryRecord {
+            kind: MemoryKind::Fact,
+            title: title.to_string(),
+            description: description_of(title),
+            body: body.to_string(),
+            tags: Vec::new(),
+            evidence: Vec::new(),
+            verification: None,
+        }
+    }
+
+    /// The id of a pending request the host read.
+    fn id_of(gate: &Value) -> String {
+        gate["pending_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the request's id: {gate}"))
+            .to_string()
+    }
+
+    /// How long a pending request the host read stays open.
+    fn window_of(gate: &Value) -> u64 {
+        let at = |key: &str| {
+            gate[key]
+                .as_u64()
+                .unwrap_or_else(|| panic!("{key}: {gate}"))
+        };
+        at("deadline_at_ms") - at("created_at_ms")
+    }
+
+    impl Launch {
+        /// A first launch that says nothing of its promotion gates.
+        async fn first() -> Self {
+            Self::start(State::new(), None, Steward::Listening).await
+        }
+
+        /// A first launch whose steward options name `gate` as their
+        /// `promotion_gate`.
+        async fn with_gate(gate: Value) -> Self {
+            Self::start(State::new(), Some(gate), Steward::Listening).await
+        }
+
+        /// Start a gateway over `state`: parse the launch's options as the
+        /// gateway's init does, boot its stdio runtime composition (which
+        /// restores the gating owner's stored state), open the launch's
+        /// memory store and wire its steward: the gating bridge bound to the
+        /// runtime, and the steward served the end of each gate. Agents' own
+        /// writes wait for a review in this launch.
+        async fn start(state: State, gate: Option<Value>, wired: Steward) -> Self {
+            let mut steward_options = json!({
+                "enabled": true, "min_signals": 1, "runs_per_day": 16,
+            });
+            if let Some(gate) = gate {
+                steward_options["promotion_gate"] = gate;
+            }
+            let options = parse_gateway_runtime_options(
+                &json!({
+                    "runtime_options": {
+                        "agent_memory": {
+                            "llm_writes": "quarantined",
+                            "steward": steward_options,
+                        }
+                    }
+                }),
+                Some(state.dir.path()),
+            )
+            .unwrap_or_else(|refusal| panic!("the launch takes its steward options: {refusal}"));
+            let memory = options.agent_memory.expect("the launch keeps agent memory");
+            assert_eq!(memory.config.realm, REALM);
+
+            let sessions = state.dir.path().join("sessions");
+            std::fs::create_dir_all(&sessions).expect("a sessions directory");
+            let service: Arc<dyn meerkat_mob::MobSessionService> =
+                Arc::new(meerkat::build_ephemeral_service(
+                    AgentFactory::new(&sessions),
+                    Config::default(),
+                    1,
+                ));
+            // Every boot its own mob id: the comms participant registry is
+            // the process's, and a restart in one process meets the first
+            // boot's entry. The steward knows the mob as `MOB` at every
+            // start.
+            let mob_id = format!("promotion-gate-{}", uuid::Uuid::new_v4().simple());
+            let definition = MobDefinition::from_toml(&format!(
+                "[mob]\nid = \"{mob_id}\"\n\n[profiles.worker]\nmodel = \"gpt-5.5\"\n\n\
+                 [profiles.worker.tools]\ncomms = true\n"
+            ))
+            .expect("a mob definition");
+            let spec = MobBootstrapSpec::new(definition, MobStorage::in_memory(), service)
+                .with_options(MobBootstrapOptions {
+                    allow_ephemeral_sessions: true,
+                    notify_orchestrator_on_resume: true,
+                    default_llm_client: Some(Arc::new(meerkat_client::TestClient::for_provider(
+                        meerkat_core::Provider::OpenAI,
+                    ))),
+                });
+            let plan = crate::gateway_composition::GatewayRuntimeBootstrapPlan::stdio_rpc(
+                spec,
+                MetaConfig {
+                    modules: Vec::new(),
+                    discovery: DiscoverySpec {
+                        namespace: mob_id,
+                        modules: Vec::new(),
+                    },
+                    pre_spawn: Vec::new(),
+                },
+                Vec::new(),
+                Duration::from_secs(10),
+                RuntimeOptions::default(),
+                Arc::clone(&state.metadata),
+            );
+            let runtime = crate::gateway_composition::GatewayComposition::prepare(
+                crate::gateway_composition::GatewayCompatibilityProfile::StdioRpc,
+                plan,
+            )
+            .bootstrap()
+            .await
+            .expect("the gateway's runtime composition")
+            .into_shared_runtime();
+
+            let store =
+                crate::SqliteAgentMemoryStore::open(memory.path.clone()).expect("a memory store");
+            store.set_llm_write_gate(Arc::new(crate::memory::taint::TaintLlmWriteGate::new(
+                None,
+                memory.config.llm_writes,
+            )));
+            let store = Arc::new(store);
+            let model = Arc::new(PromotingModel::default());
+            let late = StewardLateRuntime::default();
+            late.bind(Arc::clone(&runtime));
+            let steward = Arc::new(
+                StewardEngine::new(
+                    StewardProfile::embedded_default(),
+                    memory.steward.clone(),
+                    Arc::new(OneModel(Arc::clone(&model))),
+                    Arc::clone(&store) as Arc<dyn crate::StewardStore>,
+                    Arc::new(NoTranscripts),
+                    memory.config.realm.clone(),
+                )
+                .with_write_scopes(memory.steward_write_scopes)
+                .with_gating(Arc::new(gating_bridge(late, &memory)))
+                .with_mob_context(Arc::new(OneMob)),
+            );
+
+            // The identity plane the host's memory calls are served through.
+            let provider: Arc<dyn crate::AgentMemoryProvider> = store.clone();
+            let identities = crate::identity_first::IdentityRuntime::new(
+                crate::identity_first::IdentityRuntimeConfig {
+                    continuity_store: Arc::new(
+                        crate::identity_first::LocalContinuityStore::in_memory()
+                            .expect("a continuity store"),
+                    ),
+                    lease_provider: Arc::new(crate::identity_first::LocalLeaseProvider::new()),
+                    runtime_instance_id: "promotion-gates".to_string(),
+                    has_runtime_store: true,
+                    durability_policy: crate::identity_first::DurabilityPolicy::SyncWriteThrough,
+                    bridge: None,
+                    default_timeout: None,
+                },
+            );
+            identities
+                .set_agent_memory(Some(
+                    crate::identity_first::AgentMemoryRuntimeInjector::new(
+                        Arc::clone(&provider),
+                        memory.config.clone(),
+                    ),
+                ))
+                .await;
+            let identity_ctx = crate::rpc::IdentityFirstContext {
+                runtime: crate::identity_first::PublicIdentityRuntime::new(
+                    Arc::new(identities),
+                    runtime.mob_runtime().clone(),
+                ),
+                roster_provider: Arc::new(crate::identity_first::MutableRosterProvider::new(
+                    Vec::new(),
+                )),
+                topology_provider: None,
+                customizer: None,
+                agent_memory_provider: Some(provider),
+                mob_definition: None,
+                transcript_edit_service: None,
+                compaction_floors: None,
+            };
+
+            let settled_at_start = match wired {
+                Steward::Listening => serve_promotion_gates(&runtime, &steward).await,
+                Steward::NotListening => 0,
+            };
+            Self {
+                runtime,
+                identity_ctx,
+                store,
+                steward,
+                model,
+                settled_at_start,
+                state,
+            }
+        }
+
+        /// Stop the gateway. What it keeps while it is down.
+        async fn shut_down(self) -> State {
+            let _ = self.runtime.shutdown().await;
+            self.state
+        }
+
+        /// Stop the gateway and start it again over what it kept, with no
+        /// promotion gate options.
+        async fn restart(self) -> Self {
+            let state = self.shut_down().await;
+            Self::start(state, None, Steward::Listening).await
+        }
+
+        /// A note of [`AUTHOR`]'s that waits for a review: its id.
+        async fn set_aside(&self, title: &str, body: &str) -> String {
+            let receipt = self
+                .store
+                .remember_authored(
+                    &MemoryScope::Identity {
+                        realm: REALM.to_string(),
+                        identity: AUTHOR.to_string(),
+                    },
+                    note_of(title, body),
+                    MemoryAuthor::Agent {
+                        identity: AUTHOR.to_string(),
+                    },
+                )
+                .await
+                .expect("the agent's note");
+            assert_eq!(
+                receipt.status,
+                RecordStatus::Quarantined {
+                    reason: SET_ASIDE_BECAUSE.to_string()
+                },
+                "the note waits for a review"
+            );
+            receipt.memory_id
+        }
+
+        /// One dream of the steward.
+        async fn dream(&self) -> DreamRun {
+            self.steward.note_session_completed();
+            match self.steward.dream_now().await {
+                DreamOutcome::Completed(run) => run,
+                skipped => panic!("the dream runs: {skipped:?}"),
+            }
+        }
+
+        /// Set a note aside and let a dream ask its promotion: the note's
+        /// id, and the gate the promotion waits on as the host reads it.
+        async fn raise(&self, title: &str, body: &str) -> (String, Value) {
+            let note = self.set_aside(title, body).await;
+            self.model.promote(&note);
+            let run = self.dream().await;
+            assert_eq!(run.verdicts.quarantine_gated, 1, "{:?}", run.skips);
+            let gate = self.gate_of(&note).await;
+            (note, gate)
+        }
+
+        /// The pending request whose action names the source `source_id`.
+        async fn gate_of(&self, source_id: &str) -> Value {
+            let pending = self.pending().await;
+            pending
+                .iter()
+                .find(|gate| {
+                    gate["action"]
+                        .as_str()
+                        .is_some_and(|action| action.contains(source_id))
+                })
+                .unwrap_or_else(|| panic!("a gate waits for {source_id}: {pending:?}"))
+                .clone()
+        }
+
+        /// A call on the host's stdio door: its answer.
+        async fn stdio(&self, method: &str, params: Value) -> Value {
+            let request = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+            let answer = crate::rpc::handle_unified_rpc_json(
+                &self.runtime,
+                &request.to_string(),
+                Duration::from_secs(10),
+                None,
+                Some(&self.identity_ctx),
+            )
+            .await;
+            serde_json::from_str(&answer).expect("a JSON-RPC answer")
+        }
+
+        /// The pending approvals the host reads (`meta/gating/pending`).
+        async fn pending(&self) -> Vec<Value> {
+            let answer = self.stdio("meta/gating/pending", json!({})).await;
+            answer["result"]["pending"]
+                .as_array()
+                .unwrap_or_else(|| panic!("the pending approvals: {answer}"))
+                .clone()
+        }
+
+        /// The promotions that wait, as the host reads them
+        /// ([`WAITING_PROMOTIONS`]).
+        async fn waiting_promotions(&self) -> Vec<Value> {
+            let answer = self.stdio(WAITING_PROMOTIONS, json!({})).await;
+            answer["result"]["promotions"]
+                .as_array()
+                .unwrap_or_else(|| panic!("the promotions that wait: {answer}"))
+                .clone()
+        }
+
+        /// A decision of `pending_id` the host makes as `approver_id`
+        /// (`meta/gating/decide`): its answer.
+        async fn decide(&self, pending_id: &str, approver_id: &str, decision: &str) -> Value {
+            self.stdio(
+                "meta/gating/decide",
+                json!({
+                    "pending_id": pending_id,
+                    "approver_id": approver_id,
+                    "decision": decision,
+                }),
+            )
+            .await
+        }
+
+        /// How the steward's store holds the promotion that waits on the
+        /// gate `pending_id`: `pending`, `committed`, `denied` or `expired`,
+        /// and `absent` when no promotion waits or waited on it.
+        fn promotion(&self, pending_id: &str) -> String {
+            let found = rusqlite::Connection::open(self.store.path_for_realm(REALM))
+                .expect("the realm's memory database")
+                .query_row(
+                    "SELECT status FROM pending_promotions WHERE pending_id = ?1",
+                    rusqlite::params![pending_id],
+                    |row| row.get(0),
+                );
+            match found {
+                Ok(status) => status,
+                Err(rusqlite::Error::QueryReturnedNoRows) => "absent".to_string(),
+                Err(error) => panic!("the promotion of {pending_id}: {error}"),
+            }
+        }
+
+        /// The id of the gate the promotion of the source `source_id` waits
+        /// on, as the steward's store holds it.
+        async fn waiting_on(&self, source_id: &str) -> String {
+            let waiting = self
+                .store
+                .pending_promotions(REALM)
+                .await
+                .expect("the promotions that wait");
+            waiting
+                .iter()
+                .find(|promotion| promotion.record_id == source_id)
+                .unwrap_or_else(|| panic!("a promotion of {source_id} waits: {waiting:?}"))
+                .pending_id
+                .clone()
+        }
+
+        /// The row of kind `event_type` the gating audit holds for the
+        /// request `pending_id`.
+        async fn audit_row(&self, event_type: &str, pending_id: &str) -> Value {
+            let answer = self
+                .stdio("meta/gating/audit", json!({ "limit": 500 }))
+                .await;
+            answer["result"]["entries"]
+                .as_array()
+                .unwrap_or_else(|| panic!("the gating audit: {answer}"))
+                .iter()
+                .find(|row| {
+                    row["event_type"] == json!(event_type) && row["pending_id"] == json!(pending_id)
+                })
+                .unwrap_or_else(|| panic!("a {event_type} row of {pending_id}: {answer}"))
+                .clone()
+        }
+
+        /// Wait until the steward has settled the promotion of `pending_id`
+        /// as `status`: the gating owner tells the steward of a gate's end,
+        /// and the steward settles it in a task of its own.
+        async fn settled(&self, pending_id: &str, status: &str) {
+            crate::test_wait::poll_until(
+                &format!("the steward settles the promotion of {pending_id} as {status}"),
+                crate::test_wait::STRUCTURAL_BACKSTOP,
+                async || self.promotion(pending_id) == status,
+            )
+            .await;
+        }
+
+        /// The titles of the mob's shared memory.
+        async fn shared_titles(&self) -> Vec<String> {
+            self.store
+                .manifest(
+                    &[MemoryScope::Mob {
+                        realm: REALM.to_string(),
+                        mob: MOB.to_string(),
+                    }],
+                    ManifestTier::Full,
+                )
+                .await
+                .expect("the mob's shared memory")
+                .into_iter()
+                .map(|meta| meta.title)
+                .collect()
+        }
+
+        /// The record `id`, whatever its status.
+        async fn record(&self, id: &str) -> MemoryRecord {
+            self.store
+                .records_by_ids(REALM, &[id.to_string()])
+                .await
+                .expect("the record")
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| panic!("the store holds {id}"))
+        }
+
+        /// Nothing of the promotion that waits on `pending_id` was applied:
+        /// it still waits, the mob's shared memory holds nothing and the
+        /// note `note` still waits for its review.
+        async fn nothing_applied(&self, pending_id: &str, note: &str) {
+            assert_eq!(self.promotion(pending_id), "pending");
+            assert!(self.shared_titles().await.is_empty());
+            assert!(matches!(
+                self.record(note).await.status,
+                RecordStatus::Quarantined { .. }
+            ));
+        }
+    }
+
+    /// A launch that says nothing of its promotion gates raises one as every
+    /// release before did: the gate names no approver and no recipient and
+    /// stays open for the gating default, the host reads it among its
+    /// pending approvals, the steward cannot approve its own promotion, and
+    /// an approval the host makes under any other id commits the promotion.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_launch_without_promotion_gate_options_raises_the_gate_as_before() {
+        let launch = Launch::first().await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        assert_eq!(launch.pending().await, vec![gate.clone()], "one gate waits");
+        let steward = format!("memory-steward:{REALM}");
+        assert_eq!(gate["actor_id"], json!(steward), "{gate}");
+        assert_eq!(gate["risk_tier"], json!("r3"), "{gate}");
+        for unnamed in [
+            "requested_approver",
+            "approval_recipient",
+            "approval_channel",
+        ] {
+            assert_eq!(gate[unnamed], Value::Null, "{unnamed}: {gate}");
+        }
+        assert_eq!(window_of(&gate), DEFAULT_WINDOW_MS, "{gate}");
+        let action = gate["action"].as_str().expect("action");
+        assert!(
+            action.starts_with("memory.quarantine_promote: ")
+                && action.contains(TITLE)
+                && action.contains(MOB)
+                && action.contains(&note),
+            "the gate names the note, its target and its source: {action}"
+        );
+        let pending_id = id_of(&gate);
+        launch.nothing_applied(&pending_id, &note).await;
+
+        // The steward is the actor of its gate: it approves none of its own.
+        let own = launch.decide(&pending_id, &steward, "approve").await;
+        assert_eq!(own["error"]["code"], json!(-32602), "{own}");
+        assert_eq!(launch.pending().await, vec![gate], "the gate still waits");
+        launch.nothing_applied(&pending_id, &note).await;
+
+        // Any other id the host names decides a gate that names no approver.
+        let decided = launch.decide(&pending_id, OTHER, "approve").await;
+        assert!(decided["error"].is_null(), "{decided}");
+        assert_eq!(decided["result"]["outcome"], json!("allowed"), "{decided}");
+        launch.settled(&pending_id, "committed").await;
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+        assert_eq!(launch.record(&note).await.status, RecordStatus::Tombstoned);
+        assert!(launch.pending().await.is_empty());
+        let _ = launch.shut_down().await;
+    }
+
+    /// A launch that configures its promotion gates raises them with what
+    /// it configured: the approver the gate names and the window it stays
+    /// open for, each alone or both, and the gating default for the one it
+    /// leaves out. The launch names no recipient and no channel, and the
+    /// host's read of the promotions that wait names the same approver and
+    /// deadline.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_promotion_gate_names_the_configured_approver_and_window() {
+        for (options, approver, window_ms) in [
+            (
+                json!({ "requested_approver": APPROVER, "approval_timeout_ms": HALF_AN_HOUR_MS }),
+                json!(APPROVER),
+                HALF_AN_HOUR_MS,
+            ),
+            (
+                json!({ "requested_approver": APPROVER }),
+                json!(APPROVER),
+                DEFAULT_WINDOW_MS,
+            ),
+            (
+                json!({ "approval_timeout_ms": HALF_AN_HOUR_MS }),
+                Value::Null,
+                HALF_AN_HOUR_MS,
+            ),
+            (json!({}), Value::Null, DEFAULT_WINDOW_MS),
+        ] {
+            let launch = Launch::with_gate(options.clone()).await;
+            let (_, gate) = launch.raise(TITLE, BODY).await;
+            assert_eq!(gate["requested_approver"], approver, "{options}: {gate}");
+            assert_eq!(window_of(&gate), window_ms, "{options}: {gate}");
+            for unnamed in ["approval_recipient", "approval_channel"] {
+                assert_eq!(gate[unnamed], Value::Null, "{options}, {unnamed}: {gate}");
+            }
+            let waiting = launch.waiting_promotions().await;
+            assert_eq!(waiting.len(), 1, "{options}: {waiting:?}");
+            assert_eq!(
+                waiting[0]["gate"],
+                json!({
+                    "requested_approver": approver,
+                    "deadline_at_ms": gate["deadline_at_ms"],
+                }),
+                "{options}"
+            );
+            let _ = launch.shut_down().await;
+        }
+    }
+
+    /// The approver a promotion gate names is the only one whose decision
+    /// it takes. A decision the host makes as another approver id, and a
+    /// decision of an authenticated person who neither is that approver nor
+    /// holds its id, are refused as an approver mismatch, whatever the
+    /// decision, and leave the gate, the promotion and the note as they
+    /// were. A decision made as the named approver commits the promotion,
+    /// on the host's door and for a person who holds the approver's id.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_the_named_approver_decides_a_promotion_gate() {
+        let launch = Launch::with_gate(json!({
+            "requested_approver": APPROVER,
+            "approval_timeout_ms": HALF_AN_HOUR_MS,
+        }))
+        .await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+
+        for decision in ["approve", "reject", "escalate"] {
+            let refused = launch.decide(&pending_id, OTHER, decision).await;
+            assert_eq!(
+                refused["error"]["code"],
+                json!(-32602),
+                "{decision}: {refused}"
+            );
+            assert_eq!(
+                refused["error"]["data"],
+                json!({ "kind": "approver_mismatch" }),
+                "{decision}: {refused}"
+            );
+        }
+        // A person's decision takes its approver from who the person is and
+        // what the person holds, never from the request: this one names the
+        // gate's approver in its request and is refused all the same.
+        let owner = launch.runtime.module_runtime_handle();
+        let person = |principal: &str, holds: &[&str]| GatingDecider {
+            principal: principal.to_string(),
+            held_approver_ids: holds.iter().map(ToString::to_string).collect(),
+        };
+        let as_the_approver = |pending_id: &str| GatingDecideRequest {
+            pending_id: pending_id.to_string(),
+            approver_id: APPROVER.to_string(),
+            decision: GatingDecision::Approve,
+            reason: None,
+        };
+        assert_eq!(
+            owner.lock().await.decide_gating_action_for(
+                as_the_approver(&pending_id),
+                &person("person-two", &["role:billing"]),
+            ),
+            Err(GatingDecideError::ApproverMismatch {
+                expected: APPROVER.to_string(),
+                provided: "person-two".to_string(),
+            })
+        );
+        assert_eq!(
+            launch.pending().await,
+            vec![gate],
+            "the gate waits as it did"
+        );
+        launch.nothing_applied(&pending_id, &note).await;
+
+        let decided = launch.decide(&pending_id, APPROVER, "approve").await;
+        assert!(decided["error"].is_null(), "{decided}");
+        launch.settled(&pending_id, "committed").await;
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+        assert_eq!(launch.record(&note).await.status, RecordStatus::Tombstoned);
+
+        // A person who holds the approver's id decides as that approver.
+        let second_title = "Parcels are signed for at the side door";
+        let (second, gate) = launch
+            .raise(second_title, "The front door takes no deliveries.")
+            .await;
+        let pending_id = id_of(&gate);
+        let decided = owner
+            .lock()
+            .await
+            .decide_gating_action_for(
+                as_the_approver(&pending_id),
+                &person("person-one", &[APPROVER]),
+            )
+            .expect("a holder of the approver's id decides");
+        assert_eq!(decided.approver_id, APPROVER);
+        launch.settled(&pending_id, "committed").await;
+        assert_eq!(
+            launch.shared_titles().await.len(),
+            2,
+            "both promotions are in the mob's shared memory"
+        );
+        assert_eq!(
+            launch.record(&second).await.status,
+            RecordStatus::Tombstoned
+        );
+        let _ = launch.shut_down().await;
+    }
+
+    /// A gate nobody decides within its configured window ends as a
+    /// timeout, and a timeout approves nothing: the promotion is expired,
+    /// nothing reaches the mob's shared memory and the note keeps waiting
+    /// for its review. An approval that arrives after the deadline finds no
+    /// gate, also from the approver the gate named. A later dream may ask
+    /// the note's promotion again, under a new gate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unanswered_promotion_gate_expires_and_commits_nothing() {
+        // The shortest window a launch may configure.
+        let window_ms = 1_000;
+        let launch = Launch::with_gate(json!({
+            "requested_approver": APPROVER,
+            "approval_timeout_ms": window_ms,
+        }))
+        .await;
+        let note = launch.set_aside(TITLE, BODY).await;
+        launch.model.promote(&note);
+        let run = launch.dream().await;
+        assert_eq!(run.verdicts.quarantine_gated, 1, "{:?}", run.skips);
+        // The gate may be over before it could be read: the steward's store
+        // names it, and the gating audit tells how long it was open for.
+        let pending_id = launch.waiting_on(&note).await;
+        let raised = launch.audit_row("pending_created", &pending_id).await;
+        assert_eq!(
+            raised["detail"]["requested_approver"],
+            json!(APPROVER),
+            "{raised}"
+        );
+        let open_for = raised["detail"]["deadline_at_ms"]
+            .as_u64()
+            .zip(raised["timestamp_ms"].as_u64())
+            .map(|(deadline, raised_at)| deadline.saturating_sub(raised_at))
+            .unwrap_or_else(|| panic!("the gate's deadline and the time it was raised: {raised}"));
+        assert!(
+            open_for <= window_ms && open_for > window_ms / 2,
+            "the gate is open for the configured window, not the default: {open_for} ms"
+        );
+
+        // The window has to pass: no clock is moved here.
+        tokio::time::sleep(Duration::from_millis(window_ms + 200)).await;
+        // The gating owner applies a deadline when it is next asked.
+        assert!(launch.pending().await.is_empty(), "the gate ended");
+        launch.settled(&pending_id, "expired").await;
+        let ended = launch.audit_row("timeout_fallback", &pending_id).await;
+        assert_eq!(ended["outcome"], json!("safe_draft"), "{ended}");
+        assert!(launch.shared_titles().await.is_empty());
+        assert!(matches!(
+            launch.record(&note).await.status,
+            RecordStatus::Quarantined { .. }
+        ));
+
+        let late = launch.decide(&pending_id, APPROVER, "approve").await;
+        assert_eq!(late["error"]["code"], json!(-32602), "{late}");
+        assert!(
+            late["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("was not found")),
+            "{late}"
+        );
+        assert_eq!(launch.promotion(&pending_id), "expired");
+        assert!(launch.shared_titles().await.is_empty());
+
+        let run = launch.dream().await;
+        assert_eq!(run.verdicts.quarantine_gated, 1, "{:?}", run.skips);
+        assert_ne!(launch.waiting_on(&note).await, pending_id, "a new gate");
+        let _ = launch.shut_down().await;
+    }
+
+    /// On the host's stdio door, a decision made as another approver than
+    /// the one the request names is refused with its kind in the error's
+    /// data, under the code and the sentence it always had. The request is
+    /// left as it was, and the other refusals of a decision carry no data,
+    /// as before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_decision_made_as_another_approver_is_refused_with_its_kind_on_the_host_door() {
+        let launch = Launch::first().await;
+        let raised = launch
+            .stdio(
+                "meta/gating/evaluate",
+                json!({
+                    "action": "publish the weekly digest",
+                    "actor_id": "digest-writer",
+                    "risk_tier": "r3",
+                    "requested_approver": APPROVER,
+                }),
+            )
+            .await;
+        let pending_id = id_of(&raised["result"]);
+        let before = launch.pending().await;
+
+        let refused = launch.decide(&pending_id, OTHER, "approve").await;
+        assert_eq!(refused["error"]["code"], json!(-32602), "{refused}");
+        assert_eq!(
+            refused["error"]["message"],
+            json!(format!(
+                "Invalid params: approver_id '{OTHER}' does not match requested_approver \
+                 '{APPROVER}'"
+            )),
+            "{refused}"
+        );
+        assert_eq!(
+            refused["error"]["data"],
+            json!({ "kind": "approver_mismatch" }),
+            "{refused}"
+        );
+        assert_eq!(
+            launch.pending().await,
+            before,
+            "the request waits as it did"
+        );
+
+        for (approver, why) in [
+            (
+                "digest-writer",
+                "the actor approves none of its own requests",
+            ),
+            ("", "a decision names its approver"),
+        ] {
+            let refused = launch.decide(&pending_id, approver, "approve").await;
+            assert_eq!(refused["error"]["code"], json!(-32602), "{why}: {refused}");
+            assert_eq!(refused["error"]["data"], Value::Null, "{why}: {refused}");
+        }
+        let unknown = launch
+            .decide("gate-pending-none", APPROVER, "approve")
+            .await;
+        assert_eq!(unknown["error"]["code"], json!(-32602), "{unknown}");
+        assert_eq!(unknown["error"]["data"], Value::Null, "{unknown}");
+
+        let decided = launch.decide(&pending_id, APPROVER, "approve").await;
+        assert!(decided["error"].is_null(), "{decided}");
+        let _ = launch.shut_down().await;
+    }
+
+    /// A gate whose deadline passed while the gateway was down ends when
+    /// the gateway starts, before its steward listens. The start settles
+    /// the promotion that waited on it as a timeout settles one: expired,
+    /// nothing committed, the note still waiting for its review, so a later
+    /// dream may ask its promotion again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_gate_that_timed_out_while_the_gateway_was_down_is_expired_at_the_next_start() {
+        let launch = Launch::first().await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        let state = launch.shut_down().await;
+        // The gateway stays down past the gate's deadline: the deadline of
+        // the stored request is behind the clock at the next start.
+        let mut stored = state.gating_state().await;
+        let request = stored
+            .pending
+            .iter_mut()
+            .find(|entry| entry.pending_id == pending_id)
+            .expect("the stored gating state holds the gate");
+        request.deadline_at_ms = request.created_at_ms;
+        state.store_gating_state(Some(&stored)).await;
+
+        let launch = Launch::start(state, None, Steward::Listening).await;
+        assert_eq!(
+            launch.promotion(&pending_id),
+            "expired",
+            "the start settles the promotion whose gate ended unheard"
+        );
+        assert_eq!(launch.settled_at_start, 1);
+        // The gate ended as a timeout, which the gating audit kept.
+        launch.audit_row("timeout_fallback", &pending_id).await;
+        assert!(launch.pending().await.is_empty());
+        assert!(
+            launch.shared_titles().await.is_empty(),
+            "a timeout approves nothing"
+        );
+        assert!(matches!(
+            launch.record(&note).await.status,
+            RecordStatus::Quarantined { .. }
+        ));
+
+        launch.model.promote(&note);
+        let run = launch.dream().await;
+        assert_eq!(run.verdicts.quarantine_gated, 1, "{:?}", run.skips);
+        assert_ne!(
+            id_of(&launch.gate_of(&note).await),
+            pending_id,
+            "a new gate"
+        );
+        let _ = launch.shut_down().await;
+    }
+
+    /// A promotion whose gate the gating owner no longer holds, and of whose
+    /// end it keeps no row, can never be decided. The start settles it
+    /// expired, and a later dream may ask the note's promotion again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_promotion_whose_gate_left_no_trace_is_expired_at_the_next_start() {
+        let launch = Launch::first().await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        let state = launch.shut_down().await;
+        // The gating owner comes back holding neither the request nor a row
+        // of its end.
+        state.store_gating_state(None).await;
+
+        let launch = Launch::start(state, None, Steward::Listening).await;
+        assert_eq!(
+            launch.promotion(&pending_id),
+            "expired",
+            "the start settles the promotion whose gate is gone"
+        );
+        assert_eq!(launch.settled_at_start, 1);
+        assert!(launch.shared_titles().await.is_empty());
+        assert!(matches!(
+            launch.record(&note).await.status,
+            RecordStatus::Quarantined { .. }
+        ));
+
+        launch.model.promote(&note);
+        let run = launch.dream().await;
+        assert_eq!(run.verdicts.quarantine_gated, 1, "{:?}", run.skips);
+        assert_ne!(
+            id_of(&launch.gate_of(&note).await),
+            pending_id,
+            "a new gate"
+        );
+        let _ = launch.shut_down().await;
+    }
+
+    /// The settlement of a start is made once. A second start finds nothing
+    /// to settle: the promotion the first one expired stays expired, and a
+    /// promotion whose gate still waits is left waiting and is decided as
+    /// before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_second_start_settles_nothing() {
+        let launch = Launch::first().await;
+        let (_, gate) = launch.raise(TITLE, BODY).await;
+        let ended = id_of(&gate);
+        let state = launch.shut_down().await;
+        let mut stored = state.gating_state().await;
+        for request in &mut stored.pending {
+            request.deadline_at_ms = request.created_at_ms;
+        }
+        state.store_gating_state(Some(&stored)).await;
+
+        let launch = Launch::start(state, None, Steward::Listening).await;
+        assert_eq!(launch.promotion(&ended), "expired");
+        assert_eq!(launch.settled_at_start, 1);
+        let second_title = "Parcels are signed for at the side door";
+        let (second, gate) = launch
+            .raise(second_title, "The front door takes no deliveries.")
+            .await;
+        let waiting = id_of(&gate);
+
+        let launch = launch.restart().await;
+        assert_eq!(
+            launch.settled_at_start, 0,
+            "the second start settles nothing"
+        );
+        assert_eq!(launch.promotion(&ended), "expired");
+        assert_eq!(
+            launch.pending().await,
+            vec![gate],
+            "the gate that waits is restored"
+        );
+        launch.nothing_applied(&waiting, &second).await;
+
+        let decided = launch.decide(&waiting, OTHER, "approve").await;
+        assert!(decided["error"].is_null(), "{decided}");
+        launch.settled(&waiting, "committed").await;
+        assert_eq!(launch.shared_titles().await, vec![second_title.to_string()]);
+        let _ = launch.shut_down().await;
+    }
+
+    /// An approval that the gating owner recorded and that the steward
+    /// never applied (the gateway ended in between) is not guessed at when
+    /// the gateway starts: nothing is committed and nothing is discarded,
+    /// and the promotion keeps waiting for its own expiry.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_approval_recorded_and_never_applied_is_left_as_it_is_at_the_next_start() {
+        let launch = Launch::start(State::new(), None, Steward::NotListening).await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        let decided = launch.decide(&pending_id, OTHER, "approve").await;
+        assert!(decided["error"].is_null(), "{decided}");
+        launch.nothing_applied(&pending_id, &note).await;
+
+        let launch = launch.restart().await;
+        assert_eq!(launch.settled_at_start, 0);
+        assert!(launch.pending().await.is_empty(), "the gate was decided");
+        launch.nothing_applied(&pending_id, &note).await;
+        let _ = launch.shut_down().await;
+    }
+
+    /// An escalation the steward never heard of moved the gate to a
+    /// successor. The start follows it as a steward that listens does: the
+    /// promotion waits on the successor from then on, and the successor's
+    /// approver commits it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_escalation_the_steward_did_not_hear_is_followed_at_the_next_start() {
+        let launch = Launch::start(State::new(), None, Steward::NotListening).await;
+        launch
+            .runtime
+            .set_gating_escalation_routes(crate::runtime::GatingEscalationRoutes {
+                default: Some(APPROVER.to_string()),
+                ..Default::default()
+            })
+            .await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        let escalated = launch.decide(&pending_id, OTHER, "escalate").await;
+        let successor = escalated["result"]["next_pending_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the escalation names its successor: {escalated}"))
+            .to_string();
+        launch.nothing_applied(&pending_id, &note).await;
+
+        let launch = launch.restart().await;
+        assert_eq!(
+            launch.promotion(&successor),
+            "pending",
+            "the promotion waits on the successor"
+        );
+        assert_eq!(
+            launch.settled_at_start, 0,
+            "following a gate settles nothing"
+        );
+        let decided = launch.decide(&successor, APPROVER, "approve").await;
+        assert!(decided["error"].is_null(), "{decided}");
+        launch.settled(&successor, "committed").await;
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+        assert_eq!(launch.record(&note).await.status, RecordStatus::Tombstoned);
+        let _ = launch.shut_down().await;
+    }
+
+    /// The host reads the promotions that wait with what it takes to judge
+    /// each: the gate's id, approver and deadline, where the promotion
+    /// would be published, the steward's rationale, and the source whole:
+    /// a note with its scope, its owner, its text and why it was set aside,
+    /// or the proposal an agent filed. The gateway advertises the read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_host_reads_the_promotions_that_wait_with_their_notes() {
+        let launch = Launch::first().await;
+        let advertised = launch.stdio("meta/capabilities", json!({})).await;
+        assert!(
+            advertised["result"]["methods"]
+                .as_array()
+                .is_some_and(|methods| methods.contains(&json!(WAITING_PROMOTIONS))),
+            "the gateway advertises the read: {advertised}"
+        );
+        assert!(launch.waiting_promotions().await.is_empty());
+
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let proposed_title = "Parcels are signed for at the side door";
+        let proposed_body = "The front door takes no deliveries.";
+        let proposal = launch
+            .store
+            .propose(
+                &MemoryScope::Mob {
+                    realm: REALM.to_string(),
+                    mob: MOB.to_string(),
+                },
+                note_of(proposed_title, proposed_body),
+                MemoryAuthor::Agent {
+                    identity: AUTHOR.to_string(),
+                },
+            )
+            .await
+            .expect("the agent's proposal");
+        let taint = launch
+            .store
+            .pending_proposals(REALM, 8)
+            .await
+            .expect("the proposals")
+            .into_iter()
+            .find(|pending| pending.proposal_id == proposal)
+            .expect("the proposal is filed")
+            .taint;
+        launch.model.promote_proposal(&proposal);
+        let run = launch.dream().await;
+        assert_eq!(run.verdicts.proposals_gated, 1, "{:?}", run.skips);
+        let proposal_gate = launch.gate_of(&proposal).await;
+
+        let answer = launch.stdio(WAITING_PROMOTIONS, json!({})).await;
+        assert_eq!(answer["result"]["realm"], json!(REALM), "{answer}");
+        let waiting = launch.waiting_promotions().await;
+        assert_eq!(waiting.len(), 2, "{waiting:?}");
+        assert_eq!(
+            waiting[0],
+            json!({
+                "pending_id": gate["pending_id"],
+                "record_id": note,
+                "scope_kind": "mob",
+                "scope_key": MOB,
+                "rationale": RATIONALE,
+                "created_at_ms": waiting[0]["created_at_ms"],
+                "gate": {
+                    "requested_approver": null,
+                    "deadline_at_ms": gate["deadline_at_ms"],
+                },
+                "source": {
+                    "form": "record",
+                    "scope_kind": "identity",
+                    "scope_key": AUTHOR,
+                    "owner": AUTHOR,
+                    "kind": "fact",
+                    "title": TITLE,
+                    "description": description_of(TITLE),
+                    "body": BODY,
+                    "quarantine_reason": SET_ASIDE_BECAUSE,
+                },
+            })
+        );
+        assert!(
+            waiting[0]["created_at_ms"]
+                .as_u64()
+                .is_some_and(|at| at > 0)
+        );
+        assert_eq!(
+            waiting[1],
+            json!({
+                "pending_id": proposal_gate["pending_id"],
+                "record_id": proposal,
+                "scope_kind": "mob",
+                "scope_key": MOB,
+                "rationale": RATIONALE,
+                "created_at_ms": waiting[1]["created_at_ms"],
+                "gate": {
+                    "requested_approver": null,
+                    "deadline_at_ms": proposal_gate["deadline_at_ms"],
+                },
+                "source": {
+                    "form": "proposal",
+                    "scope_kind": "mob",
+                    "scope_key": MOB,
+                    "owner": AUTHOR,
+                    "kind": "fact",
+                    "title": proposed_title,
+                    "description": description_of(proposed_title),
+                    "body": proposed_body,
+                    "quarantine_reason": taint,
+                },
+            })
+        );
+
+        // A realm that holds no promotion lists none, and params that are
+        // no object are refused.
+        let elsewhere = launch
+            .stdio(WAITING_PROMOTIONS, json!({ "realm": "another-realm" }))
+            .await;
+        assert_eq!(elsewhere["result"]["promotions"], json!([]), "{elsewhere}");
+        let refused = launch.stdio(WAITING_PROMOTIONS, json!("default")).await;
+        assert_eq!(refused["error"]["code"], json!(-32602), "{refused}");
+        let _ = launch.shut_down().await;
+    }
+
+    /// The read lists a promotion only while it waits: one that was
+    /// approved, one that was rejected and one whose gate ended undecided
+    /// each leave it, and it is empty once all three are settled.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_read_lists_no_promotion_that_was_decided_or_expired() {
+        let launch = Launch::first().await;
+        let mut notes = Vec::new();
+        for (title, body) in [
+            (TITLE, BODY),
+            (
+                "Parcels are signed for at the side door",
+                "The front door takes no deliveries.",
+            ),
+            (
+                "The copier on the second floor takes no card",
+                "Ask the front desk for a code before copying.",
+            ),
+        ] {
+            let note = launch.set_aside(title, body).await;
+            launch.model.promote(&note);
+            notes.push(note);
+        }
+        let run = launch.dream().await;
+        assert_eq!(run.verdicts.quarantine_gated, 3, "{:?}", run.skips);
+        let mut pending_ids = Vec::new();
+        for note in &notes {
+            pending_ids.push(id_of(&launch.gate_of(note).await));
+        }
+        // One dream raised the three: the store's order among them is not
+        // told, so each list is compared sorted.
+        let sorted = |mut ids: Vec<String>| {
+            ids.sort_unstable();
+            ids
+        };
+        let listed = async || {
+            sorted(
+                launch
+                    .waiting_promotions()
+                    .await
+                    .iter()
+                    .map(id_of)
+                    .collect(),
+            )
+        };
+        assert_eq!(listed().await, sorted(pending_ids.clone()));
+
+        let approved = launch.decide(&pending_ids[0], OTHER, "approve").await;
+        assert!(approved["error"].is_null(), "{approved}");
+        launch.settled(&pending_ids[0], "committed").await;
+        assert_eq!(listed().await, sorted(pending_ids[1..].to_vec()));
+
+        let rejected = launch.decide(&pending_ids[1], OTHER, "reject").await;
+        assert!(rejected["error"].is_null(), "{rejected}");
+        launch.settled(&pending_ids[1], "denied").await;
+        assert_eq!(listed().await, sorted(pending_ids[2..].to_vec()));
+
+        // The host withdraws the last request: its gate ends undecided, as
+        // one that runs into its deadline does.
+        let withdrawn = launch
+            .stdio(
+                "meta/gating/withdraw",
+                json!({ "pending_id": pending_ids[2] }),
+            )
+            .await;
+        assert!(withdrawn["error"].is_null(), "{withdrawn}");
+        launch.settled(&pending_ids[2], "expired").await;
+        assert!(launch.waiting_promotions().await.is_empty());
+        let _ = launch.shut_down().await;
+    }
+
+    /// The read lists the same promotions after a restart: the gate, its
+    /// deadline and the note are the launch's stored state, not the
+    /// process's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_read_lists_the_same_promotions_after_a_restart() {
+        let launch = Launch::first().await;
+        launch.raise(TITLE, BODY).await;
+        let before = launch.waiting_promotions().await;
+        assert_eq!(before.len(), 1, "{before:?}");
+
+        let launch = launch.restart().await;
+        assert_eq!(launch.settled_at_start, 0);
+        assert_eq!(launch.waiting_promotions().await, before);
+        let _ = launch.shut_down().await;
     }
 }

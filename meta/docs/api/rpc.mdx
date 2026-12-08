@@ -4033,7 +4033,13 @@ who holds its action on some agent (an administrator, or a caller an allow
 rule gives the action, whatever agents, roles, labels or mobs the rule
 selects, unless a deny rule with no resource selector takes it); it also
 lists `plan` where it lists a create or one of those changes, and each call
-is still judged on the agent it names.
+is still judged on the agent it names. The list is one for the whole
+Console and not one for each mob: it says that the caller holds the action
+somewhere on this host, not in which mob, and a call for a mob in which no
+rule gives the caller the action is not served. A caller who holds a
+change on an agent it may not view (a caller who views no agent, for one)
+is listed the change, and each such call is answered as for a name no
+agent holds, as said above.
 
 The caller is the requester the policy judges: a signed-in person
 (`{"kind": "human"}`), or the host on its `console` surface for a Console

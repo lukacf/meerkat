@@ -619,6 +619,10 @@ struct Shape {
     /// Whether the handle's acquire never stops, as the reference store's
     /// own: it answers at its first poll, so no row can drop it part way.
     answers_at_once: bool,
+    /// Whether the handle remembers the holder its last exclusive acquire
+    /// was told, and answers a renew of a lower token `FencedOut` naming
+    /// that holder without asking the store again.
+    answers_from_the_holder_it_was_told: bool,
 }
 
 /// What a [`SteppedAcquire`] handle answers a fresh exclusive acquire once
@@ -649,6 +653,7 @@ impl Shape {
             by_the_clock: false,
             after_five_lapses: AfterFiveLapses::AsTheStore,
             answers_at_once: false,
+            answers_from_the_holder_it_was_told: false,
         }
     }
 
@@ -685,6 +690,13 @@ impl Shape {
     const fn answering_at_once(self) -> Self {
         Self {
             answers_at_once: true,
+            ..self
+        }
+    }
+
+    const fn answering_from_the_holder_it_was_told(self) -> Self {
+        Self {
+            answers_from_the_holder_it_was_told: true,
             ..self
         }
     }
@@ -782,6 +794,9 @@ struct SteppedAcquire {
     shape: Shape,
     seen: Arc<Seen>,
     unfinished: Mutex<Option<Unfinished>>,
+    /// The holder the handle's last exclusive acquire was told in a
+    /// `Held` answer.
+    told: Mutex<Option<FenceToken>>,
 }
 
 impl SteppedAcquire {
@@ -935,6 +950,7 @@ impl HostStoreFactory for SteppedAcquireFactory {
             shape: self.shape,
             seen: Arc::clone(&self.seen),
             unfinished: Mutex::new(None),
+            told: Mutex::new(None),
         }))
     }
 
@@ -969,9 +985,9 @@ impl HostStoreFactory for SteppedAcquireFactory {
     }
 }
 
-#[async_trait]
-impl HostStore for SteppedAcquire {
-    async fn acquire_fence(&self, mode: AcquireMode) -> Result<FenceGrant, HostStoreError> {
+impl SteppedAcquire {
+    /// The handle's acquire, one step at a time.
+    async fn stepped_acquire(&self, mode: AcquireMode) -> Result<FenceGrant, HostStoreError> {
         let kept = *self.unfinished();
         if let Some(kept) = kept {
             // A call after a dropped one: what the handle kept decides.
@@ -1110,7 +1126,31 @@ impl HostStore for SteppedAcquire {
         answer
     }
 
+    fn told(&self) -> std::sync::MutexGuard<'_, Option<FenceToken>> {
+        self.told.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[async_trait]
+impl HostStore for SteppedAcquire {
+    async fn acquire_fence(&self, mode: AcquireMode) -> Result<FenceGrant, HostStoreError> {
+        let answer = self.stepped_acquire(mode).await;
+        if let Err(HostStoreError::Held { holder, .. }) = &answer {
+            *self.told() = Some(*holder);
+        }
+        answer
+    }
+
     async fn renew_fence(&self, token: FenceToken) -> Result<(), HostStoreError> {
+        let told = *self.told();
+        if self.shape.answers_from_the_holder_it_was_told
+            && let Some(told) = told
+            && token < told
+        {
+            // Answered from what the handle's own acquire was told,
+            // without asking the store again.
+            return Err(HostStoreError::FencedOut { current: told });
+        }
         if let Some(answer) = self.old_token_answer(token, Call::Renew) {
             if self.shape.old_token == OldToken::UnavailableAfterRecording {
                 // The renew is written before the store reads what stands
@@ -1930,6 +1970,59 @@ async fn store_naming_a_late_grant_with_no_lease_left_fails_the_host_store_chapt
     );
     assert_eq!(factory.seen.granted_late.load(Ordering::SeqCst), 1);
     assert_eq!(factory.notes_of("pass 2: "), Vec::<String>::new());
+}
+
+// After a takeover the superseded token renews `FencedOut` naming the
+// takeover's token, which the store granted last. A handle that answers that
+// renew from the holder its own acquire was told names an earlier token:
+// where a new process held the fence before the takeover, and where a late
+// grant held it before the pass's drop point.
+#[tokio::test]
+async fn store_naming_the_holder_it_was_told_after_a_takeover_fails_the_host_store_chapter() {
+    let behind_a_new_process = Shape::leaving(Leaves::Mark)
+        .answering(OldToken::UnavailableUntilGranted)
+        .answering_from_the_holder_it_was_told();
+    let factory = SteppedAcquireFactory::new(behind_a_new_process);
+    let failure = chapters::host_store(&factory)
+        .await
+        .expect_err("a renew answered from memory fails the first pass");
+    assert_eq!(failure.step(), "an_acquire_dropped_part_way");
+    assert!(
+        failure
+            .detail()
+            .contains("after the takeover must answer FencedOut with token"),
+        "{}",
+        failure.detail()
+    );
+    assert!(
+        said(&factory, 1, "the handle's takeover answered token"),
+        "{:?}",
+        factory.notes_of("pass 1: ")
+    );
+
+    let behind_a_late_grant = Shape::leaving(Leaves::NothingGrantedAtTheNextLapse)
+        .waiting_before_its_read()
+        .answering_from_the_holder_it_was_told();
+    let factory =
+        SteppedAcquireFactory::new(behind_a_late_grant).dropping_at(&[AcquireDrop::AfterWakes(1)]);
+    let failure = chapters::host_store(&factory)
+        .await
+        .expect_err("a renew answered from memory fails behind a late grant");
+    assert_eq!(failure.step(), "an_acquire_dropped_part_way");
+    assert!(
+        failure
+            .detail()
+            .contains("after the takeover must answer FencedOut with token"),
+        "{}",
+        failure.detail()
+    );
+    assert!(
+        said(&factory, 1, "the probe commit is visible"),
+        "the first pass went through: {:?}",
+        factory.notes_of("pass 1: ")
+    );
+    assert_eq!(factory.notes_of("pass 2: "), Vec::<String>::new());
+    assert_eq!(factory.seen.granted_late.load(Ordering::SeqCst), 1);
 }
 
 // In a later pass the same answer is taken only from a store that granted

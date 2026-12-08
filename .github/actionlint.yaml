@@ -1,8 +1,9 @@
 # Configuration of the workflow lint: `make workflow-lint`
 # (scripts/workflow-lint.sh) runs actionlint, the release
 # scripts/install-actionlint.sh pins, over every file under .github/workflows
-# with this file. It ignores no finding: one that is not a defect gets a
-# `paths:` entry here for its file, with the reason beside the pattern.
+# with this file. The lint ignores no finding, and it fails when this file
+# holds a `paths` entry or an `ignore` list: a finding is settled in the
+# workflow file it names.
 
 # Every configuration variable (`vars.<NAME>`) a workflow reads. With this
 # list a name that is not on it is a finding. Without it a misspelled name

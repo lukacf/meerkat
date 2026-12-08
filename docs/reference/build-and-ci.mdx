@@ -759,10 +759,24 @@ local actions they use. It fails on such an expression, an unknown key, a
 workflow does not declare, and a configuration variable
 `.github/actionlint.yaml` does not list: a pull request that adds a `vars.`
 name to a workflow adds it to that list, and a misspelled name, which on
-GitHub evaluates to an empty string without an error, fails here. A finding
-that is not a defect gets an ignore in that file, with its reason. Before it
+GitHub evaluates to an empty string without an error, fails here. Before it
 lints the tree, the same command has to fail on each fixture defect under
 `scripts/tests/fixtures/workflow-lint`.
+
+The linter passes over what it cannot find, without a word, so the target
+adds checks of its own:
+
+- A step of `release.yml` that takes a local action through the job's
+  tooling checkout (`uses: ./.release-tooling/...`) names a directory the
+  tree does not hold. The linter would skip the step, its `with:` included;
+  the target gives it such a file with that prefix removed, so that the step
+  is read against this tree's action.
+- A `uses:` of a local path that holds no action metadata and is no workflow
+  file fails: the linter skips such a step the same way.
+- A local action no workflow uses fails: nothing would have read it.
+- `.github/actionlint.yaml` may hold no `paths` entry and no `ignore` list.
+  The lint ignores no finding; each is settled in the workflow file it
+  names.
 
 The target also fails a workflow whose `on:` names the `pull_request_target`
 event. In a public repository GitHub
@@ -775,9 +789,13 @@ read-only token whatever the workflow asks for.
 
 `scripts/install-actionlint.sh` installs the one release the check runs,
 verified against a pinned sha256, on Linux and macOS; without that binary the
-target fails and says so. The lint does not read the steps inside a composite
-action, and its shellcheck and pyflakes integrations are off, so `run:`
-scripts are not checked.
+target fails and says so.
+
+What the lint does not read: the steps inside a composite action (the linter
+checks an action's metadata and the inputs passed to it); `run:` scripts
+(its shellcheck and pyflakes integrations are off); the inputs of an action
+from another repository, which the linter knows by release tag while every
+such action here is pinned by commit; and whether a `secrets.` name exists.
 
 ### Known limits
 

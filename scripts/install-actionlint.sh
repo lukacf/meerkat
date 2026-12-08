@@ -129,16 +129,29 @@ sha256_of() {
 
 # The archive and the unpacked binary stay in a staging directory until the
 # binary has passed both checks; an install that fails leaves no part of
-# itself behind, and an earlier install stays as it was.
+# itself behind, the directories it had to create included, and an earlier
+# install stays as it was.
 staging="${install_dir}/staging"
 archive="${staging}/${asset}"
 staged="${staging}/actionlint"
+# The directories this run creates above the staging directory, the deepest
+# first.
+created=()
+missing="${install_dir}"
+while [[ ! -d "${missing}" ]]; do
+  created+=("${missing}")
+  missing="$(dirname "${missing}")"
+done
 cleanup() {
   rm -f -- "${archive}" "${staged}"
-  if [[ -d "${staging}" ]]; then rmdir -- "${staging}" 2> /dev/null || true; fi
+  rmdir -- "${staging}" 2> /dev/null || return 0
+  local dir
+  for dir in ${created[@]+"${created[@]}"}; do
+    rmdir -- "${dir}" 2> /dev/null || break
+  done
 }
 trap cleanup EXIT
-mkdir -p "${install_dir}/bin" "${staging}"
+mkdir -p "${staging}"
 rm -f -- "${archive}" "${staged}"
 
 route=""
@@ -176,6 +189,7 @@ if [[ "${reported}" != "${ACTIONLINT_VERSION}" ]]; then
   echo "::error::install-actionlint: the binary in ${asset} reports version ${reported}, not ${ACTIONLINT_VERSION}; it was not installed" >&2
   exit 1
 fi
+mkdir -p "${install_dir}/bin"
 mv -f -- "${staged}" "${binary}"
 
 echo "install-actionlint: actionlint ${ACTIONLINT_VERSION} (${platform}, sha256 ${sha256}, release ${route}) installed"

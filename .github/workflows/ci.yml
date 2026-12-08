@@ -626,7 +626,11 @@ jobs:
       # one expression that names a context its key does not have (the
       # `runner` context in a job-level `env`, say): the first sign would be
       # a run that does not start. So every workflow file is linted here, and
-      # through them the metadata and inputs of the local actions they use.
+      # through them the metadata and inputs of the local actions they use,
+      # the release jobs' steps that take an action through their tooling
+      # checkout included. Not read: the steps inside a composite action,
+      # the `run:` scripts, the inputs of another repository's action, and
+      # whether a `secrets.` name exists.
       # scripts/install-actionlint.sh takes the pinned actionlint release
       # (through the API with the job's own token first, then the release
       # URL) and unpacks it only once its sha256 matches. `make workflow-lint`

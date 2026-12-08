@@ -4,24 +4,39 @@
 #
 #   scripts/workflow-lint.sh [FILE...]
 #
-# Without arguments: every workflow under .github/workflows. Through them the
-# linter reads each local action a workflow uses (its metadata, and the
-# `with:` of every step that uses it), so a local action under .github/actions
-# that no workflow uses is a finding here: nothing would have read it. With
-# arguments: those files, paths from the repository root, read as workflows
-# with the same options and configuration (scripts/test-workflow-lint.sh runs
-# the fixtures this way).
+# Without arguments: every workflow under .github/workflows. With arguments:
+# those files, paths from the repository root, read as workflows with the
+# same options and configuration (scripts/test-workflow-lint.sh runs the
+# fixtures this way).
 #
-# What fails: an expression that names a context its key does not have (the
-# `runner` context in a job-level `env`, say, for which GitHub refuses the
-# whole file), an unknown key, a `needs` on a job that does not exist, an
-# input a local action or a reusable workflow does not declare, a
+# What the linter fails: an expression that names a context its key does not
+# have (the `runner` context in a job-level `env`, say, for which GitHub
+# refuses the whole file), an unknown key, a `needs` on a job that does not
+# exist, an input a local action or a reusable workflow does not declare, a
 # configuration variable .github/actionlint.yaml does not list (a change that
-# reads a new `vars.` name adds it to that list), and the linter's other
-# checks. A finding of the linter that is not a defect gets an ignore in that
-# file, with its reason.
+# reads a new `vars.` name adds it to that list), and its other checks.
+# Through a workflow the linter reads each local action the workflow uses:
+# the action's metadata, and the `with:` of every step that uses it.
 #
-# One check is this script's own, since the linter has no rule for it: a
+# The linter passes over what it cannot find, without a word. Four checks of
+# this script's own close that:
+# - A step that uses a local action through the release tooling checkout
+#   (`uses: ./.release-tooling/<path>`, a second checkout of this repository
+#   that release.yml's jobs make) names a directory the tree does not hold,
+#   so the linter would skip the step, its `with:` included. A file with
+#   such a step is given to the linter on stdin with that prefix removed:
+#   the action the linter then reads is this tree's own.
+# - A `uses:` of a local path that (after that prefix) holds no action
+#   metadata and is no workflow file is a finding: the linter skips such a
+#   step the same way.
+# - A local action under .github/actions that no workflow uses is a finding:
+#   nothing would have read it.
+# - The configuration may hold no `paths` and no `ignore`: the lint ignores
+#   no finding, and each is settled in the workflow file it names. An ignore
+#   for .github/workflows would pass a defect there while the fixtures,
+#   which sit elsewhere, still failed.
+#
+# One more check is this script's own, since the linter has no rule for it: a
 # workflow whose top-level `on:` names the `pull_request_target` event. In a
 # public repository GitHub blocks that event by default (since 2 December
 # 2026) unless an Actions policy of the repository or its owner allows it;
@@ -31,9 +46,11 @@
 # needs an exception for that file, named with the policy.
 #
 # What is not read: the steps inside a composite action (the linter checks an
-# action's metadata and inputs only), and the `run:` scripts. The shellcheck
-# and pyflakes integrations are switched off, so the result does not depend on
-# what the machine has on PATH.
+# action's metadata and inputs only); the `run:` scripts (the shellcheck and
+# pyflakes integrations are switched off, so the result does not depend on
+# what the machine has on PATH); the inputs of an action from another
+# repository (the linter knows those by release tag, and every such action
+# here is pinned by commit); and whether a `secrets.` name exists.
 #
 # The binary: $ACTIONLINT when set, else the one the installer puts in its
 # default directory, else `actionlint` on PATH. It must report the pinned
@@ -89,15 +106,16 @@ if [[ ! -f "${config}" ]]; then
 fi
 
 status=0
-"${bin}" -no-color -shellcheck= -pyflakes= -config-file "${config}" "$@" || status=$?
-case "${status}" in
-  0 | 1) ;;
-  *) refuse "${bin} exited ${status}: it did not lint (a file or the configuration could not be read, or an option is unknown to it)" ;;
-esac
 
-# The event GitHub starts no workflow for here (see the header).
-blocked_event="pull_request_target"
-blocked_reason="starts no workflow here: GitHub blocks it by default in a public repository with no Actions policy that allows it, so each run ends as a startup failure with no job"
+# The files to read: the ones named, or every workflow of the tree.
+files=()
+if [[ $# -gt 0 ]]; then
+  files=("$@")
+else
+  for workflow in .github/workflows/*.yml .github/workflows/*.yaml; do
+    if [[ -f "${workflow}" ]]; then files+=("${workflow}"); fi
+  done
+fi
 
 # uncommented TEXT: sets `bare` to TEXT without its YAML comment (a `#` at
 # the start or after white space, outside quotes) and `depth` to the flow
@@ -126,20 +144,76 @@ uncommented() {
   done
 }
 
+# The configuration may hold no ignore (see the header): the words `paths`
+# and `ignore` outside a comment are a finding each.
+report_ignores() {
+  local line prefix number=0
+  local entry_pattern="^(.*[^A-Za-z0-9_-])?(paths|ignore)([^A-Za-z0-9_-].*)?\$"
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    number=$((number + 1))
+    uncommented "${line%$'\r'}"
+    if [[ "${bare}" =~ ${entry_pattern} ]]; then
+      prefix="${BASH_REMATCH[1]-}"
+      echo "${config}:${number}:$((${#prefix} + 1)): the configuration may not hold \`${BASH_REMATCH[2]}\`: the lint ignores no finding, so each is settled in the workflow file it names [no-ignore]"
+      status=1
+    fi
+  done < "${config}"
+}
+report_ignores
+
+# The linter. A file with a step that uses a local action through the tooling
+# checkout goes to it on stdin, under its own name and with the prefix
+# removed from each such `uses:`; the others go by name. With no file at all
+# the linter looks at the tree itself.
+through_tooling="^([[:space:]]*(-[[:space:]]+)?uses:[[:space:]]+[\"']?)\./\.release-tooling/"
+lint() {
+  "${bin}" -no-color -shellcheck= -pyflakes= -config-file "${config}" "$@"
+}
+# linted STATUS: what the linter's exit status means for this run.
+linted() {
+  case "$1" in
+    0) ;;
+    1) status=1 ;;
+    *) refuse "${bin} exited $1: it did not lint (a file or the configuration could not be read, or an option is unknown to it)" ;;
+  esac
+}
+by_name=()
+on_stdin=()
+for file in ${files[@]+"${files[@]}"}; do
+  if [[ -f "${file}" ]] && grep -qE "${through_tooling}" "${file}"; then
+    on_stdin+=("${file}")
+  else
+    by_name+=("${file}")
+  fi
+done
+if [[ ${#by_name[@]} -gt 0 || ${#on_stdin[@]} -eq 0 ]]; then
+  linter_status=0
+  lint ${by_name[@]+"${by_name[@]}"} || linter_status=$?
+  linted "${linter_status}"
+fi
+for file in ${on_stdin[@]+"${on_stdin[@]}"}; do
+  linter_status=0
+  lint -stdin-filename "${file}" - < <(sed -E "s#${through_tooling}#\\1./#" "${file}") || linter_status=$?
+  linted "${linter_status}"
+done
+
+# The event GitHub starts no workflow for here (see the header).
+blocked_event="pull_request_target"
+blocked_reason="starts no workflow here: GitHub blocks it by default in a public repository with no Actions policy that allows it, so each run ends as a startup failure with no job"
+
 # report_blocked_event FILE: one line, in the linter's form, for each place
 # where FILE's top-level `on:` names the blocked event, however YAML writes
 # it there: the key of a mapping, an item of a sequence, the scalar itself,
 # or a name inside a flow collection, which may start on the key's line or
 # on the line after it. The name anywhere else in the file (a comment, an
-# input, a condition, a script) is not an event. Sets `blocked_found`.
-blocked_found=false
+# input, a condition, a script) is not an event.
 report_blocked_event() {
   local file="$1" line text name prefix value number=0 indent=0 top=-1 child=-1 open=0 state=before
   local key_pattern="^(\"on\"|'on'|on)[[:space:]]*:(.*)\$"
   local name_pattern="^(.*[^A-Za-z0-9_])?${blocked_event}([^A-Za-z0-9_].*)?\$"
   found_at() {
     echo "${file}:${number}:$1: event \"${blocked_event}\" ${blocked_reason} [blocked-event]"
-    blocked_found=true
+    status=1
   }
   # flow_text TEXT COLUMN: TEXT, which starts after COLUMN characters of the
   # line, is a scalar or (part of) a flow collection. Reports the event's
@@ -223,26 +297,55 @@ report_blocked_event() {
   done < "${file}"
 }
 
-# The files the linter read: the ones named, or every workflow of the tree.
-files=()
-if [[ $# -gt 0 ]]; then
-  files=("$@")
-else
-  for workflow in .github/workflows/*.yml .github/workflows/*.yaml; do
-    if [[ -f "${workflow}" ]]; then files+=("${workflow}"); fi
-  done
-fi
+# report_missing_targets FILE: one line, in the linter's form, for each
+# `uses:` of a local path in FILE that, with the tooling checkout prefix
+# removed, holds no action metadata and is no workflow file. The linter
+# skips a step whose action it cannot find, so nothing else would say so.
+report_missing_targets() {
+  local file="$1" line value path column number=0
+  local uses_pattern="^([[:space:]]*(-[[:space:]]+)?uses:[[:space:]]+)(.*)\$"
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    number=$((number + 1))
+    line="${line%$'\r'}"
+    if ! [[ "${line}" =~ ${uses_pattern} ]]; then continue; fi
+    column=$((${#BASH_REMATCH[1]} + 1))
+    uncommented "${BASH_REMATCH[3]}"
+    value="${bare%"${bare##*[![:space:]]}"}"
+    case "${value}" in
+      \"*\")
+        value="${value#\"}"
+        value="${value%\"}"
+        ;;
+      \'*\')
+        value="${value#\'}"
+        value="${value%\'}"
+        ;;
+    esac
+    if [[ "${value}" != ./* ]]; then continue; fi
+    path="${value#./}"
+    path="${path#.release-tooling/}"
+    path="${path%/}"
+    if [[ -z "${path}" ]]; then path="."; fi
+    if [[ -f "${path}/action.yml" || -f "${path}/action.yaml" ]]; then continue; fi
+    if [[ -f "${path}" && ("${path}" == *.yml || "${path}" == *.yaml) ]]; then continue; fi
+    echo "${file}:${number}:${column}: \"${value}\" is no local action or workflow of this tree: the linter skips such a step, its inputs included [missing-local-target]"
+    status=1
+  done < "${file}"
+}
+
 for file in ${files[@]+"${files[@]}"}; do
-  if [[ -f "${file}" ]]; then report_blocked_event "${file}"; fi
+  if [[ -f "${file}" ]]; then
+    report_blocked_event "${file}"
+    report_missing_targets "${file}"
+  fi
 done
-if [[ "${blocked_found}" == true ]]; then status=1; fi
 
 if [[ $# -gt 0 ]]; then
   exit "${status}"
 fi
 
 # The whole tree: a local action is read only through a workflow that uses
-# it.
+# it, directly or through the tooling checkout.
 workflows="${#files[@]}"
 actions=0
 if [[ -d .github/actions ]]; then
@@ -251,7 +354,7 @@ if [[ -d .github/actions ]]; then
     action="${metadata%/*}"
     # shellcheck disable=SC2016  # the $ is a character of the class, not an expansion
     escaped="$(printf '%s' "${action}" | sed 's/[][\\.*^$()+?{}|]/\\&/g')"
-    if ! grep -rqE "^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]+\./${escaped}/?[[:space:]]*(#.*)?$" .github/workflows; then
+    if ! grep -rqE "^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]+[\"']?\./(\.release-tooling/)?${escaped}/?[\"']?[[:space:]]*(#.*)?$" .github/workflows; then
       echo "${metadata}: no workflow under .github/workflows uses this local action, so the linter read neither its metadata nor a step that passes it inputs"
       status=1
     fi
@@ -259,7 +362,7 @@ if [[ -d .github/actions ]]; then
 fi
 
 if [[ "${status}" -ne 0 ]]; then
-  echo "workflow-lint: the findings above fail the check (actionlint ${version}); a finding of the linter that is not a defect gets an ignore in ${config}, with its reason" >&2
+  echo "workflow-lint: the findings above fail the check (actionlint ${version}); the lint ignores none, so each is settled in the file it names" >&2
   exit 1
 fi
 echo "workflow-lint: ${workflows} workflow files and the ${actions} local actions they use pass actionlint ${version}"

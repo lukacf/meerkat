@@ -600,10 +600,17 @@ deprecated-backend-gate:
 	@scripts/deprecated_backend_scan.sh
 
 # Lint every workflow under .github/workflows, and through them the local
-# actions they use, with the pinned actionlint release: an expression that
+# actions they use (a step that takes one through the release tooling
+# checkout included), with the pinned actionlint release: an expression that
 # names a context its key does not have, an unknown key, a `needs` on a job
 # that does not exist, an input a local action or a reusable workflow does not
 # declare, a configuration variable .github/actionlint.yaml does not list.
+# The lint's own checks fail what the linter passes over: a `uses:` of a
+# local path that is no action or workflow of the tree, a local action no
+# workflow uses, an ignore in the lint's configuration, a workflow started
+# by `pull_request_target`. Not read: the steps inside a composite action,
+# the `run:` scripts, the inputs of another repository's action, and
+# whether a `secrets.` name exists.
 # The fixture test runs first: the same command must still fail on each
 # defect under scripts/tests/fixtures/workflow-lint. Without the pinned
 # binary the target fails and says so, it never passes unrun:

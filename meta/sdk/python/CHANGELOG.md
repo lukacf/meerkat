@@ -4,6 +4,27 @@ All notable changes to the Python SDK are documented here.
 
 ## Unreleased
 
+### Added
+
+- `RunCompleted` and `TurnCompleted` gain an optional `usage` field.
+  `RunCompleted.usage` is the session's total to date, not this run's
+  share: a `CumulativeUsage` (`input_tokens`, `output_tokens` and the
+  optional `cache_creation_tokens`, `cache_read_tokens` and
+  `reasoning_tokens`). `TurnCompleted.usage` is that model call's counters:
+  a `TurnUsage`, which has the same counters and `accounting`, a
+  `ProviderTokenAccounting` (`provider`, `model`, `presented_tokens`,
+  `convention`, `aggregation`). The three types are exported.
+  - The two usage types are named as on the wire and are never equal. A
+    `CumulativeUsage` has no `accounting`.
+  - `usage` is `None` when the event carried none, and an optional counter
+    is `None` when it was not reported: neither is a zero.
+  - A supplied usage that does not fit is left out, with one warning for
+    that event on the `meerkat_meta` logger; the event keeps its other
+    fields. The SDK computes nothing.
+  - `usage` is the last field in each class, so existing positional
+    arguments and positional patterns keep their meaning.
+  - See the Meta changelog for what to add up and what not to.
+
 ## 0.9.21
 
 A gateway with the next-run instruction change answers `applies_at_next_run`

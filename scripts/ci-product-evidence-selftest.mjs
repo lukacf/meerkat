@@ -106,6 +106,7 @@ assert.deepEqual(
     "Format + governance": "core",
     "CI lane classifier selftest": "core",
     "Path classifier selftest": "core",
+    "TLC lane selftest": "core",
     "Generation ratchets": "core",
     "Typed governance gates": "core",
     "Typed governance gates (machine-authority docs)": "core",

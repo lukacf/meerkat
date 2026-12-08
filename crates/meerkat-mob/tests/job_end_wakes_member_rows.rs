@@ -13,6 +13,16 @@
 //! sends a member nothing else. Runs are counted on each member's own session
 //! event channel.
 //!
+//! No row times a job against a turn. A job whose end must find its member
+//! with no run is held on a file the row writes once the run that started
+//! the job has completed: no request of that run is left to tell the end, so
+//! a run of its own is the only way the member is told. A job whose end must
+//! fall inside a turn is followed by a foreground command the row holds
+//! until the end is in the member's completion feed. Every wait is for an
+//! event, under a bound that only stops a row that hangs; what must not
+//! happen is watched for the quiet window, from the event after which it
+//! would be owed.
+//!
 //! What the rows show:
 //! - member A starts a background job with its own `shell` call and goes
 //!   idle; the job ends; exactly one run starts for A, whose first request
@@ -24,6 +34,10 @@
 //!   then none, with B untouched; after the ninth end (taken as the ordinary
 //!   notice-only wake) the member still has its registration, and a prompt
 //!   through the mob lets a job end start a run again;
+//! - a job's end that arrives while the run that started the job is in its
+//!   last request (too late for a request of that run to tell it, and before
+//!   that run has closed) starts exactly one run after it, whose first
+//!   request holds the job's durable record;
 //! - the helper result cut (`ForkJobRecord::durable_terminal_result`), read
 //!   on the transcripts the product writes: a helper that replied and whose
 //!   own shell job ends later keeps its reply as its result (the woken turn
@@ -40,7 +54,7 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -50,6 +64,8 @@ use meerkat::{
 };
 use meerkat_client::types::LlmStream;
 use meerkat_client::{LlmClient, LlmDoneOutcome, LlmError, LlmEvent, LlmRequest};
+use meerkat_core::completion_feed::CompletionFeed;
+use meerkat_core::ops_lifecycle::{CompletionCursorConsumer, OpsLifecycleRegistry};
 use meerkat_core::types::{HandlingMode, SystemNoticeBlock};
 use meerkat_core::{AgentEvent, Message};
 use meerkat_mob::{
@@ -58,9 +74,11 @@ use meerkat_mob::{
 };
 use meerkat_runtime::MeerkatMachine;
 
-/// A turn the row asks a member for must return within this.
+/// A turn the row asks a member for must return within this, and a run that
+/// has started must complete within it.
 const TURN_BOUND: Duration = Duration::from_secs(30);
-/// A job's end must show (a new model request) within this.
+/// A job's end must show (a new model request, a new run, its entry in the
+/// member's completion feed) within this.
 const JOB_END_BOUND: Duration = Duration::from_secs(20);
 /// How long a row keeps watching after the thing it waited for: a second
 /// run, or a run nobody is owed, would show there.
@@ -77,9 +95,13 @@ const REALM: &str = "member-job-end-realm";
 /// The tag of every prompt sent to member A, and to member B.
 const TAG_A: &str = "[member-a]";
 const TAG_B: &str = "[member-b]";
-/// The job the chain row's stand-in starts from a job block. It outlasts the
-/// turn that starts it, so its end finds the member idle.
-const CHAINED_JOB: &str = "sleep 0.4; printf chained";
+/// How many runs in a row a member is given for its own jobs' ends.
+const CHAIN_BOUND: usize = 8;
+/// What every job of the chain row prints when it is released.
+const CHAINED_TOKEN: &str = "chained";
+/// The shell timeout of a command a row holds: far beyond every bound of the
+/// rows, so a held command ends when its row lets it go and never by itself.
+const HELD_TIMEOUT_SECS: u64 = 300;
 
 type JobEndStatus = meerkat_core::event::BackgroundJobTerminalStatus;
 
@@ -175,12 +197,20 @@ fn job_id_in(text: &str) -> Option<String> {
 }
 
 /// What the stand-in does with a job block it has not acted on.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum OnJobBlock {
     /// Read the job's status by the id the block names.
     ReadStatus,
-    /// Start another background job (the chain row).
-    StartAnotherJob,
+    /// Start another background job (the chain row): a held job, released by
+    /// the file [`chain_release`] names in this directory for the act that
+    /// starts it.
+    StartAnotherJob(PathBuf),
+}
+
+/// The file that releases the job the stand-in's act number `act` (counted
+/// from zero) started from a job block.
+fn chain_release(releases: &Path, act: usize) -> PathBuf {
+    releases.join(format!("chain-{act}"))
 }
 
 /// One act of the stand-in: the request whose new part held the block, the
@@ -209,6 +239,9 @@ struct StandIn {
     requests: Mutex<Vec<Vec<Message>>>,
     acted: Mutex<Vec<Acted>>,
     on_job_block: Mutex<OnJobBlock>,
+    /// A hold on the next plain answer to the member with this tag: the
+    /// answer is given once the gate has a permit.
+    held_answer: Mutex<Option<(&'static str, Arc<tokio::sync::Semaphore>)>>,
 }
 
 impl StandIn {
@@ -218,7 +251,17 @@ impl StandIn {
             requests: Mutex::new(Vec::new()),
             acted: Mutex::new(Vec::new()),
             on_job_block: Mutex::new(OnJobBlock::ReadStatus),
+            held_answer: Mutex::new(None),
         }
+    }
+
+    /// Holds the next plain answer to the member with `tag`: its request is
+    /// made and kept, and the answer waits until the returned gate is given
+    /// a permit. One answer is held; the answers after it are not.
+    fn hold_next_answer(&self, tag: &'static str) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *self.held_answer.lock().expect("held answer") = Some((tag, Arc::clone(&gate)));
+        gate
     }
 
     fn push(&self, tag: &'static str, id: &str, name: &'static str, args: serde_json::Value) {
@@ -259,6 +302,12 @@ impl StandIn {
             .rev()
             .find_map(|messages| answer_in(messages, call_id))
     }
+
+    /// The id of the job the call `call_id` started, from its answer as the
+    /// model was sent it; `None` until a request holds the answer.
+    fn started_job(&self, call_id: &str) -> Option<String> {
+        self.answer(call_id).as_deref().and_then(job_id_in)
+    }
 }
 
 #[async_trait::async_trait]
@@ -294,16 +343,20 @@ impl LlmClient for StandIn {
                 .into_iter()
                 .find(|block| acted.iter().all(|done| done.block.job_id != block.job_id))?;
             let call_id = format!("stand_in_act_{}", acted.len());
-            let call = match *self.on_job_block.lock().expect("on job block") {
+            let call = match &*self.on_job_block.lock().expect("on job block") {
                 OnJobBlock::ReadStatus => (
                     call_id.clone(),
                     "shell_job_status",
                     serde_json::json!({ "job_id": block.job_id }),
                 ),
-                OnJobBlock::StartAnotherJob => (
+                OnJobBlock::StartAnotherJob(releases) => (
                     call_id.clone(),
                     "shell",
-                    serde_json::json!({ "command": CHAINED_JOB, "background": true }),
+                    serde_json::json!({
+                        "command": held_job(&chain_release(releases, acted.len()), CHAINED_TOKEN),
+                        "background": true,
+                        "timeout_secs": HELD_TIMEOUT_SECS,
+                    }),
                 ),
             };
             acted.push(Acted {
@@ -313,6 +366,21 @@ impl LlmClient for StandIn {
             });
             Some(call)
         });
+        // A plain answer the row holds for this member waits for its gate.
+        let gate = match &next {
+            Some(_) => None,
+            None => {
+                let mut held = self.held_answer.lock().expect("held answer");
+                let holds = held
+                    .as_ref()
+                    .is_some_and(|(tag, _)| belongs_to(&request.messages, tag));
+                if holds {
+                    held.take().map(|(_, gate)| gate)
+                } else {
+                    None
+                }
+            }
+        };
         let events = match next {
             Some((id, name, args)) => vec![
                 LlmEvent::ToolCallComplete {
@@ -339,7 +407,18 @@ impl LlmClient for StandIn {
                 },
             ],
         };
-        Box::pin(futures::stream::iter(events.into_iter().map(Ok)))
+        match gate {
+            None => Box::pin(futures::stream::iter(events.into_iter().map(Ok))),
+            Some(gate) => Box::pin(
+                futures::stream::once(async move {
+                    // The row gives the permit; a closed gate lets the
+                    // answer go as well.
+                    let _ = gate.acquire().await;
+                    futures::stream::iter(events.into_iter().map(Ok))
+                })
+                .flatten(),
+            ),
+        }
     }
 
     fn provider(&self) -> meerkat_core::Provider {
@@ -582,6 +661,12 @@ impl Host {
         self.stand_in.calls() > requests
     }
 
+    /// Lets a held job, or a held foreground command, go on: writes the
+    /// file it waits for.
+    fn release(&self, release: &Path) {
+        std::fs::write(release, b"go").expect("write the release file");
+    }
+
     async fn shutdown(&self) {
         let row = self.row;
         let outcome = tokio::time::timeout(TURN_BOUND, self.handle.shutdown()).await;
@@ -633,14 +718,19 @@ impl Member<'_> {
 
     /// The member starts one background job by its own `shell` call in a
     /// turn the row asks for; the job's id from the call's answer as the
-    /// model was sent it.
+    /// model was sent it. Every job a row starts this way is a held one
+    /// ([`held_job`]), so the call carries the held timeout.
     async fn start_job(&self, call_id: &str, command: &str) -> String {
         let row = self.host.row;
         self.host.stand_in.push(
             self.tag,
             call_id,
             "shell",
-            serde_json::json!({ "command": command, "background": true }),
+            serde_json::json!({
+                "command": command,
+                "background": true,
+                "timeout_secs": HELD_TIMEOUT_SECS,
+            }),
         );
         let outcome = self.prompt("start the job, then wait for it").await;
         assert_eq!(outcome, "completed", "the start turn did not complete");
@@ -701,6 +791,74 @@ impl Member<'_> {
             .count()
     }
 
+    /// Waits until `count` events named `name` have arrived at or after
+    /// `from_ms`, within `bound`.
+    async fn reaches(&self, name: &str, from_ms: u128, count: usize, bound: Duration) -> bool {
+        let deadline = Instant::now() + bound;
+        while self.events_named(name, from_ms) < count && Instant::now() < deadline {
+            tokio::time::sleep(SAMPLE).await;
+        }
+        self.events_named(name, from_ms) >= count
+    }
+
+    /// The member's completion feed, read from its registration: where the
+    /// end of `job_id` sits in it (`None` until the job has ended there),
+    /// and how far the runtime's own wake has handed the feed over (its
+    /// injected cursor). The end is the feed entry whose operation the
+    /// registry answers as that job of the member's own agent: the fact the
+    /// runtime's wake and the agent's own requests read. An operation's end
+    /// that is no job's (a tool's capacity slot) is not one.
+    async fn job_end_in_feed(&self, job_id: &str) -> (Option<u64>, u64) {
+        let registry = self
+            .host
+            .adapter
+            .ops_lifecycle_registry(&self.session_id)
+            .await
+            .expect("the member's operation registry");
+        let end = registry
+            .completion_feed_handle()
+            .list_since(0)
+            .entries
+            .iter()
+            .find(|entry| {
+                registry
+                    .classify_operation_starter_continuation(&entry.operation_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|job| job.job_id == job_id)
+            })
+            .map(|entry| entry.seq);
+        let handed_over = registry
+            .completion_cursor(CompletionCursorConsumer::RuntimeInjected)
+            .expect("the runtime's injected cursor")
+            .unwrap_or(0);
+        (end, handed_over)
+    }
+
+    /// Waits until the end of `job_id` is in the member's completion feed,
+    /// within `bound`.
+    async fn job_end_reaches_feed(&self, job_id: &str, bound: Duration) -> bool {
+        let deadline = Instant::now() + bound;
+        while self.job_end_in_feed(job_id).await.0.is_none() && Instant::now() < deadline {
+            tokio::time::sleep(SAMPLE).await;
+        }
+        self.job_end_in_feed(job_id).await.0.is_some()
+    }
+
+    /// Waits until the end of `job_id` is in the member's completion feed
+    /// and the runtime's own wake has handed the feed over through it,
+    /// within `bound`: from then on a run that wake owed the member has
+    /// been asked for.
+    async fn job_end_handed_over(&self, job_id: &str, bound: Duration) -> bool {
+        let handed_over =
+            |(end, handed_over): (Option<u64>, u64)| end.is_some_and(|end| handed_over >= end);
+        let deadline = Instant::now() + bound;
+        while !handed_over(self.job_end_in_feed(job_id).await) && Instant::now() < deadline {
+            tokio::time::sleep(SAMPLE).await;
+        }
+        handed_over(self.job_end_in_feed(job_id).await)
+    }
+
     /// How many events of this member's channel name `job_id`.
     fn job_events(&self, job_id: &str) -> usize {
         self.events
@@ -728,12 +886,20 @@ impl Member<'_> {
     }
 }
 
+/// A command that returns once `release` exists. It gives up by itself, as
+/// a failure, after the held timeout: a row that fails before it lets a
+/// command go leaves no process waiting for good.
+fn held(release: &Path) -> String {
+    let release = release.display();
+    let polls = HELD_TIMEOUT_SECS * 20;
+    format!(
+        "i=0; while [ ! -f '{release}' ] && [ $i -lt {polls} ]; do sleep 0.05; i=$((i+1)); done; [ -f '{release}' ]"
+    )
+}
+
 /// A job that waits for `release` to exist, then prints `token`.
 fn held_job(release: &Path, token: &str) -> String {
-    format!(
-        "while [ ! -f '{}' ]; do sleep 0.05; done; printf {token}",
-        release.display()
-    )
+    format!("{} && printf {token}", held(release))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -768,10 +934,13 @@ async fn a_members_own_job_end_starts_one_run_for_that_member_and_none_for_anoth
     assert_eq!(active_b, Some(false), "member B was not idle");
     assert_eq!(requests_while_held, 0, "an idle member asked the model");
 
-    // The job's own end is the only thing that happens from here on.
+    // The job's own end is the only thing that happens from here on. The
+    // run it starts is waited for; the quiet window after it is where a
+    // second run, or a run for B, would show.
     let released_at = host.now();
-    std::fs::write(&release, b"go").expect("release the job");
+    host.release(&release);
     let woke = host.request_after(requests_idle, JOB_END_BOUND).await;
+    let woken_run_completed = woke && a.reaches("run_completed", released_at, 1, TURN_BOUND).await;
     tokio::time::sleep(QUIET_WINDOW).await;
     a.print_events(released_at);
     b.print_events(released_at);
@@ -799,6 +968,10 @@ async fn a_members_own_job_end_starts_one_run_for_that_member_and_none_for_anoth
     println!("OBS {row} the stand-in's acts: {acted:?}");
 
     assert!(woke, "the member's job end started no model request");
+    assert!(
+        woken_run_completed,
+        "the run the member's job end started did not complete"
+    );
     assert_eq!(runs_a, 1, "the end did not start exactly one run for A");
     assert_eq!(runs_a_completed, 1, "A's new run did not complete");
     assert_eq!(runs_b, 0, "member A's job started a run for member B");
@@ -880,10 +1053,18 @@ async fn a_members_own_job_end_starts_one_run_for_that_member_and_none_for_anoth
         "completed",
         "member A's registration did not serve a following prompt"
     );
+    // The second job is held until the run that started it has completed:
+    // the following prompt's run and its own start turn's.
+    let second_release = host.temp.path().join("RELEASE-SECOND");
     let second = a
-        .start_job("m1_second", "sleep 0.4; printf m1-second-token")
+        .start_job("m1_second", &held_job(&second_release, "m1-second-token"))
         .await;
+    assert!(
+        a.reaches("run_completed", prompt_from, 2, TURN_BOUND).await,
+        "the run that started the second job did not complete"
+    );
     let requests_second = host.stand_in.calls();
+    host.release(&second_release);
     let woke_again = host.request_after(requests_second, JOB_END_BOUND).await;
     tokio::time::sleep(QUIET_WINDOW).await;
     a.print_events(prompt_from);
@@ -923,41 +1104,108 @@ async fn a_members_chain_of_job_end_runs_stops_at_eight_until_a_prompt_is_admitt
     assert_eq!(b.prompt("say ok").await, "completed");
     let requests_b = host.stand_in.calls();
     // Every wake starts another job: a member that never stops by itself.
-    *host.stand_in.on_job_block.lock().expect("on job block") = OnJobBlock::StartAnotherJob;
+    let releases = host.temp.path().join("releases");
+    std::fs::create_dir_all(&releases).expect("the releases directory");
+    *host.stand_in.on_job_block.lock().expect("on job block") =
+        OnJobBlock::StartAnotherJob(releases.clone());
     let from = host.now();
-    a.start_job("m2_start", CHAINED_JOB).await;
+    let start_release = releases.join("start");
+    a.start_job("m2_start", &held_job(&start_release, CHAINED_TOKEN))
+        .await;
 
-    // The chain runs until an end starts no run: watch until the count of
-    // A's runs has not moved for the quiet window.
-    let mut runs = a.events_named("run_started", from);
-    let mut quiet_since = Instant::now();
-    let deadline = Instant::now() + Duration::from_mins(1);
-    while quiet_since.elapsed() < QUIET_WINDOW && Instant::now() < deadline {
-        tokio::time::sleep(SAMPLE).await;
-        let now = a.events_named("run_started", from);
-        if now != runs {
-            runs = now;
-            quiet_since = Instant::now();
+    // The chain, one step per run. Run number `run` (the start turn is run
+    // 1) started a held job. Once that run has completed, the row lets the
+    // job go and waits for the run its end is owed. No step is timed: a run
+    // may take as long as its turn bound, and a job's end as long as its
+    // own bound, before the row calls the chain broken.
+    let mut steps: Vec<String> = Vec::new();
+    let mut release = start_release;
+    let mut unbroken = true;
+    for run in 1..=CHAIN_BOUND {
+        if !a.reaches("run_completed", from, run, TURN_BOUND).await {
+            steps.push(format!("run {run} did not complete"));
+            unbroken = false;
+            break;
         }
+        let released_at = host.now();
+        host.release(&release);
+        let started = a.reaches("run_started", from, run + 1, JOB_END_BOUND).await;
+        steps.push(format!(
+            "run {run}'s job released at +{released_at} ms, run {} started by +{} ms: {started}",
+            run + 1,
+            host.now()
+        ));
+        if !started {
+            unbroken = false;
+            break;
+        }
+        // The job the new run starts from its job block.
+        release = chain_release(&releases, run - 1);
     }
+
+    // The ninth end: the job the ninth run started, let go once that run
+    // has completed. It is owed no run. The row waits until the end is in
+    // A's completion feed and the runtime's own wake has handed it over, and
+    // watches the quiet window from there: a tenth run would show in it.
+    let ninth_run_completed = unbroken
+        && a.reaches("run_completed", from, CHAIN_BOUND + 1, TURN_BOUND)
+            .await;
+    let ninth_job = host
+        .stand_in
+        .acted()
+        .get(CHAIN_BOUND - 1)
+        .and_then(|act| host.stand_in.started_job(&act.call_id));
+    let ninth_released_at = host.now();
+    let ninth_handed_over = match &ninth_job {
+        Some(job_id) if ninth_run_completed => {
+            host.release(&release);
+            let handed_over = a.job_end_handed_over(job_id, JOB_END_BOUND).await;
+            tokio::time::sleep(QUIET_WINDOW).await;
+            handed_over
+        }
+        _ => false,
+    };
+    let runs = a.events_named("run_started", from);
     let chained = host.stand_in.acted().len();
     let registered = a.registered().await;
     let active = a.is_active().await;
+    let ninth_end = match &ninth_job {
+        Some(job_id) => a.job_end_in_feed(job_id).await,
+        None => (None, 0),
+    };
     a.print_events(from);
+    println!("OBS {row} the chain's steps: {steps:?}");
+    println!(
+        "OBS {row} the ninth run completed: {ninth_run_completed}; its job {ninth_job:?} released at +{ninth_released_at} ms; that end in A's feed and handed over by the runtime's wake: {ninth_handed_over} (the end sits at {:?} in the feed, which is handed over through {})",
+        ninth_end.0, ninth_end.1
+    );
     println!(
         "OBS {row} the chain stopped at +{} ms: runs started for A {runs} (the start turn and {} for job ends); jobs the stand-in started from a job block {chained}; after the ninth end A registered {registered}, is_active {active:?}, roster {}; runs started for B {}; B's model requests since its own turn {:?}",
         host.now(),
-        runs - 1,
+        runs.saturating_sub(1),
         a.roster_line().await,
         b.events_named("run_started", from),
         host.stand_in.requests_of(TAG_B, requests_b)
     );
 
+    assert!(
+        unbroken,
+        "below the chain bound a job's end started no run, or a run did not complete: {steps:?}"
+    );
+    assert!(ninth_run_completed, "the ninth run did not complete");
+    assert!(
+        ninth_handed_over,
+        "the ninth end did not reach A's completion feed, or the runtime's wake did not hand it over"
+    );
     assert_eq!(
-        runs, 9,
+        runs,
+        CHAIN_BOUND + 1,
         "the start turn and exactly eight runs for job ends, then none"
     );
-    assert_eq!(chained, 8, "each of the eight runs started one more job");
+    assert_eq!(
+        chained, CHAIN_BOUND,
+        "each of the eight runs started one more job"
+    );
     assert_eq!(
         b.events_named("run_started", from),
         0,
@@ -975,13 +1223,20 @@ async fn a_members_chain_of_job_end_runs_stops_at_eight_until_a_prompt_is_admitt
     );
 
     // A prompt through the mob: the chain may start again. The stand-in now
-    // only reads a job's status, so the row ends.
+    // only reads a job's status, so the row ends. The job is held until the
+    // prompt's own run has completed.
     *host.stand_in.on_job_block.lock().expect("on job block") = OnJobBlock::ReadStatus;
     let prompt_from = host.now();
+    let again_release = releases.join("again");
     let job_after_prompt = a
-        .start_job("m2_again", "sleep 0.4; printf after-the-prompt")
+        .start_job("m2_again", &held_job(&again_release, "after-the-prompt"))
         .await;
+    assert!(
+        a.reaches("run_completed", prompt_from, 1, TURN_BOUND).await,
+        "the prompt's run did not complete"
+    );
     let requests_after_prompt = host.stand_in.calls();
+    host.release(&again_release);
     let woke_again = host
         .request_after(requests_after_prompt, JOB_END_BOUND)
         .await;
@@ -1011,6 +1266,133 @@ async fn a_members_chain_of_job_end_runs_stops_at_eight_until_a_prompt_is_admitt
     assert_eq!(record_after.len(), 1);
     assert_eq!(record_after[0].job_id, job_after_prompt);
     assert_eq!(b.events_named("run_started", from), 0, "member B got a run");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_members_job_end_during_the_last_request_of_its_own_run_starts_a_run_after_it() {
+    let host = Host::open("M3").await;
+    let row = host.row;
+    let a = host.member(TAG_A, "member-a").await;
+    let b = host.member(TAG_B, "member-b").await;
+    assert_eq!(b.prompt("say ok").await, "completed");
+    let requests_b = host.stand_in.calls();
+
+    // A's start turn makes two requests: the one answered with the start
+    // call, and the last one, whose plain answer the stand-in holds. While
+    // that last request is in flight the row lets the job go and waits
+    // until its end is in A's completion feed. The end has then arrived too
+    // late for a request of the run that started the job to tell it, and
+    // before that run has closed.
+    let release = host.temp.path().join("RELEASE");
+    let answer = host.stand_in.hold_next_answer(TAG_A);
+    host.stand_in.push(
+        TAG_A,
+        "m3_start",
+        "shell",
+        serde_json::json!({
+            "command": held_job(&release, "m3-result-token"),
+            "background": true,
+            "timeout_secs": HELD_TIMEOUT_SECS,
+        }),
+    );
+    let from = host.now();
+    let first_request = host.stand_in.calls();
+    let (outcome, (started, ended_in_last_request)) =
+        tokio::join!(a.prompt("start the job, then answer"), async {
+            let last_request_made = host.request_after(first_request + 1, TURN_BOUND).await;
+            let started = host.stand_in.started_job("m3_start");
+            let ended = match &started {
+                Some(job_id) if last_request_made => {
+                    host.release(&release);
+                    a.job_end_reaches_feed(job_id, JOB_END_BOUND).await
+                }
+                _ => false,
+            };
+            // Given either way, so that the turn returns.
+            answer.add_permits(1);
+            (started, ended)
+        });
+    let job_id = started.expect("the start call's answer names no job id");
+    let told_in_its_own_run: Vec<usize> = (first_request..first_request + 2)
+        .filter(|index| {
+            host.stand_in.request(*index).is_some_and(|messages| {
+                job_blocks(&messages)
+                    .iter()
+                    .any(|block| block.job_id == job_id)
+            })
+        })
+        .collect();
+
+    // The run the end is owed: its first request is the next one A makes.
+    let woke = host.request_after(first_request + 2, JOB_END_BOUND).await;
+    let woken_run_completed = woke && a.reaches("run_completed", from, 2, TURN_BOUND).await;
+    tokio::time::sleep(QUIET_WINDOW).await;
+    a.print_events(from);
+    let runs = a.events_named("run_started", from);
+    let first_new = host.stand_in.request(first_request + 2).unwrap_or_default();
+    let record: Vec<JobBlock> = job_blocks(new_part(&first_new))
+        .into_iter()
+        .filter(|block| block.persisted)
+        .collect();
+    println!(
+        "OBS {row} the start turn {outcome}; job {job_id}: its end in A's feed while the turn's last request was in flight: {ended_in_last_request}; requests of that turn that held a block of the job: {told_in_its_own_run:?}"
+    );
+    println!(
+        "OBS {row} after the turn: woke={woke}; the woken run completed: {woken_run_completed}; runs started for A {runs} (the start turn and {} for the job's end), for B {}; the durable record in the new run's first request: {record:?}; the job's durable record: {}",
+        runs.saturating_sub(1),
+        b.events_named("run_started", from),
+        host.durable(&job_id).await
+    );
+
+    assert_eq!(outcome, "completed");
+    assert!(
+        ended_in_last_request,
+        "the job's end did not reach A's completion feed while the turn's last request was held: the row shows nothing"
+    );
+    assert!(
+        told_in_its_own_run.is_empty(),
+        "a request of the run that started the job held the job's end: the row shows nothing"
+    );
+    assert!(
+        woke,
+        "a job's end that arrived during the last request of the run that started it gave the member no run"
+    );
+    assert!(
+        woken_run_completed,
+        "the run the member's job end started did not complete"
+    );
+    assert_eq!(
+        runs, 2,
+        "the start turn and exactly one run for the job's end"
+    );
+    assert!(
+        belongs_to(&first_new, TAG_A) && !belongs_to(&first_new, TAG_B),
+        "the new run's first request is not member A's transcript"
+    );
+    assert_eq!(
+        record.len(),
+        1,
+        "the new run's first request does not hold exactly one durable job record"
+    );
+    assert_eq!(record[0].job_id, job_id);
+    assert_eq!(record[0].status, JobEndStatus::Completed);
+    assert!(
+        record[0]
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("m3-result-token")),
+        "the record does not carry the job's result"
+    );
+    assert_eq!(
+        b.events_named("run_started", from),
+        0,
+        "member A's job started a run for member B"
+    );
+    assert!(
+        host.stand_in.requests_of(TAG_B, requests_b).is_empty(),
+        "member A's job end asked the model for member B"
+    );
     host.shutdown().await;
 }
 
@@ -1129,11 +1511,25 @@ async fn a_helper_replies_and_its_own_shell_job_ends_later_the_result_is_its_rep
         shape(&replied.messages()[prefix..])
     );
 
-    // The job ends later: the helper is woken into a turn of its own.
+    // The job ends later: the helper is woken into a turn of its own. The
+    // woken run, and its reply in the durable transcript, are waited for;
+    // the quiet window after them is where a second run would show.
     let requests_idle = host.stand_in.calls();
     let released_at = host.now();
-    std::fs::write(&release, b"go").expect("release the job");
+    host.release(&release);
     let woke = host.request_after(requests_idle, JOB_END_BOUND).await;
+    let woken_run_completed = woke
+        && helper
+            .reaches("run_completed", released_at, 1, TURN_BOUND)
+            .await;
+    let durable_by = Instant::now() + TURN_BOUND;
+    while woken_run_completed
+        && replies(&host.durable_transcript(&helper.session_id).await.messages()[prefix..]).last()
+            == reply.as_ref()
+        && Instant::now() < durable_by
+    {
+        tokio::time::sleep(SAMPLE).await;
+    }
     tokio::time::sleep(QUIET_WINDOW).await;
     let after = host.durable_transcript(&helper.session_id).await;
     let own = &after.messages()[prefix..];
@@ -1159,6 +1555,10 @@ async fn a_helper_replies_and_its_own_shell_job_ends_later_the_result_is_its_rep
         "before the job's end the cut did not read the helper's reply"
     );
     assert!(woke, "the helper's job end started no model request");
+    assert!(
+        woken_run_completed,
+        "the run the helper's job end started did not complete"
+    );
     assert_eq!(runs, 1, "the end did not start exactly one run");
     assert!(
         matches!((reply_at, record), (Some(reply_at), Some(record)) if record > reply_at),
@@ -1189,8 +1589,10 @@ async fn a_helpers_own_shell_job_ends_before_it_replies_the_reply_after_it_is_th
     let job = helper_job(&helper.session_id, prefix);
 
     // The helper's job turn: it starts a short background job, then runs a
-    // foreground command that outlasts it, so the job ends while the helper
-    // still works, and then it replies.
+    // foreground command the row holds until the job's end is in the
+    // helper's completion feed, so the job ends while the helper still
+    // works, and then it replies.
+    let busy_release = host.temp.path().join("RELEASE-BUSY");
     host.stand_in.push(
         TAG_A,
         "h2_start",
@@ -1201,13 +1603,30 @@ async fn a_helpers_own_shell_job_ends_before_it_replies_the_reply_after_it_is_th
         TAG_A,
         "h2_busy",
         "shell",
-        serde_json::json!({ "command": "sleep 2" }),
+        serde_json::json!({ "command": held(&busy_release), "timeout_secs": HELD_TIMEOUT_SECS }),
     );
     let from = host.now();
     let first_request = host.stand_in.calls();
-    let outcome = helper
-        .prompt("start the job, keep working, then answer")
-        .await;
+    let (outcome, ended_while_busy) = tokio::join!(
+        helper.prompt("start the job, keep working, then answer"),
+        async {
+            // The job's id as soon as a request holds the start call's
+            // answer, then the job's end in the helper's completion feed.
+            let answered_by = Instant::now() + TURN_BOUND;
+            let mut started = host.stand_in.started_job("h2_start");
+            while started.is_none() && Instant::now() < answered_by {
+                tokio::time::sleep(SAMPLE).await;
+                started = host.stand_in.started_job("h2_start");
+            }
+            let ended = match &started {
+                Some(job_id) => helper.job_end_reaches_feed(job_id, JOB_END_BOUND).await,
+                None => false,
+            };
+            // Let go either way, so that the turn returns.
+            host.release(&busy_release);
+            ended
+        }
+    );
     let job_id = host
         .stand_in
         .answer("h2_start")
@@ -1235,7 +1654,7 @@ async fn a_helpers_own_shell_job_ends_before_it_replies_the_reply_after_it_is_th
     let result = helper_result(&job, &after);
     let runs = helper.events_named("run_started", from);
     println!(
-        "OBS {row} the job turn {outcome}; job {job_id}: {}; requests of the turn ({first_request}..{requests_after_turn}) whose new part named the job: {told:?}; runs started {runs}; model requests after the turn {unasked}",
+        "OBS {row} the job turn {outcome}; job {job_id}: {}; its end in the helper's feed while the foreground command was held: {ended_while_busy}; requests of the turn ({first_request}..{requests_after_turn}) whose new part named the job: {told:?}; runs started {runs}; model requests after the turn {unasked}",
         host.durable(&job_id).await
     );
     println!(
@@ -1244,6 +1663,10 @@ async fn a_helpers_own_shell_job_ends_before_it_replies_the_reply_after_it_is_th
     );
 
     assert_eq!(outcome, "completed");
+    assert!(
+        ended_while_busy,
+        "the job's end did not reach the helper's completion feed while its foreground command was held: the row shows nothing"
+    );
     assert_eq!(
         told.len(),
         1,

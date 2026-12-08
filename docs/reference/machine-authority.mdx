@@ -904,7 +904,7 @@ those controls; set `MACHINE_EXCLUSIVITY_GROUP=mob` to run a single group.
 
 At most two groups run concurrently. Each runner uses one TLC process
 with four workers, a 10 GiB heap and a 512 MiB young generation. Group limits
-are 70, 50, 100, 80 and 135 minutes respectively. These are projections: scale
+are 110, 60, 100, 80 and 135 minutes respectively. These are projections: scale
 the measured group and control time by the slow hosted factor 2.13, add 30
 minutes for setup, then allow at least 1.3 times that whole figure. Every later
 coverage addition must recalculate its group's budget. The coverage
@@ -953,7 +953,7 @@ several phases does not establish which shared phase was exercised. The seven
 machines requiring all-transition coverage retain that separate successor
 gate.
 
-The CI profile currently leaves 168 unresolved MeerkatMachine pairs and 64
+The CI profile currently leaves 114 unresolved MeerkatMachine pairs and 63
 MobMachine pairs blocked by empty domains. Every other machine has a zero
 allowance. The Mob count includes pairs whose record domains alias empty
 operators, not just literal empty sets in the configuration. A per-machine
@@ -1009,12 +1009,19 @@ by the caller's per-run cap, and uses the same worker and heap settings.
 
 The structural checker proves another 76 pairs exclusive, followed by the
 WorkDeclaredRows release pair through a positive existential condition, leaving
-289 unresolved pairs. This shrinks the baseline, without adding reachable-state
-coverage: the model inputs and bounds have not changed. The action-firing
-ratchet allows 101 unresolved pairs with neither action firing for
-MeerkatMachine and 77 for MobMachine, and zero for every other machine: 178 of
-289 in total. This is a different measurement from the 232 pairs blocked by
-empty domains. The nightly lane does not claim that all 289 pairs have been
+289 unresolved pairs. Those checker improvements add no reachable-state
+coverage. The image terminal guard repair removes fifteen real overlaps,
+leaving 274 pairs, and adds a separate witness described below. Quantified
+complements then remove eight checker gaps, leaving 266. Record-field
+congruence removes ten more, leaving 256. Image admission removes six real
+overlaps, leaving 250. Live-token known guards close twenty more, leaving 230.
+Known-key map congruence removes twelve Mob checker gaps, leaving 218.
+Bounded-successor reasoning removes three playback checker gaps, leaving 215.
+The measured action-firing ratchet now allows 21 unresolved pairs with neither
+action firing for MeerkatMachine and 44 for MobMachine, and zero for every
+other machine: 65 of 215 in total. This differs from the 177 pairs blocked by
+empty domains in the ordinary CI profiles. The nightly lane does not claim
+that all 215 pairs have been
 exercised, or that one representative owner covers every claim.
 
 The declared-rows proof extracts only scalar conditions independent of the
@@ -1031,6 +1038,63 @@ control that drops the separating standing condition must instead violate
 `NoAmbiguousTransition`. The four real TLC cases run once in the remaining
 group, or an ungrouped local run, with `--no-tests=fail`; another 15 local
 seconds fit within that group's existing 135-minute budget.
+
+The quantifier rule compares a universal and an existential over the exact
+same domain. Their bodies must conflict for the existential's witness, after
+capture-avoiding renaming. It never equates independent existential witnesses,
+assumes a universal's domain is nonempty, or exports tolerant body reads into
+strict guard context. This proves the seven phase-specific `ReleaseRunStarts`
+pairs and Mob's fresh replacement/unplaced host-bind pair without changing
+runtime guards. The unresolved baseline falls from 274 to 266.
+
+A separate run-start release witness begins with the original initializer and
+uses original initialization, registration, binding, preparation, retirement,
+executor exit and bound-runtime destruction actions. It retains all canonical
+invariants, the four hold-reason values, Deep cardinality bounds and eight-step
+limit. Both release arms must generate checked successors in all seven phases,
+independently of the static baseline. Empty and mixed held sets are included.
+Removing the Running still-held action must fail the coverage requirement even
+when TLC invariants pass; changing either quantifier must fail
+`NoAmbiguousTransition`. The ordinary CI sweep is retained. The host-bind
+structural proof adds no claim about reachable host-placement states.
+
+The positive release witness explored 6,678 generated states and 566 distinct
+states in 11 seconds locally. The profile contract and four real TLC controls
+took 59 seconds; another 75 local seconds are reserved for the supplement and
+controls in the 80-minute Meerkat budget used for that addition. That is a projected
+hosted allowance, not a measured hosted run.
+
+Record equality also propagates to matching field projections, including
+nested projections, until the finite equality classes stop changing. Equal
+fields do not imply equal records; different fields and unrelated records
+remain independent. An independent record interpreter checks the rule against
+64 environments and 4,883 jointly satisfiable pairs. This closes ten handoff
+pairs: claim, realization and denial versus their replays in Idle, Attached and
+Running, plus unresolved archival versus its replay in Retired. Removing the
+stored-record identity guard prevents each proof. Runtime guards remain
+unchanged.
+
+A separate handoff TLC witness retains the original initializer, checked
+actions and invariants. It reaches the three live phases and unresolved
+retirement through original lifecycle actions, supplies five valid record
+shapes for one request, and retains Deep cardinality bounds and eight steps.
+All 31 selected import, decision and replay actions must generate checked
+successors, independently of the static baseline. The canonical sweep and its
+empty payload-domain census stay separate. This covers the selected request
+and lifecycle paths, not arbitrary request identities or concurrent handoffs.
+
+Removing the Running realization replay must fail the action-coverage
+requirement even when invariants pass. Four controls remove the stored-record
+identity guard from the claim, realization, denial and archival replay actions
+and their corresponding guard predicates; each must violate
+`NoAmbiguousTransition`. These six real TLC runs execute once in the Meerkat
+group, or an ungrouped local Make run, with `--no-tests=fail`.
+
+The positive handoff witness explored 186 generated and 67 distinct states in
+11 seconds locally. Its profile contract and six real TLC controls took 82
+seconds. Reserving another 100 local seconds increases the Meerkat group from
+80 to 85 minutes under the existing slow-runner projection, setup allowance
+and margin. This is a projected hosted allowance, not a hosted measurement.
 
 Baseline reasons can name a conjunction as `invariant:first+second`; every
 name must identify a distinct invariant declared by that machine. This records
@@ -1147,28 +1211,275 @@ This separates context append deferred by a turn from append waiting for a
 conversation in Idle, Attached and Running. Those three baseline pairs name
 the invariant.
 
+Twelve more pairs use the existing
+`live_execution_binding_is_complete_and_channel_scoped` invariant: each of the
+four deferral families versus delivered replay in Idle, Attached and Running.
+The actual guards establish that the channel has an execution binding. The
+invariant then guarantees its channel session exists, and a deferral's exact
+queued edge equates the queued session to that present session. Delivered
+replay requires the queued session to be absent. The structural control
+instantiates the invariant only after proving membership in its quantified
+domain, and rejects the proof if the invariant, its scope clause, the binding
+facts, the queued edge or the replay edge is removed. An independent finite
+optional-session table pins the both-absent case that would otherwise escape.
+This adds no arithmetic assumption about native `u64` overflow and no new
+invariant. All twelve pairs remain in the baseline, attributed to the named
+invariant. With the three playback pairs removed by the bounded-successor
+proof and the supersession attribution below, the baseline has 215 entries:
+70 invariant-attributed and 145 unproven, including the remote-turn and
+placed-completion attributions below.
+
+Three supersession pairs use the existing
+`live_delegation_terminal_is_worker_bound` invariant. Cancellation requires a
+worker in `StartAuthorized` or `Running`; the other arm requires its terminal
+record. The invariant excludes both live phases whenever that record exists.
+The proof first derives membership in the invariant's quantified domain from
+the actual guards. Removing the invariant, either phase exclusion, the terminal
+membership guard or the live-worker guard prevents the proof. An independent
+32-row finite interpretation includes the two overlapping cases possible
+without the invariant. The three pairs stay in the baseline with that named
+reason; no runtime guard changes.
+
+Eleven remote-turn replay pairs use the existing
+`remote_turn_custody_sets_are_pairwise_disjoint` invariant. The original guards
+establish membership in pending or committed custody before the native control
+instantiates the corresponding universal exclusion. Removing the invariant,
+either arm's membership facts, or a necessary pairwise exclusion defeats that
+proof. A separate 64-environment interpretation covers two distinct obligations
+in the three sets, including overlaps admitted by each weakened partition.
+These are conditional proofs: the eleven pairs remain in the baseline.
+
+The remote-turn TLC supplement recovers an owner, a host and a placed member
+through original actions, then records, commits, resolves and acknowledges a
+remote turn, including each replay. It requires 29 checked actions across
+Running, Stopped and Completed. Its explicit witness profile retains the Deep
+cardinality bounds with a 12-step limit, while keeping the generated model,
+initializer, guards and invariants unchanged. Seven actual TLC runs cover the
+positive witness, separately committed and resolved commit replays, missing
+resolve-replay coverage, two broken partition updates and an overlapping replay
+guard. Destroyed pairs receive the conditional proof only: the original destroy
+path requires drained custody, so the witness claims no execution there. The
+original CI input-domain census remains separate from supplemental coverage.
+
+The local positive witness generated 465 states (130 distinct). Its seven TLC
+runs plus the profile contract took 60.57 test seconds with four workers and a
+10 GiB heap. The full Mob sweep completed in 92.62 seconds: ten of its 65 pairs
+had both actions firing, and 55 had neither, down from 64. The 63 empty-domain
+pairs in the original CI profile remain visible. Nightly runs the controls in
+the Mob group and reserves another 75 local seconds; the slow-runner projection
+is 3,362.45 seconds, covered by the new 60-minute job limit. This remains a
+projection until measured on a hosted runner.
+
+Eleven placed-completion replay pairs use two existing invariants. Nine use
+`placed_completion_custody_is_well_partitioned`: pending and resolved are
+exclusive, and cancellation requests belong to pending custody. The two
+fresh-record pairs use `placed_completion_sequences_are_bounded`: a held
+obligation cannot have a sequence newer than the recorded high-water mark.
+The native controls instantiate these universals only when the original
+guards entail membership, and remove each necessary guard, invariant and
+clause. An independent 1,728-environment interpretation covers two distinct
+obligations, three custody sets, sequences and the high-water mark. These are
+conditional proofs; all eleven pairs remain in the baseline.
+
+The placed-completion TLC supplement requires 43 checked actions covering
+record, cancellation, resolution, close, acknowledgement and disposal. Stop
+and Complete drain completion custody; the witness uses original pending and
+resolved recovery signals to restore custody afterwards, then exercises the
+Stopped and Completed replay arms. It preserves the generated model,
+initializer, guards and invariants, with Deep cardinality bounds and a local
+12-step limit. Seven real TLC runs cover the positive witness, omitted cancel
+replay, omitted Stopped recovery, two broken partition updates, a broken
+sequence update and an overlapping resolve-replay guard. No Destroyed custody
+execution is claimed. The original CI domain census remains separate.
+
+The local positive witness generated 1,020 states (187 distinct). Seven TLC
+runs and the profile contract took 59.27 test seconds with four workers and a
+10 GiB heap. The complete Mob sweep took 102.60 seconds: 21 of its 65 pairs had
+both actions firing and 44 had neither, down from 55. Its original 63
+empty-domain pairs remain visible. Nightly reserves another 75 local seconds
+for the witness and controls; the slow-runner projection is 3,570.13 seconds,
+within the existing 60-minute budget. Hosted timing remains unmeasured.
+
+Playback advance and replay compare the same stored segment with the previous
+segment and its successor. Both guards bound the previous segment below
+`u64::MAX`. The checker uses that explicit bound to separate a value from its
+successor within an equality class; it makes no arithmetic deduction when the
+bound is absent, belongs to another value, or is only in an unselected branch.
+Controls remove the bound from all three phase pairs. Independent finite
+oracles for unbounded and wrapping arithmetic preserve 52,506 jointly
+satisfiable pairs across 385 expressions and 432 environments. These are
+checker controls, not additional reachable-state coverage.
+
 A supplemental context-deferral witness starts at the original initialization,
 uses original lifecycle actions to construct an attached live channel, then
 branches into Idle, Attached and Running. In each phase it queues text-chat
 context, reaches conversation deferral, records a provider turn, and reaches
-turn deferral. It retains all generated invariants and Deep profile cardinality
-bounds, with a 24-step limit, unchanged CI parameter domains and explicit
-singleton payloads. The model and
-guards are unchanged; the supplemental next relation selects the witness
-paths. This checks these paths, not all live-channel states or input values.
-The original CI-profile run remains separate.
-The witness reaches conversation and turn deferral in each selected phase.
-The lane reports the action-firing census against the current structural
-baseline. Its nine required witness actions have their own fail-closed gate,
-independent of how many pairs remain unresolved.
+turn deferral. Other original-action paths queue voiced context and close the
+channel, deliver and replay an append, and complete a delegated result whose
+ambiguous delivery starts recovery at seed zero before cursor one is queued.
+A further path starts an assistant turn and advances and replays two playback
+segments in each phase, using the same original channel binding. From the
+delegation path, another branch supersedes a worker after start authorization
+and after it starts running; a third supersedes it after its terminal commits.
+Close-custody paths retain either the staged pending receipt or the activation
+receipt, revoke custody, record the close and replay the retained receipt.
+Separate runs omit each admission choice in turn and require both custody arms
+in all three phases, so one receipt form cannot hide missing coverage of the
+other. Original close-settlement deferral and resolution actions keep the
+closed paths live even when a negative control removes their replay action.
+The three custody/replay pairs remain structurally unproven: this adds bounded
+execution coverage without inventing a closed-channel invariant.
+It retains all generated invariants and Deep profile cardinality bounds,
+with the existing 24-step limit, unchanged CI parameter domains and explicit
+singleton payloads. The model and guards are unchanged; the supplemental next
+relation selects the witness paths. This checks these paths, not all
+live-channel states or input values. The original CI-profile run remains
+separate.
 
-All nine phase-specific deferral/provider-start actions must generate checked
-successors. The controls demonstrate that removing the Running branch passes
-TLC's invariants but fails that reachability requirement, and omitting the
-conversation-start update fails the named invariant. The Meerkat group alone
-runs the controls with `--no-tests=fail`; its 45-minute budget reserves another
-100 local seconds for the witness and controls under the existing slow-runner
-projection and setup margin.
+All thirty-nine phase-specific context, playback, supersession and close-custody
+actions must generate checked successors, independently of the unresolved-pair
+count.
+Fourteen real TLC runs cover the combined witness, two isolated receipt-form
+witnesses, and eleven negative controls. Five remove Running-phase coverage,
+Running delivered replay, Running playback replay, Running terminal
+supersession, or Running closed-custody replay: invariants still pass, but
+coverage must fail. Six mutants omit a conversation-start update, allow an
+execution binding without a channel session, remove the exact queued-edge guard to
+permit a close/replay overlap, change playback replay to accept the previous
+segment, admit a terminal worker in the cancellation arm, or remove the
+channel-binding guard from custody revocation so it overlaps closed replay.
+Each must fail its intended named invariant.
+
+The positive run generated 4,168 states, 2,698 distinct, in 11 seconds locally.
+The thirteen tests, including the profile contract and fourteen actual TLC
+runs, took 196 seconds excluding compilation.
+
+The Meerkat group alone runs them with `--no-tests=fail`. Close custody reserves
+another 100 local seconds beyond the context, playback and supersession
+reserves. The accumulated 1,494.85 local seconds project to 6,479.24 hosted
+seconds with the existing slow-runner factor, setup reserve and margin, within
+the 110-minute limit. This remains a projection until the grouped job runs hosted.
+
+Image admission has a separate supplemental witness for the four
+`BeginImageOperation` families in Idle, Attached and Running. Initialization,
+session registration, a model-routing baseline, an accepted outer image and
+activation of its scoped override reach the nested-operation cases. Binding
+and run preparation reach the other phases. The profile keeps the original
+model, invariants and Deep cardinality bounds, with an eight-step limit and
+three explicit string payloads; the ordinary CI sweep still runs.
+
+All twelve admission actions must generate checked successors. A missing
+Running approval-denial action must fail that coverage gate even when the
+remaining paths pass TLC. Two further controls restore the pre-fix approval
+guards in the original actions and companion predicates; each must violate
+`NoAmbiguousTransition`. The Make target runs these controls only in the
+Meerkat group, or when all groups are requested.
+
+Scoped-override conflict retains the released 0.9.21 dispatch priority over
+approval-unavailable and approval-denied outcomes. The two approval arms now
+require no active operation override. The change removes six real overlaps;
+it adds no refusal reason and changes no input or effect alphabet. A native
+and generic-oracle matrix of 1,152 cases covers baseline availability, active overrides,
+approval dispositions and reasons, scoped-override requests and realtime
+flags across all three phases. The local witness took 11 seconds and the
+four TLC cases plus profile contract took 54.65 seconds with four workers
+and a 10 GiB heap. The group reserves 75 additional local seconds and raises
+its projected timeout from 85 to 90 minutes, retaining the existing
+slow-runner factor, setup allowance and margin.
+
+Live-token admission has a separate supplemental witness for both WebRTC and
+WebSocket. It starts at the original initializer, registers a session, opens a
+live channel and issues one token per transport. Binding, preparation,
+retirement and executor exit reach Idle, Attached, Running, Retired and Stopped.
+The profile retains the original model and invariants and all Deep cardinality
+constraints; its explicit step bound is twelve, allowing the two token issues
+and repeated admission attempts. Both matching and mismatched channels, known
+and missing tokens, and times before and after expiry are explored.
+
+All sixty admission actions must generate checked successors. A control removes
+Running WebRTC consumed-token admission: TLC still completes, but the action
+coverage gate must fail. Two other controls remove the accepted arm's
+single-use exclusion, one per transport, and must violate
+`NoAmbiguousTransition`. These are reachable mutation controls; they do not
+claim that consumed-but-unknown tokens are reachable from initialization.
+The Make target runs the controls in the Meerkat group or the all-groups run.
+
+The consumed-token arms now also require a known token, preserving the released
+0.9.21 priority: unknown tokens already select a binding or not-found error
+before consumed-token handling. No declared invariant or recovery boundary is
+added. A native/generic-oracle matrix checks the released decision table over
+5,760 cases, including partial bindings, consumed-but-unknown recovered state,
+empty tokens, zero time and absent expiry records. A separate recovery test
+reads the SHA-bound lifecycle BLOB written by published rkat 0.8.10 through the
+current cold-recovery helper, then issues and uses tokens for both transports.
+That released record does not persist bearer-token maps; the test establishes
+recovery and subsequent use, not retention of old tokens. The local witness
+visited 434 distinct states (6,874 generated) in 12 seconds; the four TLC cases
+plus profile contract took 56.46 seconds with four workers and a 10 GiB heap.
+The nightly group reserves another 75 local seconds for these checks, raising
+the projected timeout from 90 to 95 minutes with the same slow-runner factor,
+setup allowance and margin.
+
+The Mob submit-work refusal checks use known-key map congruence: a tolerant
+map read and a strict read agree when that exact key is present. Equal inputs
+to the same pure map projection or set-membership test give equal results.
+This proves twelve more pairs exclusive without changing runtime guards,
+initializers or invariants. It does not infer a key from a skipped branch,
+identify different keys or maps from equal outputs, or enter quantified bodies.
+Independent controls evaluate 200 expressions in 1,296 finite environments;
+all 17,136 jointly satisfiable pairs retain a concrete shared witness.
+
+A separate Mob witness starts at the original initializer and uses the original
+roster, retirement, identity-entry, unreadable-entry, session-binding and
+runtime-destruction recovery actions. All nine Running submit-work refusal
+classifications must generate checked successors. The original model,
+invariants, input-domain census and complete Deep constraint, including its
+eight-step depth, are preserved; the witness supplies finite explicit payloads.
+A missing stale-session action must fail coverage even when TLC invariants
+pass. Weakening either the current-runtime liveness exclusion or the retiring
+member's fence check must instead violate `NoAmbiguousTransition`.
+
+The local witness generated 680 states (59 distinct) in seven seconds. Four
+real TLC cases plus the profile contract took 33.72 seconds with four workers
+and a 10 GiB heap. The full Mob sweep at that stage completed in 85.51 seconds. Of its 65
+remaining pairs, 63 were blocked by empty CI input domains; one pair had both
+actions firing and 64 had neither. The original domain census stays separate, and the
+supplement's successful action counts join only after its own requirements
+pass.
+The Make target runs its controls once in the Mob group or an all-groups run,
+with `--no-tests=fail`. Another 75 local seconds are reserved for the witness
+and controls; the existing slow-runner factor, setup allowance and margin
+raise the Mob group's projected timeout from 50 to 55 minutes. These finite
+runs establish the stated coverage, not unbounded reachability of every input.
+
+Image terminal classification has its own supplemental witness. Original
+initialization, session registration, binding, run preparation and image-plan
+recording reach Idle, Attached and Running. Each phase explores every generated
+observation, error-code and provider-text value, with status absent, 0, 200,
+408, 499, 504 and the model's finite upper bound. The witness retains the
+canonical invariants and Deep cardinality bounds, limits execution to eight
+steps, and uses two explicit string payloads. The ordinary CI sweep is retained.
+
+All eight classification families must generate checked successors in all
+three phases. This requirement remains after their guards are structurally
+proved disjoint. A real TLC control removes the Running refusal action: the
+remaining paths satisfy the invariants but fail required action coverage.
+Five further controls restore the timeout/cancellation overlaps in generated
+actions and their companion predicates; each must violate
+`NoAmbiguousTransition`. The Make target runs these controls only in the
+Meerkat group, or when all groups are requested.
+The local witness took 23 seconds and the positive/negative controls plus
+profile contract took 136 seconds with four workers and a 10 GiB heap.
+The group reserves 175 additional local seconds. Applying the existing
+slow-runner factor, setup allowance and margin raises its limit from 70 to
+80 minutes; this is a projection, pending a hosted grouped run.
+
+The guards preserve the previous dispatch order, including raw native-error
+inputs carrying an HTTP status: timeout precedes HTTP cancellation, followed
+by safety filtering and provider refusal. A 4,536-case matrix checks the
+native generated authority and generic oracle against that previous order,
+including absent operations and the full Rust `u64` upper bound. These finite
+checks establish the stated cases, not all possible runtime histories.
 
 On main after 0.9.21, the non-default `transition-exclusivity-checks` Cargo feature also checks
 generated Rust dispatch when debug assertions are enabled. It is forwarded by

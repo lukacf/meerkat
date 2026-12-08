@@ -4723,6 +4723,7 @@ BeginImageOperationScopedConflictRunning(operation_id, target_model, target_real
 
 BeginImageOperationApprovalUnavailableIdle(operation_id, target_model, target_realtime_capable, requires_approval, approval_available, approval_denied, approval_reason, realtime_detach_allowed, requires_scoped_override) ==
     /\ phase = "Idle"
+    /\ (model_routing_operation_override_id = None)
     /\ (requires_approval /\ ~(approval_available))
     /\ phase' = "Idle"
     /\ model_step_count' = model_step_count + 1
@@ -4734,6 +4735,7 @@ BeginImageOperationApprovalUnavailableIdle(operation_id, target_model, target_re
 
 BeginImageOperationApprovalUnavailableAttached(operation_id, target_model, target_realtime_capable, requires_approval, approval_available, approval_denied, approval_reason, realtime_detach_allowed, requires_scoped_override) ==
     /\ phase = "Attached"
+    /\ (model_routing_operation_override_id = None)
     /\ (requires_approval /\ ~(approval_available))
     /\ phase' = "Attached"
     /\ model_step_count' = model_step_count + 1
@@ -4745,6 +4747,7 @@ BeginImageOperationApprovalUnavailableAttached(operation_id, target_model, targe
 
 BeginImageOperationApprovalUnavailableRunning(operation_id, target_model, target_realtime_capable, requires_approval, approval_available, approval_denied, approval_reason, realtime_detach_allowed, requires_scoped_override) ==
     /\ phase = "Running"
+    /\ (model_routing_operation_override_id = None)
     /\ (requires_approval /\ ~(approval_available))
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
@@ -4756,6 +4759,7 @@ BeginImageOperationApprovalUnavailableRunning(operation_id, target_model, target
 
 BeginImageOperationApprovalDeniedIdle(operation_id, target_model, target_realtime_capable, requires_approval, approval_available, approval_denied, approval_reason, realtime_detach_allowed, requires_scoped_override) ==
     /\ phase = "Idle"
+    /\ (model_routing_operation_override_id = None)
     /\ (requires_approval /\ approval_available /\ approval_denied)
     /\ (approval_reason # None)
     /\ phase' = "Idle"
@@ -4771,6 +4775,7 @@ BeginImageOperationApprovalDeniedIdle(operation_id, target_model, target_realtim
 
 BeginImageOperationApprovalDeniedAttached(operation_id, target_model, target_realtime_capable, requires_approval, approval_available, approval_denied, approval_reason, realtime_detach_allowed, requires_scoped_override) ==
     /\ phase = "Attached"
+    /\ (model_routing_operation_override_id = None)
     /\ (requires_approval /\ approval_available /\ approval_denied)
     /\ (approval_reason # None)
     /\ phase' = "Attached"
@@ -4786,6 +4791,7 @@ BeginImageOperationApprovalDeniedAttached(operation_id, target_model, target_rea
 
 BeginImageOperationApprovalDeniedRunning(operation_id, target_model, target_realtime_capable, requires_approval, approval_available, approval_denied, approval_reason, realtime_detach_allowed, requires_scoped_override) ==
     /\ phase = "Running"
+    /\ (model_routing_operation_override_id = None)
     /\ (requires_approval /\ approval_available /\ approval_denied)
     /\ (approval_reason # None)
     /\ phase' = "Running"
@@ -5068,6 +5074,7 @@ ClassifyImageOperationTerminalCancelledIdle(operation_id, observation, http_stat
     /\ (operation_id \in DOMAIN model_routing_image_operation_phases)
     /\ (observation = "ProviderHttpError")
     /\ (http_status_code = Some(499))
+    /\ ((http_status_code # Some(408)) /\ (http_status_code # Some(504)) /\ (error_code # "GeminiDeadlineExceeded"))
     /\ phase' = "Idle"
     /\ model_step_count' = model_step_count + 1
     /\ model_routing_image_classified_terminals' = MapSet(model_routing_image_classified_terminals, operation_id, "Cancelled")
@@ -5080,6 +5087,7 @@ ClassifyImageOperationTerminalCancelledAttached(operation_id, observation, http_
     /\ (operation_id \in DOMAIN model_routing_image_operation_phases)
     /\ (observation = "ProviderHttpError")
     /\ (http_status_code = Some(499))
+    /\ ((http_status_code # Some(408)) /\ (http_status_code # Some(504)) /\ (error_code # "GeminiDeadlineExceeded"))
     /\ phase' = "Attached"
     /\ model_step_count' = model_step_count + 1
     /\ model_routing_image_classified_terminals' = MapSet(model_routing_image_classified_terminals, operation_id, "Cancelled")
@@ -5092,6 +5100,7 @@ ClassifyImageOperationTerminalCancelledRunning(operation_id, observation, http_s
     /\ (operation_id \in DOMAIN model_routing_image_operation_phases)
     /\ (observation = "ProviderHttpError")
     /\ (http_status_code = Some(499))
+    /\ ((http_status_code # Some(408)) /\ (http_status_code # Some(504)) /\ (error_code # "GeminiDeadlineExceeded"))
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
     /\ model_routing_image_classified_terminals' = MapSet(model_routing_image_classified_terminals, operation_id, "Cancelled")
@@ -5104,6 +5113,8 @@ ClassifyImageOperationTerminalSafetyFilteredIdle(operation_id, observation, http
     /\ (operation_id \in DOMAIN model_routing_image_operation_phases)
     /\ (IF (observation = "ProviderHttpError") THEN TRUE ELSE (observation = "ProviderNativeError"))
     /\ (IF (error_code = "OpenAiContentFilter") THEN TRUE ELSE (error_code = "GeminiSafety"))
+    /\ ((http_status_code # Some(408)) /\ (http_status_code # Some(504)) /\ (error_code # "GeminiDeadlineExceeded"))
+    /\ (IF (observation # "ProviderHttpError") THEN TRUE ELSE (http_status_code # Some(499)))
     /\ phase' = "Idle"
     /\ model_step_count' = model_step_count + 1
     /\ model_routing_image_classified_terminals' = MapSet(model_routing_image_classified_terminals, operation_id, "SafetyFiltered")
@@ -5116,6 +5127,8 @@ ClassifyImageOperationTerminalSafetyFilteredAttached(operation_id, observation, 
     /\ (operation_id \in DOMAIN model_routing_image_operation_phases)
     /\ (IF (observation = "ProviderHttpError") THEN TRUE ELSE (observation = "ProviderNativeError"))
     /\ (IF (error_code = "OpenAiContentFilter") THEN TRUE ELSE (error_code = "GeminiSafety"))
+    /\ ((http_status_code # Some(408)) /\ (http_status_code # Some(504)) /\ (error_code # "GeminiDeadlineExceeded"))
+    /\ (IF (observation # "ProviderHttpError") THEN TRUE ELSE (http_status_code # Some(499)))
     /\ phase' = "Attached"
     /\ model_step_count' = model_step_count + 1
     /\ model_routing_image_classified_terminals' = MapSet(model_routing_image_classified_terminals, operation_id, "SafetyFiltered")
@@ -5128,6 +5141,8 @@ ClassifyImageOperationTerminalSafetyFilteredRunning(operation_id, observation, h
     /\ (operation_id \in DOMAIN model_routing_image_operation_phases)
     /\ (IF (observation = "ProviderHttpError") THEN TRUE ELSE (observation = "ProviderNativeError"))
     /\ (IF (error_code = "OpenAiContentFilter") THEN TRUE ELSE (error_code = "GeminiSafety"))
+    /\ ((http_status_code # Some(408)) /\ (http_status_code # Some(504)) /\ (error_code # "GeminiDeadlineExceeded"))
+    /\ (IF (observation # "ProviderHttpError") THEN TRUE ELSE (http_status_code # Some(499)))
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
     /\ model_routing_image_classified_terminals' = MapSet(model_routing_image_classified_terminals, operation_id, "SafetyFiltered")
@@ -5140,6 +5155,8 @@ ClassifyImageOperationTerminalRefusedIdle(operation_id, observation, http_status
     /\ (operation_id \in DOMAIN model_routing_image_operation_phases)
     /\ (IF (observation = "ProviderHttpError") THEN TRUE ELSE (observation = "ProviderNativeError"))
     /\ (IF (error_code = "OpenAiModelRefusal") THEN TRUE ELSE (error_code = "GeminiModelRefusal"))
+    /\ ((http_status_code # Some(408)) /\ (http_status_code # Some(504)) /\ (error_code # "GeminiDeadlineExceeded"))
+    /\ (IF (observation # "ProviderHttpError") THEN TRUE ELSE (http_status_code # Some(499)))
     /\ phase' = "Idle"
     /\ model_step_count' = model_step_count + 1
     /\ model_routing_image_classified_terminals' = MapSet(model_routing_image_classified_terminals, operation_id, "RefusedByProvider")
@@ -5152,6 +5169,8 @@ ClassifyImageOperationTerminalRefusedAttached(operation_id, observation, http_st
     /\ (operation_id \in DOMAIN model_routing_image_operation_phases)
     /\ (IF (observation = "ProviderHttpError") THEN TRUE ELSE (observation = "ProviderNativeError"))
     /\ (IF (error_code = "OpenAiModelRefusal") THEN TRUE ELSE (error_code = "GeminiModelRefusal"))
+    /\ ((http_status_code # Some(408)) /\ (http_status_code # Some(504)) /\ (error_code # "GeminiDeadlineExceeded"))
+    /\ (IF (observation # "ProviderHttpError") THEN TRUE ELSE (http_status_code # Some(499)))
     /\ phase' = "Attached"
     /\ model_step_count' = model_step_count + 1
     /\ model_routing_image_classified_terminals' = MapSet(model_routing_image_classified_terminals, operation_id, "RefusedByProvider")
@@ -5164,6 +5183,8 @@ ClassifyImageOperationTerminalRefusedRunning(operation_id, observation, http_sta
     /\ (operation_id \in DOMAIN model_routing_image_operation_phases)
     /\ (IF (observation = "ProviderHttpError") THEN TRUE ELSE (observation = "ProviderNativeError"))
     /\ (IF (error_code = "OpenAiModelRefusal") THEN TRUE ELSE (error_code = "GeminiModelRefusal"))
+    /\ ((http_status_code # Some(408)) /\ (http_status_code # Some(504)) /\ (error_code # "GeminiDeadlineExceeded"))
+    /\ (IF (observation # "ProviderHttpError") THEN TRUE ELSE (http_status_code # Some(499)))
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
     /\ model_routing_image_classified_terminals' = MapSet(model_routing_image_classified_terminals, operation_id, "RefusedByProvider")
@@ -31056,6 +31077,7 @@ ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedIdle(arg_session_id, channel
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_webrtc_token_channel_by_token)
     /\ (token \in live_webrtc_consumed_tokens)
     /\ phase' = "Idle"
     /\ model_step_count' = model_step_count + 1
@@ -31069,6 +31091,7 @@ ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedAttached(arg_session_id, cha
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_webrtc_token_channel_by_token)
     /\ (token \in live_webrtc_consumed_tokens)
     /\ phase' = "Attached"
     /\ model_step_count' = model_step_count + 1
@@ -31082,6 +31105,7 @@ ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedRunning(arg_session_id, chan
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_webrtc_token_channel_by_token)
     /\ (token \in live_webrtc_consumed_tokens)
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
@@ -31095,6 +31119,7 @@ ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedRetired(arg_session_id, chan
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_webrtc_token_channel_by_token)
     /\ (token \in live_webrtc_consumed_tokens)
     /\ phase' = "Retired"
     /\ model_step_count' = model_step_count + 1
@@ -31108,6 +31133,7 @@ ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedStopped(arg_session_id, chan
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_webrtc_token_channel_by_token)
     /\ (token \in live_webrtc_consumed_tokens)
     /\ phase' = "Stopped"
     /\ model_step_count' = model_step_count + 1
@@ -31777,6 +31803,7 @@ ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedIdle(arg_session_id, chann
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_websocket_token_channel_by_token)
     /\ (token \in live_websocket_consumed_tokens)
     /\ phase' = "Idle"
     /\ model_step_count' = model_step_count + 1
@@ -31790,6 +31817,7 @@ ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedAttached(arg_session_id, c
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_websocket_token_channel_by_token)
     /\ (token \in live_websocket_consumed_tokens)
     /\ phase' = "Attached"
     /\ model_step_count' = model_step_count + 1
@@ -31803,6 +31831,7 @@ ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedRunning(arg_session_id, ch
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_websocket_token_channel_by_token)
     /\ (token \in live_websocket_consumed_tokens)
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
@@ -31816,6 +31845,7 @@ ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedRetired(arg_session_id, ch
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_websocket_token_channel_by_token)
     /\ (token \in live_websocket_consumed_tokens)
     /\ phase' = "Retired"
     /\ model_step_count' = model_step_count + 1
@@ -31829,6 +31859,7 @@ ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedStopped(arg_session_id, ch
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_websocket_token_channel_by_token)
     /\ (token \in live_websocket_consumed_tokens)
     /\ phase' = "Stopped"
     /\ model_step_count' = model_step_count + 1

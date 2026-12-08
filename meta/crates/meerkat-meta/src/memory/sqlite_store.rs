@@ -1653,6 +1653,10 @@ impl SqliteAgentMemoryStore {
         self.owned_before(false)?;
         meerkat_sqlite::apply_domain_migrations(&mut conn, &META_MEMORY_DOMAIN)
             .map_err(sqlite_store_err)?;
+        // A storage of review-by times of a later version than this build
+        // knows is said once, here, for this open of the realm file. It is
+        // one read of the ledger and writes nothing.
+        review_by::warn_of_a_later_storage(&conn, realm);
         let now = now_ms();
         // Stage GC spares tokens referenced by a still-pending gated
         // promotion (§10.2) — the operator's decision window outranks the

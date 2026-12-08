@@ -22,6 +22,13 @@
 //! time in the transaction that forgets it. A binary that knows nothing of
 //! the side table leaves the row behind when it forgets a record: the row
 //! then names no active revision and no read answers it.
+//!
+//! A side storage of a later version than this build knows is what a step
+//! back from a later release leaves. This build then does what a release
+//! before review-by times does with the file: it reads no time, so every
+//! reader gets the order it had before them, and a forget or a purge
+//! leaves the side table alone. It writes no time either, and says so to
+//! whoever asks for one. An open of such a file says it once in the log.
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -31,9 +38,15 @@ use super::{
     SqliteAgentMemoryStore, active_revision_of, first_revision_id, held_revision_of, json_string,
     now_ms, sql_err, sqlite_store_err,
 };
-use crate::identity_first::agent_memory::{AgentMemoryError, RecordReviewBy, ReviewByOutcome};
+use crate::identity_first::agent_memory::{
+    AgentMemoryError, RecordReviewBy, ReviewByOutcome, review_by_later_storage_sentence,
+};
 use crate::memory::records::{MemoryAuthor, MemoryId, MemoryScope};
 use crate::memory::staged::StagedBatchKind;
+
+/// The version of the side storage this build reads and writes. A realm
+/// file whose storage is of a later version is one a later release left.
+pub(crate) const REVIEW_BY_STORAGE_VERSION: i64 = 1;
 
 /// The schema domain of the review-by times in a realm file: one table.
 ///
@@ -45,12 +58,12 @@ pub(crate) const META_MEMORY_REVIEW_BY_DOMAIN: meerkat_sqlite::SchemaDomain =
     meerkat_sqlite::SchemaDomain {
         name: "meta-memory-review-by",
         migrations: &[meerkat_sqlite::Migration {
-            version: 1,
+            version: REVIEW_BY_STORAGE_VERSION,
             name: "review-by-times",
             apply: migration_0001_review_by_times,
         }],
         initialize_current: migration_0001_review_by_times,
-        allowed_existing_versions: &[1],
+        allowed_existing_versions: &[REVIEW_BY_STORAGE_VERSION],
         bridge_recoverable_versions: &[],
         released_predecessors: &[],
         owned_objects: &[meerkat_sqlite::SchemaObject {
@@ -76,14 +89,64 @@ fn migration_0001_review_by_times(tx: &Transaction<'_>) -> Result<(), rusqlite::
     )
 }
 
-/// Whether the realm file holds the side storage. A read asks this first
-/// and answers "no time" for a file without it, creating nothing. A storage
-/// this build cannot read (a later version, or a table that is not this
+/// What a realm file holds of the side storage.
+enum ReviewByStorage {
+    /// None: no time was ever set in this file.
+    Absent,
+    /// The storage this build reads and writes.
+    Readable,
+    /// A storage of a later version than this build knows, as a step back
+    /// from a later release leaves it. Memory goes on working without
+    /// times: nothing is read from such storage, so every reader is
+    /// answered the order it had before review-by times, which is what a
+    /// release before them does with such a file, and nothing is written
+    /// to it.
+    Later {
+        stored_version: i64,
+        known_version: i64,
+    },
+}
+
+/// What the realm file holds of the side storage. A read asks this first
+/// and answers "no time" for a file without the storage and for one whose
+/// storage is of a later version, creating nothing. A storage of this
+/// build's own version that it cannot read (a table that is not this
 /// schema) is an error, never "none".
-pub(super) fn review_by_storage_exists(conn: &Connection) -> Result<bool, AgentMemoryError> {
-    meerkat_sqlite::preflight_domain_version(conn, &META_MEMORY_REVIEW_BY_DOMAIN)
-        .map(|version| version.is_some())
-        .map_err(sqlite_store_err)
+///
+/// The ledger's check and the version it found are one read: the later
+/// version is the one the check refused, not a second look at the row.
+fn review_by_storage(conn: &Connection) -> Result<ReviewByStorage, AgentMemoryError> {
+    match meerkat_sqlite::preflight_domain_version(conn, &META_MEMORY_REVIEW_BY_DOMAIN) {
+        Ok(Some(_)) => Ok(ReviewByStorage::Readable),
+        Ok(None) => Ok(ReviewByStorage::Absent),
+        Err(meerkat_sqlite::SqliteStoreError::SchemaFromTheFuture {
+            found, supported, ..
+        }) => Ok(ReviewByStorage::Later {
+            stored_version: found,
+            known_version: supported,
+        }),
+        Err(other) => Err(sqlite_store_err(other)),
+    }
+}
+
+/// Say once, as a realm file is opened, that its storage of the times is of
+/// a later version than this build knows. It is one read of the ledger and
+/// writes nothing. Any other state of the storage is said by no line here:
+/// a read answers it.
+pub(super) fn warn_of_a_later_storage(conn: &Connection, realm: &str) {
+    if let Ok(ReviewByStorage::Later {
+        stored_version,
+        known_version,
+    }) = review_by_storage(conn)
+    {
+        tracing::warn!(
+            realm,
+            stored_version,
+            known_version,
+            "agent memory: {}",
+            review_by_later_storage_sentence(stored_version, known_version)
+        );
+    }
 }
 
 /// Give the realm file its side storage where it has none, and check the
@@ -91,10 +154,19 @@ pub(super) fn review_by_storage_exists(conn: &Connection) -> Result<bool, AgentM
 /// transaction: the ledger's runner owns the transaction that creates a
 /// domain, and of two connections that both find none the second creates
 /// nothing.
-fn provision_review_by_storage(conn: &mut Connection) -> Result<(), AgentMemoryError> {
-    meerkat_sqlite::apply_domain_migrations(conn, &META_MEMORY_REVIEW_BY_DOMAIN)
-        .map(|_| ())
-        .map_err(sqlite_store_err)
+///
+/// `Some((stored, known))` where the ledger refuses because the storage is
+/// of a later version than this build knows: nothing was made or changed.
+fn provision_review_by_storage(
+    conn: &mut Connection,
+) -> Result<Option<(i64, i64)>, AgentMemoryError> {
+    match meerkat_sqlite::apply_domain_migrations(conn, &META_MEMORY_REVIEW_BY_DOMAIN) {
+        Ok(_) => Ok(None),
+        Err(meerkat_sqlite::SqliteStoreError::SchemaFromTheFuture {
+            found, supported, ..
+        }) => Ok(Some((found, supported))),
+        Err(other) => Err(sqlite_store_err(other)),
+    }
 }
 
 /// The record `memory_id` names in `scope` and its active revision, in that
@@ -137,7 +209,8 @@ struct SideRow {
 
 /// The time of each record of `scope` that holds one and has an active
 /// revision, in the order of the records' ids. A file without the side
-/// storage answers none, and nothing is created.
+/// storage answers none, and so does a file whose storage is of a later
+/// version than this build knows; nothing is created.
 ///
 /// The read starts from the side rows: one statement joins each to the
 /// `records` row its pointer names, by primary key, and keeps the rows of
@@ -148,7 +221,8 @@ pub(super) fn scope_review_by(
     conn: &Connection,
     scope: &MemoryScope,
 ) -> Result<Vec<RecordReviewBy>, AgentMemoryError> {
-    if !review_by_storage_exists(conn)? {
+    // No storage, or one of a later version: no times.
+    if !matches!(review_by_storage(conn)?, ReviewByStorage::Readable) {
         return Ok(Vec::new());
     }
     let rows: Vec<SideRow> = {
@@ -300,11 +374,15 @@ pub(super) fn is_active_revision(
 
 /// Drop the time of the record `record_id`, in the caller's transaction. A
 /// file without the side storage has none to drop, and nothing is created.
+/// A storage of a later version than this build knows is not touched: the
+/// forget or the purge that calls this does what a release before
+/// review-by times does on such a file.
 pub(super) fn drop_time_of_record(
     conn: &Connection,
     record_id: &str,
 ) -> Result<(), AgentMemoryError> {
-    if !review_by_storage_exists(conn)? {
+    // No storage, or one of a later version: nothing to drop here.
+    if !matches!(review_by_storage(conn)?, ReviewByStorage::Readable) {
         return Ok(());
     }
     conn.execute(
@@ -330,9 +408,14 @@ impl SqliteAgentMemoryStore {
     /// one, so a held author learns nothing from it. An author the gate does
     /// not hold, and every author that is no model, goes on.
     ///
-    /// The record is found next: a call that names no record of `scope` is
-    /// refused in one form, whether another scope holds the id or none
-    /// does, and creates nothing.
+    /// The realm's storage of the times is read next. One of a later
+    /// version than this build knows takes no write: the answer names both
+    /// versions and nothing of the record, whether or not `memory_id` names
+    /// one, and nothing is set, moved or cleared.
+    ///
+    /// The record is found after that: a call that names no record of
+    /// `scope` is refused in one form, whether another scope holds the id
+    /// or none does, and creates nothing.
     ///
     /// The time is written under the write lock with the revision that is
     /// active then, also across processes that share the realm file.
@@ -366,6 +449,16 @@ impl SqliteAgentMemoryStore {
             return Ok(ReviewByOutcome::Held { reason });
         }
         self.with_realm_conn(scope.realm(), |conn| {
+            if let ReviewByStorage::Later {
+                stored_version,
+                known_version,
+            } = review_by_storage(conn)?
+            {
+                return Ok(ReviewByOutcome::LaterStorage {
+                    stored_version,
+                    known_version,
+                });
+            }
             let (record_id, _) = record_and_active_revision(conn, scope, &memory_id)?;
             let Some(stored_time) = stored_time else {
                 drop_time_of_record(conn, &record_id)?;
@@ -374,7 +467,15 @@ impl SqliteAgentMemoryStore {
                     review_by_ms: None,
                 });
             };
-            provision_review_by_storage(conn)?;
+            // Another process may have stepped the storage on since it was
+            // read above: the ledger then refuses the provisioning, and the
+            // answer is the one a later storage gets.
+            if let Some((stored_version, known_version)) = provision_review_by_storage(conn)? {
+                return Ok(ReviewByOutcome::LaterStorage {
+                    stored_version,
+                    known_version,
+                });
+            }
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_err)?;

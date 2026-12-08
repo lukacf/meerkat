@@ -2396,17 +2396,42 @@ fn count_files_in(dir: &Path) -> usize {
 /// (`<root>/<pct-encoded-realm>.sqlite3`, feature-owned relative layout):
 /// the launch mob's realm files, directly in the root, then those of each
 /// mob the launch hosts beside it ([`memory_store_dirs`]).
+///
+/// A realm file whose storage of review-by times is of a later version
+/// than this build knows gets a warning
+/// ([`FINDING_MEMORY_REVIEW_BY_LATER_VERSION`]) in the words the memory
+/// store logs when it opens such a file.
 fn sweep_memory_root(
     memory_root: &Path,
     left_out: &MobStoresLeftOut,
     entry: &mut StorageInventoryEntry,
     out: &mut StorageDiagnosis,
 ) {
+    let known_version = crate::memory::sqlite_store::review_by::REVIEW_BY_STORAGE_VERSION;
     for store_dir in memory_store_dirs_swept(memory_root, left_out) {
         for db_path in realm_databases_in(&store_dir) {
-            entry
-                .databases
-                .push(inspect_database(&db_path, MEMORY_LEDGER_DOMAINS, out));
+            let inventory = inspect_database(&db_path, MEMORY_LEDGER_DOMAINS, out);
+            let stored_version = inventory
+                .domains
+                .iter()
+                .find(|(domain, _)| domain == MEMORY_REVIEW_BY_LEDGER_DOMAIN)
+                .and_then(|(_, version)| *version);
+            if let Some(stored_version) = stored_version
+                && stored_version > known_version
+            {
+                out.findings.push(
+                    StorageFinding::new(
+                        FindingSeverity::Warning,
+                        FINDING_MEMORY_REVIEW_BY_LATER_VERSION,
+                        crate::identity_first::agent_memory::review_by_later_storage_sentence(
+                            stored_version,
+                            known_version,
+                        ),
+                    )
+                    .with_path(db_path),
+                );
+            }
+            entry.databases.push(inventory);
         }
     }
 }

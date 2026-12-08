@@ -737,7 +737,7 @@ A condition exists only where the embedder's host registers a condition host
 (`ScheduleConditionHost`, attached with
 `ScheduleService::attach_condition_host` or
 `SharedScheduleTargetAdapter::with_condition_host`). No stock host (`rkat`,
-`rkat-rpc`, `rkat-rest`, the MCP server) registers one on main. The create
+`rkat-rpc`, `rkat-rest`, the MCP server) registers one. The create
 and update tool schemas offer `condition` only where a condition host is
 registered. The offer follows the live host, so a host attached after
 sessions exist changes the two schemas from then on. A write that names a

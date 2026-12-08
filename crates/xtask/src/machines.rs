@@ -11,11 +11,12 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, ValueEnum};
 use meerkat_machine_codegen::{
     composition_route_coverage_operator_name, composition_scheduler_coverage_operator_name,
-    composition_witness_cfg_name, merge_mapping_document, render_composition_ci_cfg,
-    render_composition_contract_markdown, render_composition_driver,
+    composition_witness_cfg_name, machine_exclusivity_transition_names, merge_mapping_document,
+    render_composition_ci_cfg, render_composition_contract_markdown, render_composition_driver,
     render_composition_mapping_coverage, render_composition_semantic_model,
     render_composition_witness_cfg, render_generated_kernel_mod, render_machine_ci_cfg,
-    render_machine_contract_markdown, render_machine_kernel_module,
+    render_machine_contract_markdown, render_machine_exclusivity_cfg,
+    render_machine_exclusivity_model, render_machine_kernel_module,
     render_machine_mapping_coverage, render_machine_semantic_model,
 };
 use meerkat_machine_schema::{
@@ -63,6 +64,10 @@ pub struct VerifyArgs {
     /// Cargo-backed post-checks are covered by Bazel test targets instead.
     #[arg(long)]
     skip_cargo_tests: bool,
+    /// Run standalone transition-exclusivity companions instead of the canonical models.
+    /// With --all this selects machines only; compositions have no companion.
+    #[arg(long, conflicts_with = "compositions")]
+    exclusivity: bool,
     /// TLC config profile to run.
     #[arg(long, value_enum, default_value_t = VerifyProfile::Ci)]
     profile: VerifyProfile,
@@ -134,7 +139,10 @@ pub fn machine_verify(args: VerifyArgs) -> Result<()> {
     let registry = CanonicalRegistry::load();
     registry.validate()?;
 
-    let selection = registry.select(&args.selection)?;
+    let mut selection = registry.select(&args.selection)?;
+    if args.exclusivity {
+        selection.compositions.clear();
+    }
     let root = repo_root()?;
     let budget = TlcRunBudget::resolve(args.workers, args.tlc_run_cap_secs)?;
     let skip_tlc_compositions =
@@ -147,15 +155,7 @@ pub fn machine_verify(args: VerifyArgs) -> Result<()> {
         !args.skip_tlc,
         budget.cap.as_secs()
     );
-    machine_verify_at_root(
-        &root,
-        &selection,
-        !args.skip_tlc,
-        !args.skip_cargo_tests,
-        args.profile,
-        budget,
-        &skip_tlc_compositions,
-    )
+    machine_verify_at_root(&root, &selection, &args, budget, &skip_tlc_compositions)
 }
 
 pub fn machine_hopcroft(args: HopcroftArgs) -> Result<()> {
@@ -315,6 +315,20 @@ pub fn machine_codegen_at_root(root: &Path, selection: &Selection) -> Result<()>
             &machine_deep_path(root, &machine.slug),
             &render_machine_ci_cfg(&machine.schema, true)?,
         )?;
+        let dir = machine_dir(root, &machine.slug);
+        write_generated(
+            &dir.join("exclusivity.tla"),
+            &render_machine_exclusivity_model(&machine.schema)?,
+        )?;
+        for (deep, name) in [
+            (false, "exclusivity-ci.cfg"),
+            (true, "exclusivity-deep.cfg"),
+        ] {
+            write_generated(
+                &dir.join(name),
+                &render_machine_exclusivity_cfg(&machine.schema, deep)?,
+            )?;
+        }
         write_generated(
             &machine_contract_path(root, &machine.slug),
             &render_machine_contract_markdown(&machine.schema, &machine.coverage),
@@ -416,32 +430,37 @@ pub fn machine_codegen_at_root(root: &Path, selection: &Selection) -> Result<()>
 fn machine_verify_at_root(
     root: &Path,
     selection: &Selection,
-    run_tlc: bool,
-    run_cargo_tests: bool,
-    profile: VerifyProfile,
+    args: &VerifyArgs,
     budget: TlcRunBudget,
     skip_tlc_compositions: &BTreeSet<String>,
 ) -> Result<()> {
     ensure_no_drift(root, selection)?;
 
-    if run_tlc {
-        run_tlc_lane(root, selection, profile, budget, skip_tlc_compositions)?;
-    } else {
+    if args.skip_tlc {
         for machine in &selection.machines {
             println!("machine: {}", machine.schema.machine);
         }
         for composition in &selection.compositions {
             println!("composition: {}", composition.schema.name);
         }
+    } else {
+        run_tlc_lane(
+            root,
+            selection,
+            args.profile,
+            args.exclusivity,
+            budget,
+            skip_tlc_compositions,
+        )?;
     }
 
-    if run_cargo_tests {
+    if args.skip_cargo_tests {
+        println!("skipping Cargo-backed machine kernel/owner tests");
+    } else {
         run_generated_kernel_tests(root)?;
         for machine in &selection.machines {
             run_machine_owner_tests(root, machine)?;
         }
-    } else {
-        println!("skipping Cargo-backed machine kernel/owner tests");
     }
 
     Ok(())
@@ -471,9 +490,15 @@ fn run_tlc_lane(
     root: &Path,
     selection: &Selection,
     profile: VerifyProfile,
+    exclusivity: bool,
     budget: TlcRunBudget,
     skip_tlc_compositions: &BTreeSet<String>,
 ) -> Result<()> {
+    let baseline = if exclusivity {
+        read_exclusivity_baseline(root)?
+    } else {
+        Vec::new()
+    };
     let mut failures = Vec::new();
     let mut jobs = Vec::new();
     for index in 0..selection.machines.len() {
@@ -518,14 +543,22 @@ fn run_tlc_lane(
     let results = run_lane_jobs(&jobs, concurrency, |job| match *job {
         LaneJob::Machine(index) => {
             let machine = &selection.machines[index];
-            let capture = run_tlc_capture(
+            let mut capture = run_tlc_capture(
                 &machine_dir(root, &machine.slug),
                 &machine.slug,
-                lane_profile_config(profile),
+                machine_profile_config(profile, exclusivity),
                 profile,
                 job_budget,
-                machine_requires_transition_coverage(&machine.schema, profile),
+                machine_requires_transition_coverage(&machine.schema, profile)
+                    || (exclusivity
+                        && has_unresolved_exclusivity_pairs(&machine.schema, &baseline)),
             );
+            capture.result = capture.result.and_then(|mut coverage| {
+                if exclusivity && let Some(coverage) = &mut coverage {
+                    credit_machine_exclusivity_coverage(&machine.schema, coverage)?;
+                }
+                Ok(coverage)
+            });
             LaneJobResult {
                 output: capture.output,
                 coverage: capture.result,
@@ -568,6 +601,51 @@ fn run_tlc_lane(
             bail!("lane result missing for machine {}", machine.schema.machine);
         };
         print!("{}", result.output);
+        if exclusivity {
+            match exclusivity_domain_census(&machine.schema, &baseline, &result.output) {
+                Ok(census) => {
+                    println!(
+                        "exclusivity payload-domain eligibility: {}: {} unresolved pairs, {} eligible, {} blocked by empty domains (not a reachability proof)",
+                        machine.schema.machine,
+                        census.total,
+                        census.total - census.empty,
+                        census.empty
+                    );
+                    if let Err(err) =
+                        check_exclusivity_domain_ratchet(&machine.schema, profile, &census)
+                    {
+                        failures.push(format!("machine {}: {err:#}", machine.schema.machine));
+                    }
+                }
+                Err(err) => failures.push(format!("machine {}: {err:#}", machine.schema.machine)),
+            }
+            match result.coverage.as_ref().ok().and_then(Option::as_ref) {
+                Some(coverage) => {
+                    let census = exclusivity_action_census(&machine.schema, &baseline, coverage);
+                    println!(
+                        "exclusivity action-firing census: {}: {} unresolved pairs, {} with at least one arm firing, {} with both, {} with neither (aggregate action coverage, not phase-specific)",
+                        machine.schema.machine,
+                        census.total,
+                        census.total - census.neither,
+                        census.both,
+                        census.neither
+                    );
+                    if let Err(err) = check_exclusivity_action_ratchet(&machine.schema, &census) {
+                        failures.push(format!("machine {}: {err:#}", machine.schema.machine));
+                    }
+                }
+                None if !has_unresolved_exclusivity_pairs(&machine.schema, &baseline) => {
+                    println!(
+                        "exclusivity action-firing census: {}: no unresolved baseline pairs; additional action counters not required",
+                        machine.schema.machine
+                    );
+                }
+                None => failures.push(format!(
+                    "machine {}: companion action coverage missing",
+                    machine.schema.machine
+                )),
+            }
+        }
         match result.coverage {
             Ok(Some(coverage))
                 if machine_requires_transition_coverage(&machine.schema, profile) =>
@@ -714,6 +792,14 @@ fn run_tlc_lane(
                 .collect::<Vec<_>>()
                 .join("\n")
         )
+    }
+}
+
+fn machine_profile_config(profile: VerifyProfile, exclusivity: bool) -> &'static str {
+    match (profile, exclusivity) {
+        (VerifyProfile::Ci, true) => "exclusivity-ci.cfg",
+        (VerifyProfile::Deep, true) => "exclusivity-deep.cfg",
+        (_, false) => lane_profile_config(profile),
     }
 }
 
@@ -872,6 +958,22 @@ pub fn collect_drift_mismatches(root: &Path, selection: &Selection) -> Result<Ve
             &render_machine_ci_cfg(&machine.schema, true)?,
             &mut mismatches,
         )?;
+        let dir = machine_dir(root, &machine.slug);
+        compare_generated(
+            &dir.join("exclusivity.tla"),
+            &render_machine_exclusivity_model(&machine.schema)?,
+            &mut mismatches,
+        )?;
+        for (deep, name) in [
+            (false, "exclusivity-ci.cfg"),
+            (true, "exclusivity-deep.cfg"),
+        ] {
+            compare_generated(
+                &dir.join(name),
+                &render_machine_exclusivity_cfg(&machine.schema, deep)?,
+                &mut mismatches,
+            )?;
+        }
         compare_generated(
             &machine_contract_path(root, &machine.slug),
             &render_machine_contract_markdown(&machine.schema, &machine.coverage),
@@ -4043,7 +4145,11 @@ fn run_tlc_capture_inner(
     require_coverage: bool,
     output: &mut String,
 ) -> Result<Option<TlcCoverageSummary>> {
-    let model = dir.join("model.tla");
+    let model = dir.join(if config_name.starts_with("exclusivity-") {
+        "exclusivity.tla"
+    } else {
+        "model.tla"
+    });
     let config = dir.join(config_name);
 
     if !model.exists() || !config.exists() {
@@ -4134,6 +4240,16 @@ fn run_tlc_capture_inner(
             .into());
         }
         Some(status) if !tlc_run_succeeded(&status) => {
+            if combined.contains("Java ran out of memory")
+                || combined.contains("java.lang.OutOfMemoryError")
+                || combined.contains("Java heap space")
+            {
+                output.push_str(
+                    "TLC JVM memory exhausted: verification FAILED. Preserve the measured JVM \
+                     settings; use a larger runner with a measured heap budget or split the model \
+                     into bounded profiles. Raising the time cap does not fix a heap failure.\n",
+                );
+            }
             return Err(TlcRunError::Failed {
                 slug: slug.to_owned(),
                 config: config_name.to_owned(),
@@ -4582,6 +4698,260 @@ fn machine_requires_transition_coverage(schema: &MachineSchema, profile: VerifyP
             .tlc_model
             .as_ref()
             .is_some_and(|model| model.require_ci_transition_coverage)
+}
+
+/// The structural guard test owns this baseline. Read its literal with the
+/// Rust parser, rather than maintaining a second list of unresolved pairs.
+/// This is only used by the explicit companion lane in a repository checkout.
+fn read_exclusivity_baseline(root: &Path) -> Result<Vec<ExclusivityPair>> {
+    let source = fs::read_to_string(
+        root.join("crates/meerkat-machine-schema/tests/transition_arm_exclusivity.rs"),
+    )?;
+    let file = syn::parse_file(&source)?;
+    let literal = file
+        .items
+        .iter()
+        .find_map(|item| match item {
+            syn::Item::Const(item) if item.ident == "BASELINE" => match item.expr.as_ref() {
+                syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(value),
+                    ..
+                }) => Some(value.value()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .context("structural exclusivity BASELINE must be a string literal")?;
+    parse_exclusivity_baseline(&literal)
+}
+
+#[derive(Debug, Clone)]
+struct ExclusivityPair {
+    machine: String,
+    phase: String,
+    trigger: String,
+    first: String,
+    second: String,
+}
+
+fn parse_exclusivity_baseline(literal: &str) -> Result<Vec<ExclusivityPair>> {
+    let mut pairs = Vec::new();
+    let mut seen = BTreeSet::new();
+    for line in literal
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+    {
+        let fields = line.split_whitespace().collect::<Vec<_>>();
+        let [machine, phase, trigger, first, second, _reason] = fields.as_slice() else {
+            bail!("invalid structural exclusivity baseline row: {line}");
+        };
+        if first >= second || !seen.insert(fields[..5].join(" ")) {
+            bail!("unordered or duplicate structural exclusivity baseline row: {line}");
+        }
+        pairs.push(ExclusivityPair {
+            machine: (*machine).into(),
+            phase: (*phase).into(),
+            trigger: (*trigger).into(),
+            first: (*first).into(),
+            second: (*second).into(),
+        });
+    }
+    if pairs.is_empty() {
+        bail!("empty structural exclusivity baseline");
+    }
+    Ok(pairs)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ExclusivityDomainCensus {
+    total: usize,
+    empty: usize,
+}
+
+fn exclusivity_trigger(arm: &meerkat_machine_schema::TransitionSchema) -> String {
+    let namespace = if matches!(arm.on, meerkat_machine_schema::TriggerMatch::Signal { .. }) {
+        "signal"
+    } else {
+        "input"
+    };
+    format!("{namespace}:{}", arm.on.variant_str())
+}
+
+/// The companion prints TLC's evaluation of its actual payload domains.
+/// This deliberately does not call eligible pairs "covered": state bounds,
+/// guards and representative values can still prevent a check from firing.
+fn exclusivity_domain_census(
+    schema: &MachineSchema,
+    baseline: &[ExclusivityPair],
+    output: &str,
+) -> Result<ExclusivityDomainCensus> {
+    let expected = schema
+        .transitions
+        .iter()
+        .map(exclusivity_trigger)
+        .collect::<BTreeSet<_>>();
+    let mut domains = BTreeMap::new();
+    for line in output.lines() {
+        let line = line.trim().trim_matches('"');
+        let Some(row) = line.strip_prefix("MEERKAT_EXCLUSIVITY_DOMAIN ") else {
+            continue;
+        };
+        let fields = row.split_whitespace().collect::<Vec<_>>();
+        let [trigger, status] = fields.as_slice() else {
+            bail!("invalid TLC domain census row: {row}");
+        };
+        let eligible = match *status {
+            "eligible" => true,
+            "empty" => false,
+            _ => bail!("invalid TLC domain status: {row}"),
+        };
+        if !expected.contains(*trigger) || domains.insert((*trigger).to_owned(), eligible).is_some()
+        {
+            bail!("unknown or duplicate TLC domain census trigger: {trigger}");
+        }
+    }
+    if domains.keys().cloned().collect::<BTreeSet<_>>() != expected {
+        bail!(
+            "TLC domain census is incomplete: {} of {} triggers reported",
+            domains.len(),
+            expected.len()
+        );
+    }
+    let mut census = ExclusivityDomainCensus { total: 0, empty: 0 };
+    for pair in baseline
+        .iter()
+        .filter(|pair| pair.machine == schema.machine.as_str())
+    {
+        for name in [&pair.first, &pair.second] {
+            if !schema.transitions.iter().any(|arm| {
+                arm.name.as_str() == name
+                    && exclusivity_trigger(arm) == pair.trigger
+                    && arm.from.iter().any(|phase| phase.as_str() == pair.phase)
+            }) {
+                bail!(
+                    "stale structural baseline pair: {} {} {} {name}",
+                    pair.machine,
+                    pair.phase,
+                    pair.trigger
+                );
+            }
+        }
+        census.total += 1;
+        if !domains[&pair.trigger] {
+            census.empty += 1;
+        }
+    }
+    Ok(census)
+}
+
+fn check_exclusivity_domain_ratchet(
+    schema: &MachineSchema,
+    profile: VerifyProfile,
+    census: &ExclusivityDomainCensus,
+) -> Result<()> {
+    // Review any decrease by lowering this ceiling. Every other machine has
+    // zero allowance, so new empty-domain holes fail without being listed.
+    // Mob includes 47 pairs whose record domains alias empty *ValuesCi
+    // operators, as evaluated by TLC (not just literal {} in the config).
+    let ceiling = match (profile, schema.machine.as_str()) {
+        (VerifyProfile::Ci, "MeerkatMachine") => 198,
+        (VerifyProfile::Ci, "MobMachine") => 96,
+        _ => 0,
+    };
+    if census.empty > ceiling {
+        bail!(
+            "unresolved pairs blocked by empty payload domains increased: {} > {ceiling}",
+            census.empty
+        );
+    }
+    Ok(())
+}
+
+fn has_unresolved_exclusivity_pairs(schema: &MachineSchema, baseline: &[ExclusivityPair]) -> bool {
+    baseline
+        .iter()
+        .any(|pair| pair.machine == schema.machine.as_str())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ExclusivityActionCensus {
+    total: usize,
+    neither: usize,
+    both: usize,
+}
+
+/// Aggregate checked-action successors are a proxy for whether the check was
+/// examined from either side. An action spanning phases does not prove which
+/// source phase fired; this is deliberately separate from domain eligibility.
+fn exclusivity_action_census(
+    schema: &MachineSchema,
+    baseline: &[ExclusivityPair],
+    coverage: &TlcCoverageSummary,
+) -> ExclusivityActionCensus {
+    let fired = |name: &str| {
+        coverage
+            .counts_by_operator
+            .get(name)
+            .is_some_and(|counts| counts.evaluations > 0)
+    };
+    let mut census = ExclusivityActionCensus {
+        total: 0,
+        neither: 0,
+        both: 0,
+    };
+    for pair in baseline
+        .iter()
+        .filter(|pair| pair.machine == schema.machine.as_str())
+    {
+        census.total += 1;
+        let first = fired(&pair.first);
+        let second = fired(&pair.second);
+        if !first && !second {
+            census.neither += 1;
+        }
+        if first && second {
+            census.both += 1;
+        }
+    }
+    census
+}
+
+fn check_exclusivity_action_ratchet(
+    schema: &MachineSchema,
+    census: &ExclusivityActionCensus,
+) -> Result<()> {
+    // Initial measured CI allowance. Lower this after improving coverage.
+    // Deep runs use the same ceiling: they must not lose checked pairs.
+    let ceiling = match schema.machine.as_str() {
+        "MeerkatMachine" => 209,
+        "MobMachine" => 96,
+        "WorkGraphLifecycleMachine" => 4,
+        _ => 0,
+    };
+    if census.neither > ceiling {
+        bail!(
+            "unresolved pairs with neither checked action firing increased: {} > {ceiling}",
+            census.neither
+        );
+    }
+    Ok(())
+}
+
+/// Only generated-state counts from the companion's checked actions count
+/// toward transition coverage; inner guard evaluations are not action hits.
+fn credit_machine_exclusivity_coverage(
+    schema: &MachineSchema,
+    coverage: &mut TlcCoverageSummary,
+) -> Result<()> {
+    for (transition, wrapper) in machine_exclusivity_transition_names(schema)? {
+        let counts = coverage.counts_by_operator.remove(&wrapper);
+        coverage.counts_by_operator.remove(&transition);
+        if let Some(counts) = counts {
+            coverage.counts_by_operator.insert(transition, counts);
+        }
+    }
+    Ok(())
 }
 
 pub fn ensure_machine_transition_coverage(
@@ -5526,10 +5896,16 @@ pub fn collect_stale_cfg_mismatches(root: &Path) -> Result<Vec<String>> {
     let registry = CanonicalRegistry::load();
     let mut mismatches = Vec::new();
 
-    let valid_machine_cfgs: BTreeSet<&str> = ["ci.cfg", "deep.cfg", "audit.cfg"]
-        .iter()
-        .copied()
-        .collect();
+    let valid_machine_cfgs: BTreeSet<&str> = [
+        "ci.cfg",
+        "deep.cfg",
+        "audit.cfg",
+        "exclusivity-ci.cfg",
+        "exclusivity-deep.cfg",
+    ]
+    .iter()
+    .copied()
+    .collect();
     let specs_machine_root = root.join("specs/machines");
     if specs_machine_root.exists() {
         for machine in &registry.machines {

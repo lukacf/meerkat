@@ -6,13 +6,15 @@
 //! `if / else if` chain in declaration order. TLA+'s `Next` is a disjunction,
 //! and the interpreter kernel refuses two matching arms as
 //! `AmbiguousTransition`. When two guards can hold together, declaration
-//! order silently decides what production does, while the model treats the
-//! input as nondeterministic.
+//! order silently decides what the DSL mutator does, while the model treats
+//! the input as nondeterministic. Core's generated protocol also refuses
+//! multiple matching arms.
 //!
 //! This contract groups every canonical machine's arms by source phase and
 //! trigger. Each pair in a group must be refuted structurally: one conjunct
-//! of each arm, and the two cannot both hold. The rules are sound and
-//! deliberately conservative:
+//! of each arm, and the two cannot both hold. The rules are deliberately
+//! conservative for well-typed DSL-lowered guards; Boolean-literal folding
+//! relies on the DSL's Boolean operand contract:
 //! - distinct constants of the same kind for the same subject;
 //! - `x` against `!x`, after `x == true` / `x == false` normalization;
 //! - `==` against `!=`, and order complements (`a < b` against `b <= a`);
@@ -68,16 +70,26 @@
 //! cursor (`refused_deliveries_are_committed_and_passed`), and settling needs
 //! a delivery above it.
 //!
-//! The 0.9.22 Boolean-normalization pass refutes another 173 of the 557
-//! baselined pairs at `db251010b4`: negated helper conjunctions/disjunctions
-//! and comparisons were opaque to the checker. No transition guards or
-//! declaration priorities changed. The 384 remaining entries still include
-//! the 21 invariant-attributed pairs; none was reclassified by this pass.
+//! The Boolean-normalization work for 0.9.22 (on the 0.9.21 schema) refutes
+//! another 173 of the 557 baselined pairs at `db251010b4` by expanding negated
+//! helper conjunctions/disjunctions. The pass also normalizes comparison
+//! complements, but no removed pair requires that rule. No transition guards
+//! or declaration priorities changed in that pass. Its 384 remaining entries
+//! included all 21 invariant-attributed pairs, with none reclassified.
 //!
-//! Follow-up (0.9.22): triage the remaining `unproven-1811` entries (a checker gap, an
-//! undeclared invariant, or a real overlap), have TLC prove exclusivity for
-//! the groups that remain (`NoAmbiguousTransition` invariants), and assert
-//! exclusivity in the generated dispatch chain in debug builds.
+//! The separate nightly lane checks the generated TLC companions with
+//! `NoAmbiguousTransition` under `exclusivity-ci.cfg`; deeper companion profiles
+//! are available for explicit local runs and are not selected by CI. The check
+//! found a duplicate-versus-discarded SessionDocument overlap; its guard fix
+//! removes one more entry, leaving 383. Three later Mob refusal exclusions
+//! bring the baseline to 380. Separating four agreeing router-removal pairs
+//! leaves 376. These bounded checks do not prove
+//! the remaining pairs exclusive in every runtime state. Helper substitution also renames
+//! quantified binders to avoid capturing argument bindings.
+//!
+//! Follow-up (0.9.22): triage the remaining `unproven-1811` entries (a checker
+//! gap, an undeclared invariant, or an overlap outside the explored bounds),
+//! and assert exclusivity in the generated dispatch chain in debug builds.
 
 use std::collections::BTreeSet;
 
@@ -397,6 +409,36 @@ fn a_helper_and_its_negation_are_exclusive_but_equal_guards_are_not() {
 }
 
 #[test]
+fn helper_substitution_does_not_capture_an_argument_binding() {
+    use meerkat_machine_schema::{FieldDisclosure, FieldSchema, Quantifier, TypeRef};
+    let quantified = |body| Expr::Quantified {
+        quantifier: Quantifier::Any,
+        binding: "x".into(),
+        over: Box::new(Expr::SeqLiteral(vec![Expr::Bool(false)])),
+        body: Box::new(body),
+    };
+    let helpers = [HelperSchema {
+        name: "constant_over_local".into(),
+        params: vec![FieldSchema {
+            name: FieldId::parse("p").expect("parameter"),
+            ty: TypeRef::Bool,
+            disclosure: FieldDisclosure::Visible,
+        }],
+        returns: TypeRef::Bool,
+        body: quantified(Expr::Binding("p".into())),
+    }];
+    let refuter = Refuter { helpers: &helpers };
+    let a = Expr::Call {
+        helper: "constant_over_local".into(),
+        args: vec![Expr::Binding("x".into())],
+    };
+    let b = Expr::Not(Box::new(quantified(Expr::Binding("x".into()))));
+    // At payload x=true, A is EXISTS local=false: true, while B is
+    // NOT(EXISTS local=false: local). Both hold; they must remain unproved.
+    assert!(!refuter.refutes(&refuter.facts(&a), &refuter.facts(&b)));
+}
+
+#[test]
 fn negated_compounds_only_imply_reads_required_on_every_successful_path() {
     let refuter = Refuter { helpers: &[] };
     let map = Box::new(Expr::Field(FieldId::parse("values").expect("field id")));
@@ -524,6 +566,71 @@ fn strict_read_keys(expr: &Expr, out: &mut Vec<Expr>) {
 
 /// `expr` with each named parameter replaced by its argument, never inside
 /// a quantifier that rebinds the name.
+/// Any binding spelling, free or bound, when choosing an alpha-renamed local.
+fn mentions_binding_name(expr: &Expr, name: &str) -> bool {
+    let uses = |expr: &Expr| mentions_binding_name(expr, name);
+    match expr {
+        Expr::Binding(binding) => binding == name,
+        Expr::FieldAccess { base, .. }
+        | Expr::EnumVariantIs { value: base, .. }
+        | Expr::EnumStringSetPayload { value: base, .. }
+        | Expr::Not(base)
+        | Expr::Some(base)
+        | Expr::Len(base)
+        | Expr::Head(base)
+        | Expr::MapKeys(base)
+        | Expr::SeqElements(base) => uses(base),
+        Expr::Eq(a, b)
+        | Expr::Neq(a, b)
+        | Expr::Lt(a, b)
+        | Expr::Lte(a, b)
+        | Expr::Gt(a, b)
+        | Expr::Gte(a, b)
+        | Expr::Add(a, b)
+        | Expr::Sub(a, b)
+        | Expr::MapGet { map: a, key: b }
+        | Expr::MapValue { map: a, key: b }
+        | Expr::MapContainsKey { map: a, key: b }
+        | Expr::Contains {
+            collection: a,
+            value: b,
+        }
+        | Expr::Count {
+            collection: a,
+            value: b,
+        }
+        | Expr::SeqStartsWith { seq: a, prefix: b } => uses(a) || uses(b),
+        Expr::And(terms)
+        | Expr::Or(terms)
+        | Expr::SeqLiteral(terms)
+        | Expr::Call { args: terms, .. } => terms.iter().any(uses),
+        Expr::IfElse {
+            condition,
+            then_expr,
+            else_expr,
+        } => uses(condition) || uses(then_expr) || uses(else_expr),
+        Expr::MapLiteral(entries) => entries.iter().any(|(key, value)| uses(key) || uses(value)),
+        Expr::Quantified {
+            binding,
+            over,
+            body,
+            ..
+        } => binding == name || uses(over) || uses(body),
+        Expr::Bool(_)
+        | Expr::U64(_)
+        | Expr::U64Max
+        | Expr::String(_)
+        | Expr::NamedVariant { .. }
+        | Expr::EmptySet
+        | Expr::EmptyMap
+        | Expr::CurrentPhase
+        | Expr::Phase(_)
+        | Expr::Field(_)
+        | Expr::Variant(_)
+        | Expr::None => false,
+    }
+}
+
 fn substitute(expr: &Expr, params: &[(String, Expr)]) -> Expr {
     let sub = |inner: &Expr| Box::new(substitute(inner, params));
     let all = |items: &[Expr]| items.iter().map(|item| substitute(item, params)).collect();
@@ -639,11 +746,36 @@ fn substitute(expr: &Expr, params: &[(String, Expr)]) -> Expr {
                 .filter(|(param, _)| param != binding)
                 .cloned()
                 .collect();
+            // An argument's free name must not become bound by the helper's
+            // quantifier. Avoid both free names and nested binders when
+            // choosing the replacement, then rename before substituting.
+            let captures_argument = unshadowed
+                .iter()
+                .any(|(_, arg)| mentions_binding_name(arg, binding));
+            let (binding, body) = if captures_argument {
+                let mut suffix = 0;
+                let fresh = loop {
+                    let candidate = format!("{binding}__inline_{suffix}");
+                    if !mentions_binding_name(body, &candidate)
+                        && !mentions_binding_name(over, &candidate)
+                        && !unshadowed.iter().any(|(param, arg)| {
+                            param == &candidate || mentions_binding_name(arg, &candidate)
+                        })
+                    {
+                        break candidate;
+                    }
+                    suffix += 1;
+                };
+                let renamed = substitute(body, &[(binding.clone(), Expr::Binding(fresh.clone()))]);
+                (fresh, renamed)
+            } else {
+                (binding.clone(), (**body).clone())
+            };
             Expr::Quantified {
                 quantifier: quantifier.clone(),
-                binding: binding.clone(),
+                binding,
                 over: sub(over),
-                body: Box::new(substitute(body, &unshadowed)),
+                body: Box::new(substitute(&body, &unshadowed)),
             }
         }
     }
@@ -1547,7 +1679,6 @@ RuntimeDeliveryMachine Active input:ClassifyDeliveryStatus ClassifyAcknowledgedA
 RuntimeDeliveryMachine Active input:ClassifyDeliveryStatus ClassifyPending ClassifyRefused unproven-1811
 RuntimeDeliveryMachine Active input:FinishDeliveryRecipients FinishSettledDeliveryRecipients ObserveFinishedDeliveryRecipients unproven-1811
 RuntimeDeliveryMachine Active input:SettleRefusedDelivery ObserveAlreadyRefusedDelivery SettleRefusedDeliveryAtCursor invariant:refused_deliveries_are_committed_and_passed
-SessionDocumentMachine Ready input:ResolveRealtimeAssistantDelta ResolveRealtimeAssistantDeltaDiscarded ResolveRealtimeAssistantDeltaInvalidOrDuplicate unproven-1811
 WorkGraphLifecycleMachine Absent input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindAbsent ClassifyConfirmationAdmissionPrincipalKindMismatchAbsent unproven-1811
 WorkGraphLifecycleMachine Absent input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindAbsent ClassifyConfirmationAdmissionPrincipalRequiredAbsent unproven-1811
 WorkGraphLifecycleMachine Absent input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindAbsent ClassifyConfirmationAdmissionSelfAttestEmptyAbsent unproven-1811
@@ -1576,9 +1707,9 @@ WorkGraphLifecycleMachine Open input:ClassifyConfirmationAdmission ClassifyConfi
 WorkGraphLifecycleMachine Open input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindOpen ClassifyConfirmationAdmissionPrincipalRequiredOpen unproven-1811
 WorkGraphLifecycleMachine Open input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindOpen ClassifyConfirmationAdmissionSelfAttestEmptyOpen unproven-1811
 WorkGraphLifecycleMachine Open input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindOpen ClassifyConfirmationAdmissionSupervisorMismatchOpen unproven-1811
-# The declared rows and exchange machines of the work order lifecycle: the pairs below are not
-# classified yet. The rules cannot refute them structurally (most split on the helper predicates
-# of a declaration's rows), and no invariant of either machine is named for them here.
+# One declared-rows release pair and four exchange declaration/revision pairs remain.
+# The structural rules do not yet refute them and no separating invariant is named here.
+# Their bounded TLC companion checks do not establish exclusivity in every runtime state.
 WorkDeclaredRowsLifecycleMachine Read input:ReleaseWithMob ReleaseOwed ReleaseRows unproven-1811
 WorkExchangeLifecycleMachine Idle input:BeginDeclaration ApplyRollback ApplyWithoutRevision unproven-1811
 WorkExchangeLifecycleMachine Idle input:BeginDeclaration ApplyWithoutRevision BeginApply unproven-1811

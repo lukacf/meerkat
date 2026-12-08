@@ -2899,10 +2899,9 @@ class MetaCiGateTests(unittest.TestCase):
     def test_the_floor_check_outlasts_its_wait_and_build(self):
         """floor_check waits up to 60 minutes for Core's crates, then binds a
         record and builds the floor (31 to 55 minutes from 0.9.13 to 0.9.20,
-        81 minutes at 0.9.21, and now at two Cargo jobs inside a memory
-        limit, where a build that pages is slow): its runner timeout leaves
-        room for both, so a late Core publication ends in the wait's own
-        message."""
+        81 minutes at 0.9.21, and now inside a memory limit, where a build
+        that pages is slow): its runner timeout leaves room for both, so a
+        late Core publication ends in the wait's own message."""
         self.assertRegex(job_block("floor_check", META_RELEASE_WORKFLOW), r"\n    timeout-minutes: 240\n")
 
     def test_a_red_run_is_judged_by_the_release_commits_parent_never_by_the_commit_itself(self):

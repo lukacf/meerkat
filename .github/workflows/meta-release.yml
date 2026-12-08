@@ -867,10 +867,9 @@ jobs:
     # The 60-minute wait for Core's crates, then a floor record, a
     # re-resolution and the floor build: a late Core publication ends in the
     # wait's own message, not a runner timeout. The build step took 31 to 55
-    # minutes from 0.9.13 to 0.9.20 and 81 minutes at 0.9.21, at Cargo's
-    # default of four jobs. It now runs two jobs inside a memory limit (see
-    # the step), and a build that pages inside its limit is slow, so the cap
-    # is 240 minutes.
+    # minutes from 0.9.13 to 0.9.20 and 81 minutes at 0.9.21, and 61 minutes
+    # inside its memory limit (see the step). A build that pages inside its
+    # limit is slow, so the cap is 240 minutes.
     timeout-minutes: 240
     outputs:
       core_version: ${{ steps.declared.outputs.core_version }}
@@ -1024,28 +1023,32 @@ jobs:
           done
           echo "every Core crate (${#crates[@]}) is on crates.io at ${CORE_VERSION}"
 
-      # The floor build compiles Core's whole chain from crates.io, the
-      # machine catalog and the runtime crate among them, on a 16 GB hosted
-      # runner. At 0.9.21 the first attempt of this step lost its runner 49
-      # minutes in, without a log (job 147085641794), and the second passed
-      # in 81 minutes. The step therefore runs through
+      # The floor build compiles Core's whole chain from crates.io and then
+      # meerkat-meta, on a 16 GB hosted runner. At 0.9.21 the first attempt
+      # of this step lost its runner 49 minutes in, without a log (job
+      # 147085641794), and the second passed in 81 minutes. Readings of this
+      # build on such runners (2026-12-08, run 47988108115): its tightest
+      # minute is the fourth, when rustc for the machine catalog (up to
+      # 9.7 GiB) runs beside meerkat-machine-kernels (4.0 GiB) and
+      # meerkat-contracts (2.2 GiB); at Cargo's default of four jobs they
+      # held 13.3 GiB together and left 2.6 GiB available. After that
+      # nothing is large beside anything else, and the rest of the build is
+      # rustc for meerkat-meta alone (4 to 8 GiB), which took 45 minutes at
+      # two Cargo jobs and 27 at six on one CPU model, and 37 at four and at
+      # six on another: two jobs are the slow setting. So the step keeps
+      # Cargo's default job count and runs through
       # scripts/run-memory-limited, the workflow's own copy, whose comments
-      # give the measurements: swap topped up to 16 GiB, the build in a
-      # control group that may hold the machine's memory less 2 GiB, so that
-      # a build that outgrows the runner pages, or fails with its log, and
-      # does not take the runner with it, and a memory reading in this
-      # step's log every 60 seconds. Two Cargo jobs, the pin of the gateway
-      # build below: at Cargo's default of four, rustc for the catalog and
-      # for the runtime crate, each of which holds more than 10 GiB at its
-      # largest, run side by side for longest.
+      # give the measurements the limit rests on: swap topped up to 16 GiB,
+      # the build in a control group that may hold the machine's memory less
+      # 2 GiB, so that a build that outgrows the runner pages, or fails with
+      # its log, and does not take the runner with it, and a memory reading
+      # in this step's log every 60 seconds.
       - name: Build the packaged Meta crates against published Core
         if: >-
           (needs.resolve_release.outputs.mode == 'candidate' &&
            steps.published.outputs.core_published == 'true') ||
           (needs.resolve_release.outputs.mode != 'candidate' &&
            steps.reuse.outputs.reuse != 'true')
-        env:
-          CARGO_BUILD_JOBS: "2"
         run: >-
           bash .release-tools/scripts/run-memory-limited "Meta floor check"
           python3 scripts/published_crates_standalone.py floor --product meta --mode release --out "${RUNNER_TEMP}/meta-floor"

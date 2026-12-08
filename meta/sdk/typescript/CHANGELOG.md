@@ -22,6 +22,22 @@
     already rounded it. The SDK computes nothing.
   - See the Meta changelog for what to add up and what not to.
 
+### Fixed
+
+- `agentMemory({ distiller })` takes `maxOutputTokens`, the output-token
+  ceiling of the distill call, and forwards it as `max_output_tokens`. The
+  builder refused it as an unsupported option; the steward and the
+  hygienist already had it.
+- Each of the three stages (`distiller`, `steward`, `hygienist`) forwards
+  the ceiling under the snake spelling `max_output_tokens` too. For the
+  steward and the hygienist that spelling passed the check for unknown
+  options and was then left out, so a plain JavaScript caller's value was
+  dropped without a word.
+- A stage that is given `maxOutputTokens` and `max_output_tokens` with
+  different values is refused (`agentMemory <stage> got maxOutputTokens
+  and max_output_tokens with different values`); `maxOutputTokens` used to
+  win without a word. The same value under both spellings is forwarded.
+
 ## 0.9.21
 
 A gateway with the next-run instruction change answers `applies_at_next_run`

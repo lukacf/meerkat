@@ -182,6 +182,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   current document nor as a released 0.8.10 envelope, and four warning
   lines of the log; a caller that shows or logs one of them showed the gap
   as written, and no code, kind, member or other word of them changes.
+- Python and TypeScript SDKs, `agent_memory` / `agentMemory`: each of the
+  three memory stages (`distiller`, `steward`, `hygienist`) takes its
+  output-token ceiling under both spellings, `maxOutputTokens` and
+  `max_output_tokens`, and forwards it to the gateway as
+  `max_output_tokens`. The TypeScript builder refused the distiller's
+  ceiling as an unsupported option, though the gateway
+  (`runtime_options.agent_memory.distiller.max_output_tokens`) and the
+  Python builder take it; and for the steward and the hygienist it let the
+  snake spelling pass its check for unknown options and then left it out,
+  so the value never reached the gateway and nothing said so. A stage that
+  is given both spellings with different values is now refused by both
+  builders, with an error that names the stage and the two keys; until now
+  the TypeScript builder used `maxOutputTokens` and the Python builder
+  `max_output_tokens` without a word. The same value under both spellings
+  is forwarded.
 - **Memory stage prompts are made in one pass, and a distill call sends its
   evidence once.** Two defects in how the distiller, the memory steward and
   the hygienist made a prompt from their prompt bundle are fixed.

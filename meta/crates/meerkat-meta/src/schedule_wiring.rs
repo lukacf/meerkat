@@ -4548,6 +4548,35 @@ async fn classify_identity_fire_refusal(
     }
 }
 
+/// Which member of the mob behind `handle` a holder's name names, among the
+/// members that can hold work themselves.
+///
+/// The stock rule says which member the name names
+/// ([`meerkat_mob_mcp::member_named_in`]). A member that is private to a
+/// person is built without WorkGraph tools of its mob's realm, so it never
+/// holds an item by a claim of its own: a name that resolves to it is
+/// another writer's doing, and names no member here. The one read of that
+/// fact for WorkGraph work decides
+/// ([`crate::workgraph_admission::member_private_to_a_person`]); where the
+/// read cannot be made, that is no statement about the member, and the name
+/// is asked for again.
+async fn member_named_among_holders_of_work(
+    handle: &meerkat_mob::MobHandle,
+    name: &str,
+) -> meerkat::surface::MobMemberNamed {
+    use meerkat::surface::MobMemberNamed;
+    match meerkat_mob_mcp::member_named_in(handle, name).await {
+        MobMemberNamed::Member { member_id } => {
+            match crate::workgraph_admission::member_private_to_a_person(handle, &member_id).await {
+                Ok(false) => MobMemberNamed::Member { member_id },
+                Ok(true) => MobMemberNamed::NoMember,
+                Err(_) => MobMemberNamed::NotNow,
+            }
+        }
+        answer => answer,
+    }
+}
+
 impl InternalDeliveryScheduleMobHost {
     /// The internal lane a fire addressed to a member of `mob_id` takes:
     /// this host's, when `mob_id` names the mob it serves.
@@ -5082,10 +5111,11 @@ impl SurfaceScheduleMobHost for InternalDeliveryScheduleMobHost {
     /// any other mob is the wrapped host's to answer. The answer is the
     /// member's id as the roster holds it, so a wake for it is delivered
     /// through this lane exactly as a wake for a member named by its id is.
-    /// It is written to no log.
+    /// A name is resolved among the members that can hold work themselves
+    /// ([`member_named_among_holders_of_work`]). It is written to no log.
     async fn member_named(&self, mob_id: &str, name: &str) -> meerkat::surface::MobMemberNamed {
         match self.lane_of(mob_id) {
-            Some(lane) => meerkat_mob_mcp::member_named_in(&lane.handle, name).await,
+            Some(lane) => member_named_among_holders_of_work(&lane.handle, name).await,
             None => self.inner.member_named(mob_id, name).await,
         }
     }

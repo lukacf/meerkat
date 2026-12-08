@@ -13,20 +13,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   wait on the item ends at its deadline. A member that claims an item as
   itself writes an agent owner key that holds its name and no mob, and a
   gateway delivered no wake to such a holder: the wake stayed owed with no
-  end, across restarts, and the waiter was not told. The gateway's schedule
-  mob hosts now answer which member of a mob a name names, from that mob's
-  roster: the launch mob's lane for the launch mob, the lane of a mob the
-  gateway serves beside it for that mob, and the host they wrap for any
-  other. The member is then woken through its mob's own lane, as a member
-  named by its member owner key is, also where its mob is stored and not
-  loaded when the deadline passes: the mob is loaded as a fire for one of
-  its members loads it. The member the claim names is woken, not the member
-  that made the call. A member whose name has a character no member id can
-  spell (a colon, for one) is named by its name and by its member id alike.
-  A holder that no member's name names takes no turn, and its wake ends as
-  undeliverable seven days after the deadline; Core's changelog has the
-  rule, and what becomes of a wake that is already owed when the gateway
-  starts with this change.
+  end, across restarts, and the waiter was not told. A gateway now delivers
+  such wakes without configuration, so a deployment sees wakes it did not
+  get before.
+  - The gateway's schedule mob hosts answer which member of a mob a name
+    names, from that mob's roster: the launch mob's lane for the launch mob,
+    the lane of a mob the gateway serves beside it for that mob, and the
+    host they wrap for any other. The member is then woken through its
+    mob's own lane, as a member named by its member owner key is, also
+    where its mob is stored and not loaded when the deadline passes: the
+    mob is loaded as a fire for one of its members loads it. The member the
+    claim names is woken, not the member that made the call. A member whose
+    name has a character no member id can spell (a colon, for one) is named
+    by its name and by its member id alike.
+  - On a gateway a plain name is resolved among the members of the mob that
+    can hold work themselves.
+  - A holder that no member's name names takes no turn, and its wake ends
+    as undeliverable seven days after the deadline. A holder named by a
+    name alone is woken only if the gateway can name it within those seven
+    days, and in a mob's realm a holder is woken only when its key names a
+    member of that mob; Core's changelog has both rules.
+  - Wakes that are already owed to holders named by a name alone when a
+    gateway starts with this change are delivered or ended by the same rule
+    at its first pass: the member is woken once where the wait's deadline
+    is no more than seven days past, and an older wake ends as
+    undeliverable and wakes nobody. A candidate launch runs no schedule
+    host and so no pass: it delivers and ends none of these wakes.
 - Agent memory: a contextual recall reads words with letters outside
   ASCII as whole words, which changes the records it selects for such
   text. Until now every character outside ASCII ended a word. A query made

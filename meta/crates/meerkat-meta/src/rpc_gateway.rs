@@ -34427,7 +34427,11 @@ mod steward_promotion_gate_tests {
     async fn a_promotion_under_a_legacy_pending_id_is_left_as_it_is_at_the_next_start() {
         let launch = Launch::first().await;
         let (note, gate) = launch.raise(TITLE, BODY).await;
-        let legacy = "gate-pending-7";
+        let legacy = "gate-pending-000007";
+        assert!(
+            crate::runtime::is_legacy_sequential_pending_id(legacy),
+            "the row's id is one of the pre-epoch form"
+        );
         let rekeyed = launch
             .store
             .rekey_pending_promotion(REALM, &id_of(&gate), legacy)

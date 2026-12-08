@@ -2174,10 +2174,12 @@ async fn reacquire_lists_another_writers_commits(
 /// the store shows in their own call, as a new handle's would.
 ///
 /// Every lease lapses first, so the acquire is exclusive with no holder in
-/// its way, and it is polled once. One that answers at that poll is an
-/// ordinary grant, and the row checks nothing more. Otherwise the call is
-/// dropped, and the store says what it left by how it answers the holder's
-/// own token, first a commit and then a renew:
+/// its way, and it is polled once. The row drops it at its first wait, where
+/// Core's timeout can drop it at any: a pass is necessary, not proof. One
+/// that answers at that poll is an ordinary grant, and the row checks
+/// nothing more. Otherwise the call is dropped, and the store says what it
+/// left by how it answers the holder's own token, first a commit and then a
+/// renew:
 ///
 /// - served (the commit lands, the renew succeeds): no higher token is
 ///   granted, and after the renew the holder's lease is live again;
@@ -2189,20 +2191,22 @@ async fn reacquire_lists_another_writers_commits(
 ///   `FencedOut` naming a token nobody was granted fails here.
 ///
 /// A lease is then live, or, after an `Unavailable` renew, a new process
-/// makes one live: its exclusive acquire is granted, or is held by the
-/// dropped call's grant if the store completed that call meanwhile. Where
-/// the store wrote the renew before it refused it, other processes count
-/// that lease, for no longer than one declared lease: the new process is
-/// then first held by the holder's own token, and acquires again once every
-/// lease lapsed again. From then on a lease stays live to the end of the
-/// row, so the dropped exclusive acquire can no longer be granted. The
-/// handle's next exclusive acquire answers `Held` naming the live holder,
-/// never a grant: not the grant the dropped call was given, and not one
-/// decided on what the dropped call read. The takeover after it answers a
-/// token above every token the store named, with what remains of the live
-/// holder's lease, and the holder's first token then renews `FencedOut`
-/// naming it. A commit acknowledged while no higher token was granted stays
-/// visible through all of it, and one that was refused shows nowhere.
+/// makes one live: the unfinished acquire does not stand in its way, so its
+/// exclusive acquire is granted, or is held by the dropped call's grant if
+/// the store completed that call meanwhile. Where the store wrote the renew
+/// before it refused it, other processes count that lease, for no longer
+/// than one declared lease: the new process is then first held by the
+/// holder's own token, and acquires again once every lease lapsed again.
+/// From then on a lease is live to the end of the row. The handle's next
+/// exclusive acquire answers `Held`, naming that holder or a later one (a
+/// store with visibility lag may still grant the dropped call on a read
+/// that missed the lease), never a grant: not the grant the dropped call
+/// was given, and not one decided on what the dropped call read. The
+/// takeover after it answers a token above every token the store named,
+/// with what remains of the live holder's lease, and the holder's first
+/// token then renews `FencedOut` naming it. A commit acknowledged while no
+/// higher token was granted stays visible through all of it, and one that
+/// was refused shows nowhere.
 ///
 /// The dropped acquire is exclusive, not a takeover: a store may complete a
 /// request its caller dropped, and a takeover completed after this row's own

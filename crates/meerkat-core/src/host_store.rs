@@ -126,10 +126,9 @@
 //!   and seen its lease lapse; a renew that then succeeds proves nothing.
 //!   It resumes only after a fresh fenced acquire, which acquires are
 //!   ordered against: a token higher than any acquired before. This rule is
-//!   Core's, not the store's: a store answers a renew of the current token
-//!   even when the holder's recorded lease lapsed, and refuses only a token
-//!   that was superseded or that it never issued
-//!   ([`HostStore::renew_fence`]).
+//!   Core's, not the store's: a store serves a renew of the current token
+//!   even when the holder's recorded lease lapsed
+//!   ([`HostStore::renew_fence`] says which renews it refuses).
 //! - A holder fences itself on its own clock: it makes no model call and
 //!   dispatches nothing unless its last successful acquire or renew started
 //!   less than [`FenceTiming::self_fence_window`] ago, the lease minus the
@@ -946,9 +945,11 @@ pub enum HostStoreError {
         scope: ScopeRef,
         current: Option<ScopeVersion>,
     },
-    /// A higher fence token than the caller's exists: the caller is fenced
-    /// out and stops writing. Answered by `renew_fence`, and by `commit`
-    /// (obligation 5); nothing of the batch is applied.
+    /// A higher fence token than the caller's was granted: the caller is
+    /// fenced out and stops writing. `current` names a token the store
+    /// granted, never one that an unfinished acquire has yet to be given.
+    /// Answered by `renew_fence`, and by `commit` (obligation 5); nothing of
+    /// the batch is applied.
     #[error("fenced out: token {current} is current")]
     FencedOut { current: FenceToken },
     /// The outcome is unknown: the batch may or may not have landed. Core
@@ -958,8 +959,11 @@ pub enum HostStoreError {
     /// The request breaks a limit or is malformed; nothing was applied.
     #[error("invalid: {0}")]
     Invalid(String),
-    /// The store cannot be reached or cannot serve now; nothing of a batch
-    /// was applied, and a renew gave its caller no lease.
+    /// The store cannot be reached or cannot serve now. Nothing of a batch
+    /// was applied, and an acquire was granted no token. A renew that
+    /// answers it gives its caller no lease; a lease the store recorded
+    /// before it refused the renew may still count for other processes, for
+    /// no longer than the lease it declared.
     #[error("unavailable: {0}")]
     Unavailable(String),
     /// An exclusive acquire found a live holder: `holder`, whose recorded
@@ -1007,19 +1011,29 @@ pub trait HostStore: Send + Sync {
     /// nothing: a commit or a renew of the lower token that the store does
     /// not serve meanwhile answers [`HostStoreError::Unavailable`], and
     /// [`HostStoreError::FencedOut`], naming the granted token, only once a
-    /// higher token is granted.
+    /// higher token is granted. It stands in no other handle's way either:
+    /// another handle's acquire is answered as any acquire is, with a grant
+    /// or with [`HostStoreError::Held`] naming a granted token whose lease
+    /// is live, never with [`HostStoreError::Unavailable`] because that
+    /// acquire is unfinished.
     async fn acquire_fence(&self, mode: AcquireMode) -> Result<FenceGrant, HostStoreError>;
 
-    /// Confirm that no token higher than `token` exists, and record a new
-    /// lease for its holder from now ([`HostStore::fence_timing`]).
+    /// Confirm that no token higher than `token` was granted, and record a
+    /// new lease for its holder from now ([`HostStore::fence_timing`]).
     /// [`HostStoreError::FencedOut`] stops the caller's writes.
     ///
     /// A renew of the current token succeeds even when its holder sat idle
-    /// past its recorded lease: the store refuses only a token that was
-    /// superseded or that it never issued. Whether a holder may resume after
-    /// a failed renew or a lapse is Core's rule (it acquires again; see the
-    /// writer rules in the module documentation), not an obligation of the
-    /// store.
+    /// past its recorded lease: a lapsed lease is no ground to refuse it.
+    /// The store answers [`HostStoreError::FencedOut`] only for a token that
+    /// was superseded, and refuses one it never issued. Where it cannot
+    /// serve a renew now (an unfinished acquire above the token is one such
+    /// case, see [`HostStore::acquire_fence`]), it answers
+    /// [`HostStoreError::Unavailable`]. A renew that answers it gives its
+    /// caller no lease; a lease the store recorded before it refused the
+    /// renew may still count for other processes, for no longer than the
+    /// lease it declared. Whether a holder may resume after a failed renew
+    /// or a lapse is Core's rule (it acquires again; see the writer rules in
+    /// the module documentation), not an obligation of the store.
     async fn renew_fence(&self, token: FenceToken) -> Result<(), HostStoreError>;
 
     /// The renew interval and the lease the host chose for this store. The

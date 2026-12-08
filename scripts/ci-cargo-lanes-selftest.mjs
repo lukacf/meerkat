@@ -3410,7 +3410,7 @@ for (const path of [
   assert.ok(consolePr.deferred_to_push.integration_suites.includes("connect-console-composition"));
   assert.deepEqual(
     names(planFor(["Cargo.toml"])),
-    ["meerkat-runtime", "meerkat-machine-codegen", "xtask", "meerkat-machine-kernels", "meerkat", "meerkat", "meerkat", "meerkat-rpc", "meerkat-integration-tests", "meerkat-authorization", "meerkat-connect"],
+    ["machine-dsl-tests", "machine-dsl-tests", "meerkat-runtime", "meerkat-machine-codegen", "xtask", "meerkat-machine-kernels", "meerkat", "meerkat", "meerkat", "meerkat-rpc", "meerkat-integration-tests", "meerkat-authorization", "meerkat-connect"],
     "workspace mode runs every suite",
   );
   // Config layering, core construction and facade changes must execute both
@@ -5092,8 +5092,8 @@ for (const path of [
     /must not include workspace-tests/,
   );
 
-  // Every test row of a whole-workspace push passes its members' test
-  // features, and Core's rows Core's selection with them.
+  // Ordinary test rows pass their members' test features. The two isolated
+  // no-op probes intentionally override them and are pinned separately below.
   const whole = run(["--format", "json", "--event", "push"]);
   assert.equal(whole.status, 0, whole.stderr);
   const plan = JSON.parse(whole.stdout);
@@ -5102,7 +5102,7 @@ for (const path of [
     ...plan.main_unit_shards,
     ...plan.main_feature_unit_shards,
     ...plan.main_archive_builds,
-    ...plan.integration_suites,
+    ...plan.integration_suites.filter((row) => !row.transition_exclusivity_mode),
     ...plan.reader_rows,
   ];
   assert.ok(withFeatures.length > 0, "the push has package-scoped test rows");
@@ -5331,6 +5331,7 @@ for (const path of [
 {
   const push = planFor(["crates/meerkat-machine-dsl-core/src/gen_dispatch.rs"], ["--event", "push"]);
   for (const pkg of ["meerkat-runtime", "meerkat-mob", "meerkat-authorization"]) {
+    assert.ok(WORKSPACE_BY_NAME.get(pkg).metadata.meerkat["standalone-tests"].features.includes("transition-exclusivity-checks"), `${pkg}: explicitly requests the check in its own test metadata`);
     const rows = [
       ...push.main_unit_shards.filter((row) => row.packages.includes(pkg)),
       ...push.main_archive_builds.filter((row) => row.package_flags.startsWith(`-p ${pkg} `) && !row.name.includes("[")),

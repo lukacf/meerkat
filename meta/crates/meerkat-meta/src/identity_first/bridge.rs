@@ -17580,6 +17580,7 @@ mod scoped_classification_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tool_overrides_registered_digest_tests {
     //! Two digests name a store-owned agent, and a change of its tool

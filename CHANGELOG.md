@@ -67,6 +67,18 @@ them.
   delivery, with `StaleSessionBinding` reserved for the remaining stale-session
   cases.
 
+- The WorkGraph reference and the stock `workgraph-workflow` skill say how a
+  `blocked` item ends. It holds no claim and cannot take one, so it is closed
+  directly with `workgraph_close`, with no claim first, by any caller that has
+  the tool and is given the item; `cancelled` and `failed` need no evidence,
+  and `completed` needs the item's completion policy satisfied. The skill told
+  agents to claim before shared work and that a blocked item cannot be
+  claimed, and did not say how one is closed; the reference described
+  `self_attest` by who may close, and neither it nor the guide said that a
+  completion policy decides a close as `completed` only. WorkGraph's
+  behaviour is unchanged: an agent that loads the skill is told one more
+  sentence.
+
 - Destroying a session whose runtime registration holds no runtime binding
   no longer announces a destroyed runtime. `MeerkatMachine` answered
   `Destroy` with a `RuntimeDestroyed` effect whether or not the registration

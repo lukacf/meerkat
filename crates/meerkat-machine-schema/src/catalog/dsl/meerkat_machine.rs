@@ -10921,6 +10921,15 @@ macro_rules! meerkat_catalog_machine_dsl {
                     == self.live_provider_turn_channel_by_ref.get_cloned(provider_turn_ref))
         }
 
+        // A provider-turn start records the conversation start in the same
+        // transition. Later actions may remove provider turns, while the
+        // conversation-start map only grows. This separates context delivery
+        // deferred by an active turn from delivery awaiting a conversation.
+        invariant live_provider_turn_requires_started_conversation {
+            for_all(channel_id in self.live_provider_turn_by_channel.keys(),
+                self.live_conversation_started_channels.contains_key(channel_id))
+        }
+
         invariant live_assistant_turn_has_frozen_typed_attribution {
             self.live_assistant_interaction_by_turn.keys()
                 == self.live_assistant_turn_channel_by_ref.keys()

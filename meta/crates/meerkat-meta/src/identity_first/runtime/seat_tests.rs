@@ -12646,7 +12646,8 @@ async fn a_member_in_a_run_answers_only_the_tool_record_of_its_session() {
     assert_eq!(answered, written, "the record as it was last written");
     assert_eq!(
         answered.tools,
-        vec!["lookup".to_string(), "search".to_string()]
+        ["lookup".to_string(), "search".to_string()],
+        "the record's tools are kept sorted"
     );
 
     assert_eq!(
@@ -12708,7 +12709,7 @@ async fn a_wait_for_a_members_session_ends_at_its_answer_its_bound_or_the_close(
     );
     let waited = started.elapsed();
     assert!(
-        waited >= bound && waited < bound + Duration::from_secs(1),
+        (bound..bound + Duration::from_secs(1)).contains(&waited),
         "the wait lasted its bound: {waited:?}"
     );
 
@@ -12726,7 +12727,7 @@ async fn a_wait_for_a_members_session_ends_at_its_answer_its_bound_or_the_close(
     );
     let waited = started.elapsed();
     assert!(
-        waited >= Duration::from_secs(1) && waited < Duration::from_secs(2),
+        (Duration::from_secs(1)..Duration::from_secs(2)).contains(&waited),
         "the wait ended at the close: {waited:?}"
     );
     let _close = closing.await.expect("the close ran");

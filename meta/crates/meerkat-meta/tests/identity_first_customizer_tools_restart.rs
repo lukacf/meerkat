@@ -951,7 +951,7 @@ async fn a_member_whose_run_a_kill_left_open_continues_it_only_with_its_tools() 
 }
 
 /// How long a row waits for a start that must not wait for a member's run.
-const START_BOUND: Duration = Duration::from_secs(120);
+const START_BOUND: Duration = Duration::from_mins(2);
 /// How long a row waits for an answer that must not wait for a member's run.
 const ANSWER_BOUND: Duration = Duration::from_secs(30);
 

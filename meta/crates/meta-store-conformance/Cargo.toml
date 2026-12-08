@@ -132,7 +132,7 @@ meerkat-meta = { workspace = true }
 # feature.
 meta-extension-state = { workspace = true }
 rusqlite = { version = "0.41.1", features = ["bundled", "fallible_uint"] }
-serde_json = "1"
+serde_json = "1.0.157"
 sha2 = "0.10"
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 

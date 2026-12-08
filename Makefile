@@ -655,12 +655,12 @@ machine-verify: xtask-build
 # Separate companion lane: preserve the canonical sweep's budget and run
 # the real TLC mutation controls before accepting the bounded proof/census.
 machine-verify-exclusivity: xtask-build
-	MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo test \
+	MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
 		$$(node scripts/core-workspace-args.mjs --tests -p meerkat-machine-codegen) \
-		--test artifacts_semantic_model exclusivity_ -- --test-threads=1
-	MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo test \
+		--test artifacts_semantic_model exclusivity_
+	MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
 		$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
-		--lib exclusivity_tlc_oom_is_a_visible_failure -- --test-threads=1
+		--lib exclusivity_tlc_oom_is_a_visible_failure
 	./scripts/repo-cargo test \
 		$$(node scripts/core-workspace-args.mjs --tests -p meerkat-machine-schema) \
 		--test transition_arm_exclusivity

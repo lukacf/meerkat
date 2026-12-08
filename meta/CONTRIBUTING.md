@@ -291,6 +291,15 @@ profile meta-release.yml builds with). These paths are derived from
 the supported target/binary inventory, never chosen by the manifest. Other nested
 paths, links, duplicate members, and extra files are refused.
 
+Every archive is packed by `scripts/package-release-archive.py` and depends
+on the binary's bytes alone. Its one time is the release commit's committer
+time, which the resolver reads from the commit and hands to the legs as
+`SOURCE_DATE_EPOCH`; the member has mode 0755 and no owner, and nothing of the
+build's clock or host is in it. A rebuilt candidate whose binaries are the
+same bytes therefore has the same archives. Two attempts of one candidate
+still differ in each leg's `provenance.jsonl`, which names the attempt, and
+in the archive of any binary that is not itself the same bytes.
+
 The selection has this strict shape (use the actual values emitted by the run,
 not placeholders). IDs are integers; digests are 64 lowercase hex characters:
 

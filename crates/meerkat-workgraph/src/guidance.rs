@@ -65,6 +65,13 @@ pub const WORK_ORDER_GUIDANCE_VERSIONS: &[WorkOrderGuidanceVersion] = &[
         version: 4,
         content_sha256: "sha256:a1b5cb57ee4120546c2a733c8bad96456caadda66b52a126817d99a952ee9b36",
     },
+    // Version 5 bounds an acceptor's read of its pending offers as version
+    // 2 bounded an offerer's read of its order: once when a turn begins and
+    // when a party tells of an order, never in a loop.
+    WorkOrderGuidanceVersion {
+        version: 5,
+        content_sha256: "sha256:b3c10c649bde25824152d949aa2e1b5608288ec022080b4ae12b6a1f49ab463d",
+    },
 ];
 
 /// The version of the guidance this build holds: the last row of

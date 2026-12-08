@@ -35,6 +35,19 @@ them.
 
 ## [Unreleased]
 
+### Changed
+
+- The work order guidance (the built-in `work-orders` skill, now version 5)
+  and the description of `workgraph_order_pending` say when an agent reads
+  the offers made to it: once when its turn begins and when a party tells it
+  of an order, never in a loop and not between tool calls. The guidance said
+  "when you start work" with no bound, which a model could read as every
+  round. A session that holds the earlier text is given the new one once, as
+  a skill-context block at its next fresh run start, and keeps the earlier
+  text beside it; a session on a governed runtime, or one built without a
+  skill engine, is not given it and keeps the earlier text. The tools answer
+  as before.
+
 ### Fixed
 
 - Image terminal classification guards now select exactly one outcome when

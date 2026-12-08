@@ -5218,6 +5218,11 @@ mod tests {
     #[path = "send_size_tests.rs"]
     mod send_size_tests;
     mod send_status_rows;
+    // What an exact-correlation peer request answers when its send made no
+    // connection to the peer's address.
+    #[cfg(feature = "workspace-tests")]
+    #[path = "not_sent_rows.rs"]
+    mod not_sent_rows;
 
     #[cfg(feature = "workspace-tests")]
     #[path = "marks_receipt_rows.rs"]

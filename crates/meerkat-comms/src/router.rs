@@ -1878,9 +1878,11 @@ fn should_wait_for_ack(kind: &MessageKind) -> bool {
     !matches!(kind, MessageKind::Ack { .. } | MessageKind::Response { .. })
 }
 
+// Visible in the crate for the one staging the runtime's rows share: an
+// address that takes no dial.
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::identity::PubKey;
     use crate::inbox::Inbox;
@@ -4182,14 +4184,14 @@ mod tests {
     /// every later one, so that dial stays in its connect. The dials that
     /// completed are held open for as long as the address is used.
     #[cfg(target_os = "linux")]
-    struct AddressThatTakesNoDial {
-        address: String,
+    pub(crate) struct AddressThatTakesNoDial {
+        pub(crate) address: String,
         _listener: tokio::net::TcpListener,
         _held: Vec<TcpStream>,
     }
 
     #[cfg(target_os = "linux")]
-    async fn an_address_that_takes_no_dial() -> AddressThatTakesNoDial {
+    pub(crate) async fn an_address_that_takes_no_dial() -> AddressThatTakesNoDial {
         let socket = tokio::net::TcpSocket::new_v4().expect("staging: a TCP socket");
         socket
             .bind("127.0.0.1:0".parse().expect("staging: a loopback address"))

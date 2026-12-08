@@ -1016,6 +1016,23 @@ MeerkatMachine and 77 for MobMachine, and zero for every other machine: 178 of
 empty domains. The nightly lane does not claim that all 290 pairs have been
 exercised, or that one representative owner covers every claim.
 
+Baseline reasons can name a conjunction as `invariant:first+second`; every
+name must identify a distinct invariant declared by that machine. This records
+the separating argument, not a new structural proof. Eight consent pairs need
+both `consent_link_is_a_bijection_over_live_attempts` (a linked approval has a
+consent-map entry) and `approval_consent_covers_exactly_the_approval_ids` (that
+entry's key is a registered approval). The linked arm therefore cannot also be
+the missing-approval arm. Neither invariant alone supplies both steps.
+
+RuntimeDelivery's finish/observe pair names
+`recipient_groups_pass_only_after_every_recipient_settles`: for a bound
+delivery, a completed group exists exactly when its sequence is at or below
+the applied cursor, whereas finishing requires a sequence above that cursor.
+These nine attributions leave the unresolved pair count and every TLC input,
+constraint and invariant unchanged. Both sides of all nine pairs fire in the
+canonical CI companions; those bounded runs do not establish coverage of every
+possible runtime state.
+
 A supplemental supervisor-rotation profile reaches all six Meerkat lifecycle
 phases through original actions and requires checked successors from 102 named
 actions. Its generated model, initializer, guards and invariants are unchanged.

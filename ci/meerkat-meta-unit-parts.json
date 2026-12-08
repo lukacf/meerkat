@@ -8,7 +8,12 @@
     "runs the tests under its own modules; the first part's row runs every",
     "test it compiles: its own modules and everything ungated.",
     "Do not edit `modules` by hand: `scripts/unit-test-parts.py apply` writes",
-    "the gates and this list together, and `check` fails when they differ."
+    "the gates and this list together, and `check` fails when they differ.",
+    "`package_manifest` is the crate's manifest: the tool keeps its",
+    "`[package] exclude` equal to the files of the library's test modules,",
+    "which only a test build reads. `packaged_test_files` states the ones the",
+    "package must hold all the same, each with its `path` (from the crate",
+    "root, as in the manifest) and the `reason`."
   ],
   "package": "meerkat-meta",
   "source": "meta/crates/meerkat-meta/src",
@@ -17,6 +22,8 @@
   "parts": 3,
   "shared_min_users": 12,
   "ungated_lines_budget": 100000,
+  "package_manifest": "meta/crates/meerkat-meta/Cargo.toml",
+  "packaged_test_files": [],
   "modules": {
     "1": [
       "access::controller::spawn_facts_not_known_tests",

@@ -200,6 +200,15 @@ a test module by it still do.
   shares its line with other code. Such a module would compile in every
   part and be counted nowhere. Declare a test module with a plain `mod`
   under a test attribute on a line of its own.
+- The package leaves every test module file out: only a test build reads
+  one, and the registry limits the size of a crate file. `check` fails when
+  `[package] exclude` in the crate's `Cargo.toml` lacks a file of a test
+  module (its own file or one declared inside it, whatever its test
+  attribute says beside `test`) or names a source that a build reads, and
+  `apply` writes the list. A new test module file therefore needs `apply`
+  once. Code outside a test module must not `include_str!` a test module
+  file. A test module file the package must hold is stated, with its
+  reason, in `packaged_test_files` of `ci/meerkat-meta-unit-parts.json`.
 - A module that other test modules use for helpers either shares their part
   or stays ungated. `apply` keeps a module in its part while that is
   consistent, so adding one does not move the others.

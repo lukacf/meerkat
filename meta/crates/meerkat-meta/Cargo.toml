@@ -18,13 +18,18 @@ rust-version.workspace = true
 # rule for the whole directory, so a new fixture cannot grow the package.
 #
 # The unit test module files under `src/` listed below stay out as well, for
-# the same limit. Each one is brought into the crate only by a `mod` line
-# under `#[cfg(test)]`, so a build of the library or its binaries never reads
-# it. Without them `cargo test` of the unpacked package does not compile the
-# unit tests; they run from the repository. A test module declared in another
-# way (under a feature or a platform, or by a `#[path]` line inside a test
-# file) is not listed and stays in the package. A new test module file
-# belongs in this list.
+# the same limit: every file a test module of the library loads, its own and
+# the ones declared inside it. Only a test build reads them: the compiler
+# does not look for the file of a `mod` that its cfg leaves out, whether the
+# attribute is `#[cfg(test)]` alone or names a feature or a platform beside
+# `test`. Without them `cargo test` of the unpacked package does not compile
+# the unit tests; they run from the repository.
+#
+# `scripts/unit-test-parts.py` keeps this list: `check` fails on a test
+# module file that is missing here and on a listed source that a build
+# reads, and `apply` writes the lines. A test module file the package must
+# hold is stated, with the reason, in `packaged_test_files` of
+# ci/meerkat-meta-unit-parts.json. The tool reads one whole path a line.
 exclude = [
     "/tests/",
     "/src/access/nested_member_tests.rs",
@@ -52,11 +57,14 @@ exclude = [
     "/src/console_attribution_tests.rs",
     "/src/console_audit_tests.rs",
     "/src/console_decision_caller_tests.rs",
+    "/src/console_door_send_tests.rs",
     "/src/console_ended_member_access_tests.rs",
     "/src/console_experience_binding_tests.rs",
     "/src/console_flow_editor_caller_tests.rs",
     "/src/console_frame_witness_tests.rs",
+    "/src/console_gating_origin_time_tests.rs",
     "/src/console_gating_request_time_tests.rs",
+    "/src/console_governed_losing_bridge.rs",
     "/src/console_host_mob_members_tests.rs",
     "/src/console_hosted_mobs_tests.rs",
     "/src/console_human_governed_bind_tests.rs",
@@ -67,7 +75,9 @@ exclude = [
     "/src/console_member_mob_tests.rs",
     "/src/console_nested_mob_tests.rs",
     "/src/console_private_audience_tests.rs",
+    "/src/console_private_member_question_set_end_tests.rs",
     "/src/console_private_member_schedule_end_tests.rs",
+    "/src/console_private_member_schedule_late_end_tests.rs",
     "/src/console_private_side_chat_tests.rs",
     "/src/console_question_set_tests.rs",
     "/src/console_recorded_field_refusal_tests.rs",
@@ -81,17 +91,33 @@ exclude = [
     "/src/console_side_chat_tests.rs",
     "/src/console_sign_out_tests.rs",
     "/src/console_stored_session_seat_tests.rs",
+    "/src/console_voice/body_read_counting_store.rs",
     "/src/detached_delivery_route_tests.rs",
+    "/src/detached_delivery_route_tests/completion_delivery/console_council_participants.rs",
     "/src/durable_decisions/console_standing_mob_tests.rs",
     "/src/durable_decisions/tests.rs",
     "/src/gateway_console_nested_mob_tests.rs",
+    "/src/gating_door_census_tests.rs",
     "/src/host_store_tests.rs",
     "/src/http_console/every_mob_tests.rs",
     "/src/http_console/host_lists_tests.rs",
     "/src/http_console/mobs_selector_tests.rs",
+    "/src/http_console/tests/forget_access.rs",
+    "/src/http_console/tests/memory_access.rs",
+    "/src/http_console/tests/memory_fixture.rs",
+    "/src/http_console/tests/memory_guard_store.rs",
+    "/src/http_console/tests/memory_router.rs",
+    "/src/http_console/tests/purge.rs",
+    "/src/http_console/tests/refusal_form.rs",
+    "/src/http_console/tests/scoped_memory.rs",
+    "/src/http_console/tests/scoped_memory_access.rs",
+    "/src/http_console_tests/query_faults.rs",
+    "/src/http_console_tests/timeline_replay.rs",
     "/src/identity_creation/interface_tests.rs",
     "/src/identity_creation/tests.rs",
     "/src/identity_first/build_preparer_tests.rs",
+    "/src/identity_first/core_test_bridge.rs",
+    "/src/identity_first/core_test_members.rs",
     "/src/identity_first/customizer_tools_tests.rs",
     "/src/identity_first/operator_memory_delivery_tests.rs",
     "/src/identity_first/runtime/core_views_tests.rs",
@@ -99,12 +125,17 @@ exclude = [
     "/src/identity_first/runtime/roster_pass_tests.rs",
     "/src/identity_first/runtime/seat_tests.rs",
     "/src/member_identity_guard_tests.rs",
+    "/src/memory/sqlite_store/tests/forget_log.rs",
+    "/src/memory/steward/tests/removal_binding.rs",
+    "/src/memory/steward/tests/write_limit_doors.rs",
+    "/src/mob_announcements/declarations_tests.rs",
     "/src/mob_announcements/escalations_tests.rs",
     "/src/mob_announcements/host_store_tests.rs",
     "/src/mob_announcements/keyed_member_apart_tests.rs",
     "/src/mob_announcements/remote_tests.rs",
     "/src/mob_announcements/tests.rs",
     "/src/mob_handle_runtime_child_mob_tests.rs",
+    "/src/mob_handle_runtime_composition_answer_tests.rs",
     "/src/mob_handle_runtime_created_mob_owner_tests.rs",
     "/src/mob_handle_runtime_identity_tools_tests.rs",
     "/src/mob_handle_runtime_launch_guard_tests.rs",
@@ -116,11 +147,26 @@ exclude = [
     "/src/rpc/mob_addressing_guard_tests.rs",
     "/src/rpc/mob_addressing_tests.rs",
     "/src/rpc/mob_hosting_tests.rs",
+    "/src/rpc/tests/forget_in_scope_realm.rs",
+    "/src/rpc/tests/forget_owner_kept.rs",
+    "/src/rpc/tests/purge.rs",
+    "/src/rpc/tests/purge_realm.rs",
+    "/src/rpc/tests/scoped_memory.rs",
+    "/src/rpc/tests/set_aside_reach.rs",
     "/src/rpc/turn_ticket_rpc_tests.rs",
+    "/src/runtime/module_process_tests.rs",
+    "/src/runtime_store_forwarding_probe.rs",
     "/src/schedule_wiring_follow_tests.rs",
+    "/src/schedule_wiring_wake_tests.rs",
     "/src/schedule_wiring_writer_tests.rs",
     "/src/sqlite_lock_profile_tests.rs",
+    "/src/test_diagnostics.rs",
+    "/src/test_mcp_fixture.rs",
+    "/src/test_process_isolation.rs",
+    "/src/test_wait.rs",
+    "/src/tool_application_test_support.rs",
     "/src/unified_runtime/bootstrap_completion_tests.rs",
+    "/src/unified_runtime/console_decisions_standing_mob_tests.rs",
     "/src/unified_runtime/continuity_mirror_blob_tests.rs",
     "/src/unified_runtime/continuity_mirror_core_tests.rs",
     "/src/unified_runtime/control_listener_mobs_tests.rs",
@@ -129,11 +175,13 @@ exclude = [
     "/src/unified_runtime/default_mob_methods_tests.rs",
     "/src/unified_runtime/held_identity_add_tests.rs",
     "/src/unified_runtime/held_identity_race_tests.rs",
+    "/src/unified_runtime/held_identity_test_support.rs",
     "/src/unified_runtime/hosted_delivery_identity_tests.rs",
     "/src/unified_runtime/identity_install_phase_tests.rs",
     "/src/unified_runtime/in_flight_drain_tests.rs",
     "/src/unified_runtime/lifecycle_effect_restart_tests.rs",
     "/src/unified_runtime/lifecycle_projection_off_tests.rs",
+    "/src/unified_runtime/live_raw_session_tests.rs",
     "/src/unified_runtime/mob_ask_user_tests.rs",
     "/src/unified_runtime/mob_console_log_tests.rs",
     "/src/unified_runtime/mob_creator_store_read_tests.rs",
@@ -154,9 +202,14 @@ exclude = [
     "/src/unified_runtime/mob_topology_tests.rs",
     "/src/unified_runtime/mob_topology_unload_tests.rs",
     "/src/unified_runtime/mob_workgraph_tests.rs",
+    "/src/unified_runtime/mob_workgraph_wait_tests.rs",
     "/src/unified_runtime/retired_member_hook_tests.rs",
     "/src/unified_runtime/second_mob_member_guards_tests.rs",
     "/src/unified_runtime/shutdown_settlement_tests.rs",
+    "/src/unified_runtime/work_order_console_door_tests.rs",
+    "/src/unified_runtime/work_order_door_tests.rs",
+    "/src/unified_runtime/work_register_host_tests.rs",
+    "/src/work_order_exchange_tests.rs",
 ]
 
 [package.metadata.release]

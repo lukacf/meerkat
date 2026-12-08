@@ -566,12 +566,9 @@ parent (a renamed path under both names); a commit that changes that script,
 the planner or a module it imports, `ci/products.json`, the non-Rust reader
 inventory or `ci.yml`, or that adds or deletes a package manifest, needs a
 green run, and so does every release whose product is Connect. A run that
-concluded cancelled is judged the same way when it has that attestation: a
-row that reaches its time cap is cancelled, and GitHub then concludes the
-whole run cancelled although its gate ran and attested every job, the capped
-row as cancelled. A run cancelled before its gate (superseded by a newer
-`main` commit, or cancelled by hand) wrote no attestation and never counts;
-re-running it recovers. Meta's gate
+concluded cancelled is judged the same way when it has that attestation (a
+row that reached its time cap leaves such a run), while a run cancelled
+before its gate wrote none and never counts. Meta's gate
 and its candidate collection, promotion and recovery apply the same reader
 for Meta, each on the CI attempt it bound.
 A release-projection run (plan mode
@@ -587,8 +584,7 @@ BuildBuddy-plus-dense-Mob attestations; the current producer does not emit
 those formats.
 Manual recovery dispatches still require exact-main CI (for a
 maintenance release, the push CI on its release branch) for the
-selected release commit: a successful run, or one that failed or concluded
-cancelled and that the product-scoped
+selected release commit: a successful run, or a failed one the product-scoped
 evidence accepts for Core as above (a dispatch does not verify the retained
 attestation again). When release validation applies, the dispatch runs
 the selected validation lane directly rather than requiring a retained **CI**
@@ -648,8 +644,7 @@ head, which never reaches `main` before the tag.
 - A push to `release/<version>` writes the exact-tree CI attestation and,
   for a `Cargo.toml` or `CHANGELOG.md` change, the readiness push evidence,
   as a push to `main` does. `require_ci_green` accepts a successful push run
-  (or one that failed or concluded cancelled and that the product-scoped
-  evidence accepts for Core)
+  (or a failed one the product-scoped evidence accepts for Core)
   of `ci.yml` at exactly the release commit on `main` or on
   `release/<version>`, where `<version>` is the checked-out workspace version
   the tag is bound to, and requires the verified attestation's ref to be

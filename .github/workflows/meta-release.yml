@@ -174,9 +174,9 @@ jobs:
       # an addition, and refuses a commit that changes what decides the
       # evidence or moves a package. A parent without the reader, or a
       # failure to list the changes, leaves only a green run counting. A run
-      # that concluded cancelled because a row reached its time cap is judged
-      # as a failed one: its gate ran and wrote the same attestation, which a
-      # run cancelled before its gate has not.
+      # that concluded cancelled is judged as a failed one when it has that
+      # attestation: a run in which a row reached its time cap has it, a run
+      # cancelled before its gate has not.
       - name: Checkout the release commit and its parent
         if: ${{ needs.resolve_release.outputs.ci_bypass != 'true' }}
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -623,6 +623,7 @@ jobs:
               const key = `${run.id}/${run.run_attempt}`;
               if (!verdicts.has(key)) {
                 let verdict = { accepted: false, reasons: ["no product-scoped evidence reader"] };
+                let cancelled = [];
                 if (evidence) {
                   // The attestation read has three outcomes, kept apart.
                   // NOT YET KNOWN: cut by the deadline, failed in a retried
@@ -699,9 +700,19 @@ jobs:
                     } catch (error) {
                       throw ends("The evidence reader of the release commit's parent failed while judging", error);
                     }
+                    // The rows the record names as cancelled (its shape was
+                    // tested above). It does not say why: a row at its time
+                    // limit is cancelled (no matrix of ci.yml cancels its
+                    // other rows, each sets fail-fast: false), and so is a
+                    // row of a cancelled attempt whose gate ran in a later
+                    // one.
+                    const jobs = attestation.product_evidence && attestation.product_evidence.jobs;
+                    cancelled = Array.isArray(jobs)
+                      ? jobs.filter((job) => job.conclusion === "cancelled").map((job) => job.name)
+                      : [];
                   }
                 }
-                verdicts.set(key, verdict);
+                verdicts.set(key, { ...verdict, cancelled });
                 core.info(`CI attempt ${run.run_attempt} (${run.html_url}) ${verdict.accepted ? "is" : "is not"} enough for Meta: ${verdict.reasons.join("; ")}`);
               }
               return verdicts.get(key);
@@ -764,9 +775,21 @@ jobs:
                   }
                   core.info(`Release commit ${ref} has green Meta CI with Meta's lanes: ${meta.run.html_url}`);
                   if (scoped) {
+                    // The warning of a red run, and for a run that concluded
+                    // cancelled also why it is taken: its gate ran and
+                    // attested it, and which rows the attestation records as
+                    // cancelled. Why a row was cancelled is not recorded; a
+                    // row at its time limit is.
+                    const taken =
+                      success.conclusion !== "cancelled"
+                        ? ""
+                        : ". Its gate ran and attested it; " +
+                          (scoped.cancelled.length > 0
+                            ? `cancelled in the attestation, as a row at its time limit is: ${scoped.cancelled.join(", ")}`
+                            : "the attestation records no cancelled row");
                     core.warning(
                       `Exact-main CI at ${ref} ${success.conclusion === "cancelled" ? "concluded cancelled" : "failed"} ` +
-                        `(${success.html_url}), only in rows Meta does not depend on: ${scoped.reasons.join("; ")}`
+                        `(${success.html_url}), only in rows Meta does not depend on: ${scoped.reasons.join("; ")}${taken}`
                     );
                   }
                   core.setOutput("run_id", String(success.id));

@@ -979,7 +979,20 @@ def require_meta_scoped(value, sha):
     verdict = " ".join((result.stdout + result.stderr).decode(errors="replace").split())
     which = f"CI run {value['id']} attempt {value['run_attempt']}, which concluded {value['conclusion']},"
     require(result.returncode == 0, f"{which} does not count for Meta: {verdict}")
-    print(f"{which} counts for Meta: {verdict}", file=sys.stderr)
+    # Why a run that concluded cancelled is taken, as meta-release.yml's gate
+    # says it: its gate ran and attested it, and which rows the record names
+    # as cancelled. Why a row was cancelled is not recorded; a row at its
+    # time limit is.
+    taken = ""
+    if value["conclusion"] == "cancelled":
+        evidence = record.get("product_evidence")
+        jobs = evidence.get("jobs") if isinstance(evidence, dict) else None
+        rows = [str(job.get("name")) for job in (jobs if isinstance(jobs, list) else [])
+                if isinstance(job, dict) and job.get("conclusion") == "cancelled"]
+        taken = ". Its gate ran and attested it; " + (
+            f"cancelled in the attestation, as a row at its time limit is: {', '.join(rows)}" if rows
+            else "the attestation records no cancelled row")
+    print(f"{which} counts for Meta: {verdict}{taken}", file=sys.stderr)
 
 
 def reread(label, read):

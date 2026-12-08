@@ -3135,6 +3135,7 @@ rust_test(
     ],
     srcs = [
         "tests/transition_arm_exclusivity.rs",
+        "tests/transition_arm_exclusivity/live_context_invariant_controls.rs",
         "tests/transition_arm_exclusivity/map_congruence_controls.rs",
     ],
     visibility = ["//visibility:public"],

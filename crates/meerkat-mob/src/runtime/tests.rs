@@ -99649,6 +99649,7 @@ fn summarize_mob_runtime_error(error: &MobError) -> String {
         MobError::MobQuarantined { class, .. } => format!("mob_quarantined:{class}"),
         MobError::SpawnMemberAdmissionDenied { .. } => "spawn_member_admission_denied".to_string(),
         MobError::BridgeRequestTimedOut { .. } => "bridge_request_timed_out".to_string(),
+        MobError::HostUnreachable { .. } => "host_unreachable".to_string(),
         MobError::ForkSourceUnavailable { .. } => "fork_source_unavailable".to_string(),
         MobError::ResumeSessionBoundToAnotherMember { .. } => {
             "resume_session_bound_to_another_member".to_string()

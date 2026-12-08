@@ -5228,6 +5228,11 @@ mod tests {
                 cause: BridgeRejectionCause::NotBound,
                 reason: "bind required".to_string(),
             },
+            MobError::HostUnreachable {
+                host_id: "host".to_string(),
+                address: "tcp://198.51.100.7:4300".to_string(),
+                detail: "no connection was made".to_string(),
+            },
             MobError::MemberRestoreFailed {
                 member_id: AgentIdentity::from("m"),
                 session_id: Some(meerkat_core::types::SessionId::new()),

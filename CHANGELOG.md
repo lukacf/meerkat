@@ -77,7 +77,17 @@ them.
   waits without a word. After two seconds, and then every five seconds while
   it waits, it logs a warning that names the scope and how long it has
   waited. When the scope is held by a call of the runtime store, the line
-  also names that call's method and how long it has held the scope.
+  also names that call's method and how long it has held the scope. A call
+  that waits at the runtime store's gate logs the same way: it names the
+  cross-scope read or the controller custody that has the gate, or the read
+  that is queued for it, and a cross-scope read that waits for the gate names
+  the call inside that has held a scope longest. A call that a controller
+  custody keeps out of the in-memory runtime store says how long that
+  custody has lasted.
+
+- A read of a mob storage kept in a host store lets its scopes go the way a
+  write does. A call queued behind such a read is no longer left behind a
+  task that ended the read and then blocked its worker thread.
 
 ### Security
 

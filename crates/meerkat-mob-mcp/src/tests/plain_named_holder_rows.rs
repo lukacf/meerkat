@@ -204,7 +204,7 @@ impl HolderFixture {
     /// wait owes a member.
     async fn until_the_timer_completed(&self, timer: &str) {
         let schedule_id = meerkat_schedule::ScheduleId::parse(timer).expect("schedule id");
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + Duration::from_mins(1);
         loop {
             let occurrences = self
                 .schedules

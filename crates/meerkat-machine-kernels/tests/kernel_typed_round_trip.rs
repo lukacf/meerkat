@@ -661,6 +661,123 @@ fn commit_membership_ack_fields() -> Vec<(FieldId, KernelValue)> {
 }
 
 #[test]
+fn mob_progress_option_order_matches_the_dsl_mutator() {
+    use meerkat_machine_schema::catalog::dsl::mob_machine::{
+        AgentIdentity, MobMachineAuthority, MobMachineInput, MobMachineMutator,
+    };
+
+    let kernel = GeneratedMachineKernel::new(mob_machine());
+    let mut state = kernel.initial_state().expect("initial state");
+    let mut authority = MobMachineAuthority::new();
+    // Cover all seven progress arms, including the first observation with
+    // no timestamp, an equal timestamp, a stale timestamp, and u64's edge.
+    for (member, at, open, token, arm) in [
+        ("worker", 1_000, true, "first", "ChangedOpen"),
+        ("worker", 1_000, true, "first", "UnchangedOpenHealthy"),
+        ("worker", 61_000, true, "first", "UnchangedOpenDegraded"),
+        ("worker", 301_000, true, "first", "UnchangedOpenWedged"),
+        ("worker", 60_000, false, "stale", "Stale"),
+        ("worker", 301_000, false, "first", "UnchangedIdle"),
+        ("worker", 301_001, false, "next", "ChangedIdle"),
+        ("edge", u64::MAX - 1, true, "edge", "ChangedOpen"),
+        ("edge", u64::MAX, true, "edge", "UnchangedOpenHealthy"),
+        ("edge", u64::MAX - 1, false, "stale", "Stale"),
+    ] {
+        let identity = AgentIdentity::from(member);
+        let key = named_string("AgentIdentity", member);
+        let in_flight = u64::from(open);
+        let outcome = kernel
+            .transition(
+                &state,
+                &KernelInput {
+                    variant: input("ObserveMemberProgress"),
+                    fields: BTreeMap::from([
+                        (field("agent_identity"), key.clone()),
+                        (field("run_open"), KernelValue::Bool(open)),
+                        (field("in_flight_work"), KernelValue::U64(in_flight)),
+                        (field("progress_token"), KernelValue::String(token.into())),
+                        (field("observed_at_ms"), KernelValue::U64(at)),
+                    ]),
+                },
+            )
+            .expect("progress observation is accepted");
+        assert_eq!(
+            outcome.transition,
+            transition(&format!("ObserveMemberProgress{arm}Running"))
+        );
+        assert!(outcome.effects.is_empty());
+        if arm == "Stale" {
+            assert_eq!(
+                outcome.next_state, state,
+                "a stale observation changes nothing"
+            );
+        }
+        state = outcome.next_state;
+        let applied = MobMachineMutator::apply(
+            &mut authority,
+            MobMachineInput::ObserveMemberProgress {
+                agent_identity: identity.clone(),
+                run_open: open,
+                in_flight_work: in_flight,
+                progress_token: token.into(),
+                observed_at_ms: at,
+            },
+        )
+        .expect("DSL progress observation is accepted");
+        assert!(applied.effects().is_empty());
+        let typed = authority.state();
+        // Compare every state field this input can update, not just which
+        // arm the interpreter reports. The first observation must populate
+        // these maps instead of silently taking the stale/no-op arm.
+        for (name, expected) in [
+            (
+                "member_last_observed_at_ms",
+                KernelValue::U64(typed.member_last_observed_at_ms[&identity]),
+            ),
+            (
+                "member_last_progress_at_ms",
+                KernelValue::U64(typed.member_last_progress_at_ms[&identity]),
+            ),
+            (
+                "member_last_progress_event",
+                named_variant(
+                    "MemberProgressEventKind",
+                    &format!("{:?}", typed.member_last_progress_event[&identity]),
+                ),
+            ),
+            (
+                "member_health_class",
+                named_variant(
+                    "MemberHealthClass",
+                    &format!("{:?}", typed.member_health_class[&identity]),
+                ),
+            ),
+            (
+                "member_run_open",
+                KernelValue::Bool(typed.member_run_open[&identity]),
+            ),
+            (
+                "member_in_flight_work",
+                KernelValue::U64(typed.member_in_flight_work[&identity]),
+            ),
+            (
+                "member_progress_tokens",
+                KernelValue::String(typed.member_progress_tokens[&identity].clone()),
+            ),
+        ] {
+            let KernelValue::Map(actual) = &state.fields[&field(name)] else {
+                panic!("{name} must be a map");
+            };
+            assert_eq!(
+                actual.get(&key),
+                Some(&expected),
+                "{name} at {member}/{at}/{arm}"
+            );
+        }
+    }
+}
+
+#[test]
 fn mob_spawn_produces_typed_effect_variants() {
     let kernel = GeneratedMachineKernel::new(mob_machine());
     let state = kernel.initial_state().expect("initial state");

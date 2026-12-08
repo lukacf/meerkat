@@ -6,19 +6,22 @@ control group with a hard limit and runs a command there. Each of those needs
 the machine's own files and sudo, so every row runs a copy of the script in
 which the four lines that name those files (the control group root,
 /proc/meminfo, /proc/swaps and the swap file) name scratch files, beside a
-copy of the sampler in which the one line for the kernel's counters
-(/proc/vmstat) does, with stand-ins on PATH: a sudo that refuses or that acts
-as the calling user on those scratch files, a df that reports the free space
-the row names, and a ps that lists no process, so the sampler reads none of
-the host's. Where the script's next step depends on what the kernel did, the
-sudo stand-in does the same to the scratch files: a file switched on as swap
-joins the machine's total, less the page mkswap keeps, and a removed control
-group takes its own files with it. Nothing else in the copies differs from
-the scripts, and a row holds them to that.
+copy of the sampler in which the three lines for the machine's files (the
+kernel's counters in /proc/vmstat, /proc/meminfo and /proc/pressure/memory)
+do, with stand-ins on PATH: a sudo that refuses or that acts as the calling
+user on those scratch files, a df that reports the free space the row names,
+a ps that lists no process, so the sampler reads none of the host's, and a
+pkill that notes what it was asked for and then is pkill. Where the script's
+next step depends on what the kernel did, the sudo stand-in does the same to
+the scratch files: a file switched on as swap joins the machine's total, less
+the page mkswap keeps, and a removed control group takes its own files with
+it. Nothing else in the copies differs from the scripts, and a row holds them
+to that.
 """
 
 from pathlib import Path
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -97,6 +100,32 @@ esac
 
 NOTHING = "#!/usr/bin/env bash\nexit 0\n"
 
+PKILL = r"""#!/usr/bin/env bash
+# Stand-in for pkill: notes what it was asked for, then is pkill.
+printf '%s\n' "$*" >> "$(dirname "$0")/pkill-calls"
+exec "@PKILL@" "$@"
+"""
+
+SAMPLER_RUN = r"""#!/usr/bin/env bash
+# Stand-in for the sampler in a row about a sampler that is not at work when
+# the build ends: `run` does what the row names, and every other mode is the
+# sampler's own.
+if [[ "${1:-}" == run ]]; then
+  @RUN@
+fi
+exec bash "$(dirname "$0")/sample-build-memory.copy" "$@"
+"""
+
+# A machine on which no task waits for memory.
+NO_PRESSURE = ("some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
+               "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")
+
+# A build, for `sh -c`, that ends when the sampler has taken its first
+# reading and is in the sleep before the next: a sleep whose parent is a
+# child of the script, as this shell is. The sleep of this loop is not
+# running when the loop looks.
+UNTIL_THE_SAMPLER_SLEEPS = 'until pgrep -x sleep -P "$(pgrep -d, -P "$PPID")" >/dev/null; do sleep 0.05; done'
+
 SLOW_UNITS = r"""#!/usr/bin/env bash
 # Stand-in for awk: one of the sampler's unit conversions (`-v kib=`) takes a
 # tenth of a second, so that a reading spends its time where its lines are
@@ -132,11 +161,14 @@ def end_group(group):
 
 
 class Machine:
-    """A scratch machine: its memory and swap, its control group root, the
-    free space on its disk, and what its sudo does."""
+    """A scratch machine: its memory and swap, what its tasks waited for
+    memory, its control group root, the free space on its disk, and what its
+    sudo does. With `sampler_run`, the sampler's `run` is that line of shell
+    and its other modes are the sampler's own."""
 
     def __init__(self, root, *, memory_kib=RUNNER_MEMORY_KIB, swap_kib=IMAGE_SWAP_KIB, sudo="act",
-                 disk_free_kib=100 * GIB_KIB, own_swap_file_in_use=False, sampler=True, slow_units=False):
+                 disk_free_kib=100 * GIB_KIB, own_swap_file_in_use=False, sampler=True, slow_units=False,
+                 sampler_run=None):
         self.root = Path(root)
         self.files = self.root / "machine"
         self.bin = self.root / "bin"
@@ -147,9 +179,12 @@ class Machine:
             directory.mkdir(parents=True)
         self.swap_file = self.files / "swapfile"
         self.group = self.files / "cgroup" / LABEL.lower()
-        (self.files / "meminfo").write_text(
+        self.meminfo = self.files / "meminfo"
+        self.meminfo.write_text(
             f"MemTotal:       {memory_kib} kB\nMemAvailable:   {memory_kib - GIB_KIB} kB\n"
             f"SwapTotal:      {swap_kib} kB\nSwapFree:       {swap_kib} kB\n")
+        self.pressure = self.files / "pressure"
+        self.pressure.write_text(NO_PRESSURE)
         swaps = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
         if own_swap_file_in_use:
             swaps += f"{self.swap_file} file 8388604 0 -3\n"
@@ -159,7 +194,11 @@ class Machine:
         # The kernel's count of the processes it killed for want of memory.
         self.vmstat = self.files / "vmstat"
         self.vmstat.write_text("nr_free_pages 1\noom_kill 0\n")
-        for name, text in (("sudo", SUDO), ("df", DF), ("ps", NOTHING), ("free", NOTHING)):
+        pkill = shutil.which("pkill")
+        if pkill is None:
+            raise AssertionError("pkill is not installed; the script ends the sampler's sleep with it")
+        for name, text in (("sudo", SUDO), ("df", DF), ("ps", NOTHING), ("free", NOTHING),
+                           ("pkill", PKILL.replace("@PKILL@", pkill))):
             (self.bin / name).write_text(text)
             (self.bin / name).chmod(0o755)
         if slow_units:
@@ -167,22 +206,31 @@ class Machine:
             (self.bin / "awk").chmod(0o755)
         (self.bin / "sudo-mode").write_text(sudo)
         (self.bin / "sudo-calls").write_text("")
+        (self.bin / "pkill-calls").write_text("")
         (self.bin / "swap-file-mib").write_text("0\n")
         (self.bin / "df-avail-kib").write_text(str(disk_free_kib))
         # The copy: the machine's four paths, and nothing else, differ.
         text = WRAPPER.read_text()
-        for real, scratch in (("/sys/fs/cgroup", self.files / "cgroup"), ("/proc/meminfo", self.files / "meminfo"),
+        for real, scratch in (("/sys/fs/cgroup", self.files / "cgroup"), ("/proc/meminfo", self.meminfo),
                               ("/proc/swaps", self.files / "swaps"), ("/memory-limited-swapfile", self.swap_file)):
             if real not in text:
                 raise AssertionError(f"scripts/run-memory-limited no longer names {real}")
             text = text.replace(real, str(scratch))
         (self.scripts / "run-memory-limited").write_text(text)
         if sampler:
-            # The sampler's copy differs in one path: the kernel's counters.
+            # The sampler's copy differs in three paths: the kernel's
+            # counters, the machine's memory, and what waited for it.
             text = SAMPLER.read_text()
-            if "/proc/vmstat" not in text:
-                raise AssertionError("scripts/sample-build-memory no longer names /proc/vmstat")
-            (self.scripts / "sample-build-memory").write_text(text.replace("/proc/vmstat", str(self.vmstat)))
+            for real, scratch in (("/proc/vmstat", self.vmstat), ("/proc/meminfo", self.meminfo),
+                                  ("/proc/pressure/memory", self.pressure)):
+                if real not in text:
+                    raise AssertionError(f"scripts/sample-build-memory no longer names {real}")
+                text = text.replace(real, str(scratch))
+            copy = self.scripts / "sample-build-memory"
+            if sampler_run is not None:
+                copy.write_text(SAMPLER_RUN.replace("@RUN@", sampler_run))
+                copy = self.scripts / "sample-build-memory.copy"
+            copy.write_text(text)
 
     def environment(self, summary=True):
         environment = {key: value for key, value in os.environ.items() if key != "GITHUB_STEP_SUMMARY"}
@@ -213,6 +261,13 @@ class Machine:
     def sudo_calls(self):
         return (self.bin / "sudo-calls").read_text().splitlines()
 
+    def pkill_calls(self):
+        return (self.bin / "pkill-calls").read_text().splitlines()
+
+    def samples(self, label=LABEL):
+        """The file in which the script keeps a label's readings."""
+        return self.temp / f"{label.lower()}-memory.tsv"
+
     def swap_kib(self):
         """The machine's swap in total, as its meminfo states it now."""
         for line in (self.files / "meminfo").read_text().splitlines():
@@ -230,6 +285,16 @@ def warnings(result):
     return [line for line in result.stdout.splitlines() if line.startswith(f"::warning title={LABEL} memory::")]
 
 
+def readings(result):
+    return [line for line in result.stdout.splitlines() if line.startswith("memory ") and "available" in line]
+
+
+# The first sample of an earlier call: the kernel's count of kills stood at 4
+# then and the sampler, which began at 4, had counted none.
+EARLIER_SAMPLE = "\t".join(["1765180800", "08:00:00Z", str(RUNNER_MEMORY_KIB), "15325508", "0", "0", "0", "0", "0",
+                            "104857600", "none read", "", "", "", "", "4"]) + "\n"
+
+
 class RunMemoryLimitedTests(unittest.TestCase):
     def machine(self, **options):
         directory = tempfile.TemporaryDirectory(prefix="run-memory-limited-")
@@ -239,22 +304,29 @@ class RunMemoryLimitedTests(unittest.TestCase):
     def test_the_copies_differ_from_the_scripts_in_the_lines_that_name_the_machines_files(self):
         """Every row runs copies. They stand for the scripts as long as the
         only lines that differ are the ones in which the scripts name the
-        files of the machine that a row replaces: four in the script, one in
-        the sampler. A file of the machine's named anywhere else would be the
-        real one in a row."""
+        files of the machine that a row replaces: four in the script, three
+        in the sampler. A file of the machine's named anywhere else would be
+        the real one in a row, and what a row says of it would be said of
+        the host the row runs on."""
         machine = self.machine()
+        sampler_names = ["vmstat=/proc/vmstat", "meminfo=/proc/meminfo", "pressure=/proc/pressure/memory"]
         for script, copy, names in (
                 (WRAPPER, machine.scripts / "run-memory-limited",
                  ["cgroup_root=/sys/fs/cgroup", "meminfo=/proc/meminfo", "swaps=/proc/swaps",
                   "swap_file=/memory-limited-swapfile"]),
-                (SAMPLER, machine.scripts / "sample-build-memory", ["vmstat=/proc/vmstat"])):
+                (SAMPLER, machine.scripts / "sample-build-memory", sampler_names)):
             with self.subTest(script=script.name):
                 ours, theirs = script.read_text().splitlines(), copy.read_text().splitlines()
                 self.assertEqual(len(ours), len(theirs))
                 self.assertEqual([line for line, other in zip(ours, theirs) if line != other], names)
-        # The script itself reads nothing else under /proc or /sys.
+        # The script itself reads nothing else under /proc or /sys, and the
+        # sampler only what belongs to a process that ps lists: none in a row.
         self.assertEqual([line for line in WRAPPER.read_text().splitlines() if "/proc/" in line or "/sys/" in line],
                          ["cgroup_root=/sys/fs/cgroup", "meminfo=/proc/meminfo", "swaps=/proc/swaps"])
+        others = [line.strip() for line in SAMPLER.read_text().splitlines()
+                  if ("/proc/" in line or "/sys/" in line) and not line.lstrip().startswith("#")
+                  and line not in sampler_names]
+        self.assertTrue(others and all("/proc/${pid}/" in line for line in others), others)
 
     def test_the_commands_status_is_the_scripts_status(self):
         for command, status in ((("true",), 0), (("sh", "-c", "exit 7"), 7), (("sh", "-c", "exit 101"), 101),
@@ -279,13 +351,18 @@ class RunMemoryLimitedTests(unittest.TestCase):
         self.assertTrue(any("no swap added" in line for line in said), said)
         self.assertTrue(any("runs without a memory limit" in line for line in said), said)
         self.assertIsNone(machine.limit())
-        # The summary is written for a build that failed too.
-        self.assertIn(f"### {LABEL}: memory during the build step", machine.summary.read_text())
+        # The summary is written for a build that failed too, and says what
+        # the build ran without.
+        summary = machine.summary.read_text()
+        self.assertIn(f"### {LABEL}: memory during the build step", summary)
+        self.assertIn("\nThe build ran without a memory limit: the swap could not be topped up (sudo is not available "
+                      "without a password).\n", summary)
 
     def test_without_a_summary_file_the_summary_goes_to_the_log(self):
         result = self.machine(sudo="refuse").run("sh", "-c", "exit 4", summary=False)
         self.assertEqual(result.returncode, 4)
         self.assertIn(f"### {LABEL}: memory during the build step", result.stdout)
+        self.assertIn("\nThe build ran without a memory limit: the swap could not be topped up (", result.stdout)
 
     def test_a_missing_sampler_changes_nothing(self):
         for command, status in ((("true",), 0), (("sh", "-c", "exit 5"), 5)):
@@ -313,6 +390,7 @@ class RunMemoryLimitedTests(unittest.TestCase):
                 self.assertRegex((machine.group / "cgroup.procs").read_text(), r"^[0-9]+\n$")
                 self.assertFalse([line for line in warnings(result)
                                   if "no swap added" in line or "without a memory limit" in line], warnings(result))
+                self.assertNotIn("without a memory limit", machine.summary.read_text())
 
     def test_a_second_call_on_the_machine_is_limited_like_the_first(self):
         """mkswap keeps one page of its file, so a file of exactly the
@@ -346,13 +424,18 @@ class RunMemoryLimitedTests(unittest.TestCase):
     def test_no_limit_is_set_when_the_swap_could_not_be_topped_up(self):
         """The limit takes 2 GiB of the machine's memory from the build and
         the swap gives it more than that back. Without the swap the limit
-        alone would end a build that the machine carried before."""
-        for case, options in (("the file cannot be allocated", {"sudo": "fallocate-fails"}),
-                              ("the file cannot be made a swap area", {"sudo": "mkswap-fails"}),
-                              ("the swap cannot be switched on", {"sudo": "swapon-fails"}),
-                              ("the file would leave too little disk", {"disk_free_kib": 50 * GIB_KIB}),
-                              ("the script's own file is in use and the total is short",
-                               {"own_swap_file_in_use": True, "swap_kib": IMAGE_SWAP_KIB + 8 * GIB_KIB})):
+        alone would end a build that the machine carried before. The summary
+        names what the build ran without, and why."""
+        not_set_up = "the 13314 MiB swap file {swap_file} could not be set up"
+        for case, options, cause in (
+                ("the file cannot be allocated", {"sudo": "fallocate-fails"}, not_set_up),
+                ("the file cannot be made a swap area", {"sudo": "mkswap-fails"}, not_set_up),
+                ("the swap cannot be switched on", {"sudo": "swapon-fails"}, not_set_up),
+                ("the file would leave too little disk", {"disk_free_kib": 50 * GIB_KIB},
+                 "a 13314 MiB swap file would leave under 40 GiB free on /"),
+                ("the script's own file is in use and the total is short",
+                 {"own_swap_file_in_use": True, "swap_kib": IMAGE_SWAP_KIB + 8 * GIB_KIB},
+                 "{swap_file} is in use already and the total is under 16 GiB")):
             with self.subTest(case=case):
                 machine = self.machine(**options)
                 result = machine.run("sh", "-c", "echo the build ran; exit 3")
@@ -363,6 +446,26 @@ class RunMemoryLimitedTests(unittest.TestCase):
                 said = warnings(result)
                 self.assertTrue(any("no swap added" in line for line in said), said)
                 self.assertTrue(any("swap" in line and "runs without a memory limit" in line for line in said), said)
+                self.assertIn("\nThe build ran without a memory limit: the swap could not be topped up "
+                              f"({cause.format(swap_file=machine.swap_file)}).\n", machine.summary.read_text())
+
+    def test_a_build_that_could_not_be_moved_into_a_group_is_named_in_the_summary(self):
+        """A machine that needs no swap and does not let the script make a
+        control group runs the build without the limit as well."""
+        for case, options in (("no sudo", {"sudo": "refuse"}), ("no memory controller", {})):
+            with self.subTest(case=case):
+                machine = self.machine(memory_kib=34000000, swap_kib=0, **options)
+                if case == "no memory controller":
+                    (machine.files / "cgroup" / "cgroup.subtree_control").write_text("cpu pids\n")
+                result = machine.run("sh", "-c", "exit 3")
+                self.assertEqual(result.returncode, 3)
+                self.assertIsNone(machine.limit())
+                said = warnings(result)
+                self.assertFalse([line for line in said if "no swap added" in line], said)
+                self.assertTrue(any("control group" in line and "runs without a memory limit" in line
+                                    for line in said), said)
+                self.assertIn("\nThe build ran without a memory limit: it could not be moved into a control group "
+                              "of its own.\n", machine.summary.read_text())
 
     def test_a_kill_after_the_last_minutes_reading_is_in_the_summary(self):
         """The readings come once a minute. A process the kernel kills after
@@ -371,24 +474,49 @@ class RunMemoryLimitedTests(unittest.TestCase):
         machine = self.machine()
         group = machine.group
         # What the kernel leaves behind when it kills a process of the group:
-        # written a second into the build, after the first reading.
-        script = (f"sleep 1; printf 'anon 1073741824\\n' > {group}/memory.stat; echo 0 > {group}/memory.swap.current; "
+        # written when the sampler has taken its first reading.
+        script = (f"{UNTIL_THE_SAMPLER_SLEEPS}; printf 'anon 1073741824\\n' > {group}/memory.stat; "
+                  f"echo 0 > {group}/memory.swap.current; "
                   f"printf 'some avg10=0.00 avg60=0.00 avg300=0.00 total=0\\nfull avg10=0.00 avg60=0.00 avg300=0.00 "
                   f"total=0\\n' > {group}/memory.pressure; "
                   f"printf 'low 0\\nhigh 0\\nmax 7\\noom 1\\noom_kill 1\\n' > {group}/memory.events; "
                   f"printf 'nr_free_pages 1\\noom_kill 1\\n' > {machine.vmstat}; exit 137")
         result = machine.run("sh", "-c", script)
         self.assertEqual(result.returncode, 137)
-        readings = [line for line in result.stdout.splitlines() if line.startswith("memory ") and "available" in line]
-        self.assertEqual(len(readings), 2, result.stdout)
-        self.assertIn(" 0 OOM kills,", readings[0])
-        self.assertIn(" 1 OOM kills,", readings[1])
-        self.assertIn("1 of its processes killed", readings[1])
+        taken = readings(result)
+        self.assertEqual(len(taken), 2, result.stdout)
+        self.assertIn(" 0 OOM kills,", taken[0])
+        self.assertIn(" 1 OOM kills,", taken[1])
+        self.assertIn("1 of its processes killed", taken[1])
         summary = machine.summary.read_text()
         self.assertIn("2 samples from ", summary)
         self.assertIn("- OOM kills: 1\n", summary)
         self.assertIn("1 of its processes killed", summary)
         self.assertIn("oom_kill 1", result.stdout)
+
+    def test_a_build_that_ends_before_the_sampler_begins_has_none_of_an_earlier_calls_readings(self):
+        """One file per label and temp directory holds a call's readings.
+        The sampler empties it when it begins, and a build can end before
+        the sampler has got that far. The last reading was then added to
+        what an earlier call with the label had left there, and counted the
+        kernel's kills from that call's first sample."""
+        machine = self.machine(sudo="refuse", sampler_run="exec sleep 600")
+        # Two samples of an earlier call, taken when the kernel's count of
+        # kills stood at 4. It stands at 7 now.
+        machine.samples().write_text(EARLIER_SAMPLE * 2)
+        machine.vmstat.write_text("nr_free_pages 1\noom_kill 7\n")
+        result = machine.run("true")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        taken = readings(result)
+        self.assertEqual(len(taken), 1, result.stdout)
+        summary = machine.summary.read_text()
+        with self.subTest("the summary holds this call's one reading"):
+            self.assertIn("1 samples from ", summary)
+            self.assertNotIn("08:00:00Z", summary)
+            self.assertEqual(len(machine.samples().read_text().splitlines()), 1)
+        with self.subTest("the kills are counted from this call"):
+            self.assertIn(" 0 OOM kills,", taken[0])
+            self.assertIn("- OOM kills: 0\n", summary)
 
     def test_the_last_reading_counts_kills_from_where_the_sampler_began(self):
         """The last reading is taken by a process of its own, when the
@@ -399,8 +527,7 @@ class RunMemoryLimitedTests(unittest.TestCase):
         samples = machine.temp / "direct.tsv"
         # A first sample, taken when the kernel's count stood at 4 and the
         # sampler, which began at 4, had counted none. The count is 7 now.
-        samples.write_text("\t".join(["1765180800", "08:00:00Z", str(RUNNER_MEMORY_KIB), "15325508", "0", "0", "0", "0",
-                                      "0", "104857600", "none read", "", "", "", "", "4"]) + "\n")
+        samples.write_text(EARLIER_SAMPLE)
         machine.vmstat.write_text("nr_free_pages 1\noom_kill 7\n")
         result = subprocess.run(["bash", str(machine.scripts / "sample-build-memory"), "once", LABEL, str(samples)],
                                 env=machine.environment(), capture_output=True, text=True, timeout=60, check=False)
@@ -417,6 +544,48 @@ class RunMemoryLimitedTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(" 0 OOM kills,", result.stdout)
         self.assertEqual(len(empty.read_text().splitlines()), 1)
+
+    def test_the_last_reading_reports_no_pressure_level_on_a_machine_at_its_limit(self):
+        """A pressure level is reported once, by the sampler. The last
+        reading is taken by a process of its own, which cannot know what the
+        sampler has reported, so it reports none: on a machine at its limit
+        it would raise every one of them a second time."""
+        machine = self.machine(sudo="refuse")
+        # 15.5 of 16 GiB of swap in use, 0.2 GiB of memory available, and
+        # every task waiting for memory for 62.5 percent of the last minute.
+        machine.meminfo.write_text(f"MemTotal:       {RUNNER_MEMORY_KIB} kB\nMemAvailable:   {GIB_KIB // 5} kB\n"
+                                   f"SwapTotal:      {16 * GIB_KIB} kB\nSwapFree:       {GIB_KIB // 2} kB\n")
+        machine.pressure.write_text("some avg10=80.00 avg60=75.00 avg300=40.00 total=1\n"
+                                    "full avg10=70.00 avg60=62.50 avg300=30.00 total=1\n")
+        at_the_limit = " 15.5 of 16.0 GiB of swap in use, stalled 62.5% of the last minute (75% for some task),"
+        samples = machine.temp / "direct.tsv"
+        # The sampler reports the highest level of each of the three kinds
+        # on its first reading: these files are what a reading is made from.
+        said = machine.temp / "sampler.out"
+        with open(said, "w", encoding="utf-8") as out:
+            process = subprocess.Popen(["bash", str(machine.scripts / "sample-build-memory"), "run", LABEL,
+                                        str(samples), "60"], env=machine.environment(), stdout=out,
+                                       stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                deadline = time.monotonic() + 30
+                while len(said.read_text().splitlines()) < 4 and time.monotonic() < deadline:
+                    time.sleep(0.05)
+            finally:
+                end_group(process.pid)
+                process.wait()
+        lines = said.read_text().splitlines()
+        self.assertIn(at_the_limit, lines[0] if lines else "")
+        prefix = f"::warning title={LABEL} memory::"
+        self.assertEqual([line[len(prefix):].split(": memory ")[0] for line in lines if line.startswith(prefix)],
+                         ["90 percent of the swap in use", "stalled on memory for 50 percent of a minute",
+                          "under 1 GiB of available memory and free swap left"], said.read_text())
+        # The last reading, of the same machine, reports none of them.
+        result = subprocess.run(["bash", str(machine.scripts / "sample-build-memory"), "once", LABEL, str(samples)],
+                                env=machine.environment(), capture_output=True, text=True, timeout=60, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(at_the_limit, result.stdout)
+        self.assertNotIn("::warning", result.stdout)
+        self.assertEqual(len(result.stdout.splitlines()), 1, result.stdout)
 
     def test_the_sampler_handles_no_signal_and_ends_at_once_when_terminated(self):
         """The script that stops the sampler waits for it, so the sampler
@@ -435,6 +604,39 @@ class RunMemoryLimitedTests(unittest.TestCase):
             # The sleep it was in, or the sampler itself if it did not end.
             end_group(process.pid)
             process.communicate()
+
+    def test_a_sampler_that_has_ended_is_sent_nothing(self):
+        """The script stops the sampler as its job, %1, the one job it
+        starts, and not by its number. bash sends a job's signal only to a
+        process it has not seen end, and the number of a process it has seen
+        end may be another process's by now. The sleep the sampler may be in
+        can only be found by the sampler's number, so the script looks for
+        it only while bash lists the sampler as running."""
+        text = WRAPPER.read_text()
+        with self.subTest("the lines that stop the sampler"):
+            self.assertEqual([line.strip() for line in text.splitlines() if re.match(r"\s*(kill|pkill|wait) ", line)],
+                             ["kill -STOP %1 2>/dev/null || true",
+                              'pkill -KILL -P "${sampler}" -x sleep 2>/dev/null || true',
+                              "kill -KILL %1 2>/dev/null || true", "wait %1 2>/dev/null || true"])
+            # %1 is the sampler as long as it is the only job.
+            self.assertEqual([line.strip() for line in text.splitlines() if line.rstrip().endswith(" &")],
+                             ['bash "${here}/sample-build-memory" run "${label}" "${samples}" 60 "${group}" &'])
+        with self.subTest("a sampler that ended while the build ran"):
+            machine = self.machine(sudo="refuse", sampler_run="exit 0")
+            # The build ends when the script has no child but the build:
+            # bash has seen the sampler end by then.
+            result = machine.run("sh", "-c", 'while [ "$(pgrep -c -P "$PPID")" -gt 1 ]; do sleep 0.05; done')
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(machine.pkill_calls(), [])
+            self.assertIn(f"### {LABEL}: memory during the build step", result.stdout)
+        with self.subTest("a sampler at work"):
+            machine = self.machine(sudo="refuse")
+            result = machine.run("sh", "-c", UNTIL_THE_SAMPLER_SLEEPS)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            calls = machine.pkill_calls()
+            self.assertEqual(len(calls), 1, calls)
+            self.assertRegex(calls[0], r"^-KILL -P [0-9]+ -x sleep$")
+            self.assertEqual(len(readings(result)), 2, result.stdout)
 
     def test_the_script_ends_with_the_build_whatever_the_sampler_is_doing(self):
         """The sampler used to stop through a trap handler. bash 5.2.21 loses

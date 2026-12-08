@@ -9461,6 +9461,65 @@ mod tests {
         }
     }
 
+    /// Two reads of a mob's journal on for one name can overlap (a fire's
+    /// ask and its redrive), and each keeps the cursor it reached after
+    /// every page. The cursor kept for the name is the larger of the two,
+    /// whichever is written last: the read that got further has noted every
+    /// row of the name up to its cursor, so the next read starts there. A
+    /// create admitted under the mob's id drops the cursor with the earlier
+    /// mob's rows; a read that began before it keeps none, and the new
+    /// mob's first read keeps its own, however small.
+    #[test]
+    fn the_cursor_kept_for_a_name_is_the_larger_of_two_overlapping_reads() {
+        let owners = PrivateOwners::default();
+        let key: MemberKey = ("helper".to_string(), "dee".to_string());
+        let kept = || {
+            owners
+                .inner
+                .read_on
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&key)
+                .copied()
+        };
+        let admitted = owners.creates_admitted();
+        owners.keep_the_read_on(key.clone(), 1_536, &admitted);
+        // The read that is behind writes after the read that is ahead.
+        owners.keep_the_read_on(key.clone(), 1_024, &admitted);
+        assert_eq!(
+            kept(),
+            Some(1_536),
+            "a smaller cursor written last does not take the place of the larger"
+        );
+        owners.keep_the_read_on(key.clone(), 2_048, &admitted);
+        assert_eq!(
+            kept(),
+            Some(2_048),
+            "a read that got further moves the cursor on"
+        );
+
+        // A mob created anew under the id starts its journal again.
+        owners.admit_a_create_in_tests("helper", "launch");
+        assert_eq!(
+            kept(),
+            None,
+            "the admitted create drops the earlier mob's cursor"
+        );
+        owners.keep_the_read_on(key.clone(), 4_096, &admitted);
+        assert_eq!(
+            kept(),
+            None,
+            "a read that began before the create keeps no cursor"
+        );
+        let admitted = owners.creates_admitted();
+        owners.keep_the_read_on(key.clone(), 512, &admitted);
+        assert_eq!(
+            kept(),
+            Some(512),
+            "the new mob's first read keeps its own cursor, smaller than the earlier mob's"
+        );
+    }
+
     /// A reading pass that listed a mob before a create was admitted under
     /// its id pages the journal of the earlier mob: it notes none of that
     /// journal's rows under the id. A pass that lists the mob after the

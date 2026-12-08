@@ -387,8 +387,9 @@ need the unbounded verification set.
 ## CI Shape
 
 Every pull request and every push to `main` also runs
-`.github/workflows/builder-check.yml`. On a pull request it checks formatting
-and nothing else, in about a minute and a half. On a push to `main` it also
+`.github/workflows/builder-check.yml`. On a pull request it lints the workflow
+files (the [workflow lint](#workflow-lint), a few seconds) and checks
+formatting, and nothing else, in about a minute and a half. On a push to `main` it also
 compiles the library and binary targets of each product (Core, Meta, Connect)
 with `cargo check`, one job per product, so a change that breaks the build
 shows as a failed run on `main` after its merge. That compile takes 30 to 50
@@ -827,10 +828,13 @@ No pull request runs `nightly.yml`, `release.yml` or another scheduled or
 dispatch-only workflow, and GitHub refuses a whole workflow file for one
 expression that names a context its key does not have (the `runner` context
 in a job-level `env`, for one): the first sign would be a run that does not
-start. `make workflow-lint`, a step of `fmt-governance`, runs
+start. `make workflow-lint` runs
 [actionlint](https://github.com/rhysd/actionlint) over every file under
 `.github/workflows`, and through them over the metadata and inputs of the
-local actions they use. It fails on such an expression, an unknown key, a
+local actions they use. It is a step of two jobs: the `format` job of
+`builder-check.yml`, whose `Builder check` a pull request needs to merge, so
+a workflow file that fails the lint cannot merge; and `fmt-governance` of
+`ci.yml`. It fails on such an expression, an unknown key, a
 `needs` on a job that does not exist, an input a local action or a reusable
 workflow does not declare, and a configuration variable
 `.github/actionlint.yaml` does not list: a pull request that adds a `vars.`
@@ -861,7 +865,24 @@ unless an Actions policy allows it, and this repository has none: such a
 workflow ends every run as a startup failure with no job and no stated
 reason. `pull_request` is the event to use. A pull request from a branch of
 this repository can be given a write token there; one from a fork gets a
-read-only token whatever the workflow asks for.
+read-only token whatever the workflow asks for. One workflow of the tree is
+still started by that event and does not start; the lint script names it as
+its one exception, prints it as a note, and fails once that workflow no
+longer names the event.
+
+The target's own checks read lines, not YAML. Each reads one spelling of
+what it checks and fails every other, so that nothing passes unread: a
+step's `uses` is `uses: <target>` on one line (not flow style, not with the
+value on the next line); an event of `on:` is a plain name; a line of
+`.github/actionlint.yaml` is a plain key or a plain list item.
+
+When the lint fails on a pull request, the step "Workflow files pass the
+linter" of the `Format` job fails, and with it `Builder check`. The step's
+log names each finding as `path:line:column: message [rule]`, the linter's
+own with the source line and a mark under the place, and ends with
+"workflow-lint: the findings above fail the check". GitHub shows no
+annotation on the changed file; the place is in the log. The same command
+runs locally: `make workflow-lint`.
 
 `scripts/install-actionlint.sh` installs the one release the check runs,
 verified against a pinned sha256, on Linux and macOS; without that binary the

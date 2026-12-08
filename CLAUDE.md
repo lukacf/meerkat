@@ -690,8 +690,10 @@ list.
 **Builder check** (`.github/workflows/builder-check.yml`) runs on every pull
 request and on every push to `main`. Its gate job, `Builder check`, is the
 one status check the rulesets on `main` require of a pull request (until
-4 December 2026 that was `CI gate`). On a pull request it checks formatting
-(`make fmt-check`) and nothing else: it compiles nothing and runs no test. On
+4 December 2026 that was `CI gate`). On a pull request it lints the workflow
+files (`make workflow-lint`, described under `fmt-governance` below, so a
+workflow file that fails the lint cannot merge) and checks formatting
+(`make fmt-check`), and nothing else: it compiles nothing and runs no test. On
 a push to `main` it also compiles the library and binary targets of each
 product (`cargo check`, one job per product: Core, Meta, Connect), so a
 change that breaks the build shows as a failed run on `main` after its merge.
@@ -852,9 +854,13 @@ release's product does not depend on (`require_ci_green`):
   a workflow whose `on:` names `pull_request_target` (GitHub blocks that
   event by default in a public repository with no Actions policy that allows
   it, so each run ends as a startup failure with no job; `pull_request` is
-  the event to use). That configuration may hold no ignore: the lint fails
+  the event to use; the one workflow still started by it is the lint's one
+  named exception). That configuration may hold no ignore: the lint fails
   on a `paths` or `ignore` entry in it, and a finding is settled in the
-  workflow file. The same command must first fail on each fixture defect
+  workflow file. The lint's own checks read lines, so each reads one
+  spelling and fails any other: a step's `uses: <target>` on one line, an
+  event as a plain name, a configuration line as a plain key or item. The
+  same command must first fail on each fixture defect
   under `scripts/tests/fixtures/workflow-lint`. It does not read the steps
   inside a composite action, the `run:` scripts, the inputs of another
   repository's action (each is pinned by commit, and the linter knows such
@@ -1481,7 +1487,8 @@ and deterministic tests instead of prepending another standalone `make test` or
 request has those lanes (see GitHub Workflows): for any other pull request
 `ci.yml` plans no lane (its Format + governance job and the planner
 self-tests still run, and hold no merge) and `Builder check` checks
-formatting alone, so no CI lane lints or tests the change before it merges
+the workflow files and formatting alone, so no CI lane runs Clippy over the
+change or tests it before it merges
 and local validation carries it. If no pull request will run, retain an appropriate standalone
 gate before declaring the work qualified. This changes scheduling, not required
 coverage or hook behavior.

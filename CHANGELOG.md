@@ -37,6 +37,15 @@ them.
 
 ### Added
 
+- Transition-exclusivity checks now justify twelve live-context deferral/replay
+  pairs using the existing channel-binding invariant, with controls that remove
+  each necessary assumption. The TLC witness reaches close and recovery
+  deferrals and delivered replay in all three phases, checks eighteen required
+  actions, and rejects missing coverage, a broken binding invariant and a
+  reachable close/replay overlap. These are conditional proofs and bounded
+  reachable paths; the structural baseline remains 218 pairs. The measured
+  Meerkat action-coverage limit tightens from 36 to 27 pairs with neither arm
+  executed; the original CI profile's 117 empty-domain pairs stay visible.
 - `meerkat-store-conformance`: the host store chapter's
   `an_acquire_dropped_part_way` row, after
   `reacquire_lists_another_writers_commits`. Once every lease lapsed, the
@@ -107,6 +116,13 @@ them.
 
 ### Changed
 
+- Transition-exclusivity checking now connects strict and tolerant map reads
+  at known keys and carries equality through pure map reads and set membership.
+  This closes twelve Mob work-rejection proof gaps without changing runtime
+  guards or invariants. The maintained Mob TLC supplement requires checked
+  successors from all nine Running refusal classifications and exercises
+  missing-action and reachable-overlap controls.
+
 - **The self-tests that run on every CI event fit a pull request's budget
   again.** The two jobs that run the planner's self-tests on every event
   (`make ci-lanes-selftest`, `make path-classifier-selftest`) had grown to
@@ -161,7 +177,8 @@ them.
   a latent behavior of the public machine API; the runtime currently has no
   caller of this signal.
 
-- A mob create that answers an error leaves no mob behind. Through the
+- A failed hosted mob create now cleans up a written creation or, if that
+  cleanup fails, quarantines the retained store for this process. Through the
   hosted mob set (the mob tools, `mob/create`, mobpack creates, a
   session's delegation mob, temporary councils), a create that failed after
   it wrote the mob's creation record left that mob in its store: the next
@@ -263,6 +280,18 @@ them.
   facts of the last status read that observed the member, and no observed
   fact for a member none has observed, however often its status was read.
   The three places now say so. Behaviour is unchanged.
+
+- The upgrade guide says what work orders add to the tools of a mob member
+  on a Meerkat Meta gateway. A member that has the WorkGraph tools is
+  offered the nine `workgraph_order_*` tools as well, and no note said so,
+  what they cost or how to leave them out. The guide now names the nine,
+  says that their definitions (about 19 KB as compact JSON) are part of
+  every model request of such a member and that the `work-orders` text is
+  provided according to the session and host, shows the `tools.deny` list that keeps them
+  from a profile's members (a denied tool is not sent to the model and its
+  calls are refused), and says that an earlier release refuses to build a
+  member whose deny list holds these names. The tools and their behaviour
+  are unchanged.
 
 - The WorkGraph reference and the stock `workgraph-workflow` skill say how a
   `blocked` item ends. It holds no claim and cannot take one, so it is closed

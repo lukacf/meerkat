@@ -2822,7 +2822,10 @@
         "scope": "target",
         "tests": [
           "live_context_deferral_profile_preserves_model_and_invariants",
+          "live_context_deferral_tlc_detects_close_replay_overlap",
           "live_context_deferral_tlc_detects_missing_conversation_start",
+          "live_context_deferral_tlc_detects_unscoped_binding",
+          "live_context_deferral_tlc_requires_delivered_replay",
           "live_context_deferral_tlc_requires_every_phase",
           "image_terminal_profile_preserves_model_and_requires_all_classifications",
           "image_terminal_tlc_controls",
@@ -2867,7 +2870,10 @@
         "scope": "target",
         "tests": [
           "live_context_deferral_profile_preserves_model_and_invariants",
+          "live_context_deferral_tlc_detects_close_replay_overlap",
           "live_context_deferral_tlc_detects_missing_conversation_start",
+          "live_context_deferral_tlc_detects_unscoped_binding",
+          "live_context_deferral_tlc_requires_delivered_replay",
           "live_context_deferral_tlc_requires_every_phase",
           "image_terminal_profile_preserves_model_and_requires_all_classifications",
           "image_terminal_tlc_controls",
@@ -2899,7 +2905,10 @@
         "scope": "target",
         "tests": [
           "live_context_deferral_profile_preserves_model_and_invariants",
+          "live_context_deferral_tlc_detects_close_replay_overlap",
           "live_context_deferral_tlc_detects_missing_conversation_start",
+          "live_context_deferral_tlc_detects_unscoped_binding",
+          "live_context_deferral_tlc_requires_delivered_replay",
           "live_context_deferral_tlc_requires_every_phase",
           "image_terminal_profile_preserves_model_and_requires_all_classifications",
           "image_terminal_tlc_controls",
@@ -2942,7 +2951,10 @@
         "scope": "target",
         "tests": [
           "live_context_deferral_profile_preserves_model_and_invariants",
+          "live_context_deferral_tlc_detects_close_replay_overlap",
           "live_context_deferral_tlc_detects_missing_conversation_start",
+          "live_context_deferral_tlc_detects_unscoped_binding",
+          "live_context_deferral_tlc_requires_delivered_replay",
           "live_context_deferral_tlc_requires_every_phase",
           "output_paths_land_under_canonical_specs_dirs",
           "image_terminal_profile_preserves_model_and_requires_all_classifications",
@@ -2976,13 +2988,16 @@
         "scope": "target",
         "tests": [
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
-          "mob_member_removal_tlc_controls"
+          "mob_member_removal_tlc_controls",
+          "submit_rejection_profile_preserves_model_and_requires_all_classifications",
+          "submit_rejection_tlc_controls"
         ],
         "features": [
           "machine-authority"
         ],
         "sources": [
-          "crates/xtask/src/machines/mob_member_removal.rs"
+          "crates/xtask/src/machines/mob_member_removal.rs",
+          "crates/xtask/src/machines/submit_rejection.rs"
         ]
       }
     ],
@@ -2993,13 +3008,16 @@
         "scope": "target",
         "tests": [
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
-          "mob_member_removal_tlc_controls"
+          "mob_member_removal_tlc_controls",
+          "submit_rejection_profile_preserves_model_and_requires_all_classifications",
+          "submit_rejection_tlc_controls"
         ],
         "features": [
           "machine-authority"
         ],
         "sources": [
-          "crates/xtask/src/machines/mob_member_removal.rs"
+          "crates/xtask/src/machines/mob_member_removal.rs",
+          "crates/xtask/src/machines/submit_rejection.rs"
         ]
       }
     ],
@@ -3010,13 +3028,16 @@
         "scope": "target",
         "tests": [
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
-          "mob_member_removal_tlc_controls"
+          "mob_member_removal_tlc_controls",
+          "submit_rejection_profile_preserves_model_and_requires_all_classifications",
+          "submit_rejection_tlc_controls"
         ],
         "features": [
           "machine-authority"
         ],
         "sources": [
-          "crates/xtask/src/machines/mob_member_removal.rs"
+          "crates/xtask/src/machines/mob_member_removal.rs",
+          "crates/xtask/src/machines/submit_rejection.rs"
         ]
       }
     ],
@@ -3038,13 +3059,16 @@
         "scope": "target",
         "tests": [
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
-          "mob_member_removal_tlc_controls"
+          "mob_member_removal_tlc_controls",
+          "submit_rejection_profile_preserves_model_and_requires_all_classifications",
+          "submit_rejection_tlc_controls"
         ],
         "features": [
           "machine-authority"
         ],
         "sources": [
-          "crates/xtask/src/machines/mob_member_removal.rs"
+          "crates/xtask/src/machines/mob_member_removal.rs",
+          "crates/xtask/src/machines/submit_rejection.rs"
         ]
       }
     ],

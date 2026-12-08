@@ -557,90 +557,11 @@ assert.match(
   assert.equal(archive.jobs[0].unplanned, true, "the archived run lane's empty wave");
 }
 
-// A wave the plan DID run is listed the same way when a job it needs did not
-// succeed: `main-unit-archive-run` needs the archive builds, so one failed
-// or capped build row skips its whole matrix, every package's rows. A
-// like-named wave the plan did not run must not take that one with it, so at
-// most as many skipped jobs of a name are unplanned as the name has jobs
-// with a zero count. The others stay unknown, which refuses their lane.
-{
-  const wave = "Main unit tests (${{ matrix.name }})";
-  const judged = (evidence, product) =>
-    acceptance({ validation_result: "failure", plan: { mode: "workspace" }, product_evidence: evidence }, product, { changedPaths: [] });
-  const marks = (evidence, name = wave) => evidence.jobs.filter((entry) => entry.name === name).map((entry) => entry.unplanned === true);
-
-  // The rest wave is empty; the archived run wave was planned and skipped
-  // with one of its builds, a row of another product's package, so the
-  // archived tests of Core's package did not run either.
-  const lost = recordEvidence({
-    rowProducts: {
-      main_unit: [{ name: "core 1/3", product: "core" }],
-      main_archive_build: [{ name: "connect-x", product: "connect" }, { name: "core-y", product: "core" }],
-      main_archive_run: [
-        { name: "connect-x 1/2", product: "connect" },
-        { name: "connect-x 2/2", product: "connect" },
-        { name: "core-y 1/2", product: "core" },
-        { name: "core-y 2/2", product: "core" },
-      ],
-    },
-    jobs: [
-      { name: "Change classification", conclusion: "success" },
-      { name: "Main unit tests (core 1/3)", conclusion: "success" },
-      { name: "Main unit build (connect-x)", conclusion: "failure" },
-      { name: "Main unit build (core-y)", conclusion: "success" },
-      { name: wave, conclusion: "skipped" },
-      { name: wave, conclusion: "skipped" },
-    ],
-    failedLanes: ["Main unit tests"],
-    planErrors: 0,
-    waveCounts: { "main-unit": 1, "main-unit-rest": 0, "main-unit-archive-build": 2, "main-unit-archive-run": 4 },
-  });
-  for (const product of ["core", "meta"]) {
-    const verdict = judged(lost, product);
-    assert.equal(verdict.accepted, false, `${product}: a planned wave skipped with its build is no unplanned wave`);
-    assert.ok(
-      verdict.reasons.includes(`lane Main unit tests: ${product} depends on job ${wave} (skipped)`),
-      `${product}: ${verdict.reasons.join("; ")}`,
-    );
-  }
-  assert.deepEqual(marks(lost), [true, false], "one zero count marks one of two like-named skipped waves");
-
-  // No archived lanes and an empty rest wave: both like-named waves are
-  // unplanned, and a red row of Connect's is judged as before.
-  const empty = recordEvidence({
-    rowProducts: { main_unit: [{ name: "connect 1/2", product: "connect" }, { name: "connect 2/2", product: "connect" }] },
-    jobs: [
-      { name: "Change classification", conclusion: "success" },
-      { name: "Main unit tests (connect 1/2)", conclusion: "failure" },
-      { name: "Main unit tests (connect 2/2)", conclusion: "success" },
-      { name: wave, conclusion: "skipped" },
-      { name: wave, conclusion: "skipped" },
-      { name: "Main unit build (${{ matrix.name }})", conclusion: "skipped" },
-    ],
-    failedLanes: ["Main unit tests"],
-    planErrors: 0,
-    waveCounts: { "main-unit": 2, "main-unit-rest": 0, "main-unit-archive-build": 0, "main-unit-archive-run": 0 },
-  });
-  assert.deepEqual(marks(empty), [true, true], "two zero counts mark two");
-  assert.deepEqual(marks(empty, "Main unit build (${{ matrix.name }})"), [true]);
-  assert.deepEqual([judged(empty, "core").accepted, judged(empty, "meta").accepted], [true, true], "a Connect row red beside two empty waves");
-
-  // Counted, not guessed: a third listed wave, an unread count, and a name
-  // that two jobs render.
-  const listed = (name, count) => Array.from({ length: count }, () => ({ name, conclusion: "skipped" }));
-  const marked = (name, count, waveCounts) =>
-    marks(recordEvidence({ rowProducts: {}, jobs: listed(name, count), failedLanes: [], planErrors: 0, waveCounts }), name);
-  assert.deepEqual(marked(wave, 3, { "main-unit": 0, "main-unit-rest": 0, "main-unit-archive-run": 2 }), [true, true, false]);
-  assert.deepEqual(marked(wave, 3, { "main-unit": 0, "main-unit-rest": 0, "main-unit-archive-run": 0 }), [true, true, true]);
-  assert.deepEqual(marked(wave, 2, {}), [false, false], "an unread count marks none");
-  assert.deepEqual(marked(wave, 2, { "main-unit": Number.NaN, "main-unit-rest": 0 }), [true, false]);
-  assert.deepEqual(marked("Clippy (${{ matrix.name }})", 2, { clippy: 0, "clippy-rest": 4 }), [true, false]);
-  assert.deepEqual(marked("Clippy (${{ matrix.name }})", 2, { clippy: 0, "clippy-rest": 0 }), [true, true]);
-}
-
 // The two ways a planned wave of the main unit lane comes to be listed
 // skipped under the unexpanded name, each beside a like-named wave the plan
-// left out, and what must refuse them. The lanes are the ones the gate's own
+// left out, and what must refuse them: at most as many skipped jobs of a name
+// are unplanned as the name has jobs with a zero count, and any further one
+// stays unknown, which refuses its lane. The lanes are the ones the gate's own
 // lane check flags for such an attempt, and the gate fails for a cancelled
 // row as for a failed one, so each way is judged with both conclusions.
 // 1. Skipped with its build: the archived run wave after an archive build row
@@ -777,6 +698,28 @@ assert.match(
     "a Connect row cancelled, the other waves all unplanned": "core true, meta true, connect false",
     "a Connect row cancelled, every wave listed by its rows": "core true, meta true, connect false",
   });
+}
+
+// Counted, not guessed: at most as many skipped jobs of a name are unplanned
+// as that name has jobs with a zero count. Which of the like-named entries is
+// marked makes no difference: the listing gives them no key, and they are the
+// same in the record.
+{
+  const wave = "Main unit tests (${{ matrix.name }})";
+  const listed = (name, count) => Array.from({ length: count }, () => ({ name, conclusion: "skipped" }));
+  const marked = (name, count, waveCounts) =>
+    recordEvidence({ rowProducts: {}, jobs: listed(name, count), failedLanes: [], planErrors: 0, waveCounts }).jobs.map(
+      (entry) => entry.unplanned === true,
+    );
+  assert.deepEqual(marked(wave, 2, { "main-unit": 4, "main-unit-rest": 0, "main-unit-archive-run": 2 }), [true, false]);
+  assert.deepEqual(marked(wave, 2, { "main-unit": 4, "main-unit-rest": 0, "main-unit-archive-run": 0 }), [true, true]);
+  assert.deepEqual(marked(wave, 3, { "main-unit": 0, "main-unit-rest": 0, "main-unit-archive-run": 2 }), [true, true, false]);
+  assert.deepEqual(marked(wave, 3, { "main-unit": 0, "main-unit-rest": 0, "main-unit-archive-run": 0 }), [true, true, true]);
+  assert.deepEqual(marked(wave, 2, {}), [false, false], "an unread count marks none");
+  assert.deepEqual(marked(wave, 2, { "main-unit": Number.NaN, "main-unit-rest": 0 }), [true, false]);
+  assert.deepEqual(marked("Clippy (${{ matrix.name }})", 2, { clippy: 0, "clippy-rest": 4 }), [true, false]);
+  assert.deepEqual(marked("Clippy (${{ matrix.name }})", 2, { clippy: 0, "clippy-rest": 0 }), [true, true]);
+  assert.deepEqual(marked("Main unit build (${{ matrix.name }})", 1, { "main-unit-archive-build": 0 }), [true]);
 }
 
 // --- The archived unit lanes are Core's ----------------------------------------

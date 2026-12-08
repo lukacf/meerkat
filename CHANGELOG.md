@@ -140,10 +140,19 @@ them.
   handed to a blocking thread and awaited, as the session, runtime and mob
   stores do with theirs. A call that waits for the file's write lock, or
   reads a large realm, no longer holds a worker thread of the runtime, so
-  the host's other tasks go on, and it no longer holds the other calls of
-  its tool batch: the time recorded for a tool call (`duration_ms` of
-  `tool_execution_completed`) holds none of the store work of the calls
-  beside it. What changes for a caller: a deadline or an abort can now end
+  the host's other tasks and other sessions go on, and it no longer holds
+  the tools beside it in its tool batch: the time recorded for such a tool
+  (`duration_ms` of `tool_execution_completed`) holds none of the WorkGraph
+  store work beside it. The WorkGraph tool calls of one session keep the
+  order of the response they came in, as before: each is made once the one
+  before it has its answer, reads included, so a write that names the
+  revision an earlier write of the same response leaves is admitted and a
+  read sees the writes before it. The session's adapter around its
+  WorkGraph tools keeps that order, and the time recorded for a WorkGraph
+  call, and its deadline, now run from the response's dispatch: they
+  include the call's wait for the WorkGraph calls before it. A call cut by
+  its deadline lets the next one start while its write may still complete
+  behind it. What changes for a caller: a deadline or an abort can now end
   the caller while its transaction is still running; before, such a call
   could not be cut and overran its deadline instead. The transaction is not
   interrupted. It runs to its end and is one commit, so the store holds the
@@ -164,12 +173,20 @@ them.
   When the runtime shuts down, a transaction that has begun runs to its end
   where the runtime waits for its blocking threads; a call whose work no
   blocking thread had begun is not run, and a caller still there is
-  answered `WorkGraphError::BackingStoreUnavailable`. A call that carries a
-  callback of the host's (a keyed create under an admission fence, an order
-  step committed under a hold) runs on the caller's thread as before, and
-  so does a call made with no tokio runtime. The calls of the
-  responsibility register's store and of the attention ledger are not
-  handed over. Nothing stored changes.
+  answered `WorkGraphError::BackingStoreUnavailable`. Three kinds of tool
+  call still run their store work on the caller's thread, the wait for the
+  file's write lock included, and can still hold a runtime worker and the
+  other calls of their batch for that long. First, a work order input that
+  stands on an answer of the host, because its commit runs inside the
+  host's hold: on a host of mob members (the mob crate's work order host, a
+  Meerkat Meta gateway) that is every offer, accept, decline, withdrawal,
+  closure and sever between members or exchange counterparts. Second, the
+  responsibility register's tools (`workgraph_register_*`), whose store is
+  not handed over. Third, the short read by which `workgraph_wait` on a
+  checklist and `workgraph_wait_status` ask whether the store keeps named
+  audiences. A keyed create under a host's admission fence runs on the
+  caller's thread as before, and so does a call made with no tokio runtime;
+  the attention ledger is not handed over. Nothing stored changes.
 - The work order guidance (the built-in `work-orders` skill, now version 5)
   and the description of `workgraph_order_pending` say when an agent reads
   the offers made to it: once when its turn begins and when a party tells it

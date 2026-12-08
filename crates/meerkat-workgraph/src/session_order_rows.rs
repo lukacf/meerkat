@@ -1,0 +1,331 @@
+//! The order of one session's WorkGraph calls.
+//!
+//! The tool calls of one model response are polled by one task, in the
+//! response's order. While a call on the SQLite store ran its work inside
+//! its first poll, the calls of a response were made one after another in
+//! that order: a model could issue a write and, in the same response, a
+//! second write that names the revision the first leaves, or a read of what
+//! the first wrote. Handed to blocking threads, the store work of those
+//! calls would run at the same time.
+//!
+//! The adapter a session's WorkGraph tools are wrapped in keeps the order:
+//! a call through it is made once every earlier call through it has its
+//! answer. The rows hold it to that, and to what the order must not cost: a
+//! call that is cut, whether it had the place or waited for it, does not
+//! hold the calls behind it, and the calls of another session do not wait.
+
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use meerkat_core::store_work::{StoreWorkOwner, with_store_work_owner};
+use meerkat_core::types::{SessionId, ToolCallView};
+use meerkat_core::{AgentToolDispatcher, ToolError};
+use serde_json::value::RawValue;
+use serde_json::{Value, json};
+
+use crate::store_worker_rows::{HANG_GUARD, HeldWriteLock, PROMPTLY, SETTLE, opened, service_over};
+use crate::{CurrentSessionWorkGraphToolDispatcher, SqliteWorkGraphStore, WorkGraphToolSurface};
+
+/// The WorkGraph tools of one session over `store`, as a session is given
+/// them: the tool surface inside the session's adapter.
+fn tools_of_a_session(
+    store: &Arc<SqliteWorkGraphStore>,
+    session: &str,
+) -> Arc<CurrentSessionWorkGraphToolDispatcher> {
+    Arc::new(CurrentSessionWorkGraphToolDispatcher::new(
+        Arc::new(WorkGraphToolSurface::new(service_over(store))),
+        SessionId::parse(session).expect("a session id"),
+    ))
+}
+
+const ONE_SESSION: &str = "019e63c2-0000-7000-8000-0000000000d1";
+const ANOTHER_SESSION: &str = "019e63c2-0000-7000-8000-0000000000d2";
+
+/// One call through `tools`, answered as the tool's JSON result.
+async fn call(
+    tools: &dyn AgentToolDispatcher,
+    name: &str,
+    args: Value,
+) -> Result<Value, ToolError> {
+    let args = RawValue::from_string(args.to_string()).expect("raw tool arguments");
+    let outcome = tools
+        .dispatch(ToolCallView {
+            id: "call-of-an-order-row",
+            name,
+            args: &args,
+        })
+        .await?;
+    Ok(serde_json::from_str(&outcome.result.text_content()).expect("tool result as JSON"))
+}
+
+/// A new item: its id and its revision.
+async fn created(tools: &dyn AgentToolDispatcher, title: &str) -> (Value, u64) {
+    let item = call(
+        tools,
+        "workgraph_create",
+        json!({ "title": title, "answer": "full" }),
+    )
+    .await
+    .expect("the create")["item"]
+        .clone();
+    let revision = item["revision"].as_u64().expect("a revision");
+    (item["id"].clone(), revision)
+}
+
+/// The item as `workgraph_get` reads it.
+async fn read(tools: &dyn AgentToolDispatcher, id: &Value) -> Value {
+    call(tools, "workgraph_get", json!({ "id": id }))
+        .await
+        .expect("the read")["item"]
+        .clone()
+}
+
+/// The arguments of an update that names the revision it expects.
+fn retitled(id: &Value, expected_revision: u64, title: &str) -> Value {
+    json!({ "id": id, "expected_revision": expected_revision, "title": title })
+}
+
+/// The arguments of a claim that names the revision it expects.
+fn claimed_at(id: &Value, expected_revision: u64) -> Value {
+    json!({
+        "id": id,
+        "expected_revision": expected_revision,
+        "owner": { "key": { "kind": "label", "id": "a-worker" } },
+    })
+}
+
+/// Waits until the store work `owner` counts has reached its wait: one
+/// piece of work in flight, and still one after the time a call needs for
+/// what it reads before it writes.
+async fn until_its_write_waits(owner: &StoreWorkOwner) {
+    let began = std::time::Instant::now();
+    while owner.in_flight() == 0 {
+        assert!(
+            began.elapsed() < HANG_GUARD,
+            "the write was handed to a blocking thread"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(
+        owner.in_flight(),
+        1,
+        "the write waits on its blocking thread"
+    );
+}
+
+/// The calls one task makes through a session's tools are applied in the
+/// order the task made them: a write that names the revision an earlier
+/// write of the same task leaves is admitted, and a read sees the writes
+/// before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_calls_one_task_makes_through_a_sessions_tools_are_applied_in_their_order() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = opened(&dir.path().join("workgraph.sqlite3"));
+    let tools = tools_of_a_session(&store, ONE_SESSION);
+    let tools: &dyn AgentToolDispatcher = tools.as_ref();
+
+    // Two writes of one item, the second naming the revision the first
+    // leaves, as one response of a model makes them.
+    let (id, mut revision) = created(tools, "made").await;
+    for round in 0..20 {
+        let (first, second) = tokio::join!(
+            call(
+                tools,
+                "workgraph_update",
+                retitled(&id, revision, &format!("first of round {round}")),
+            ),
+            call(
+                tools,
+                "workgraph_update",
+                retitled(&id, revision + 1, &format!("second of round {round}")),
+            ),
+        );
+        first.expect("the first write");
+        second.expect("the second write, which names the revision the first leaves");
+        revision += 2;
+        let item = read(tools, &id).await;
+        assert_eq!(item["title"], json!(format!("second of round {round}")));
+        assert_eq!(item["revision"], json!(revision));
+    }
+
+    // A claim, an update that names the revision the claim leaves, and a
+    // read behind both. What a claim adds to an item's revision is read
+    // from a claim made alone, on an item made the same way.
+    let (alone, before_its_claim) = created(tools, "claimed alone").await;
+    call(
+        tools,
+        "workgraph_claim",
+        claimed_at(&alone, before_its_claim),
+    )
+    .await
+    .expect("the claim made alone");
+    let a_claim_adds = read(tools, &alone).await["revision"]
+        .as_u64()
+        .expect("a revision")
+        - before_its_claim;
+
+    let (id, revision) = created(tools, "claimed and updated").await;
+    let (claim, update, read_behind) = tokio::join!(
+        call(tools, "workgraph_claim", claimed_at(&id, revision)),
+        call(
+            tools,
+            "workgraph_update",
+            retitled(&id, revision + a_claim_adds, "updated by its claimer"),
+        ),
+        call(tools, "workgraph_get", json!({ "id": id })),
+    );
+    claim.expect("the claim");
+    update.expect("the update, which names the revision the claim leaves");
+    let seen = read_behind.expect("the read")["item"].clone();
+    assert_eq!(
+        seen["title"],
+        json!("updated by its claimer"),
+        "a read sees the writes before it"
+    );
+    assert_eq!(seen["revision"], json!(revision + a_claim_adds + 1));
+}
+
+/// A call that is cut does not hold the calls behind it, whether it had
+/// the place or waited for it; and the write of a call that was cut while
+/// it had the place may still be made behind the next call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_that_is_cut_does_not_hold_the_calls_behind_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("workgraph.sqlite3");
+    let store = opened(&path);
+    let tools = tools_of_a_session(&store, ONE_SESSION);
+    let (id, revision) = created(tools.as_ref(), "before the cut write").await;
+
+    // A write that has the place and waits for the file's write lock.
+    let held = HeldWriteLock::take(&path);
+    let owner = StoreWorkOwner::new();
+    let with_the_place = tokio::spawn(with_store_work_owner(owner.clone(), {
+        let (tools, id) = (tools.clone(), id.clone());
+        async move {
+            call(
+                tools.as_ref(),
+                "workgraph_update",
+                retitled(&id, revision, "written behind the next call"),
+            )
+            .await
+        }
+    }));
+    until_its_write_waits(&owner).await;
+
+    // Two reads behind it, in the order they are made: each waits for the
+    // place.
+    let reads_behind = |tools: Arc<CurrentSessionWorkGraphToolDispatcher>, id: Value| async move {
+        call(tools.as_ref(), "workgraph_get", json!({ "id": id })).await
+    };
+    let waits_and_is_cut = tokio::spawn(reads_behind(tools.clone(), id.clone()));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let waits_behind_both = tokio::spawn(reads_behind(tools.clone(), id.clone()));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !waits_and_is_cut.is_finished() && !waits_behind_both.is_finished(),
+        "a call of the session waits for the call before it"
+    );
+
+    // The call that waited is cut, then the call that had the place.
+    waits_and_is_cut.abort();
+    with_the_place.abort();
+    assert!(
+        with_the_place
+            .await
+            .is_err_and(|ended| ended.is_cancelled()),
+        "the call that had the place is gone"
+    );
+
+    // The read behind both is answered, while the row still holds the
+    // file's write lock and the cut write still waits for it.
+    let seen = tokio::time::timeout(PROMPTLY, waits_behind_both)
+        .await
+        .expect("the call behind the cut calls is answered")
+        .expect("its task")
+        .expect("the read")["item"]
+        .clone();
+    assert_eq!(
+        seen["title"],
+        json!("before the cut write"),
+        "the cut write is not made yet"
+    );
+    assert_eq!(
+        owner.in_flight(),
+        1,
+        "the cut write still waits on its blocking thread"
+    );
+
+    // Once the lock is free the cut write is made, behind the call that
+    // was answered after it.
+    held.release();
+    tokio::time::timeout(HANG_GUARD, owner.settled())
+        .await
+        .expect("the cut write ends once the lock is free");
+    let after = read(tools.as_ref(), &id).await;
+    assert_eq!(after["title"], json!("written behind the next call"));
+    assert_eq!(after["revision"], json!(revision + 1));
+}
+
+/// The place is one session's. While a write of one session waits, a read
+/// of the same session waits behind it, and a call of another session over
+/// the same store is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_calls_of_two_sessions_do_not_wait_for_each_other() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("workgraph.sqlite3");
+    let store = opened(&path);
+    let one = tools_of_a_session(&store, ONE_SESSION);
+    let another = tools_of_a_session(&store, ANOTHER_SESSION);
+    let (id, revision) = created(one.as_ref(), "before the write").await;
+
+    let held = HeldWriteLock::take(&path);
+    let owner = StoreWorkOwner::new();
+    let write_of_one = tokio::spawn(with_store_work_owner(owner.clone(), {
+        let (one, id) = (one.clone(), id.clone());
+        async move {
+            call(
+                one.as_ref(),
+                "workgraph_update",
+                retitled(&id, revision, "written by one session"),
+            )
+            .await
+        }
+    }));
+    until_its_write_waits(&owner).await;
+
+    // Another session reads while the first one's write waits.
+    let seen_by_another = tokio::time::timeout(PROMPTLY, read(another.as_ref(), &id))
+        .await
+        .expect("a call of another session is answered while the write waits");
+    assert_eq!(seen_by_another["title"], json!("before the write"));
+
+    // The same session's own read waits behind its write.
+    let read_of_one = tokio::spawn({
+        let (one, id) = (one.clone(), id.clone());
+        async move { read(one.as_ref(), &id).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !read_of_one.is_finished() && !write_of_one.is_finished(),
+        "a read of the session waits behind the session's write"
+    );
+
+    held.release();
+    tokio::time::timeout(HANG_GUARD, write_of_one)
+        .await
+        .expect("the write ends once the lock is free")
+        .expect("its task")
+        .expect("the write");
+    let seen_by_one = tokio::time::timeout(HANG_GUARD, read_of_one)
+        .await
+        .expect("the read behind the write is answered")
+        .expect("its task");
+    assert_eq!(
+        seen_by_one["title"],
+        json!("written by one session"),
+        "and sees the write before it"
+    );
+}

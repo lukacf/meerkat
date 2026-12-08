@@ -31,19 +31,19 @@ use crate::{CreateWorkItemRequest, SqliteWorkGraphStore, WorkGraphService, WorkN
 /// How long a row gives a task with no store work to run while store calls
 /// wait: far longer than a free worker needs, far shorter than a row holds
 /// the lock.
-const PROMPTLY: Duration = Duration::from_secs(10);
+pub(crate) const PROMPTLY: Duration = Duration::from_secs(10);
 /// How long a row gives a store call to reach its wait.
-const SETTLE: Duration = Duration::from_millis(750);
+pub(crate) const SETTLE: Duration = Duration::from_millis(750);
 /// The bound on a row's own steps, under the store's wait for the lock.
-const HANG_GUARD: Duration = Duration::from_secs(45);
+pub(crate) const HANG_GUARD: Duration = Duration::from_secs(45);
 
 /// The file's write lock, taken by a connection of the row's own and held
 /// until it is released: what a writer in another process, or one long
 /// transaction, is to every other store call.
-struct HeldWriteLock(rusqlite::Connection);
+pub(crate) struct HeldWriteLock(rusqlite::Connection);
 
 impl HeldWriteLock {
-    fn take(path: &Path) -> Self {
+    pub(crate) fn take(path: &Path) -> Self {
         let connection = rusqlite::Connection::open(path).expect("the row's own connection");
         connection
             .execute_batch("BEGIN IMMEDIATE")
@@ -51,18 +51,18 @@ impl HeldWriteLock {
         Self(connection)
     }
 
-    fn release(self) {
+    pub(crate) fn release(self) {
         self.0
             .execute_batch("ROLLBACK")
             .expect("the row releases the write lock");
     }
 }
 
-fn opened(path: &Path) -> Arc<SqliteWorkGraphStore> {
+pub(crate) fn opened(path: &Path) -> Arc<SqliteWorkGraphStore> {
     Arc::new(SqliteWorkGraphStore::open(path).expect("the store opens"))
 }
 
-fn service_over(store: &Arc<SqliteWorkGraphStore>) -> WorkGraphService {
+pub(crate) fn service_over(store: &Arc<SqliteWorkGraphStore>) -> WorkGraphService {
     WorkGraphService::with_scope(store.clone(), "realm", WorkNamespace::default())
 }
 
@@ -338,6 +338,72 @@ fn an_operation_of_the_store_is_answered_in_one_poll() {
             Poll::Ready(Ok(orders)) if orders.len() == 1
         ),
         "a list of orders"
+    );
+}
+
+/// The reads an agent makes most are handed to a blocking thread: a read by
+/// key, the read of the orders behind `workgraph_order_pending`, and a list
+/// of items. A lock cannot show it, because a read does not wait for the
+/// file's write lock. So the row takes the runtime's one blocking thread: a
+/// call that is handed over then waits for that thread, where a call that
+/// ran on the caller's thread would be answered at its first poll.
+#[test]
+fn the_reads_an_agent_makes_most_are_handed_to_a_blocking_thread() {
+    use crate::WorkGraphStore as _;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("a runtime with one blocking thread");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = opened(&dir.path().join("workgraph.sqlite3"));
+    let item = driven_with_no_runtime(service_over(&store).create(titled("read by key")))
+        .expect("an item to read");
+    let namespace = WorkNamespace::default();
+
+    // The runtime's one blocking thread, taken until the row lets it go.
+    let (let_go, taken) = mpsc::channel::<()>();
+    let the_one_thread = runtime.spawn_blocking(move || {
+        let _ = taken.recv();
+    });
+
+    let _in_the_runtime = runtime.enter();
+    let mut by_key = pin!(store.get_item("realm", &namespace, &item.id));
+    let mut orders = pin!(store.list_orders(crate::WorkOrderQuery::new(
+        "realm".to_string(),
+        namespace.clone(),
+    )));
+    let mut items = pin!(store.list_items(crate::WorkItemFilter::default()));
+    let mut first_poll = Context::from_waker(Waker::noop());
+    assert!(
+        by_key.as_mut().poll(&mut first_poll).is_pending(),
+        "a read by key waits for the blocking thread"
+    );
+    assert!(
+        orders.as_mut().poll(&mut first_poll).is_pending(),
+        "the read of the orders waits for the blocking thread"
+    );
+    assert!(
+        items.as_mut().poll(&mut first_poll).is_pending(),
+        "a list of items waits for the blocking thread"
+    );
+
+    let_go.send(()).expect("the blocking thread is let go");
+    runtime
+        .block_on(the_one_thread)
+        .expect("the task that had the blocking thread");
+    assert!(
+        matches!(runtime.block_on(by_key), Ok(Some(_))),
+        "the read by key is answered"
+    );
+    assert!(
+        matches!(runtime.block_on(orders), Ok(orders) if orders.is_empty()),
+        "the read of the orders is answered"
+    );
+    assert!(
+        runtime.block_on(items).is_ok(),
+        "the list of items is answered"
     );
 }
 

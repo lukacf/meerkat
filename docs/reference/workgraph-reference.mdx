@@ -577,19 +577,43 @@ schema and runs one transaction. The store hands that work to a blocking
 thread and the caller awaits the answer, as the session, runtime and mob
 stores do with theirs. A call that waits for the file's write lock, or reads
 many rows, therefore holds no worker thread of the runtime and none of the
-other calls of its tool batch: the time recorded for a tool call
-(`duration_ms` of `tool_execution_completed`) holds none of the store work
-of the calls beside it.
+tools beside it in its tool batch: the time recorded for such a tool
+(`duration_ms` of `tool_execution_completed`) holds none of the WorkGraph
+store work beside it.
+
+The WorkGraph tool calls of one session keep the order of the response they
+came in. Each is made once the one before it has its answer, reads included:
+a write that names the revision an earlier write of the same response leaves
+is admitted, and a read sees the writes before it. The adapter a session's
+WorkGraph tools are wrapped in when the session is built
+(`CurrentSessionWorkGraphToolDispatcher`) keeps that order. The calls of
+another session do not wait for it, and neither do the other tools of the
+response. The time recorded for a WorkGraph call, and its deadline, run from
+the response's dispatch, so they include the call's wait for the WorkGraph
+calls before it. A call cut by its deadline lets the next one start while
+its write may still complete behind it. An agent that is handed the bare
+tool surface (`WorkGraphToolSurface`) without that adapter has the store
+work of a response's calls run at the same time.
 
 - A transaction is not interrupted. A caller that is dropped while its call
   runs (a tool call past its deadline, an aborted task) does not stop it:
   the transaction runs to its end on its blocking thread.
-- A call that carries a callback of the host's runs on the thread the host
-  called from: a keyed create under an admission fence, and an order step
-  committed under a hold.
 - With no tokio runtime in its context, a call runs on the caller's thread.
-- The calls of the responsibility register's store and of the attention
-  ledger are not handed over.
+
+Some calls still run their store work on the caller's thread, the wait for
+the file's write lock included. Such a call can hold a runtime worker, and
+the other calls of its tool batch, for that long:
+
+- A work order input that stands on an answer of the host: its commit runs
+  inside the host's hold. On a host of mob members (the mob crate's work
+  order host, a Meerkat Meta gateway) that is every offer, accept, decline,
+  withdrawal, closure and sever between members or exchange counterparts.
+- A keyed create under an admission fence of the host.
+- The responsibility register's tools (`workgraph_register_*`): the
+  register's store is not handed over.
+- The read by which `workgraph_wait` on a checklist and
+  `workgraph_wait_status` ask whether the store keeps named audiences.
+- The attention ledger.
 
 What each side holds when the caller of a write is dropped while the write's
 transaction runs:

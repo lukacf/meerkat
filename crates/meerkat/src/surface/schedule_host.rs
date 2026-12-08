@@ -12232,22 +12232,18 @@ mod tests {
         }
     }
 
-    /// A SPEC THAT NAMES NO REALM IS BUILT IN THE SCHEDULE'S OWN. The
-    /// session host is asked to build with the schedule's own realm named,
-    /// so no host's own default decides where a schedule's session stands.
-    /// A spec that names that realm is handed on as it is, and where the
-    /// service states no realm a spec that names none is handed on naming
-    /// none.
+    /// A SPEC IS HANDED ON AS STORED. The session host is asked to build
+    /// from the create spec as the schedule stores it. A spec that names no
+    /// realm reaches it naming none, whether or not the service states a
+    /// realm: what such a session is built with stays the session host's to
+    /// say, as before, and the schedule's realm is not written into the
+    /// spec. A spec that names the schedule's own realm reaches it naming
+    /// that realm.
     #[tokio::test]
-    async fn a_spec_that_names_no_realm_is_handed_on_naming_the_schedules_own() {
+    async fn a_spec_that_names_no_realm_is_handed_on_as_stored() {
         let realm = |slug: &str| meerkat_core::RealmId::parse(slug).expect("realm id");
         for (case, stated, named, handed) in [
-            (
-                "none named, a realm stated",
-                Some("home"),
-                None,
-                Some("home"),
-            ),
+            ("none named, a realm stated", Some("home"), None, None),
             (
                 "the schedule's own realm named",
                 Some("home"),

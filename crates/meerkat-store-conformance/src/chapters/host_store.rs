@@ -2182,24 +2182,27 @@ async fn reacquire_lists_another_writers_commits(
 /// - served (the commit lands, the renew succeeds): no higher token is
 ///   granted, and after the renew the holder's lease is live again;
 /// - `Unavailable`: the store does not serve the token while an unfinished
-///   acquire stands above it and no higher token is granted. Nothing was
-///   applied: no batch, no lease;
+///   acquire stands above it and no higher token is granted. Nothing of
+///   the batch was applied, and the renew gave its caller no lease;
 /// - `FencedOut`: the store granted the dropped call. The token it names is
 ///   above the holder's and is the current one, so its renew succeeds. A
 ///   `FencedOut` naming a token nobody was granted fails here.
 ///
 /// A lease is then live, or, after an `Unavailable` renew, a new process
 /// makes one live: its exclusive acquire is granted, or is held by the
-/// dropped call's grant if the store completed that call meanwhile. From
-/// then on a lease stays live to the end of the row, so the dropped
-/// exclusive acquire can no longer be granted. The handle's next exclusive
-/// acquire answers `Held` naming the live holder, never a grant: not the
-/// grant the dropped call was given, and not one decided on what the
-/// dropped call read. The takeover after it answers a token above every
-/// token the store named, with what remains of the live holder's lease, and
-/// the holder's first token then renews `FencedOut` naming it. A commit
-/// acknowledged while no higher token was granted stays visible through all
-/// of it, and one that was refused shows nowhere.
+/// dropped call's grant if the store completed that call meanwhile. Where
+/// the store wrote the renew before it refused it, other processes count
+/// that lease, for no longer than one declared lease: the new process is
+/// then first held by the holder's own token, and acquires again once every
+/// lease lapsed again. From then on a lease stays live to the end of the
+/// row, so the dropped exclusive acquire can no longer be granted. The
+/// handle's next exclusive acquire answers `Held` naming the live holder,
+/// never a grant: not the grant the dropped call was given, and not one
+/// decided on what the dropped call read. The takeover after it answers a
+/// token above every token the store named, with what remains of the live
+/// holder's lease, and the holder's first token then renews `FencedOut`
+/// naming it. A commit acknowledged while no higher token was granted stays
+/// visible through all of it, and one that was refused shows nowhere.
 ///
 /// The dropped acquire is exclusive, not a takeover: a store may complete a
 /// request its caller dropped, and a takeover completed after this row's own
@@ -2270,7 +2273,8 @@ async fn an_acquire_dropped_part_way(
     let live = match &renewed {
         // No token above the holder's is granted, and its lease is live.
         Ok(()) => Some(held),
-        // No token above the holder's is granted, and no lease was recorded.
+        // No token above the holder's is granted, and the holder was given
+        // no lease.
         Err(HostStoreError::Unavailable(_)) => None,
         // The store granted the dropped call. Its token is the current one:
         // its renew succeeds, and its lease is live.
@@ -2305,11 +2309,30 @@ async fn an_acquire_dropped_part_way(
 
     let current = match live {
         Some(token) => token,
-        // Nothing above the holder's token is granted, and no lease is
-        // live: a new process acquires.
+        // Nothing above the holder's token is granted, and the holder was
+        // given no lease: a new process acquires.
         None => {
             let other = chapter.factory.open().await?;
-            match other.acquire_fence(AcquireMode::Exclusive).await {
+            let mut answer = other.acquire_fence(AcquireMode::Exclusive).await;
+            // The renew gave its caller no lease, but the store may have
+            // written one that other processes count: the new process is
+            // then held by the holder's own token, for no longer than one
+            // declared lease. Every lease lapses again, and it acquires
+            // again.
+            if let Err(HostStoreError::Held { holder, remaining }) = &answer
+                && *holder == held
+            {
+                steps.ensure(
+                    STEP,
+                    !remaining.is_zero() && *remaining <= other.fence_timing().lease(),
+                    format!(
+                        "an exclusive acquire held by token {held} must name lease left, and no more than the declared lease, got {remaining:?}"
+                    ),
+                )?;
+                chapter.factory.lapse_fence_leases().await?;
+                answer = other.acquire_fence(AcquireMode::Exclusive).await;
+            }
+            match answer {
                 Ok(grant) if grant.token > held && grant.superseded_lease.is_zero() => grant.token,
                 // The store granted the dropped call meanwhile, and its
                 // token holds the fence.
@@ -2322,7 +2345,7 @@ async fn an_acquire_dropped_part_way(
                     return Err(steps.fail(
                         STEP,
                         format!(
-                            "after every lease lapsed and a renew of token {held} answered Unavailable, a new process's exclusive acquire must be granted a token above {held} superseding no lease, or be held by a token above it with lease left, got {answer:?}"
+                            "once no lease is live after a renew of token {held} answered Unavailable, a new process's exclusive acquire must be granted a token above {held} superseding no lease, or be held by a token above it with lease left, got {answer:?}"
                         ),
                     ));
                 }

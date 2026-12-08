@@ -161,7 +161,8 @@ them.
   a latent behavior of the public machine API; the runtime currently has no
   caller of this signal.
 
-- A mob create that answers an error leaves no mob behind. Through the
+- A failed hosted mob create now cleans up a written creation or, if that
+  cleanup fails, quarantines the retained store for this process. Through the
   hosted mob set (the mob tools, `mob/create`, mobpack creates, a
   session's delegation mob, temporary councils), a create that failed after
   it wrote the mob's creation record left that mob in its store: the next

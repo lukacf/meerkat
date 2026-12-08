@@ -283,7 +283,7 @@ signed peer codec.
 
 **Signed peer TCP/UDS wire format**: 4 bytes (big-endian) payload length followed by CBOR-encoded `Envelope` (up to 1 MB max).
 
-A listener that authenticates its peers reads a frame as a generic CBOR tree before it checks it (see [Trust enforcement](#trust-enforcement)): for a frame of the limit that tree can take about 33 MiB of memory, and the deepest frame the reader takes (256 levels) needs about 1 MiB of stack in a debug build and 128 KiB in a release build.
+A listener that authenticates its peers reads a frame as a generic CBOR tree before it checks it (see [Trust enforcement](#trust-enforcement)). While it checks a frame, the listener holds that tree, at most the tree of a frame of the limit, and the stack that the deepest frame the reader takes (256 levels) needs.
 
 ### Message size
 

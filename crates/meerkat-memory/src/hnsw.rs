@@ -3352,6 +3352,46 @@ mod tests {
         }
     }
 
+    /// The same holds for a batch indexed directly: a live index that
+    /// another store's writes left behind is built from the database again,
+    /// not extended, so the other store's rows are found.
+    #[tokio::test]
+    async fn a_batch_rebuilds_a_scope_another_store_wrote_to() {
+        let dir = TempDir::new().unwrap();
+        let memory_dir = dir.path().join("memory");
+        let session_id = SessionId::new();
+        let scope = MemorySearchScope::for_session(session_id.clone());
+        let store = HnswMemoryStore::open(&memory_dir).unwrap();
+        store
+            .index_scoped_batch(entry_batch(&session_id, "earlier", 40))
+            .await
+            .unwrap();
+
+        let other = HnswMemoryStore::open(&memory_dir).unwrap();
+        other
+            .index_scoped_batch(entry_batch(&session_id, "foreign", 10))
+            .await
+            .unwrap();
+        assert_eq!(store.hnsw_point_count(), 40);
+
+        let receipt = store
+            .index_scoped_batch(entry_batch(&session_id, "fresh", 5))
+            .await
+            .unwrap();
+        assert_eq!(receipt.indexed_entries, 5);
+        assert_eq!(
+            store.hnsw_point_count(),
+            55,
+            "the batch found the index behind the scope's rows and built it again"
+        );
+        for (group, index) in [("earlier", 3), ("foreign", 4), ("fresh", 2)] {
+            assert_eq!(
+                nearest(&store, &scope, &entry_text(group, index)).await,
+                entry_text(group, index)
+            );
+        }
+    }
+
     /// A stage another store finalized is finalized already for this one:
     /// its own finalization moves nothing and brings its live index up to
     /// the rows.

@@ -4108,6 +4108,124 @@ mod tests {
         }
     }
 
+    /// The same for a batch indexed directly into the loaded scope: it meets
+    /// the row in the heal, fails with the store's typed fault and writes
+    /// nothing. Once the row decodes, the batch is indexed and every row is
+    /// found.
+    #[tokio::test]
+    async fn an_undecodable_late_row_of_an_old_binary_fails_a_batch_into_a_loaded_scope() {
+        let dir = TempDir::new().unwrap();
+        let memory_dir = dir.path().join("memory");
+        let db_path = memory_dir.join("memory.sqlite3");
+        let session_id = SessionId::new();
+        let scope = MemorySearchScope::for_session(session_id.clone());
+        let store = HnswMemoryStore::open(&memory_dir).unwrap();
+        store
+            .index_scoped(request("current entry alpha bravo", &session_id))
+            .await
+            .unwrap();
+        assert_eq!(store.hnsw_point_count(), 1, "the scope is loaded");
+
+        insert_undecodable_old_binary_row(&db_path, 100, "legacy entry charlie delta");
+
+        let err = store
+            .index_scoped(request("fresh entry india juliet", &session_id))
+            .await
+            .unwrap_err();
+        assert_eq!(err.error_code(), "memory_embedding");
+        assert_eq!(
+            query_i64(&db_path, "SELECT COUNT(*) FROM memory_metadata"),
+            2,
+            "the batch wrote no row"
+        );
+        let err = store.search(&scope, "current", 5).await.unwrap_err();
+        assert_eq!(
+            err.error_code(),
+            "memory_embedding",
+            "the scope is not served from an index that predates the fault"
+        );
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE memory_metadata SET metadata_json = ?1 WHERE point_id = 100",
+                params![serde_json::to_vec(&meta(&session_id)).unwrap()],
+            )
+            .unwrap();
+        }
+        store
+            .index_scoped(request("fresh entry india juliet", &session_id))
+            .await
+            .unwrap();
+        for text in [
+            "legacy entry charlie delta",
+            "current entry alpha bravo",
+            "fresh entry india juliet",
+        ] {
+            assert_eq!(nearest(&store, &scope, text).await, text);
+        }
+    }
+
+    /// A finalization reads none of its scope's earlier rows, so it does not
+    /// meet a text row that was corrupted after the scope was loaded: it
+    /// publishes its stage and the loaded index gains it. The corruption is
+    /// reported, typed, by the reads that meet the row: a search whose
+    /// candidates include it, and the scope's next build.
+    #[tokio::test]
+    async fn a_text_row_corrupted_after_its_scope_was_loaded_fails_the_reads_that_meet_it() {
+        let dir = TempDir::new().unwrap();
+        let memory_dir = dir.path().join("memory");
+        let db_path = memory_dir.join("memory.sqlite3");
+        let session_id = SessionId::new();
+        let scope = MemorySearchScope::for_session(session_id.clone());
+        let store = HnswMemoryStore::open(&memory_dir).unwrap();
+        store
+            .index_scoped(request("current entry alpha bravo", &session_id))
+            .await
+            .unwrap();
+        assert_eq!(store.hnsw_point_count(), 1, "the scope is loaded");
+        corrupt_text_bytes(&db_path, &[0xff, 0x00, 0x41]);
+
+        let projection = compaction_projection(&session_id, "parent-corrupt", "revision-corrupt");
+        store
+            .stage_compaction_batch(
+                projection.clone(),
+                batch(&session_id, &["staged entry echo foxtrot"]),
+            )
+            .await
+            .unwrap();
+        let receipt = store.finalize_compaction_batch(&projection).await.unwrap();
+        assert_eq!(receipt.indexed_entries, 1);
+        assert_eq!(
+            store.hnsw_point_count(),
+            2,
+            "the loaded index gained the stage's entry"
+        );
+
+        // One candidate, the stage's entry: the corrupt row is not read.
+        assert_eq!(
+            nearest(&store, &scope, "staged entry echo foxtrot").await,
+            "staged entry echo foxtrot"
+        );
+        // Both rows are candidates: the corrupt one fails the search.
+        let err = store
+            .search(&scope, "staged entry echo foxtrot", 5)
+            .await
+            .unwrap_err();
+        assert_eq!(err.error_code(), "memory_text_corruption");
+
+        let reopened = HnswMemoryStore::open(&memory_dir).unwrap();
+        let err = reopened
+            .search(&scope, "staged entry echo foxtrot", 1)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.error_code(),
+            "memory_text_corruption",
+            "the scope's next build reads every row"
+        );
+    }
+
     /// Remove one row of a scope from both tables, as the rollback of the
     /// batch that wrote it does.
     fn remove_row(db_path: &std::path::Path, point_id: i64) {

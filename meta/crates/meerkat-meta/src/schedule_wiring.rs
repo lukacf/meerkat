@@ -2741,7 +2741,7 @@ impl EndedHolderFires {
             std::future::pending::<()>().await;
         }
         match handle.get_member(&roster_id).await {
-            Ok(Some(entry)) => HeldNow::Member(entry.generation, handle),
+            Ok(Some(entry)) => HeldNow::Member(entry.generation, Box::new(handle)),
             Ok(None) => HeldNow::NoMember,
             Err(error) => {
                 tracing::debug!(
@@ -2771,7 +2771,13 @@ impl EndedHolderFires {
         match self.held_now(mob_id, member).await {
             HeldNow::Member(generation, journal) => {
                 match owners
-                    .read_on_up_to(&journal, mob_id, member, generation, &admitted_before)
+                    .read_on_up_to(
+                        journal.as_ref(),
+                        mob_id,
+                        member,
+                        generation,
+                        &admitted_before,
+                    )
                     .await
                 {
                     Ok(crate::private_owners::ReadOn::Read) => ReadUpTo::Read,
@@ -3154,8 +3160,9 @@ enum FiresOfMob {
 /// ([`crate::private_owners::PrivateOwners::read_on_up_to`]).
 enum HeldNow {
     /// A member, seated at this generation, with the handle of its mob,
-    /// whose journal the record reads on.
-    Member(meerkat_mob::Generation, meerkat_mob::MobHandle),
+    /// whose journal the record reads on. The handle is boxed: it is far
+    /// larger than the other answers, which carry nothing.
+    Member(meerkat_mob::Generation, Box<meerkat_mob::MobHandle>),
     /// No member.
     NoMember,
     /// No roster is read: the reader was built without the resolver of the

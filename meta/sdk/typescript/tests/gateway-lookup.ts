@@ -85,7 +85,7 @@ export function missingReason(lookup: BuiltGateway): string {
   const parts = ["no built rpc_gateway: META_RPC_GATEWAY_BIN is not set"];
   if (lookup.lookedAt.length > 0) {
     const places = lookup.lookedAt.map(([whose, path]) => `${path} (${whose})`).join(" or ");
-    parts.push(`and there is no file at ${places}`);
+    parts.push(`and there is no executable file at ${places}`);
   }
   for (const whose of lookup.unread) {
     parts.push(`and the build root of ${whose} could not be read (repo-cargo --print-env)`);

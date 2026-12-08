@@ -67,7 +67,8 @@ class GatewayLookup:
         parts = [f"no built rpc_gateway: {VARIABLE} is not set"]
         if self.looked_at:
             places = " or ".join(f"{path} ({whose})" for whose, path in self.looked_at)
-            parts.append(f"and there is no file at {places}")
+            # "executable": some rows also skip a built file that cannot be run.
+            parts.append(f"and there is no executable file at {places}")
         for whose in self.unread:
             parts.append(f"and the build root of {whose} could not be read (repo-cargo --print-env)")
         return ", ".join(parts) + f". Build one from the repository's root with: {BUILD_COMMAND}"

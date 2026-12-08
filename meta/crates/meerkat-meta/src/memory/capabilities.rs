@@ -556,6 +556,26 @@ pub trait MemoryPanelStore: StewardStore {
         limit: usize,
     ) -> Result<Vec<DreamAuditVerdict>, AgentMemoryError>;
 
+    /// The verdicts a keep settled on revisions that are still active, the
+    /// newest keep first, at most `limit` of them: what a person reads to
+    /// see which verdicts were answered, by whom and why. Each row carries
+    /// `resolved_at_ms` (when it was kept) and `resolution`, the stored form
+    /// of a [`crate::memory::verdicts::VerdictResolution::Kept`]; the
+    /// console lists the rows whose resolution reads as one
+    /// ([`crate::memory::verdicts::ReadResolution`]) and no other.
+    ///
+    /// A store answers no verdict of a revision that was rewritten or
+    /// forgotten since, so none of a record whose content was purged. The
+    /// default answers none: a store that records no keep has none to list.
+    async fn kept_dream_audit_verdicts(
+        &self,
+        realm: &str,
+        limit: usize,
+    ) -> Result<Vec<DreamAuditVerdict>, AgentMemoryError> {
+        let _ = (realm, limit);
+        Ok(Vec::new())
+    }
+
     /// Dream-run summaries reconstructed from steward audit rows, newest
     /// run first. Bounded scan; runs older than the scan window fall off
     /// the panel, which is acceptable for a history summary surface.

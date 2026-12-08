@@ -22934,13 +22934,16 @@ external_addressable = true
                                 format!("failed to open agent memory store: {e}"),
                             )
                         })?;
-                    // A candidate launch certifies and changes nothing: its
-                    // store settles no usage-audit verdict at a realm's open
-                    // and leaves them to the authoritative launch. Said
-                    // before anything opens a realm, for this store and for
-                    // the stores it makes for the mobs the launch hosts.
-                    store.serve_a_candidate_launch(
-                        !gateway_options
+                    // The store is told which launch it serves. Only the
+                    // store of the launch that speaks for the composition
+                    // settles, at a realm's open, the usage-audit verdicts
+                    // left open on records retired before; a candidate
+                    // launch certifies and changes nothing, and leaves them
+                    // to that launch. Said before anything opens a realm,
+                    // for this store and for the stores it makes for the
+                    // mobs the launch hosts.
+                    store.serve_a_launch(
+                        gateway_options
                             .composition_authority
                             .speaks_for_composition(),
                     );

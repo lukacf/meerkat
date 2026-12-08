@@ -502,9 +502,29 @@ async fn a_hosts_keep_as_the_member_is_not_applied_where_the_members_writes_are_
     );
     assert_eq!(answer["record_id"], json!(beds[0]), "{answer}");
     assert_eq!(
+        answer["memory_id"],
+        json!(beds[0]),
+        "the version the keep was not applied to: {answer}"
+    );
+    assert_eq!(
         host.verdict_on(&beds[0])?.resolved_at_ms,
         None,
         "the verdict stays open"
+    );
+    // An id that names no record is answered as it is where nothing is
+    // held: no record, and no word about what is held.
+    let answer = answered(
+        host.keep(json!({
+            "identity": GARDENER,
+            "record_id": "mem-no-record-has-this-id",
+            "reason": "still sown each spring",
+            "resolver": "member",
+        }))
+        .await,
+    )?;
+    assert_eq!(
+        answer,
+        json!({ "record_id": "mem-no-record-has-this-id", "kept": false, "settled": 0 })
     );
 
     let answer = answered(

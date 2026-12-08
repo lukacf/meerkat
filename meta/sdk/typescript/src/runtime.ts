@@ -5648,8 +5648,10 @@ export class MobHandle {
    * `dead_weight` verdict on the record's current version is settled with
    * the reason. `recordId` names the record; any of its versions' ids names
    * it. `kept` is false when the id names no record of the identity with a
-   * current version. An update or a forget of the record settles its
-   * verdicts too.
+   * current version. A keep recorded as the member's is not applied while
+   * what that identity writes is held for review: `kept` is false, nothing
+   * is settled and `notApplied` says why. The application's keep is always
+   * applied. An update or a forget of the record settles its verdicts too.
    */
   async keepAgentMemory(
     identity: string,

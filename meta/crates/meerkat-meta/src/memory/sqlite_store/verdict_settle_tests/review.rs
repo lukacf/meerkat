@@ -4,7 +4,7 @@
 use super::*;
 use crate::memory::records::MemoryRecord;
 use crate::memory::verdicts::{
-    MAX_KEEP_REASON_BYTES, OpenVerdictCursor, ReadResolution, VerdictResolution,
+    KeepNotApplied, MAX_KEEP_REASON_BYTES, OpenVerdictCursor, ReadResolution, VerdictResolution,
 };
 
 const BAKER: &str = "baker";
@@ -651,6 +651,18 @@ async fn a_keep_by_a_keeper_whose_writes_are_held_for_review_is_not_applied()
 
     assert_eq!(receipt.settled, 0, "the keep settled no verdict");
     assert_eq!(
+        receipt.not_applied,
+        Some(KeepNotApplied::WritesHeld {
+            reason: "the session read untrusted content".to_string(),
+        }),
+        "the receipt says the keep was not applied, and why the keeper's writes are held"
+    );
+    assert_eq!(
+        (receipt.record_id.as_str(), receipt.revision_id.as_str()),
+        (bed.as_str(), bed.as_str()),
+        "and names the record and the revision the keep was about"
+    );
+    assert_eq!(
         store.verdict_rows_in_tests(TEAM)?,
         before,
         "no verdict was changed"
@@ -667,6 +679,19 @@ async fn a_keep_by_a_keeper_whose_writes_are_held_for_review_is_not_applied()
             .is_empty(),
         "the revision is not a kept one"
     );
+    // An id that names no record of the keeper's scope is answered as it is
+    // for a keeper whose writes are not held: nothing is found.
+    assert_eq!(
+        store
+            .keep_record(
+                &scope,
+                "mem-no-record-has-this-id",
+                "the bed is still sown each spring",
+                gardener_author(),
+            )
+            .await?,
+        None
+    );
 
     let receipt = store
         .keep_record(
@@ -678,7 +703,102 @@ async fn a_keep_by_a_keeper_whose_writes_are_held_for_review_is_not_applied()
         .await?
         .ok_or("the record is the gardener's")?;
     assert_eq!(receipt.settled, 1, "the application's keep is applied");
+    assert_eq!(receipt.not_applied, None);
     assert!(open_verdicts(&store).await?.is_empty());
+    Ok(())
+}
+
+/// The kept verdicts a person reads: the verdicts a keep settled on
+/// revisions that are still active, the newest keep first and at most the
+/// number asked for. A verdict that the rewrite or the forget of its record
+/// settled, a kept verdict whose record was rewritten or forgotten since,
+/// an open one and one settled with a free text are not among them.
+#[tokio::test]
+async fn the_kept_verdicts_are_the_ones_a_keep_settled_on_records_still_active()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let store = SqliteAgentMemoryStore::open(dir.path())?;
+    let scope = gardener_scope();
+    let beds = written(&store, &gardener()?, "Bed", 7).await?;
+    let all: Vec<&str> = beds.iter().map(String::as_str).collect();
+    judged_dead_weight(&store, "dream-1", &all).await?;
+    let [
+        kept_first,
+        kept_second,
+        kept_then_rewritten,
+        kept_then_forgotten,
+        forgotten,
+        resolved_as_text,
+        open,
+    ] = beds.as_slice()
+    else {
+        return Err("seven records were written".into());
+    };
+    for (bed, reason, keeper) in [
+        (kept_first, "sown each spring", gardener_author()),
+        (kept_then_rewritten, "sown each spring", gardener_author()),
+        (kept_then_forgotten, "sown each spring", gardener_author()),
+        (kept_second, "the plan names it", MemoryAuthor::Application),
+    ] {
+        store
+            .keep_record(&scope, bed, reason, keeper)
+            .await?
+            .ok_or("the record is the gardener's")?;
+        // Each keep at a time of its own.
+        tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+    }
+    store
+        .supersede(
+            &scope,
+            kept_then_rewritten,
+            fact("Bed rewritten", "The bed is sown in autumn now."),
+        )
+        .await?;
+    assert!(
+        store
+            .forget(TEAM, &gardener()?, kept_then_forgotten)
+            .await?
+            .deleted
+    );
+    assert!(store.forget(TEAM, &gardener()?, forgotten).await?.deleted);
+    assert_eq!(
+        store
+            .resolve_dream_audit_verdicts(TEAM, resolved_as_text, "retired")
+            .await?,
+        1
+    );
+
+    let kept = store.kept_dream_audit_verdicts(TEAM, 16).await?;
+    assert_eq!(
+        kept.iter()
+            .map(|row| row.record_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![kept_second.as_str(), kept_first.as_str()],
+        "the two kept verdicts of records that are still active, the newest keep first"
+    );
+    assert_eq!(
+        ReadResolution::of_verdict(&kept[0]),
+        Some(ReadResolution::Typed(VerdictResolution::Kept {
+            reason: "the plan names it".to_string(),
+            resolved_by: MemoryAuthor::Application,
+        }))
+    );
+    assert_eq!(
+        ReadResolution::of_verdict(&kept[1]),
+        Some(ReadResolution::Typed(VerdictResolution::Kept {
+            reason: "sown each spring".to_string(),
+            resolved_by: gardener_author(),
+        }))
+    );
+    for row in &kept {
+        assert!(row.resolved_at_ms.is_some(), "{row:?}");
+        assert_eq!(row.rationale, "no reply depended on it", "{row:?}");
+    }
+    // At most the number asked for, from the newest keep.
+    let newest = store.kept_dream_audit_verdicts(TEAM, 1).await?;
+    assert_eq!(newest, kept[..1]);
+    // The open list is what it was: the one verdict nothing settled.
+    assert_eq!(open_verdicts(&store).await?, vec![verdict("dream-1", open)]);
     Ok(())
 }
 

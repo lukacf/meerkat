@@ -954,13 +954,17 @@ pub struct SqliteAgentMemoryStore {
     /// §9.3 timeline sink for quarantined-write events. Shared across
     /// clones; absent, the tracing warn is the only surface.
     event_sink: Arc<Mutex<Option<Arc<dyn crate::memory::events::MemoryEventSink>>>>,
-    /// Set for a value that serves a launch which does not speak for its
-    /// composition, a candidate launch ([`Self::serve_a_candidate_launch`]).
-    /// Such a launch certifies and leaves every change to the authoritative
-    /// one: a marked value's open of a realm settles no usage-audit verdict
-    /// and says how many it left. Shared by the clones of a value and by
-    /// the stores it makes for the mobs its launch hosts.
-    candidate_launch: Arc<AtomicBool>,
+    /// Set once a launch that speaks for its composition has told this
+    /// value that it serves it ([`Self::serve_a_launch`]). Only such a
+    /// value settles, at a realm's open, the usage-audit verdicts that were
+    /// left open on records retired before. Every other value counts them
+    /// and says how many it left: one that serves a candidate launch, which
+    /// certifies and leaves every change to the authoritative one, and one
+    /// that no launch told anything (a host's own open, the offline tools),
+    /// which does not know that it may change anything. Shared by the
+    /// clones of a value and by the stores it makes for the mobs its launch
+    /// hosts.
+    speaks_for_composition: Arc<AtomicBool>,
 }
 
 impl HostedStores {
@@ -1009,20 +1013,27 @@ impl SqliteAgentMemoryStore {
             llm_write_gate: Arc::new(Mutex::new(None)),
             evidence_resolver: Arc::new(Mutex::new(None)),
             event_sink: Arc::new(Mutex::new(None)),
-            candidate_launch: Arc::new(AtomicBool::new(false)),
+            speaks_for_composition: Arc::new(AtomicBool::new(false)),
         })
     }
 
-    /// Say whether this store serves a launch that does not speak for its
-    /// composition (a candidate launch): one that certifies and leaves
-    /// every change to the authoritative launch. A value so marked settles
-    /// no usage-audit verdict when it opens a realm: it counts the ones an
-    /// authoritative launch's open would settle and says how many in one
-    /// log line. What composes the store says so before a realm is opened;
-    /// the mark is the launch's own fact, and it holds for every clone of
-    /// the value and for the stores it makes for the mobs its launch hosts.
-    pub(crate) fn serve_a_candidate_launch(&self, candidate: bool) {
-        self.candidate_launch.store(candidate, Ordering::SeqCst);
+    /// Say which launch this store serves: one that speaks for its
+    /// composition (the authoritative launch), or one that does not (a
+    /// candidate launch, which certifies and leaves every change to the
+    /// authoritative one). Only a value told that its launch speaks for the
+    /// composition settles, when it opens a realm, the usage-audit verdicts
+    /// that were left open on records retired before. Every other value
+    /// counts them and says how many in one log line: a candidate launch's,
+    /// and one that nothing told (it is opened as that).
+    ///
+    /// What composes the store over a launch says so before a realm is
+    /// opened through it: a realm this value opened earlier stays as that
+    /// open left it until a later value opens it. The answer is the
+    /// launch's own fact, and it holds for every clone of the value and for
+    /// the stores it makes for the mobs its launch hosts.
+    pub(crate) fn serve_a_launch(&self, speaks_for_composition: bool) {
+        self.speaks_for_composition
+            .store(speaks_for_composition, Ordering::SeqCst);
     }
 
     fn gate(&self) -> Option<Arc<dyn LlmWriteGate>> {
@@ -1161,7 +1172,7 @@ impl SqliteAgentMemoryStore {
             event_sink: Arc::new(Mutex::new(None)),
             // The mob is hosted by the launch this store serves: what that
             // launch is holds for the mob's store too.
-            candidate_launch: Arc::clone(&self.candidate_launch),
+            speaks_for_composition: Arc::clone(&self.speaks_for_composition),
         })
     }
 
@@ -1688,13 +1699,14 @@ impl SqliteAgentMemoryStore {
         .map_err(sql_err)?;
         // Open usage-audit verdicts on revisions that were superseded or
         // tombstoned before (a writer that settled none left them) are
-        // settled from the record's status: a bounded number per open. A
-        // launch that does not speak for its composition settles none: its
-        // store counts them and leaves them to the authoritative launch.
-        if self.candidate_launch.load(Ordering::SeqCst) {
-            audit_verdicts::leave_retired_at_open(&conn, realm)?;
-        } else {
+        // settled from the record's status, a bounded number per open, by
+        // the store of the launch that speaks for the composition and by no
+        // other: a candidate launch's store, and a store no launch told
+        // what it serves, count them and leave them to that launch.
+        if self.speaks_for_composition.load(Ordering::SeqCst) {
             audit_verdicts::settle_retired_at_open(&mut conn, realm)?;
+        } else {
+            audit_verdicts::leave_retired_at_open(&conn, realm)?;
         }
         self.import_markdown_realm(&mut conn, realm)?;
         let shared = Arc::new(Mutex::new(conn));
@@ -4006,10 +4018,20 @@ impl StewardStore for SqliteAgentMemoryStore {
                 // One transaction: a verdict of this run on a revision that
                 // was superseded or tombstoned before is settled with the
                 // write that queues it, so no reader is shown it open.
+                //
+                // A second save of a run's verdict on a revision says what
+                // the verdict is now (the verdict, its rationale, its time)
+                // and leaves what settled the first as it is: a kept
+                // verdict stays kept, by its keeper and at its time.
                 let tx = conn.transaction().map_err(sql_err)?;
                 for (record_id, verdict, rationale) in &verdicts {
                     tx.execute(
-                        "INSERT OR REPLACE INTO dream_audit_verdicts                          (run_id, record_id, verdict, rationale, created_at_ms)                          VALUES (?1, ?2, ?3, ?4, ?5)",
+                        "INSERT INTO dream_audit_verdicts \
+                         (run_id, record_id, verdict, rationale, created_at_ms) \
+                         VALUES (?1, ?2, ?3, ?4, ?5) \
+                         ON CONFLICT(run_id, record_id) DO UPDATE SET \
+                         verdict = excluded.verdict, rationale = excluded.rationale, \
+                         created_at_ms = excluded.created_at_ms",
                         rusqlite::params![run_id, record_id, verdict, rationale, now],
                     )
                     .map_err(sql_err)?;
@@ -4341,6 +4363,16 @@ impl MemoryPanelStore for SqliteAgentMemoryStore {
             })
         })
         .await
+    }
+
+    async fn kept_dream_audit_verdicts(
+        &self,
+        realm: &str,
+        limit: usize,
+    ) -> Result<Vec<DreamAuditVerdict>, AgentMemoryError> {
+        let store = self.clone();
+        let realm = realm.to_string();
+        run_blocking(move || store.kept_verdicts_blocking(&realm, limit)).await
     }
 
     async fn dream_history(

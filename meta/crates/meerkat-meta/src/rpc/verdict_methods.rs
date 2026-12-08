@@ -18,8 +18,8 @@ use super::memory_scope_methods::{scoped_memory_invalid_params, scoped_memory_re
 use super::{JsonRpcResponse, agent_memory_rpc_error};
 use crate::memory::records::{MemoryAuthor, MemoryScope};
 use crate::memory::verdicts::{
-    MAX_OPEN_VERDICTS_PAGE, OpenVerdictCursor, OpenVerdictsPage, RecordUnderVerdict,
-    VerdictKeepReceipt,
+    KeepNotApplied, MAX_OPEN_VERDICTS_PAGE, OpenVerdictCursor, OpenVerdictsPage,
+    RecordUnderVerdict, VerdictKeepReceipt,
 };
 
 pub(crate) const VERDICTS_METHOD: &str = "meta/agent_memory/verdicts";
@@ -197,17 +197,30 @@ pub(crate) fn agent_memory_verdicts_answer(page: &OpenVerdictsPage) -> Value {
 /// no record has, a record of another scope, a forgotten record): the call
 /// never confirms an id in a scope it was not given. A record that no open
 /// verdict stands against is kept with `settled` 0.
+///
+/// `kept` is false, too, for a keep that was not applied, with `settled` 0
+/// and `not_applied`: its `kind`, and for a keep whose keeper's writes are
+/// held for review (`writes_held`) the `reason` they are held for.
 pub(crate) fn agent_memory_keep_answer(
     record_id: &str,
     receipt: Option<&VerdictKeepReceipt>,
 ) -> Value {
     match receipt {
-        Some(receipt) => serde_json::json!({
-            "record_id": receipt.record_id,
-            "memory_id": receipt.revision_id,
-            "kept": true,
-            "settled": receipt.settled,
-        }),
+        Some(receipt) => match &receipt.not_applied {
+            None => serde_json::json!({
+                "record_id": receipt.record_id,
+                "memory_id": receipt.revision_id,
+                "kept": true,
+                "settled": receipt.settled,
+            }),
+            Some(KeepNotApplied::WritesHeld { reason }) => serde_json::json!({
+                "record_id": receipt.record_id,
+                "memory_id": receipt.revision_id,
+                "kept": false,
+                "settled": 0,
+                "not_applied": { "kind": "writes_held", "reason": reason },
+            }),
+        },
         None => serde_json::json!({
             "record_id": record_id,
             "kept": false,

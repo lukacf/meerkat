@@ -89,6 +89,7 @@ pub use taint::{
     spawn_member_event_observer, spawn_taint_observer,
 };
 pub use verdicts::{
-    DEAD_WEIGHT_VERDICT, MAX_KEEP_REASON_BYTES, MAX_OPEN_VERDICTS_PAGE, OpenVerdictCursor,
-    OpenVerdictsPage, ReadResolution, RecordUnderVerdict, VerdictKeepReceipt, VerdictResolution,
+    DEAD_WEIGHT_VERDICT, KeepNotApplied, MAX_KEEP_REASON_BYTES, MAX_OPEN_VERDICTS_PAGE,
+    OpenVerdictCursor, OpenVerdictsPage, ReadResolution, RecordUnderVerdict, VerdictKeepReceipt,
+    VerdictResolution,
 };

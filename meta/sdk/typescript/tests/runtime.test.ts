@@ -2577,6 +2577,62 @@ describe("MobHandle.keepAgentMemory()", () => {
     const missing = await handle.keepAgentMemory("identity:desk", "mem-9", { reason: "mine" });
     assert.deepEqual(missing, { recordId: "mem-9", kept: false, settled: 0 });
   });
+
+  it("reads why a keep was not applied", async () => {
+    const { handle, setResponse } = createMockRuntime();
+    setResponse(() => ({
+      record_id: "mem-1",
+      memory_id: "mem-2",
+      kept: false,
+      settled: 0,
+      not_applied: { kind: "writes_held", reason: "session tainted by an untrusted page" },
+    }));
+    const held = await handle.keepAgentMemory("identity:desk", "mem-1", {
+      reason: "still true",
+      resolver: "member",
+    });
+    assert.deepEqual(held, {
+      recordId: "mem-1",
+      kept: false,
+      settled: 0,
+      memoryId: "mem-2",
+      notApplied: { kind: "writes_held", reason: "session tainted by an untrusted page" },
+    });
+
+    // A kind this SDK does not know is kept as it came: the keep was not
+    // applied, whatever the kind.
+    setResponse(() => ({
+      record_id: "mem-1",
+      memory_id: "mem-2",
+      kept: false,
+      settled: 0,
+      not_applied: { kind: "a_kind_of_a_later_release", reason: "" },
+    }));
+    const later = await handle.keepAgentMemory("identity:desk", "mem-1", { reason: "still true" });
+    assert.equal(later.kept, false);
+    assert.deepEqual(later.notApplied, { kind: "a_kind_of_a_later_release", reason: "" });
+
+    const refused: unknown[] = [
+      // Applied and not applied at once.
+      {
+        record_id: "mem-1",
+        memory_id: "mem-2",
+        kept: true,
+        settled: 1,
+        not_applied: { kind: "writes_held", reason: "held" },
+      },
+      { record_id: "mem-1", kept: false, settled: 0, not_applied: "held" },
+      { record_id: "mem-1", kept: false, settled: 0, not_applied: [] },
+      { record_id: "mem-1", kept: false, settled: 0, not_applied: {} },
+      { record_id: "mem-1", kept: false, settled: 0, not_applied: { kind: "writes_held" } },
+    ];
+    for (const answer of refused) {
+      setResponse(() => answer);
+      await assert.rejects(
+        handle.keepAgentMemory("identity:desk", "mem-1", { reason: "still true" }),
+      );
+    }
+  });
 });
 
 describe("MobHandle.updateAgentMemory()", () => {

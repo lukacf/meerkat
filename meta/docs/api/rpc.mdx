@@ -5904,6 +5904,8 @@ Answer that a record of an identity's scope is kept as it is, and say why. Every
 
 The reason is at most 400 bytes. A reason that is empty, longer, or matches a secret pattern is refused (`-32602`) and nothing is settled. A purge of the record blanks the reason.
 
+A keep recorded as the member's (`resolver: "member"`) follows the rule of that identity's own memory writes. Where they are held for review (its session read untrusted content, or `llm_writes` is `"quarantined"`), the keep is not applied: nothing is settled, the verdict stays open and the answer carries `not_applied`. The application's keep, the default, is always applied.
+
 <Accordion title="Parameters">
 | Param | Type | Required | Description |
 |-------|------|----------|-------------|
@@ -5917,10 +5919,11 @@ The reason is at most 400 bytes. A reason that is empty, longer, or matches a se
 <Accordion title="Result">
 | Field | Type | Description |
 |-------|------|-------------|
-| `record_id` | `string` | The record's id; the requested id when `kept` is `false` |
-| `memory_id` | `string` | The version that was kept; absent when `kept` is `false` |
-| `kept` | `boolean` | `false` for an id that names no record of the identity with a current version: an unknown id, a record of another identity, or a forgotten record |
-| `settled` | `number` | The open verdicts the keep settled; `0` for a record no open verdict stood against |
+| `record_id` | `string` | The record's id; the requested id for an id that names no record |
+| `memory_id` | `string` | The record's current version, which was kept or which the keep was not applied to; absent for an id that names no record |
+| `kept` | `boolean` | `true` when the keep was applied. `false` for an id that names no record of the identity with a current version (an unknown id, a record of another identity, a forgotten record) and for a keep that was not applied |
+| `settled` | `number` | The open verdicts the keep settled; `0` for a record no open verdict stood against and for a keep that was not applied |
+| `not_applied` | `object` | Present only when the keep was not applied: `{kind, reason}`. `kind` is `"writes_held"` (what the identity writes is held for review) and `reason` says why they are held. Keep a `kind` you do not know as not applied |
 </Accordion>
 
 ---

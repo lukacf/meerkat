@@ -735,17 +735,33 @@ export interface AgentMemoryVerdictsPage {
 }
 
 /**
- * Result of meta/agent_memory/keep. `kept` is false when the id names no
- * record of the identity with a current version: an unknown id, a record of
- * another identity, or a forgotten record. `settled` counts the open
+ * Why a keep was not applied. `kind` is `"writes_held"` when what the
+ * identity writes is held for review, and `reason` then says why they are
+ * held. The kinds may grow: a `kind` this SDK does not know is kept as it
+ * came, and the keep it belongs to was not applied either.
+ */
+export interface AgentMemoryKeepNotApplied {
+  readonly kind: string;
+  readonly reason: string;
+}
+
+/**
+ * Result of meta/agent_memory/keep. `kept` is true when the keep was
+ * applied. It is false when the id names no record of the identity with a
+ * current version (an unknown id, a record of another identity, or a
+ * forgotten record) and when the keep was not applied, which `notApplied`
+ * then explains: a keep recorded as the member's is not applied while what
+ * that identity writes is held for review. `settled` counts the open
  * verdicts the keep settled; it is 0 for a record no open verdict stood
- * against. `memoryId` names the version that was kept.
+ * against and for a keep that was not applied. `memoryId` names the
+ * record's current version.
  */
 export interface AgentMemoryKeepResult {
   readonly recordId: string;
   readonly kept: boolean;
   readonly settled: number;
   readonly memoryId?: string;
+  readonly notApplied?: AgentMemoryKeepNotApplied;
 }
 
 function stringField(record: Record<string, unknown>, field: string, label: string): string {
@@ -846,6 +862,18 @@ export function parseAgentMemoryVerdictsPage(raw: unknown): AgentMemoryVerdictsP
   };
 }
 
+function parseAgentMemoryKeepNotApplied(raw: unknown): AgentMemoryKeepNotApplied {
+  const label = "agent_memory_keep_result.not_applied";
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error(`${label} must be an object`);
+  }
+  const d = asRecord(raw);
+  return {
+    kind: requiredStringField(d, "kind", label),
+    reason: stringField(d, "reason", label),
+  };
+}
+
 export function parseAgentMemoryKeepResult(raw: unknown): AgentMemoryKeepResult {
   const d = asRecord(raw);
   const label = "agent_memory_keep_result";
@@ -856,11 +884,19 @@ export function parseAgentMemoryKeepResult(raw: unknown): AgentMemoryKeepResult 
   if (memoryId !== undefined && memoryId !== null && typeof memoryId !== "string") {
     throw new Error(`${label}.memory_id must be a string or null`);
   }
+  const notApplied =
+    d.not_applied === undefined || d.not_applied === null
+      ? undefined
+      : parseAgentMemoryKeepNotApplied(d.not_applied);
+  if (notApplied !== undefined && d.kept) {
+    throw new Error(`${label}.not_applied must be absent when kept is true`);
+  }
   return {
     recordId: requiredStringField(d, "record_id", label),
     kept: d.kept,
     settled: countField(d, "settled", label),
     ...(typeof memoryId === "string" ? { memoryId } : {}),
+    ...(notApplied !== undefined ? { notApplied } : {}),
   };
 }
 

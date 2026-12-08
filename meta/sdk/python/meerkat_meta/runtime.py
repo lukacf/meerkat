@@ -4897,6 +4897,10 @@ class MobHandle:
         who is recorded as having answered: ``"application"`` (the default)
         or ``"member"``, the agent ``identity`` names. ``kept`` is false
         when the id names no record of the identity with a current version.
+        A keep recorded as the member's is not applied while what that
+        identity writes is held for review: ``kept`` is false, nothing is
+        settled and ``not_applied`` says why. The application's keep is
+        always applied.
         An update or a forget of the record settles its verdicts too.
         """
         params: dict[str, Any] = {

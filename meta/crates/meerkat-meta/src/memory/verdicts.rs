@@ -259,16 +259,36 @@ pub struct OpenVerdictsPage {
     pub next: Option<OpenVerdictCursor>,
 }
 
+/// Why a keep was not applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KeepNotApplied {
+    /// What the keeper writes is held for review: its session read
+    /// untrusted content, or the host holds every write a model makes. A
+    /// keep is the keeper's own judgment of its record, so it follows the
+    /// rule of the keeper's writes and settles nothing while they are held.
+    WritesHeld {
+        /// Why the keeper's writes are held, as the store's write gate
+        /// says it.
+        reason: String,
+    },
+}
+
 /// What a keep did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct VerdictKeepReceipt {
-    /// The id of the record that is kept.
+    /// The id of the record the keep names.
     pub record_id: MemoryId,
-    /// The record's active revision, whose verdicts the keep settled.
+    /// The record's active revision, whose verdicts the keep settled, or
+    /// would have settled had it been applied.
     pub revision_id: MemoryId,
-    /// How many open verdicts the keep settled; 0 when none stood open.
+    /// How many open verdicts the keep settled; 0 when none stood open, and
+    /// for a keep that was not applied.
     pub settled: usize,
+    /// Set for a keep that was not applied: no verdict was changed, and the
+    /// usage audit judges the revision as before.
+    pub not_applied: Option<KeepNotApplied>,
 }
 
 #[cfg(test)]

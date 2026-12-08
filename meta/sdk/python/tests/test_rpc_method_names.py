@@ -484,6 +484,72 @@ async def test_agent_memory_keep_rpc_name_params_and_result():
     assert missing.kept is False
     assert missing.memory_id is None
     assert missing.settled == 0
+    assert missing.not_applied is None
+    assert kept.not_applied is None
+
+
+@pytest.mark.asyncio
+async def test_agent_memory_keep_that_was_not_applied_says_why():
+    """A keep that was not applied carries its kind and its reason."""
+    handle, _ = make_mock_mob_handle({
+        "meta/agent_memory/keep": {
+            "record_id": "mem-1",
+            "memory_id": "mem-2",
+            "kept": False,
+            "settled": 0,
+            "not_applied": {
+                "kind": "writes_held",
+                "reason": "session tainted by an untrusted page",
+            },
+        },
+    })
+    held = await handle.keep_agent_memory(
+        "identity:desk", "mem-1", reason="still true", resolver="member"
+    )
+    assert held.kept is False
+    assert held.settled == 0
+    assert (held.record_id, held.memory_id) == ("mem-1", "mem-2")
+    assert held.not_applied is not None
+    assert held.not_applied.kind == "writes_held"
+    assert held.not_applied.reason == "session tainted by an untrusted page"
+
+    # A kind this SDK does not know is kept as it came: the keep was not
+    # applied, whatever the kind.
+    handle, _ = make_mock_mob_handle({
+        "meta/agent_memory/keep": {
+            "record_id": "mem-1",
+            "memory_id": "mem-2",
+            "kept": False,
+            "settled": 0,
+            "not_applied": {"kind": "a_kind_of_a_later_release", "reason": ""},
+        },
+    })
+    later = await handle.keep_agent_memory("identity:desk", "mem-1", reason="still true")
+    assert later.kept is False
+    assert later.not_applied is not None
+    assert later.not_applied.kind == "a_kind_of_a_later_release"
+
+    for answer in (
+        # Applied and not applied at once.
+        {
+            "record_id": "mem-1",
+            "memory_id": "mem-2",
+            "kept": True,
+            "settled": 1,
+            "not_applied": {"kind": "writes_held", "reason": "held"},
+        },
+        {"record_id": "mem-1", "kept": False, "settled": 0, "not_applied": "held"},
+        {"record_id": "mem-1", "kept": False, "settled": 0, "not_applied": {}},
+        {
+            "record_id": "mem-1",
+            "kept": False,
+            "settled": 0,
+            "not_applied": {"kind": "writes_held"},
+        },
+    ):
+        handle, _ = make_mock_mob_handle({"meta/agent_memory/keep": answer})
+        with pytest.raises(ValueError):
+            await handle.keep_agent_memory("identity:desk", "mem-1", reason="still true")
 
 
 @pytest.mark.asyncio

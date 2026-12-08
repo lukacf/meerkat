@@ -1760,19 +1760,47 @@ class AgentMemoryVerdictsPage:
 
 
 @dataclass(frozen=True)
+class AgentMemoryKeepNotApplied:
+    """Why a keep was not applied.
+
+    ``kind`` is ``"writes_held"`` when what the identity writes is held
+    for review, and ``reason`` then says why they are held. The kinds may
+    grow: a ``kind`` this SDK does not know is kept as it came, and the
+    keep it belongs to was not applied either.
+    """
+    kind: str
+    reason: str
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AgentMemoryKeepNotApplied:
+        if not isinstance(data, dict):
+            raise ValueError("agent_memory_keep_result.not_applied must be an object")
+        context = "agent_memory_keep_result.not_applied"
+        return cls(
+            kind=_require_non_empty_string(data, "kind", context),
+            reason=_require_string(data, "reason", context),
+        )
+
+
+@dataclass(frozen=True)
 class AgentMemoryKeepResult:
     """Result of ``meta/agent_memory/keep``.
 
-    ``kept`` is false when the id names no record of the identity with a
-    current version: an unknown id, a record of another identity, or a
-    forgotten record. ``settled`` counts the open verdicts the keep
-    settled; it is 0 for a record no open verdict stood against.
-    ``memory_id`` names the version that was kept.
+    ``kept`` is true when the keep was applied. It is false when the id
+    names no record of the identity with a current version (an unknown
+    id, a record of another identity, or a forgotten record) and when the
+    keep was not applied, which ``not_applied`` then explains: a keep
+    recorded as the member's is not applied while what that identity
+    writes is held for review. ``settled`` counts the open verdicts the
+    keep settled; it is 0 for a record no open verdict stood against and
+    for a keep that was not applied. ``memory_id`` names the record's
+    current version.
     """
     record_id: str
     kept: bool
     settled: int
     memory_id: str | None = None
+    not_applied: AgentMemoryKeepNotApplied | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AgentMemoryKeepResult:
@@ -1785,11 +1813,19 @@ class AgentMemoryKeepResult:
         memory_id = data.get("memory_id")
         if memory_id is not None and not isinstance(memory_id, str):
             raise ValueError(f"{context}.memory_id must be a string or null")
+        not_applied = data.get("not_applied")
+        if not_applied is not None:
+            if kept:
+                raise ValueError(
+                    f"{context}.not_applied must be absent when kept is true"
+                )
+            not_applied = AgentMemoryKeepNotApplied.from_dict(not_applied)
         return cls(
             record_id=_require_non_empty_string(data, "record_id", context),
             kept=kept,
             settled=_require_count(data, "settled", context),
             memory_id=memory_id,
+            not_applied=not_applied,
         )
 
 

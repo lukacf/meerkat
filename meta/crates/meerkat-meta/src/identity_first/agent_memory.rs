@@ -2861,6 +2861,24 @@ impl MemoryRecorder {
                     .await
                     .map_err(|err| err.to_string())?
                     .ok_or_else(|| format!("memory {memory_id} was not found in your scope"))?;
+                // A keep is this member's own judgment of its record, so it
+                // follows the rule of what the member writes: while that is
+                // held for review, the keep is not applied. The member is
+                // told so and why, as it is told of a write that was held.
+                if let Some(not_applied) = &receipt.not_applied {
+                    return Ok(match not_applied {
+                        crate::memory::verdicts::KeepNotApplied::WritesHeld { reason: held } => {
+                            format!(
+                                "Keep of memory {} NOT APPLIED: what you write to memory is \
+                                 held for review ({held}), and a keep is your own judgment of \
+                                 your record. No verdict was settled; it stays open for a \
+                                 person to review. Calling `keep` again changes nothing while \
+                                 your writes are held.",
+                                receipt.record_id
+                            )
+                        }
+                    });
+                }
                 if receipt.settled == 0 {
                     Ok(format!(
                         "Memory {} has no open verdict: nothing was settled.",

@@ -697,6 +697,7 @@ export type {
   AgentMemoryRecordUsage,
   AgentMemoryRecordUnderVerdict,
   AgentMemoryVerdictsPage,
+  AgentMemoryKeepNotApplied,
   AgentMemoryKeepResult,
   AgentMemoryUpdateResult,
   AgentMemoryManifestResult,

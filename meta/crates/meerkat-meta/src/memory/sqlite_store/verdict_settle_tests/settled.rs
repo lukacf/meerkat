@@ -66,6 +66,16 @@ fn left_open(
     Ok(())
 }
 
+/// The store at `dir` as the launch that speaks for its composition opens
+/// it: told so before a realm is opened.
+fn opened_by_the_launch_that_speaks(
+    dir: &std::path::Path,
+) -> Result<SqliteAgentMemoryStore, Box<dyn Error>> {
+    let store = SqliteAgentMemoryStore::open(dir)?;
+    store.serve_a_launch(true);
+    Ok(store)
+}
+
 /// A settled verdict says what happened to the revision it judged, who did
 /// it and when: the time the record itself was changed.
 #[tokio::test]
@@ -288,9 +298,10 @@ async fn a_verdict_saved_on_a_retired_revision_is_stored_settled() -> Result<(),
 
 /// A store that holds open verdicts on records that were retired before
 /// (as a writer that settles none leaves them) has them settled when its
-/// realm is opened: what happened from the record's status, the time from
-/// the record, nobody named. A verdict on a record that is still active
-/// stays open, and a second open changes nothing.
+/// realm is opened by the store of the launch that speaks for the
+/// composition: what happened from the record's status, the time from the
+/// record, nobody named. A verdict on a record that is still active stays
+/// open, and a second such open changes nothing.
 #[tokio::test]
 async fn the_open_of_a_realm_settles_the_verdicts_of_records_retired_before()
 -> Result<(), Box<dyn Error>> {
@@ -336,7 +347,7 @@ async fn the_open_of_a_realm_settles_the_verdicts_of_records_retired_before()
         )
     };
 
-    let store = SqliteAgentMemoryStore::open(dir.path())?;
+    let store = opened_by_the_launch_that_speaks(dir.path())?;
     assert_eq!(
         open_verdicts(&store).await?,
         vec![verdict("dream-1", &active)]
@@ -374,7 +385,7 @@ async fn the_open_of_a_realm_settles_the_verdicts_of_records_retired_before()
     let after_the_first_open = rows(&store)?;
     drop(store);
 
-    let store = SqliteAgentMemoryStore::open(dir.path())?;
+    let store = opened_by_the_launch_that_speaks(dir.path())?;
     assert_eq!(rows(&store)?, after_the_first_open);
     let again =
         store.with_realm_conn(TEAM, |conn| audit_verdicts::settle_retired(conn, None, 100))?;
@@ -389,11 +400,13 @@ async fn the_open_of_a_realm_settles_the_verdicts_of_records_retired_before()
 }
 
 /// A candidate launch certifies and changes nothing: the store that serves
-/// one settles no verdict when it opens a realm. It counts the verdicts an
-/// authoritative launch's open would settle and leaves every row as it is,
-/// and the stores it makes for the mobs its launch hosts are marked as it
-/// is. The authoritative launch's store then settles them at its open, and
-/// an open after that changes nothing.
+/// one settles no verdict when it opens a realm. It counts the verdicts
+/// that the open of the launch which speaks for the composition would
+/// settle and leaves every row as it is. What a store was told holds for
+/// its clones and for the stores it makes for the mobs its launch hosts,
+/// and a store nothing told serves no launch that speaks for a composition.
+/// The store of the launch that does then settles them at its open, and an
+/// open after that changes nothing.
 #[tokio::test]
 async fn a_candidate_launchs_store_settles_no_verdict_at_its_open() -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
@@ -425,7 +438,7 @@ async fn a_candidate_launchs_store_settles_no_verdict_at_its_open() -> Result<()
     // The candidate launch's store opens the realm: one verdict stands on a
     // record that was forgotten before, and no row is changed.
     let of_the_candidate = SqliteAgentMemoryStore::open(dir.path())?;
-    of_the_candidate.serve_a_candidate_launch(true);
+    of_the_candidate.serve_a_launch(false);
     assert_eq!(rows(&of_the_candidate)?, as_it_was_left);
     assert_eq!(open_verdicts(&of_the_candidate).await?.len(), 2);
     let left = of_the_candidate.with_realm_conn(TEAM, |conn| {
@@ -433,33 +446,41 @@ async fn a_candidate_launchs_store_settles_no_verdict_at_its_open() -> Result<()
     })?;
     assert_eq!(
         left, 1,
-        "the one verdict an authoritative open would settle"
+        "the one verdict the open of the launch that speaks for the composition would settle"
     );
     assert_eq!(rows(&of_the_candidate)?, as_it_was_left);
     // A clone of the value, and the store it makes for a mob its launch
-    // hosts, serve the same launch.
-    assert!(
-        of_the_candidate
-            .clone()
-            .candidate_launch
-            .load(Ordering::SeqCst)
-    );
+    // hosts, serve the launch it serves, whichever it is told.
+    let a_clone = of_the_candidate.clone();
     let of_a_hosted_mob = of_the_candidate.of_hosted_mob(
         &meerkat_mob::MobId::from("allotment"),
         meerkat_core::service::MobIncarnationId::mint(),
     )?;
-    assert!(of_a_hosted_mob.candidate_launch.load(Ordering::SeqCst));
+    for speaks in [true, false] {
+        of_the_candidate.serve_a_launch(speaks);
+        assert_eq!(
+            a_clone.speaks_for_composition.load(Ordering::SeqCst),
+            speaks
+        );
+        assert_eq!(
+            of_a_hosted_mob
+                .speaks_for_composition
+                .load(Ordering::SeqCst),
+            speaks
+        );
+    }
     drop(of_a_hosted_mob);
+    drop(a_clone);
     drop(of_the_candidate);
-    // A store nothing marked serves an authoritative launch.
+    // A store nothing told serves no launch that speaks for a composition.
     let elsewhere = tempfile::tempdir()?;
-    let unmarked = SqliteAgentMemoryStore::open(elsewhere.path())?;
-    assert!(!unmarked.candidate_launch.load(Ordering::SeqCst));
-    drop(unmarked);
+    let untold = SqliteAgentMemoryStore::open(elsewhere.path())?;
+    assert!(!untold.speaks_for_composition.load(Ordering::SeqCst));
+    drop(untold);
 
-    // The authoritative launch's store settles the one at its open and
-    // leaves the verdict on the active record open.
-    let store = SqliteAgentMemoryStore::open(dir.path())?;
+    // The store of the launch that speaks for the composition settles the
+    // one at its open and leaves the verdict on the active record open.
+    let store = opened_by_the_launch_that_speaks(dir.path())?;
     assert_eq!(
         open_verdicts(&store).await?,
         vec![verdict("dream-1", &active)]
@@ -475,7 +496,7 @@ async fn a_candidate_launchs_store_settles_no_verdict_at_its_open() -> Result<()
 
     // An open after that changes nothing, whichever launch it serves.
     let again = SqliteAgentMemoryStore::open(dir.path())?;
-    again.serve_a_candidate_launch(true);
+    again.serve_a_launch(false);
     assert_eq!(rows(&again)?, after_the_authoritative_open);
     let left = again.with_realm_conn(TEAM, |conn| {
         audit_verdicts::leave_retired_at_open(conn, TEAM)
@@ -484,12 +505,13 @@ async fn a_candidate_launchs_store_settles_no_verdict_at_its_open() -> Result<()
     Ok(())
 }
 
-/// Each launch tells the store it opens whether it is a candidate, before a
-/// realm is opened: the stdio gateway where it opens its store, ahead of
-/// everything it composes over it, and the builder before its runtime is
-/// built. Read from the two launches' sources.
+/// Each launch tells the bundled store it serves whether it speaks for its
+/// composition, before a realm is opened through it: the stdio gateway
+/// where it opens its store, ahead of everything it composes over it, and
+/// the builder before its runtime is built, for the store it opens and for
+/// a store its host handed to it. Read from the two launches' sources.
 #[test]
-fn each_launch_tells_its_memory_store_whether_it_is_a_candidate() {
+fn each_launch_tells_its_memory_store_whether_it_speaks_for_its_composition() {
     let source_of = |file: &str| -> String {
         let path = format!("{}/{file}", env!("CARGO_MANIFEST_DIR"));
         std::fs::read_to_string(&path)
@@ -501,8 +523,7 @@ fn each_launch_tells_its_memory_store_whether_it_is_a_candidate() {
     let gateway = source_of("src/rpc_gateway.rs");
     let opened = gateway.find("crate::SqliteAgentMemoryStore::open(&agent_memory.path)");
     let told = gateway.find(
-        "store.serve_a_candidate_launch(!gateway_options.composition_authority\
-         .speaks_for_composition()",
+        "store.serve_a_launch(gateway_options.composition_authority.speaks_for_composition()",
     );
     // The statement that follows the open: nothing is composed over the
     // store between the two.
@@ -516,15 +537,30 @@ fn each_launch_tells_its_memory_store_whether_it_is_a_candidate() {
     );
 
     let builder = source_of("src/unified_runtime/builder.rs");
-    let told = builder.find(
-        "store.serve_a_candidate_launch(!mob_spec.composition_authority\
-         .speaks_for_composition()",
+    let said = builder.find(
+        "letspeaks_for_composition=mob_spec.composition_authority\
+         .speaks_for_composition();",
+    );
+    // The store its host handed to `agent_memory()`, then the store the
+    // build opened or a storage provider's agent memory is.
+    let told_the_given = builder.find(
+        "self.agent_memory_provider.as_ref().and_then(|provider|provider.as_bundled_store())\
+         {store.serve_a_launch(speaks_for_composition);}",
+    );
+    let told_its_own = builder.find(
+        "ifletSome(store)=bundled_memory_store.as_ref()\
+         {store.serve_a_launch(speaks_for_composition);",
     );
     let built = builder.find("UnifiedRuntime::bootstrap_for_the_builder(");
     assert!(
-        matches!((told, built), (Some(told), Some(built)) if told < built),
-        "the builder tells its store what the launch is before its runtime is built: told at \
-         {told:?}, built at {built:?}"
+        matches!(
+            (said, told_the_given, told_its_own, built),
+            (Some(said), Some(given), Some(own), Some(built))
+                if said < given && given < own && own < built
+        ),
+        "the builder tells each bundled store it serves what the launch is before its runtime \
+         is built: said at {said:?}, the given store told at {told_the_given:?}, its own at \
+         {told_its_own:?}, built at {built:?}"
     );
 }
 
@@ -649,7 +685,8 @@ async fn nobody_acting_changes_no_verdict_on_a_record_that_is_still_active()
         before
     };
 
-    let store = SqliteAgentMemoryStore::open(dir.path())?;
+    // The open that settles what was retired before changes nothing here.
+    let store = opened_by_the_launch_that_speaks(dir.path())?;
     assert_eq!(rows(&store)?, before);
     Ok(())
 }

@@ -17,10 +17,11 @@ use super::{
 use crate::identity_first::agent_memory::AgentMemoryError;
 use crate::memory::capabilities::DreamAuditVerdict;
 use crate::memory::records::{MemoryAuthor, MemoryId, MemoryScope};
-use crate::memory::staged::{StagedMutationBatch, StagedOp};
+use crate::memory::staged::{StagedBatchKind, StagedMutationBatch, StagedOp};
 use crate::memory::verdicts::{
-    DEAD_WEIGHT_VERDICT, MAX_KEEP_REASON_BYTES, MAX_OPEN_VERDICTS_PAGE, OpenVerdictCursor,
-    OpenVerdictsPage, ReadResolution, RecordUnderVerdict, VerdictKeepReceipt, VerdictResolution,
+    DEAD_WEIGHT_VERDICT, KeepNotApplied, MAX_KEEP_REASON_BYTES, MAX_OPEN_VERDICTS_PAGE,
+    OpenVerdictCursor, OpenVerdictsPage, ReadResolution, RecordUnderVerdict, VerdictKeepReceipt,
+    VerdictResolution,
 };
 
 /// The most verdicts one open of a realm settles from their records'
@@ -30,6 +31,11 @@ pub(super) const SETTLED_AT_ONE_OPEN: usize = 4_096;
 
 const VERDICT_COLUMNS: &str =
     "run_id, record_id, verdict, rationale, created_at_ms, resolved_at_ms, resolution";
+
+/// [`VERDICT_COLUMNS`] of the table under the name `v`, for a statement
+/// that joins it.
+const VERDICT_COLUMNS_OF_V: &str = "v.run_id, v.record_id, v.verdict, v.rationale, \
+     v.created_at_ms, v.resolved_at_ms, v.resolution";
 
 fn verdict_of_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DreamAuditVerdict> {
     Ok(DreamAuditVerdict {
@@ -194,11 +200,13 @@ pub(super) fn settle_retired(
     })
 }
 
-/// At a realm's open: settle the open verdicts on revisions that are already
-/// superseded or tombstoned ([`settle_retired`]), at most
-/// [`SETTLED_AT_ONE_OPEN`] of them, and say how many in one log line. A
-/// store written by a release that settled none on a record's change holds
-/// such verdicts; an open that finds none writes nothing and says nothing.
+/// At a realm's open by a store that a launch which speaks for its
+/// composition has told that it serves it: settle the open verdicts on
+/// revisions that are already superseded or tombstoned ([`settle_retired`]),
+/// at most [`SETTLED_AT_ONE_OPEN`] of them, and say how many in one log
+/// line. A store written by a release that settled none on a record's change
+/// holds such verdicts; an open that finds none writes nothing and says
+/// nothing.
 pub(super) fn settle_retired_at_open(
     conn: &mut Connection,
     realm: &str,
@@ -218,12 +226,15 @@ pub(super) fn settle_retired_at_open(
     Ok(())
 }
 
-/// At a realm's open by a store that serves a candidate launch: count the
-/// open verdicts an authoritative launch's open would settle
+/// At a realm's open by every other store: count the open verdicts that the
+/// open of a launch which speaks for the composition would settle
 /// ([`settle_retired_at_open`]) and say how many in one log line. Nothing is
-/// written: a candidate launch certifies and leaves every change to the
-/// authoritative launch, which settles them at its own open. An open that
-/// finds none says nothing.
+/// written. A candidate launch certifies and leaves every change to the
+/// authoritative launch; a store that no launch told what it serves (a
+/// host's own open, the offline tools) does not know that it may change
+/// anything. The verdicts stay open until the launch that speaks for the
+/// composition serves the store and opens the realm. An open that finds
+/// none says nothing.
 pub(super) fn leave_retired_at_open(
     conn: &Connection,
     realm: &str,
@@ -243,9 +254,9 @@ pub(super) fn leave_retired_at_open(
         tracing::info!(
             realm,
             left,
-            "agent memory: a candidate launch settles no usage-audit verdict: the open verdicts \
-             of records that were already rewritten or forgotten are left to the authoritative \
-             launch"
+            "agent memory: this open settles no usage-audit verdict: the open verdicts of \
+             records that were already rewritten or forgotten are left to the open of the \
+             launch that speaks for the composition"
         );
     }
     Ok(left)
@@ -432,6 +443,13 @@ impl SqliteAgentMemoryStore {
     /// the record's active revision is found and its open dead-weight
     /// verdicts are settled in one write transaction, so the keep settles
     /// the verdicts of the revision that is active when it is written.
+    ///
+    /// A keep is the keeper's own judgment of its record: it is asked of
+    /// the store's write gate as a write of `resolved_by` is, and while the
+    /// gate holds that keeper's writes for review the keep is not applied
+    /// ([`KeepNotApplied::WritesHeld`]). No verdict is changed, so the
+    /// record stays on the list of open verdicts a person reads and the
+    /// usage audit judges the revision as before.
     pub(super) fn keep_record_blocking(
         &self,
         scope: &MemoryScope,
@@ -456,6 +474,42 @@ impl SqliteAgentMemoryStore {
             return Err(AgentMemoryError::InvalidRecord(format!(
                 "the reason matches the '{class}' secret pattern class: nothing was stored"
             )));
+        }
+        // Asked once, before the record is looked for: the gate's answer is
+        // about the keeper, not about the record. A keep cites no evidence.
+        let held = self.gate().and_then(|gate| {
+            gate.quarantine_reason(&resolved_by, StagedBatchKind::FreshWrite, &[])
+        });
+        if let Some(held) = held {
+            let receipt = self.with_realm_conn(scope.realm(), |conn| {
+                // One read transaction, and nothing is written.
+                let tx = conn.transaction().map_err(sql_err)?;
+                // An id of another scope, an id no record has and a record
+                // with no active revision are answered alike, as below.
+                let Some(active) = active_revision_of(&tx, scope, memory_id)? else {
+                    return Ok(None);
+                };
+                let record_id = first_revision_id(&tx, &active.id)?;
+                tx.commit().map_err(sql_err)?;
+                Ok(Some(VerdictKeepReceipt {
+                    record_id,
+                    revision_id: active.id,
+                    settled: 0,
+                    not_applied: Some(KeepNotApplied::WritesHeld {
+                        reason: held.clone(),
+                    }),
+                }))
+            })?;
+            if receipt.is_some() {
+                tracing::warn!(
+                    realm = scope.realm(),
+                    keeper = ?resolved_by,
+                    reason = held.as_str(),
+                    "agent memory: a keep was not applied: what its keeper writes is held for \
+                     review, and the usage-audit verdict stays open"
+                );
+            }
+            return Ok(receipt);
         }
         let resolution = stored(&VerdictResolution::Kept {
             reason: reason.to_string(),
@@ -483,7 +537,52 @@ impl SqliteAgentMemoryStore {
                 record_id,
                 revision_id: active.id,
                 settled,
+                not_applied: None,
             }))
+        })
+    }
+
+    /// [`crate::memory::capabilities::MemoryPanelStore::kept_dream_audit_verdicts`]:
+    /// the verdicts of `realm` that a keep settled on a revision that is
+    /// still active, the newest keep first, at most `limit` of them.
+    ///
+    /// A keep is told from any other settlement by its stored resolution
+    /// ([`ReadResolution`]), so the rows are read in order and the ones
+    /// whose resolution reads as a keep are taken until `limit` is reached.
+    /// A revision that was rewritten or forgotten since is not active, and
+    /// its verdicts are not returned: none of a record whose content was
+    /// purged is.
+    pub(super) fn kept_verdicts_blocking(
+        &self,
+        realm: &str,
+        limit: usize,
+    ) -> Result<Vec<DreamAuditVerdict>, AgentMemoryError> {
+        let limit = limit.max(1);
+        self.with_realm_conn(realm, |conn| {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT {VERDICT_COLUMNS_OF_V} FROM dream_audit_verdicts AS v \
+                     JOIN records AS r ON r.memory_id = v.record_id \
+                     WHERE v.resolved_at_ms IS NOT NULL AND v.resolution IS NOT NULL \
+                       AND r.status_kind = 'active' \
+                     ORDER BY v.resolved_at_ms DESC, v.record_id ASC, v.run_id ASC"
+                ))
+                .map_err(sql_err)?;
+            let mut rows = stmt.query([]).map_err(sql_err)?;
+            let mut kept = Vec::new();
+            while kept.len() < limit {
+                let Some(row) = rows.next().map_err(sql_err)? else {
+                    break;
+                };
+                let verdict = verdict_of_row(row).map_err(sql_err)?;
+                if matches!(
+                    ReadResolution::of_verdict(&verdict),
+                    Some(ReadResolution::Typed(VerdictResolution::Kept { .. }))
+                ) {
+                    kept.push(verdict);
+                }
+            }
+            Ok(kept)
         })
     }
 

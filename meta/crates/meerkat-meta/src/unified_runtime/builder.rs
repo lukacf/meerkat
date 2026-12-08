@@ -2194,6 +2194,25 @@ impl UnifiedRuntimeBuilder {
             } else {
                 None
             };
+        // Each bundled store this launch serves is told which launch it is:
+        // the store the build opened or a storage provider's agent memory
+        // is, and a store its host opened and handed to `agent_memory()`.
+        // Only the store of the launch that speaks for the composition
+        // settles, at a realm's open, the usage-audit verdicts left open on
+        // records retired before; a candidate launch certifies and changes
+        // nothing, and leaves them to that launch. Said here, before the
+        // runtime is built and a realm is opened through the launch. A
+        // provider of the host's own type that holds such a store inside
+        // does not answer `as_bundled_store` and is told nothing: its store
+        // settles none.
+        let speaks_for_composition = mob_spec.composition_authority.speaks_for_composition();
+        if let Some(store) = self
+            .agent_memory_provider
+            .as_ref()
+            .and_then(|provider| provider.as_bundled_store())
+        {
+            store.serve_a_launch(speaks_for_composition);
+        }
         // The release of a hosted mob's memory is the bundled store's: the
         // one directory of that mob below the store's root. It is bound on
         // the launch's spec here, where the store is known and BEFORE the
@@ -2203,12 +2222,7 @@ impl UnifiedRuntimeBuilder {
         // be composed over the memory an earlier mob of that id left. What
         // an earlier start's releases left unfinished is finished with it.
         if let Some(store) = bundled_memory_store.as_ref() {
-            // A launch that does not speak for its composition certifies and
-            // changes nothing: its store settles no usage-audit verdict at
-            // a realm's open and leaves them to the authoritative launch.
-            // Said here, before the runtime is built and a realm is opened.
-            store
-                .serve_a_candidate_launch(!mob_spec.composition_authority.speaks_for_composition());
+            store.serve_a_launch(speaks_for_composition);
             mob_spec.mob_memory_release.bind(Arc::new(store.clone()));
         }
         let agent_memory_provider = self

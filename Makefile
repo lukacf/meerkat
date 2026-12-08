@@ -119,6 +119,10 @@ test-mcp-confinement-positive:
 	suite "-p meerkat-tools --lib" '$(CONFINEMENT_SHELL_POSITIVE)' $(CONFINEMENT_SHELL_POSITIVE_COUNT); \
 	exit $$status
 
+.PHONY: test-macos-confinement
+test-macos-confinement:
+	@scripts/test-macos-confinement
+
 # Integration-fast tests only (no unit tests). The `int` cargo alias excludes
 # the dedicated e2e lane binaries since those have their own Makefile targets
 # and scenario-test timeouts incompatible with the integration-fast lane's

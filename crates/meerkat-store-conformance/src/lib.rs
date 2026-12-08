@@ -91,8 +91,8 @@ mod wrappers;
 
 pub use emulated_cas::EmulatedCasSessionStore;
 pub use factory::{
-    ArtifactStoreFactory, BlobStoreFactory, FnArtifactStoreFactory, FnBlobStoreFactory,
-    FnSessionStoreFactory, HostStoreFactory, SessionStoreFactory,
+    AcquireDrop, ArtifactStoreFactory, BlobStoreFactory, FnArtifactStoreFactory,
+    FnBlobStoreFactory, FnSessionStoreFactory, HostStoreFactory, SessionStoreFactory,
 };
 pub use failure::ConformanceFailure;
 pub use host_store_memory::{HostStoreReadFault, InMemoryHostStore};

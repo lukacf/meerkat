@@ -369,7 +369,11 @@ deferred schemas:
   connecting). A tool the session's tool filters do not allow, or that a
   closed tool grant gate holds back, is not returned and not counted. A
   search whose tool scope cannot be read returns no result, with
-  `temporarily_unavailable` as its `empty_result_status`.
+  `temporarily_unavailable` as its `empty_result_status`, the same for every
+  query. A single turn's tool overlay is not consulted: in a turn whose
+  overlay blocks a deferred tool, a search finds it, the notice offers it and
+  a load is accepted, while no request of that turn carries it and a call of
+  it answers `access_denied`.
 - `tool_catalog_load {names: [...]}`. Accepted names become callable at the
   next boundary. Rejections: `unknown_key`, `not_deferred_eligible`,
   `not_filterable`, `temporarily_unavailable`.

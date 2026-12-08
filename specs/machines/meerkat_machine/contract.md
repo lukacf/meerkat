@@ -23161,6 +23161,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebrtcAnswerAdmissionResolved`
 - To: `Idle`
@@ -23173,6 +23174,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebrtcAnswerAdmissionResolved`
 - To: `Attached`
@@ -23185,6 +23187,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebrtcAnswerAdmissionResolved`
 - To: `Running`
@@ -23197,6 +23200,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebrtcAnswerAdmissionResolved`
 - To: `Retired`
@@ -23209,6 +23213,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebrtcAnswerAdmissionResolved`
 - To: `Stopped`
@@ -23765,6 +23770,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebsocketTokenAdmissionResolved`
 - To: `Idle`
@@ -23777,6 +23783,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebsocketTokenAdmissionResolved`
 - To: `Attached`
@@ -23789,6 +23796,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebsocketTokenAdmissionResolved`
 - To: `Running`
@@ -23801,6 +23809,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebsocketTokenAdmissionResolved`
 - To: `Retired`
@@ -23813,6 +23822,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebsocketTokenAdmissionResolved`
 - To: `Stopped`

@@ -310,16 +310,22 @@ gate holds back, is not returned and not counted: the answer holds neither
 its name nor its description, and a load of it is refused. Such a tool used
 to be returned with the status `blocked_by_filter`, which is no longer
 produced. The filters are the session's standing ones: the tools its model
-can use, an inherited ceiling, the launch tool policy and a staged filter. A
-single turn's overlay is not consulted, so a tool that overlay hides for one
-turn can be found during it; the overlay still hides it for that turn. The
-deferred-catalog notice follows the same rule: it does not offer a tool the
-filters do not allow, and a tool that was offered, is still deferred, and is
-later disallowed is reported once as no longer available.
+can use, an inherited ceiling, the launch tool policy and a staged filter.
+The deferred-catalog notice follows the same rule: it does not offer a tool
+the filters do not allow, and a tool that was offered, is still deferred, and
+is later disallowed is reported once as no longer available.
+
+A single turn's overlay is not one of those filters, and neither the search,
+the notice nor the load consults it. In a turn whose overlay blocks a
+deferred tool, a search still finds the tool, the notice still offers it and
+a load made in that turn is accepted, while no request of that turn carries
+the tool's definition and a call of it in that turn answers `access_denied`.
 
 `pending_source` is used only as the empty-result status while a catalog
 source is pending, and `temporarily_unavailable` is the empty-result status
-of a search whose tool scope cannot be read, which returns no result.
+of a search whose tool scope cannot be read. Such a search returns no result
+and answers the same for every query, whether or not the query would have
+matched a tool.
 
 **Source:** `crates/meerkat-tools/src/control_plane.rs`
 </Accordion>
@@ -1192,10 +1198,16 @@ queue, reads no session and wakes no member.
 Each fact is `{"state": "observed", "value": ...}` or `{"state":
 "not_observed", "cause": "never_observed"}`. An observed `0` is a zero; a
 fact that was not read is never written as one. The mob records a running
-member's work in flight and health class when the member's status is read
-(`mob_check_member`), so both are as fresh as that last read, and read
-`not_observed` for a member whose status was never read. A member that is
-seated and not running needs no such read.
+member's work in flight and health class when a status read
+(`mob_check_member`) observes the member, that is when the member's session
+answers the read within the short time the read waits for it. A member in a
+turn answers only when the turn ends: a status read that meets it in a turn
+longer than that wait is still answered, with `progress.run_state` as the
+runtime reports it and `progress.health` `unknown`, and records nothing.
+Both facts are therefore those of the last status read that observed the
+member, and read `not_observed` for a member no status read has observed,
+however often its status was read. A member that is seated and not running
+needs no such read.
 
 The answer holds this one member's facts and the build's limit, and no
 figure of any other member. The call is refused as `mob_member_inbox`

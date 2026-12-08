@@ -815,12 +815,17 @@ fn is_synthetic_notice(message: &Message, kind: SystemNoticeKind) -> bool {
     matches!(message, Message::SystemNotice(notice) if notice.kind == kind)
 }
 
+/// The deferred tools the deferred catalog notice may name: the session
+/// tools for the model that wait behind the catalog and are not in the
+/// request. A tool whose audience leaves the model out is none of them, as
+/// it is in no model request, no search answer and no accepted load.
 fn hidden_deferred_catalog_names(
     catalog: &[crate::ToolCatalogEntry],
     visible_names: &BTreeSet<crate::types::ToolName>,
 ) -> BTreeSet<crate::types::ToolName> {
     catalog
         .iter()
+        .filter(|entry| entry.tool.audience.allows_model())
         .filter(|entry| entry.plane == ToolPlaneClass::Session)
         .filter(|entry| {
             matches!(
@@ -9289,28 +9294,38 @@ where
                                                     .collect()
                                             })
                                             .unwrap_or_default();
-                                    hidden_deferred_catalog_names(
+                                    let hidden = hidden_deferred_catalog_names(
                                         catalog.as_ref(),
                                         &visible_names_set,
                                     )
                                     .into_iter()
                                     .filter(|name| !closed_by_grant_gate.contains(name))
+                                    .collect::<BTreeSet<_>>();
                                     // The notice offers only what the
                                     // session's filters allow: a tool they
                                     // do not allow is not announced as
-                                    // available. The scope's own predicate
-                                    // decides, as it does for the search;
-                                    // when it cannot be read, nothing is
-                                    // offered. A name offered at an earlier
-                                    // boundary and no longer allowed leaves
-                                    // this set, so the delta below reports
-                                    // it once as no longer available.
-                                    .filter(|name| {
-                                        self.tool_scope
-                                            .staged_session_filters_allow_name(name.as_str())
-                                            .unwrap_or(false)
-                                    })
-                                    .collect()
+                                    // available. The scope's own filters
+                                    // decide, as they do for the search.
+                                    // They are composed once for the
+                                    // boundary, however many names it asks
+                                    // them about, and not at all when there
+                                    // is no name to ask about; when they
+                                    // cannot be read, nothing is offered. A
+                                    // name offered at an earlier boundary
+                                    // and no longer allowed leaves this set,
+                                    // so the delta below reports it once as
+                                    // no longer available.
+                                    if hidden.is_empty() {
+                                        hidden
+                                    } else {
+                                        match self.tool_scope.staged_session_filters() {
+                                            Ok(filters) => hidden
+                                                .into_iter()
+                                                .filter(|name| filters.allows(name.as_str()))
+                                                .collect(),
+                                            Err(_) => BTreeSet::new(),
+                                        }
+                                    }
                                 })
                                 .unwrap_or_default()
                         } else {
@@ -31851,6 +31866,33 @@ mod tests {
         // The same filter at the next boundary: nothing more is said.
         let seen = boundary!();
         assert_eq!(seen.len(), 3, "the removal is reported once: {seen:?}");
+    }
+
+    /// A boundary composes the session's staged tool filters once, however
+    /// many deferred tools the notice asks them about. Composing them takes
+    /// the scope's locks, copies its visibility state and joins every filter
+    /// layer, so the cost of a boundary must not grow with the catalog.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn deferred_catalog_notice_composes_the_session_filters_once_per_boundary() {
+        let mut agent = with_test_turn_state_handle(AgentBuilder::new())
+            .with_tool_visibility_owner(explicit_test_visibility_owner())
+            .build_standalone(
+                Arc::new(StaticLlmClient),
+                Arc::new(DeferredLoadDispatcher::new()),
+                Arc::new(NoopStore),
+            )
+            .await;
+        agent.set_runtime_execution_kind(Some(crate::lifecycle::RuntimeExecutionKind::ContentTurn));
+        // One boundary: the model answers with text and loads nothing. The
+        // dispatcher's two deferred tools are both hidden behind the catalog.
+        let before = crate::tool_scope::staged_session_filter_compositions();
+        agent.run("prompt".to_string().into()).await.unwrap();
+        let composed = crate::tool_scope::staged_session_filter_compositions() - before;
+        assert_eq!(
+            composed, 1,
+            "one composition of the staged session filters for the boundary's two deferred tools"
+        );
     }
 
     #[cfg(feature = "workspace-tests")]

@@ -138,11 +138,11 @@ truncates a value and never commits part of a change.
 | `HostStoreError` | Meaning | Applied |
 |------------------|---------|---------|
 | `Conflict { scope, current }` | The store refused the batch at commit: `scope` is at version `current` (`None`: it does not exist), not at the update's `previous`. Only a store that meets obligation 4 at commit answers it. A store that meets obligation 4 by failing the load answers it to a load: `current` is then the version that holds the two batches, the one its listing reports (see [A Conflicted Scope](#a-conflicted-scope)) | Nothing |
-| `FencedOut { current }` | A token higher than the caller's was granted. `current` names a token your store granted, never one that an unfinished acquire has yet to be given. Answered by `renew_fence`, and by `commit` (obligation 5) | Nothing |
+| `FencedOut { current }` | A token higher than the caller's was granted. The answer is final for the caller's token: your store never again applies a batch or records a lease under it. `current` names the highest token whose grant stands when the answer is made, never one that an unfinished acquire has yet to be given and never one your store voided. It does not say that anyone holds that token. Answered by `renew_fence`, and by `commit` (obligation 5) | Nothing |
 | `Indeterminate(detail)` | The outcome is unknown: the batch may or may not have landed | Unknown |
 | `Invalid(detail)` | The request breaks a limit or is malformed | Nothing |
 | `Unavailable(detail)` | The store cannot be reached or cannot serve now | Nothing of a batch; an acquire is granted no token; a renew gives its caller no lease |
-| `Held { holder, remaining }` | An exclusive acquire found a live holder, whose recorded lease lasts `remaining` longer. Answer it exactly, never rounded down and never beyond the lease you declared: Core waits a holder out for it | Nothing acquired |
+| `Held { holder, remaining }` | An exclusive acquire found a live holder, the highest token whose grant stands when the answer is made, whose recorded lease lasts `remaining` longer. Answer it exactly, never rounded down and never beyond the lease you declared: Core waits a holder out for it | Nothing acquired |
 
 Answer `Unavailable` only when nothing of a batch was applied, and to an
 acquire only when no token was granted. A renew that answers it gives its
@@ -505,6 +505,28 @@ is answered as any acquire is, with a grant or with `Held` naming a granted
 token whose lease is live, never with `Unavailable` because that acquire is
 unfinished.
 
+A grant that no call returned, because its call was dropped or answered an
+error after the grant was written, is held by nobody. Your store may let it
+stand until its lease lapses, or void it. Where the call answered an error,
+void it: an error answer means the acquire holds no token, and Core takes a
+holder it does not know for another writer unless an acquire of its own
+timed out. A void takes back that one grant and nothing else:
+
+- the voided token is never granted again and is named in no later answer,
+  and every later grant is above it;
+- no batch is applied and no lease recorded under it;
+- a lower token that was answered `FencedOut` stays refused: `Unavailable`
+  at a commit and at a renew while no token above it is granted,
+  `FencedOut` again once one is. A lower token that was never answered
+  `FencedOut` may be served again or stay refused the same way; its holder
+  acquires again in either case;
+- the lease recorded for a lower token counts to its own end, in a `Held`
+  answer and in the `superseded_lease` of a takeover.
+
+A grant that a call returned is never voided. The lines above rest on this
+one: only because no caller was ever returned the voided token is it
+certain that nothing was written under it.
+
 ### Core's Writer Rules
 
 The store relies on Core keeping these rules:
@@ -554,6 +576,11 @@ The store relies on Core keeping these rules:
   It answers `FencedOut` only for a token that was superseded, refuses one
   it never issued, and answers `Unavailable` where it cannot serve the renew
   now (an unfinished acquire above the token is one such case).
+  Core presents a token only on the handle whose acquire returned it: a
+  store may refuse the current token on any other handle (`Invalid`), for
+  a renew and for a commit, which relaxes what releases up to 0.9.21 said.
+  A superseded token answers `FencedOut` naming the current one on every
+  handle.
   A stop is a pause, not a failure: a run that reaches a model call or a
   tool call while the holder is stopped waits for that fresh acquire, for
   at most one self-fence window plus the acquire's own timeouts (its two

@@ -153,6 +153,34 @@ them.
 
 ### Changed
 
+- `meerkat-core`, host store implementers: three statements about the fence
+  that the host store contract did not make before, in the documentation of
+  `HostStore::acquire_fence`, `HostStore::renew_fence`,
+  `HostStoreError::FencedOut` and `HostStoreError::Held`, and in the host
+  store reference.
+  - A grant that no call returned (its call was dropped, or answered an
+    error after the grant was written) is held by nobody, and a store may
+    void it. A void takes back that one grant: its token is never granted
+    again and is named in no later answer, every later grant is above it,
+    no batch is applied and no lease recorded under it, a lower token that
+    was answered `FencedOut` stays refused (`Unavailable` while no token
+    above it is granted), and the lease recorded for a lower token counts
+    to its own end. A lower token that was never answered `FencedOut` may
+    be served again or stay refused. A grant that a call returned is never
+    voided. Where an acquire answered an error after its grant was
+    written, the store voids that grant: Core takes a holder it does not
+    know for another writer unless an acquire of its own timed out.
+  - `FencedOut` and `Held` name the highest token whose grant stands when
+    the answer is made. They do not say that anyone holds it. A
+    `FencedOut` is final for the token it refused, whatever becomes of the
+    token it named.
+  - Relaxed: a store may refuse the current token on a handle whose acquire
+    did not return it (`Invalid`), for a renew and for a commit. Releases
+    up to 0.9.21 said that a renew of the current token succeeds, with no
+    word about handles. Core presents a token only on the handle that was
+    returned it. A superseded token still answers `FencedOut` naming the
+    current one on every handle.
+
 - Transition-exclusivity checking now connects strict and tolerant map reads
   at known keys and carries equality through pure map reads and set membership.
   This closes twelve Mob work-rejection proof gaps without changing runtime

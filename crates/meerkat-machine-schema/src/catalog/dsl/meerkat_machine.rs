@@ -16055,6 +16055,8 @@ macro_rules! meerkat_catalog_machine_dsl {
                 requires_approval, approval_available, approval_denied,
                 approval_reason, realtime_detach_allowed, requires_scoped_override
             }
+            // Nested image operations retain the existing scoped-conflict priority.
+            guard "no_operation_in_operation" { self.model_routing_operation_override_id == None }
             guard "approval_unavailable" { requires_approval && !approval_available }
             update {
                 self.model_routing_image_operation_phases.insert(operation_id, RoutingImageOperationPhase::Terminal);
@@ -16072,6 +16074,8 @@ macro_rules! meerkat_catalog_machine_dsl {
                 requires_approval, approval_available, approval_denied,
                 approval_reason, realtime_detach_allowed, requires_scoped_override
             }
+            // Nested image operations retain the existing scoped-conflict priority.
+            guard "no_operation_in_operation" { self.model_routing_operation_override_id == None }
             guard "approval_denied" { requires_approval && approval_available && approval_denied }
             guard "approval_reason_present" { approval_reason != None }
             update {
@@ -16232,6 +16236,12 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "operation_recorded" { self.model_routing_image_operation_phases.contains_key(operation_id) }
             guard "provider_http_error" { observation == RoutingImageTerminalObservation::ProviderHttpError }
             guard "cancelled_status" { http_status_code == Some(499) }
+            // Preserve the existing first-match priority of Timeout.
+            guard "not_timeout" {
+                http_status_code != Some(408)
+                && http_status_code != Some(504)
+                && error_code != RoutingImageProviderErrorCode::GeminiDeadlineExceeded
+            }
             update {
                 self.model_routing_image_classified_terminals.insert(operation_id, RoutingImageTerminal::Cancelled);
                 self.model_routing_image_classified_provider_text.insert(operation_id, provider_text);
@@ -16256,6 +16266,18 @@ macro_rules! meerkat_catalog_machine_dsl {
                 error_code == RoutingImageProviderErrorCode::OpenAiContentFilter
                 || error_code == RoutingImageProviderErrorCode::GeminiSafety
             }
+            // Preserve the existing first-match priority of Timeout.
+            guard "not_timeout" {
+                http_status_code != Some(408)
+                && http_status_code != Some(504)
+                && error_code != RoutingImageProviderErrorCode::GeminiDeadlineExceeded
+            }
+            // Only HTTP 499 is Cancelled; a native error carrying that raw
+            // status still follows its provider code, as it did before.
+            guard "not_cancelled" {
+                observation != RoutingImageTerminalObservation::ProviderHttpError
+                || http_status_code != Some(499)
+            }
             update {
                 self.model_routing_image_classified_terminals.insert(operation_id, RoutingImageTerminal::SafetyFiltered);
                 self.model_routing_image_classified_provider_text.insert(operation_id, provider_text);
@@ -16279,6 +16301,18 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "refusal_code" {
                 error_code == RoutingImageProviderErrorCode::OpenAiModelRefusal
                 || error_code == RoutingImageProviderErrorCode::GeminiModelRefusal
+            }
+            // Preserve the existing first-match priority of Timeout.
+            guard "not_timeout" {
+                http_status_code != Some(408)
+                && http_status_code != Some(504)
+                && error_code != RoutingImageProviderErrorCode::GeminiDeadlineExceeded
+            }
+            // Only HTTP 499 is Cancelled; a native error carrying that raw
+            // status still follows its provider code, as it did before.
+            guard "not_cancelled" {
+                observation != RoutingImageTerminalObservation::ProviderHttpError
+                || http_status_code != Some(499)
             }
             update {
                 self.model_routing_image_classified_terminals.insert(operation_id, RoutingImageTerminal::RefusedByProvider);
@@ -39282,6 +39316,8 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "channel_id_present" { channel_id != "" }
             guard "token_present" { token != "" }
             guard "observed_at_present" { observed_at_ms > 0 }
+            // Unknown tokens retain the released binding/not-found priority.
+            guard "token_known" { self.live_webrtc_token_channel_by_token.contains_key(token) }
             guard "token_consumed" { self.live_webrtc_consumed_tokens.contains(token) }
             update {
                 self.live_webrtc_answer_admission_sequence += 1;
@@ -39679,6 +39715,8 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "channel_id_present" { channel_id != "" }
             guard "token_present" { token != "" }
             guard "observed_at_present" { observed_at_ms > 0 }
+            // Unknown tokens retain the released binding/not-found priority.
+            guard "token_known" { self.live_websocket_token_channel_by_token.contains_key(token) }
             guard "token_consumed" { self.live_websocket_consumed_tokens.contains(token) }
             update {
                 self.live_websocket_token_admission_sequence += 1;

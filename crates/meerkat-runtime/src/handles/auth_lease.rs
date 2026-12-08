@@ -3599,7 +3599,10 @@ mod tests {
     #[test]
     fn release_does_not_remove_concurrent_reacquire() {
         let h = RuntimeAuthLeaseHandle::new();
-        let key = lease("dev", "shared");
+        // A key no other row uses. The release asks for the process-wide
+        // lifecycle guard of its lease and answers busy while another holder
+        // has it, and the hook below runs for every release in the process.
+        let key = lease("dev", "release_meets_reacquire");
         h.acquire_lease(&key, 1_800_000_000).unwrap();
 
         let acquire_handle = h.clone();
@@ -4278,7 +4281,9 @@ mod tests {
                 Arc::clone(&restored),
             )
             .expect("test AuthLeaseHandle must be generated-authority certified");
-        let key = lease("dev", "shared");
+        // A key no other row uses: the status read below holds the
+        // process-wide lifecycle guard of its lease while it restores.
+        let key = lease("dev", "restore_published_lifecycle");
         let transition = source.acquire_lease(&key, 1_800_000_000).unwrap();
         let published_at = transition
             .credential_published_at_millis()

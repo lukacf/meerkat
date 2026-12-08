@@ -13,6 +13,39 @@ fn require_live_workspace_runfiles() {
 }
 
 #[test]
+fn bundled_verification_outputs_match_committed_canonical_artifacts() {
+    require_live_workspace_runfiles();
+    let root = repo_root().expect("repo root");
+    let selection = CanonicalRegistry::load()
+        .select(&SelectionArgs {
+            all: true,
+            machines: vec![],
+            compositions: vec![],
+        })
+        .expect("canonical machines");
+    assert!(!selection.machines.is_empty());
+    for machine in selection.machines {
+        let artifacts =
+            meerkat_machine_codegen::render_machine_verification_artifacts(&machine.schema)
+                .expect("verification artifacts");
+        for (name, contents) in [
+            ("model.tla", artifacts.model),
+            ("exclusivity.tla", artifacts.exclusivity_model),
+            ("exclusivity-ci.cfg", artifacts.exclusivity_ci_cfg),
+            ("exclusivity-deep.cfg", artifacts.exclusivity_deep_cfg),
+        ] {
+            let path = root.join("specs/machines").join(&machine.slug).join(name);
+            let expected = fs::read_to_string(&path).expect("committed generated artifact");
+            assert!(
+                contents == expected,
+                "generated artifact drift: {}",
+                path.display()
+            );
+        }
+    }
+}
+
+#[test]
 fn registry_selection_accepts_canonical_machine_name_and_slug() {
     let registry = CanonicalRegistry::load();
     let by_name = registry

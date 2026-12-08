@@ -25,7 +25,6 @@ import json
 import os
 from pathlib import Path
 import sqlite3
-import subprocess
 
 import pytest
 
@@ -33,42 +32,24 @@ from meerkat_meta import RpcError
 from meerkat_meta.builder import Meta
 from meerkat_meta.identity_first_models import DurableAgentSpec
 
-
-def _discover_gateway_bin() -> str:
-    repo_root = Path(__file__).resolve().parents[3]
-    try:
-        result = subprocess.run(
-            [str(repo_root / "scripts" / "repo-cargo"), "--print-env", "CARGO_TARGET_DIR"],
-            cwd=repo_root,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-    except (OSError, subprocess.CalledProcessError):
-        return ""
-    for line in result.stdout.splitlines():
-        if line.startswith("CARGO_TARGET_DIR="):
-            target_dir = line.split("=", 1)[1].strip()
-            if target_dir:
-                return str(Path(target_dir) / "debug" / "rpc_gateway")
-    return ""
+from .gateway_lookup import find_built_gateway, report
 
 
 @pytest.fixture(scope="module")
 def gateway_bin() -> str:
     override = os.environ.get("META_GATEWAY_BIN")
-    selected = _discover_gateway_bin() if override is None else override
+    # Without the variable: the gateway this tree built, with either wrapper.
+    built = report(find_built_gateway()) if override is None else None
+    selected = built.path if built is not None else override
     if selected.strip():
         binary = Path(selected).resolve()
         if binary.is_file():
             if not os.access(binary, os.X_OK):
                 pytest.fail("The selected rpc_gateway is not executable", pytrace=False)
             return str(binary)
-    if override is not None:
+    if built is None:
         pytest.fail("META_GATEWAY_BIN must name an executable rpc_gateway file", pytrace=False)
-    pytest.skip(
-        "No local rpc_gateway; build with ./scripts/repo-cargo build -p meerkat-meta --bin rpc_gateway"
-    )
+    pytest.skip(built.missing_reason())
 
 
 _MOB_TOML = """\

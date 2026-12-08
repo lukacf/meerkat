@@ -930,6 +930,21 @@ fn order_tool_schemas_are_provider_safe() {
     }
 }
 
+/// The pending read says when it is made. Nothing arrives in its answer
+/// unless a party offers the reader work, so its description names the two
+/// occasions of the read and says that it is not made between tool calls.
+#[test]
+fn the_pending_read_says_when_it_is_made() {
+    let description = WorkOrderToolContract::Pending.description();
+    assert!(
+        description.contains(
+            "call this once when your turn begins and when a party tells you of an order, not \
+             between tool calls"
+        ),
+        "{description}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The acting party
 // ---------------------------------------------------------------------------

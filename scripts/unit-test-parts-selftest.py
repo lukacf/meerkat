@@ -22,7 +22,20 @@ the tool:
     code in one part while no later part's row selects its tests;
   - writes, with `apply`, the part attribute under the test attribute of a
     module with an attribute over several lines, removes one from a module
-    inside a test module, and then rests: check passes, plan changes nothing.
+    inside a test module, and then rests: check passes, plan changes nothing;
+  - keeps the package free of test module files: check refuses one the
+    manifest's `[package] exclude` does not cover (declared on its own line,
+    inside a test module, or behind a feature), an excluded file that a
+    build of the package reads, and an include of a test module file from
+    code outside every test module; apply writes the missing lines in order;
+    a stated reason keeps a file in the package;
+  - reads the exclude list as Cargo does, in the forms it can answer for: a
+    whole path, a name at any depth under a directory (`/src/**/*_tests.rs`,
+    `/src/**/tests/`) and `!` before a whole file path. It refuses every
+    other form, a source a build reads that a name matches (rename it or
+    list it), a `!` entry that keeps nothing or keeps a test module file
+    without a stated reason, and an include of any file the list leaves
+    out; apply keeps the names and drops the lines they cover.
 """
 import contextlib
 import importlib.util
@@ -76,16 +89,39 @@ def load():
     return module
 
 
+MANIFEST = """[package]
+name = "fixture"
+version = "0.0.0"
+edition = "2024"
+# What the package leaves out.
+exclude = [
+EXCLUDED]
+
+[dependencies]
+"""
+
+
+def manifest(excluded):
+    """The fixture crate's manifest with this `[package] exclude` list."""
+    return MANIFEST.replace("EXCLUDED", "".join(f'    "{entry}",\n' for entry in excluded))
+
+
 class Crate:
     """A fixture crate with its part list, and the tool run on it."""
 
-    def __init__(self, tool, lib, extra=None, modules=None, budget=1000):
+    def __init__(self, tool, lib, extra=None, modules=None, budget=1000, excluded=None, cargo=None, stated=None):
         self.tool = tool
         self.home = tempfile.TemporaryDirectory(prefix="unit-test-parts-selftest.")
         self.src = os.path.join(self.home.name, "crate", "src")
         files = {"lib.rs": lib, "plain.rs": "pub fn plain() {}\n", "one_tests.rs": TESTS, "two_tests.rs": TESTS, **(extra or {})}
+        # A case about the package gives the list its manifest excludes
+        # (`excluded`) or the manifest's whole text (`cargo`).
+        if excluded is not None:
+            cargo = manifest(excluded)
+        if cargo is not None:
+            files["../Cargo.toml"] = cargo
         for name, text in files.items():
-            path = os.path.join(self.src, name)
+            path = os.path.normpath(os.path.join(self.src, name))
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "w", encoding="utf-8") as handle:
                 handle.write(text)
@@ -101,6 +137,9 @@ class Crate:
             "ungated_lines_budget": budget,
             "modules": modules or {"1": ["one_tests"], "2": ["two_tests"]},
         }
+        if cargo is not None:
+            listing["package_manifest"] = "crate/Cargo.toml"
+            listing["packaged_test_files"] = stated or []
         with open(self.list, "w", encoding="utf-8") as handle:
             json.dump(listing, handle)
 
@@ -352,6 +391,448 @@ def main():
             f"exit {code}: {said}",
         )
         fixture.close()
+
+    # The package holds no test module file: only a test build reads one.
+    both = ["/src/one_tests.rs", "/src/two_tests.rs"]
+    held = "and the package holds it"
+    accepted(
+        "the package leaves every test module file out",
+        LIB,
+        says=["package: 2 test module files, 2 left out by `[package] exclude`, 0 held by a stated reason"],
+        excluded=both,
+    )
+    refused(
+        "a test module file the package holds",
+        LIB,
+        f"/src/two_tests.rs is a file of the test module lib.rs:two_tests {held}",
+        excluded=["/src/one_tests.rs"],
+    )
+    refused(
+        "a file declared inside a test module is a test module file",
+        LIB + "\n#[cfg(test)]\nmod outer_tests {\n    mod inner {\n        mod deep;\n    }\n}\n",
+        f"/src/outer_tests/inner/deep.rs is a file of the test module lib.rs:outer_tests {held}",
+        extra={"outer_tests/inner/deep.rs": TESTS},
+        excluded=both,
+    )
+    refused(
+        "a test module file behind a feature is left out like any other",
+        LIB + '\n#[cfg(all(test, feature = "extra"))]\nmod three_tests;\n',
+        f"/src/three_tests.rs is a file of the test module lib.rs:three_tests {held}",
+        excluded=both,
+        **third,
+    )
+    accepted(
+        "a directory the package leaves out covers the test module files under it",
+        LIB + '\n#[cfg(test)]\n#[path = "../tests/support/helper.rs"]\nmod helper;\n',
+        says=["package: 3 test module files, 3 left out by `[package] exclude`"],
+        extra={"../tests/support/helper.rs": "pub fn helper() {}\n"},
+        excluded=["/tests/", *both],
+    )
+    refused(
+        "an excluded file that a build of the package reads",
+        LIB,
+        "names /src/plain.rs, which is no file of a test module: a build of the package would not find it",
+        excluded=["/src/one_tests.rs", "/src/plain.rs", "/src/two_tests.rs"],
+    )
+    refused("an excluded path that does not exist", LIB, "names /src/gone_tests.rs, which does not exist", excluded=["/src/gone_tests.rs", *both])
+    reason = [{"path": "/src/two_tests.rs", "reason": "the fixture's reason"}]
+    accepted(
+        "a stated reason keeps a test module file in the package",
+        LIB,
+        says=["package: 2 test module files, 1 left out by `[package] exclude`, 1 held by a stated reason"],
+        excluded=["/src/one_tests.rs"],
+        stated=reason,
+    )
+    refused(
+        "a stated file without a reason",
+        LIB,
+        "an entry names a `path` and the `reason` the package needs that file",
+        excluded=["/src/one_tests.rs"],
+        stated=[{"path": "/src/two_tests.rs", "reason": " "}],
+    )
+    refused(
+        "a stated file the package also leaves out",
+        LIB,
+        "/src/two_tests.rs is in `packaged_test_files` and in crate/Cargo.toml `[package] exclude`",
+        excluded=both,
+        stated=reason,
+    )
+    refused(
+        "a stated file that is no test module file",
+        LIB,
+        "`packaged_test_files` names /src/plain.rs, which is no file of a test module",
+        excluded=both,
+        stated=[{"path": "/src/plain.rs", "reason": "the fixture's reason"}],
+    )
+    include = 'pub const ROWS: &str = include_str!("one_tests.rs");\n'
+    refused(
+        "an include of a test module file from code outside every test module",
+        LIB + "\n" + include,
+        f"lib.rs:{lines + 2} includes /src/one_tests.rs, a test module file, from code outside every test module",
+        excluded=both,
+    )
+    accepted("an include of a test module file from a test module", LIB, extra={"two_tests.rs": TESTS + include}, excluded=both)
+    refused(
+        "a bin target that loads a test module file of the library",
+        LIB,
+        "bin/tool.rs:2 loads /src/one_tests.rs, a test module file of the library, as a module of a bin target",
+        extra={"bin/tool.rs": '#[path = "../one_tests.rs"]\nmod rows;\n\nfn main() {}\n'},
+        excluded=both,
+    )
+    refused(
+        "an exclude entry that is no whole path",
+        LIB,
+        "holds '/src/*_tests.rs': this tool reads a whole path from the crate root",
+        excluded=["/src/*_tests.rs"],
+    )
+    refused(
+        "an exclude list on one line",
+        LIB,
+        "`[package] exclude` is not a list this tool reads",
+        cargo=MANIFEST.replace("exclude = [\nEXCLUDED]", 'exclude = ["/src/one_tests.rs", "/src/two_tests.rs"]'),
+    )
+
+    # The exclude list names patterns: a name at any depth under a directory
+    # covers a test module file as it stands, so a new one with a usual name
+    # changes no manifest. The tool reads the forms it can answer for as
+    # Cargo does, and stops on any other.
+    names = ["/src/**/*_tests.rs"]
+    accepted(
+        "a name at any depth leaves the test module files out",
+        LIB,
+        says=["package: 2 test module files, 2 left out by `[package] exclude`, 0 held by a stated reason"],
+        excluded=names,
+    )
+    refused(
+        "a test module file that no name and no line covers",
+        LIB + "\n#[cfg(test)]\nmod support;\n",
+        f"/src/support.rs is a file of the test module lib.rs:support {held}",
+        excluded=names,
+        **support,
+    )
+    later = {"extra": {"later_tests.rs": "pub fn later() {}\n"}}
+    leaves_out = "is no file of a test module and crate/Cargo.toml `[package] exclude` leaves it out (`/src/**/*_tests.rs`)"
+    refused(
+        "a source a build reads that a later change names like a test module file",
+        LIB + "\npub mod later_tests;\n",
+        f"/src/later_tests.rs {leaves_out}: a build of the package would not find it. Rename it, or list it in that exclude as `!/src/later_tests.rs`",
+        excluded=names,
+        **later,
+    )
+    accepted(
+        "a source a build reads that is listed after the name that matches it",
+        LIB + "\npub mod later_tests;\n",
+        says=["package: 2 test module files, 2 left out by `[package] exclude`"],
+        excluded=[*names, "!/src/later_tests.rs"],
+        **later,
+    )
+    refused(
+        "a source a build reads that is listed before the name that matches it",
+        LIB + "\npub mod later_tests;\n",
+        f"/src/later_tests.rs {leaves_out}",
+        excluded=["!/src/later_tests.rs", *names],
+        **later,
+    )
+    refused(
+        "a `!` entry for a file that no name before it leaves out",
+        LIB,
+        "names !/src/plain.rs, which no name before it leaves out",
+        excluded=[*names, "!/src/plain.rs"],
+    )
+    refused(
+        "a `!` entry that puts a test module file back with no stated reason",
+        LIB,
+        f"/src/two_tests.rs is a file of the test module lib.rs:two_tests {held}",
+        excluded=[*names, "!/src/two_tests.rs"],
+    )
+    accepted(
+        "a stated reason keeps a test module file that a name matches, listed after it",
+        LIB,
+        says=["package: 2 test module files, 1 left out by `[package] exclude`, 1 held by a stated reason"],
+        excluded=[*names, "!/src/two_tests.rs"],
+        stated=reason,
+    )
+    refused(
+        "a stated file that a name still leaves out",
+        LIB,
+        "/src/two_tests.rs is in `packaged_test_files` and in crate/Cargo.toml `[package] exclude` (`/src/**/*_tests.rs`)",
+        excluded=names,
+        stated=reason,
+    )
+    directories = [*names, "/src/**/tests/"]
+    declares = "pub fn plain() {}\n\n#[cfg(test)]\nmod tests;\n"
+    accepted(
+        "a directory name at any depth covers the files under it",
+        LIB,
+        says=["package: 4 test module files, 4 left out by `[package] exclude`"],
+        extra={"plain.rs": declares, "plain/tests/mod.rs": "mod inner;\n", "plain/tests/inner.rs": TESTS},
+        excluded=directories,
+    )
+    refused(
+        "a directory name covers no file of that name",
+        LIB,
+        f"/src/plain/tests.rs is a file of the test module plain.rs:tests {held}",
+        extra={"plain.rs": declares, "plain/tests.rs": TESTS},
+        excluded=directories,
+    )
+    refused(
+        "a source a build reads in a directory the list leaves out",
+        LIB + "\npub mod area;\n",
+        "/src/area/tests/used.rs is no file of a test module and crate/Cargo.toml `[package] exclude` leaves its directory out (`/src/**/tests/`)",
+        extra={"area.rs": '#[path = "area/tests/used.rs"]\npub mod used;\n', "area/tests/used.rs": "pub fn used() {}\n"},
+        excluded=directories,
+    )
+    refused(
+        "a `!` entry under a directory the list leaves out",
+        LIB + "\npub mod area;\n",
+        "names !/src/area/tests/used.rs under a directory it leaves out (`/src/**/tests/`)",
+        extra={"area.rs": '#[path = "area/tests/used.rs"]\npub mod used;\n', "area/tests/used.rs": "pub fn used() {}\n"},
+        excluded=[*directories, "!/src/area/tests/used.rs"],
+    )
+    refused(
+        "an include, from code outside every test module, of a file the list leaves out",
+        LIB + '\npub const TABLE: &str = include_str!("rows/tests/table.txt");\n',
+        f"lib.rs:{lines + 2} includes /src/rows/tests/table.txt, which crate/Cargo.toml `[package] exclude` leaves out (`/src/**/tests/`)",
+        extra={"rows/tests/table.txt": "rows\n"},
+        excluded=directories,
+    )
+    refused(
+        "a whole path that names a directory without its closing `/`",
+        LIB,
+        "names /src/rows, a directory: write it with a closing `/`",
+        extra={"rows/table.txt": "rows\n"},
+        excluded=[*both, "/src/rows"],
+    )
+    forms = "this tool reads a whole path from the crate root (a file, or a directory with a closing `/`), a name at any depth under a directory"
+    for entry, what in (
+        ("*_tests.rs", "a name that does not start at the crate root"),
+        ("/src/**/rows/*_tests.rs", "a path after `**`"),
+        ("!/src/**/*_tests.rs", "a `!` before a pattern"),
+        ("/src/**/*_tests.r?", "a pattern character this tool does not read"),
+    ):
+        refused(f"an exclude entry in a form this tool does not read: {what}", LIB, f"holds {entry!r}: {forms}", excluded=[entry])
+
+    # What the tool cannot answer for, it does not pass. Cargo drops white
+    # space at the end of an entry: read with it, a name would match no
+    # file here and a source a build reads in the package Cargo makes.
+    review = {"extra": {"later_review.rs": "pub fn later() {}\n"}}
+    for entry, what in (("/src/**/*_review.rs ", "at its end"), (" /src/**/*_review.rs", "at its start")):
+        refused(
+            f"an exclude entry with white space {what}",
+            LIB + "\npub mod later_review;\n",
+            f"holds {entry!r}: an entry begins and ends without white space",
+            excluded=[*both, entry],
+            **review,
+        )
+    # With `include` set, Cargo does not read `exclude` at all.
+    refused(
+        "a manifest that sets `[package] include`",
+        LIB,
+        "sets `[package] include`: Cargo then does not read `exclude`",
+        cargo=manifest(both).replace("# What the package leaves out.\n", 'include = ["/src/"]\n# What the package leaves out.\n'),
+    )
+    # An include is read wherever it stands and however it is laid out, and
+    # one whose path is not written out stops check where a build reads it.
+    refused(
+        "an include laid out over several lines, with the comma that closes its path",
+        LIB + '\npub const ROWS: &str = include_str!(\n    "one_tests.rs",\n);\n',
+        f"lib.rs:{lines + 2} includes /src/one_tests.rs, a test module file, from code outside every test module",
+        excluded=both,
+    )
+    refused(
+        "an include in an attribute",
+        LIB + '\n#[doc = include_str!("one_tests.rs")]\npub fn documented() {}\n',
+        f"lib.rs:{lines + 2} includes /src/one_tests.rs, a test module file, from code outside every test module",
+        excluded=both,
+    )
+    built = 'pub const ROWS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/one_tests.rs"));\n'
+    refused(
+        "an include whose path is not one string written out, in code a build reads",
+        LIB + "\n" + built,
+        f"lib.rs:{lines + 2} includes a path that is not one string written out, from code outside every test module",
+        excluded=both,
+    )
+    accepted("an include whose path is not one string written out, in a test module", LIB, extra={"two_tests.rs": TESTS + built}, excluded=both)
+
+    # A bare `NAME::` names the module NAME of the scope it stands in. A file
+    # that declares its own `tests` and calls `tests::probe()` does not name
+    # the `tests` of the module above it, so it does not hold that one in
+    # every part.
+    area = LIB + "\npub mod area;\n"
+    gated_area = f"pub mod inner;\n\n#[cfg(test)]\n{GATE}\nmod tests;\n"
+    with_area = {"1": ["one_tests"], "2": ["area::tests", "two_tests"]}
+    probe = "    pub fn probe() {}\n\n    #[test]\n    fn runs() {}\n"
+    own = f"#[cfg(test)]\npub fn peek() {{\n    tests::probe();\n}}\n\n#[cfg(test)]\nmod tests {{\n{probe}}}\n"
+    accepted(
+        "a bare name in a file that declares its own module of that name does not name the one above",
+        area,
+        says=["part 2: 2 modules, 6 lines, 2 tests"],
+        extra={"area.rs": gated_area, "area/tests.rs": TESTS, "area/inner.rs": own},
+        modules=with_area,
+    )
+    wrapped = "mod wrap {\n" + "".join(f"    {line}\n" if line else "\n" for line in own.rstrip("\n").split("\n")) + "}\n"
+    accepted(
+        "a bare name in an inline module that declares its own module of that name does not name the one above",
+        area,
+        says=["part 2: 2 modules, 6 lines, 2 tests"],
+        extra={"area.rs": gated_area, "area/tests.rs": TESTS, "area/inner.rs": wrapped},
+        modules=with_area,
+    )
+    refused(
+        "a bare name in the file that declares the module names it",
+        area,
+        "area.rs:tests (part 2) is named at area.rs:9, outside every test module: it must stay ungated",
+        extra={"area.rs": gated_area + "\n#[cfg(test)]\npub fn peek() {\n    tests::probe();\n}\n", "area/tests.rs": "pub fn probe() {}\n\n" + TESTS, "area/inner.rs": "pub fn inner() {}\n"},
+        modules=with_area,
+    )
+    refused(
+        "a bare name in an inline module that declares no module of that name names the one above",
+        area,
+        "area.rs:tests (part 2) is named at area/inner.rs:4, outside every test module: it must stay ungated",
+        extra={
+            "area.rs": gated_area,
+            "area/tests.rs": TESTS,
+            "area/inner.rs": f"mod wrap {{\n    #[cfg(test)]\n    pub fn peek() {{\n        tests::probe();\n    }}\n}}\n\n#[cfg(test)]\nmod tests {{\n{probe}}}\n",
+        },
+        modules=with_area,
+    )
+    # A name inside the braces of a `use`, or on a later line of one, is no
+    # bare name: it continues the path before it, so it names the module
+    # that path leads to, whatever the file declares itself. Read as the
+    # file's own, a part build without that module would not compile.
+    calls_outer = f"#[cfg(test)]\npub fn peek() {{\n    outer_probe();\n}}\n\n#[cfg(test)]\nmod tests {{\n{probe}}}\n"
+    for form, use, line in (
+        ("on one line", "use super::{tests::probe as outer_probe};", 2),
+        ("over several lines", "use super::{\n    tests::probe as outer_probe,\n};", 3),
+        ("from the crate root", "use crate::area::{tests::probe as outer_probe};", 2),
+        ("without braces, on the line after the path begins", "use super::\n    tests::probe as outer_probe;", 3),
+    ):
+        refused(
+            f"a name that continues the path of a use, {form}, names the module the path leads to",
+            area,
+            f"area.rs:tests (part 2) is named at area/inner.rs:{line}, outside every test module: it must stay ungated",
+            extra={"area.rs": gated_area, "area/tests.rs": "pub fn probe() {}\n\n" + TESTS, "area/inner.rs": f"#[cfg(test)]\n{use}\n\n{calls_outer}"},
+            modules=with_area,
+        )
+    accepted(
+        "a use that begins with the bare name, in a file that declares its own module of that name, names that one",
+        area,
+        says=["part 2: 2 modules, 6 lines, 2 tests"],
+        extra={
+            "area.rs": gated_area,
+            "area/tests.rs": TESTS,
+            "area/inner.rs": f"#[cfg(test)]\nuse tests::probe as own_probe;\n\n#[cfg(test)]\npub fn peek() {{\n    own_probe();\n}}\n\n#[cfg(test)]\nmod tests {{\n{probe}}}\n",
+        },
+        modules=with_area,
+    )
+
+    # apply: the missing lines in order, after what the tool does not judge;
+    # a file a build of the package reads leaves the list.
+    fixture = Crate(tool, LIB + "\n#[cfg(test)]\nmod three_tests;\n", excluded=["/tests/", "/src/plain.rs", "/src/two_tests.rs"], **third)
+    applied, said = fixture.run("apply")
+    rewritten = fixture.text("../Cargo.toml") == manifest(["/tests/", "/src/one_tests.rs", "/src/three_tests.rs", "/src/two_tests.rs"])
+    rechecked, check_said = fixture.run("check")
+    planned, plan_said = fixture.run("plan")
+    hold(
+        "apply writes the package's exclude list, check accepts it and apply rests",
+        applied == 0 and "package exclude rewritten" in said and rewritten and rechecked == 0 and "unit-test-parts: ok" in check_said
+        and planned == 0 and "package exclude unchanged" in plan_said,
+        f"apply, exit {applied}: {said}\n{fixture.text('../Cargo.toml')}\ncheck, exit {rechecked}: {check_said}\nplan, exit {planned}: {plan_said}",
+    )
+    # A rewritten manifest is a changed input of the Bazel module lock, which
+    # records every workspace manifest by its digest: apply says so, and says
+    # nothing of it while the manifest rests.
+    hold(
+        "apply says that a rewritten manifest needs the module lock refreshed, and nothing of it at rest",
+        "make buildbuddy-lock-update" in said and "MODULE.bazel.lock" in said and "MODULE.bazel.lock" not in plan_said,
+        f"apply, exit {applied}: {said}\nplan, exit {planned}: {plan_said}",
+    )
+    fixture.close()
+
+    # apply with names in the list: the names stay as written, a line a name
+    # covers leaves, a test module file nothing covers gets its line, a
+    # listed source a build reads stays listed after the names, and a `!`
+    # entry for a test module file with no stated reason leaves.
+    fixture = Crate(
+        tool,
+        LIB + "\npub mod later_tests;\n\n#[cfg(test)]\nmod support;\n",
+        extra={"later_tests.rs": "pub fn later() {}\n", "support.rs": "pub fn helper() {}\n"},
+        excluded=["/tests/", "!/src/later_tests.rs", "/src/**/*_tests.rs", "/src/one_tests.rs", "/src/plain.rs", "!/src/two_tests.rs"],
+    )
+    applied, said = fixture.run("apply")
+    rewritten = fixture.text("../Cargo.toml") == manifest(["/tests/", "/src/**/*_tests.rs", "/src/support.rs", "!/src/later_tests.rs"])
+    rechecked, check_said = fixture.run("check")
+    planned, plan_said = fixture.run("plan")
+    hold(
+        "apply keeps the names, drops the lines they cover and lists what they do not, check accepts it and apply rests",
+        applied == 0 and "package exclude rewritten" in said and rewritten and rechecked == 0 and "unit-test-parts: ok" in check_said
+        and planned == 0 and "package exclude unchanged" in plan_said,
+        f"apply, exit {applied}: {said}\n{fixture.text('../Cargo.toml')}\ncheck, exit {rechecked}: {check_said}\nplan, exit {planned}: {plan_said}",
+    )
+    fixture.close()
+
+    # apply writes the `!` entry of a stated test module file that a name matches.
+    fixture = Crate(tool, LIB, excluded=names, stated=reason)
+    applied, said = fixture.run("apply")
+    rewritten = fixture.text("../Cargo.toml") == manifest([*names, "!/src/two_tests.rs"])
+    rechecked, check_said = fixture.run("check")
+    hold(
+        "apply lists a stated test module file after the name that matches it",
+        applied == 0 and rewritten and rechecked == 0 and "1 left out by `[package] exclude`, 1 held by a stated reason" in check_said,
+        f"apply, exit {applied}: {said}\n{fixture.text('../Cargo.toml')}\ncheck, exit {rechecked}: {check_said}",
+    )
+    fixture.close()
+
+    # A module that both parts name stays in every part: to gate it, apply
+    # would have to pull the modules of both parts into one. A module that
+    # one part names joins that part.
+    shared = LIB + "\n#[cfg(test)]\nmod shared_tests;\n"
+    helper = "pub fn helper() {}\n\n#[test]\nfn runs() {}\n"
+    calls = "use super::shared_tests::helper;\n\n#[test]\nfn runs() {\n    helper();\n}\n"
+    fixture = Crate(tool, shared, extra={"shared_tests.rs": helper, "one_tests.rs": calls, "two_tests.rs": calls})
+    before = fixture.modules()
+    planned, plan_said = fixture.run("plan")
+    applied, said = fixture.run("apply")
+    rechecked, check_said = fixture.run("check")
+    hold(
+        "apply leaves a module that both parts name in every part and moves no module",
+        planned == 0 and "apply would rewrite 0 gate line(s); list unchanged" in plan_said and applied == 0 and fixture.text("lib.rs") == shared
+        and fixture.modules() == before and rechecked == 0 and "every part: 1 modules, 5 lines, 1 tests" in check_said,
+        f"plan, exit {planned}: {plan_said}\napply, exit {applied}: {said}\n{fixture.text('lib.rs')}\ncheck, exit {rechecked}: {check_said}",
+    )
+    fixture.close()
+    fixture = Crate(tool, shared, extra={"shared_tests.rs": helper, "one_tests.rs": calls})
+    applied, said = fixture.run("apply")
+    rechecked, check_said = fixture.run("check")
+    hold(
+        "apply gates a module that one part names to that part",
+        applied == 0 and fixture.modules() == {"1": ["one_tests", "shared_tests"], "2": ["two_tests"]} and rechecked == 0
+        and "part 1: 2 modules" in check_said,
+        f"apply, exit {applied}: {said}\n{fixture.text('lib.rs')}\ncheck, exit {rechecked}: {check_said}",
+    )
+    fixture.close()
+
+    # apply rests after one run. Where it has to move a module (a module of
+    # part 2 names a gated module of part 1), a module it would have left in
+    # every part because both parts named it is looked at again: after the
+    # move one part names it, so it joins that part in the same run.
+    both_call = "use super::given_tests::given;\nuse super::shared_tests::helper;\n\n#[test]\nfn runs() {\n    helper();\n    given();\n}\n"
+    fixture = Crate(
+        tool,
+        shared + "\n#[cfg(test)]\n" + GATE.replace("unit-part-2", "unit-part-1") + "\nmod given_tests;\n",
+        extra={"shared_tests.rs": helper, "given_tests.rs": "pub fn given() {}\n\n#[test]\nfn runs() {}\n", "one_tests.rs": both_call, "two_tests.rs": both_call},
+        modules={"1": ["given_tests", "one_tests"], "2": ["two_tests"]},
+    )
+    applied, said = fixture.run("apply")
+    planned, plan_said = fixture.run("plan")
+    rechecked, check_said = fixture.run("check")
+    hold(
+        "apply rests after one run where it moves a module that named a module of every part",
+        applied == 0 and fixture.modules() == {"1": ["given_tests", "one_tests", "shared_tests", "two_tests"], "2": []}
+        and planned == 0 and "apply would rewrite 0 gate line(s); list unchanged" in plan_said and rechecked == 0,
+        f"apply, exit {applied}: {said}\n{fixture.modules()}\nplan, exit {planned}: {plan_said}\ncheck, exit {rechecked}: {check_said}",
+    )
+    fixture.close()
 
     for failure in failures:
         sys.stderr.write(f"unit-test-parts-selftest: {failure}\n")

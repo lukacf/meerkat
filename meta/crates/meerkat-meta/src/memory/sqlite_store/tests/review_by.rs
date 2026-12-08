@@ -144,11 +144,17 @@ async fn listed(
         .collect())
 }
 
+/// The names of a realm file's tables and indexes, and the rows of its
+/// schema ledger as `(domain, version)`.
+type CatalogAndLedger = (Vec<String>, Vec<(String, i64)>);
+
+/// A row of the side table as it is stored:
+/// `(record_id, revision_id, review_by_ms)`.
+type SideRow = (String, String, i64);
+
 /// The names of the tables and indexes of the realm file that are not
 /// SQLite's own, and the rows of its schema ledger.
-fn catalog_and_ledger(
-    store: &SqliteAgentMemoryStore,
-) -> Result<(Vec<String>, Vec<(String, i64)>), Box<dyn Error>> {
+fn catalog_and_ledger(store: &SqliteAgentMemoryStore) -> Result<CatalogAndLedger, Box<dyn Error>> {
     Ok(store.with_realm_conn(REALM, |conn| {
         let mut names: Vec<String> = Vec::new();
         {
@@ -181,7 +187,7 @@ fn catalog_and_ledger(
 
 /// The rows of the side table as `(record_id, revision_id, review_by_ms)`,
 /// read as they are stored. Only for a file that holds the table.
-fn side_rows(store: &SqliteAgentMemoryStore) -> Result<Vec<(String, String, i64)>, Box<dyn Error>> {
+fn side_rows(store: &SqliteAgentMemoryStore) -> Result<Vec<SideRow>, Box<dyn Error>> {
     Ok(store.with_realm_conn(REALM, |conn| {
         let mut stmt = conn
             .prepare(

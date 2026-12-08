@@ -1325,16 +1325,20 @@ pub(crate) enum GatingRequestStanding {
 
 /// What the gating audit shows of who approved a request, against the
 /// approver the request named when it was raised. The owner refuses a
-/// decision made as another approver than the one a request names, so its
-/// audit should show none. A component that applies an approval it did not
+/// decision made as another approver than the one a request names and
+/// records who made each decision, so its audit should show nothing but
+/// [`Self::AsRequested`]. A component that applies an approval it did not
 /// hear, from the audit alone, checks this first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GatingRecordedApproval {
-    /// The request named no approver, or the approval was made as the
-    /// approver it named.
+    /// The row of the approval names who made it, and the request named
+    /// that approver or none.
     AsRequested,
     /// The approval was made as another id than the request named.
     NotAsRequested,
+    /// The row of the approval names no approver: who made it is not told,
+    /// whether the request named an approver or not.
+    ApproverNotOnRecord,
     /// The row of the request's creation has left the bounded audit: which
     /// approver the request named is not told.
     RequestNotOnRecord,

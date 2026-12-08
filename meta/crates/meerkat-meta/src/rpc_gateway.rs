@@ -25157,25 +25157,59 @@ impl crate::MemoryGatingBridge for GatewayMemoryGatingBridge {
     }
 }
 
-/// What a gateway does for its steward once its runtime stands: from here
-/// on the steward hears of the end of each gate
-/// ([`crate::PromotionGateResolver`]), and the promotions whose gate ended
-/// before it listened are settled ([`settle_promotions_whose_gate_ended`]).
-/// A candidate launch settles nothing: it acts on no store of the launch it
-/// stands beside. Returns the number of promotions settled.
+/// What a gateway does for its steward once its runtime stands. In a launch
+/// that speaks for its composition the steward hears of the end of each
+/// gate from here on ([`crate::PromotionGateResolver`]), and the promotions
+/// whose gate ended before it listened are settled
+/// ([`settle_promotions_whose_gate_ended`]).
+///
+/// A candidate launch does neither. It stands beside the launch that speaks
+/// for the composition, over that launch's stores or a copy of them, and
+/// settles no promotion: its steward is told of the end of no gate (a gate
+/// whose deadline passes while the candidate runs still ends in the
+/// candidate's gating owner), its start settles nothing, no dream runs in
+/// it, so the store's own expiry of an old promotion is not applied either,
+/// and it refuses the review of a note that waits. It logs what it leaves
+/// ([`promotions_a_candidate_leaves`]); the next start of the launch that
+/// speaks for the composition settles it.
+///
+/// Returns the number of promotions settled.
 async fn serve_steward_promotion_gates(
     runtime: &Arc<UnifiedRuntime>,
     steward: &Arc<crate::memory::StewardEngine>,
 ) -> usize {
+    if !runtime.speaks_for_composition() {
+        match promotions_a_candidate_leaves(runtime, steward).await {
+            Some(PromotionsLeftWaiting {
+                waiting,
+                settled_at_the_next_start: Some(settled_at_the_next_start),
+            }) => tracing::info!(
+                waiting,
+                settled_at_the_next_start,
+                "agent memory steward: this candidate launch settles no promotion and hears of \
+                 the end of no gate; the next start of the launch that speaks for the \
+                 composition settles the promotions whose gate has ended"
+            ),
+            Some(PromotionsLeftWaiting {
+                waiting,
+                settled_at_the_next_start: None,
+            }) => tracing::info!(
+                waiting,
+                "agent memory steward: this candidate launch settles no promotion and hears of \
+                 the end of no gate; it keeps its gating state in memory only and cannot tell \
+                 which of the promotions that wait the next start of the launch that speaks \
+                 for the composition settles"
+            ),
+            None => {}
+        }
+        return 0;
+    }
     runtime
         .register_gating_resolution_observer(Arc::new(crate::PromotionGateResolver::new(
             Arc::clone(steward),
             tokio::runtime::Handle::current(),
         )))
         .await;
-    if !runtime.speaks_for_composition() {
-        return 0;
-    }
     let settled = settle_promotions_whose_gate_ended(runtime, steward).await;
     if settled > 0 {
         tracing::info!(
@@ -25187,10 +25221,158 @@ async fn serve_steward_promotion_gates(
     settled
 }
 
+/// What a candidate launch leaves of its steward's promotions to the launch
+/// that speaks for its composition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PromotionsLeftWaiting {
+    /// The promotions that wait.
+    waiting: usize,
+    /// How many of them the next start of the launch that speaks for the
+    /// composition settles as things stand: the ones whose gate ended, or
+    /// is not known to the gating owner, with no steward to hear of it
+    /// ([`gate_ends_no_steward_heard`]). `None` where this process cannot
+    /// tell: it keeps its gating state in memory only, so its owner read
+    /// none of their gates.
+    settled_at_the_next_start: Option<usize>,
+}
+
+/// Count what a candidate launch leaves of `steward`'s promotions
+/// ([`PromotionsLeftWaiting`]). A read: nothing is settled, re-keyed or
+/// written, and no deadline is applied. `None` where the promotions that
+/// wait could not be read, which is logged.
+async fn promotions_a_candidate_leaves(
+    runtime: &UnifiedRuntime,
+    steward: &crate::memory::StewardEngine,
+) -> Option<PromotionsLeftWaiting> {
+    let waiting = match steward.waiting_promotions().await {
+        Ok(waiting) => waiting,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "agent memory steward: the promotions that wait could not be read; this \
+                 candidate launch settles none of them"
+            );
+            return None;
+        }
+    };
+    if runtime.gating_retention().await != crate::runtime::RecordRetention::Durable {
+        return Some(PromotionsLeftWaiting {
+            waiting: waiting.len(),
+            settled_at_the_next_start: None,
+        });
+    }
+    let mut settled_at_the_next_start = 0;
+    for promotion in &waiting {
+        // A promotion whose last unheard end names a successor is re-keyed
+        // to a gate that is still held, and keeps waiting.
+        if gate_ends_no_steward_heard(runtime, promotion)
+            .await
+            .last()
+            .is_some_and(|last| last.next_pending_id.is_none())
+        {
+            settled_at_the_next_start += 1;
+        }
+    }
+    Some(PromotionsLeftWaiting {
+        waiting: waiting.len(),
+        settled_at_the_next_start: Some(settled_at_the_next_start),
+    })
+}
+
 /// The longest chain of escalations a start follows for one promotion. Each
 /// hop is one decision to escalate; a longer chain is followed further at
 /// the next start.
 const PROMOTION_GATE_HOPS_FOLLOWED: usize = 64;
+
+/// The ends of the gate of the waiting promotion `promotion` that no
+/// steward heard, in the order a start replays them: the end of the gate
+/// the promotion waits on and, where that end is an escalation, the end of
+/// each successor in turn, up to the first gate that is still held. Read
+/// from the gating owner's standing on each gate
+/// ([`UnifiedRuntime::gating_request_standing`]); nothing is written and no
+/// deadline is applied.
+///
+/// A gate the owner neither holds nor kept an end of ends the chain with
+/// the end of a gate nobody can decide
+/// ([`crate::memory::steward::GATE_NOT_KNOWN_CAUSE`]). An approval the
+/// audit does not show as made by the approver the gate named, or by none
+/// it names, ends the chain before it and is logged: it is not replayed.
+/// Empty for a promotion whose gate is held, and for one under a pre-epoch
+/// sequential pending id, which is left as it is as a notice under one is.
+async fn gate_ends_no_steward_heard(
+    runtime: &UnifiedRuntime,
+    promotion: &crate::memory::capabilities::PendingPromotion,
+) -> Vec<crate::runtime::GatingResolutionNotice> {
+    use crate::runtime::{GatingRecordedApproval, GatingRequestStanding, GatingResolutionNotice};
+
+    let mut ends = Vec::new();
+    let mut pending_id = promotion.pending_id.clone();
+    if crate::runtime::is_legacy_sequential_pending_id(&pending_id) {
+        return ends;
+    }
+    for _ in 0..PROMOTION_GATE_HOPS_FOLLOWED {
+        let notice = match runtime.gating_request_standing(&pending_id).await {
+            GatingRequestStanding::Held => break,
+            GatingRequestStanding::Ended {
+                notice,
+                approval: None | Some(GatingRecordedApproval::AsRequested),
+            } => notice,
+            GatingRequestStanding::Ended {
+                approval: Some(GatingRecordedApproval::NotAsRequested),
+                ..
+            } => {
+                tracing::error!(
+                    pending_id = %pending_id,
+                    record_id = %promotion.record_id,
+                    "agent memory steward: the gating audit shows this promotion's gate \
+                     approved as another approver than the gate named; the approval is not \
+                     applied, and the promotion is left pending for its own expiry"
+                );
+                break;
+            }
+            GatingRequestStanding::Ended {
+                approval: Some(GatingRecordedApproval::ApproverNotOnRecord),
+                ..
+            } => {
+                tracing::error!(
+                    pending_id = %pending_id,
+                    record_id = %promotion.record_id,
+                    "agent memory steward: the gating audit shows this promotion's gate \
+                     approved and does not tell by whom; the approval is not applied, and the \
+                     promotion is left pending for its own expiry"
+                );
+                break;
+            }
+            GatingRequestStanding::Ended {
+                approval: Some(GatingRecordedApproval::RequestNotOnRecord),
+                ..
+            } => {
+                tracing::warn!(
+                    pending_id = %pending_id,
+                    record_id = %promotion.record_id,
+                    "agent memory steward: this promotion's gate was approved, and the gating \
+                     audit no longer tells which approver the gate named; the approval is not \
+                     applied, and the promotion is left pending for its own expiry"
+                );
+                break;
+            }
+            GatingRequestStanding::NotKnown => GatingResolutionNotice {
+                pending_id: pending_id.clone(),
+                action_id: String::new(),
+                approved: false,
+                next_pending_id: None,
+                cause: crate::memory::steward::GATE_NOT_KNOWN_CAUSE.to_string(),
+            },
+        };
+        let successor = notice.next_pending_id.clone();
+        ends.push(notice);
+        match successor {
+            Some(successor) => pending_id = successor,
+            None => break,
+        }
+    }
+    ends
+}
 
 /// Settle the promotions of `steward`'s realm whose gate ended while no
 /// steward listened.
@@ -25201,7 +25383,8 @@ const PROMOTION_GATE_HOPS_FOLLOWED: usize = 64;
 /// state is restored) is told to nobody, and its promotion would wait on a
 /// gate nobody can decide, until the store's own expiry. So once the
 /// steward listens, each promotion that waits on a gate the owner no longer
-/// holds is settled by the end the owner's audit kept, through
+/// holds is settled by the end the owner's audit kept
+/// ([`gate_ends_no_steward_heard`]), through
 /// [`crate::memory::StewardEngine::resolve_gating_notice`], exactly as the
 /// notice of that end would have settled it:
 ///
@@ -25218,12 +25401,15 @@ const PROMOTION_GATE_HOPS_FOLLOWED: usize = 64;
 ///   its settlement: the staged batch is committed now, or the promotion is
 ///   expired where the live function expires an approved one (the steward's
 ///   write limit excludes the target scope now, or the batch no longer
-///   commits). It is applied only where the audit shows it was made as the
-///   approver the gate named, or of a gate that named none
-///   ([`crate::runtime::GatingRecordedApproval`]): an approval the audit
-///   shows as another approver's, or of a gate whose creation row the audit
-///   no longer holds, commits nothing and is logged, and the promotion
-///   waits for the store's own expiry.
+///   commits). It is applied only where the audit shows who made it, and
+///   that it was made as the approver the gate named, or of a gate that
+///   named none ([`crate::runtime::GatingRecordedApproval`]): an approval
+///   the audit shows as another approver's, one whose row names no
+///   approver, and one of a gate whose creation row the audit no longer
+///   holds commit nothing and are logged, and the promotion waits for the
+///   store's own expiry. A gate ends once: an approval the audit holds
+///   after another end of the same gate is not its end, and the promotion
+///   is settled by the first.
 ///
 /// An approval is applied at most once. The launch's store writes an
 /// approval as one unit ([`crate::StewardStore::commit_gated_promotion`]):
@@ -25254,8 +25440,6 @@ async fn settle_promotions_whose_gate_ended(
     runtime: &UnifiedRuntime,
     steward: &crate::memory::StewardEngine,
 ) -> usize {
-    use crate::runtime::{GatingRecordedApproval, GatingRequestStanding, GatingResolutionNotice};
-
     let waiting = match steward.waiting_promotions().await {
         Ok(waiting) => waiting,
         Err(error) => {
@@ -25281,65 +25465,15 @@ async fn settle_promotions_whose_gate_ended(
     }
     let mut replayed = false;
     for promotion in &waiting {
-        let mut pending_id = promotion.pending_id.clone();
-        if crate::runtime::is_legacy_sequential_pending_id(&pending_id) {
-            continue;
-        }
-        for _ in 0..PROMOTION_GATE_HOPS_FOLLOWED {
-            let notice = match runtime.gating_request_standing(&pending_id).await {
-                GatingRequestStanding::Held => break,
-                GatingRequestStanding::Ended {
-                    notice,
-                    approval: None | Some(GatingRecordedApproval::AsRequested),
-                } => notice,
-                GatingRequestStanding::Ended {
-                    approval: Some(GatingRecordedApproval::NotAsRequested),
-                    ..
-                } => {
-                    tracing::error!(
-                        pending_id = %pending_id,
-                        record_id = %promotion.record_id,
-                        "agent memory steward: the gating audit shows this promotion's gate \
-                         approved as another approver than the gate named; the approval is \
-                         not applied, and the promotion is left pending for its own expiry"
-                    );
-                    break;
-                }
-                GatingRequestStanding::Ended {
-                    approval: Some(GatingRecordedApproval::RequestNotOnRecord),
-                    ..
-                } => {
-                    tracing::warn!(
-                        pending_id = %pending_id,
-                        record_id = %promotion.record_id,
-                        "agent memory steward: this promotion's gate was approved, and the \
-                         gating audit no longer tells which approver the gate named; the \
-                         approval is not applied, and the promotion is left pending for its \
-                         own expiry"
-                    );
-                    break;
-                }
-                GatingRequestStanding::NotKnown => GatingResolutionNotice {
-                    pending_id: pending_id.clone(),
-                    action_id: String::new(),
-                    approved: false,
-                    next_pending_id: None,
-                    cause: crate::memory::steward::GATE_NOT_KNOWN_CAUSE.to_string(),
-                },
-            };
-            let successor = notice.next_pending_id.clone();
+        for notice in gate_ends_no_steward_heard(runtime, promotion).await {
             tracing::info!(
-                pending_id = %pending_id,
+                pending_id = %notice.pending_id,
                 record_id = %promotion.record_id,
                 cause = %notice.cause,
                 "agent memory steward: replaying the end of a gate no steward heard"
             );
             steward.resolve_gating_notice(notice).await;
             replayed = true;
-            match successor {
-                Some(successor) => pending_id = successor,
-                None => break,
-            }
         }
     }
     if !replayed {
@@ -34770,6 +34904,63 @@ mod steward_promotion_gate_tests {
         );
         assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
         let _ = launch.shut_down().await;
+    }
+
+    /// A candidate launch counts what it leaves: the promotions that wait,
+    /// and how many of them the next start of the launch that speaks for
+    /// the mob settles. A promotion whose approval nobody applied is one of
+    /// those, a promotion whose gate is open is none, and a candidate that
+    /// could not read its stored gating state cannot tell. Counting settles
+    /// nothing and changes no row of the steward's store.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_candidate_launch_counts_the_promotions_it_leaves_and_settles_none() {
+        let (state, note, pending_id) = ended_after_an_approval(OTHER).await;
+        let rows_before = state.memory_rows();
+        let candidate = Launch::start(state, json!({}), Steward::ListeningInACandidate).await;
+        assert_eq!(
+            promotions_a_candidate_leaves(&candidate.runtime, &candidate.steward).await,
+            Some(PromotionsLeftWaiting {
+                waiting: 1,
+                settled_at_the_next_start: Some(1),
+            }),
+            "an approval nobody applied"
+        );
+        candidate.nothing_applied(&pending_id, &note).await;
+        assert_eq!(
+            candidate.memory_rows(),
+            rows_before,
+            "counting changes no row of the steward's store"
+        );
+        let _ = candidate.shut_down().await;
+
+        let launch = Launch::with_gate(json!({ "approval_timeout_ms": HALF_AN_HOUR_MS })).await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        let state = launch.shut_down().await;
+        let candidate = Launch::start(state, json!({}), Steward::ListeningInACandidate).await;
+        assert_eq!(
+            promotions_a_candidate_leaves(&candidate.runtime, &candidate.steward).await,
+            Some(PromotionsLeftWaiting {
+                waiting: 1,
+                settled_at_the_next_start: Some(0),
+            }),
+            "a gate that is open"
+        );
+        candidate.nothing_applied(&pending_id, &note).await;
+        let state = candidate.shut_down().await;
+
+        state.store_gating_document(Some("no gating state")).await;
+        let candidate = Launch::start(state, json!({}), Steward::ListeningInACandidate).await;
+        assert_eq!(
+            promotions_a_candidate_leaves(&candidate.runtime, &candidate.steward).await,
+            Some(PromotionsLeftWaiting {
+                waiting: 1,
+                settled_at_the_next_start: None,
+            }),
+            "a candidate that could not read its stored gating state"
+        );
+        candidate.nothing_applied(&pending_id, &note).await;
+        let _ = candidate.shut_down().await;
     }
 
     /// A gateway that ended between an approval and its settlement: a

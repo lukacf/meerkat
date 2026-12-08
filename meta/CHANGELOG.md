@@ -59,10 +59,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   knows (one dropped at its bound of 512 pending requests) expires it. An
   approval that was recorded and never applied (the process ended between
   the decision and the commit) is applied, once, where the gating audit
-  shows it was made as the approver the gate named. Each promotion is
-  settled once. A candidate launch settles nothing, and neither does a
-  gateway that could not read its stored gating state: the gates that
-  state holds may still be alive.
+  shows who made it and that it was made as the approver the gate named,
+  or of a gate that named none; an approval the audit holds after another
+  end of the same gate is not applied. Each promotion is settled once. A
+  gateway that could not read its stored gating state settles nothing: the
+  gates that state holds may still be alive.
+- A candidate launch settles no promotion. Its steward was told of the end
+  of a gate as any launch's is, so a gate whose deadline passed while a
+  candidate ran expired the promotion in the store of the launch the
+  candidate stood beside, and discarded its staged batch, the next time
+  the candidate's pending approvals or gating audit were read. A
+  candidate's steward is now told of the end of no gate, and its start
+  settles nothing. The candidate logs how many promotions wait and how
+  many of them the next start of the launch that speaks for the
+  composition settles, and that start settles them.
 - An approved promotion is written as one unit: the staged batch, the
   resolution of the proposal it was made from and the promotion's
   settlement land together or not at all. They were three writes, and a

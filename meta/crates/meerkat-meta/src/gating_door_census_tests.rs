@@ -111,7 +111,8 @@ const DOORS: &[Door] = &[
     },
     // The gateway's start reads how the owner stands on the gates its
     // steward's promotions wait on, and settles the promotions whose gate
-    // ended unheard: nothing of a gate leaves it.
+    // ended unheard (a candidate launch counts them and settles none):
+    // nothing of a gate leaves it.
     Door {
         file: "rpc_gateway.rs",
         reads: &[("gating_request_standing", 1)],

@@ -1034,21 +1034,23 @@ impl MetaRuntimeHandle {
     }
 
     /// How this owner stands on the request `pending_id`: pending, ended
-    /// (with the notice its end delivered, rebuilt from the newest audit row
-    /// of an end of that request), or not known. For an approval the
-    /// standing also says what the audit shows of who made it, against the
-    /// approver the row of the request's creation names. A plain read: it
-    /// applies no deadline and delivers no notice, so a request past its
-    /// deadline that no call has ended yet reads as held, and its end is
-    /// told to the observers registered when a later call applies it.
+    /// (with the notice its end delivered, rebuilt from the audit row of
+    /// that end), or not known. A request ends once: its end is the first
+    /// row of an end the audit holds for it, and a later row that tells
+    /// another end of it changes nothing. For an approval the standing
+    /// also says what the audit shows of who made it, against the approver
+    /// the row of the request's creation names. A plain read: it applies no
+    /// deadline and delivers no notice, so a request past its deadline that
+    /// no call has ended yet reads as held, and its end is told to the
+    /// observers registered when a later call applies it.
     pub(crate) fn gating_request_standing(&self, pending_id: &str) -> GatingRequestStanding {
         if self.gating_pending.contains_key(pending_id) {
             return GatingRequestStanding::Held;
         }
+        // The rows of the request, in the order they were recorded.
         let rows_of_the_request = || {
             self.gating_audit
                 .iter()
-                .rev()
                 .filter(|entry| entry.pending_id.as_deref() == Some(pending_id))
         };
         let end = rows_of_the_request().find_map(|entry| {
@@ -1076,11 +1078,14 @@ impl MetaRuntimeHandle {
                 .detail
                 .get("requested_approver")
                 .and_then(Value::as_str);
-            let approved_as = end.detail.get("approver_id").and_then(Value::as_str);
-            if named.is_none_or(|named| approved_as == Some(named)) {
-                GatingRecordedApproval::AsRequested
-            } else {
-                GatingRecordedApproval::NotAsRequested
+            // The owner records who made each decision: a row that does not
+            // say is not read as anybody's approval.
+            match end.detail.get("approver_id").and_then(Value::as_str) {
+                None => GatingRecordedApproval::ApproverNotOnRecord,
+                Some(approved_as) if named.is_none_or(|named| named == approved_as) => {
+                    GatingRecordedApproval::AsRequested
+                }
+                Some(_) => GatingRecordedApproval::NotAsRequested,
             }
         });
         GatingRequestStanding::Ended {
@@ -2198,6 +2203,33 @@ mod gating_identity_tests {
         assert_eq!(
             approval_on_record(&owner),
             Some(GatingRecordedApproval::NotAsRequested)
+        );
+        // A row of an approval that does not say who made it is nobody's
+        // approval, whether the request named an approver or none.
+        let decided = owner
+            .gating_audit
+            .iter()
+            .position(|entry| {
+                entry.event_type == "approval_decided"
+                    && entry.pending_id.as_deref() == Some(approved.as_str())
+            })
+            .expect("the audit holds the row of the approval");
+        let approver = owner.gating_audit[decided]
+            .detail
+            .as_object_mut()
+            .expect("the row of an approval carries its detail")
+            .remove("approver_id");
+        assert_eq!(approver, Some(serde_json::json!("operator")));
+        assert_eq!(
+            approval_on_record(&owner),
+            Some(GatingRecordedApproval::ApproverNotOnRecord),
+            "of a request that named an approver"
+        );
+        owner.gating_audit[created].detail["requested_approver"] = Value::Null;
+        assert_eq!(
+            approval_on_record(&owner),
+            Some(GatingRecordedApproval::ApproverNotOnRecord),
+            "of a request that named none"
         );
         owner.gating_audit.remove(created);
         assert_eq!(

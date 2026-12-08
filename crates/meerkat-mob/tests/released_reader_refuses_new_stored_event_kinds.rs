@@ -688,6 +688,98 @@ async fn a_journal_row_of_an_unknown_kind_fails_every_store_read_that_reaches_it
     println!("poll that ends before the row: {} events", before.len());
 }
 
+/// A journal of `mob` under `directory` with two rows this build reads and,
+/// after them, one row of the kind `unknown_kind`, as a newer host's append
+/// leaves it: the next cursor, the envelope and stored version of the row
+/// before it, and a kind whose type tag this build does not know. Answers
+/// the journal's path and the cursor of that row.
+async fn a_journal_that_ends_in_a_row_of_an_unknown_kind(
+    directory: &std::path::Path,
+    mob: &MobId,
+    unknown_kind: &str,
+) -> (std::path::PathBuf, i64) {
+    let (path, rows) = a_journal_of(
+        directory,
+        mob,
+        vec![MobEventKind::MobCompleted, MobEventKind::MobStopped],
+    )
+    .await;
+    assert_eq!(rows.len(), 2);
+    let journal = rusqlite::Connection::open(&path).expect("open the journal");
+    let cursor: i64 = journal
+        .query_row(
+            "SELECT value FROM mob_event_meta WHERE key = 'next_cursor'",
+            (),
+            |row| row.get(0),
+        )
+        .expect("the journal's next cursor");
+    let mut row: Value = serde_json::from_slice(&rows[1]).expect("the stored row is JSON");
+    row["event"]["cursor"] = Value::from(cursor);
+    row["event"]["kind"] = serde_json::json!({ "type": unknown_kind });
+    journal
+        .execute(
+            "INSERT INTO mob_events (cursor, mob_id, event_json) VALUES (?1, ?2, ?3)",
+            (
+                cursor,
+                mob.as_str(),
+                serde_json::to_vec(&row).expect("encode the row"),
+            ),
+        )
+        .expect("append the row of the unknown kind");
+    journal
+        .execute(
+            "UPDATE mob_event_meta SET value = ?1 WHERE key = 'next_cursor'",
+            (cursor + 1,),
+        )
+        .expect("advance the journal's cursor");
+    (path, cursor)
+}
+
+/// A read that one journal row stops says which row it was: the store's
+/// error keeps the decode's own text first and ends with the row's cursor,
+/// for the replay a mob's load makes and for a poll. A start that fails on
+/// a journal, or keeps a mob aside for it, carries that text as its cause,
+/// so the row is found without reading the journal by hand.
+#[tokio::test]
+async fn a_journal_row_that_does_not_decode_is_named_by_its_cursor() {
+    const UNKNOWN_KIND: &str = "kind_this_build_does_not_know";
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let mob = MobId::from("journal-with-a-named-row");
+    let (path, cursor) =
+        a_journal_that_ends_in_a_row_of_an_unknown_kind(directory.path(), &mob, UNKNOWN_KIND).await;
+    assert_eq!(
+        cursor, 3,
+        "the row of the unknown kind is the journal's third"
+    );
+    let named = format!(" (journal row at cursor {cursor})");
+
+    let events = SqliteMobStores::open(&path)
+        .expect("the store itself opens")
+        .event_store();
+    let replay = events
+        .replay_all()
+        .await
+        .expect_err("a replay of the whole journal reaches the row");
+    let poll = events
+        .poll(0, 10)
+        .await
+        .expect_err("a poll that reaches the row fails too");
+    for (read, error) in [("replay_all", &replay), ("poll", &poll)] {
+        let MobStoreError::Serialization(text) = error else {
+            panic!("{read} fails as a serialization error: {error:?}");
+        };
+        assert!(
+            text.starts_with(&unknown_variant(UNKNOWN_KIND)),
+            "{read}: the decode's own text comes first: {text}"
+        );
+        assert!(
+            text.ends_with(&named),
+            "{read}: the error ends with the cursor of the row that stopped it: {text}"
+        );
+    }
+}
+
 /// The stored row of a record of a member's operation owner
 /// (`member_operation_owner_recorded`), for each word it can say, as this
 /// build's journal holds it on disk: the last release's reader refuses it at

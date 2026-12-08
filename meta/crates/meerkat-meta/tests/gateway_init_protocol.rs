@@ -1650,6 +1650,272 @@ fn a_candidate_launch_names_the_same_agent_and_leaves_the_mob_store_as_it_was() 
     production.stop();
 }
 
+/// The words of the gateway's ready-time warning for trust it is missing.
+const MISSING_TRUST_LOG_MESSAGE: &str = "the start found trust it is missing";
+
+/// The file of the runtime hosts a gateway has paired, in its state directory.
+const PAIRED_HOSTS_FILE: &str = "runtime-host-pairings.json";
+
+/// A health status no released build knows: the word of a later form.
+const LATER_FORM_HEALTH_STATUS: &str = "a_status_this_build_does_not_know";
+
+/// The kinds of the entries of `report`'s `missing_trust`, in the report's
+/// order; none when the report carries no such member.
+fn missing_trust_kinds(report: &Value) -> Vec<String> {
+    report["missing_trust"]
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|entry| {
+                    entry["kind"]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("an entry names its kind: {entry}"))
+                        .to_string()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Write a file of paired runtime hosts into `state` that holds one record
+/// this build reads and one of a later form, whose health status is a word
+/// this build does not know. Answers the two host keys, the readable
+/// record's first.
+fn write_paired_hosts_with_a_record_of_a_later_form(state: &std::path::Path) -> (String, String) {
+    let readable = meerkat_meta::GatewayPeerKeys::ephemeral().pubkey_b64();
+    let later = meerkat_meta::GatewayPeerKeys::ephemeral().pubkey_b64();
+    let mut hosts = serde_json::Map::new();
+    hosts.insert(
+        readable.clone(),
+        json!({
+            "endpoint": "tcp://127.0.0.1:1",
+            "host_label": "a host this build reads",
+            "paired_at_unix_secs": 1,
+            "pairing_generation": 1,
+        }),
+    );
+    hosts.insert(
+        later.clone(),
+        json!({
+            "endpoint": "tcp://127.0.0.1:2",
+            "host_label": "a host a later build paired",
+            "paired_at_unix_secs": 2,
+            "pairing_generation": 1,
+            "last_health_status": LATER_FORM_HEALTH_STATUS,
+        }),
+    );
+    std::fs::write(
+        state.join(PAIRED_HOSTS_FILE),
+        serde_json::to_vec_pretty(&json!({ "hosts": hosts })).expect("encode the pairing file"),
+    )
+    .expect("write the pairing file");
+    (readable, later)
+}
+
+/// A start that finds no signing key in a state directory that was already
+/// in use mints a new one, as before, and now says so. Every peer that
+/// pinned the old key refuses this gateway until it is paired again, and
+/// until now nothing told the operator. The ready report and `meta/status`
+/// carry one `missing_trust` entry, and the gateway warns once. The start
+/// is not refused, its agents are restored, and the next start, which finds
+/// the key this one minted, has nothing to say.
+#[test]
+fn a_start_that_mints_its_key_over_a_used_state_directory_says_so() {
+    let home = ReadyReportHome::new();
+    let state = home.root.path().join("state");
+    let seated = home.boot("init-mt1-seat", 3, json!({}), false);
+    assert!(
+        seated.settled.get("missing_trust").is_none(),
+        "a first start mints its key over an empty directory and says nothing: {}",
+        seated.settled
+    );
+    seated.stop();
+    let key = state.join("peer_key.ed25519");
+    let first_key = std::fs::read(&key).expect("the first launch left its signing key");
+    std::fs::remove_file(&key).expect("remove the signing key");
+
+    let mut again = home.boot("init-mt1-again", 3, json!({}), false);
+    let settled = again.settled.clone();
+    assert_eq!(
+        missing_trust_kinds(&settled),
+        ["gateway_key_minted_over_existing_state"],
+        "the ready report says that this start minted its key over a directory in use: {settled}"
+    );
+    let entry = &settled["missing_trust"][0];
+    assert_eq!(object_keys(entry), ["kind", "path"], "{entry}");
+    assert_eq!(entry["path"], json!(key.display().to_string()), "{entry}");
+    let mut settled_keys: Vec<&str> = HEALTHY_INIT_RESULT_KEYS.to_vec();
+    settled_keys.extend(["init_id", "missing_trust", "outcome"]);
+    settled_keys.sort_unstable();
+    assert_eq!(
+        object_keys(&settled),
+        settled_keys,
+        "the ready report is a healthy start's with the one member more: {settled}"
+    );
+    let status = again.call("status", "meta/status", json!({}));
+    assert_eq!(
+        status["result"]["missing_trust"], settled["missing_trust"],
+        "meta/status says the same: {status}"
+    );
+    assert_ne!(
+        std::fs::read(&key).expect("the start minted a key"),
+        first_key,
+        "the key is a new one, as before"
+    );
+    assert_eq!(
+        members_listed_not_broken(&mut again),
+        roster_identities(3)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        "the roster's members are restored and none is broken"
+    );
+    let warnings = again.stderr_lines_with(MISSING_TRUST_LOG_MESSAGE);
+    assert_eq!(warnings.len(), 1, "one ready-time warning: {warnings:?}");
+    assert!(
+        warnings[0].contains("gateway_key_minted_over_existing_state"),
+        "{warnings:?}"
+    );
+    again.stop();
+
+    let third = home.boot("init-mt1-third", 3, json!({}), false);
+    assert!(
+        third.settled.get("missing_trust").is_none(),
+        "the next start finds the key the last one minted: {}",
+        third.settled
+    );
+    third.stop();
+}
+
+/// A start whose file of paired runtime hosts holds one record of a later
+/// form refuses the whole file, as before: no pairing is in force, and a
+/// later pairing cannot be pinned over one this build could not read. Until
+/// now the refusal was kept in silence. The ready report and `meta/status`
+/// name the file with the load's own error, and the one record that does
+/// not decode by its host key; the record this build reads is not named.
+/// The start is not refused, and the file is left as it was.
+#[test]
+fn a_start_names_the_paired_host_whose_record_this_build_cannot_read() {
+    let home = ReadyReportHome::new();
+    let state = home.root.path().join("state");
+    home.boot("init-mt2-seat", 3, json!({}), false).stop();
+    let (readable, later) = write_paired_hosts_with_a_record_of_a_later_form(&state);
+    let file = state.join(PAIRED_HOSTS_FILE);
+    let written = std::fs::read(&file).expect("the pairing file");
+
+    let mut again = home.boot("init-mt2-again", 3, json!({}), false);
+    let settled = again.settled.clone();
+    assert_eq!(
+        missing_trust_kinds(&settled),
+        [
+            "runtime_host_pairings_unreadable",
+            "runtime_host_pairing_unreadable"
+        ],
+        "the ready report names the file and the one record: {settled}"
+    );
+    let whole = &settled["missing_trust"][0];
+    assert_eq!(object_keys(whole), ["detail", "kind", "path"], "{whole}");
+    assert_eq!(whole["path"], json!(file.display().to_string()), "{whole}");
+    assert!(
+        whole["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains(LATER_FORM_HEALTH_STATUS)),
+        "the file's entry carries the load's own error: {whole}"
+    );
+    let one = &settled["missing_trust"][1];
+    assert_eq!(object_keys(one), ["detail", "host_key", "kind"], "{one}");
+    assert_eq!(one["host_key"], json!(later), "{one}");
+    assert!(
+        one["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains(LATER_FORM_HEALTH_STATUS)),
+        "the record's entry says what does not decode: {one}"
+    );
+    assert!(
+        !settled["missing_trust"].to_string().contains(&readable),
+        "the record this build reads is not named: {settled}"
+    );
+    let status = again.call("status", "meta/status", json!({}));
+    assert_eq!(
+        status["result"]["missing_trust"], settled["missing_trust"],
+        "meta/status says the same: {status}"
+    );
+    assert_eq!(
+        members_listed_not_broken(&mut again),
+        roster_identities(3)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        "the roster's members are restored and none is broken"
+    );
+    let warnings = again.stderr_lines_with(MISSING_TRUST_LOG_MESSAGE);
+    assert_eq!(warnings.len(), 1, "one ready-time warning: {warnings:?}");
+    assert!(
+        !warnings[0].contains(&later) && !warnings[0].contains(LATER_FORM_HEALTH_STATUS),
+        "the warning carries kinds and counts only: {warnings:?}"
+    );
+    again.stop();
+    assert_eq!(
+        std::fs::read(&file).expect("the pairing file"),
+        written,
+        "the start left the pairing file byte for byte"
+    );
+}
+
+/// A candidate launch answers the same over the same state directory, and
+/// saying it writes nothing to the two trust files: the pairing file and the
+/// signing key are byte for byte what they were.
+#[test]
+fn a_candidate_launch_names_the_same_missing_trust_and_leaves_the_trust_files_as_they_were() {
+    let home = ReadyReportHome::new();
+    let state = home.root.path().join("state");
+    home.boot("init-mt3-seat", 3, json!({}), false).stop();
+    let (_readable, later) = write_paired_hosts_with_a_record_of_a_later_form(&state);
+    let file = state.join(PAIRED_HOSTS_FILE);
+    let key = state.join("peer_key.ed25519");
+    let written = std::fs::read(&file).expect("the pairing file");
+    let signing_key = std::fs::read(&key).expect("the signing key");
+
+    let mut candidate = home.boot(
+        "init-mt3-candidate",
+        3,
+        json!({ "mob_composition": { "authority": "candidate" } }),
+        false,
+    );
+    let settled = candidate.settled.clone();
+    let status = candidate.call("status", "meta/status", json!({}));
+    candidate.stop();
+    let file_kept = std::fs::read(&file).expect("the pairing file") == written;
+    let key_kept = std::fs::read(&key).expect("the signing key") == signing_key;
+
+    assert_eq!(
+        missing_trust_kinds(&settled),
+        [
+            "runtime_host_pairings_unreadable",
+            "runtime_host_pairing_unreadable"
+        ],
+        "a candidate's ready report names the file and the one record (the candidate left the \
+         pairing file byte for byte: {file_kept}; the signing key: {key_kept}): {settled}"
+    );
+    assert_eq!(settled["missing_trust"][1]["host_key"], json!(later));
+    assert_eq!(
+        status["result"]["missing_trust"], settled["missing_trust"],
+        "a candidate's meta/status says the same: {status}"
+    );
+    assert!(
+        file_kept,
+        "the candidate left the pairing file byte for byte"
+    );
+    assert!(key_kept, "the candidate left the signing key byte for byte");
+
+    let production = home.boot("init-mt3-production", 3, json!({}), false);
+    assert_eq!(
+        production.settled["missing_trust"], settled["missing_trust"],
+        "the production launch after it says the same: {}",
+        production.settled
+    );
+    production.stop();
+}
+
 #[test]
 fn refusal_before_the_first_durable_phase_settles_failed_with_no_durable_effects() {
     let mut gateway = Gateway::spawn();

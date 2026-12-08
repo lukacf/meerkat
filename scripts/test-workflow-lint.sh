@@ -107,6 +107,27 @@ while IFS= read -r path; do
   fi
 done < <(find "${FIXTURES}" -maxdepth 1 -type f \( -name '*.yml' -o -name '*.yaml' \) | LC_ALL=C sort)
 
+# The fixtures above are linted as named files. What the jobs run is the lint
+# over the tree, so that command is tried too: a copy of this tree's workflow
+# files with one defect fixture among them must fail and name that file.
+# (Whether the copy passes without it is the lint's own verdict on the tree,
+# which `make workflow-lint` prints next.)
+TREE_COPY="$(mktemp -d "${TMPDIR:-/tmp}/workflow-lint-tree.XXXXXX")"
+trap 'rm -rf "${TREE_COPY}"' EXIT
+mkdir -p "${TREE_COPY}/scripts"
+cp -R .github "${TREE_COPY}/.github"
+cp scripts/workflow-lint.sh scripts/install-actionlint.sh "${TREE_COPY}/scripts/"
+git -C "${TREE_COPY}" init --quiet
+cp "${FIXTURES}/runner-context-in-job-env.yml" "${TREE_COPY}/.github/workflows/planted-defect.yml"
+status=0
+output="$(cd / && bash "${TREE_COPY}/scripts/workflow-lint.sh" 2>&1)" || status=$?
+planted="$(printf '%s\n' "${output}" | grep -E '^\.github/workflows/planted-defect\.yml:[0-9]+:[0-9]+: ' || true)"
+if [[ "${status}" -eq 1 && "${planted}" == *'context "runner" is not allowed here'* ]]; then
+  pass "the lint over a tree fails on a defect among its workflows and names the file"
+else
+  fail "the lint over a tree with a defect among its workflows must fail with exit 1 and name the file (exit ${status})" "${output}"
+fi
+
 if ((failures > 0)); then
   printf '%d workflow-lint fixture check(s) failed\n' "${failures}" >&2
   exit 1

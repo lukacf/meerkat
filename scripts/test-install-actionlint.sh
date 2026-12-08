@@ -42,15 +42,27 @@
 #   (GitHub starts no workflow for it in a public repository without an
 #   Actions policy that allows it), however YAML writes the event there, in
 #   the tree and in named files; the event's name anywhere else is no
-#   finding.
+#   finding; the one workflow the lint names as its known exception is a
+#   note, and a finding once it no longer names the event;
+# - exits 1 on what its own line readers do not read: a `uses` that is not
+#   `uses: <target>` on one line, an `on:` whose events are not plain names,
+#   a configuration line that is not a plain key or item. A line of a
+#   script is no step;
+# - gives every file that takes the tooling checkout to the linter on stdin,
+#   and takes only the linter's exit 1 for findings.
 #
 # The wiring:
 # - ci.yml's always-run Format + governance job installs the linter with the
 #   job's own token and then runs `make workflow-lint`, neither step with a
 #   condition or continue-on-error;
+# - so does the `format` job of builder-check.yml, the check a pull request
+#   needs: its gate job, `Builder check`, requires `format` to succeed, and
+#   the job reads no secret, so a fork's pull request runs it too;
 # - `make workflow-lint` runs the fixture test and then the lint, and
 #   `make ci` and `make ci-smoke` depend on it;
-# - no workflow or action fetches actionlint another way.
+# - no workflow or action fetches actionlint another way;
+# - the lint's known exception names a workflow of the tree that the blocked
+#   event still starts.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -880,6 +892,233 @@ check "lint-ignore: the verdict says the check failed" has_line stderr "${verdic
 run_lint lint-ignore-files ignore "$STANDINS/pinned" -- .github/workflows/build.yml
 check "lint-ignore-files: named files are held to the same configuration" exit_is 1
 
+# The lint's own checks read lines, so they read one spelling of each thing
+# and report every other spelling as one they do not read: a step whose
+# `uses:` is in flow style, has its value on the next line or a quoted key
+# is a finding, not a step the checks pass over. A line of a script that
+# looks like a step is no step.
+unread_uses='this `uses` is not written as `uses: <target>` on one line, the only form this check reads [unread-uses]'
+make_repo unread-uses
+cat > "$TEST_ROOT/repo-unread-uses/.github/workflows/forms.yml" <<'EOF'
+name: Forms
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - {uses: ./.release-tooling/.github/actions/used-more, with: {no-such-input: x}}
+      - {uses: ./.github/actions/no-such-action}
+      - uses:
+          ./.github/actions/used-more
+      - "uses": ./.github/actions/used-more
+      - name: A script that prints a step
+        run: |
+          cat <<'YAML'
+          - uses: ./not-a-step
+          - {uses: ./nor-this}
+          YAML
+      - name: A folded script
+        run: >-
+          echo
+          uses: ./not-a-step-either
+      - uses: ./.github/actions/used-more
+EOF
+run_lint lint-unread-uses unread-uses "$STANDINS/pinned"
+check "lint-unread-uses: a \`uses\` in a form the checks do not read is exit 1" exit_is 1
+for found in "7:7" "8:7" "9:7" "11:7"; do
+  check "lint-unread-uses: found at ${found}" has_line stdout ".github/workflows/forms.yml:${found}: ${unread_uses}"
+done
+check "lint-unread-uses: and nowhere else (the lines of a script, a step in the one form)" \
+  test "$(grep -c -F '[unread-uses]' "$case_dir/stdout")" = 4
+check "lint-unread-uses: a line of a script is no missing action either" \
+  test "$(grep -c -F '[missing-local-target]' "$case_dir/stdout")" = 0
+
+# The same for `on:`: an event the reader cannot read as a plain name (a YAML
+# escape in the key or the name, an alias, an anchor, a tag, a block scalar,
+# a merge key) is a finding. Without that a workflow could name the blocked
+# event in a spelling the reader passes.
+unread_on='`on:` is written in a form this check does not read: each event is a plain name [unread-on]'
+make_repo unread-on
+unread_on_workflows="$TEST_ROOT/repo-unread-on/.github/workflows"
+cat > "$unread_on_workflows/escaped-key.yml" <<'EOF'
+name: Escaped key
+"\x6fn": pull_request_target
+jobs: {}
+EOF
+cat > "$unread_on_workflows/escaped-event.yml" <<'EOF'
+name: Escaped event
+on:
+  "pull_request\x5ftarget":
+    types: [opened]
+jobs: {}
+EOF
+cat > "$unread_on_workflows/alias.yml" <<'EOF'
+name: Alias
+on: *events
+jobs: {}
+EOF
+cat > "$unread_on_workflows/tagged.yml" <<'EOF'
+name: Tagged
+on: !!seq [push]
+jobs: {}
+EOF
+cat > "$unread_on_workflows/block-scalar.yml" <<'EOF'
+name: Block scalar
+on: |
+  push
+jobs: {}
+EOF
+cat > "$unread_on_workflows/flow-escape.yml" <<'EOF'
+name: Flow escape
+on: [push, "pull_request\x5ftarget"]
+jobs: {}
+EOF
+cat > "$unread_on_workflows/merge-key.yml" <<'EOF'
+name: Merge key
+on:
+  <<: *defaults
+  push: {}
+jobs: {}
+EOF
+cat > "$unread_on_workflows/anchored-item.yml" <<'EOF'
+name: Anchored item
+on:
+  - &first push
+jobs: {}
+EOF
+cat > "$unread_on_workflows/plain.yml" <<'EOF'
+name: Plain
+on:
+  push:
+    branches: ["release/**"]
+  pull_request: # every pull request
+    types: [opened, "synchronize"]
+  'schedule':
+    - cron: "0 3 * * *"
+  workflow_dispatch: {}
+jobs: {}
+EOF
+cat > "$unread_on_workflows/plain-flow.yml" <<'EOF'
+name: Plain flow
+on: {push: {branches: ['release/**', "v*"]}, pull_request: {}}
+jobs: {}
+EOF
+run_lint lint-unread-on unread-on "$STANDINS/pinned"
+check "lint-unread-on: an \`on:\` in a form the reader does not read is exit 1" exit_is 1
+for found in "escaped-key.yml:1:1" "escaped-event.yml:3:3" "alias.yml:2:5" "tagged.yml:2:5" "block-scalar.yml:2:5" \
+  "flow-escape.yml:2:5" "merge-key.yml:3:3" "anchored-item.yml:3:5"; do
+  check "lint-unread-on: found at ${found}" has_line stdout ".github/workflows/${found}: ${unread_on}"
+done
+check "lint-unread-on: and nowhere else (plain names, quoted or not, with their settings; a flow mapping of plain names)" \
+  test "$(grep -c -F '[unread-on]' "$case_dir/stdout")" = 8
+
+# The configuration: a key or an item that is not a plain word (quoted, or
+# written with a YAML escape) is a finding, so that `paths` and `ignore`
+# cannot be spelled past the check above.
+unread_config='a line of the configuration this check does not read: its keys and list items are plain words [unread-config]'
+make_repo escaped-config
+cat > "$TEST_ROOT/repo-escaped-config/.github/actionlint.yaml" <<'EOF'
+config-variables:
+  - PLAIN_NAME
+"\x70aths":
+  ".github/workflows/**/*.yml":
+    "\x69gnore":
+      - ".*"
+EOF
+run_lint lint-escaped-config escaped-config "$STANDINS/pinned"
+check "lint-escaped-config: an ignore spelled with YAML escapes is exit 1" exit_is 1
+for found in 3 4 5 6; do
+  check "lint-escaped-config: line ${found} is named" has_line stdout ".github/actionlint.yaml:${found}:1: ${unread_config}"
+done
+check "lint-escaped-config: the plain lines are not" test "$(grep -c -F '[unread-config]' "$case_dir/stdout")" = 4
+
+make_repo plain-config
+cat > "$TEST_ROOT/repo-plain-config/.github/actionlint.yaml" <<'EOF'
+# Comments, "quotes" and paths in them, are no entries.
+self-hosted-runner:
+  labels:
+    - big-runner
+config-variables:
+  - PLAIN_NAME # with a comment
+  - ANOTHER_NAME
+EOF
+run_lint lint-plain-config plain-config "$STANDINS/pinned"
+check "lint-plain-config: a configuration of plain keys and items passes" exit_is 0
+
+# Every file that goes to the linter on stdin goes there, not only the first.
+make_repo two-tooling
+for name in release second; do
+  cat > "$TEST_ROOT/repo-two-tooling/.github/workflows/${name}.yml" <<EOF
+name: ${name}
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: ./.release-tooling/.github/actions/used-more
+EOF
+  cat >> "$TEST_ROOT/two-tooling-as-read.yml" <<EOF
+name: ${name}
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: ./.github/actions/used-more
+EOF
+done
+run_lint lint-two-tooling two-tooling "$STANDINS/pinned"
+check "lint-two-tooling: a tree with two such files passes" exit_is 0
+check "lint-two-tooling: each of them goes to the linter on stdin" ran_is "pinned -version token=
+pinned ${OPTIONS} ${TREE} token=
+pinned ${OPTIONS} -stdin-filename .github/workflows/release.yml - token=
+pinned ${OPTIONS} -stdin-filename .github/workflows/second.yml - token="
+check "lint-two-tooling: and each is read with the prefix removed" diff "$TEST_ROOT/two-tooling-as-read.yml" "$case_dir/ran.stdin"
+
+# Only exit 1 of the linter is findings: any other failure is a refusal.
+run_lint lint-exit-2 plain "$STANDINS/pinned" STUB_ACTIONLINT_EXIT=2
+check "lint-exit-2: a linter that ends with exit 2 did not lint: exit 2, not a pass and not a finding" exit_is 2
+check "lint-exit-2: the exit status is named" has_line stderr \
+  "workflow-lint: $STANDINS/pinned/actionlint exited 2: it did not lint (a file or the configuration could not be read, or an option is unknown to it)"
+check "lint-exit-2: it says nothing was checked" not_checked
+
+# One workflow of the tree is started by the blocked event today and is
+# named in the lint as the one known exception: it is reported as a note and
+# fails nothing. The same trigger in another file fails, and so does the
+# exception once the named workflow no longer needs it.
+known_note='workflow-lint: .github/workflows/renovate-bazel-lock.yml is started by "pull_request_target", which starts no workflow here: the one known exception, named in scripts/workflow-lint.sh'
+make_repo known-exception
+cat > "$TEST_ROOT/repo-known-exception/.github/workflows/renovate-bazel-lock.yml" <<'EOF'
+name: Lock sync
+on:
+  pull_request_target:
+    types: [opened]
+jobs: {}
+EOF
+run_lint lint-known-exception known-exception "$STANDINS/pinned"
+check "lint-known-exception: the named workflow fails nothing" exit_is 0
+check "lint-known-exception: it is reported as a note" has_line stderr "${known_note}"
+check "lint-known-exception: and as no finding" test "$(grep -c -F '[blocked-event]' "$case_dir/stdout")" = 0
+
+cp "$TEST_ROOT/repo-known-exception/.github/workflows/renovate-bazel-lock.yml" "$TEST_ROOT/repo-known-exception/.github/workflows/another.yml"
+run_lint lint-known-exception-only known-exception "$STANDINS/pinned"
+check "lint-known-exception-only: the same trigger in another workflow is exit 1" exit_is 1
+check "lint-known-exception-only: that workflow is named" has_line stdout ".github/workflows/another.yml:3:3: ${blocked}"
+check "lint-known-exception-only: and only that one" test "$(grep -c -F '[blocked-event]' "$case_dir/stdout")" = 1
+
+make_repo stale-exception
+cat > "$TEST_ROOT/repo-stale-exception/.github/workflows/renovate-bazel-lock.yml" <<'EOF'
+name: Lock sync
+on:
+  pull_request:
+    types: [opened]
+jobs: {}
+EOF
+run_lint lint-stale-exception stale-exception "$STANDINS/pinned"
+check "lint-stale-exception: an exception its workflow no longer needs is exit 1" exit_is 1
+check "lint-stale-exception: and says so" has_line stdout \
+  ".github/workflows/renovate-bazel-lock.yml:1:1: this workflow no longer names \"pull_request_target\": remove its exception from scripts/workflow-lint.sh [blocked-event]"
+
 # --- The wiring: ci.yml's steps and the Makefile ----------------------------
 
 case_dir="$TEST_ROOT/wiring"
@@ -895,36 +1134,80 @@ root = Path(sys.argv[1])
 sys.path.insert(0, str(root / "scripts"))
 import check_release_workflow_contract as contract
 
-JOB = "fmt-governance"
 INSTALL = "Install the pinned workflow linter"
 LINT = "Workflow files pass the linter"
 
-text = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-block = contract.job_block(text, JOB)
-job = contract.parse_mapping(block, 4)
-for key in ("if", "continue-on-error"):
-    if key in job:
-        print(f"ci.yml: {JOB} has a job-level `{key}`, so the lint does not bind every run")
-steps = contract.job_steps(block)
-names = [step.name for step in steps]
-for name in (INSTALL, LINT):
-    if names.count(name) != 1:
-        print(f"ci.yml: {JOB} has {names.count(name)} `{name}` steps, not one")
-if names.count(INSTALL) == 1 and names.count(LINT) == 1:
-    install = steps[names.index(INSTALL)]
-    lint = steps[names.index(LINT)]
-    if install.run.strip() != "scripts/install-actionlint.sh":
-        print(f"ci.yml: `{INSTALL}` runs `{install.run.strip()}`, not `scripts/install-actionlint.sh`")
-    if install.env.get("GH_TOKEN", "") != "${{ github.token }}":
-        print(f"ci.yml: `{INSTALL}` does not pass the job's own token as GH_TOKEN")
-    if lint.run.strip() != "make workflow-lint":
-        print(f"ci.yml: `{LINT}` runs `{lint.run.strip()}`, not `make workflow-lint`")
-    if names.index(LINT) < names.index(INSTALL):
-        print(f"ci.yml: `{LINT}` runs before `{INSTALL}`")
-    for step in (install, lint):
-        for key in ("if", "continue-on-error"):
-            if key in step.fields:
-                print(f"ci.yml: `{step.name}` has `{key}`, so a failed lint could pass the job")
+
+def lint_steps(workflow, job_name):
+    """The job installs the pinned linter with the job's own token and then
+    runs `make workflow-lint`, and no condition can skip either step or let
+    the job pass without them."""
+    text = (root / ".github" / "workflows" / workflow).read_text(encoding="utf-8")
+    block = contract.job_block(text, job_name)
+    job = contract.parse_mapping(block, 4)
+    for key in ("if", "continue-on-error"):
+        if key in job:
+            print(f"{workflow}: {job_name} has a job-level `{key}`, so the lint does not bind every run")
+    steps = contract.job_steps(block)
+    names = [step.name for step in steps]
+    for name in (INSTALL, LINT):
+        if names.count(name) != 1:
+            print(f"{workflow}: {job_name} has {names.count(name)} `{name}` steps, not one")
+    if names.count(INSTALL) == 1 and names.count(LINT) == 1:
+        install = steps[names.index(INSTALL)]
+        lint = steps[names.index(LINT)]
+        if install.run.strip() != "scripts/install-actionlint.sh":
+            print(f"{workflow}: `{INSTALL}` runs `{install.run.strip()}`, not `scripts/install-actionlint.sh`")
+        if install.env.get("GH_TOKEN", "") != "${{ github.token }}":
+            print(f"{workflow}: `{INSTALL}` does not pass the job's own token as GH_TOKEN")
+        if lint.run.strip() != "make workflow-lint":
+            print(f"{workflow}: `{LINT}` runs `{lint.run.strip()}`, not `make workflow-lint`")
+        if names.index(LINT) < names.index(INSTALL):
+            print(f"{workflow}: `{LINT}` runs before `{INSTALL}`")
+        for step in (install, lint):
+            for key in ("if", "continue-on-error"):
+                if key in step.fields:
+                    print(f"{workflow}: `{step.name}` has `{key}`, so a failed lint could pass the job")
+    return text
+
+
+lint_steps("ci.yml", "fmt-governance")
+
+# The required check of a pull request: builder-check.yml's `format` job runs
+# the lint on every event, and the job a ruleset requires (`Builder check`)
+# passes only when `format` succeeded. A secret or another permission would
+# keep the steps from a fork's pull request: they use the job's token alone.
+builder = lint_steps("builder-check.yml", "format")
+gate_block = contract.job_block(builder, "gate")
+gate = contract.parse_mapping(gate_block, 4)
+if gate.get("name") != "Builder check":
+    print(f"builder-check.yml: the gate job is named `{gate.get('name')}`, not `Builder check`")
+if "format" not in re.findall(r"[A-Za-z_-]+", str(gate.get("needs", ""))):
+    print("builder-check.yml: the gate job does not need `format`")
+gate_steps = contract.job_steps(gate_block)
+requires = [
+    step
+    for step in gate_steps
+    if step.env.get("FORMAT", "") == "${{ needs.format.result }}" and '"${FORMAT}" == "success"' in step.run
+]
+if len(requires) != 1:
+    print("builder-check.yml: the gate job does not require the result of `format` to be success")
+for number, line in enumerate(contract.job_block(builder, "format"), start=1):
+    if "secrets." in line:
+        print(f"builder-check.yml: the format job reads a secret (line {number} of the job), which a fork's pull request does not get")
+
+# The lint's one known exception to the blocked event names a workflow of
+# this tree that is still started by it; without one, it names none.
+lint_script = (root / "scripts" / "workflow-lint.sh").read_text(encoding="utf-8")
+known = re.findall(r'^blocked_event_known="([^"]*)"$', lint_script, flags=re.M)
+if len(known) != 1:
+    print(f"scripts/workflow-lint.sh: {len(known)} `blocked_event_known=` lines, not one")
+elif known[0]:
+    path = root / known[0]
+    if not path.is_file():
+        print(f"scripts/workflow-lint.sh: the known exception {known[0]} is no file of the tree")
+    elif not re.search(r"^  pull_request_target:", path.read_text(encoding="utf-8"), flags=re.M):
+        print(f"scripts/workflow-lint.sh: the known exception {known[0]} is not started by pull_request_target")
 
 makefile = (root / "Makefile").read_text(encoding="utf-8").splitlines()
 recipe = []
@@ -954,7 +1237,7 @@ for path in sorted((root / ".github").rglob("*")):
         if "download-actionlint" in line or "rhysd/actionlint" in line:
             print(f"{path.relative_to(root)}:{number}: fetches actionlint another way than scripts/install-actionlint.sh")
 PY
-check "the Format + governance job installs the linter and runs make workflow-lint, which make ci runs too" is_empty stdout
+check "ci.yml's Format + governance job and the required Builder check install the linter and run make workflow-lint, make ci runs it too, and the lint's known exception names a workflow that still needs it" is_empty stdout
 
 if ((failures > 0)); then
   printf '%d install-actionlint check(s) failed\n' "$failures" >&2

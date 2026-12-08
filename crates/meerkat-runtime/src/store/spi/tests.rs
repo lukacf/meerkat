@@ -819,6 +819,25 @@ async fn a_checkpoint_drops_every_earlier_row_in_one_batch() {
     assert_eq!(image.get("hot"), Some(&value(round)));
 }
 
+/// A scope's full image of these entries.
+fn full_image(entries: &[(&str, &str)]) -> ScopeDelta {
+    ScopeDelta::Full(
+        entries
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), Arc::new(value.as_bytes().to_vec())))
+            .collect(),
+    )
+}
+
+/// The visible rows of the one test family scope on the host: its first
+/// row's index and the index its next row takes.
+fn test_scope_window(host: &TestHost) -> (u64, u64) {
+    let scope = host
+        .window_of(ScopeKind::Record, "tst:")
+        .expect("the scope is on the host");
+    (scope.start, scope.end)
+}
+
 // A checkpoint the adapter asks for ([`ScopeState::checkpoint_at_next_commit`]).
 // A scope's rows are far below the size at which the journal checkpoints by
 // itself, so a full image committed to it appends a row: it sets what
@@ -834,29 +853,19 @@ async fn a_checkpoint_the_adapter_asks_for_is_written_by_the_next_full_image() {
         .await
         .unwrap();
     let id = ScopeId::new(TEST_FAMILY, "asked");
-    let image = |entries: &[(&str, &str)]| {
-        ScopeDelta::Full(
-            entries
-                .iter()
-                .map(|(key, value)| ((*key).to_string(), Arc::new(value.as_bytes().to_vec())))
-                .collect(),
-        )
-    };
-    let window = |host: &TestHost| {
-        let scope = host
-            .window_of(ScopeKind::Record, "tst:")
-            .expect("the scope is on the host");
-        (scope.start, scope.end)
-    };
 
-    commit_one(&realm, &id, image(&[("kept", "one"), ("gone", "two")]))
+    commit_one(&realm, &id, full_image(&[("kept", "one"), ("gone", "two")]))
         .await
         .unwrap();
-    commit_one(&realm, &id, image(&[("kept", "one"), ("new", "three")]))
-        .await
-        .unwrap();
+    commit_one(
+        &realm,
+        &id,
+        full_image(&[("kept", "one"), ("new", "three")]),
+    )
+    .await
+    .unwrap();
     assert_eq!(
-        window(&host),
+        test_scope_window(&host),
         (0, 2),
         "a full image the journal does not want as a checkpoint appends a row"
     );
@@ -864,11 +873,15 @@ async fn a_checkpoint_the_adapter_asks_for_is_written_by_the_next_full_image() {
 
     realm.cell(&id).lock().await.checkpoint_at_next_commit();
     assert!(realm.cell(&id).lock().await.wants_full_image());
-    commit_one(&realm, &id, image(&[("kept", "one"), ("new", "three")]))
-        .await
-        .unwrap();
+    commit_one(
+        &realm,
+        &id,
+        full_image(&[("kept", "one"), ("new", "three")]),
+    )
+    .await
+    .unwrap();
     assert_eq!(
-        window(&host),
+        test_scope_window(&host),
         (2, 3),
         "the image asked for started the rows over and dropped the earlier ones"
     );
@@ -877,10 +890,18 @@ async fn a_checkpoint_the_adapter_asks_for_is_written_by_the_next_full_image() {
         "the request is spent"
     );
 
-    commit_one(&realm, &id, image(&[("kept", "four"), ("new", "three")]))
-        .await
-        .unwrap();
-    assert_eq!(window(&host), (2, 4), "a further full image appends again");
+    commit_one(
+        &realm,
+        &id,
+        full_image(&[("kept", "four"), ("new", "three")]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        test_scope_window(&host),
+        (2, 4),
+        "a further full image appends again"
+    );
     let (_realm, reloaded) = reload(&host, realm).await;
     assert_eq!(
         reloaded
@@ -888,6 +909,74 @@ async fn a_checkpoint_the_adapter_asks_for_is_written_by_the_next_full_image() {
             .map(|(key, value)| (key.as_str(), value.as_slice()))
             .collect::<Vec<_>>(),
         [("kept", "four".as_bytes()), ("new", "three".as_bytes())]
+    );
+}
+
+// A checkpoint the adapter asked for and the store refuses does not land.
+// The host answers the batch that would start the rows over with a conflict:
+// nothing of it is applied, so the scope on the host is byte for byte what it
+// was, and the scope is poisoned, as after any refused batch. The request
+// was the process's, not the store's: a process that reopens the realm finds
+// the scope as it was, wants no checkpoint, and its next full image appends.
+#[tokio::test]
+async fn a_checkpoint_the_adapter_asks_for_and_the_store_refuses_does_not_land() {
+    let host = Arc::new(TestHost::new());
+    let realm = SpiRealm::open(Arc::clone(&host) as _, SpiRealmConfig::default())
+        .await
+        .unwrap();
+    let id = ScopeId::new(TEST_FAMILY, "refused");
+    commit_one(&realm, &id, full_image(&[("kept", "one")]))
+        .await
+        .unwrap();
+    commit_one(&realm, &id, full_image(&[("kept", "two")]))
+        .await
+        .unwrap();
+    assert_eq!(test_scope_window(&host), (0, 2));
+    let stored = |host: &TestHost| {
+        host.scopes_of(ScopeKind::Record)
+            .into_iter()
+            .find(|(name, _)| name.starts_with("tst:"))
+            .map(|(_, scope)| (scope.version.get(), scope.head, scope.rows))
+            .expect("the scope is on the host")
+    };
+    let before = stored(&host);
+
+    realm.cell(&id).lock().await.checkpoint_at_next_commit();
+    host.faults.lock().unwrap().conflict = 1;
+    let refused = commit_one(&realm, &id, full_image(&[("kept", "three")])).await;
+    assert!(
+        matches!(
+            refused,
+            Err(SpiError::Host(HostStoreError::Conflict { .. }))
+        ),
+        "{refused:?}"
+    );
+    assert!(
+        stored(&host) == before,
+        "nothing of the refused checkpoint landed"
+    );
+    assert!(
+        realm.cell(&id).lock().await.poison().is_some(),
+        "the scope is poisoned, as after any refused batch"
+    );
+
+    let (realm, reloaded) = reload(&host, realm).await;
+    assert_eq!(
+        reloaded.get("kept").map(|value| value.as_slice()),
+        Some("two".as_bytes()),
+        "a new process finds the scope as it was"
+    );
+    assert!(
+        !realm.cell(&id).lock().await.wants_full_image(),
+        "and wants no checkpoint"
+    );
+    commit_one(&realm, &id, full_image(&[("kept", "four")]))
+        .await
+        .unwrap();
+    assert_eq!(
+        test_scope_window(&host),
+        (0, 3),
+        "its next full image appends"
     );
 }
 

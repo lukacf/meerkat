@@ -1396,10 +1396,32 @@ impl TargetBinding {
 
     pub fn validate_public_api(&self) -> Result<(), String> {
         match self {
-            Self::Session(binding) => binding.refuse_reasoning_effort_level(),
+            Self::Session(binding) => {
+                binding.refuse_reasoning_effort_level()?;
+                match self
+                    .session_creation_spec()
+                    .and_then(SessionMaterializationSpec::reserved_member)
+                {
+                    Some(refusal) => Err(refusal.to_string()),
+                    None => Ok(()),
+                }
+            }
             Self::Identity(binding) => binding.validate_public_api(),
             Self::Mob(binding) => binding.validate_public_api(),
             Self::HostRunnable(_) => Ok(()),
+        }
+    }
+
+    /// The create spec of a target that has the host build a session when
+    /// the schedule fires, if this is such a target.
+    pub fn session_creation_spec(&self) -> Option<&SessionMaterializationSpec> {
+        match self {
+            Self::Session(binding) => match binding.as_ref() {
+                SessionTargetBinding::MaterializeOnDemandSession { create, .. } => Some(create),
+                SessionTargetBinding::ExactSession { .. }
+                | SessionTargetBinding::ResumableSession { .. } => None,
+            },
+            Self::Identity(_) | Self::Mob(_) | Self::HostRunnable(_) => None,
         }
     }
 }
@@ -1782,6 +1804,119 @@ impl SessionMaterializationSpec {
         self.output_schema = Some(output_schema);
         self
     }
+
+    /// The member of this spec that no writer may write and no host builds
+    /// a session from: a label, a peer-metadata label or an app-context key
+    /// the host reserves for facts it owns (the rule the session create
+    /// doors ask of a caller's labels and app context), or a comms name of
+    /// a mob member's form, which is a mob's to give its member. `None`
+    /// when the spec carries none.
+    pub fn reserved_member(&self) -> Option<SessionSpecRefusal> {
+        use meerkat_core::SurfaceMetadataError;
+
+        if let Err(SurfaceMetadataError::ReservedLabelKey { key }) =
+            meerkat_core::validate_public_labels(Some(&self.labels))
+        {
+            return Some(SessionSpecRefusal::ReservedLabel { key });
+        }
+        if let Some(peer_meta) = &self.peer_meta
+            && let Err(SurfaceMetadataError::ReservedLabelKey { key }) =
+                meerkat_core::validate_public_labels(Some(&peer_meta.labels))
+        {
+            return Some(SessionSpecRefusal::ReservedPeerMetaLabel { key });
+        }
+        if let Err(SurfaceMetadataError::ReservedAppContextKey { key }) =
+            meerkat_core::validate_public_app_context(self.app_context.as_ref())
+        {
+            return Some(SessionSpecRefusal::ReservedAppContextKey { key });
+        }
+        if self
+            .comms_name
+            .as_deref()
+            .is_some_and(|name| name.parse::<meerkat_core::MemberCommsName>().is_ok())
+        {
+            return Some(SessionSpecRefusal::MemberFormCommsName);
+        }
+        None
+    }
+
+    /// What a session's turn may not write in this spec: a comms name, a
+    /// realm other than the writer's own, and what no writer may write
+    /// ([`Self::reserved_member`]). `writer_realm` is the realm the
+    /// composition that built the writer's tools states for it; where it
+    /// states none, no realm can be shown to be the writer's own and none
+    /// is taken.
+    pub fn turn_refusal(
+        &self,
+        writer_realm: Option<&meerkat_core::RealmId>,
+    ) -> Option<SessionSpecRefusal> {
+        if self.comms_name.is_some() {
+            return Some(SessionSpecRefusal::CommsNameFromATurn);
+        }
+        if !self.realm_is_absent_or(writer_realm) {
+            return Some(SessionSpecRefusal::RealmNotTheWriters);
+        }
+        self.reserved_member()
+    }
+
+    /// What a host does not build a session from when a schedule fires:
+    /// a spec whose realm is not the schedule's own, and what no writer
+    /// may write ([`Self::reserved_member`]). `schedule_realm` is the realm
+    /// of the host that fires the schedule; where the host states none, no
+    /// realm can be shown to be the schedule's own and a spec that names
+    /// one is not built.
+    pub fn fire_refusal(
+        &self,
+        schedule_realm: Option<&meerkat_core::RealmId>,
+    ) -> Option<SessionSpecRefusal> {
+        if !self.realm_is_absent_or(schedule_realm) {
+            return Some(SessionSpecRefusal::RealmNotTheSchedules);
+        }
+        self.reserved_member()
+    }
+
+    /// Whether this spec names no realm, or names exactly `realm`.
+    fn realm_is_absent_or(&self, realm: Option<&meerkat_core::RealmId>) -> bool {
+        match self.realm_id.as_deref() {
+            None => true,
+            Some(named) => realm.is_some_and(|realm| {
+                meerkat_core::RealmId::parse(named).is_ok_and(|named| &named == realm)
+            }),
+        }
+    }
+}
+
+/// Why a create spec ([`SessionMaterializationSpec`]) is not written, or is
+/// not built into a session: the member that carries what its writer may not
+/// write. The session a schedule creates is the host's to name and to place.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SessionSpecRefusal {
+    /// A label key the host reserves for facts it owns.
+    #[error("the create spec's label '{key}' is reserved for facts the host owns")]
+    ReservedLabel { key: String },
+    /// A peer-metadata label key the host reserves for facts it owns.
+    #[error("the create spec's peer-metadata label '{key}' is reserved for facts the host owns")]
+    ReservedPeerMetaLabel { key: String },
+    /// An app-context key the host reserves for facts it owns.
+    #[error("the create spec's app-context key '{key}' is reserved for facts the host owns")]
+    ReservedAppContextKey { key: String },
+    /// A comms name of a mob member's form.
+    #[error(
+        "the create spec's comms_name has the form of a mob member's name, which a mob gives its member"
+    )]
+    MemberFormCommsName,
+    /// A comms name, written from a session's turn.
+    #[error(
+        "the create spec carries a comms_name; a session's turn does not name the session a schedule creates"
+    )]
+    CommsNameFromATurn,
+    /// A realm that is not the writer's own, written from a session's turn.
+    #[error("the create spec's realm_id is not this session's own realm")]
+    RealmNotTheWriters,
+    /// A realm that is not the schedule's own.
+    #[error("the create spec's realm_id is not the schedule's own realm")]
+    RealmNotTheSchedules,
 }
 
 impl PartialEq for SessionMaterializationSpec {

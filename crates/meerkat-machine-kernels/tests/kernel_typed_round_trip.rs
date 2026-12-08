@@ -1690,3 +1690,326 @@ fn mob_retiring_recovery_replay_changes_no_state_and_emits_nothing() {
         failures.join("\n")
     );
 }
+
+#[test]
+fn meerkat_agreeing_recovered_record_classifiers_preserve_answers() {
+    let kernel = GeneratedMachineKernel::new(meerkat_machine());
+    let state = kernel
+        .transition_signal(
+            &kernel.initial_state().expect("initial state"),
+            &KernelSignal {
+                variant: signal("Initialize"),
+                fields: BTreeMap::new(),
+            },
+        )
+        .expect("initialize")
+        .next_state;
+    let mut failures = Vec::new();
+    let mut checked = 0;
+    for kind in [
+        "BackgroundToolCapacitySlot",
+        "BackgroundToolOp",
+        "MobMemberChild",
+        "DetachedJobWait",
+    ] {
+        for status in [
+            "Absent",
+            "Provisioning",
+            "Running",
+            "Retiring",
+            "Completed",
+            "Failed",
+            "Aborted",
+            "Cancelled",
+            "Retired",
+            "Terminated",
+        ] {
+            for witnesses in 0_u8..8 {
+                checked += 1;
+                let nonterminal =
+                    matches!(status, "Absent" | "Provisioning" | "Running" | "Retiring");
+                let expected = if kind == "BackgroundToolCapacitySlot" {
+                    Some((
+                        "ClassifyRecoveredOperationRecordCapacitySlotDiscardIdle",
+                        "DiscardRecoveredOperationRecord",
+                    ))
+                } else if (!nonterminal && witnesses == 7)
+                    || (kind == "DetachedJobWait" && status == "Running" && witnesses == 0)
+                {
+                    Some((
+                        "ClassifyRecoveredOperationRecordRetainIdle",
+                        "RetainTerminalRecord",
+                    ))
+                } else if nonterminal && witnesses == 0 {
+                    Some((
+                        "ClassifyRecoveredOperationRecordDiscardIdle",
+                        "DiscardRecoveredOperationRecord",
+                    ))
+                } else {
+                    None
+                };
+                let result = kernel.transition(
+                    &state,
+                    &KernelInput {
+                        variant: input("ClassifyRecoveredOperationRecord"),
+                        fields: BTreeMap::from([
+                            (
+                                field("operation_id"),
+                                KernelValue::String("operation".into()),
+                            ),
+                            (field("status"), named_variant("OperationStatus", status)),
+                            (field("kind"), named_variant("OperationKind", kind)),
+                            (
+                                field("terminal_outcome_present"),
+                                KernelValue::Bool(witnesses & 1 != 0),
+                            ),
+                            (
+                                field("terminal_payload_present"),
+                                KernelValue::Bool(witnesses & 2 != 0),
+                            ),
+                            (
+                                field("completion_sequence_present"),
+                                KernelValue::Bool(witnesses & 4 != 0),
+                            ),
+                            (field("source"), KernelValue::None),
+                        ]),
+                    },
+                );
+                match (expected, result) {
+                    (Some((arm, answer)), Ok(result)) => {
+                        assert_eq!(result.transition, transition(arm));
+                        assert_eq!(result.next_state, state);
+                        assert_eq!(result.effects, vec![KernelEffect {
+                            variant: effect(answer),
+                            fields: BTreeMap::from([(field("operation_id"), KernelValue::String("operation".into()))]),
+                        }]);
+                    }
+                    (None, Err(TransitionRefusal::NoMatchingTransition { .. })) => {}
+                    (expected, actual) => failures.push(format!("kind={kind} status={status} witnesses={witnesses}: expected {expected:?}, got {actual:?}")),
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 320);
+    assert!(
+        failures.is_empty(),
+        "recovered record classification changed:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// The TLC trace reaches both obligations in Attached by reusing a replacement
+/// id. Current runtime producers mint independent UUIDs. The other phase rows
+/// below check dispatch directly; they are not claims of TLC reachability.
+#[test]
+fn meerkat_agreeing_recovery_cancellations_preserve_state_and_effect() {
+    let kernel = GeneratedMachineKernel::new(meerkat_machine());
+    let mut failures = Vec::new();
+    let mut checked = 0;
+    for phase_name in ["Idle", "Attached", "Running", "Retired", "Stopped"] {
+        for (context, result_obligation, ended, expected_arm) in [
+            (None, None, 0, None),
+            (Some(("replacement", "session")), None, 0, Some("Context")),
+            (
+                None,
+                Some(("replacement", "session")),
+                0,
+                Some("DelegationResult"),
+            ),
+            (
+                Some(("replacement", "session")),
+                Some(("replacement", "session")),
+                0,
+                Some("Context"),
+            ),
+            (
+                Some(("other", "session")),
+                Some(("replacement", "session")),
+                0,
+                Some("DelegationResult"),
+            ),
+            (
+                Some(("replacement", "session")),
+                Some(("other", "session")),
+                0,
+                Some("Context"),
+            ),
+            (
+                Some(("replacement", "other")),
+                Some(("replacement", "session")),
+                0,
+                Some("DelegationResult"),
+            ),
+            (
+                Some(("replacement", "session")),
+                Some(("replacement", "other")),
+                0,
+                Some("Context"),
+            ),
+            (
+                Some(("replacement", "session")),
+                Some(("replacement", "session")),
+                1,
+                None,
+            ),
+            (
+                Some(("replacement", "session")),
+                Some(("replacement", "session")),
+                2,
+                None,
+            ),
+        ] {
+            checked += 1;
+            let mut state = kernel.initial_state().expect("initial state");
+            state.phase = phase(phase_name);
+            for (prefix, obligation) in [("context", context), ("result", result_obligation)] {
+                if let Some((replacement, session)) = obligation {
+                    for (suffix, value) in [("replacement", replacement), ("session", session)] {
+                        state.fields.insert(
+                            field(&format!("live_{prefix}_recovery_{suffix}_by_channel")),
+                            KernelValue::Map(BTreeMap::from([(
+                                KernelValue::String("closing".into()),
+                                KernelValue::String(value.into()),
+                            )])),
+                        );
+                    }
+                }
+            }
+            if ended == 1 {
+                state.fields.insert(
+                    field("live_cancelled_recovery_channels"),
+                    KernelValue::Set(std::collections::BTreeSet::from([KernelValue::String(
+                        "replacement".into(),
+                    )])),
+                );
+            } else if ended == 2 {
+                state.fields.insert(
+                    field("live_channel_session_by_channel"),
+                    KernelValue::Map(BTreeMap::from([(
+                        KernelValue::String("replacement".into()),
+                        KernelValue::String("session".into()),
+                    )])),
+                );
+            }
+            let mut fields = BTreeMap::from([
+                (field("session_id"), KernelValue::String("session".into())),
+                (
+                    field("closing_channel_id"),
+                    KernelValue::String("closing".into()),
+                ),
+                (
+                    field("replacement_channel_id"),
+                    KernelValue::String("replacement".into()),
+                ),
+            ]);
+            let effect_fields = fields.clone();
+            for name in [
+                "retained_sessions",
+                "retained_cursors",
+                "retained_digests",
+                "retained_commits",
+                "retained_dispositions",
+                "retained_append_by_cursor",
+            ] {
+                fields.insert(field(name), KernelValue::Map(BTreeMap::new()));
+            }
+            let result = kernel.transition(
+                &state,
+                &KernelInput {
+                    variant: input("CancelLiveRecoveryObligation"),
+                    fields,
+                },
+            );
+            match (expected_arm, result) {
+                (Some(arm), Ok(result)) => {
+                    assert_eq!(result.transition, transition(&format!("CancelLive{arm}RecoveryObligation{phase_name}")));
+                    let mut expected = state.clone();
+                    expected.fields.insert(field("live_cancelled_recovery_channels"), KernelValue::Set(std::collections::BTreeSet::from([KernelValue::String("replacement".into())])));
+                    assert_eq!(result.next_state, expected);
+                    assert_eq!(result.effects, vec![KernelEffect { variant: effect("LiveRecoveryObligationCancelled"), fields: effect_fields }]);
+                }
+                (None, Err(TransitionRefusal::NoMatchingTransition { .. })) => {}
+                (expected, actual) => failures.push(format!("phase={phase_name}, context={context:?}, result={result_obligation:?}, ended={ended}: expected {expected:?}, got {actual:?}")),
+            }
+        }
+    }
+    assert_eq!(checked, 50);
+    assert!(
+        failures.is_empty(),
+        "recovery cancellation changed:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn meerkat_agreeing_handoff_replays_preserve_claimed_and_realized_records() {
+    let kernel = GeneratedMachineKernel::new(meerkat_machine());
+    let record = |record_phase: &str| KernelValue::Named {
+        type_name: NamedTypeId::parse("ModelRoutingHandoffRecord").expect("record type"),
+        value: Box::new(KernelValue::Map(BTreeMap::from([
+            (
+                KernelValue::String("phase".into()),
+                named_variant("RoutingHandoffPhase", record_phase),
+            ),
+            (
+                KernelValue::String("originating_run".into()),
+                KernelValue::String("run".into()),
+            ),
+            (
+                KernelValue::String("target_model".into()),
+                KernelValue::String("model".into()),
+            ),
+            (
+                KernelValue::String("applied_model".into()),
+                if record_phase == "Realized" {
+                    option_some(named_string("RoutingAppliedModel", "model"))
+                } else {
+                    KernelValue::None
+                },
+            ),
+            (
+                KernelValue::String("denial_reason".into()),
+                KernelValue::None,
+            ),
+        ]))),
+    };
+    for phase_name in ["Idle", "Attached", "Running"] {
+        for record_phase in ["Claimed", "Realized"] {
+            let observed = record(record_phase);
+            let mut state = kernel.initial_state().expect("initial state");
+            state.phase = phase(phase_name);
+            state.fields.insert(
+                field("session_id"),
+                option_some(named_string("SessionId", "session")),
+            );
+            state.fields.insert(
+                field("model_routing_handoff"),
+                KernelValue::Map(BTreeMap::from([(
+                    KernelValue::String("request".into()),
+                    observed.clone(),
+                )])),
+            );
+            let result = kernel
+                .transition(
+                    &state,
+                    &KernelInput {
+                        variant: input("ClaimModelRoutingHandoff"),
+                        fields: BTreeMap::from([
+                            (field("request_id"), KernelValue::String("request".into())),
+                            (field("observed"), observed),
+                            (field("record"), record("Claimed")),
+                        ]),
+                    },
+                )
+                .expect("one replay arm");
+            assert_eq!(
+                result.transition,
+                transition(&format!(
+                    "ClaimModelRoutingHandoffAlready{record_phase}{phase_name}"
+                ))
+            );
+            assert_eq!(result.next_state, state);
+            assert!(result.effects.is_empty());
+        }
+    }
+}

@@ -1435,21 +1435,27 @@ impl super::MobHandle {
             }
         }
 
-        let observations = DeclarationObservations {
-            role_migrations: &role_migrations,
-            first_boot_requests: &first_boot_requests,
-            intent_managed: &intent_managed,
-            session_memory_only,
-            resume_session_roles: &resume_session_roles,
-            legacy_observed: &legacy_observed,
+        // Every declaration is formed before the first actor step: no borrow
+        // of the roster or of an observation is held across the actor's
+        // answers, so the preview is a `Send` future a host can spawn.
+        let declarations: Vec<PreviewedDeclaration> = {
+            let observations = DeclarationObservations {
+                role_migrations: &role_migrations,
+                first_boot_requests: &first_boot_requests,
+                intent_managed: &intent_managed,
+                session_memory_only,
+                resume_session_roles: &resume_session_roles,
+                legacy_observed: &legacy_observed,
+            };
+            declared
+                .values()
+                .map(|entry| PreviewedDeclaration {
+                    declaration: observations.declaration_of(entry),
+                    legacy_intent_row: legacy_intent_rows.contains(&entry.spec.identity),
+                })
+                .collect()
         };
-        let mut declarations = declared
-            .values()
-            .map(|entry| PreviewedDeclaration {
-                declaration: observations.declaration_of(entry),
-                legacy_intent_row: legacy_intent_rows.contains(&entry.spec.identity),
-            })
-            .peekable();
+        let mut declarations = declarations.into_iter().peekable();
 
         // Each chunk is decided in one actor step, on a copy of its own:
         // one identity's verdict does not depend on another's declaration.

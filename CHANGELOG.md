@@ -52,6 +52,27 @@ them.
   delivery, with `StaleSessionBinding` reserved for the remaining stale-session
   cases.
 
+- The in-memory runtime store, and a host store that keeps its image in it, no
+  longer leave the calls of every runtime waiting when a task ends a store
+  step and then blocks its thread. The image is taken for one step at a time
+  and is never passed to a call that is not running. A controller custody
+  keeps calls out as before, and all of them go on when it ends.
+
+- A host store call that waits for a runtime's scope, and a call that waits
+  for the store's gate, are no longer left behind a task that let the lock go
+  and then blocked its worker thread. On a multi-thread runtime a lock that a
+  call is waiting for is let go on a thread of the store's own
+  (`meerkat-store-release`, one per process, started on first use), so the
+  waiting call runs on any free worker. With no call waiting, a release is
+  immediate as before.
+
+- A cross-scope read of a host store (a delivery backlog, a session listing)
+  no longer keeps every later call of the store waiting while one call that
+  is not committing stays inside. After the host's declared longest commit it
+  steps out of the store's queue, the waiting calls start, and it queues again
+  with a bound that doubles, up to four times that value. The read itself
+  still waits until the calls inside have returned.
+
 ### Security
 
 - `serde_json` is updated from 1.0.154 to 1.0.157 for RUSTSEC-2026-0649 and

@@ -22,9 +22,9 @@ g add -A && g commit -qm base
 base="$(g rev-parse HEAD)"
 
 classify() {
-  local head="$1"
+  local head="$1" from="${2:-$base}"
   set +e
-  (cd "$repo" && "$classifier" "$base" "$head" >/dev/null 2>&1)
+  (cd "$repo" && "$classifier" "$from" "$head" >/dev/null 2>&1)
   local status=$?
   set -e
   echo "$status"
@@ -61,13 +61,114 @@ echo "pub fn live_docs_carry_no_stale_language() -> bool { true }" > "$repo/crat
 g add -A && g commit -qm xtask
 [[ "$(classify "$(g rev-parse HEAD)")" == 1 ]] || fail "an xtask change classified live"
 
+# One changed line: a branch off the base that appends <line> to <path>; its
+# classification is left in $line_status. With "removed" the classified
+# change is the commit that takes the line out again.
+changed_line() {
+  local name="$1" path="$2" line="$3" mode="${4:-added}" from="$base"
+  g checkout -q "$base"
+  g checkout -qb "$name"
+  mkdir -p "$repo/$(dirname "$path")"
+  printf '%s\n' "$line" >> "$repo/$path"
+  g add -A
+  g commit -qm "$name"
+  if [[ "$mode" == removed ]]; then
+    from="$(g rev-parse HEAD)"
+    g revert --no-edit HEAD >/dev/null
+  fi
+  line_status="$(classify "$(g rev-parse HEAD)" "$from")"
+}
+# expect_line <status> <failure text> <branch> <path> <line> [removed]
+expect_line() {
+  local expected="$1" what="$2"
+  shift 2
+  changed_line "$@" </dev/null
+  [[ "$line_status" == "$expected" ]] || fail "${what}: $3"
+}
+
+# Each name the content rule reads as live state classifies a shared Rust
+# file live on its own, in a line that is added and in one that is removed.
+rows=0
+while IFS= read -r line; do
+  rows=$((rows + 1))
+  expect_line 0 "a Rust change naming live state classified not live" \
+    "names-live-${rows}" crates/meerkat-core/src/lib.rs "$line"
+done <<'LINES'
+pub fn g(channel: LiveChannelId) {}
+pub mod gpt_live;
+pub struct GptLive;
+pub const TRANSPORT: &str = "realtime";
+pub struct RealtimeSession;
+LINES
+expect_line 0 "a Rust change removing a line that names live state classified not live" \
+  names-live-removed crates/meerkat-core/src/lib.rs 'pub fn h(live_channel_id: u32) {}' removed
+
+# The work order store calls the slot an open order holds on its item "live":
+# the column live_slot, the identifiers built on that name and the type
+# WorkOrderLiveSlot. Inside the WorkGraph crate they name no live state, so a
+# change that names nothing else is not live (one changed line of the store's
+# test SQL started the scenarios on every push).
+rows=0
+while IFS= read -r line; do
+  rows=$((rows + 1))
+  expect_line 1 "a WorkGraph change naming only the work order slot classified live" \
+    "order-slot-${rows}" crates/meerkat-workgraph/src/order_store_sqlite.rs "$line"
+done <<'LINES'
+                (realm_id, namespace, order_id, version, state, item_id, live_slot,
+            live_slot TEXT CHECK (live_slot IS NULL OR item_id IS NOT NULL),
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_workgraph_orders_live_slot
+/// is the subject item once there is one; `live_slot` is `offered` or
+        if let Some(holder) = live_slot_holder(&tx, &realm_id, &namespace, item_id, slot, &written)?
+        release_live_slots(&tx, &realm_id, &namespace, &[&second.order.id, &order.id])?;
+    let slot = WorkOrderLiveSlot::of(order).map(|(_, slot)| slot.as_str());
+LINES
+expect_line 1 "a change to the work order store's test SQL naming only the slot classified live" \
+  order-slot-test-sql crates/meerkat-workgraph/src/order_store_tests/sqlite_rows.rs \
+  "        \"UPDATE workgraph_orders SET live_slot = NULL WHERE order_id = 'order-2'\","
+expect_line 1 "a WorkGraph change removing a line that names only the work order slot classified live" \
+  order-slot-removed crates/meerkat-workgraph/src/order_store_sqlite.rs \
+  '            WHERE live_slot IS NOT NULL;' removed
+
+# Whatever else the crate names still counts: a line that names live state
+# beside the slot, and every other line of the crate (its dispatcher forwards
+# the live bridge's effect kind).
+rows=0
+while IFS= read -r line; do
+  rows=$((rows + 1))
+  expect_line 0 "a WorkGraph change naming live state classified not live" \
+    "workgraph-live-${rows}" crates/meerkat-workgraph/src/current_session.rs "$line"
+done <<'LINES'
+    fn live_bridge_effect_kind(&self, tool_name: &str) -> meerkat_core::LiveBridgeEffectKind {
+        self.inner.live_bridge_effect_kind(tool_name)
+                .with_live_authority(0, 0)
+        let live_slot = live_channel.slot();
+    fn held(slot: WorkOrderLiveSlot, channel: LiveChannelId) {}
+LINES
+expect_line 0 "a WorkGraph change removing a line that names live state classified not live" \
+  workgraph-live-removed crates/meerkat-workgraph/src/current_session.rs \
+  '                .with_live_authority(0, 0)' removed
+
+# Outside the WorkGraph crate the same letters are read as before: the
+# runtime calls a member's live host its live slot.
+rows=0
+while IFS= read -r line; do
+  rows=$((rows + 1))
+  expect_line 0 "a change outside the WorkGraph crate naming a live slot classified not live" \
+    "member-slot-${rows}" crates/meerkat-runtime/src/comms_drain.rs "$line"
+done <<'LINES'
+    async fn absent_member_live_slot_rejects_an_absent_host() {
+        let live_slot = host.slot();
+LINES
+
 # An unknown revision is an error, never "not live".
 [[ "$(classify deadbeefdeadbeef)" == 2 ]] || fail "an unknown revision did not fail closed"
 
 # The workflow hands the verdict its log through a secret filter, so every
 # verdict case reads its log through that same filter.
 workflow="${ROOT}/.github/workflows/live-gate.yml"
-gate_filter="$(grep -o "grep -v -E '[^']*'" "$workflow" | head -n 1 | sed -e "s/^grep -v -E '//" -e "s/'\$//" || true)"
+# sed takes the first filter and reads the others to the end: a `head -n 1`
+# between the two would leave grep to die of SIGPIPE on a workflow with more.
+gate_filter="$(grep -o "grep -v -E '[^']*'" "$workflow" | sed -n -e '1{' -e "s/^grep -v -E '//" -e "s/'\$//" -e 'p' -e '}' || true)"
 [[ -n "$gate_filter" ]] || fail "live-gate.yml no longer filters the gate log with grep -v -E"
 filtered() { grep -v -E "$gate_filter" "$1" > "$work/filtered.log" || true; }
 run_verdict() {
@@ -267,7 +368,54 @@ grep -q 'tee "\$out/live-gate.log"' "$workflow" \
   || fail "live-gate.yml must tee the gate log to \$RUNNER_TEMP/live-gate"
 grep -q 'out="\${RUNNER_TEMP}/live-gate"' "$workflow" \
   || fail "live-gate.yml must root its outputs at \$RUNNER_TEMP/live-gate"
-awk '/name = "workspace_runfiles"/{f=1} f&&/^\)/{exit} f' "${ROOT}/BUILD.bazel" | grep -q '"\*\*/\*.log"' \
+# runfiles_exclude_logs <BUILD file>: whether its workspace_runfiles rule
+# excludes logs. The awk reads the rule and decides, and nothing reads the
+# rule after it on a pipe. A `grep -q` there left at the first match while
+# the awk was still writing the rule, the awk died of SIGPIPE, and under
+# `set -o pipefail` that failed the check on a rule that does exclude logs:
+# now and then on the rule in BUILD.bazel, every time on a longer one.
+runfiles_exclude_logs() {
+  awk '
+    /name = "workspace_runfiles"/ { in_rule = 1 }
+    in_rule && /^\)/ { exit }
+    in_rule && index($0, "\"**/*.log\"") { found = 1 }
+    END { exit found ? 0 : 1 }
+  ' "$1"
+}
+runfiles_exclude_logs "${ROOT}/BUILD.bazel" \
   || fail "workspace_runfiles must exclude logs so a stray log is never a test input"
+
+# The check on rules of its own making. The rule in BUILD.bazel is one label
+# for every package and grows with the workspace, so a rule that excludes
+# logs must pass at any length: this one is longer than a pipe holds (64 KiB
+# on Linux), with the log line near its start. A rule without the line is
+# refused, and so is one whose only log line stands in another rule.
+# write_runfiles_rule <file> <log line: yes|no> <labels>
+write_runfiles_rule() {
+  local file="$1" logs="$2" labels="$3" label
+  {
+    printf 'filegroup(\n    name = "workspace_runfiles",\n    srcs = ["BUILD.bazel"] + glob(\n        ["**/*"],\n        exclude = [\n            ".git/**",\n'
+    if [[ "$logs" == yes ]]; then printf '            "**/*.log",\n'; fi
+    printf '            "**/BUILD.bazel",\n        ],\n    ) + [\n'
+    for ((label = 0; label < labels; label++)); do
+      printf '        "//crates/crate-%05d:package_runfiles",\n' "$label"
+    done
+    printf '    ],\n)\n'
+  } > "$file"
+}
+write_runfiles_rule "$work/long-rule-with-logs.bazel" yes 4000
+[[ "$(wc -c < "$work/long-rule-with-logs.bazel")" -gt 131072 ]] \
+  || fail "the long workspace_runfiles rule of this test is not longer than two pipe buffers"
+runfiles_exclude_logs "$work/long-rule-with-logs.bazel" \
+  || fail "a workspace_runfiles rule longer than a pipe holds was refused although it excludes logs"
+write_runfiles_rule "$work/long-rule-without-logs.bazel" no 4000
+! runfiles_exclude_logs "$work/long-rule-without-logs.bazel" \
+  || fail "a workspace_runfiles rule that does not exclude logs was accepted"
+{
+  cat "$work/long-rule-without-logs.bazel"
+  printf 'filegroup(\n    name = "other_files",\n    srcs = glob(["**/*"], exclude = [\n            "**/*.log",\n    ]),\n)\n'
+} > "$work/logs-in-another-rule.bazel"
+! runfiles_exclude_logs "$work/logs-in-another-rule.bazel" \
+  || fail "a log exclusion that stands in another rule was read as workspace_runfiles' own"
 
 echo "live gate selftest: ok"

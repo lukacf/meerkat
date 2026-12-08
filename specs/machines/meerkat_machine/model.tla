@@ -31077,6 +31077,7 @@ ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedIdle(arg_session_id, channel
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_webrtc_token_channel_by_token)
     /\ (token \in live_webrtc_consumed_tokens)
     /\ phase' = "Idle"
     /\ model_step_count' = model_step_count + 1
@@ -31090,6 +31091,7 @@ ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedAttached(arg_session_id, cha
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_webrtc_token_channel_by_token)
     /\ (token \in live_webrtc_consumed_tokens)
     /\ phase' = "Attached"
     /\ model_step_count' = model_step_count + 1
@@ -31103,6 +31105,7 @@ ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedRunning(arg_session_id, chan
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_webrtc_token_channel_by_token)
     /\ (token \in live_webrtc_consumed_tokens)
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
@@ -31116,6 +31119,7 @@ ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedRetired(arg_session_id, chan
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_webrtc_token_channel_by_token)
     /\ (token \in live_webrtc_consumed_tokens)
     /\ phase' = "Retired"
     /\ model_step_count' = model_step_count + 1
@@ -31129,6 +31133,7 @@ ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedStopped(arg_session_id, chan
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_webrtc_token_channel_by_token)
     /\ (token \in live_webrtc_consumed_tokens)
     /\ phase' = "Stopped"
     /\ model_step_count' = model_step_count + 1
@@ -31798,6 +31803,7 @@ ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedIdle(arg_session_id, chann
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_websocket_token_channel_by_token)
     /\ (token \in live_websocket_consumed_tokens)
     /\ phase' = "Idle"
     /\ model_step_count' = model_step_count + 1
@@ -31811,6 +31817,7 @@ ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedAttached(arg_session_id, c
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_websocket_token_channel_by_token)
     /\ (token \in live_websocket_consumed_tokens)
     /\ phase' = "Attached"
     /\ model_step_count' = model_step_count + 1
@@ -31824,6 +31831,7 @@ ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedRunning(arg_session_id, ch
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_websocket_token_channel_by_token)
     /\ (token \in live_websocket_consumed_tokens)
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
@@ -31837,6 +31845,7 @@ ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedRetired(arg_session_id, ch
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_websocket_token_channel_by_token)
     /\ (token \in live_websocket_consumed_tokens)
     /\ phase' = "Retired"
     /\ model_step_count' = model_step_count + 1
@@ -31850,6 +31859,7 @@ ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedStopped(arg_session_id, ch
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_websocket_token_channel_by_token)
     /\ (token \in live_websocket_consumed_tokens)
     /\ phase' = "Stopped"
     /\ model_step_count' = model_step_count + 1

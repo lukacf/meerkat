@@ -133,23 +133,27 @@ def test_a_run_that_finds_no_gateway_says_where_it_looked_and_how_to_build_one(t
         assert _BUILD_COMMAND in line, line
 
 
-def test_a_quiet_run_ends_by_saying_where_it_looked(temporary_home: Path) -> None:
+def test_a_quiet_run_says_in_its_summary_where_it_looked(temporary_home: Path) -> None:
     lanes = [_lane_gateway(_METAS_WRAPPER), _lane_gateway(_ROOT_WRAPPER)]
-    # Without -rs a skipped row prints no reason: the run's own last lines do.
+    # Without -rs a skipped row prints no reason: one line of the run's
+    # summary does, before pytest's own totals.
     run = subprocess.run(
         [sys.executable, "-m", "pytest", "tests/test_wire_cross_mob_real_gateways.py",
          "-q", "-p", "no:cacheprovider"],
         cwd=_SDK, capture_output=True, text=True, check=False,
     )
     assert run.returncode == 0, run.stdout + run.stderr
-    said = [line for line in run.stdout.splitlines() if line.startswith("rpc_gateway for the rows that look for one: ")]
+    printed = run.stdout.splitlines()
+    said = [line for line in printed if line.startswith("rpc_gateway for the rows that look for one: ")]
     assert len(said) == 1, run.stdout
     for lane in lanes:
         assert str(lane) in said[0], said[0]
     assert _BUILD_COMMAND in said[0], said[0]
+    totals = [number for number, line in enumerate(printed) if " skipped in " in line]
+    assert totals and printed.index(said[0]) < totals[-1], run.stdout
 
 
-def test_the_last_line_names_the_gateway_and_the_wrapper_that_built_it(temporary_home: Path) -> None:
+def test_the_line_names_the_gateway_and_the_wrapper_that_built_it(temporary_home: Path) -> None:
     built = _built(_lane_gateway(_ROOT_WRAPPER))
     assert gateway_lookup.find_gateway().report_line() == (
         f"rpc_gateway for the rows that look for one: {built} (built with the repository's wrapper)"
@@ -166,3 +170,64 @@ def test_some_files_take_a_named_path_as_written_and_an_empty_variable_as_unset(
     named = gateway_lookup.find_gateway_as_written()
     assert (named.path, named.found) == ("elsewhere/rpc_gateway", False)
     assert named.missing_reason() == "META_GATEWAY_BIN names no rpc_gateway file: elsewhere/rpc_gateway"
+
+
+def _unrunnable(path: Path) -> Path:
+    """A file where a build would put the gateway, without leave to run it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("not a program\n", encoding="utf-8")
+    path.chmod(0o644)
+    return path
+
+
+def test_a_file_that_cannot_be_run_does_not_hide_the_other_lanes_gateway(temporary_home: Path) -> None:
+    unrunnable = _unrunnable(_lane_gateway(_METAS_WRAPPER))
+    gateway = _built(_lane_gateway(_ROOT_WRAPPER))
+    found = gateway_lookup.find_gateway()
+    assert (found.path, found.source) == (str(gateway), "the repository's wrapper")
+    assert [path for _, path in found.looked_at] == [str(unrunnable), str(gateway)]
+    assert found.report_line() == (
+        f"rpc_gateway for the rows that look for one: {gateway} (built with the repository's wrapper)"
+    )
+
+
+def test_a_lane_whose_only_file_cannot_be_run_holds_no_gateway(temporary_home: Path) -> None:
+    unrunnable = _unrunnable(_lane_gateway(_METAS_WRAPPER))
+    absent = _lane_gateway(_ROOT_WRAPPER)
+    nothing = gateway_lookup.find_gateway()
+    assert (nothing.path, nothing.found) == ("", False)
+    reason = nothing.missing_reason()
+    assert f"there is no executable file at {unrunnable} (Meta's wrapper) or {absent} (the repository's wrapper)" in reason
+    assert nothing.report_line() == f"rpc_gateway for the rows that look for one: none. {reason}"
+
+
+def test_with_cargo_target_dir_set_the_line_names_the_variable_and_no_wrapper(
+    temporary_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Both wrappers build into CARGO_TARGET_DIR when it is set, so a gateway
+    # found there says nothing about which of them built it.
+    shared = temporary_home / "shared-target"
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(shared))
+    place = shared / "debug" / "rpc_gateway"
+    nothing = gateway_lookup.find_gateway()
+    assert nothing.looked_at == (("CARGO_TARGET_DIR", str(place)),)
+    assert f"there is no executable file at {place} (CARGO_TARGET_DIR)." in nothing.missing_reason()
+    built = _built(place)
+    assert gateway_lookup.find_gateway().report_line() == (
+        f"rpc_gateway for the rows that look for one: {built} (under CARGO_TARGET_DIR)"
+    )
+
+
+def test_two_more_files_start_a_built_gateway(temporary_home: Path) -> None:
+    # These two files took a gateway from the variable alone. With a built
+    # one in a lane their rows start it: here it is a file that exits at
+    # once, so the rows fail, and none of them is skipped.
+    _built(_lane_gateway(_ROOT_WRAPPER))
+    run = subprocess.run(
+        [sys.executable, "-m", "pytest", "tests/test_init_protocol_real_gateway.py",
+         "tests/test_customizer_tools_real_gateway.py", "-q", "-rs", "-p", "no:cacheprovider"],
+        cwd=_SDK, capture_output=True, text=True, check=False,
+    )
+    assert run.returncode == 1, run.stdout + run.stderr
+    assert not [line for line in run.stdout.splitlines() if line.startswith("SKIPPED")], run.stdout
+    assert "3 failed" in run.stdout.splitlines()[-1], run.stdout

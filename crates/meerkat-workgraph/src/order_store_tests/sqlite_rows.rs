@@ -1800,15 +1800,17 @@ async fn an_acceptance_moves_the_claim_and_the_order_in_one_transaction() {
 // ---------------------------------------------------------------------------
 
 /// A record in state `offered` put straight into the order table and stored
-/// as given: what no step of this build writes.
+/// as given: what no step of this build writes. The record names no subject
+/// item, so the two columns an order of an item fills are left unset, as the
+/// store leaves them for such an order.
 fn plant_offered_row(path: &Path, order_id: &str, second: u32, order_json: &str) {
     rusqlite::Connection::open(path)
         .unwrap()
         .execute(
             "INSERT INTO workgraph_orders
-                (realm_id, namespace, order_id, version, state, item_id, live_slot,
+                (realm_id, namespace, order_id, version, state,
                  created_at_utc, updated_at_utc, order_json)
-             VALUES (?1, ?2, ?3, 1, 'offered', NULL, NULL, ?4, ?4, ?5)",
+             VALUES (?1, ?2, ?3, 1, 'offered', ?4, ?4, ?5)",
             rusqlite::params![
                 REALM,
                 namespace().as_str(),

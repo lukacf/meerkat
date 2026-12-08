@@ -41,7 +41,17 @@ function cargoAutodiscoveryFiles() {
   ]);
 }
 
+// The fingerprint of the Cargo manifests and autodiscovered targets, worked
+// out once per process: every reader of one process (the metadata, each lane
+// selection's features) keys its cache entry by the same tree, and listing
+// the tracked files twice for each of them was a fifth of a plan's time.
+let metadataFingerprintMemo = null;
 function metadataFingerprint() {
+  metadataFingerprintMemo ??= computeMetadataFingerprint();
+  return metadataFingerprintMemo;
+}
+
+function computeMetadataFingerprint() {
   const hash = createHash("sha256");
   hash.update(root);
   for (const file of [...cargoManifestFiles(), ...cargoAutodiscoveryFiles()].sort()) {
@@ -61,12 +71,13 @@ function metadataFingerprint() {
   return hash.digest("hex");
 }
 
+// A cache directory of the selectors, under the user's cache root.
+export function selectorCacheDir(name) {
+  return resolve(process.env.XDG_CACHE_HOME || resolve(process.env.HOME || root, ".cache"), "meerkat", name);
+}
+
 export function readMetadata() {
-  const cacheRoot = resolve(
-    process.env.XDG_CACHE_HOME || resolve(process.env.HOME || root, ".cache"),
-    "meerkat",
-    "rust-selector-metadata",
-  );
+  const cacheRoot = selectorCacheDir("rust-selector-metadata");
   const fingerprint = metadataFingerprint();
   const cachePath = resolve(cacheRoot, `${fingerprint}.json`);
   try {
@@ -125,11 +136,7 @@ export function readMetadata() {
 // metadata fingerprint and selection.
 export function readSelectionFeatures(selectionArgs) {
   const args = [...selectionArgs];
-  const cacheRoot = resolve(
-    process.env.XDG_CACHE_HOME || resolve(process.env.HOME || root, ".cache"),
-    "meerkat",
-    "rust-selector-features",
-  );
+  const cacheRoot = selectorCacheDir("rust-selector-features");
   const key = createHash("sha256").update(metadataFingerprint()).update("\0").update(args.join("\0")).digest("hex");
   const cachePath = resolve(cacheRoot, `${key}.json`);
   try {

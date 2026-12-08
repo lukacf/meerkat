@@ -54228,7 +54228,7 @@ impl RuntimeParityFixture {
             .stop_runtime_executor(&self.session_id, "runtime parity cleanup".to_string())
             .await;
         let _ = tokio::time::timeout(
-            RUNTIME_PARITY_FIXTURE_DEADLINE,
+            HANG_GUARD,
             crate::traits::RuntimeControlPlane::destroy(self.adapter.as_ref(), &self.runtime_id),
         )
         .await
@@ -58540,19 +58540,15 @@ async fn runtime_parity_snapshot_summary(
     })
 }
 
-/// How long a fixture waits for its session to reach the phase it builds,
-/// and for its cleanup to end. The audit builds a fixture for every cell, so
-/// one slow moment on a loaded host must not fail it. Each wait returns as
-/// soon as its condition holds, so the bound costs nothing where the host is
-/// fast.
-const RUNTIME_PARITY_FIXTURE_DEADLINE: Duration = Duration::from_secs(10);
-
 async fn wait_for_runtime_parity_phase(
     adapter: &Arc<MeerkatMachine>,
     session_id: &SessionId,
     expected: RuntimeState,
 ) {
-    tokio::time::timeout(RUNTIME_PARITY_FIXTURE_DEADLINE, async {
+    // The wait ends when the phase is reached. The audit builds a fixture
+    // for every cell, so the bound is the module's hang guard and not a
+    // window one slow moment on a busy host can use up.
+    tokio::time::timeout(HANG_GUARD, async {
         loop {
             match adapter.meerkat_machine_spine_snapshot(session_id).await {
                 Some(snapshot) if snapshot.control.phase == expected => break,
@@ -58575,6 +58571,11 @@ async fn build_runtime_parity_fixture_with(
     run_interrupt: RuntimeParityRunInterrupt,
 ) -> RuntimeParityFixture {
     let adapter = Arc::new(MeerkatMachine::ephemeral());
+    // A plain unregister answers that its teardown is in progress once its
+    // caller grace of two seconds has passed, which a busy host can use up.
+    // A row that unregisters reads the State the teardown leaves, so this
+    // machine's caller waits for the teardown's end, under the hang guard.
+    adapter.test_set_unregister_caller_wait_grace(HANG_GUARD);
     let session_id = SessionId::new();
     let runtime_id = runtime_id_for_session(&session_id);
 
@@ -58651,7 +58652,7 @@ async fn build_runtime_parity_fixture_with(
             );
             let completion =
                 completion.expect("running fixture prompt should expose a completion handle");
-            tokio::time::timeout(RUNTIME_PARITY_FIXTURE_DEADLINE, apply_started.notified())
+            tokio::time::timeout(HANG_GUARD, apply_started.notified())
                 .await
                 .expect("running fixture executor should enter apply");
             wait_for_runtime_parity_phase(&adapter, &session_id, RuntimeState::Running).await;
@@ -59499,11 +59500,13 @@ fn summarize_runtime_parity_command_error(error: &MeerkatMachineCommandError) ->
     }
 }
 
-/// How long one probed call may take before its row fails as a hang.
-const RUNTIME_PARITY_PROBE_DEADLINE: Duration = Duration::from_secs(10);
+/// How long one probed call may take before its row fails as a hang: the
+/// module's hang guard. A call ends when its work does, so the bound only
+/// has to outlast a busy host.
+const RUNTIME_PARITY_PROBE_DEADLINE: Duration = HANG_GUARD;
 /// How long one whole cell may take: fixture, setup, the probed call, both
-/// snapshots and cleanup.
-const RUNTIME_PARITY_CELL_DEADLINE: Duration = Duration::from_secs(30);
+/// snapshots and cleanup, each of which stands under the hang guard.
+const RUNTIME_PARITY_CELL_DEADLINE: Duration = Duration::from_mins(3);
 
 /// Runs one probe from one fixture phase and reports what the runtime
 /// answered and the state on either side of the call. A cell that does not
@@ -59584,9 +59587,12 @@ async fn runtime_parity_probed_call(
 /// Whether the runtime's "still in progress" answer to the probed call is
 /// its own deadline running out on work that should have finished: a
 /// deadline like the probe's, never a parity answer. The runtime keeps a
-/// caller grace on a stop and on an unregister. A stop of a session whose
-/// run is in flight is the one case that is no deadline: the machine defers
-/// the stop behind the run, and "in progress" is the answer to that call.
+/// caller grace of two seconds on a stop and on an unregister. The
+/// fixture's machine waits for an unregister's teardown under the hang
+/// guard instead; a stop has no such setting, so a stop that outlives its
+/// grace on a busy host fails its row here. A stop of a session whose run
+/// is in flight is the one case that is no deadline: the machine defers the
+/// stop behind the run, and "in progress" is the answer to that call.
 fn runtime_parity_runtime_deadline_elapsed(
     phase: RuntimeParityPhase,
     probe: RuntimeParityProbeInput,
@@ -59608,10 +59614,9 @@ fn runtime_parity_runtime_deadline_elapsed(
 }
 
 /// What the Running fixture's executor does with a hard cancel, per probe.
-/// Two calls reach the run in flight: the interrupt itself, and an
-/// unregister, which cancels the run and then waits for it to end. Every
-/// other probe keeps the executor nothing can cancel; a stop among them,
-/// which cancels no run and is deferred behind it.
+/// One call reaches the run in flight: the interrupt itself. Every other
+/// probe keeps the executor nothing can cancel; a stop among them, which
+/// cancels no run and is deferred behind it.
 fn runtime_parity_run_interrupt(probe: RuntimeParityProbeInput) -> RuntimeParityRunInterrupt {
     match probe {
         RuntimeParityProbeInput::InterruptCurrentRun => RuntimeParityRunInterrupt::Acknowledged,

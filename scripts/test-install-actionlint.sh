@@ -1190,6 +1190,24 @@ EOF
 run_lint lint-plain-config plain-config "$STANDINS/pinned"
 check "lint-plain-config: a configuration of plain keys and items passes" exit_is 0
 
+# A key in quotes and a key with a value after it are no plain keys either,
+# although neither spells an ignore: the reader reads a closed list of forms.
+make_repo quoted-config
+cat > "$TEST_ROOT/repo-quoted-config/.github/actionlint.yaml" <<'EOF'
+"config-variables":
+  - PLAIN_NAME
+self-hosted-runner:
+  labels: big-runner
+  'labels':
+    - big-runner
+EOF
+run_lint lint-quoted-config quoted-config "$STANDINS/pinned"
+check "lint-quoted-config: a quoted key and a key with a value are exit 1" exit_is 1
+for found in 1 4 5; do
+  check "lint-quoted-config: line ${found} is named" has_line stdout ".github/actionlint.yaml:${found}:1: ${unread_config}"
+done
+check "lint-quoted-config: the plain lines are not" test "$(grep -c -F '[unread-config]' "$case_dir/stdout")" = 3
+
 # Every file of the tree goes to the linter, not only the first, and each
 # with the prefix removed.
 make_repo two-tooling
@@ -1362,6 +1380,23 @@ requires = [
 ]
 if len(requires) != 1:
     print("builder-check.yml: the gate job does not require the result of `format` to be success")
+# The gate reports on every run, and its result is the comparison's. Without
+# `if: always()` a failed `format` would skip the gate, and a skipped required
+# check counts as passed. `continue-on-error` on the job or the step, a
+# condition on the step, or anything after the comparison in the step's
+# script (`|| true`, say) would let a failed comparison pass.
+COMPARISON = '[[ "${FORMAT}" == "success" && "${COMPILE}" == "${COMPILE_EXPECTED}" ]]'
+if gate.get("if") != "${{ always() }}":
+    print(f"builder-check.yml: the gate job runs with `if: {gate.get('if')}`, not `if: ${{{{ always() }}}}`, so a failed format could skip the required check")
+if "continue-on-error" in gate:
+    print("builder-check.yml: the gate job has `continue-on-error`, so a failed comparison could pass the required check")
+for step in requires:
+    for key in ("if", "continue-on-error"):
+        if key in step.fields:
+            print(f"builder-check.yml: the gate's step has `{key}`, so a failed comparison could pass the required check")
+    script = [line.strip() for line in step.run.splitlines() if line.strip()]
+    if not script or script[-1] != COMPARISON:
+        print("builder-check.yml: the gate step's script does not end with the comparison of the results, so the comparison's result is not the step's")
 for number, line in enumerate(contract.job_block(builder, "format"), start=1):
     if "secrets." in line:
         print(f"builder-check.yml: the format job reads a secret (line {number} of the job), which a fork's pull request does not get")

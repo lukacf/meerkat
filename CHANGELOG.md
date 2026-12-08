@@ -119,6 +119,12 @@ them.
 
 ### Fixed
 
+- Image-admission guards no longer overlap when a scoped image operation is
+  already active and a new request also lacks approval or has been denied.
+  The 0.9.21 dispatch priority is preserved: scoped conflict precedes both
+  approval refusals, so no caller is answered differently. The fix removes
+  six overlapping transition pairs across Idle, Attached and Running.
+
 - Image terminal classification guards now select exactly one outcome when
   provider HTTP status and error code imply different failures. Existing
   dispatch priority is preserved: timeout precedes HTTP cancellation, which

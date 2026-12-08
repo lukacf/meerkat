@@ -1944,10 +1944,7 @@ async fn the_next_start_after_the_close_finds_nothing_to_close(
     // The earlier runtime is brought to rest before the next start, as when
     // its surface unregisters the session: a start in another runtime that
     // raced its writes would not be what a restart meets.
-    restarted
-        .rig
-        .adapter
-        .unregister_session(&session_id)
+    crate::meerkat_machine::tests::unregister_until_terminal(&restarted.rig.adapter, &session_id)
         .await
         .expect("the earlier runtime unregisters");
     let closed_rows = committed_rows(&store, &session_id).await;

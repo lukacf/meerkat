@@ -25,6 +25,14 @@ inputs:
       release tag runs included.
     required: false
     default: "false"
+  probe-jobs:
+    description: Probe only. Overrides the Cargo job count.
+    required: false
+    default: ""
+  probe-bin:
+    description: Probe only. Builds this one binary (features of all four packages) and packages nothing.
+    required: false
+    default: ""
 
 outputs:
   dist-dir:
@@ -113,6 +121,11 @@ runs:
         CARGO_TARGET_DIR: target
         CARGO_INCREMENTAL: "0"
         XWIN_CACHE_DIR: ${{ runner.temp }}/xwin-cache
+        # The workflow-ref checkout this action is loaded from.
+        MEMORY_SAMPLER: ${{ github.action_path }}/../../../scripts/sample-build-memory
+        MEMORY_SAMPLES: ${{ runner.temp }}/windows-cross-memory.tsv
+        PROBE_JOBS: ${{ inputs.probe-jobs }}
+        PROBE_BIN: ${{ inputs.probe-bin }}
       run: |
         set -euo pipefail
         # One Cargo job per 7 GiB of the machine's memory, at most one per
@@ -142,11 +155,35 @@ runs:
         if (( jobs > cpus )); then
           jobs="${cpus}"
         fi
+        if [[ -n "${PROBE_JOBS}" ]]; then
+          jobs="${PROBE_JOBS}"
+        fi
+        bin_args=()
+        if [[ -n "${PROBE_BIN}" ]]; then
+          bin_args=(--bin "${PROBE_BIN}")
+        fi
         echo "Windows cross-build: --jobs ${jobs} (nproc ${cpus}, MemTotal ${mem_kib} kB)"
+        echo "::notice title=Probe::written at the start of the build step: --jobs ${jobs}, binary '${PROBE_BIN:-all four}'"
+        df -h / || true
+        swapon --show || true
+        # A memory reading every 60 seconds in this step's log for as long as
+        # the build runs (scripts/sample-build-memory), and its extremes in
+        # the step summary when the step ends, also when the build failed.
+        bash "${MEMORY_SAMPLER}" run "Windows cross-build" "${MEMORY_SAMPLES}" &
+        sampler_pid=$!
+        stop_memory_sampler() {
+          kill "${sampler_pid}" 2>/dev/null || true
+          wait "${sampler_pid}" 2>/dev/null || true
+          bash "${MEMORY_SAMPLER}" summary "Windows cross-build" "${MEMORY_SAMPLES}" | tee -a "${GITHUB_STEP_SUMMARY}" || true
+        }
+        trap stop_memory_sampler EXIT
         # Package names (for cargo build -p); binary names differ via [[bin]].
         cargo xwin build --locked --release --target x86_64-pc-windows-msvc \
+          --timings \
           --jobs "${jobs}" \
-          -p rkat -p meerkat-rpc -p meerkat-rest -p meerkat-mcp-server
+          -p rkat -p meerkat-rpc -p meerkat-rest -p meerkat-mcp-server "${bin_args[@]}"
+        du -sh target || true
+        df -h / || true
 
     - name: Save Windows SDK cache
       if: ${{ inputs.save-sdk-cache == 'true' && !startsWith(github.ref, 'refs/tags/') && steps.sdk-cache.outputs.cache-hit != 'true' }}
@@ -157,6 +194,7 @@ runs:
 
     - name: Package Windows archives
       id: package
+      if: ${{ inputs.probe-bin == '' }}
       shell: bash
       env:
         VERSION: ${{ inputs.version }}

@@ -1,0 +1,207 @@
+#!/usr/bin/env bash
+# Memory readings for a build step. A hosted runner that runs out of memory
+# is lost, not failed, and a lost runner leaves no log, so what the build
+# held has to be on record while it runs.
+#
+#   sample-build-memory run LABEL SAMPLES_FILE [INTERVAL_SECONDS]
+#       Until terminated: every INTERVAL seconds (60 when not given) prints
+#       one line to standard output and appends the same reading to
+#       SAMPLES_FILE. The line states the memory available, the swap in use,
+#       the share of the last minute in which the machine stalled on memory,
+#       the OOM kills since the sampler started, the disk space free under
+#       the working directory, and the three processes with the most
+#       resident memory (a rustc process with its crate and crate type, a
+#       child of one, such as the linker, with that crate).
+#       Each of nine pressure levels is reported once, as a warning
+#       annotation titled "LABEL memory" with the sample that reached it:
+#       4, 6, 8 and 10 GiB of swap in use; 10, 25 and 50 percent of a minute
+#       stalled; under 2 and under 1 GiB left of available memory plus free
+#       swap. A build that stays clear of them raises none.
+#   sample-build-memory summary LABEL SAMPLES_FILE
+#       Prints, as Markdown, the samples with the least memory available,
+#       the most swap in use and the longest stall, the OOM kills and the
+#       least disk space free.
+#
+# It reads /proc and calls ps and df. It changes nothing and cannot fail its
+# caller: a reading it cannot take prints as 0 or as "?".
+set -u
+
+kib_as_gib() {
+  awk -v kib="${1:-0}" 'BEGIN { printf "%.1f", kib / 1048576 }'
+}
+
+# Name and crate type of a rustc process, nothing for any other process.
+crate_of() {
+  local pid="$1"
+  [[ -r "/proc/${pid}/cmdline" ]] || return 0
+  tr '\0' '\n' <"/proc/${pid}/cmdline" 2>/dev/null | awk '
+    previous == "--crate-name" && name == "" { name = $0 }
+    previous == "--crate-type" && kind == "" { kind = $0 }
+    $0 == "--test" && kind == "" { kind = "test" }
+    { previous = $0 }
+    END { if (name != "") print name, (kind == "" ? "?" : kind) }
+  '
+}
+
+describe_process() {
+  local pid="$1" parent="$2" command="$3" crate
+  if [[ "${command}" == "rustc" ]]; then
+    crate="$(crate_of "${pid}")"
+    printf 'rustc %s' "${crate:-?}"
+    return 0
+  fi
+  crate="$(crate_of "${parent}")"
+  if [[ -n "${crate}" ]]; then
+    printf '%s for %s' "${command}" "${crate%% *}"
+    return 0
+  fi
+  printf '%s' "${command}"
+}
+
+largest_processes() {
+  local out="" pid parent rss command swapped
+  while read -r pid parent rss command; do
+    [[ -n "${pid}" ]] || continue
+    out+="${out:+ | }$(describe_process "${pid}" "${parent}" "${command}") $(kib_as_gib "${rss}") GiB"
+    swapped="$(awk '/^VmSwap:/ { print $2 }' "/proc/${pid}/status" 2>/dev/null)"
+    if [[ "${swapped:-0}" =~ ^[0-9]+$ ]] && ((swapped >= 104858)); then
+      out+=" and $(kib_as_gib "${swapped}") in swap"
+    fi
+  done < <(ps -eo pid=,ppid=,rss=,comm= --sort=-rss 2>/dev/null | head -n 3)
+  printf '%s' "${out:-none read}"
+}
+
+# One warning annotation. A workflow command is one line, and its percent
+# signs are written as %25.
+warn() {
+  local label="$1" reason="$2" line="$3"
+  line="${line//%/%25}"
+  echo "::warning title=${label} memory::${reason}: ${line}"
+}
+
+run_sampler() {
+  local label="$1" samples="$2" interval="${3:-60}"
+  local swap_rungs=(4 6 8 10) stall_rungs=(10 25 50) headroom_rungs=(2 1)
+  local next_swap=0 next_stall=0 next_headroom=0
+  local oom_start sleeper=""
+  oom_start="$(awk '$1 == "oom_kill" { print $2 }' /proc/vmstat 2>/dev/null)"
+  oom_start="${oom_start:-0}"
+  trap 'if [[ -n "${sleeper}" ]]; then kill "${sleeper}" 2>/dev/null; fi; exit 0' TERM INT
+  : >"${samples}" 2>/dev/null || true
+  while true; do
+    local now clock total available swap_total swap_free swap_used
+    local some full oom disk largest line reason
+    now="$(date -u +%s)"
+    clock="$(date -u +%H:%M:%SZ)"
+    read -r total available swap_total swap_free < <(awk '
+      /^MemTotal:/ { total = $2 }
+      /^MemAvailable:/ { available = $2 }
+      /^SwapTotal:/ { swap_total = $2 }
+      /^SwapFree:/ { swap_free = $2 }
+      END { print total + 0, available + 0, swap_total + 0, swap_free + 0 }
+    ' /proc/meminfo 2>/dev/null)
+    total="${total:-0}"
+    available="${available:-0}"
+    swap_total="${swap_total:-0}"
+    swap_free="${swap_free:-0}"
+    swap_used=$((swap_total - swap_free))
+    # avg60 of the "some" and "full" lines: the percentage of the last 60
+    # seconds in which at least one task, and every task that was not idle,
+    # waited for memory.
+    read -r some full < <(awk '
+      { for (i = 2; i <= NF; i++) if ($i ~ /^avg60=/) { sub(/^avg60=/, "", $i); value[$1] = $i } }
+      END { print value["some"] + 0, value["full"] + 0 }
+    ' /proc/pressure/memory 2>/dev/null)
+    some="${some:-0}"
+    full="${full:-0}"
+    oom="$(awk '$1 == "oom_kill" { print $2 }' /proc/vmstat 2>/dev/null)"
+    oom=$((${oom:-0} - oom_start))
+    disk="$(df --output=avail -k . 2>/dev/null | tail -n 1 | tr -d ' ')"
+    [[ "${disk}" =~ ^[0-9]+$ ]] || disk=0
+    largest="$(largest_processes)"
+    line="memory ${clock}: $(kib_as_gib "${available}") of $(kib_as_gib "${total}") GiB available,"
+    line+=" $(kib_as_gib "${swap_used}") of $(kib_as_gib "${swap_total}") GiB of swap in use,"
+    line+=" stalled ${full}% of the last minute (${some}% for some task),"
+    line+=" ${oom} OOM kills, $(kib_as_gib "${disk}") GiB of disk free; largest: ${largest}"
+    echo "${line}"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+      "${now}" "${clock}" "${total}" "${available}" "${swap_total}" "${swap_used}" \
+      "${some}" "${full}" "${oom}" "${disk}" "${largest}" >>"${samples}" 2>/dev/null || true
+
+    reason=""
+    while ((next_swap < ${#swap_rungs[@]})) && ((swap_used >= swap_rungs[next_swap] * 1048576)); do
+      reason="${swap_rungs[next_swap]} GiB of swap in use"
+      next_swap=$((next_swap + 1))
+    done
+    if [[ -n "${reason}" ]]; then warn "${label}" "${reason}" "${line}"; fi
+    reason=""
+    while ((next_stall < ${#stall_rungs[@]})) &&
+      awk -v full="${full}" -v rung="${stall_rungs[next_stall]}" 'BEGIN { exit !(full + 0 >= rung + 0) }'; do
+      reason="stalled on memory for ${stall_rungs[next_stall]} percent of a minute"
+      next_stall=$((next_stall + 1))
+    done
+    if [[ -n "${reason}" ]]; then warn "${label}" "${reason}" "${line}"; fi
+    reason=""
+    while ((next_headroom < ${#headroom_rungs[@]})) &&
+      ((available + swap_free < headroom_rungs[next_headroom] * 1048576)); do
+      reason="under ${headroom_rungs[next_headroom]} GiB of available memory and free swap left"
+      next_headroom=$((next_headroom + 1))
+    done
+    if [[ -n "${reason}" ]]; then warn "${label}" "${reason}" "${line}"; fi
+
+    sleep "${interval}" >/dev/null 2>&1 &
+    sleeper=$!
+    wait "${sleeper}" 2>/dev/null
+    sleeper=""
+  done
+}
+
+print_summary() {
+  local label="$1" samples="$2"
+  echo "### ${label}: memory during the build step"
+  echo
+  if [[ ! -s "${samples}" ]]; then
+    echo "No sample was taken."
+    return 0
+  fi
+  awk -F '\t' '
+    function gib(kib) { return sprintf("%.1f", kib / 1048576) }
+    {
+      count += 1
+      if (count == 1) { first = $2; total = $3; swap_total = $5 }
+      last = $2
+      if (count == 1 || $4 + 0 < least) { least = $4 + 0; least_at = $2; least_with = $11 }
+      if (count == 1 || $6 + 0 > swap) { swap = $6 + 0; swap_at = $2; swap_with = $11 }
+      if (count == 1 || $8 + 0 > stall) { stall = $8 + 0; stall_at = $2; stall_with = $11 }
+      if ($9 + 0 > oom) oom = $9 + 0
+      if (count == 1 || $10 + 0 < disk) disk = $10 + 0
+    }
+    END {
+      printf "%d samples from %s to %s on a machine of %s GiB of memory and %s GiB of swap.\n\n", count, first, last, gib(total), gib(swap_total)
+      printf "- Least memory available: %s GiB at %s. Largest then: %s\n", gib(least), least_at, least_with
+      printf "- Most swap in use: %s GiB at %s. Largest then: %s\n", gib(swap), swap_at, swap_with
+      printf "- Longest stall on memory: %s percent of a minute at %s. Largest then: %s\n", stall, stall_at, stall_with
+      printf "- OOM kills: %d\n", oom
+      printf "- Least disk space free: %s GiB\n", gib(disk)
+    }
+  ' "${samples}"
+}
+
+usage() {
+  echo "usage: sample-build-memory run LABEL SAMPLES_FILE [INTERVAL_SECONDS] | summary LABEL SAMPLES_FILE" >&2
+  exit 2
+}
+
+case "${1:-}" in
+  run)
+    [[ -n "${2:-}" && -n "${3:-}" ]] || usage
+    run_sampler "$2" "$3" "${4:-60}"
+    ;;
+  summary)
+    [[ -n "${2:-}" && -n "${3:-}" ]] || usage
+    print_summary "$2" "$3"
+    ;;
+  *)
+    usage
+    ;;
+esac

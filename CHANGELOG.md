@@ -86,6 +86,17 @@ them.
   failure: it leaves the mob created and not started, and a retry is
   `MobBuilder::resume`.
 
+- The SQLite WorkGraph store says in the host's log when one of its calls
+  was slow. A call that took one second or longer writes one WARN line once
+  it has ended, `workgraph store call was slow`, with `call` (`read` or
+  `write`), `total_ms` and the time of its parts: `open_ms`,
+  `schema_check_ms` and `body_ms` (the transaction, with its wait for the
+  file's write lock), and `ended_in`, the part that was running when the
+  call ended. Before, such a wait was silent: the storage engine waits for
+  the write lock by itself, for up to a minute. One store writes at most one
+  such line in ten seconds, and `slow_calls_not_reported_before` says how
+  many it left out since the last one.
+
 - `meerkat-core`: the documentation of `HostStore::acquire_fence` and the
   host store reference say that a store whose acquire takes several store
   calls may keep the progress of an unfinished acquire in its handle and go
@@ -123,6 +134,25 @@ them.
   independent runs at once, in two groups
   (`scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows`) that the path
   classifier target runs side by side. CI only.
+- **A call on the SQLite WorkGraph store no longer runs on the runtime
+  thread that makes it.** Each call (a WorkGraph tool, a service method, a
+  host's own read) opens the file and runs one transaction; that work is now
+  handed to a blocking thread and awaited, as the session, runtime and mob
+  stores do with theirs. A call that waits for the file's write lock, or
+  reads a large realm, no longer holds a worker thread of the runtime, so
+  the host's other tasks go on, and it no longer holds the other calls of
+  its tool batch. What changes for a caller: a deadline or an abort can now
+  end the caller while its transaction is still running. The transaction is
+  not interrupted and runs to its end, so a write whose caller was told of a
+  timeout may still have been made; before, such a call could not be cut and
+  overran its deadline instead. A host that drops such tasks can wait for
+  their store work with a store work owner
+  (`meerkat_core::store_work::with_store_work_owner`), which now counts
+  WorkGraph calls too. A call that carries a callback of the host's (a keyed
+  create under an admission fence, an order step committed under a hold)
+  runs on the caller's thread as before, and so does a call made with no
+  tokio runtime. The calls of the responsibility register's store and of the
+  attention ledger are not handed over. Nothing stored changes.
 - The work order guidance (the built-in `work-orders` skill, now version 5)
   and the description of `workgraph_order_pending` say when an agent reads
   the offers made to it: once when its turn begins and when a party tells it

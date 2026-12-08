@@ -266,6 +266,319 @@ fn a_store_call_is_answered_with_no_tokio_runtime() {
     assert_eq!(title, "with no runtime");
 }
 
+/// Polls `future` once.
+fn polled_once<F: Future>(future: F) -> Poll<F::Output> {
+    pin!(future)
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+}
+
+/// An operation of the store, as it runs on the thread it was handed to,
+/// is answered at its first poll: nothing awaits inside its transaction,
+/// so no caller that leaves can leave a transaction open half way.
+#[test]
+fn an_operation_of_the_store_is_answered_in_one_poll() {
+    use crate::WorkGraphStore as _;
+    use crate::order_store_tests::{offer_step, offered, proposed};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = opened(&dir.path().join("workgraph.sqlite3"));
+    let item = driven_with_no_runtime(service_over(&store).create(titled("read in one poll")))
+        .expect("an item to read");
+    let view = crate::store::OnThisThread(&store);
+    let namespace = WorkNamespace::default();
+
+    assert!(
+        matches!(
+            polled_once(view.get_item("realm", &namespace, &item.id)),
+            Poll::Ready(Ok(Some(_)))
+        ),
+        "a read by key"
+    );
+    assert!(
+        matches!(
+            polled_once(view.list_items(crate::WorkItemFilter::default())),
+            Poll::Ready(Ok(_))
+        ),
+        "a list of items"
+    );
+    assert!(
+        matches!(
+            polled_once(view.read_namespace_snapshot("realm", &namespace)),
+            Poll::Ready(Ok(_))
+        ),
+        "a snapshot of the namespace"
+    );
+    assert!(
+        matches!(
+            polled_once(view.list_events(crate::WorkGraphEventFilter::default())),
+            Poll::Ready(Ok(_))
+        ),
+        "a list of events"
+    );
+    let order = offered("order-1", "key-1", proposed(), 5);
+    assert!(
+        matches!(
+            polled_once(view.commit_order_step(offer_step(&order))),
+            Poll::Ready(Ok(_))
+        ),
+        "a write: the first step of an order"
+    );
+    assert!(
+        matches!(
+            polled_once(
+                view.list_orders(crate::WorkOrderQuery::new(order.realm_id, order.namespace))
+            ),
+            Poll::Ready(Ok(orders)) if orders.len() == 1
+        ),
+        "a list of orders"
+    );
+}
+
+/// A caller that is dropped while its store call runs does not stop the
+/// call: the transaction runs to its end on its blocking thread, and the
+/// caller's store work owner counts it until then.
+#[test]
+fn a_store_call_whose_caller_is_dropped_runs_to_its_end_and_is_counted_until_then() {
+    use meerkat_core::store_work::{StoreWorkOwner, with_store_work_owner};
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("a runtime of two workers");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("workgraph.sqlite3");
+    let store = opened(&path);
+    let held = HeldWriteLock::take(&path);
+
+    let owner = StoreWorkOwner::new();
+    let service = service_over(&store);
+    let caller = runtime.spawn(with_store_work_owner(owner.clone(), async move {
+        service
+            .create(titled("written for a caller that left"))
+            .await
+    }));
+    let began = std::time::Instant::now();
+    while owner.in_flight() == 0 {
+        assert!(
+            began.elapsed() < HANG_GUARD,
+            "the write was handed to a blocking thread"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // What the create reads before it writes is done by now; the write
+    // waits for the lock.
+    std::thread::sleep(SETTLE);
+    assert_eq!(
+        owner.in_flight(),
+        1,
+        "the write waits on its blocking thread"
+    );
+
+    caller.abort();
+    assert!(
+        runtime
+            .block_on(caller)
+            .is_err_and(|ended| ended.is_cancelled()),
+        "the caller is gone"
+    );
+    assert_eq!(
+        owner.in_flight(),
+        1,
+        "the write of the caller that left is still counted"
+    );
+
+    held.release();
+    runtime
+        .block_on(async { tokio::time::timeout(HANG_GUARD, owner.settled()).await })
+        .expect("the write ends once the lock is free");
+    let titles: Vec<String> = runtime
+        .block_on(service_over(&store).list(crate::WorkItemFilter::default()))
+        .expect("the list")
+        .into_iter()
+        .map(|item| item.title)
+        .collect();
+    assert_eq!(
+        titles,
+        ["written for a caller that left"],
+        "the write was made"
+    );
+}
+
+/// A fence that records the thread it was run on.
+#[derive(Default)]
+struct FenceOnItsThread {
+    ran_on: std::sync::Mutex<Option<std::thread::ThreadId>>,
+}
+
+impl crate::WorkGraphAdmissionFence for FenceOnItsThread {
+    fn execute_if_current(
+        &self,
+        _realm_id: &str,
+        _namespace: &WorkNamespace,
+        _admission: &crate::WorkAdmission,
+        operation: Box<dyn FnOnce() -> Result<(), crate::WorkGraphError> + '_>,
+    ) -> Result<(), crate::WorkGraphError> {
+        *self.ran_on.lock().expect("the fence's record") = Some(std::thread::current().id());
+        operation()
+    }
+}
+
+/// A fence is the host's own callback, run inside the insert it admits. It
+/// runs on the thread the host called the store from, as before.
+#[tokio::test]
+async fn a_fence_of_the_host_runs_on_the_thread_the_host_called_from() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = opened(&dir.path().join("workgraph.sqlite3"));
+    let fence = Arc::new(FenceOnItsThread::default());
+    service_over(&store)
+        .create_idempotent_with_fence(
+            crate::WorkAdmissionKey::new("setup-1").expect("a key"),
+            titled("under a fence"),
+            fence.clone(),
+        )
+        .await
+        .expect("the fenced create");
+    assert_eq!(
+        *fence.ran_on.lock().expect("the fence's record"),
+        Some(std::thread::current().id())
+    );
+}
+
+/// The warnings a row's thread, and the store work handed over from it,
+/// wrote: each line as its fields.
+#[derive(Clone, Default)]
+struct WarnLines(Arc<std::sync::Mutex<Vec<WarnLine>>>);
+
+#[derive(Debug, Clone, Default)]
+struct WarnLine(std::collections::BTreeMap<String, String>);
+
+impl WarnLine {
+    fn text(&self, field: &str) -> Option<&str> {
+        self.0.get(field).map(String::as_str)
+    }
+
+    fn number(&self, field: &str) -> Option<u64> {
+        self.text(field)?.parse().ok()
+    }
+}
+
+impl tracing::field::Visit for WarnLine {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0
+            .insert(field.name().to_string(), format!("{value:?}"));
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.0.insert(field.name().to_string(), value.to_string());
+    }
+
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        self.0.insert(field.name().to_string(), value.to_string());
+    }
+}
+
+impl tracing::Subscriber for WarnLines {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::WARN
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut line = WarnLine::default();
+        event.record(&mut line);
+        self.0.lock().expect("the lines").push(line);
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+/// A store call that took longer than the threshold says so in the host's
+/// log once it has ended, with the time of each of its parts: the wait for
+/// the write lock is in the body, and is no longer silent.
+#[test]
+fn a_store_call_that_was_slow_says_so_with_the_time_of_each_part() {
+    let slow = crate::store::slow_call::SLOW_STORE_CALL;
+    let lines = WarnLines::default();
+    let _capturing = tracing::subscriber::set_default(lines.clone());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a current-thread runtime");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("workgraph.sqlite3");
+    let store = opened(&path);
+    let service = service_over(&store);
+
+    // A call that is not slow says nothing.
+    runtime
+        .block_on(service.create(titled("a write that did not wait")))
+        .expect("the write");
+    let said = |lines: &WarnLines| -> Vec<WarnLine> {
+        lines
+            .0
+            .lock()
+            .expect("the lines")
+            .iter()
+            .filter(|line| line.text("message") == Some("workgraph store call was slow"))
+            .cloned()
+            .collect()
+    };
+    assert!(said(&lines).is_empty(), "{:?}", said(&lines));
+
+    // The lock is held for longer than the threshold, then released.
+    let held = HeldWriteLock::take(&path);
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(slow + Duration::from_millis(300));
+        held.release();
+    });
+    runtime
+        .block_on(service.create(titled("the write that waited")))
+        .expect("the write is made once the lock is free");
+    releaser.join().expect("the lock was released");
+
+    let said = said(&lines);
+    assert_eq!(said.len(), 1, "one line for the one slow call: {said:?}");
+    let line = &said[0];
+    let slow_ms = u64::try_from(slow.as_millis()).expect("milliseconds");
+    assert_eq!(line.text("call"), Some("write"), "{line:?}");
+    assert_eq!(line.text("ended_in"), Some("body"), "{line:?}");
+    assert!(
+        line.number("body_ms").is_some_and(|body| body >= slow_ms),
+        "the wait for the lock is the body's: {line:?}"
+    );
+    // Each part is written in whole milliseconds, so the parts may add up
+    // to as much as two milliseconds less than the whole.
+    let total = line.number("total_ms").expect("total");
+    let of_the_parts = line.number("open_ms").expect("open")
+        + line.number("schema_check_ms").expect("schema check")
+        + line.number("body_ms").expect("body");
+    assert!(
+        of_the_parts <= total && total - of_the_parts <= 2,
+        "the parts are the whole: {line:?}"
+    );
+    assert_eq!(
+        line.number("slow_calls_not_reported_before"),
+        Some(0),
+        "{line:?}"
+    );
+    assert!(
+        line.text("path")
+            .is_some_and(|path| path.ends_with("workgraph.sqlite3")),
+        "{line:?}"
+    );
+}
+
 /// Why the store's work is handed to a blocking thread and is not blocked
 /// in place: tokio refuses blocking in place, with a panic, in two places
 /// where a store call is made, and its own word for the kind of runtime

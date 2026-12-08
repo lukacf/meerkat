@@ -570,6 +570,38 @@ Snapshots are single-namespace atomic observations containing captured store
 time, event high-water mark, bounded items, included edges/attention bindings,
 and machine-derived `ready_item_ids`.
 
+## The SQLite Store And The Runtime
+
+A call on the SQLite WorkGraph store opens the store's file, checks its
+schema and runs one transaction. The store hands that work to a blocking
+thread and the caller awaits the answer, as the session, runtime and mob
+stores do with theirs. A call that waits for the file's write lock, or reads
+many rows, therefore holds no worker thread of the runtime and none of the
+other calls of its tool batch.
+
+- A transaction is not interrupted. A caller that is dropped while its call
+  runs (a tool call past its deadline, an aborted task) does not stop it:
+  the transaction runs to its end, so a write whose caller was told of a
+  timeout may still have been made. A host that drops such tasks can wait
+  for their store work with a store work owner
+  (`meerkat_core::store_work::with_store_work_owner`).
+- A call that carries a callback of the host's runs on the thread the host
+  called from: a keyed create under an admission fence, and an order step
+  committed under a hold.
+- With no tokio runtime in its context, a call runs on the caller's thread.
+- The calls of the responsibility register's store and of the attention
+  ledger are not handed over.
+
+A call that took one second or longer writes one WARN line to the host's log
+once it has ended, `workgraph store call was slow`. It carries `call` (`read`
+or `write`), `total_ms`, and the time of the call's parts: `open_ms` (the
+connection, with the wait for a maintenance fence), `schema_check_ms`, and
+`body_ms` (the transaction, with its wait for the file's write lock, and the
+close of the connection). `ended_in` names the part that was running when
+the call ended. One store writes at most one such line in ten seconds, and
+`slow_calls_not_reported_before` says how many slow calls it left out since
+the last one.
+
 ## Waits
 
 A wait records that somebody wants to be told when an item reaches a

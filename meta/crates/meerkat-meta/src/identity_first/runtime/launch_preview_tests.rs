@@ -347,7 +347,7 @@ fn the_session_follows_cores_answer_and_cores_records() {
                 ..StoredLife::default()
             }
         ),
-        NextSession::Stored(session.clone())
+        NextSession::Stored(session)
     );
     assert_eq!(
         next_session(Reason::OwnedByStore, &StoredLife::default()),

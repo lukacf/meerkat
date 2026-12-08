@@ -9577,9 +9577,12 @@ Known limits:
 - **Edits from an older view.** An update is checked against the revision
   the gateway read for that call, so an edit made from an older view of a
   schedule still replaces a newer one.
-- **Names reused.** A schedule of an agent that is deleted stays until it is
-  deleted, and fires into a new agent declared later under the same name,
-  as its sender, while that sender may still send to it.
+- **Names reused.** A surviving Console schedule addresses a member by name,
+  but reusing the name does not guarantee delivery. If the schedule belonged
+  to a private member who has ended, the gateway does not send to the new
+  holder. If the gateway cannot establish who held the name, the occurrence
+  fails without sending, and the schedule is kept. See
+  [When a member name changes hands](/concepts/scheduling#when-a-member-name-changes-hands).
 
 ### Scheduling migration
 

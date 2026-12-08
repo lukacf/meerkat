@@ -326,6 +326,11 @@ them.
   delivery, with `StaleSessionBinding` reserved for the remaining stale-session
   cases.
 
+- The deferred catalog notice, and the typed delta beside it, name only tools
+  offered to the model. A deferred-eligible tool whose audience leaves the
+  model out is not named, as it is in no model request, no search answer and
+  no accepted load.
+
 - The mobs guide, the built-in tools reference and the documentation of
   `MobHandle::member_recorded_progress` said more than the mob does. They
   said that the mob records a member's work in flight and health class when

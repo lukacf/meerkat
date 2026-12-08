@@ -37,6 +37,13 @@ them.
 
 ### Added
 
+- Machine verification exercises 43 placed-completion custody and replay
+  actions through the original lifecycle and recovery paths. Seven real TLC
+  controls detect missing replay/recovery coverage, broken partition or
+  sequence updates, and overlapping replay guards. Eleven remaining guard
+  pairs receive conditional proofs from the existing invariants, with native
+  assumption-removal controls and an independent finite oracle.
+
 - Remote-turn TLC coverage now requires 29 original actions across Running,
   Stopped and Completed, with separate committed/resolved replay paths and
   controls for missing coverage, broken custody partitions and guard overlap.

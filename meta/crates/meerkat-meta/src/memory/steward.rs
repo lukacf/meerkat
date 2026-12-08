@@ -12228,3 +12228,8 @@ mod tests {
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 mod render_once_tests;
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+mod stage_guidance_tests;

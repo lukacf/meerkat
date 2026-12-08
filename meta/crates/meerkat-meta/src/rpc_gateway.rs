@@ -27443,6 +27443,12 @@ mod host_app_routes_tests {
 mod gateway_console_nested_mob_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+#[path = "gateway_stage_guidance_tests.rs"]
+mod gateway_stage_guidance_tests;
+
+#[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod gateway_lost_job_cancel_request_tests {

@@ -970,7 +970,8 @@ fn no_policy_for(change: &IdentityChangeSpec) -> IdentityRefusal {
 /// no identity creation policy (or one whose `enabled` is false).
 fn no_policy(kind: IdentityRefusalKind) -> IdentityRefusal {
     IdentityRefusal::new(kind).with_detail(
-        "This launch gives no identity creation policy, so no agent is created or changed at          run time: nothing was changed. Its agents are still read.",
+        "This launch gives no identity creation policy, so no agent is created or changed at \
+         run time: nothing was changed. Its agents are still read.",
     )
 }
 

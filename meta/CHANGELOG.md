@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- The refusal of a change of a long-term agent on a launch that gives no
+  enabled identity policy (`change_denied`, "This launch gives no identity
+  creation policy, ...") says its sentence with single spaces. The text
+  held a run of ten spaces between "changed at" and "run time", which a
+  caller that shows or logs the sentence showed as written. The refusal's
+  code, kind and members are unchanged.
+
 ### Security
 
 - `serde_json` is updated from 1.0.154 to 1.0.157 for RUSTSEC-2026-0649 and

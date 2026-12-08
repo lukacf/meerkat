@@ -904,7 +904,7 @@ those controls; set `MACHINE_EXCLUSIVITY_GROUP=mob` to run a single group.
 
 At most two groups run concurrently. Each runner uses one TLC process
 with four workers, a 10 GiB heap and a 512 MiB young generation. Group limits
-are 110, 60, 100, 80 and 135 minutes respectively. These are projections: scale
+are 110, 65, 100, 80 and 135 minutes respectively. These are projections: scale
 the measured group and control time by the slow hosted factor 2.13, add 30
 minutes for setup, then allow at least 1.3 times that whole figure. Every later
 coverage addition must recalculate its group's budget. The coverage
@@ -1018,8 +1018,8 @@ overlaps, leaving 250. Live-token known guards close twenty more, leaving 230.
 Known-key map congruence removes twelve Mob checker gaps, leaving 218.
 Bounded-successor reasoning removes three playback checker gaps, leaving 215.
 The measured action-firing ratchet now allows 21 unresolved pairs with neither
-action firing for MeerkatMachine and 44 for MobMachine, and zero for every
-other machine: 65 of 215 in total. This differs from the 177 pairs blocked by
+action firing for MeerkatMachine and 7 for MobMachine, and zero for every
+other machine: 28 of 215 in total. This differs from the 177 pairs blocked by
 empty domains in the ordinary CI profiles. The nightly lane does not claim
 that all 215 pairs have been
 exercised, or that one representative owner covers every claim.
@@ -1226,8 +1226,8 @@ This adds no arithmetic assumption about native `u64` overflow and no new
 invariant. All twelve pairs remain in the baseline, attributed to the named
 invariant. With the three playback pairs removed by the bounded-successor
 proof and the supersession attribution below, the baseline has 215 entries:
-70 invariant-attributed and 145 unproven, including the remote-turn and
-placed-completion attributions below.
+95 invariant-attributed and 120 unproven, including the custody and
+retained-correlation attributions below.
 
 Three supersession pairs use the existing
 `live_delegation_terminal_is_worker_bound` invariant. Cancellation requires a
@@ -1299,6 +1299,40 @@ both actions firing and 44 had neither, down from 55. Its original 63
 empty-domain pairs remain visible. Nightly reserves another 75 local seconds
 for the witness and controls; the slow-runner projection is 3,570.13 seconds,
 within the existing 60-minute budget. Hosted timing remains unmeasured.
+
+Twenty-five placed-kickoff pairs use existing invariants: 24 use
+`placed_kickoff_custody_sets_are_disjoint`, and one uses
+`retained_placed_kickoff_correlations_are_injective_and_live`. The native
+controls require quantified-domain membership from the original guards and
+remove each necessary premise. Two independent finite interpretations cover
+16 membership assignments each, for two obligations and two identities.
+The 25 pairs stay in the baseline. Starting-versus-Cancelled phase exclusions
+are not inferred from these custody invariants; those pairs remain unproven.
+
+The kickoff supplement requires 88 original checked actions, from recovery
+of an autonomous placed member through kickoff, host outcomes, cancellation,
+acknowledgement, disposal and replay in Running, Stopped and Completed. It
+keeps the generated model, initializer, guards and invariants unchanged and
+retains Deep cardinality bounds with an explicit 12-step limit. Original late
+cancellation replay actions keep the witness from introducing artificial dead
+ends; deadlock checking remains enabled. A separate run restricts host-outcome
+replays to cancelled members, so successful normal replays cannot stand in for
+late results after cancellation.
+
+Seven real TLC runs cover the positive witness, omitted after-cancellation
+coverage, restricted cancelled-member replays, broken custody partition,
+missing retained input binding, a cancellation update retaining Starting,
+and a weakened cancellation guard. The last two fail
+`NoAmbiguousTransition`; no undeclared phase invariant is inserted to make
+these tests pass. No Destroyed custody execution is claimed. Nightly runs the
+controls in the Mob group and reserves another 100 local seconds: the projected
+3,847.03 seconds fit its new 65-minute limit. Hosted timing remains unmeasured.
+
+The local positive kickoff witness generated 3,668 states (707 distinct).
+Seven TLC runs plus the profile contract took 61.18 test seconds with four
+workers and a 10 GiB heap. The complete Mob sweep took 113.83 seconds: 58 of
+its 65 unresolved pairs had both actions firing, and seven had neither, down
+from 44. Its original 63 empty-domain pairs remain visible.
 
 Playback advance and replay compare the same stored segment with the previous
 segment and its successor. Both guards bound the previous segment below

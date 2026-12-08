@@ -37,6 +37,11 @@ them.
 
 ### Added
 
+- Machine verification exercises 88 placed-kickoff actions, including late
+  host outcomes after cancellation, with seven real TLC control runs. Native
+  checks attribute 25 replay pairs to existing custody and retained-binding
+  invariants while keeping undeclared phase exclusions explicit as unproven.
+
 - Machine verification exercises 43 placed-completion custody and replay
   actions through the original lifecycle and recovery paths. Seven real TLC
   controls detect missing replay/recovery coverage, broken partition or

@@ -1029,14 +1029,6 @@ export interface PendingMemoryPromotionsResult {
   readonly promotions: readonly PendingMemoryPromotion[];
 }
 
-function stringField(d: Record<string, unknown>, field: string, label: string): string {
-  const value = d[field];
-  if (typeof value !== "string") {
-    throw new Error(`${label}.${field} must be a string`);
-  }
-  return value;
-}
-
 function stringOrNullField(
   d: Record<string, unknown>,
   field: string,

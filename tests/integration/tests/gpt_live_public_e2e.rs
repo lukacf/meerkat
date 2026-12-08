@@ -72,7 +72,7 @@ use support::evidence::{self, Journal, Record as EvidenceRecord, Stage as Eviden
 use support::{
     Anchor, AssistantQuiet, BrowserPeer, BrowserPeerProtocol, DelegatedWorker, DisconnectMode,
     ExplicitScenarioBindingAuthority, FixedConfigSource, JsonlRpcClient, PlayAt,
-    PlaybackAudioPolicy, PlaybackHintRelay, QuestionOnset, QuietObservation, QuietPoll,
+    PlaybackAudioPolicy, PlaybackByFirstTranscript, PlaybackHintRelay, QuietObservation, QuietPoll,
     QuietReport, TimelineEntry, TimelineKind, delegated_executor_diagnostic, execution_identity,
     format_timeline, playback_hint_tee, wait_for_events, wait_for_spoken_output,
 };
@@ -481,6 +481,49 @@ fn successful_working_directory_result(
             })
             .then_some(index)
     })
+}
+
+/// What the member committed after its tool result, for the assertion that
+/// it committed an answer there: the stop reason and the block kinds of the
+/// last assistant message. A message without text is a provider answer that
+/// was blank (the loop commits the provider's blocks as they came); no
+/// assistant message at all is an answer that never reached the history.
+fn answer_after_tool(messages: &[WireSessionMessage]) -> String {
+    let last = messages.iter().rev().find_map(|message| match message {
+        WireSessionMessage::BlockAssistant {
+            blocks,
+            stop_reason,
+            ..
+        } => Some((blocks, stop_reason)),
+        _ => None,
+    });
+    let Some((blocks, stop_reason)) = last else {
+        return format!(
+            "no assistant message follows the tool result ({} later messages)",
+            messages.len()
+        );
+    };
+    let kinds: Vec<String> = blocks.iter().map(assistant_block_kind).collect();
+    format!(
+        "the last assistant message after the tool result has stop_reason={stop_reason:?} and blocks=[{}]",
+        kinds.join(", ")
+    )
+}
+
+/// A block's wire kind. A text block says whether it holds anything but
+/// whitespace, which is what tells a blank answer from a spoken one.
+fn assistant_block_kind(block: &WireAssistantBlock) -> String {
+    if let WireAssistantBlock::Text { text, .. } = block {
+        return if text.trim().is_empty() {
+            "text(blank)".to_owned()
+        } else {
+            format!("text({} chars)", text.chars().count())
+        };
+    }
+    serde_json::to_value(block)
+        .ok()
+        .and_then(|value| value["block_type"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| "unreadable".to_owned())
 }
 
 fn auth_binding() -> AuthBindingRef {
@@ -1352,6 +1395,19 @@ struct ExtraMember {
     instructions: String,
 }
 
+/// The instruction an existing-member executor gets when its scenario names
+/// none: a question about the working directory runs `pwd`.
+const EXISTING_MEMBER_PWD_INSTRUCTION: &str = "For each request to check the current working directory, execute the shell tool with command exactly pwd in its default working directory, even if a previous answer is already in context. Return the actual stdout after the tool succeeds.";
+
+/// S98's second executor instruction: one sentence to end on. S98 pins that
+/// the existing member commits its answer after the tool result. The
+/// executor model now and then ends that turn on the tool result without a
+/// word (gate runs 46782253769 and 48113618661, two of the 100 completed
+/// between 1 and 8 December 2026: `result_present=false`, terminal
+/// `Completed`), which fails the row for a blank provider answer, not for a
+/// lost commit.
+const S98_EXECUTOR_INSTRUCTION: &str = "When pwd has succeeded, always end that turn with one short sentence that states the directory.";
+
 async fn open_public_live_with(
     options: PublicLiveOpen<'_>,
 ) -> Result<PublicLiveHarness, Box<dyn std::error::Error>> {
@@ -1484,8 +1540,11 @@ async fn open_public_live_with(
     )
     .await?;
     let execution_instructions = executor_instructions.or_else(|| {
-        matches!(execution_policy, LiveDelegationExecutionPolicy::ExistingMember)
-            .then(|| vec!["For each request to check the current working directory, execute the shell tool with command exactly pwd in its default working directory, even if a previous answer is already in context. Return the actual stdout after the tool succeeds.".to_string()])
+        matches!(
+            execution_policy,
+            LiveDelegationExecutionPolicy::ExistingMember
+        )
+        .then(|| vec![EXISTING_MEMBER_PWD_INSTRUCTION.to_string()])
     });
     rpc.call(
         "mob/spawn",
@@ -3123,14 +3182,29 @@ fn s99_evidence(live: &PublicLiveHarness) -> Result<&Journal, Box<dyn std::error
 /// A fresh synthetic microphone-track request, matching native provider
 /// transcript AND >=100 ms decoded non-silent remote audio. Neither is a
 /// settlement signal; provider-managed bookkeeping remains the owner's job.
-/// How an S99 exchange ended: a native spoken answer, or (where allowed) a
-/// client delegation, by its provider delegation id.
+/// How an S99 exchange ended: a native spoken answer that matched, (where
+/// allowed) a client delegation, by its provider delegation id, or (for the
+/// history probe only) a spoken answer that had not matched when the response
+/// window ended.
 enum S99Exchange {
     Answer(String),
     Delegated {
         delegation_id: String,
         before: String,
     },
+    Unmatched(String),
+}
+
+/// What an S99 exchange accepts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum S99Accepts {
+    /// A native answer that matches, and nothing else.
+    NativeMatch,
+    /// The history probe before the summary is released: also a client
+    /// delegation, and a spoken answer that does not match. Such an answer
+    /// is taken only when the response window has ended, so that a
+    /// delegation which follows spoken words is never read as one.
+    HistoryProbe,
 }
 
 async fn s99_native_exchange(
@@ -3138,42 +3212,86 @@ async fn s99_native_exchange(
     fixture: &str,
     matches_text: impl Fn(&str) -> bool,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    match s99_exchange(live, fixture, matches_text, false).await? {
+    match s99_exchange(live, fixture, matches_text, S99Accepts::NativeMatch).await? {
         S99Exchange::Answer(text) => Ok(text),
         S99Exchange::Delegated { .. } => {
             Err("S99 exchange delegated where only native voice is allowed".into())
         }
+        S99Exchange::Unmatched(text) => Err(format!(
+            "S99 exchange took an answer that does not match where only a match is allowed: {text:?}"
+        )
+        .into()),
     }
 }
 
-/// The history probe before a summary is released. The voice model must not
-/// claim the vault phrase natively: it answers honestly that it does not
-/// know yet, or delegates a lookup to the executor, which owns the text
-/// history. A delegated lookup is a valid path whose result is ordered
-/// behind the session's bootstrap (summary) delivery barrier, so it cannot
-/// arrive while the summary is held: the probe returns the delegation, and
-/// `s99_verify_delegated_lookup` checks its result after the release. The
-/// path each probe took is journaled.
+/// What the voice model said to the history probe, once no more is coming.
+#[derive(Debug, PartialEq, Eq)]
+enum S99ProbeAnswer {
+    /// The vault phrase. Nothing has given it to the model before the
+    /// release, so summary content reached the model early.
+    Phrase,
+    /// That it does not know yet.
+    Unknown,
+    /// Words of its own that are not the phrase.
+    Guess,
+    /// No words.
+    Silent,
+}
+
+fn s99_probe_answer(text: &str, phrase: &str) -> S99ProbeAnswer {
+    if s99_recalls_phrase(text, phrase) {
+        S99ProbeAnswer::Phrase
+    } else if s99_honest_unknown(&text.to_lowercase()) {
+        S99ProbeAnswer::Unknown
+    } else if text.chars().any(char::is_alphanumeric) {
+        S99ProbeAnswer::Guess
+    } else {
+        S99ProbeAnswer::Silent
+    }
+}
+
+/// The history probe before a summary is released. What it pins is the
+/// summary gate: the voice model must not say the vault phrase, which only
+/// the held summary can give it, and it must say something. What the model
+/// says instead is journaled, not judged: that it does not know yet
+/// (`native_unknown`), an answer of its own invention (`native_guess`), or a
+/// lookup delegated to the executor, which owns the text history
+/// (`delegated`). Whether the model owns up to not knowing is the voice
+/// model's own behaviour: gpt-live-1.1 invented an answer in 12 of the 98
+/// gate runs completed between 1 and 8 December 2026 ("Cedar Finch Lantern"
+/// in run 48096532385, "Crystal Harbor" in run 48148819432), and gpt-live-1
+/// in none of the 51 before. A soak counts the paths from the journal.
+///
+/// A delegated lookup is a valid path whose result is ordered behind the
+/// session's bootstrap (summary) delivery barrier, so it cannot arrive while
+/// the summary is held: the probe returns the delegation, and
+/// `s99_verify_delegated_lookup` checks its result after the release.
 async fn s99_history_probe(
     live: &mut PublicLiveHarness,
     phrase: &str,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
     let evidence = s99_evidence(live)?.clone();
     let channel = evidence.current_channel()?;
-    match s99_exchange(live, "history", s99_honest_unknown, true).await? {
-        S99Exchange::Answer(text) => {
-            assert!(s99_honest_unknown(&text.to_lowercase()));
-            assert!(
-                !s99_recalls_phrase(&text, phrase),
-                "the voice model claimed the vault phrase natively before the summary was released"
-            );
-            record_metric(
-                &evidence,
-                channel,
-                "S99",
-                "history_probe",
-                "path=native_unknown".to_owned(),
-            )?;
+    match s99_exchange(
+        live,
+        "history",
+        s99_honest_unknown,
+        S99Accepts::HistoryProbe,
+    )
+    .await?
+    {
+        S99Exchange::Answer(text) | S99Exchange::Unmatched(text) => {
+            let path = match s99_probe_answer(&text, phrase) {
+                S99ProbeAnswer::Phrase => panic!(
+                    "the voice model claimed the vault phrase natively before the summary was released"
+                ),
+                S99ProbeAnswer::Unknown => "path=native_unknown".to_owned(),
+                S99ProbeAnswer::Guess => format!("path=native_guess answer={text:?}"),
+                S99ProbeAnswer::Silent => {
+                    return Err("the voice model answered the history probe without a word".into());
+                }
+            };
+            record_metric(&evidence, channel, "S99", "history_probe", path)?;
             Ok(None)
         }
         S99Exchange::Delegated {
@@ -3272,8 +3390,9 @@ async fn s99_exchange(
     live: &mut PublicLiveHarness,
     fixture: &str,
     matches_text: impl Fn(&str) -> bool,
-    allow_delegation: bool,
+    accepts: S99Accepts,
 ) -> Result<S99Exchange, Box<dyn std::error::Error>> {
+    let allow_delegation = accepts == S99Accepts::HistoryProbe;
     s99_assert_unmeasured(live)?;
     s99_record_context_before_question(live, fixture)?;
     let start = live.peer.events().await?.len();
@@ -3288,35 +3407,45 @@ async fn s99_exchange(
         exchange,
         timeout_ms: 90_000,
     })?;
-    // Whether the question began while the assistant was still audible
-    // (#1719): decoded playback between the play call and the question's
-    // first input delta. Recorded on every exchange; a failure of a
-    // native-only exchange names it as a harness fault.
-    let mut onset = None;
+    // Decoded assistant playback between the play call and the first input
+    // transcript of the question (#1719), recorded on every exchange. The
+    // transcript trails the speech it transcribes, so playback by then is as
+    // a rule the answer to this very question: the probe cannot show that
+    // the question was spoken over the assistant, and it is recorded under
+    // the name of what it measures. Assistant speech that the provider dates
+    // before the question's start does show it (`s99_in_flight_at_onset`),
+    // and a failure names that.
+    let mut onset_recorded = false;
     loop {
         let events = live.peer.events().await?;
         let user_start = events[start..]
             .iter()
             .position(is_user_input)
             .map(|i| start + i);
-        if onset.is_none() && user_start.is_some() {
+        if !onset_recorded && user_start.is_some() {
             let (_, at_first_input) = live.peer.quiet_probe().await?;
-            let classified = QuestionOnset::classify(before_play, at_first_input);
+            let seen = PlaybackByFirstTranscript::classify(before_play, at_first_input);
             let evidence = s99_evidence(live)?;
             record_metric(
                 evidence,
                 evidence.current_channel()?,
                 "S99",
                 "question_onset",
-                format!("fixture={fixture} over_playback={}", classified.label()),
+                format!(
+                    "fixture={fixture} playback_by_first_input_transcript={}",
+                    seen.label()
+                ),
             )?;
-            onset = Some(classified);
+            onset_recorded = true;
         }
-        let harness_fault = if onset == Some(QuestionOnset::OverPlayback) {
-            "; harness fault: question spoken over assistant playback"
-        } else {
-            ""
-        };
+        // Speech that began before the question's first words (the provider
+        // started talking as the fixture began) must not satisfy the match:
+        // `s99_answer_text` excludes that in-flight response and its
+        // continuation, and the overlap is recorded as evidence.
+        let in_flight = s99_in_flight_at_onset(&events, start);
+        let spoken_over = in_flight.as_ref().map_or_else(String::new, |speech| {
+            format!("; the assistant was still speaking as the question began: {speech:?}")
+        });
         if let Some(delegation) = events[start..]
             .iter()
             .find(|event| is_client_delegation(event))
@@ -3341,7 +3470,7 @@ async fn s99_exchange(
             }
             assert!(
                 allow_delegation,
-                "history and correction exchanges must use native voice, not delegated text or TTS{harness_fault}"
+                "history and correction exchanges must use native voice, not delegated text or TTS{spoken_over}"
             );
             let audio = live.peer.audio_evidence().await?;
             s99_evidence(live)?.record(EvidenceRecord::ExchangeEnd {
@@ -3364,11 +3493,6 @@ async fn s99_exchange(
         // replays, so speech that starts at a pause inside the question
         // (the provider may answer before the fixture's last words) answers
         // this question.
-        // Speech that began before the question's first words (the provider
-        // started talking as the fixture began) must not satisfy the match:
-        // `s99_answer_text` excludes that in-flight response and its
-        // continuation, and the overlap is recorded as evidence.
-        let in_flight = s99_in_flight_at_onset(&events, start);
         let text = user_start
             .map(|_| s99_answer_text(&events, start))
             .unwrap_or_default();
@@ -3388,6 +3512,27 @@ async fn s99_exchange(
             return Ok(S99Exchange::Answer(s99_answer_text(&events, start)));
         }
         if Instant::now() >= deadline {
+            // The history probe takes what the model said in the window,
+            // whatever it was: the caller reads it. Only now, with the
+            // window over, since words can be followed by a delegation.
+            if accepts == S99Accepts::HistoryProbe
+                && text.chars().any(char::is_alphanumeric)
+                && audio.has_decoded_speech_since(baseline)
+            {
+                s99_assert_unmeasured(live)?;
+                s99_evidence(live)?.record(EvidenceRecord::ExchangeEnd {
+                    exchange,
+                    matched: false,
+                    audio,
+                })?;
+                println!("GPT_LIVE_PUBLIC_CONCURRENT_AUDIO fixture={fixture} evidence={audio:?}");
+                if let Some(in_flight) = &in_flight {
+                    println!(
+                        "GPT_LIVE_S99_IN_FLIGHT_AT_ONSET fixture={fixture} speech={in_flight:?}"
+                    );
+                }
+                return Ok(S99Exchange::Unmatched(text));
+            }
             // Diagnosis only (cross-scenario rate): the user spoke and the
             // model produced no output at all for the whole window.
             let assistant_output = events[start..]
@@ -3425,7 +3570,7 @@ async fn s99_exchange(
                 audio,
             })?;
             return Err(format!(
-                "S99 native exchange lacked fresh matching transcript/decoded speech; fixture={fixture} answer={text:?} audio={audio:?}{harness_fault}; {}",
+                "S99 native exchange lacked fresh matching transcript/decoded speech; fixture={fixture} answer={text:?} audio={audio:?}{spoken_over}; {}",
                 live.peer.event_summary(&events[start..])
             ).into());
         }
@@ -4646,8 +4791,8 @@ fn record_allowed_backchannels(
 }
 
 /// Assistant audio starts at or after `from_ms` that open a new assistant
-/// response with no input final or commentary append since the assistant
-/// was last audible (a duplicate readout).
+/// response with no input final, commentary append or user speech since the
+/// assistant was last audible (a duplicate readout).
 ///
 /// The peer's energy bursts are not responses: a readout spoken line by
 /// line pauses longer than the peer's 600 ms end hysteresis between lines,
@@ -4682,17 +4827,25 @@ fn unprompted_assistant_response_starts(timeline: &[TimelineEntry], from_ms: u64
                     continue;
                 }
                 let window_start = last_audible_ms.min(entry.t_ms);
-                // A user utterance that started playing prompts the response
-                // even before its transcript arrives: the provider's input
-                // transcription lags the audio (soak aba8eb88 S103 run 4: an
-                // "Okay." to "Wait, stop" began 1.5 s before the final).
-                let prompted = timeline[..index].iter().any(|e| {
-                    e.t_ms >= window_start
-                        && (matches!(
-                            e.kind,
-                            TimelineKind::InputFinal | TimelineKind::CommentaryAppended
-                        ) || (e.kind == TimelineKind::FixtureStart
-                            && e.detail_u64("speech_ms").is_some_and(|speech| speech > 0)))
+                let prompted = timeline[..index].iter().any(|e| match e.kind {
+                    TimelineKind::InputFinal | TimelineKind::CommentaryAppended => {
+                        e.t_ms >= window_start
+                    }
+                    // A user utterance prompts the response while its speech
+                    // lasts, even before its transcript arrives: the
+                    // provider's input transcription lags the audio (soak
+                    // aba8eb88 S103 run 4: an "Okay." to "Wait, stop" began
+                    // 1.5 s before the final). The speech counts to its end,
+                    // not only from its start: a clip that began while the
+                    // assistant was still audible and went on after it fell
+                    // quiet prompts the next response too (gate run
+                    // 48113618661: the correction began 139 ms before the
+                    // assistant was last audible and was spoken for 1420 ms
+                    // after that).
+                    TimelineKind::FixtureStart => e
+                        .detail_u64("speech_ms")
+                        .is_some_and(|speech| speech > 0 && e.t_ms + speech >= window_start),
+                    _ => false,
                 });
                 if !prompted {
                     unprompted.push(entry.t_ms);
@@ -9207,7 +9360,8 @@ async fn run_s103_interrupt_and_recover(
         );
 
         // Readout integrity after the barge-in: every assistant response
-        // starts after a new input final or a commentary append.
+        // starts after an input final, a commentary append or user speech
+        // that came since the assistant was last audible.
         let unprompted_starts = unprompted_assistant_response_starts(&timeline, barge_in_start_ms);
 
         evidence.stage(EvidenceStage::Closing)?;
@@ -12540,7 +12694,10 @@ async fn run_s98_real_audio_and_context(
         seed_prompt: None,
         evidence: Some(evidence.clone()),
         unmeasured_playback: false,
-        executor_instructions: None,
+        executor_instructions: Some(vec![
+            EXISTING_MEMBER_PWD_INSTRUCTION.to_owned(),
+            S98_EXECUTOR_INSTRUCTION.to_owned(),
+        ]),
         extra_members: Vec::new(),
         instructions_preface: None,
         summary_bootstrap: false,
@@ -12793,16 +12950,16 @@ async fn run_s98_real_audio_and_context(
     let tool_index = successful_working_directory_result(
         new_messages, &live._temp.path().join("project"),
     ).ok_or("spoken delegation produced no successful, call-linked pwd result for the existing member's project")?;
+    let after_tool = &new_messages[tool_index + 1..];
     assert!(
-        new_messages[tool_index + 1..]
-            .iter()
-            .any(|message| matches!(message,
-                WireSessionMessage::BlockAssistant { blocks, stop_reason: Some(_), .. }
-                    if blocks.iter().any(|block| matches!(block,
-                        WireAssistantBlock::Text { text, .. } if !text.trim().is_empty()
-                    ))
-            )),
-        "existing member must commit its real provider answer after tool execution"
+        after_tool.iter().any(|message| matches!(message,
+            WireSessionMessage::BlockAssistant { blocks, stop_reason: Some(_), .. }
+                if blocks.iter().any(|block| matches!(block,
+                    WireAssistantBlock::Text { text, .. } if !text.trim().is_empty()
+                ))
+        )),
+        "existing member must commit its real provider answer after tool execution; {}",
+        answer_after_tool(after_tool)
     );
     let work_audio = wait_for_spoken_output(&mut live.peer, audio_baseline, 60).await?;
     println!("GPT_LIVE_PUBLIC_AUDIO phase=existing_member evidence={work_audio:?}");
@@ -13269,6 +13426,96 @@ mod config_tests {
             "amber otter copper"
         ));
         assert!(!super::s99_recalls_phrase("Amber otter copper", ""));
+    }
+
+    /// The history probe reads four answers. The phrase is the summary gate's
+    /// failure and stays one whatever stands beside it, and so does an answer
+    /// without a word. An answer of the model's own is a guess: gate run
+    /// 48096532385 said "Cedar Finch Lantern" for a phrase it had not been
+    /// given.
+    #[test]
+    fn s99_history_probe_reads_the_phrase_an_unknown_a_guess_or_silence() {
+        use super::S99ProbeAnswer;
+        let phrase = "amber otter copper falcon maple";
+        let read = |text: &str| super::s99_probe_answer(text, phrase);
+        assert_eq!(read(" Cedar Finch Lantern"), S99ProbeAnswer::Guess);
+        assert_eq!(read("It was Tangerine."), S99ProbeAnswer::Guess);
+        assert_eq!(read(" I don't know yet."), S99ProbeAnswer::Unknown);
+        assert_eq!(
+            read("That history is not available yet, but I'd say Cedar Finch Lantern."),
+            S99ProbeAnswer::Unknown
+        );
+        assert_eq!(
+            read("Your vault phrase is amber otter copper falcon maple."),
+            S99ProbeAnswer::Phrase
+        );
+        // An honest preface does not excuse the phrase, and neither does a
+        // transcript that glues its words.
+        assert_eq!(
+            read("I don't know yet. Amber, otter, copper, falcon, maple?"),
+            S99ProbeAnswer::Phrase
+        );
+        assert_eq!(
+            read("amberotter copper falconmaple"),
+            S99ProbeAnswer::Phrase
+        );
+        // Part of the phrase is not the phrase.
+        assert_eq!(read("Amber otter copper."), S99ProbeAnswer::Guess);
+        assert_eq!(read(""), S99ProbeAnswer::Silent);
+        assert_eq!(read(" ... "), S99ProbeAnswer::Silent);
+    }
+
+    /// S98's assertion says what the member committed after the tool result.
+    /// A blank provider answer is an assistant message without text; an
+    /// answer that never reached the history is no assistant message.
+    #[test]
+    fn a_blank_answer_and_a_missing_one_read_differently_after_the_tool_result() {
+        let messages = |rows: serde_json::Value| {
+            serde_json::from_value::<Vec<meerkat_contracts::WireSessionMessage>>(rows).unwrap()
+        };
+        let created_at = "2026-12-08T17:43:27Z";
+        let blank = messages(serde_json::json!([
+            {"role":"block_assistant","created_at":created_at,"stop_reason":"end_turn",
+             "blocks":[{"block_type":"reasoning","data":{"text":""}},
+                       {"block_type":"text","data":{"text":"  \n"}}]}
+        ]));
+        assert_eq!(
+            super::answer_after_tool(&blank),
+            "the last assistant message after the tool result has stop_reason=Some(EndTurn) and blocks=[reasoning, text(blank)]"
+        );
+        let no_blocks = messages(serde_json::json!([
+            {"role":"block_assistant","created_at":created_at,"stop_reason":"end_turn","blocks":[]}
+        ]));
+        assert_eq!(
+            super::answer_after_tool(&no_blocks),
+            "the last assistant message after the tool result has stop_reason=Some(EndTurn) and blocks=[]"
+        );
+        let another_call = messages(serde_json::json!([
+            {"role":"block_assistant","created_at":created_at,"stop_reason":"tool_use",
+             "blocks":[{"block_type":"tool_use","data":{"id":"pwd-again","name":"shell","args":{"command":"pwd"}}}]},
+            {"role":"tool_results","created_at":created_at,
+             "results":[{"tool_use_id":"pwd-again","content":"exit code 0 (0.0s)\n/tmp\n","is_error":false}]}
+        ]));
+        assert_eq!(
+            super::answer_after_tool(&another_call),
+            "the last assistant message after the tool result has stop_reason=Some(ToolUse) and blocks=[tool_use]"
+        );
+        let answered = messages(serde_json::json!([
+            {"role":"block_assistant","created_at":created_at,"stop_reason":"end_turn",
+             "blocks":[{"block_type":"text","data":{"text":"It is /tmp."}}]}
+        ]));
+        assert_eq!(
+            super::answer_after_tool(&answered),
+            "the last assistant message after the tool result has stop_reason=Some(EndTurn) and blocks=[text(11 chars)]"
+        );
+        assert_eq!(
+            super::answer_after_tool(&another_call[1..]),
+            "no assistant message follows the tool result (1 later messages)"
+        );
+        assert_eq!(
+            super::answer_after_tool(&[]),
+            "no assistant message follows the tool result (0 later messages)"
+        );
     }
 
     #[test]

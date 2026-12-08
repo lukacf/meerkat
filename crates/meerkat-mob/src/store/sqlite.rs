@@ -21521,8 +21521,8 @@ mod identity_fence_contention_tests {
     /// commit's fsync). Prints numbers, asserts nothing about them:
     ///
     /// ```text
-    /// ./scripts/repo-cargo test -p meerkat-mob --lib -- --ignored --nocapture \
-    ///     bench_convergence_status_write
+    /// ./scripts/repo-cargo test $(node scripts/core-workspace-args.mjs --tests -p meerkat-mob) \
+    ///     --lib -- --ignored --nocapture bench_convergence_status_write
     /// ```
     #[tokio::test]
     #[ignore = "measurement: prints convergence-status write latencies"]

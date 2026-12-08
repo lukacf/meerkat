@@ -571,6 +571,12 @@ jobs:
 
   # Singleton crate groups still build and execute directly. Archiving them
   # would add transfer overhead without eliminating duplicate compilation.
+  # A group names its packages only: the run step takes the selection, the
+  # packages' test features included, from the derivation every test lane
+  # uses (scripts/core-workspace-args.mjs --tests), because `--tests` builds
+  # each package's library tests and such a build stops at the crate's
+  # test-feature canary without them. `features` holds what the group asks
+  # for beyond that.
   int-rest:
     name: Integration tests, ${{ matrix.group }} crates
     needs: changes
@@ -581,24 +587,25 @@ jobs:
       matrix:
         include:
           - group: core-machine
-            scope: >-
-              -p meerkat-core -p meerkat-models -p meerkat-machine-codegen
-              -p meerkat-machine-derive -p meerkat-machine-dsl
-              -p meerkat-machine-dsl-core -p meerkat-machine-kernels
-              -p meerkat-machine-schema -p machine-dsl-tests
-              -p meerkat-capabilities -p meerkat-agent-build-authority
-              -p meerkat-contracts
+            packages: >-
+              meerkat-core meerkat-models meerkat-machine-codegen
+              meerkat-machine-derive meerkat-machine-dsl
+              meerkat-machine-dsl-core meerkat-machine-kernels
+              meerkat-machine-schema machine-dsl-tests
+              meerkat-capabilities meerkat-agent-build-authority
+              meerkat-contracts
+            features: ""
           # meerkat-store/sqlite is explicit here: nothing in this crate
           # group enables it, and otherwise the SQLite storage-conformance
           # tests are cfg'd out of the only blocking lane that builds them.
           - group: client-session
-            scope: >-
-              -p meerkat-anthropic -p meerkat-auth-core -p meerkat-client
-              -p meerkat-comms -p meerkat-gemini -p meerkat-hooks
-              -p meerkat-llm-core -p meerkat-mcp -p meerkat-memory
-              -p meerkat-openai -p meerkat-providers -p meerkat-session
-              -p meerkat-skills -p meerkat-store -p meerkat-tools
-              --features meerkat-store/sqlite
+            packages: >-
+              meerkat-anthropic meerkat-auth-core meerkat-client
+              meerkat-comms meerkat-gemini meerkat-hooks
+              meerkat-llm-core meerkat-mcp meerkat-memory
+              meerkat-openai meerkat-providers meerkat-session
+              meerkat-skills meerkat-store meerkat-tools
+            features: meerkat-store/sqlite
     env:
       RUSTC_WRAPPER: sccache
     steps:
@@ -638,11 +645,30 @@ jobs:
           HOME: ${{ runner.temp }}/install-action-home-${{ github.job }}
 
       - name: Integration-fast tests (singleton crate group)
+        env:
+          GROUP: ${{ matrix.group }}
+          GROUP_PACKAGES: ${{ matrix.packages }}
+          GROUP_FEATURES: ${{ matrix.features }}
         run: |
+          read -r -a packages <<<"${GROUP_PACKAGES}"
+          if [[ ${#packages[@]} -eq 0 ]]; then
+            # Without a package the derivation prints the whole workspace.
+            echo "::error::the ${GROUP} group names no package"
+            exit 1
+          fi
+          selection=()
+          for package in "${packages[@]}"; do
+            selection+=(--package "${package}")
+          done
+          package_selection="$(node scripts/core-workspace-args.mjs --tests "${selection[@]}")"
+          mapfile -t package_args <<<"${package_selection}"
+          if [[ -n "${GROUP_FEATURES}" ]]; then
+            package_args+=(--features "${GROUP_FEATURES}")
+          fi
           # meerkat-mcp's form-elicitation tests spawn this exact fixture.
           MEERKAT_MCP_TEST_SERVER="$(scripts/mcp-test-server-fixture)"
           export MEERKAT_MCP_TEST_SERVER
-          ./scripts/repo-cargo nextest run ${{ matrix.scope }} --tests \
+          ./scripts/repo-cargo nextest run "${package_args[@]}" --tests \
             --profile fast --show-progress none --status-level none \
             --final-status-level fail --partition hash:1/1
 

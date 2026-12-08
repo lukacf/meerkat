@@ -177,6 +177,25 @@ them.
   a latent behavior of the public machine API; the runtime currently has no
   caller of this signal.
 
+- A mob no longer asks a sleeping member's session on a timer for an
+  operator instruction record that session cannot take before the member
+  wakes. A member seated on a conversation that stays archived until its
+  wake (in Meta, an identity that was dropped from the roster and is named
+  in it again) is owed the mob's current snapshot from its seat, and its
+  session answers "session not found" to the write the mob makes without
+  waking it. The mob tried again 200 ms later, then at doubling intervals
+  up to 30 seconds, for as long as the member slept: each attempt read the
+  member's whole committed session, and the first one logged a warning
+  that the record had failed. Now the mob asks once and the record waits
+  for the member's wake, which records it before the member's next run, as
+  it always did. The mob asks again when the member is live, when it is
+  bound to another session and when it is owed a later generation. A live
+  member whose session answers that way is still retried on the back-off,
+  with the warning. The log has one INFO line that the record waits for
+  the member's wake and one when it has landed; `mob/instruction_status`
+  shows the member `owed` with a `last_failure` that says what the record
+  waits for. When an instruction takes effect is unchanged.
+
 - A failed hosted mob create now cleans up a written creation or, if that
   cleanup fails, quarantines the retained store for this process. Through the
   hosted mob set (the mob tools, `mob/create`, mobpack creates, a
@@ -288,25 +307,6 @@ them.
   paid for a decode of every undecided offer of the realm. A party whose own
   order cannot be decoded is still told so, and so is a read that names no
   party. Nothing stored changes.
-
-- A mob no longer asks a sleeping member's session on a timer for an
-  operator instruction record that session cannot take before the member
-  wakes. A member seated on a conversation that stays archived until its
-  wake (in Meta, an identity that was dropped from the roster and is named
-  in it again) is owed the mob's current snapshot from its seat, and its
-  session answers "session not found" to the write the mob makes without
-  waking it. The mob tried again 200 ms later, then at doubling intervals
-  up to 30 seconds, for as long as the member slept: each attempt read the
-  member's whole committed session, and the first one logged a warning
-  that the record had failed. Now the mob asks once and the record waits
-  for the member's wake, which records it before the member's next run, as
-  it always did. The mob asks again when the member is live, when it is
-  bound to another session and when it is owed a later generation. A live
-  member whose session answers that way is still retried on the back-off,
-  with the warning. The log has one INFO line that the record waits for
-  the member's wake and one when it has landed; `mob/instruction_status`
-  shows the member `owed` with a `last_failure` that says what the record
-  waits for. When an instruction takes effect is unchanged.
 
 ### Security
 

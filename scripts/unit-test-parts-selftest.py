@@ -754,6 +754,35 @@ def main():
     )
     fixture.close()
 
+    # A module that both parts name stays in every part: to gate it, apply
+    # would have to pull the modules of both parts into one. A module that
+    # one part names joins that part.
+    shared = LIB + "\n#[cfg(test)]\nmod shared_tests;\n"
+    helper = "pub fn helper() {}\n\n#[test]\nfn runs() {}\n"
+    calls = "use super::shared_tests::helper;\n\n#[test]\nfn runs() {\n    helper();\n}\n"
+    fixture = Crate(tool, shared, extra={"shared_tests.rs": helper, "one_tests.rs": calls, "two_tests.rs": calls})
+    before = fixture.modules()
+    planned, plan_said = fixture.run("plan")
+    applied, said = fixture.run("apply")
+    rechecked, check_said = fixture.run("check")
+    hold(
+        "apply leaves a module that both parts name in every part and moves no module",
+        planned == 0 and "apply would rewrite 0 gate line(s); list unchanged" in plan_said and applied == 0 and fixture.text("lib.rs") == shared
+        and fixture.modules() == before and rechecked == 0 and "every part: 1 modules, 5 lines, 1 tests" in check_said,
+        f"plan, exit {planned}: {plan_said}\napply, exit {applied}: {said}\n{fixture.text('lib.rs')}\ncheck, exit {rechecked}: {check_said}",
+    )
+    fixture.close()
+    fixture = Crate(tool, shared, extra={"shared_tests.rs": helper, "one_tests.rs": calls})
+    applied, said = fixture.run("apply")
+    rechecked, check_said = fixture.run("check")
+    hold(
+        "apply gates a module that one part names to that part",
+        applied == 0 and fixture.modules() == {"1": ["one_tests", "shared_tests"], "2": ["two_tests"]} and rechecked == 0
+        and "part 1: 2 modules" in check_said,
+        f"apply, exit {applied}: {said}\n{fixture.text('lib.rs')}\ncheck, exit {rechecked}: {check_said}",
+    )
+    fixture.close()
+
     for failure in failures:
         sys.stderr.write(f"unit-test-parts-selftest: {failure}\n")
     if failures:

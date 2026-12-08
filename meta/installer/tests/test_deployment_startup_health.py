@@ -139,6 +139,23 @@ def assert_unready(supervisor):
     return receipt
 
 
+async def reported_pending(supervisor, task):
+    """The receipt once the worker has recorded its child's pending admission.
+
+    A wait on that record, not on a number of polls: the child may take as
+    long to start as a slow host makes it.
+    """
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if task.done():
+            await task
+        receipt = read_receipt(supervisor.directory)
+        if receipt.get("health") == "pending":
+            return receipt
+        await asyncio.sleep(.01)
+    pytest.fail("The owned child never reported pending admission")
+
+
 @pytest.mark.parametrize("reported", [392_000, None], ids=["reported", "unreported"])
 async def test_pending_admission_waits_for_later_native_ready_before_console_probe(fixture, monkeypatch, reported):
     from test_admission_health import pending_payload
@@ -165,32 +182,27 @@ async def test_pending_admission_waits_for_later_native_ready_before_console_pro
         "pending['pid']=ready['pid']=os.getpid()\n"
         "os.write(fd,(json.dumps(pending)+'\\n').encode())\n"
         f"while not os.path.exists({str(release)!r}):\n"
-        " time.sleep(.05)\n os.write(fd,(json.dumps(pending)+'\\n').encode())\n"
+        " time.sleep(.25)\n os.write(fd,(json.dumps(pending)+'\\n').encode())\n"
         "os.write(fd,(json.dumps(ready)+'\\n').encode())\nos.close(fd)\ntime.sleep(60)\n")
-    monkeypatch.setattr(worker, "START_TIMEOUT", .2)
-    monkeypatch.setattr(worker, "PENDING_HEALTH_WINDOW", .15)
+    # The child has seconds to start and seconds between its reports, so a
+    # slow host cannot use either window up. The pending phase below outlasts
+    # both windows.
+    monkeypatch.setattr(worker, "START_TIMEOUT", 3)
+    monkeypatch.setattr(worker, "PENDING_HEALTH_WINDOW", 3)
     published = []
     def on_ready():
         published.append(True)
         supervisor.stop.set()
     task = asyncio.create_task(supervisor.start(definition, on_ready=on_ready))
     try:
-        for _ in range(100):
-            if task.done():
-                await task
-            receipt = read_receipt(supervisor.directory)
-            if receipt.get("health") == "pending":
-                break
-            await asyncio.sleep(.01)
-        else:
-            pytest.fail("The owned child never reported pending admission")
+        receipt = await reported_pending(supervisor, task)
         assert receipt["status"] == "starting" and receipt["bootstrap"] == pending["bootstrap"]
         assert receipt["admission_health"] == {"attempt_id": receipt["startup_attempt_id"], **pending["admission"]}
         assert receipt["console_url"] is None and console.requests == [] and published == []
         assert receipt["gateway_shutdown_horizon_ms"] is None
         assert widened == [(None, receipt["admission_health"])]
         # A known pending condition is not an absent startup handshake.
-        await asyncio.sleep(.25)
+        await asyncio.sleep(3.25)
         assert not task.done() and console.requests == []
         release.touch()
         await asyncio.wait_for(task, 3)

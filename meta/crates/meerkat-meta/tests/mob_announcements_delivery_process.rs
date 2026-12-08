@@ -4712,9 +4712,13 @@ fn a_candidate_launch_changes_the_state_directory_only_as_documented() {
     let base_url = start_model(Arc::clone(&log));
     let host_config = config_dir.path().join("config.toml");
     std::fs::write(&host_config, host_config_text(&base_url)).expect("write host config");
+    // Every launch has the host's router and delivery modules, which log
+    // each request they answer.
+    let calls = config_dir.path().join("module-calls.log");
     let params = |candidate: bool| {
         let mut params = init_params(state.path(), &host_config, "eager_materialize", 0);
         params["runtime_options"]["agent_memory"] = json!(true);
+        params["modules"] = routing_modules(&calls);
         if candidate {
             params["runtime_options"]["mob_composition"] = json!({ "authority": "candidate" });
         }
@@ -4798,6 +4802,7 @@ fn a_candidate_launch_changes_the_state_directory_only_as_documented() {
     let overdue = leave_work_for_the_next_start(state.path());
 
     let before = DirectoryState::read(state.path());
+    let asked_before_the_candidate = std::fs::read_to_string(&calls).unwrap_or_default();
 
     // Launch 3, a candidate over that directory: it answers its reads and
     // is stopped.
@@ -4827,6 +4832,22 @@ fn a_candidate_launch_changes_the_state_directory_only_as_documented() {
     assert_candidate_runs_nothing(&mut candidate, &log);
     candidate.shutdown_and_reap();
     drop(candidate);
+
+    // What the candidate asked of the host's module programs, which log
+    // every request they answer: it called none of their tools.
+    let asked = std::fs::read_to_string(&calls).unwrap_or_default();
+    let asked_by_the_candidate: Vec<&str> = asked
+        .strip_prefix(asked_before_the_candidate.as_str())
+        .unwrap_or(asked.as_str())
+        .lines()
+        .collect();
+    println!("ROW: what the candidate launch asked of the modules: {asked_by_the_candidate:?}");
+    assert!(
+        asked_by_the_candidate
+            .iter()
+            .all(|line| !line.contains(":call:")),
+        "a candidate launch called a tool of a host module: {asked_by_the_candidate:?}"
+    );
 
     let after = DirectoryState::read(state.path());
     let differences = before.differences(&after);
@@ -5133,5 +5154,89 @@ fn a_candidate_launch_resolves_no_route_and_calls_no_router_module() {
     assert_eq!(
         called_after_the_candidate, called_by_the_authoritative_launch,
         "a candidate launch called the router module"
+    );
+}
+
+/// A candidate launch commits nothing to the Console log, from its start
+/// to its stop. The Console's store takes any commit another connection
+/// makes to the log's file as a change of the whole log (SQLite's
+/// `data_version`, which moves on a commit that changes no row too), and a
+/// change makes a reader of the log start over. So this row does not
+/// compare rows: it holds a connection of its own on the log and reads that
+/// number before the candidate starts, each second while the candidate
+/// idles through three periods of the Console's session history pass, and
+/// after the candidate has stopped.
+#[test]
+fn a_candidate_launch_commits_nothing_to_the_console_log() {
+    let state = tempfile::tempdir().expect("state dir");
+    let config_dir = tempfile::tempdir().expect("config dir");
+    let log = Arc::new(Mutex::new(ModelLog::default()));
+    let base_url = start_model(Arc::clone(&log));
+    let host_config = config_dir.path().join("config.toml");
+    std::fs::write(&host_config, host_config_text(&base_url)).expect("write host config");
+
+    // Launch 1, authoritative: a member's turn, so the log holds frames.
+    let mut first = boot("console-commits-1", state.path(), &host_config, None);
+    first.call(
+        "meta/send",
+        json!({ "identity": IDENTITY, "content": format!("{RECORDER_MARKER}: say ok") }),
+    );
+    wait_until(
+        "the member's turn to reach the model",
+        SETTLE_TIMEOUT,
+        || turns_on(&log, RECORDER_MARKER) > 0,
+    );
+    first.shutdown_and_reap();
+    drop(first);
+
+    let console = rusqlite::Connection::open_with_flags(
+        state.path().join("meta_console.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("open the Console log read-only");
+    let data_version = || -> i64 {
+        console
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .expect("read the log's data version")
+    };
+    let frames: i64 = console
+        .query_row("SELECT COUNT(*) FROM console_frames", [], |row| row.get(0))
+        .expect("count the frames");
+    assert!(
+        frames > 0,
+        "the authoritative launch left frames in the Console log"
+    );
+    let before = data_version();
+
+    // Launch 2, a candidate: started, idle for sixteen seconds, stopped.
+    let mut candidate = boot_with_params(
+        "console-commits-2",
+        None,
+        vec![roster_spec()],
+        candidate_params(state.path(), &host_config),
+    );
+    candidate.call(
+        "meta/wait_identity_bootstrap",
+        json!({ "timeout_ms": 60_000 }),
+    );
+    let mut read = vec![data_version()];
+    let idle = Instant::now();
+    while idle.elapsed() < Duration::from_secs(16) {
+        candidate.pump();
+        thread::sleep(Duration::from_secs(1));
+        read.push(data_version());
+    }
+    candidate.shutdown_and_reap();
+    drop(candidate);
+    read.push(data_version());
+
+    println!(
+        "ROW: the Console log's data version was {before} before the candidate; from its start \
+         to after its stop it read {read:?}"
+    );
+    assert!(
+        read.iter().all(|version| *version == before),
+        "a candidate launch committed to the Console log: its data version was {before} before \
+         the launch and read {read:?} from the launch's start to after its stop"
     );
 }

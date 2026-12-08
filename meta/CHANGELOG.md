@@ -170,8 +170,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   from the moment the pass takes the session's slot, so it holds the wait
   for a pass permit and for the session's projection lock; the rule spaces
   a session's passes and promises neither a share of a processor nor a
-  time by which a pass ends. An event's own frame is shown at once, and a
-  timeline read is answered at once from the stored frames, as before.
+  time by which a pass ends. While a session's slot waits it holds nothing
+  of its runtime's registration, so a runtime that is shut down can be
+  opened again in the same process at once. An event's own frame is shown
+  at once, and a timeline read is answered at once from the stored frames,
+  as before.
   What a pass adds (history lines restored from the session, a notice's
   settlement, the assistant history snapshot) is shown by the next pass,
   after that wait.

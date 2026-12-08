@@ -3688,3 +3688,73 @@ async fn a_pass_to_be_run_again_holds_nothing_of_its_registration() -> ConsoleLo
     runtime.mob_handle().stop().await?;
     Ok(())
 }
+
+/// What a slot keeps, it keeps for the registration that asked. When that
+/// registration ends while the slot waits and another takes its key (a
+/// runtime registered again; a mob destroyed and made again under its id),
+/// the kept pass is not run for the registration that holds the key now.
+#[tokio::test]
+async fn a_pass_kept_for_a_registration_is_not_run_for_the_one_that_takes_its_key()
+-> ConsoleLogResult<()> {
+    const ATTEMPTS: usize = 3;
+    const COMMITS: usize = 2;
+    const READ_TAKES: Duration = Duration::from_millis(250);
+    let fixture = AttemptReadFixture::new().await?;
+    let session = fixture.session.to_string();
+    super::session_pass_floors::keep_for(&session);
+    crate::mob_handle_runtime::notice_attempt_reads::answer_finalized(&session);
+    fixture.append_attempts(0, ATTEMPTS as u128).await?;
+    fixture.pass().await?;
+    let started_before = fixture.store.pass_starts().len();
+    fixture
+        .store
+        .commit_from_outside_before_reads(COMMITS, READ_TAKES);
+    script_backfill_pages(
+        &fixture.service,
+        [
+            Some(event_pass_page(&fixture.session)?),
+            Some(event_pass_page(&fixture.session)?),
+        ],
+    );
+    let AttemptReadFixture {
+        _temp,
+        runtime,
+        store,
+        aggregator,
+        session,
+        target,
+        ..
+    } = fixture;
+    let inner = aggregator.inner.clone();
+
+    let running = tokio::spawn(run_targeted_session_history_backfill(
+        inner.clone(),
+        target,
+        true,
+    ));
+    let read_twice = tokio::time::Instant::now() + Duration::from_secs(30);
+    while store.outside_commits_seen.load(Ordering::SeqCst) < COMMITS {
+        if tokio::time::Instant::now() >= read_twice {
+            return Err("the pass did not read the revision twice".into());
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // The registration ends and the runtime is registered again under the
+    // same key while the slot waits to run the pass again.
+    aggregator.unregister_runtime(RUNTIME);
+    let _successor = AttemptReadFixture::register(&aggregator, &runtime, &session)?;
+    targeted_pass_ended(running).await?;
+    assert_eq!(
+        store.pass_starts().len() - started_before,
+        1,
+        "the pass kept for the registration that ended is not run for the one that holds its \
+         key now"
+    );
+    assert!(
+        inner.targeted_session_backfills.lock().await.is_empty(),
+        "the slot is free once its wait has ended"
+    );
+    runtime.mob_handle().stop().await?;
+    Ok(())
+}

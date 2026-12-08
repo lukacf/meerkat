@@ -18,19 +18,29 @@
 # Through a workflow the linter reads each local action the workflow uses:
 # the action's metadata, and the `with:` of every step that uses it.
 #
-# The linter passes over what it cannot find, without a word. Four checks of
-# this script's own close that:
+# The linter passes over what it cannot find, without a word: a step whose
+# local action is not there is skipped, its `with:` included, and an action
+# no workflow uses is never read. Its debug output does say what it looked
+# up for each step. So each file goes to it alone, on stdin under its own
+# name, with that output on, and this script reads it:
 # - A step that uses a local action through the release tooling checkout
 #   (`uses: ./.release-tooling/<path>`, a second checkout of this repository
-#   that release.yml's jobs make) names a directory the tree does not hold,
-#   so the linter would skip the step, its `with:` included. A file with
-#   such a step is given to the linter on stdin with that prefix removed:
-#   the action the linter then reads is this tree's own.
-# - A `uses:` of a local path that (after that prefix) holds no action
-#   metadata and is no workflow file is a finding: the linter skips such a
-#   step the same way.
-# - A local action under .github/actions that no workflow uses is a finding:
-#   nothing would have read it.
+#   that release.yml's jobs make) names a directory the tree does not hold.
+#   What the linter reads has that prefix removed from each such `uses:`, so
+#   the action it then reads is this tree's own. Only that spelling, on one
+#   line, is rewritten: a step that takes the checkout in another one (flow
+#   style, say) is looked up under `.release-tooling`, not found, and
+#   reported (`[unread-uses]`).
+# - A local action the linter looked up and did not find is a finding at the
+#   step that uses it (`[missing-local-target]`), however the step is
+#   written: the linter read the file as YAML, and this script reads what
+#   the linter says of it, not the file's lines. (A reusable workflow that
+#   is not there is the linter's own finding.)
+# - A local action under .github/actions whose metadata the linter read for
+#   no workflow is a finding (`[unused-local-action]`): nothing would have
+#   read it. A line of a script that names the action is no use of it.
+#
+# One check on the lint itself:
 # - The configuration may hold no `paths` and no `ignore`: the lint ignores
 #   no finding, and each is settled in the workflow file it names. An ignore
 #   for .github/workflows would pass a defect there while the fixtures,
@@ -48,26 +58,23 @@
 # Should a policy ever allow the event for a workflow file, that file is
 # named the same way, with the policy.
 #
-# These checks read lines, not YAML. Each reads one spelling of what it
-# checks, and reports what a workflow is otherwise written with there as a
-# finding, never as a pass:
+# Two checks read lines, not YAML: the events of `on:` and the
+# configuration. Each reads one spelling of what it checks, and reports what
+# a file is otherwise written with there as a finding, never as a pass:
 # - an event of `on:` is a plain name, as a key, a sequence item or the
 #   scalar, or a name inside a flow collection (`[unread-on]`: a YAML escape,
 #   an alias, an anchor, a tag, a merge key, a block scalar, or no top-level
 #   `on:` in that form in the file's first YAML document);
 # - a line of the configuration is a plain key or a plain list item
 #   (`[unread-config]`: a quoted or escaped key would spell `paths` past the
-#   check above);
-# - a step's `uses` is `uses: <target>` on one line (`[unread-uses]`: flow
-#   style, a quoted key, the value on the next line or as a block scalar, an
-#   anchor, an alias or a tag before the value). The lines of a block
-#   scalar, a script say, are text and hold no step.
-# A line reader does not close this for a file written to be misread. It
-# does not see a `uses` key spelled with a YAML escape, written as a complex
-# key (`? uses`) or behind an anchor, a tag or an alias, nor a value that
-# goes on over the next line: such a step is read as none, or with the first
-# line of its value. And it takes a line that only looks like the top-level
-# `on:`, inside a quoted scalar that runs over lines, for that key.
+#   check above).
+# What these readings cannot know. The reader of `on:` takes a line that
+# only looks like the top-level `on:`, inside a quoted scalar that runs over
+# lines, for that key. And the debug output carries the text of each local
+# action the linter reads: an action whose own text imitated the linter's
+# line for having read another action would make that other one count as
+# used. (A line that imitated a lookup which found nothing only adds a
+# finding.)
 #
 # What is not read: the steps inside a composite action (the linter checks an
 # action's metadata and inputs only); the `run:` scripts (the shellcheck and
@@ -126,13 +133,15 @@ if [[ "${reported}" != "${version}" ]]; then
 fi
 
 cd "${repo_root}"
+physical_root="$(pwd -P)"
 if [[ ! -f "${config}" ]]; then
   refuse "${config} is missing"
 fi
 
 status=0
 
-# The files to read: the ones named, or every workflow of the tree.
+# The files to read: the ones named, or every workflow of the tree. A name
+# that is no file, and a tree with no workflow, leave nothing to pass.
 files=()
 if [[ $# -gt 0 ]]; then
   files=("$@")
@@ -140,7 +149,15 @@ else
   for workflow in .github/workflows/*.yml .github/workflows/*.yaml; do
     if [[ -f "${workflow}" ]]; then files+=("${workflow}"); fi
   done
+  if [[ ${#files[@]} -eq 0 ]]; then
+    refuse "no workflow file under .github/workflows"
+  fi
 fi
+for file in "${files[@]}"; do
+  if [[ ! -f "${file}" ]]; then
+    refuse "${file} is not a file"
+  fi
+done
 
 # report FILE LINE COLUMN TEXT: one finding of this script's own checks, in
 # the linter's form.
@@ -218,41 +235,144 @@ report_config() {
 }
 report_config
 
-# The linter. A file with a step that uses a local action through the tooling
-# checkout goes to it on stdin, under its own name and with the prefix
-# removed from each such `uses:`; the others go by name. With no file at all
-# the linter looks at the tree itself.
+# The linter, one file to a run. Each file goes to it on stdin, under its own
+# name, with the tooling checkout prefix removed from each `uses:` (a file
+# with no such step goes as it is), and with its debug output on. Its
+# findings go to stdout as they come; what it says it looked up is read from
+# the debug output when the run has ended.
 through_tooling="^([[:space:]]*(-[[:space:]]+)?uses:[[:space:]]+[\"']?)\./\.release-tooling/"
-lint() {
-  "${bin}" -no-color -shellcheck= -pyflakes= -config-file "${config}" "$@"
-}
-# linted STATUS: what the linter's exit status means for this run.
+# The lines of the debug output this script reads: the project directory the
+# linter works in, a local action it read, one it looked up and did not
+# find, one it answered from its cache, and the end of its visit to a step.
+project_line="verbose: Using project at "
+parsed_line="[LocalActionsCache] New metadata parsed from action "
+missed_line="[LocalActionsCache] No action metadata found in "
+cached_line="[LocalActionsCache] Cache hit for "
+step_line="[Visitor] VisitStep at line:"
+read_lines="^(verbose: Using project at |\\[LocalActionsCache\\] |\\[Visitor\\] VisitStep at line:)"
+# The local actions whose metadata the linter read, each as a path from the
+# repository root on a line of its own.
+read_actions=$'\n'
+
+# linted STATUS DEBUG: what the linter's exit status means for this run. When
+# it did not lint, what it said itself is shown, without its debug lines.
 linted() {
   case "$1" in
     0) ;;
     1) status=1 ;;
-    *) refuse "${bin} exited $1: it did not lint (a file or the configuration could not be read, or an option is unknown to it)" ;;
+    *)
+      grep -v -E '^(\[[A-Za-z]+\] |verbose: |$)' <<< "$2" | tail -n 5 | sed 's/^/  /' >&2 || true
+      refuse "${bin} exited $1: it did not lint (a file or the configuration could not be read, or an option is unknown to it)"
+      ;;
   esac
 }
-by_name=()
-on_stdin=()
-for file in ${files[@]+"${files[@]}"}; do
-  if [[ -f "${file}" ]] && grep -qE "${through_tooling}" "${file}"; then
-    on_stdin+=("${file}")
-  else
-    by_name+=("${file}")
+
+# from_root PATH: sets `within` to PATH as a path from the repository root,
+# and `shown` to that with `./` before it, as a step writes it. PATH is under
+# the directory the linter names as its project, or under this script's own
+# root, or it starts with `./` already. Any other PATH is shown as it is, and
+# `within` is empty.
+project=""
+within=""
+shown=""
+from_root() {
+  local root
+  for root in "${project}" "${repo_root}" "${physical_root}"; do
+    if [[ -n "${root}" && "$1" == "${root}/"* ]]; then
+      within="${1#"${root}/"}"
+      shown="./${within}"
+      return 0
+    fi
+  done
+  if [[ "$1" == ./* ]]; then
+    within="${1#./}"
+    shown="$1"
+    return 0
   fi
-done
-if [[ ${#by_name[@]} -gt 0 || ${#on_stdin[@]} -eq 0 ]]; then
+  within=""
+  shown="$1"
+}
+
+# missed FILE LINE COLUMN PATH: a local action the linter looked up for a step
+# of FILE and did not find. One still under the tooling checkout's directory
+# is a step the rewrite above did not read.
+missed() {
+  from_root "$4"
+  if [[ "${within}" == .release-tooling/* ]]; then
+    report "$1" "$2" "$3" "this step takes \"${shown}\" through the tooling checkout in a form the lint does not rewrite, so the linter skips the step, its inputs included: only \`uses: ./.release-tooling/<path>\` on one line is rewritten [unread-uses]"
+  else
+    report "$1" "$2" "$3" "this step uses \"${shown}\", which is no local action of this tree: the linter skips such a step, its inputs included [missing-local-target]"
+  fi
+}
+
+# looked_up FILE: reads, from stdin, the lines of the linter's debug output
+# for FILE that say what it looked up. The linter looks an action up while it
+# visits the step that uses it, and names the step's place when the visit
+# ends: an action it did not find, or found missing in its cache, is a
+# finding at the place that follows, and at the file's first line when none
+# follows. An action it read is added to `read_actions`.
+#
+# The linter resolves a local action against the directory it takes for the
+# project, the nearest one above FILE with a .git beside .github/workflows.
+# When that is not this tree, or it finds none (and then looks no local
+# action up at all), what it read is not this tree's: a refusal.
+looked_up() {
+  local file="$1" line path rest row column
+  local pending=()
+  project=""
+  while IFS= read -r line; do
+    case "${line}" in
+      "${project_line}"*)
+        project="${line#"${project_line}"}"
+        if [[ "${project}" != "${repo_root}" && "${project}" != "${physical_root}" ]]; then
+          refuse "the linter read ${file} as a file of ${project}, not of this tree (${repo_root}): the local actions it reads are that tree's"
+        fi
+        ;;
+      "${parsed_line}"*)
+        path="${line#"${parsed_line}"}"
+        from_root "${path%%: &\{*}"
+        if [[ -n "${within}" ]]; then read_actions+="${within}"$'\n'; fi
+        ;;
+      "${missed_line}"*)
+        pending+=("${line#"${missed_line}"}")
+        ;;
+      "${cached_line}"*": <nil>")
+        path="${line#"${cached_line}"}"
+        pending+=("${path%": <nil>"}")
+        ;;
+      "${step_line}"*)
+        rest="${line#"${step_line}"}"
+        row="${rest%%,*}"
+        rest="${rest#*,col:}"
+        column="${rest%% *}"
+        if ! [[ "${row}" =~ ^[0-9]+$ && "${column}" =~ ^[0-9]+$ ]]; then
+          row=1
+          column=1
+        fi
+        for path in ${pending[@]+"${pending[@]}"}; do
+          missed "${file}" "${row}" "${column}" "${path}"
+        done
+        pending=()
+        ;;
+    esac
+  done
+  if [[ -z "${project}" ]]; then
+    refuse "the linter found no project for ${file} (it takes the nearest directory above the file with a .git beside .github/workflows), so it read no local action"
+  fi
+  for path in ${pending[@]+"${pending[@]}"}; do
+    missed "${file}" 1 1 "${path}"
+  done
+}
+
+exec 3>&1
+for file in "${files[@]}"; do
   linter_status=0
-  lint ${by_name[@]+"${by_name[@]}"} || linter_status=$?
-  linted "${linter_status}"
-fi
-for file in ${on_stdin[@]+"${on_stdin[@]}"}; do
-  linter_status=0
-  lint -stdin-filename "${file}" - < <(sed -E "s#${through_tooling}#\\1./#" "${file}") || linter_status=$?
-  linted "${linter_status}"
+  debug="$("${bin}" -debug -no-color -shellcheck= -pyflakes= -config-file "${config}" -stdin-filename "${file}" - \
+    < <(sed -E "s#${through_tooling}#\\1./#" "${file}") 2>&1 >&3)" || linter_status=$?
+  linted "${linter_status}" "${debug}"
+  looked_up "${file}" < <(grep -E "${read_lines}" <<< "${debug}" || true)
 done
+exec 3>&-
 
 # The event GitHub starts no workflow for here, and the one workflow of the
 # tree that is known to be started by it (see the header). The second line
@@ -398,87 +518,8 @@ report_events() {
   fi
 }
 
-# report_uses FILE: the `uses` of FILE's steps and jobs. One finding for each
-# `uses:` of a local path that, with the tooling checkout prefix removed,
-# holds no action metadata and is no workflow file: the linter skips a step
-# whose action it cannot find, so nothing else would say so. One finding for
-# each `uses` that is not `uses: <target>` on one line: this reader, and the
-# rewrite for the linter above, read that form only. The lines of a block
-# scalar are text.
-report_uses() {
-  local file="$1" line text body rest value path number=0 indent=0 column=0 dash=-1 scalar=-1
-  local scalar_pattern="^([^[:space:]].*:[[:space:]]+)?[|>][-+0-9]*\$"
-  local plain_pattern="^uses:[[:space:]]+(.+)\$"
-  local key_pattern="^[\"']?uses[\"']?[[:space:]]*:"
-  local flow_pattern="[{,][[:space:]]*[\"']?uses[\"']?[[:space:]]*:"
-  local unread="this \`uses\` is not written as \`uses: <target>\` on one line, the only form this check reads [unread-uses]"
-  # shellcheck disable=SC2094  # report prints the file's name, it does not write the file
-  while IFS= read -r line || [[ -n "${line}" ]]; do
-    number=$((number + 1))
-    line="${line%$'\r'}"
-    text="${line#"${line%%[![:space:]]*}"}"
-    indent=$((${#line} - ${#text}))
-    if ((scalar >= 0)); then
-      # A block scalar goes on while its lines are blank or indented beyond
-      # the key that opened it.
-      if [[ -z "${text}" ]] || ((indent > scalar)); then continue; fi
-      scalar=-1
-    fi
-    if [[ -z "${text}" || "${text}" == "#"* ]]; then continue; fi
-    uncommented "${text}"
-    body="${bare%"${bare##*[![:space:]]}"}"
-    column="${indent}"
-    dash=-1
-    # The key of a mapping that is an item of a sequence sits after the dash.
-    while [[ "${body}" == "-" || "${body}" == -[[:space:]]* ]]; do
-      dash="${column}"
-      rest="${body#-}"
-      rest="${rest#"${rest%%[![:space:]]*}"}"
-      column=$((column + ${#body} - ${#rest}))
-      body="${rest}"
-    done
-    if [[ "${body}" =~ ${scalar_pattern} ]]; then
-      # The text of a block scalar is indented beyond the key it is the
-      # value of. One that is itself an item of a sequence has its text
-      # beyond the dash, and one that stands alone on its line has it at
-      # that line's own indentation or beyond.
-      if [[ -n "${BASH_REMATCH[1]-}" ]]; then
-        scalar="${column}"
-      elif ((dash >= 0)); then
-        scalar="${dash}"
-      else
-        scalar=$((column - 1))
-      fi
-    fi
-    if [[ "${body}" =~ ${plain_pattern} ]]; then
-      value="${BASH_REMATCH[1]}"
-      column=$((column + ${#body} - ${#value} + 1))
-      case "${value}" in
-        "|"* | ">"* | "&"* | "*"* | "!"* | "{"* | "["*)
-          report "${file}" "${number}" "$((indent + 1))" "${unread}"
-          continue
-          ;;
-      esac
-      unquoted "${value}"
-      if [[ "${plain}" != ./* ]]; then continue; fi
-      path="${plain#./}"
-      path="${path#.release-tooling/}"
-      path="${path%/}"
-      if [[ -z "${path}" ]]; then path="."; fi
-      if [[ -f "${path}/action.yml" || -f "${path}/action.yaml" ]]; then continue; fi
-      if [[ -f "${path}" && ("${path}" == *.yml || "${path}" == *.yaml) ]]; then continue; fi
-      report "${file}" "${number}" "${column}" "\"${plain}\" is no local action or workflow of this tree: the linter skips such a step, its inputs included [missing-local-target]"
-    elif [[ "${body}" =~ ${key_pattern} || "${body}" =~ ${flow_pattern} ]]; then
-      report "${file}" "${number}" "$((indent + 1))" "${unread}"
-    fi
-  done < "${file}"
-}
-
-for file in ${files[@]+"${files[@]}"}; do
-  if [[ -f "${file}" ]]; then
-    report_events "${file}"
-    report_uses "${file}"
-  fi
+for file in "${files[@]}"; do
+  report_events "${file}"
 done
 if [[ "${known_names_event}" == true ]]; then
   echo "workflow-lint: ${blocked_event_known} is started by \"${blocked_event}\", which starts no workflow here: the one known exception, named in scripts/workflow-lint.sh" >&2
@@ -489,16 +530,15 @@ if [[ $# -gt 0 ]]; then
 fi
 
 # The whole tree: a local action is read only through a workflow that uses
-# it, directly or through the tooling checkout.
+# it, directly or through the tooling checkout, so one the linter read for no
+# workflow has not been read at all.
 workflows="${#files[@]}"
 actions=0
 if [[ -d .github/actions ]]; then
   while IFS= read -r metadata; do
     actions=$((actions + 1))
     action="${metadata%/*}"
-    # shellcheck disable=SC2016  # the $ is a character of the class, not an expansion
-    escaped="$(printf '%s' "${action}" | sed 's/[][\\.*^$()+?{}|]/\\&/g')"
-    if ! grep -rqE "^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]+[\"']?\./(\.release-tooling/)?${escaped}/?[\"']?[[:space:]]*(#.*)?$" .github/workflows; then
+    if [[ "${read_actions}" != *$'\n'"${action}"$'\n'* ]]; then
       report "${metadata}" 1 1 "no workflow under .github/workflows uses this local action, so the linter read neither its metadata nor a step that passes it inputs [unused-local-action]"
     fi
   done < <(find .github/actions -type f \( -name action.yml -o -name action.yaml \) | LC_ALL=C sort)

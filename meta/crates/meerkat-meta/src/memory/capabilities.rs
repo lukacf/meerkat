@@ -49,7 +49,7 @@ use crate::memory::records::{
 use crate::memory::review::{
     QuarantineReviewError, QuarantineReviewOutcome, QuarantineReviewRequest,
 };
-use crate::memory::staged::{StageToken, StagedMemoryStore};
+use crate::memory::staged::{CommitReceipt, StageToken, StagedMemoryStore};
 use crate::memory::taint::LlmWriteGate;
 
 // ---------------------------------------------------------------------------
@@ -160,6 +160,31 @@ pub struct PendingPromotion {
     pub rationale: Option<String>,
     pub status: String,
     pub created_at_ms: u64,
+}
+
+/// The prefix of the ids `propose` mints. A gated promotion whose
+/// `record_id` carries it was made from a proposal; any other was made from
+/// a record.
+pub(crate) const PROPOSAL_ID_PREFIX: &str = "prop-";
+
+/// What [`StewardStore::commit_gated_promotion`] did for the promotion that
+/// waits on a gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GatedPromotionCommit {
+    /// This call applied the promotion's staged batch, resolved the
+    /// proposal it was made from (where it was made from one) as accepted
+    /// and settled the promotion committed.
+    Committed(CommitReceipt),
+    /// The store shows that the promotion's staged batch was applied before
+    /// this call and the promotion was left waiting (a process ended in
+    /// between). This call resolved the proposal and settled the promotion
+    /// committed, and applied nothing. `memory_ids` are the records the
+    /// batch wrote, in op order.
+    AlreadyApplied { memory_ids: Vec<MemoryId> },
+    /// No promotion waits on the gate: none was staged under it, or it was
+    /// settled before. Nothing was written.
+    NotPending,
 }
 
 /// One persisted dream run (§8.5): the durable verdict sheet — phases,
@@ -400,6 +425,68 @@ pub trait StewardStore: StagedMemoryStore + TombstoneSource {
         old_pending_id: &str,
         new_pending_id: &str,
     ) -> Result<bool, AgentMemoryError>;
+
+    /// Apply the approval of the gated promotion that waits on
+    /// `pending_id`: commit its staged batch, resolve the proposal it was
+    /// made from (where it was made from one) as `accepted`, and settle the
+    /// promotion `committed`. The three writes are one decision.
+    ///
+    /// The bundled store makes them one transaction, so that all of them
+    /// are written or none, and tells a batch that was applied before this
+    /// call apart by what the batch's own transaction left
+    /// ([`GatedPromotionCommit::AlreadyApplied`]).
+    ///
+    /// This default makes the three existing calls one after the other:
+    /// the batch, then the proposal, then the promotion. A store that keeps
+    /// it applies the batch or not as its [`StagedMemoryStore::commit`]
+    /// does; once the batch is applied, a later call that fails is logged
+    /// and does not undo it. A process that ends after the batch and before
+    /// the proposal's resolution leaves the proposal open behind a batch
+    /// this default cannot recognise afterwards; one that ends after the
+    /// proposal's resolution leaves a promotion that still waits, and no
+    /// open proposal.
+    ///
+    /// An error means the approval was not applied: the batch is as it was
+    /// before the call.
+    async fn commit_gated_promotion(
+        &self,
+        realm: &str,
+        pending_id: &str,
+    ) -> Result<GatedPromotionCommit, AgentMemoryError> {
+        let Some(promotion) = self.pending_promotion_by_id(realm, pending_id).await? else {
+            return Ok(GatedPromotionCommit::NotPending);
+        };
+        let receipt = self
+            .commit(StageToken {
+                realm: realm.to_string(),
+                token: promotion.stage_token.clone(),
+            })
+            .await?;
+        if promotion.record_id.starts_with(PROPOSAL_ID_PREFIX)
+            && let Err(error) = self
+                .set_proposal_status(realm, &promotion.record_id, "accepted")
+                .await
+        {
+            tracing::warn!(
+                pending_id,
+                proposal_id = %promotion.record_id,
+                %error,
+                "agent memory: a gated promotion was committed and its proposal could not be \
+                 resolved"
+            );
+        }
+        if let Err(error) = self
+            .resolve_pending_promotion(realm, pending_id, "committed")
+            .await
+        {
+            tracing::warn!(
+                pending_id,
+                %error,
+                "agent memory: a gated promotion was committed and could not be settled"
+            );
+        }
+        Ok(GatedPromotionCommit::Committed(receipt))
+    }
 
     /// Discard a staged-but-uncommitted batch (denied/expired gated
     /// promotions; §8.5 crash semantics keep this safe — an unapplied stage

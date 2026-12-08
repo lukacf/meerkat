@@ -25225,14 +25225,27 @@ const PROMOTION_GATE_HOPS_FOLLOWED: usize = 64;
 ///   no longer holds, commits nothing and is logged, and the promotion
 ///   waits for the store's own expiry.
 ///
-/// An approval is applied at most once. A batch's stage token is burnt in
-/// the transaction that commits it, and the promotion is settled right
-/// after; a later start reads the promotions that still wait and finds it
-/// settled. Where a process ended between that commit and the settlement,
-/// the next start finds the token burnt and commits nothing, and the live
-/// function settles the promotion by what the store's records tell:
-/// committed where they show the batch was applied (a promotion made from
-/// a record), expired where they cannot tell (one made from a proposal).
+/// An approval is applied at most once. The launch's store writes an
+/// approval as one unit ([`crate::StewardStore::commit_gated_promotion`]):
+/// the staged batch, the resolution of the proposal the promotion was made
+/// from and the promotion's settlement land together or not at all, so a
+/// later start finds the promotion settled, or finds it waiting with
+/// nothing applied and applies the approval then. A promotion an earlier
+/// release left waiting behind a batch it had applied is told by the audit
+/// rows that batch wrote under its stage token: it is settled committed,
+/// its proposal is resolved, and nothing is applied again.
+///
+/// Nothing is settled by an owner that did not read its stored state. A
+/// process whose stored gating state could not be read or restored keeps
+/// gating in memory and leaves that state as it is
+/// ([`crate::gating_persistence`]): its owner holds no request and no audit
+/// row, every gate would read as not known, and the gates the stored state
+/// holds may still be alive. So a start settles only where the owner's
+/// state is kept across restarts in this process
+/// ([`crate::runtime::RecordRetention::Durable`]: the stored state was
+/// restored, or none was stored); the same holds for a process whose
+/// metadata store keeps nothing across restarts. Their promotions wait for
+/// the store's own expiry, as before.
 ///
 /// A promotion under a pre-epoch sequential pending id is left as it is, as
 /// a notice under one is. Returns how many promotions this call settled; a
@@ -25254,6 +25267,18 @@ async fn settle_promotions_whose_gate_ended(
             return 0;
         }
     };
+    if waiting.is_empty() {
+        return 0;
+    }
+    if runtime.gating_retention().await != crate::runtime::RecordRetention::Durable {
+        tracing::warn!(
+            waiting = waiting.len(),
+            "agent memory steward: this process keeps its gating state in memory only (its \
+             stored gating state could not be read, or its metadata store keeps none across \
+             restarts); the promotions that wait are not settled at this start"
+        );
+        return 0;
+    }
     let mut replayed = false;
     for promotion in &waiting {
         let mut pending_id = promotion.pending_id.clone();
@@ -33154,7 +33179,9 @@ mod steward_promotion_gate_tests {
 
     use super::*;
     use crate::AgentMemoryProvider as _;
-    use crate::memory::capabilities::{StewardStore as _, TaintableStore as _};
+    use crate::memory::capabilities::{
+        GatedPromotionCommit, StewardStore as _, TaintableStore as _,
+    };
     use crate::memory::distiller::TranscriptSlice;
     use crate::memory::records::{
         ManifestTier, MemoryAuthor, MemoryKind, MemoryRecord, MemoryScope, NewMemoryRecord,
@@ -34754,6 +34781,38 @@ mod steward_promotion_gate_tests {
             vec![TITLE.to_string()],
             "nothing is published twice"
         );
+        let _ = launch.shut_down().await;
+    }
+
+    /// The store's write of an approval applies nothing where no promotion
+    /// waits on the gate: under a gate no promotion was staged for, and
+    /// under the gate of a promotion that is settled already. It answers
+    /// that none waits and writes nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_write_of_an_approval_applies_nothing_where_no_promotion_waits() {
+        let launch = Launch::first().await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+
+        let of_no_promotion = launch
+            .store
+            .commit_gated_promotion(REALM, "gate-pending-v2-unknown-1")
+            .await
+            .expect("the store answers");
+        assert_eq!(of_no_promotion, GatedPromotionCommit::NotPending);
+        launch.nothing_applied(&pending_id, &note).await;
+
+        let decided = launch.decide(&pending_id, OTHER, "approve").await;
+        assert!(decided["error"].is_null(), "{decided}");
+        launch.settled(&pending_id, "committed").await;
+        let of_a_settled_promotion = launch
+            .store
+            .commit_gated_promotion(REALM, &pending_id)
+            .await
+            .expect("the store answers");
+        assert_eq!(of_a_settled_promotion, GatedPromotionCommit::NotPending);
+        assert_eq!(launch.promotion(&pending_id), "committed");
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
         let _ = launch.shut_down().await;
     }
 

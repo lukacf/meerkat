@@ -30,8 +30,8 @@ pub mod taint;
 
 pub use capabilities::{
     DreamAuditVerdict, DreamRunAudit, EvidenceRefResolver, GATED_PROMOTION_EXPIRY_MS,
-    MemoryPanelStore, PanelRecordsPage, PendingHarvest, PendingPromotion, PendingProposal,
-    PersistedDreamRun, ScopeOverview, StewardStore, TaintableStore,
+    GatedPromotionCommit, MemoryPanelStore, PanelRecordsPage, PendingHarvest, PendingPromotion,
+    PendingProposal, PersistedDreamRun, ScopeOverview, StewardStore, TaintableStore,
 };
 pub use coordinator::{
     MobScopeResolver, RecallCoordinator, ScopeBudget, TurnInjection, TurnInjectionSkip,

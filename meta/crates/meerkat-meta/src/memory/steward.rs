@@ -83,7 +83,8 @@ use crate::identity_first::agent_memory::{
     AgentMemoryError, compact_whitespace, truncate_utf8_boundary,
 };
 use crate::memory::capabilities::{
-    EvidenceRefResolver, PendingHarvest, PendingPromotion, PendingProposal, StewardStore,
+    EvidenceRefResolver, GatedPromotionCommit, PendingHarvest, PendingPromotion, PendingProposal,
+    StewardStore,
 };
 use crate::memory::completion::{CompletionStop, UNTERMINATED_STREAM, completion_stop};
 use crate::memory::coordinator::DEFAULT_INSTRUCTION_HEADER;
@@ -4395,10 +4396,6 @@ impl StewardEngine {
             }
         };
         if notice.approved {
-            let token = crate::memory::staged::StageToken {
-                realm: self.realm.clone(),
-                token: promotion.stage_token.clone(),
-            };
             // The write limit wins over an approval: a promotion staged
             // while the steward had no limit is not committed into a scope
             // the limit now excludes. Its batch is discarded and it is
@@ -4414,47 +4411,99 @@ impl StewardEngine {
                     "agent memory steward: approved promotion not committed: the steward's \
                      write_scopes excludes its target scope; marking expired"
                 );
+                let token = crate::memory::staged::StageToken {
+                    realm: self.realm.clone(),
+                    token: promotion.stage_token.clone(),
+                };
                 let _ = self.store.discard_stage(token).await;
                 self.settle_promotion(&notice.pending_id, "expired").await;
                 return;
             }
-            match self.store.commit(token).await {
-                Ok(receipt) => {
-                    self.settle_promotion(&notice.pending_id, "committed").await;
-                    // Proposal-sourced gates (record_id carries the "prop-"
-                    // token minted by `propose`) resolve their proposal on
-                    // approval — otherwise the proposal re-enters every
-                    // later dream forever and mints duplicates.
-                    self.resolve_gated_proposal(&promotion.record_id, "accepted")
-                        .await;
+            // An approval is three writes: the staged batch, the resolution
+            // of the proposal the promotion was made from (an open proposal
+            // is judged again by every later dream, and a second approval
+            // would publish its record twice) and the promotion's
+            // settlement. They are the store's one unit
+            // ([`StewardStore::commit_gated_promotion`]).
+            let published = |record_id: String| MemoryTimelineEvent::RecordPromoted {
+                realm: self.realm.clone(),
+                record_id,
+                source_record_id: Some(promotion.record_id.clone()),
+                scope_kind: promotion.scope_kind.clone(),
+                scope_key: promotion.scope_key.clone(),
+                proposal_id: None,
+                gated: true,
+            };
+            match self
+                .store
+                .commit_gated_promotion(&self.realm, &notice.pending_id)
+                .await
+            {
+                Ok(GatedPromotionCommit::Committed(receipt)) => {
                     tracing::info!(
                         pending_id = %notice.pending_id,
                         record_id = %promotion.record_id,
                         applied_ops = receipt.applied_ops,
                         "agent memory steward: gated promotion committed on approval"
                     );
-                    self.emit(MemoryTimelineEvent::RecordPromoted {
-                        realm: self.realm.clone(),
-                        record_id: receipt
+                    self.emit(published(
+                        receipt
                             .memory_ids
-                            .first()
-                            .cloned()
+                            .into_iter()
+                            .next()
                             .unwrap_or_else(|| promotion.record_id.clone()),
-                        source_record_id: Some(promotion.record_id.clone()),
-                        scope_kind: promotion.scope_kind.clone(),
-                        scope_key: promotion.scope_key.clone(),
-                        proposal_id: None,
-                        gated: true,
-                    });
+                    ));
+                }
+                Ok(GatedPromotionCommit::AlreadyApplied { memory_ids }) => {
+                    // A process ended after the batch was applied and
+                    // before the promotion was settled; the store told the
+                    // batch by what its own transaction left.
+                    tracing::warn!(
+                        pending_id = %notice.pending_id,
+                        record_id = %promotion.record_id,
+                        "agent memory steward: gated promotion was committed before it was \
+                         settled; settled committed"
+                    );
+                    self.emit(published(
+                        memory_ids
+                            .into_iter()
+                            .next()
+                            .unwrap_or_else(|| promotion.record_id.clone()),
+                    ));
+                }
+                Ok(GatedPromotionCommit::NotPending) => {
+                    tracing::info!(
+                        pending_id = %notice.pending_id,
+                        "agent memory steward: gated promotion was already resolved; left as it is"
+                    );
+                }
+                Err(err @ (AgentMemoryError::Io(_) | AgentMemoryError::Timeout(_))) => {
+                    // The store could not write now, and it applies an
+                    // approval whole or not at all: nothing was published
+                    // and the promotion still waits. The gating audit keeps
+                    // the approval, and the gateway's next start applies it.
+                    tracing::warn!(
+                        pending_id = %notice.pending_id,
+                        record_id = %promotion.record_id,
+                        error = %err,
+                        "agent memory steward: the approval of a gated promotion could not be \
+                         written; the promotion still waits, and the approval is applied when \
+                         the gateway next starts"
+                    );
                 }
                 Err(err) => {
-                    // The batch may be published already. A commit and the
-                    // settlement that follows it are two writes: a process
-                    // that ends between them leaves an applied batch, its
-                    // token burnt, behind a promotion that still waits, and
-                    // an approval replayed for it lands here. Where the
-                    // store's records show the batch was applied, the
-                    // promotion is settled as what it is.
+                    // The batch cannot be applied: its token is spent or
+                    // unknown, or the batch no longer validates against its
+                    // origin. The bundled store tells a batch that was
+                    // applied before by what the batch's own transaction
+                    // left and answers `AlreadyApplied`, so only a store
+                    // that keeps the trait's own `commit_gated_promotion`
+                    // comes here with one: a process that ended between its
+                    // commit and the writes that follow left an applied
+                    // batch, its token spent, behind a promotion that still
+                    // waits. For a promotion made from a record the lineage
+                    // the batch wrote shows it, and the promotion is settled
+                    // as what it is.
                     if let Some(promoted) = self.record_promoted_from(&promotion).await {
                         tracing::warn!(
                             pending_id = %notice.pending_id,
@@ -4464,15 +4513,7 @@ impl StewardEngine {
                              settled; marking committed"
                         );
                         if self.settle_promotion(&notice.pending_id, "committed").await {
-                            self.emit(MemoryTimelineEvent::RecordPromoted {
-                                realm: self.realm.clone(),
-                                record_id: promoted,
-                                source_record_id: Some(promotion.record_id.clone()),
-                                scope_kind: promotion.scope_kind.clone(),
-                                scope_key: promotion.scope_key.clone(),
-                                proposal_id: None,
-                                gated: true,
-                            });
+                            self.emit(published(promoted));
                         }
                         return;
                     }
@@ -4480,8 +4521,8 @@ impl StewardEngine {
                     // batch is gone (expired, or invalidated by an operator's
                     // tombstone) or no longer validates against its origin.
                     // (An applied batch of a promotion made from a proposal
-                    // leaves no record that names its source, so that one
-                    // reads as gone too.)
+                    // leaves no lineage, so in such a store that one reads
+                    // as gone too.)
                     tracing::warn!(
                         pending_id = %notice.pending_id,
                         error = %err,
@@ -4550,14 +4591,19 @@ impl StewardEngine {
         }
     }
 
-    /// The record a gated promotion's batch created, where the store's
-    /// records show that the batch was applied. The batch of a promotion
-    /// made from a record creates the promoted record, which names the
-    /// source in its `derived_from`, and tombstones the source, in one
-    /// transaction: a tombstoned source together with a record of the
-    /// target scope that names it is that batch's doing. A promotion made
-    /// from a proposal leaves no such fact (the record its batch creates
-    /// names no source), and `None` is answered for it.
+    /// The record a gated promotion's batch created, where the lineage the
+    /// batch wrote shows that it was applied. Asked only of a store that
+    /// keeps the trait's own [`StewardStore::commit_gated_promotion`]: the
+    /// bundled store tells an applied batch by its audit rows and never
+    /// leaves one behind a promotion that waits.
+    ///
+    /// The batch of a promotion made from a record creates the promoted
+    /// record, which names the source in its `derived_from`, and tombstones
+    /// the source, in one transaction: a tombstoned source together with a
+    /// record of the target scope that names it is that batch's doing. A
+    /// promotion made from a proposal leaves no such lineage (the record
+    /// its batch creates names no source), and `None` is answered for it:
+    /// a write is not recognised by its content.
     async fn record_promoted_from(&self, promotion: &PendingPromotion) -> Option<String> {
         let source = self
             .store

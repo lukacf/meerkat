@@ -23,11 +23,12 @@ use meerkat_meta::memory::records::{
 };
 use meerkat_meta::memory::steward::StewardConfig;
 use meerkat_meta::memory::{
-    CommitReceipt, DreamAuditVerdict, DreamRunAudit, EvidenceRefResolver, LlmWriteGate,
-    MemoryEventSink, MemoryPanelStore, PanelRecordsPage, PendingHarvest, PendingPromotion,
-    PendingProposal, PersistedDreamRun, QuarantineReviewError, QuarantineReviewOutcome,
-    QuarantineReviewRequest, ScopeOverview, SelectedRecordFetch, StageToken, StagedMemoryStore,
-    StagedMutationBatch, StewardStore, TaintableStore, TombstoneMeta, TombstoneSource,
+    CommitReceipt, DreamAuditVerdict, DreamRunAudit, EvidenceRefResolver, GatedPromotionCommit,
+    LlmWriteGate, MemoryEventSink, MemoryPanelStore, PanelRecordsPage, PendingHarvest,
+    PendingPromotion, PendingProposal, PersistedDreamRun, QuarantineReviewError,
+    QuarantineReviewOutcome, QuarantineReviewRequest, ScopeOverview, SelectedRecordFetch,
+    StageToken, StagedMemoryStore, StagedMutationBatch, StewardStore, TaintableStore,
+    TombstoneMeta, TombstoneSource,
 };
 use meerkat_meta::memory_wiring::{MemoryEnginesConfig, MemoryStackSeams, attach_memory_engines};
 use meerkat_meta::{
@@ -84,6 +85,11 @@ struct FakeState {
     gate_installs: AtomicUsize,
     sink: Mutex<Option<Arc<dyn MemoryEventSink>>>,
     resolver: Mutex<Option<Arc<dyn EvidenceRefResolver>>>,
+    /// The gated promotion that waits, when a test seeded one.
+    promotion: Mutex<Option<PendingPromotion>>,
+    /// The writes of an approval this store was asked for, in call order:
+    /// a batch's commit, a proposal's status, a promotion's resolution.
+    approval_writes: Mutex<Vec<String>>,
 }
 
 /// Capability switches so tests can shape partially-capable providers.
@@ -244,6 +250,11 @@ impl StagedMemoryStore for FakeJudgmentStore {
     }
 
     async fn commit(&self, token: StageToken) -> Result<CommitReceipt, AgentMemoryError> {
+        self.state
+            .approval_writes
+            .lock()
+            .unwrap()
+            .push(format!("commit {}", token.token));
         Ok(CommitReceipt {
             token: token.token,
             applied_ops: 0,
@@ -285,9 +296,14 @@ impl StewardStore for FakeJudgmentStore {
     async fn set_proposal_status(
         &self,
         _realm: &str,
-        _proposal_id: &str,
-        _status: &str,
+        proposal_id: &str,
+        status: &str,
     ) -> Result<(), AgentMemoryError> {
+        self.state
+            .approval_writes
+            .lock()
+            .unwrap()
+            .push(format!("proposal {proposal_id} {status}"));
         Ok(())
     }
 
@@ -376,9 +392,15 @@ impl StewardStore for FakeJudgmentStore {
     async fn pending_promotion_by_id(
         &self,
         _realm: &str,
-        _pending_id: &str,
+        pending_id: &str,
     ) -> Result<Option<PendingPromotion>, AgentMemoryError> {
-        Ok(None)
+        Ok(self
+            .state
+            .promotion
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|promotion| promotion.pending_id == pending_id))
     }
 
     async fn pending_promotions(
@@ -391,10 +413,22 @@ impl StewardStore for FakeJudgmentStore {
     async fn resolve_pending_promotion(
         &self,
         _realm: &str,
-        _pending_id: &str,
-        _status: &str,
+        pending_id: &str,
+        status: &str,
     ) -> Result<bool, AgentMemoryError> {
-        Ok(false)
+        self.state
+            .approval_writes
+            .lock()
+            .unwrap()
+            .push(format!("promotion {pending_id} {status}"));
+        let mut waits = self.state.promotion.lock().unwrap();
+        let resolved = waits
+            .as_ref()
+            .is_some_and(|promotion| promotion.pending_id == pending_id);
+        if resolved {
+            *waits = None;
+        }
+        Ok(resolved)
     }
 
     async fn rekey_pending_promotion(
@@ -817,6 +851,68 @@ async fn classic_path_never_clobbers_an_embedder_installed_gate() {
         "set_llm_write_gate_if_absent must not clobber the embedder's gate"
     );
     runtime.mob_handle().stop().await.expect("stop");
+}
+
+/// A store that has only the trait's own `commit_gated_promotion` applies an
+/// approval with the three calls it already had, in this order: the staged
+/// batch, the proposal the promotion was made from, the promotion. A
+/// promotion made from a record resolves no proposal, and where no promotion
+/// waits on the gate nothing is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_without_its_own_gated_commit_makes_the_writes_of_an_approval_in_order() {
+    let waits = |record_id: &str| PendingPromotion {
+        pending_id: "gate-1".to_string(),
+        stage_token: "stage-1".to_string(),
+        record_id: record_id.to_string(),
+        scope_kind: "mob".to_string(),
+        scope_key: "front-desk".to_string(),
+        rationale: None,
+        status: "pending".to_string(),
+        created_at_ms: 1,
+    };
+    let fake = FakeJudgmentStore::default();
+    let writes = || std::mem::take(&mut *fake.state.approval_writes.lock().unwrap());
+
+    *fake.state.promotion.lock().unwrap() = Some(waits("prop-1"));
+    let applied = fake
+        .commit_gated_promotion(REALM, "gate-1")
+        .await
+        .expect("the approval is applied");
+    assert!(
+        matches!(applied, GatedPromotionCommit::Committed(_)),
+        "{applied:?}"
+    );
+    assert_eq!(
+        writes(),
+        [
+            "commit stage-1",
+            "proposal prop-1 accepted",
+            "promotion gate-1 committed"
+        ],
+        "the batch, then the proposal, then the promotion"
+    );
+
+    *fake.state.promotion.lock().unwrap() = Some(waits("mem-1"));
+    let applied = fake
+        .commit_gated_promotion(REALM, "gate-1")
+        .await
+        .expect("the approval is applied");
+    assert!(
+        matches!(applied, GatedPromotionCommit::Committed(_)),
+        "{applied:?}"
+    );
+    assert_eq!(
+        writes(),
+        ["commit stage-1", "promotion gate-1 committed"],
+        "a promotion made from a record resolves no proposal"
+    );
+
+    let none_waits = fake
+        .commit_gated_promotion(REALM, "gate-1")
+        .await
+        .expect("the store answers");
+    assert_eq!(none_waits, GatedPromotionCommit::NotPending);
+    assert!(writes().is_empty(), "nothing is written");
 }
 
 /// A panel store whose cursor does not move past the cursor it was given

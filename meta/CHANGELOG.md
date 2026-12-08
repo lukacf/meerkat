@@ -39,6 +39,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   refusal carries `data` `{"kind": "approver_mismatch"}`. Its code and
   message are as before, and a client of an earlier release ignores the
   data.
+- `StewardStore::commit_gated_promotion` (Rust) applies an approved
+  promotion as one unit and answers a `GatedPromotionCommit`. It is a
+  provided method: the bundled store makes it one transaction, and a
+  custom steward store keeps compiling on the default, which makes the
+  three calls the steward made before, the proposal's resolution now
+  before the promotion's settlement.
 
 ### Fixed
 
@@ -54,7 +60,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   approval that was recorded and never applied (the process ended between
   the decision and the commit) is applied, once, where the gating audit
   shows it was made as the approver the gate named. Each promotion is
-  settled once, and a candidate launch settles nothing.
+  settled once. A candidate launch settles nothing, and neither does a
+  gateway that could not read its stored gating state: the gates that
+  state holds may still be alive.
+- An approved promotion is written as one unit: the staged batch, the
+  resolution of the proposal it was made from and the promotion's
+  settlement land together or not at all. They were three writes, and a
+  gateway that ended between them could leave a published record behind
+  an open proposal: a later dream could put it before an approver again,
+  and a second approval would have published it twice. A promotion an
+  earlier release left that way is settled `committed` at the next start,
+  and its proposal is resolved. A store failure while an approval is
+  written no longer expires the promotion: it stays pending, and the
+  approval is applied when the gateway next starts.
 
 ### Security
 

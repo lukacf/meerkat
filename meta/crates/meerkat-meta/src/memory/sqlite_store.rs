@@ -38,6 +38,7 @@ pub use super::capabilities::{
     PendingHarvest, PendingPromotion, PendingProposal, PersistedDreamRun, ScopeOverview,
     StewardStore, TaintableStore,
 };
+use super::capabilities::{GatedPromotionCommit, PROPOSAL_ID_PREFIX};
 
 use super::records::{
     InjectionLogEntry, InjectionSurface, ManifestTier, MemoryAuthor, MemoryId, MemoryKind,
@@ -2763,6 +2764,114 @@ impl SqliteAgentMemoryStore {
         })
     }
 
+    /// [`StewardStore::commit_gated_promotion`]: one `IMMEDIATE`
+    /// transaction holds the read of the promotion, the staged batch, the
+    /// resolution of the proposal the promotion was made from and the
+    /// promotion's settlement, so the three writes of an approval land
+    /// together or not at all (also across processes sharing the realm
+    /// file).
+    ///
+    /// A promotion that still waits while its stage row is gone had its
+    /// batch applied or discarded. A batch writes one audit row per op
+    /// under its stage token, in the transaction that applies it and takes
+    /// its stage row away, and a discard writes none. So audit rows under
+    /// the promotion's stage token say that this batch was applied and the
+    /// promotion was left waiting (a process ended in between, in a release
+    /// that made the writes one after the other): the proposal is resolved
+    /// and the promotion settled here, and nothing is applied again. With
+    /// no audit row under it the token is unknown, as
+    /// [`Self::commit_blocking`] answers one.
+    fn commit_gated_promotion_blocking(
+        &self,
+        realm: &str,
+        pending_id: &str,
+    ) -> Result<GatedPromotionCommit, AgentMemoryError> {
+        let gate = self.gate();
+        let resolver = self.resolver();
+        let events = self.events();
+        self.with_realm_conn(realm, |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
+            let waiting: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT stage_token, record_id FROM pending_promotions \
+                     WHERE pending_id = ?1 AND status = 'pending'",
+                    params![pending_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(sql_err)?;
+            let Some((token, source_id)) = waiting else {
+                return Ok(GatedPromotionCommit::NotPending);
+            };
+            let batch_json: Option<String> = tx
+                .query_row(
+                    "SELECT batch FROM stage WHERE token = ?1",
+                    params![token],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sql_err)?;
+            let now = now_ms();
+            let outcome = match batch_json {
+                Some(batch_json) => {
+                    let batch: StagedMutationBatch = serde_json::from_str(&batch_json)
+                        .map_err(|err| AgentMemoryError::Parse(err.to_string()))?;
+                    check_verified_retier_evidence(&tx, &batch, resolver.as_deref())?;
+                    let quarantine =
+                        batch_quarantine_reason(&batch, gate.as_deref(), events.as_deref());
+                    GatedPromotionCommit::Committed(apply_batch_in_tx(
+                        &tx,
+                        &batch,
+                        quarantine.as_deref(),
+                        &token,
+                        now,
+                        None,
+                    )?)
+                }
+                None => {
+                    let applied = audit_rows_of_stage_token(&tx, &token)?;
+                    if applied.is_empty() {
+                        return Err(AgentMemoryError::InvalidRecord(format!(
+                            "unknown or expired stage token '{token}'"
+                        )));
+                    }
+                    GatedPromotionCommit::AlreadyApplied {
+                        memory_ids: applied.into_iter().flatten().collect(),
+                    }
+                }
+            };
+            #[cfg(test)]
+            {
+                let mut armed = GATED_COMMITS_MADE_TO_FAIL
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(index) = armed.iter().position(|armed| armed == pending_id) {
+                    armed.remove(index);
+                    return Err(AgentMemoryError::Io(
+                        "the write of the approval was made to fail by a test".to_string(),
+                    ));
+                }
+            }
+            if source_id.starts_with(PROPOSAL_ID_PREFIX) {
+                tx.execute(
+                    "UPDATE proposals SET status = 'accepted' WHERE proposal_id = ?1",
+                    params![source_id],
+                )
+                .map_err(sql_err)?;
+            }
+            tx.execute(
+                "UPDATE pending_promotions SET status = 'committed', resolved_at_ms = ?1 \
+                 WHERE pending_id = ?2 AND status = 'pending'",
+                params![now as i64, pending_id],
+            )
+            .map_err(sql_err)?;
+            tx.commit().map_err(sql_err)?;
+            Ok(outcome)
+        })
+    }
+
     /// [`StewardStore::review_quarantined`]: one `IMMEDIATE` transaction
     /// covers the read, every check, and the apply, so nothing can change
     /// between what was checked and what is written (also across processes
@@ -3909,6 +4018,17 @@ impl StewardStore for SqliteAgentMemoryStore {
         .await
     }
 
+    async fn commit_gated_promotion(
+        &self,
+        realm: &str,
+        pending_id: &str,
+    ) -> Result<GatedPromotionCommit, AgentMemoryError> {
+        let store = self.clone();
+        let realm = realm.to_string();
+        let pending_id = pending_id.to_string();
+        run_blocking(move || store.commit_gated_promotion_blocking(&realm, &pending_id)).await
+    }
+
     async fn discard_stage(&self, token: StageToken) -> Result<(), AgentMemoryError> {
         let store = self.clone();
         run_blocking(move || {
@@ -4739,6 +4859,23 @@ fn apply_batch_tx(
     let receipt = apply_batch_in_tx(&tx, batch, quarantine.as_deref(), token, now, None)?;
     tx.commit().map_err(sql_err)?;
     Ok(receipt)
+}
+
+/// The audit rows a batch wrote under the stage token `token`, in op order:
+/// the record each op touched. [`apply_batch_in_tx`] writes one row per op
+/// in the transaction that applies the batch, so a batch that was applied
+/// has rows here and one that was not has none.
+fn audit_rows_of_stage_token(
+    conn: &Connection,
+    token: &str,
+) -> Result<Vec<Option<MemoryId>>, AgentMemoryError> {
+    let mut rows = conn
+        .prepare("SELECT memory_id FROM audit WHERE stage_token = ?1 ORDER BY op_index")
+        .map_err(sql_err)?;
+    rows.query_map(params![token], |row| row.get(0))
+        .map_err(sql_err)?
+        .collect::<Result<Vec<Option<MemoryId>>, _>>()
+        .map_err(sql_err)
 }
 
 /// The §10.1 gate's verdict for one whole batch (see [`apply_batch_tx`]),

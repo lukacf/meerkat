@@ -2000,28 +2000,34 @@ GuardEnabled_BeginImageOperationScopedConflictRunning ==
 
 GuardEnabled_BeginImageOperationApprovalUnavailableIdle(requires_approval, approval_available) ==
     /\ phase = "Idle"
+    /\ (model_routing_operation_override_id = None)
     /\ (requires_approval /\ ~(approval_available))
 
 GuardEnabled_BeginImageOperationApprovalUnavailableAttached(requires_approval, approval_available) ==
     /\ phase = "Attached"
+    /\ (model_routing_operation_override_id = None)
     /\ (requires_approval /\ ~(approval_available))
 
 GuardEnabled_BeginImageOperationApprovalUnavailableRunning(requires_approval, approval_available) ==
     /\ phase = "Running"
+    /\ (model_routing_operation_override_id = None)
     /\ (requires_approval /\ ~(approval_available))
 
 GuardEnabled_BeginImageOperationApprovalDeniedIdle(requires_approval, approval_available, approval_denied, approval_reason) ==
     /\ phase = "Idle"
+    /\ (model_routing_operation_override_id = None)
     /\ (requires_approval /\ approval_available /\ approval_denied)
     /\ (approval_reason # None)
 
 GuardEnabled_BeginImageOperationApprovalDeniedAttached(requires_approval, approval_available, approval_denied, approval_reason) ==
     /\ phase = "Attached"
+    /\ (model_routing_operation_override_id = None)
     /\ (requires_approval /\ approval_available /\ approval_denied)
     /\ (approval_reason # None)
 
 GuardEnabled_BeginImageOperationApprovalDeniedRunning(requires_approval, approval_available, approval_denied, approval_reason) ==
     /\ phase = "Running"
+    /\ (model_routing_operation_override_id = None)
     /\ (requires_approval /\ approval_available /\ approval_denied)
     /\ (approval_reason # None)
 
@@ -2136,59 +2142,74 @@ GuardEnabled_ClassifyImageOperationTerminalTimeoutRunning(operation_id, observat
     /\ (IF (observation = "ProviderHttpError") THEN TRUE ELSE (observation = "ProviderNativeError"))
     /\ (IF (http_status_code = Some(408)) THEN TRUE ELSE (IF (http_status_code = Some(504)) THEN TRUE ELSE (error_code = "GeminiDeadlineExceeded")))
 
-GuardEnabled_ClassifyImageOperationTerminalCancelledIdle(operation_id, observation, http_status_code) ==
+GuardEnabled_ClassifyImageOperationTerminalCancelledIdle(operation_id, observation, http_status_code, error_code) ==
     /\ phase = "Idle"
     /\ (operation_id \in DOMAIN model_routing_image_operation_phases)
     /\ (observation = "ProviderHttpError")
     /\ (http_status_code = Some(499))
+    /\ ((http_status_code # Some(408)) /\ (http_status_code # Some(504)) /\ (error_code # "GeminiDeadlineExceeded"))
 
-GuardEnabled_ClassifyImageOperationTerminalCancelledAttached(operation_id, observation, http_status_code) ==
+GuardEnabled_ClassifyImageOperationTerminalCancelledAttached(operation_id, observation, http_status_code, error_code) ==
     /\ phase = "Attached"
     /\ (operation_id \in DOMAIN model_routing_image_operation_phases)
     /\ (observation = "ProviderHttpError")
     /\ (http_status_code = Some(499))
+    /\ ((http_status_code # Some(408)) /\ (http_status_code # Some(504)) /\ (error_code # "GeminiDeadlineExceeded"))
 
-GuardEnabled_ClassifyImageOperationTerminalCancelledRunning(operation_id, observation, http_status_code) ==
+GuardEnabled_ClassifyImageOperationTerminalCancelledRunning(operation_id, observation, http_status_code, error_code) ==
     /\ phase = "Running"
     /\ (operation_id \in DOMAIN model_routing_image_operation_phases)
     /\ (observation = "ProviderHttpError")
     /\ (http_status_code = Some(499))
+    /\ ((http_status_code # Some(408)) /\ (http_status_code # Some(504)) /\ (error_code # "GeminiDeadlineExceeded"))
 
-GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredIdle(operation_id, observation, error_code) ==
+GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredIdle(operation_id, observation, http_status_code, error_code) ==
     /\ phase = "Idle"
     /\ (operation_id \in DOMAIN model_routing_image_operation_phases)
     /\ (IF (observation = "ProviderHttpError") THEN TRUE ELSE (observation = "ProviderNativeError"))
     /\ (IF (error_code = "OpenAiContentFilter") THEN TRUE ELSE (error_code = "GeminiSafety"))
+    /\ ((http_status_code # Some(408)) /\ (http_status_code # Some(504)) /\ (error_code # "GeminiDeadlineExceeded"))
+    /\ (IF (observation # "ProviderHttpError") THEN TRUE ELSE (http_status_code # Some(499)))
 
-GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredAttached(operation_id, observation, error_code) ==
+GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredAttached(operation_id, observation, http_status_code, error_code) ==
     /\ phase = "Attached"
     /\ (operation_id \in DOMAIN model_routing_image_operation_phases)
     /\ (IF (observation = "ProviderHttpError") THEN TRUE ELSE (observation = "ProviderNativeError"))
     /\ (IF (error_code = "OpenAiContentFilter") THEN TRUE ELSE (error_code = "GeminiSafety"))
+    /\ ((http_status_code # Some(408)) /\ (http_status_code # Some(504)) /\ (error_code # "GeminiDeadlineExceeded"))
+    /\ (IF (observation # "ProviderHttpError") THEN TRUE ELSE (http_status_code # Some(499)))
 
-GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredRunning(operation_id, observation, error_code) ==
+GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredRunning(operation_id, observation, http_status_code, error_code) ==
     /\ phase = "Running"
     /\ (operation_id \in DOMAIN model_routing_image_operation_phases)
     /\ (IF (observation = "ProviderHttpError") THEN TRUE ELSE (observation = "ProviderNativeError"))
     /\ (IF (error_code = "OpenAiContentFilter") THEN TRUE ELSE (error_code = "GeminiSafety"))
+    /\ ((http_status_code # Some(408)) /\ (http_status_code # Some(504)) /\ (error_code # "GeminiDeadlineExceeded"))
+    /\ (IF (observation # "ProviderHttpError") THEN TRUE ELSE (http_status_code # Some(499)))
 
-GuardEnabled_ClassifyImageOperationTerminalRefusedIdle(operation_id, observation, error_code) ==
+GuardEnabled_ClassifyImageOperationTerminalRefusedIdle(operation_id, observation, http_status_code, error_code) ==
     /\ phase = "Idle"
     /\ (operation_id \in DOMAIN model_routing_image_operation_phases)
     /\ (IF (observation = "ProviderHttpError") THEN TRUE ELSE (observation = "ProviderNativeError"))
     /\ (IF (error_code = "OpenAiModelRefusal") THEN TRUE ELSE (error_code = "GeminiModelRefusal"))
+    /\ ((http_status_code # Some(408)) /\ (http_status_code # Some(504)) /\ (error_code # "GeminiDeadlineExceeded"))
+    /\ (IF (observation # "ProviderHttpError") THEN TRUE ELSE (http_status_code # Some(499)))
 
-GuardEnabled_ClassifyImageOperationTerminalRefusedAttached(operation_id, observation, error_code) ==
+GuardEnabled_ClassifyImageOperationTerminalRefusedAttached(operation_id, observation, http_status_code, error_code) ==
     /\ phase = "Attached"
     /\ (operation_id \in DOMAIN model_routing_image_operation_phases)
     /\ (IF (observation = "ProviderHttpError") THEN TRUE ELSE (observation = "ProviderNativeError"))
     /\ (IF (error_code = "OpenAiModelRefusal") THEN TRUE ELSE (error_code = "GeminiModelRefusal"))
+    /\ ((http_status_code # Some(408)) /\ (http_status_code # Some(504)) /\ (error_code # "GeminiDeadlineExceeded"))
+    /\ (IF (observation # "ProviderHttpError") THEN TRUE ELSE (http_status_code # Some(499)))
 
-GuardEnabled_ClassifyImageOperationTerminalRefusedRunning(operation_id, observation, error_code) ==
+GuardEnabled_ClassifyImageOperationTerminalRefusedRunning(operation_id, observation, http_status_code, error_code) ==
     /\ phase = "Running"
     /\ (operation_id \in DOMAIN model_routing_image_operation_phases)
     /\ (IF (observation = "ProviderHttpError") THEN TRUE ELSE (observation = "ProviderNativeError"))
     /\ (IF (error_code = "OpenAiModelRefusal") THEN TRUE ELSE (error_code = "GeminiModelRefusal"))
+    /\ ((http_status_code # Some(408)) /\ (http_status_code # Some(504)) /\ (error_code # "GeminiDeadlineExceeded"))
+    /\ (IF (observation # "ProviderHttpError") THEN TRUE ELSE (http_status_code # Some(499)))
 
 GuardEnabled_ClassifyImageOperationTerminalProviderFailedIdle(operation_id, observation, http_status_code, error_code) ==
     /\ phase = "Idle"
@@ -13903,6 +13924,7 @@ GuardEnabled_ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedIdle(arg_sessio
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_webrtc_token_channel_by_token)
     /\ (token \in live_webrtc_consumed_tokens)
 
 GuardEnabled_ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedAttached(arg_session_id, channel_id, token, observed_at_ms) ==
@@ -13911,6 +13933,7 @@ GuardEnabled_ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedAttached(arg_se
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_webrtc_token_channel_by_token)
     /\ (token \in live_webrtc_consumed_tokens)
 
 GuardEnabled_ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedRunning(arg_session_id, channel_id, token, observed_at_ms) ==
@@ -13919,6 +13942,7 @@ GuardEnabled_ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedRunning(arg_ses
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_webrtc_token_channel_by_token)
     /\ (token \in live_webrtc_consumed_tokens)
 
 GuardEnabled_ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedRetired(arg_session_id, channel_id, token, observed_at_ms) ==
@@ -13927,6 +13951,7 @@ GuardEnabled_ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedRetired(arg_ses
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_webrtc_token_channel_by_token)
     /\ (token \in live_webrtc_consumed_tokens)
 
 GuardEnabled_ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedStopped(arg_session_id, channel_id, token, observed_at_ms) ==
@@ -13935,6 +13960,7 @@ GuardEnabled_ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedStopped(arg_ses
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_webrtc_token_channel_by_token)
     /\ (token \in live_webrtc_consumed_tokens)
 
 GuardEnabled_ResolveLiveWebrtcAnswerAdmissionTokenChannelMismatchIdle(arg_session_id, channel_id, token, observed_at_ms) ==
@@ -14335,6 +14361,7 @@ GuardEnabled_ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedIdle(arg_sess
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_websocket_token_channel_by_token)
     /\ (token \in live_websocket_consumed_tokens)
 
 GuardEnabled_ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedAttached(arg_session_id, channel_id, token, observed_at_ms) ==
@@ -14343,6 +14370,7 @@ GuardEnabled_ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedAttached(arg_
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_websocket_token_channel_by_token)
     /\ (token \in live_websocket_consumed_tokens)
 
 GuardEnabled_ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedRunning(arg_session_id, channel_id, token, observed_at_ms) ==
@@ -14351,6 +14379,7 @@ GuardEnabled_ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedRunning(arg_s
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_websocket_token_channel_by_token)
     /\ (token \in live_websocket_consumed_tokens)
 
 GuardEnabled_ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedRetired(arg_session_id, channel_id, token, observed_at_ms) ==
@@ -14359,6 +14388,7 @@ GuardEnabled_ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedRetired(arg_s
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_websocket_token_channel_by_token)
     /\ (token \in live_websocket_consumed_tokens)
 
 GuardEnabled_ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedStopped(arg_session_id, channel_id, token, observed_at_ms) ==
@@ -14367,6 +14397,7 @@ GuardEnabled_ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedStopped(arg_s
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_websocket_token_channel_by_token)
     /\ (token \in live_websocket_consumed_tokens)
 
 GuardEnabled_ResolveLiveWebsocketTokenAdmissionTokenChannelMismatchIdle(arg_session_id, channel_id, token, observed_at_ms) ==
@@ -22264,7 +22295,7 @@ Checked_ActivateImageOperationOverrideRunning(operation_id, target_model, target
 
 Checked_ClassifyImageOperationTerminalGeneratedIdle(operation_id, observation, http_status_code, error_code, provider_text) ==
     /\ GuardEnabled_ClassifyImageOperationTerminalGeneratedIdle(operation_id, observation)
-    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalEmptyIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutIdle(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledIdle(operation_id, observation, http_status_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredIdle(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedIdle(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedIdle(operation_id, observation, http_status_code, error_code)))
+    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalEmptyIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutIdle(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledIdle(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredIdle(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedIdle(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedIdle(operation_id, observation, http_status_code, error_code)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ ClassifyImageOperationTerminalGeneratedIdle(operation_id, observation, http_status_code, error_code, provider_text)
@@ -22272,7 +22303,7 @@ Checked_ClassifyImageOperationTerminalGeneratedIdle(operation_id, observation, h
 
 Checked_ClassifyImageOperationTerminalGeneratedAttached(operation_id, observation, http_status_code, error_code, provider_text) ==
     /\ GuardEnabled_ClassifyImageOperationTerminalGeneratedAttached(operation_id, observation)
-    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalEmptyAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutAttached(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledAttached(operation_id, observation, http_status_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredAttached(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedAttached(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedAttached(operation_id, observation, http_status_code, error_code)))
+    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalEmptyAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutAttached(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledAttached(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredAttached(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedAttached(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedAttached(operation_id, observation, http_status_code, error_code)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ ClassifyImageOperationTerminalGeneratedAttached(operation_id, observation, http_status_code, error_code, provider_text)
@@ -22280,7 +22311,7 @@ Checked_ClassifyImageOperationTerminalGeneratedAttached(operation_id, observatio
 
 Checked_ClassifyImageOperationTerminalGeneratedRunning(operation_id, observation, http_status_code, error_code, provider_text) ==
     /\ GuardEnabled_ClassifyImageOperationTerminalGeneratedRunning(operation_id, observation)
-    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalEmptyRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutRunning(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledRunning(operation_id, observation, http_status_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredRunning(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedRunning(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedRunning(operation_id, observation, http_status_code, error_code)))
+    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalEmptyRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutRunning(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledRunning(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredRunning(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedRunning(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedRunning(operation_id, observation, http_status_code, error_code)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ ClassifyImageOperationTerminalGeneratedRunning(operation_id, observation, http_status_code, error_code, provider_text)
@@ -22288,7 +22319,7 @@ Checked_ClassifyImageOperationTerminalGeneratedRunning(operation_id, observation
 
 Checked_ClassifyImageOperationTerminalEmptyIdle(operation_id, observation, http_status_code, error_code, provider_text) ==
     /\ GuardEnabled_ClassifyImageOperationTerminalEmptyIdle(operation_id, observation)
-    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutIdle(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledIdle(operation_id, observation, http_status_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredIdle(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedIdle(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedIdle(operation_id, observation, http_status_code, error_code)))
+    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutIdle(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledIdle(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredIdle(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedIdle(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedIdle(operation_id, observation, http_status_code, error_code)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ ClassifyImageOperationTerminalEmptyIdle(operation_id, observation, http_status_code, error_code, provider_text)
@@ -22296,7 +22327,7 @@ Checked_ClassifyImageOperationTerminalEmptyIdle(operation_id, observation, http_
 
 Checked_ClassifyImageOperationTerminalEmptyAttached(operation_id, observation, http_status_code, error_code, provider_text) ==
     /\ GuardEnabled_ClassifyImageOperationTerminalEmptyAttached(operation_id, observation)
-    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutAttached(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledAttached(operation_id, observation, http_status_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredAttached(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedAttached(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedAttached(operation_id, observation, http_status_code, error_code)))
+    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutAttached(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledAttached(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredAttached(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedAttached(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedAttached(operation_id, observation, http_status_code, error_code)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ ClassifyImageOperationTerminalEmptyAttached(operation_id, observation, http_status_code, error_code, provider_text)
@@ -22304,7 +22335,7 @@ Checked_ClassifyImageOperationTerminalEmptyAttached(operation_id, observation, h
 
 Checked_ClassifyImageOperationTerminalEmptyRunning(operation_id, observation, http_status_code, error_code, provider_text) ==
     /\ GuardEnabled_ClassifyImageOperationTerminalEmptyRunning(operation_id, observation)
-    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutRunning(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledRunning(operation_id, observation, http_status_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredRunning(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedRunning(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedRunning(operation_id, observation, http_status_code, error_code)))
+    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutRunning(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledRunning(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredRunning(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedRunning(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedRunning(operation_id, observation, http_status_code, error_code)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ ClassifyImageOperationTerminalEmptyRunning(operation_id, observation, http_status_code, error_code, provider_text)
@@ -22312,7 +22343,7 @@ Checked_ClassifyImageOperationTerminalEmptyRunning(operation_id, observation, ht
 
 Checked_ClassifyImageOperationTerminalMechanicalFailureIdle(operation_id, observation, http_status_code, error_code, provider_text) ==
     /\ GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureIdle(operation_id, observation)
-    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutIdle(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledIdle(operation_id, observation, http_status_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredIdle(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedIdle(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedIdle(operation_id, observation, http_status_code, error_code)))
+    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutIdle(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledIdle(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredIdle(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedIdle(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedIdle(operation_id, observation, http_status_code, error_code)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ ClassifyImageOperationTerminalMechanicalFailureIdle(operation_id, observation, http_status_code, error_code, provider_text)
@@ -22320,7 +22351,7 @@ Checked_ClassifyImageOperationTerminalMechanicalFailureIdle(operation_id, observ
 
 Checked_ClassifyImageOperationTerminalMechanicalFailureAttached(operation_id, observation, http_status_code, error_code, provider_text) ==
     /\ GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureAttached(operation_id, observation)
-    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutAttached(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledAttached(operation_id, observation, http_status_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredAttached(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedAttached(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedAttached(operation_id, observation, http_status_code, error_code)))
+    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutAttached(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledAttached(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredAttached(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedAttached(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedAttached(operation_id, observation, http_status_code, error_code)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ ClassifyImageOperationTerminalMechanicalFailureAttached(operation_id, observation, http_status_code, error_code, provider_text)
@@ -22328,7 +22359,7 @@ Checked_ClassifyImageOperationTerminalMechanicalFailureAttached(operation_id, ob
 
 Checked_ClassifyImageOperationTerminalMechanicalFailureRunning(operation_id, observation, http_status_code, error_code, provider_text) ==
     /\ GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureRunning(operation_id, observation)
-    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutRunning(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledRunning(operation_id, observation, http_status_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredRunning(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedRunning(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedRunning(operation_id, observation, http_status_code, error_code)))
+    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutRunning(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledRunning(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredRunning(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedRunning(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedRunning(operation_id, observation, http_status_code, error_code)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ ClassifyImageOperationTerminalMechanicalFailureRunning(operation_id, observation, http_status_code, error_code, provider_text)
@@ -22336,7 +22367,7 @@ Checked_ClassifyImageOperationTerminalMechanicalFailureRunning(operation_id, obs
 
 Checked_ClassifyImageOperationTerminalTimeoutIdle(operation_id, observation, http_status_code, error_code, provider_text) ==
     /\ GuardEnabled_ClassifyImageOperationTerminalTimeoutIdle(operation_id, observation, http_status_code, error_code)
-    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledIdle(operation_id, observation, http_status_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredIdle(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedIdle(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedIdle(operation_id, observation, http_status_code, error_code)))
+    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledIdle(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredIdle(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedIdle(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedIdle(operation_id, observation, http_status_code, error_code)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ ClassifyImageOperationTerminalTimeoutIdle(operation_id, observation, http_status_code, error_code, provider_text)
@@ -22344,7 +22375,7 @@ Checked_ClassifyImageOperationTerminalTimeoutIdle(operation_id, observation, htt
 
 Checked_ClassifyImageOperationTerminalTimeoutAttached(operation_id, observation, http_status_code, error_code, provider_text) ==
     /\ GuardEnabled_ClassifyImageOperationTerminalTimeoutAttached(operation_id, observation, http_status_code, error_code)
-    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledAttached(operation_id, observation, http_status_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredAttached(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedAttached(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedAttached(operation_id, observation, http_status_code, error_code)))
+    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledAttached(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredAttached(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedAttached(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedAttached(operation_id, observation, http_status_code, error_code)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ ClassifyImageOperationTerminalTimeoutAttached(operation_id, observation, http_status_code, error_code, provider_text)
@@ -22352,79 +22383,79 @@ Checked_ClassifyImageOperationTerminalTimeoutAttached(operation_id, observation,
 
 Checked_ClassifyImageOperationTerminalTimeoutRunning(operation_id, observation, http_status_code, error_code, provider_text) ==
     /\ GuardEnabled_ClassifyImageOperationTerminalTimeoutRunning(operation_id, observation, http_status_code, error_code)
-    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledRunning(operation_id, observation, http_status_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredRunning(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedRunning(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedRunning(operation_id, observation, http_status_code, error_code)))
+    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledRunning(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredRunning(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedRunning(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedRunning(operation_id, observation, http_status_code, error_code)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ ClassifyImageOperationTerminalTimeoutRunning(operation_id, observation, http_status_code, error_code, provider_text)
             /\ ambiguous_transition' = FALSE
 
 Checked_ClassifyImageOperationTerminalCancelledIdle(operation_id, observation, http_status_code, error_code, provider_text) ==
-    /\ GuardEnabled_ClassifyImageOperationTerminalCancelledIdle(operation_id, observation, http_status_code)
-    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutIdle(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredIdle(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedIdle(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedIdle(operation_id, observation, http_status_code, error_code)))
+    /\ GuardEnabled_ClassifyImageOperationTerminalCancelledIdle(operation_id, observation, http_status_code, error_code)
+    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutIdle(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredIdle(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedIdle(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedIdle(operation_id, observation, http_status_code, error_code)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ ClassifyImageOperationTerminalCancelledIdle(operation_id, observation, http_status_code, error_code, provider_text)
             /\ ambiguous_transition' = FALSE
 
 Checked_ClassifyImageOperationTerminalCancelledAttached(operation_id, observation, http_status_code, error_code, provider_text) ==
-    /\ GuardEnabled_ClassifyImageOperationTerminalCancelledAttached(operation_id, observation, http_status_code)
-    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutAttached(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredAttached(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedAttached(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedAttached(operation_id, observation, http_status_code, error_code)))
+    /\ GuardEnabled_ClassifyImageOperationTerminalCancelledAttached(operation_id, observation, http_status_code, error_code)
+    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutAttached(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredAttached(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedAttached(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedAttached(operation_id, observation, http_status_code, error_code)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ ClassifyImageOperationTerminalCancelledAttached(operation_id, observation, http_status_code, error_code, provider_text)
             /\ ambiguous_transition' = FALSE
 
 Checked_ClassifyImageOperationTerminalCancelledRunning(operation_id, observation, http_status_code, error_code, provider_text) ==
-    /\ GuardEnabled_ClassifyImageOperationTerminalCancelledRunning(operation_id, observation, http_status_code)
-    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutRunning(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredRunning(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedRunning(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedRunning(operation_id, observation, http_status_code, error_code)))
+    /\ GuardEnabled_ClassifyImageOperationTerminalCancelledRunning(operation_id, observation, http_status_code, error_code)
+    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutRunning(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredRunning(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedRunning(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedRunning(operation_id, observation, http_status_code, error_code)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ ClassifyImageOperationTerminalCancelledRunning(operation_id, observation, http_status_code, error_code, provider_text)
             /\ ambiguous_transition' = FALSE
 
 Checked_ClassifyImageOperationTerminalSafetyFilteredIdle(operation_id, observation, http_status_code, error_code, provider_text) ==
-    /\ GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredIdle(operation_id, observation, error_code)
-    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutIdle(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledIdle(operation_id, observation, http_status_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedIdle(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedIdle(operation_id, observation, http_status_code, error_code)))
+    /\ GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredIdle(operation_id, observation, http_status_code, error_code)
+    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutIdle(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledIdle(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedIdle(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedIdle(operation_id, observation, http_status_code, error_code)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ ClassifyImageOperationTerminalSafetyFilteredIdle(operation_id, observation, http_status_code, error_code, provider_text)
             /\ ambiguous_transition' = FALSE
 
 Checked_ClassifyImageOperationTerminalSafetyFilteredAttached(operation_id, observation, http_status_code, error_code, provider_text) ==
-    /\ GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredAttached(operation_id, observation, error_code)
-    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutAttached(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledAttached(operation_id, observation, http_status_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedAttached(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedAttached(operation_id, observation, http_status_code, error_code)))
+    /\ GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredAttached(operation_id, observation, http_status_code, error_code)
+    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutAttached(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledAttached(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedAttached(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedAttached(operation_id, observation, http_status_code, error_code)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ ClassifyImageOperationTerminalSafetyFilteredAttached(operation_id, observation, http_status_code, error_code, provider_text)
             /\ ambiguous_transition' = FALSE
 
 Checked_ClassifyImageOperationTerminalSafetyFilteredRunning(operation_id, observation, http_status_code, error_code, provider_text) ==
-    /\ GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredRunning(operation_id, observation, error_code)
-    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutRunning(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledRunning(operation_id, observation, http_status_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedRunning(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedRunning(operation_id, observation, http_status_code, error_code)))
+    /\ GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredRunning(operation_id, observation, http_status_code, error_code)
+    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutRunning(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledRunning(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedRunning(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedRunning(operation_id, observation, http_status_code, error_code)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ ClassifyImageOperationTerminalSafetyFilteredRunning(operation_id, observation, http_status_code, error_code, provider_text)
             /\ ambiguous_transition' = FALSE
 
 Checked_ClassifyImageOperationTerminalRefusedIdle(operation_id, observation, http_status_code, error_code, provider_text) ==
-    /\ GuardEnabled_ClassifyImageOperationTerminalRefusedIdle(operation_id, observation, error_code)
-    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutIdle(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledIdle(operation_id, observation, http_status_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredIdle(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedIdle(operation_id, observation, http_status_code, error_code)))
+    /\ GuardEnabled_ClassifyImageOperationTerminalRefusedIdle(operation_id, observation, http_status_code, error_code)
+    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutIdle(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledIdle(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredIdle(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedIdle(operation_id, observation, http_status_code, error_code)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ ClassifyImageOperationTerminalRefusedIdle(operation_id, observation, http_status_code, error_code, provider_text)
             /\ ambiguous_transition' = FALSE
 
 Checked_ClassifyImageOperationTerminalRefusedAttached(operation_id, observation, http_status_code, error_code, provider_text) ==
-    /\ GuardEnabled_ClassifyImageOperationTerminalRefusedAttached(operation_id, observation, error_code)
-    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutAttached(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledAttached(operation_id, observation, http_status_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredAttached(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedAttached(operation_id, observation, http_status_code, error_code)))
+    /\ GuardEnabled_ClassifyImageOperationTerminalRefusedAttached(operation_id, observation, http_status_code, error_code)
+    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutAttached(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledAttached(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredAttached(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedAttached(operation_id, observation, http_status_code, error_code)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ ClassifyImageOperationTerminalRefusedAttached(operation_id, observation, http_status_code, error_code, provider_text)
             /\ ambiguous_transition' = FALSE
 
 Checked_ClassifyImageOperationTerminalRefusedRunning(operation_id, observation, http_status_code, error_code, provider_text) ==
-    /\ GuardEnabled_ClassifyImageOperationTerminalRefusedRunning(operation_id, observation, error_code)
-    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutRunning(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledRunning(operation_id, observation, http_status_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredRunning(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedRunning(operation_id, observation, http_status_code, error_code)))
+    /\ GuardEnabled_ClassifyImageOperationTerminalRefusedRunning(operation_id, observation, http_status_code, error_code)
+    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutRunning(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledRunning(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredRunning(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalProviderFailedRunning(operation_id, observation, http_status_code, error_code)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ ClassifyImageOperationTerminalRefusedRunning(operation_id, observation, http_status_code, error_code, provider_text)
@@ -22432,7 +22463,7 @@ Checked_ClassifyImageOperationTerminalRefusedRunning(operation_id, observation, 
 
 Checked_ClassifyImageOperationTerminalProviderFailedIdle(operation_id, observation, http_status_code, error_code, provider_text) ==
     /\ GuardEnabled_ClassifyImageOperationTerminalProviderFailedIdle(operation_id, observation, http_status_code, error_code)
-    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutIdle(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledIdle(operation_id, observation, http_status_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredIdle(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedIdle(operation_id, observation, error_code)))
+    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureIdle(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutIdle(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledIdle(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredIdle(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedIdle(operation_id, observation, http_status_code, error_code)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ ClassifyImageOperationTerminalProviderFailedIdle(operation_id, observation, http_status_code, error_code, provider_text)
@@ -22440,7 +22471,7 @@ Checked_ClassifyImageOperationTerminalProviderFailedIdle(operation_id, observati
 
 Checked_ClassifyImageOperationTerminalProviderFailedAttached(operation_id, observation, http_status_code, error_code, provider_text) ==
     /\ GuardEnabled_ClassifyImageOperationTerminalProviderFailedAttached(operation_id, observation, http_status_code, error_code)
-    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutAttached(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledAttached(operation_id, observation, http_status_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredAttached(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedAttached(operation_id, observation, error_code)))
+    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureAttached(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutAttached(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledAttached(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredAttached(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedAttached(operation_id, observation, http_status_code, error_code)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ ClassifyImageOperationTerminalProviderFailedAttached(operation_id, observation, http_status_code, error_code, provider_text)
@@ -22448,7 +22479,7 @@ Checked_ClassifyImageOperationTerminalProviderFailedAttached(operation_id, obser
 
 Checked_ClassifyImageOperationTerminalProviderFailedRunning(operation_id, observation, http_status_code, error_code, provider_text) ==
     /\ GuardEnabled_ClassifyImageOperationTerminalProviderFailedRunning(operation_id, observation, http_status_code, error_code)
-    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutRunning(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledRunning(operation_id, observation, http_status_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredRunning(operation_id, observation, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedRunning(operation_id, observation, error_code)))
+    /\ IF ((GuardEnabled_ClassifyImageOperationTerminalGeneratedRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalEmptyRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalMechanicalFailureRunning(operation_id, observation)) \/ (GuardEnabled_ClassifyImageOperationTerminalTimeoutRunning(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalCancelledRunning(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalSafetyFilteredRunning(operation_id, observation, http_status_code, error_code)) \/ (GuardEnabled_ClassifyImageOperationTerminalRefusedRunning(operation_id, observation, http_status_code, error_code)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ ClassifyImageOperationTerminalProviderFailedRunning(operation_id, observation, http_status_code, error_code, provider_text)

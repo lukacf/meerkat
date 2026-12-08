@@ -222,17 +222,19 @@ fn files_of(dir: &Path) -> Result<Vec<String>, Box<dyn Error>> {
     Ok(names)
 }
 
-/// A store of the release before review-by times, opened and read by this
-/// build, is byte for byte the file it was, and its directory holds no file
-/// it did not hold. So a build that only looks at a directory another
-/// release still runs from leaves that release its store.
+/// A store this build wrote with no time set, opened again and read by
+/// this build, is byte for byte the file it was, and its directory holds no
+/// file it did not hold.
 ///
-/// The store is written here by this build with no time set. No statement
-/// this build runs on such a store differs from the one that release runs:
-/// the memory domain is as it was released, and the side storage is never
-/// made by an open or a read. It is not a file the released binary wrote.
+/// What this row does not show: that the first open of a file an earlier
+/// release wrote leaves that file as it was. The file here is written by
+/// this build, so whatever its open makes is in the file before the bytes
+/// are read for the comparison: a build whose open made the side storage
+/// would pass this row. That an open and a read make no side storage is
+/// held by `a_store_that_never_set_a_time_creates_no_side_storage_and_answers_as_before`,
+/// which reads the catalog and the ledger of such a store.
 #[tokio::test]
-async fn opening_and_reading_a_store_without_times_leaves_its_file_byte_for_byte()
+async fn opening_again_and_reading_a_store_without_times_leaves_its_file_byte_for_byte()
 -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
     let (realm_file, [newest, middle, oldest]) = {

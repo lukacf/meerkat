@@ -93,6 +93,7 @@ mod launch_guard_tests;
 mod created_mob_owner_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 #[path = "mob_handle_runtime_composition_answer_tests.rs"]
 mod composition_answer_tests;

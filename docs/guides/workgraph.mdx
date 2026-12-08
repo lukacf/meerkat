@@ -269,7 +269,12 @@ Use `workgraph_close` only when terminal truth exists.
 Use `workgraph_release` if you stop before terminal completion and another
 agent should be able to claim the item.
 
-Completion policy still applies. Generic agent evidence is self-attested and
+A `blocked` item cannot be claimed and holds no claim. Close it directly, with
+no claim first: see
+[Closing a blocked item](/reference/workgraph-reference#closing-a-blocked-item).
+
+A completion policy applies to a close as `completed` only: `cancelled` and
+`failed` are not gated by it. Generic agent evidence is self-attested and
 cannot impersonate the reserved host, principal, supervisor, or reviewer
 confirmation kinds. Those typed confirmations are stamped only by trusted
 goal-confirm authority.

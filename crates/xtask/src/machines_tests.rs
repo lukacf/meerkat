@@ -1921,8 +1921,8 @@ fn exclusivity_census_rejects_missing_duplicate_unknown_and_stale_evidence() {
 fn exclusivity_empty_domain_ratchet_refuses_increases_on_every_machine() {
     for schema in canonical_machine_schemas() {
         let ceiling = match schema.machine.as_str() {
-            "MeerkatMachine" => 198,
-            "MobMachine" => 100,
+            "MeerkatMachine" => 189,
+            "MobMachine" => 95,
             _ => 0,
         };
         let permitted = ExclusivityDomainCensus {
@@ -2055,4 +2055,122 @@ fn exclusivity_action_census_distinguishes_neither_one_and_both_firing() {
             both: 1
         }
     );
+}
+
+#[cfg(feature = "machine-authority")]
+#[test]
+fn workgraph_claim_profile_preserves_original_model_and_refuses_missing_anchors() {
+    let schema = meerkat_machine_schema::catalog::dsl::dsl_work_graph_lifecycle_machine();
+    let model = render_machine_semantic_model(&schema).expect("model");
+    let companion = render_machine_exclusivity_model(&schema).expect("companion");
+    let config = render_machine_exclusivity_cfg(&schema, false).expect("config");
+    let (witness, witness_config) =
+        workgraph_claim_profile(&model, &companion, &config).expect("claim profile");
+    let body = companion.trim_end().rsplit_once('\n').expect("footer").0;
+    assert!(
+        witness.starts_with(body),
+        "every generated guard/action is retained"
+    );
+    let restored = witness_config
+        .replace("ExclusivityClaimWitnessOwnerValues", "WorkOwnerKeyValuesCi")
+        .replace(
+            "ExclusivityClaimWitnessStateConstraint",
+            "CiStateConstraint",
+        );
+    assert_eq!(
+        restored, config,
+        "all original invariants/configuration survive"
+    );
+    assert!(witness.contains("CiStateConstraint /\\ model_step_count <= 2"));
+    for anchor in [
+        "  WorkOwnerKeyValues <- WorkOwnerKeyValuesCi\n",
+        "  CiStateConstraint\n",
+    ] {
+        assert!(workgraph_claim_profile(&model, &companion, &config.replace(anchor, "")).is_err());
+        assert!(workgraph_claim_profile(&model, &companion, &format!("{config}{anchor}")).is_err());
+    }
+    assert!(workgraph_claim_profile(&model, "no module footer", &config).is_err());
+    assert!(
+        workgraph_claim_profile(
+            &format!("{model}\nExclusivityClaimWitnessOwnerValues == {{}}\n"),
+            &companion,
+            &config,
+        )
+        .is_err()
+    );
+    let census = ExclusivityActionCensus {
+        total: 4,
+        neither: 1,
+        both: 0,
+    };
+    assert!(check_exclusivity_action_ratchet(&schema, &census).is_err());
+}
+
+/// The nightly Make target enables real TLC. Both negative controls complete
+/// without invariant violations but must fail the action-coverage gate.
+#[cfg(feature = "machine-authority")]
+#[test]
+fn workgraph_claim_witness_tlc_controls() {
+    if std::env::var("MEERKAT_EXCLUSIVITY_TLC").as_deref() != Ok("1") {
+        return;
+    }
+    let schema = meerkat_machine_schema::catalog::dsl::dsl_work_graph_lifecycle_machine();
+    let model = render_machine_semantic_model(&schema).expect("model");
+    let companion = render_machine_exclusivity_model(&schema).expect("companion");
+    let config = render_machine_exclusivity_cfg(&schema, false).expect("config");
+    let dir = tempfile::tempdir().expect("claim controls directory");
+    fs::write(dir.path().join("exclusivity.tla"), &companion).expect("companion");
+    fs::write(dir.path().join("exclusivity-ci.cfg"), &config).expect("config");
+    let budget = TlcRunBudget::resolve(Some(4), Some(900)).expect("budget");
+    let empty_owners = model
+        .lines()
+        .map(|line| {
+            if line.starts_with("WorkOwnerKeyValuesDeep == ") {
+                "WorkOwnerKeyValuesDeep == {}"
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    assert_ne!(empty_owners, model, "typed owner sample anchor must exist");
+    let short_path = model.replace(
+        "CiStateConstraint == /\\ model_step_count <= 5",
+        "CiStateConstraint == /\\ model_step_count <= 1",
+    );
+    assert_ne!(short_path, model, "path-bound anchor must exist");
+    for (name, input_model, missing) in [
+        ("positive", &model, None),
+        ("empty_owners", &empty_owners, Some("ClaimOpen")),
+        (
+            "unreachable_phase",
+            &short_path,
+            Some("ClassifyConfirmationAdmissionEvidenceKindInProgress"),
+        ),
+    ] {
+        fs::write(dir.path().join("model.tla"), input_model).expect("model");
+        let capture = run_workgraph_claim_witness(dir.path(), &schema, budget);
+        assert!(
+            capture
+                .output
+                .contains("Model checking completed. No error has been found."),
+            "{name} must finish TLC: {}",
+            capture.output
+        );
+        match missing {
+            None => {
+                capture.result.expect("all required checked actions fire");
+            }
+            Some(action) => {
+                let error = capture.result.expect_err("green TLC alone is insufficient");
+                assert!(
+                    format!("{error:#}").contains(&format!(
+                        "claim witness did not generate a checked successor for {action}"
+                    )),
+                    "{name}: {error:#}"
+                );
+            }
+        }
+    }
 }

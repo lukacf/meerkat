@@ -70,6 +70,12 @@
 //! cursor (`refused_deliveries_are_committed_and_passed`), and settling needs
 //! a delivery above it.
 //!
+//! Context append deferred by a provider turn requires a turn bound to the
+//! channel; deferral by conversation requires that channel's conversation not
+//! to have started. `live_provider_turn_requires_started_conversation` makes
+//! those conditions disjoint in Idle, Attached and Running: recording a turn
+//! also records conversation start, and that fact is never removed.
+//!
 //! The Boolean-normalization work for 0.9.22 (on the 0.9.21 schema) refutes
 //! another 173 of the 557 baselined pairs at `db251010b4` by expanding negated
 //! helper conjunctions/disjunctions. The pass also normalizes comparison
@@ -82,7 +88,10 @@
 //! are available for explicit local runs and are not selected by CI. The check
 //! found a duplicate-versus-discarded SessionDocument overlap; its guard fix
 //! removes one more entry, leaving 383. Three later Mob refusal exclusions
-//! bring the integrated baseline to 380. These bounded checks do not prove
+//! bring the baseline to 380. Excluding exact retirement replays from fresh
+//! recovery and separating four agreeing router-removal pairs leaves 375.
+//! Nine Meerkat guard exclusions reduce that to 366. These bounded checks
+//! do not prove
 //! the remaining pairs exclusive in every runtime state. Helper substitution also renames
 //! quantified binders to avoid capturing argument bindings.
 //!
@@ -100,6 +109,36 @@ use meerkat_machine_schema::{
 const UNPROVEN: &str = "unproven-1811";
 const INVARIANT_PREFIX: &str = "invariant:";
 const MAX_INLINE_DEPTH: usize = 8;
+
+/// A last unguarded Rust arm has no implicit "else" guard in the schema.
+/// Until the DSL has an explicit fallback form, canonical multi-arm groups
+/// must express their partition with guards, including phase guards.
+#[test]
+fn canonical_groups_do_not_use_unguarded_arms_as_implicit_fallbacks() {
+    for machine in canonical_machine_schemas() {
+        for unconditional in machine.transitions.iter().filter(|arm| {
+            arm.guards.is_empty() && arm.from.len() == machine.state.phase.variants.len()
+        }) {
+            let siblings: Vec<_> = machine
+                .transitions
+                .iter()
+                .filter(|arm| {
+                    arm.name != unconditional.name
+                        && arm.on.kind() == unconditional.on.kind()
+                        && arm.on.variant_str() == unconditional.on.variant_str()
+                })
+                .map(|arm| arm.name.as_str())
+                .collect();
+            assert!(
+                siblings.is_empty(),
+                "{} {}: unguarded arm {} overlaps siblings {siblings:?}; use explicit complementary guards",
+                machine.machine,
+                trigger_name(unconditional),
+                unconditional.name,
+            );
+        }
+    }
+}
 
 /// One same-trigger arm pair, with its arms in name order.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -1367,15 +1406,13 @@ MeerkatMachine Attached input:AdmitModelRoutingAssistantTurn AdmitPendingFiniteS
 MeerkatMachine Attached input:AdmitModelRoutingAssistantTurn AdmitPendingFiniteSwitchTurnAttached RestoreConsumedFiniteSwitchTurnAttached unproven-1811
 MeerkatMachine Attached input:AdvanceLiveAssistantPlaybackSegment AdvanceLiveAssistantPlaybackSegmentAttached ReplayLiveAssistantPlaybackSegmentAttached unproven-1811
 MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByCloseAttached AuthorizeLiveContextAppendDeliveredReplayAttached unproven-1811
-MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationAttached AuthorizeLiveContextAppendDeferredByTurnAttached unproven-1811
+MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationAttached AuthorizeLiveContextAppendDeferredByTurnAttached invariant:live_provider_turn_requires_started_conversation
 MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationAttached AuthorizeLiveContextAppendDeliveredReplayAttached unproven-1811
 MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationAttached AuthorizeLiveContextAppendSupersededAttached unproven-1811
 MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByRecoveryAttached AuthorizeLiveContextAppendDeliveredReplayAttached unproven-1811
 MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByTurnAttached AuthorizeLiveContextAppendDeliveredReplayAttached unproven-1811
 MeerkatMachine Attached input:BeginImageOperation BeginImageOperationApprovalDeniedAttached BeginImageOperationScopedConflictAttached unproven-1811
 MeerkatMachine Attached input:BeginImageOperation BeginImageOperationApprovalUnavailableAttached BeginImageOperationScopedConflictAttached unproven-1811
-MeerkatMachine Attached input:CancelLiveRecoveryObligation CancelLiveContextRecoveryObligationAttached CancelLiveDelegationResultRecoveryObligationAttached unproven-1811
-MeerkatMachine Attached input:ClaimModelRoutingHandoff ClaimModelRoutingHandoffAlreadyClaimedAttached ClaimModelRoutingHandoffAlreadyRealizedAttached unproven-1811
 MeerkatMachine Attached input:ClaimModelRoutingHandoff ClaimModelRoutingHandoffAlreadyClaimedAttached ClaimModelRoutingHandoffImportedAttached unproven-1811
 MeerkatMachine Attached input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalCancelledAttached ClassifyImageOperationTerminalRefusedAttached unproven-1811
 MeerkatMachine Attached input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalCancelledAttached ClassifyImageOperationTerminalSafetyFilteredAttached unproven-1811
@@ -1433,22 +1470,19 @@ MeerkatMachine Idle input:AdmitModelRoutingAssistantTurn AdmitPendingFiniteSwitc
 MeerkatMachine Idle input:AdmitModelRoutingAssistantTurn AdmitPendingFiniteSwitchTurnIdle RestoreConsumedFiniteSwitchTurnIdle unproven-1811
 MeerkatMachine Idle input:AdvanceLiveAssistantPlaybackSegment AdvanceLiveAssistantPlaybackSegmentIdle ReplayLiveAssistantPlaybackSegmentIdle unproven-1811
 MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByCloseIdle AuthorizeLiveContextAppendDeliveredReplayIdle unproven-1811
-MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationIdle AuthorizeLiveContextAppendDeferredByTurnIdle unproven-1811
+MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationIdle AuthorizeLiveContextAppendDeferredByTurnIdle invariant:live_provider_turn_requires_started_conversation
 MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationIdle AuthorizeLiveContextAppendDeliveredReplayIdle unproven-1811
 MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationIdle AuthorizeLiveContextAppendSupersededIdle unproven-1811
 MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByRecoveryIdle AuthorizeLiveContextAppendDeliveredReplayIdle unproven-1811
 MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByTurnIdle AuthorizeLiveContextAppendDeliveredReplayIdle unproven-1811
 MeerkatMachine Idle input:BeginImageOperation BeginImageOperationApprovalDeniedIdle BeginImageOperationScopedConflictIdle unproven-1811
 MeerkatMachine Idle input:BeginImageOperation BeginImageOperationApprovalUnavailableIdle BeginImageOperationScopedConflictIdle unproven-1811
-MeerkatMachine Idle input:CancelLiveRecoveryObligation CancelLiveContextRecoveryObligationIdle CancelLiveDelegationResultRecoveryObligationIdle unproven-1811
-MeerkatMachine Idle input:ClaimModelRoutingHandoff ClaimModelRoutingHandoffAlreadyClaimedIdle ClaimModelRoutingHandoffAlreadyRealizedIdle unproven-1811
 MeerkatMachine Idle input:ClaimModelRoutingHandoff ClaimModelRoutingHandoffAlreadyClaimedIdle ClaimModelRoutingHandoffImportedIdle unproven-1811
 MeerkatMachine Idle input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalCancelledIdle ClassifyImageOperationTerminalRefusedIdle unproven-1811
 MeerkatMachine Idle input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalCancelledIdle ClassifyImageOperationTerminalSafetyFilteredIdle unproven-1811
 MeerkatMachine Idle input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalCancelledIdle ClassifyImageOperationTerminalTimeoutIdle unproven-1811
 MeerkatMachine Idle input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalRefusedIdle ClassifyImageOperationTerminalTimeoutIdle unproven-1811
 MeerkatMachine Idle input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalSafetyFilteredIdle ClassifyImageOperationTerminalTimeoutIdle unproven-1811
-MeerkatMachine Idle input:ClassifyRecoveredOperationRecord ClassifyRecoveredOperationRecordCapacitySlotDiscardIdle ClassifyRecoveredOperationRecordDiscardIdle unproven-1811
 MeerkatMachine Idle input:DenyModelRoutingHandoff DenyModelRoutingHandoffAlreadyDeniedIdle DenyModelRoutingHandoffPendingIdle unproven-1811
 MeerkatMachine Idle input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedIdle ObserveSupervisorRotationNextPublishPendingIdle unproven-1811
 MeerkatMachine Idle input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedIdle ObserveSupervisorRotationNotFoundIdle unproven-1811
@@ -1484,7 +1518,6 @@ MeerkatMachine Idle input:SupersedeLiveInteraction SupersedeCompletedLiveInterac
 MeerkatMachine Idle input:SupersedeLiveInteraction SupersedeLiveInteractionWithDelegationCancellationIdle SupersedeLiveInteractionWithoutDelegationCancellationIdle unproven-1811
 MeerkatMachine Initializing input:ReleaseRunStarts ReleaseRunStartsLastInitializing ReleaseRunStartsStillHeldInitializing unproven-1811
 MeerkatMachine Retired input:ArchiveUnresolvedModelRoutingHandoff ArchiveUnresolvedModelRoutingHandoffAlreadyArchivedRetired ArchiveUnresolvedModelRoutingHandoffPendingRetired unproven-1811
-MeerkatMachine Retired input:CancelLiveRecoveryObligation CancelLiveContextRecoveryObligationRetired CancelLiveDelegationResultRecoveryObligationRetired unproven-1811
 MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedRetired ObserveSupervisorRotationNextPublishPendingRetired unproven-1811
 MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedRetired ObserveSupervisorRotationNotFoundRetired unproven-1811
 MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedRetired ObserveSupervisorRotationPreviousRevokePendingRetired unproven-1811
@@ -1507,15 +1540,13 @@ MeerkatMachine Running input:AdmitModelRoutingAssistantTurn AdmitPendingFiniteSw
 MeerkatMachine Running input:AdmitModelRoutingAssistantTurn AdmitPendingFiniteSwitchTurnRunning RestoreConsumedFiniteSwitchTurnRunning unproven-1811
 MeerkatMachine Running input:AdvanceLiveAssistantPlaybackSegment AdvanceLiveAssistantPlaybackSegmentRunning ReplayLiveAssistantPlaybackSegmentRunning unproven-1811
 MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByCloseRunning AuthorizeLiveContextAppendDeliveredReplayRunning unproven-1811
-MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationRunning AuthorizeLiveContextAppendDeferredByTurnRunning unproven-1811
+MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationRunning AuthorizeLiveContextAppendDeferredByTurnRunning invariant:live_provider_turn_requires_started_conversation
 MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationRunning AuthorizeLiveContextAppendDeliveredReplayRunning unproven-1811
 MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationRunning AuthorizeLiveContextAppendSupersededRunning unproven-1811
 MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByRecoveryRunning AuthorizeLiveContextAppendDeliveredReplayRunning unproven-1811
 MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByTurnRunning AuthorizeLiveContextAppendDeliveredReplayRunning unproven-1811
 MeerkatMachine Running input:BeginImageOperation BeginImageOperationApprovalDeniedRunning BeginImageOperationScopedConflictRunning unproven-1811
 MeerkatMachine Running input:BeginImageOperation BeginImageOperationApprovalUnavailableRunning BeginImageOperationScopedConflictRunning unproven-1811
-MeerkatMachine Running input:CancelLiveRecoveryObligation CancelLiveContextRecoveryObligationRunning CancelLiveDelegationResultRecoveryObligationRunning unproven-1811
-MeerkatMachine Running input:ClaimModelRoutingHandoff ClaimModelRoutingHandoffAlreadyClaimedRunning ClaimModelRoutingHandoffAlreadyRealizedRunning unproven-1811
 MeerkatMachine Running input:ClaimModelRoutingHandoff ClaimModelRoutingHandoffAlreadyClaimedRunning ClaimModelRoutingHandoffImportedRunning unproven-1811
 MeerkatMachine Running input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalCancelledRunning ClassifyImageOperationTerminalRefusedRunning unproven-1811
 MeerkatMachine Running input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalCancelledRunning ClassifyImageOperationTerminalSafetyFilteredRunning unproven-1811
@@ -1555,7 +1586,6 @@ MeerkatMachine Running input:SubmitSupervisorRotation SubmitSupervisorRotationEx
 MeerkatMachine Running input:SupersedeLiveInteraction SupersedeCompletedLiveInteractionDelegationWithCancellationRunning SupersedeLiveInteractionWithDelegationCancellationRunning unproven-1811
 MeerkatMachine Running input:SupersedeLiveInteraction SupersedeCompletedLiveInteractionDelegationWithCancellationRunning SupersedeLiveInteractionWithoutDelegationCancellationRunning unproven-1811
 MeerkatMachine Running input:SupersedeLiveInteraction SupersedeLiveInteractionWithDelegationCancellationRunning SupersedeLiveInteractionWithoutDelegationCancellationRunning unproven-1811
-MeerkatMachine Stopped input:CancelLiveRecoveryObligation CancelLiveContextRecoveryObligationStopped CancelLiveDelegationResultRecoveryObligationStopped unproven-1811
 MeerkatMachine Stopped input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedStopped ObserveSupervisorRotationNextPublishPendingStopped unproven-1811
 MeerkatMachine Stopped input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedStopped ObserveSupervisorRotationNotFoundStopped unproven-1811
 MeerkatMachine Stopped input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedStopped ObserveSupervisorRotationPreviousRevokePendingStopped unproven-1811
@@ -1574,7 +1604,6 @@ MeerkatMachine Stopped input:SubmitSupervisorRotation SubmitSupervisorRotationEx
 MeerkatMachine Stopped input:SubmitSupervisorRotation SubmitSupervisorRotationExistingCompletedStopped SubmitSupervisorRotationUnavailableStopped unproven-1811
 MeerkatMachine Stopped input:SubmitSupervisorRotation SubmitSupervisorRotationExistingPendingStopped SubmitSupervisorRotationExistingRejectedStopped unproven-1811
 MeerkatMachine Stopped input:SubmitSupervisorRotation SubmitSupervisorRotationExistingRejectedStopped SubmitSupervisorRotationUnavailableStopped unproven-1811
-MobMachine Completed input:AuthorizeMobEventRouterMemberRemoval AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveCompleted AuthorizeMobEventRouterMemberRemovalUnboundCompleted unproven-1811
 MobMachine Completed input:CommitRemoteTurnOutcome CommitRemoteTurnOutcomePendingCompleted CommitRemoteTurnOutcomeReplayCompleted unproven-1811
 MobMachine Completed input:RecordPlacedCompletionObligation RecordPlacedCompletionObligationPendingReplayCompleted RecordPlacedCompletionObligationResolvedReplayCompleted unproven-1811
 MobMachine Completed input:RejectPlacedKickoffBeforeAdmission RejectPlacedKickoffBeforeAdmissionAfterCancellationCompleted RejectPlacedKickoffBeforeAdmissionFreshCompleted unproven-1811
@@ -1593,10 +1622,8 @@ MobMachine Completed input:ResolvePlacedKickoffStarted ResolvePlacedKickoffStart
 MobMachine Completed input:ResolvePlacedKickoffStarted ResolvePlacedKickoffStartedFreshCompleted ResolvePlacedKickoffStartedReplayCompleted unproven-1811
 MobMachine Completed input:ResolveRemoteTurnObligation ResolveRemoteTurnObligationCommittedCompleted ResolveRemoteTurnObligationReplayCompleted unproven-1811
 MobMachine Completed input:StartPlacedKickoff StartPlacedKickoffPendingReplayCompleted StartPlacedKickoffResolvedReplayCompleted unproven-1811
-MobMachine Destroyed input:AuthorizeMobEventRouterMemberRemoval AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveDestroyed AuthorizeMobEventRouterMemberRemovalUnboundDestroyed unproven-1811
 MobMachine Destroyed input:CommitRemoteTurnOutcome CommitRemoteTurnOutcomePendingDestroyed CommitRemoteTurnOutcomeReplayDestroyed unproven-1811
 MobMachine Destroyed input:ResolveRemoteTurnObligation ResolveRemoteTurnObligationCommittedDestroyed ResolveRemoteTurnObligationReplayDestroyed unproven-1811
-MobMachine Running input:AuthorizeMobEventRouterMemberRemoval AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveRunning AuthorizeMobEventRouterMemberRemovalUnboundRunning unproven-1811
 MobMachine Running input:BeginHostBind BeginHostBindFreshReplacement BeginHostBindFreshUnplaced unproven-1811
 MobMachine Running input:CommitRemoteTurnOutcome CommitRemoteTurnOutcomePendingRunning CommitRemoteTurnOutcomeReplayRunning unproven-1811
 MobMachine Running input:KickoffMarkStarting KickoffMarkStarting KickoffMarkStartingReplayRunning unproven-1811
@@ -1642,9 +1669,7 @@ MobMachine Running signal:AdmitDestroyMemberRetire AdmitDestroyMemberRetireConfi
 MobMachine Running signal:RecoverMemberSessionBinding RecoverMemberSessionBindingAlreadyCurrentOwnerEndedRunning RecoverMemberSessionBindingReplacingOwnerEndedRunning unproven-1811
 MobMachine Running signal:RecoverMemberSessionBinding RecoverMemberSessionBindingAlreadyCurrentRunning RecoverMemberSessionBindingReplacingRunning unproven-1811
 MobMachine Running signal:RecoverRosterMemberRetirementStarted RecoverRosterMemberRetirementStartedReleasing RecoverRosterMemberRetirementStartedReleasingAlreadyApplied unproven-1811
-MobMachine Running signal:RecoverRosterMemberRetiring RecoverRosterMemberRetiringReplay RecoverRosterMemberRetiringRunning unproven-1811
 MobMachine Running signal:RetireMember RetireMemberRemote RetireMemberRemoteConfirmedRevoked unproven-1811
-MobMachine Stopped input:AuthorizeMobEventRouterMemberRemoval AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveStopped AuthorizeMobEventRouterMemberRemovalUnboundStopped unproven-1811
 MobMachine Stopped input:CommitRemoteTurnOutcome CommitRemoteTurnOutcomePendingStopped CommitRemoteTurnOutcomeReplayStopped unproven-1811
 MobMachine Stopped input:RecordPlacedCompletionObligation RecordPlacedCompletionObligationPendingReplayStopped RecordPlacedCompletionObligationResolvedReplayStopped unproven-1811
 MobMachine Stopped input:RejectPlacedKickoffBeforeAdmission RejectPlacedKickoffBeforeAdmissionAfterCancellationStopped RejectPlacedKickoffBeforeAdmissionFreshStopped unproven-1811

@@ -32,6 +32,9 @@ scratch space and not semantic memory.
   is different: it sets the item's status to `blocked`, which cannot be claimed,
   and there is currently no transition back to `open` (an update keeps it
   `blocked`). Use it only for work that should stay parked until it is closed.
+  A `blocked` item holds no claim and cannot be claimed, so do not try to
+  claim it first: when its outcome is known, add evidence that says why and
+  close it directly with `workgraph_close` and an explicit `status`.
 - Closing is not a way to unblock. `completed` needs the titled outcome to have
   actually happened. Cancelling, or replacing the work with a new item, must be a
   real decision: keep the history (attach evidence, link the replacement) and do

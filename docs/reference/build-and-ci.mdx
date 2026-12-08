@@ -717,12 +717,14 @@ fit the budget together with the local pre-push hook. Dependents are covered
 on the push by `closure-check` (compile only) and the `closure-tests` rows,
 and by the full workspace lanes in nightly and on the release tag.
 
-The gate emits a schema-4 attestation for successful pushes to `main` and to
-`release/**` branches, binding
+The gate emits a schema-4 attestation for every push to `main` and to a
+`release/**` branch whose gate ran, a failed run included (its
+`validation_result` is then `failure`), binding
 the repository, exact commit SHA, Git tree SHA, workflow run and attempt,
 event, and ref. Its backend is `github-hosted-cargo`; `plan` records the
 selected mode and counts, and `component_results` records every lane result.
-PRs and failed runs emit no such attestation.
+Pull requests, dispatched runs and runs cancelled before the gate emit no
+such attestation.
 
 `.github/workflows/cargo.yml` remains a separate reusable/manual workflow with
 its own `Cargo lane gate`; it is a diagnostic fallback, not the per-push job
@@ -819,8 +821,10 @@ one group per commit (`main-main-<sha>`) and are never superseded:
 
 The `CI gate` job runs under `!cancelled()`, so a superseded run surfaces as
 cancelled rather than leaving a failed `CI gate` context on the head, and it
-never builds an exact-tree attestation; `require_ci_green` accepts only a run
-that completed with success. The
+never builds an exact-tree attestation, so no release gate accepts it; a run
+that concluded cancelled is judged as a failed one when it has that
+attestation, which a run in which a row reached its time cap has (see
+[CD and distribution](/guides/cd-and-distribution)). The
 reusable BuildBuddy workflow (nightly and release) serializes its shared
 executor lifecycle with its own concurrency group; that group's
 `cancel-in-progress` is `false`.
@@ -925,6 +929,13 @@ and `cargo build` in release mode, both with `--workspace --lib --bins`.
 Neither command runs tests. To run the Meta tests, use the repository
 checkout: the published `meerkat-meta` 0.9.18 archive omits the `tests/`
 directory and the test-only source files named in its package manifest.
+
+In the release workflows of Meta and Connect the release-mode build runs
+through `scripts/run-memory-limited`: it tops swap up to 16 GiB, runs the
+build in a control group that may hold the runner's memory less 2 GiB, so
+that a build that outgrows a hosted runner pages or fails with its log and
+does not take the runner with it, and prints a memory reading into the
+step's log every 60 seconds (`scripts/sample-build-memory`).
 
 `rkat`'s docs-examples test parses
 `crates/meerkat-cli/tests/fixtures/doc_examples.txt`, which the package

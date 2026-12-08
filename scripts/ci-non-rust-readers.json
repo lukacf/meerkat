@@ -90,6 +90,7 @@
           "crates/xtask/src/bridge_classifier.rs",
           "crates/xtask/src/effect_authority.rs",
           "crates/xtask/src/machines.rs",
+          "crates/xtask/src/machines/exclusivity_groups.rs",
           "crates/xtask/src/ownership_ledger.rs",
           "crates/xtask/src/rmat_audit.rs",
           "crates/xtask/src/runtime_authority_bypass.rs",
@@ -543,6 +544,19 @@
         ]
       }
     ],
+    ".github/workflows/nightly.yml": [
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "package",
+        "features": [
+          "machine-authority"
+        ],
+        "sources": [
+          "crates/xtask/src/machines/exclusivity_groups.rs"
+        ]
+      }
+    ],
     "BUILD.bazel": [
       {
         "package": "xtask",
@@ -628,6 +642,17 @@
         ],
         "sources": [
           "crates/xtask/tests/rmat_audit.rs"
+        ]
+      },
+      {
+        "package": "xtask",
+        "target": "test:ci_gate_requires_rmat",
+        "scope": "target",
+        "tests": [
+          "exclusivity_make_executes_controls_once_and_preserves_failures"
+        ],
+        "sources": [
+          "crates/xtask/tests/ci_gate_requires_rmat.rs"
         ]
       }
     ],
@@ -2746,6 +2771,54 @@
         ]
       }
     ],
+    "specs/machines/detached_job/": [
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "target",
+        "features": [
+          "machine-authority"
+        ],
+        "sources": [
+          "crates/xtask/src/machines/detached_delivery.rs"
+        ]
+      }
+    ],
+    "specs/machines/detached_job/exclusivity-ci.cfg": [
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "target",
+        "features": [
+          "machine-authority"
+        ],
+        "tests": [
+          "detached_delivery_profile_preserves_every_other_config_line",
+          "detached_delivery_tlc_detects_overlap_that_parent_profile_misses"
+        ],
+        "sources": [
+          "crates/xtask/src/machines/detached_delivery.rs"
+        ]
+      }
+    ],
+    "specs/machines/meerkat_machine/": [
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "target",
+        "tests": [
+          "live_context_deferral_profile_preserves_model_and_invariants",
+          "live_context_deferral_tlc_detects_missing_conversation_start",
+          "live_context_deferral_tlc_requires_every_phase"
+        ],
+        "features": [
+          "machine-authority"
+        ],
+        "sources": [
+          "crates/xtask/src/machines/live_context_deferral.rs"
+        ]
+      }
+    ],
     "specs/machines/meerkat_machine/contract.md": [
       {
         "package": "meerkat-runtime",
@@ -2756,6 +2829,42 @@
         ],
         "sources": [
           "crates/meerkat-runtime/tests/core_apply_terminal_truth.rs"
+        ]
+      }
+    ],
+    "specs/machines/meerkat_machine/exclusivity-ci.cfg": [
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "target",
+        "tests": [
+          "live_context_deferral_profile_preserves_model_and_invariants",
+          "live_context_deferral_tlc_detects_missing_conversation_start",
+          "live_context_deferral_tlc_requires_every_phase"
+        ],
+        "features": [
+          "machine-authority"
+        ],
+        "sources": [
+          "crates/xtask/src/machines/live_context_deferral.rs"
+        ]
+      }
+    ],
+    "specs/machines/meerkat_machine/exclusivity.tla": [
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "target",
+        "tests": [
+          "live_context_deferral_profile_preserves_model_and_invariants",
+          "live_context_deferral_tlc_detects_missing_conversation_start",
+          "live_context_deferral_tlc_requires_every_phase"
+        ],
+        "features": [
+          "machine-authority"
+        ],
+        "sources": [
+          "crates/xtask/src/machines/live_context_deferral.rs"
         ]
       }
     ],
@@ -2776,10 +2885,17 @@
         "target": "lib",
         "scope": "target",
         "tests": [
+          "live_context_deferral_profile_preserves_model_and_invariants",
+          "live_context_deferral_tlc_detects_missing_conversation_start",
+          "live_context_deferral_tlc_requires_every_phase",
           "output_paths_land_under_canonical_specs_dirs"
         ],
         "sources": [
+          "crates/xtask/src/machines/live_context_deferral.rs",
           "crates/xtask/src/machines_tests.rs"
+        ],
+        "features": [
+          "machine-authority"
         ]
       }
     ],
@@ -3091,6 +3207,21 @@
       "source": "crates/xtask/tests/ci_gate_requires_rmat.rs",
       "literal": "./.github/workflows/mob-dense-topology.yml",
       "why": "Compared with the `uses:` value of a nightly.yml job; the test reads nightly.yml, not the called workflow."
+    },
+    {
+      "source": "crates/xtask/tests/ci_gate_requires_rmat.rs",
+      "literal": "scripts",
+      "why": "Creates a scripts directory only inside a temporary Make fixture; no directory in the checkout is read."
+    },
+    {
+      "source": "crates/xtask/tests/ci_gate_requires_rmat.rs",
+      "literal": "scripts/repo-cargo",
+      "why": "Writes a fake Cargo executable inside the temporary Make fixture; the repository executable is not read or invoked."
+    },
+    {
+      "source": "crates/xtask/tests/ci_gate_requires_rmat.rs",
+      "literal": "scripts/core-workspace-args.mjs",
+      "why": "Writes a fake argument helper inside the temporary Make fixture; the repository helper is not read or invoked."
     }
   ]
 }

@@ -10921,6 +10921,15 @@ macro_rules! meerkat_catalog_machine_dsl {
                     == self.live_provider_turn_channel_by_ref.get_cloned(provider_turn_ref))
         }
 
+        // A provider-turn start records the conversation start in the same
+        // transition. Later actions may remove provider turns, while the
+        // conversation-start map only grows. This separates context delivery
+        // deferred by an active turn from delivery awaiting a conversation.
+        invariant live_provider_turn_requires_started_conversation {
+            for_all(channel_id in self.live_provider_turn_by_channel.keys(),
+                self.live_conversation_started_channels.contains_key(channel_id))
+        }
+
         invariant live_assistant_turn_has_frozen_typed_attribution {
             self.live_assistant_interaction_by_turn.keys()
                 == self.live_assistant_turn_channel_by_ref.keys()
@@ -15827,6 +15836,9 @@ macro_rules! meerkat_catalog_machine_dsl {
                 && observed.phase == RoutingHandoffPhase::Realized
                 && handoff_record_binds_same_request(observed, record)
             }
+            // Realized and Claimed records differ already; spelling this out
+            // also makes the earlier exact-claim replay structurally exclusive.
+            guard "observed_is_not_the_proposed_claim" { observed != record }
             guard "proposed_is_claim_shaped" {
                 record.phase == RoutingHandoffPhase::Claimed
                 && handoff_record_outcome_free(record)
@@ -31250,6 +31262,10 @@ macro_rules! meerkat_catalog_machine_dsl {
                 completion_sequence_present,
                 source
             }
+            // Capacity slots already receive this discard from the first arm.
+            guard "not_capacity_slot" {
+                kind != OperationKind::BackgroundToolCapacitySlot
+            }
             guard "status_non_terminal" {
                 status == OperationStatus::Absent
                 || status == OperationStatus::Provisioning
@@ -38362,6 +38378,14 @@ macro_rules! meerkat_catalog_machine_dsl {
                 && self.live_result_recovery_session_by_channel.get_cloned(closing_channel_id) == Some(session_id)
                 && !self.live_cancelled_recovery_channels.contains(replacement_channel_id)
                 && !self.live_channel_session_by_channel.contains_key(replacement_channel_id)
+            }
+            // The context arm has priority if both recovery kinds name this
+            // exact obligation. Both emit the same cancellation and updates.
+            guard "not_the_context_obligation" {
+                self.live_context_recovery_replacement_by_channel.get_cloned(closing_channel_id)
+                    != Some(replacement_channel_id)
+                || self.live_context_recovery_session_by_channel.get_cloned(closing_channel_id)
+                    != Some(session_id)
             }
             // A row stays only while it is still owed: to another live
             // obligation, or above the active channel's bound cursor or staged

@@ -2800,7 +2800,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let profile = GatewayCompatibilityProfile::StdioRpc;
         let directory = tempfile::tempdir()?;
-        let state = stored_gating_state(&directory, profile, Duration::from_secs(600)).await?;
+        let state = stored_gating_state(&directory, profile, Duration::from_mins(10)).await?;
         let before = every_table_of(&state.path)?;
         let stored = state.stored().await?;
 
@@ -2930,7 +2930,7 @@ mod tests {
         let state = stored_gating_state(
             &directory,
             GatewayCompatibilityProfile::StdioRpc,
-            Duration::from_secs(600),
+            Duration::from_mins(10),
         )
         .await?;
         let before = every_table_of(&state.path)?;
@@ -3039,7 +3039,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let profile = GatewayCompatibilityProfile::StdioRpc;
         let directory = tempfile::tempdir()?;
-        let state = stored_gating_state(&directory, profile, Duration::from_secs(600)).await?;
+        let state = stored_gating_state(&directory, profile, Duration::from_mins(10)).await?;
 
         let (candidate, log) =
             crate::test_diagnostics::capture_warnings(console_drain_test_composition_as(
@@ -3074,7 +3074,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let profile = GatewayCompatibilityProfile::StdioRpc;
         let directory = tempfile::tempdir()?;
-        let state = stored_gating_state(&directory, profile, Duration::from_secs(600)).await?;
+        let state = stored_gating_state(&directory, profile, Duration::from_mins(10)).await?;
         let candidate = console_drain_test_composition_as(
             &directory,
             profile,

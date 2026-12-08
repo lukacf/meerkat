@@ -325,6 +325,55 @@ them.
   `NotExternallyAddressable` for missing external or peer-only internal
   delivery, with `StaleSessionBinding` reserved for the remaining stale-session
   cases.
+- Comms: a listener that authenticates its peers checks a received frame
+  before it decodes it. Peer authentication is the default
+  (`require_peer_auth`), so a deployment that configures nothing has this
+  order.
+  - The frame's signature is checked over the frame as received; the
+    addressed identity's inbox then judges the sender as admission does (a
+    closed inbox, a full inbox, a sender it does not trust, in that order);
+    only a frame that passed is decoded and admitted. On a host's listener
+    an envelope kept while its sender's trust row is owed stays undecoded
+    until that row is in. A frame of a send status read is checked in the
+    same order, and so are the answers a sender reads (an acknowledgement,
+    a status answer): signature, the peer the frame was sent to, the
+    sender's own identity, then decode.
+  - One frame is still decoded for a sender the identity does not trust: a
+    signed request whose intent is exactly `supervisor.bridge`, which mob
+    control sends before the receiving identity holds the sender's trust
+    row (a first bind of a member or a host, a request to a host that
+    restarted or after a supervisor rotation, a member host's request to
+    its controlling host, a peer's wake ask); its signature proves only
+    that the sender holds the key it names.
+  - Before any frame is authenticated, it is read as a generic CBOR tree of
+    at most 1 MiB and 256 levels, and of that tree only the envelope id, the
+    two keys, the signature, the type of the kind and a request's intent
+    are read.
+  - The drop of an untrusted sender's frame is counted and recorded as
+    before. An envelope from a sender the identity does not trust is
+    refused by the receive judgement (as untrusted, or for the closed or
+    full inbox), whatever ingress classification would make of it; a frame
+    that is both badly signed and undecodable is refused for its signature;
+    a kind this build does not read is refused without a decode attempt.
+    For a frame of a send status read the order has the same effect: from a
+    key the identity does not answer, a frame whose body does not decode,
+    or that holds an answer where a question belongs, is refused as
+    untrusted.
+  - The type of the kind and a request's intent are read as plain text
+    under text keys, in a frame that is a CBOR map itself, which is how
+    every Meerkat encoder writes them. A frame that writes them another way
+    is refused without a decode attempt, whatever the typed decode would
+    make of it: a type written as a byte string, as the variant's position
+    or inside a tag is a kind this build does not read; a request whose
+    intent is written as a byte string or inside a tag is not the mob
+    control request, so from an untrusted key it is refused as untrusted;
+    and a frame whose map sits inside a tag is refused as undecodable.
+  - A listener without peer auth decodes each frame at once, as before.
+- REST: the webhook secret of `POST /sessions/{id}/external-events` and
+  `POST /sessions/{id}/peer-response-terminal` is checked before the request
+  body is read. A `POST` without the secret is answered `401` whatever its
+  body holds. A request to either route by another method is answered `405`
+  with `Allow: POST`, as before, whether or not it carries the secret.
 
 - The deferred catalog notice, and the typed delta beside it, name only tools
   offered to the model. A deferred-eligible tool whose audience leaves the

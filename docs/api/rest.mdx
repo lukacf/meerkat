@@ -987,7 +987,7 @@ Correlated terminal peer responses use
 </ParamField>
 
 <ParamField header="X-Webhook-Secret" type="string">
-  Webhook secret for authentication. Required when `RKAT_WEBHOOK_SECRET` env var is set on the server. Compared using constant-time equality (`subtle::ConstantTimeEq`).
+  Webhook secret for authentication. Required when `RKAT_WEBHOOK_SECRET` env var is set on the server. Compared using constant-time equality (`subtle::ConstantTimeEq`). The secret is checked before the request body is read: a `POST` without it is answered `401` whatever its body holds. A request by another method is answered `405`, as on any route that takes `POST` alone.
 </ParamField>
 
 | HTTP Status | When |
@@ -1002,7 +1002,8 @@ Correlated terminal peer responses use
 Admit a terminal peer response through the typed runtime ingress. Like
 `external-events`, this route requires `X-Webhook-Secret` when the server has
 `RKAT_WEBHOOK_SECRET` configured; a missing or invalid secret returns HTTP
-`401`. The following example assumes that secret is enabled:
+`401`, before the request body is read. The following example assumes that
+secret is enabled:
 
 ```bash With webhook secret
 curl -X POST http://localhost:8080/sessions/01936f8a-7b2c-7000-8000-000000000001/peer-response-terminal \

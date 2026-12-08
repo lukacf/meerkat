@@ -244,25 +244,34 @@ or composition authority. The shape is shown here for diagnostics only:
 
 ### Trust enforcement
 
-Incoming connections are validated in `handle_connection()` (`crates/meerkat-comms/src/io_task.rs`):
+Incoming connections are validated in `handle_connection()` (`crates/meerkat-comms/src/io_task.rs`). When peer auth is enabled (`require_peer_auth`), a frame is checked before it is decoded:
 
 <Steps>
-  <Step title="Read envelope">
-    Read the envelope from the stream (CBOR, length-prefixed).
+  <Step title="Read frame">
+    Read one frame from the stream (CBOR, length-prefixed). Its header is read from the frame as received: the envelope id, the two keys, the signature, and of the kind only its type and a request's intent. Nothing else is decoded yet. The type and the intent are read as plain text under text keys, in a frame that is a CBOR map itself, which is how Meerkat writes them; a frame that writes them another way (a byte string, the variant's position, a tagged value, or its map inside a tag) is refused without a decode attempt.
   </Step>
   <Step title="Verify signature">
-    Verify the Ed25519 signature (`envelope.verify()`) when peer auth is enabled (`require_peer_auth`).
+    Verify the Ed25519 signature over the frame as received.
   </Step>
   <Step title="Verify recipient">
-    Verify the envelope is addressed to us (`envelope.to == keypair.public_key()`).
+    Verify the envelope is addressed to us (`to == keypair.public_key()`).
   </Step>
-  <Step title="Admit through the inbox seam">
-    Pass the envelope to inbox admission (`inbox_sender.send_connection_ingress(...)`), where ingress classification checks the sender against the `TrustStore`. Untrusted senders are dropped with a typed admission reason (`untrusted_sender`).
+  <Step title="Judge the sender">
+    Ask the addressed inbox whether it takes this sender's envelope at all, with the judgement admission makes: a closed inbox, a full inbox, then a sender that is not in the `TrustStore` (`untrusted_sender`). A request with the supervisor bridge intent passes, as at admission. A frame refused here is never decoded.
+  </Step>
+  <Step title="Decode and admit through the inbox seam">
+    Decode the envelope and pass it to inbox admission (`inbox_sender.send_connection_ingress(...)`), where ingress classification checks the sender against the `TrustStore` again.
   </Step>
   <Step title="ACK or reject">
     If admitted: send an ACK (for `Message` and `Request` kinds). Any failed check returns a typed `IoTaskError` (invalid signature, misaddressed, inbox full, untrusted sender) so the listener records the rejection rather than silently dropping.
   </Step>
 </Steps>
+
+Without peer auth there is nothing to check: the frame is decoded at once, the recipient is verified, and admission judges the envelope. The answers a sender reads (an acknowledgement, the answer to a send status read) are checked in the same order where peer auth is enabled: signature, the peer the frame was sent to, the sender's own identity, then decode.
+
+<Warning>
+One frame is decoded for a sender the identity does not trust: a signed request whose intent is exactly `supervisor.bridge`. Mob control needs this door, because its requests can arrive before the receiving identity holds the sender's trust row: a supervisor's first bind of a member or of a host, a supervisor's requests to a host that has restarted or after a supervisor rotation, a member host's request to its controlling host, and a peer's ask that a mob wake one of its members. The signature on such a request proves only that its sender holds the key it names, and anybody can make a key. Whether the request is acted on is decided after the decode, by the bridge's own checks of the sender's authority. Before the decode the frame is bounded like every other frame: at most 1 MiB, and at most 256 levels of nesting. No other frame from an untrusted sender is decoded.
+</Warning>
 
 ## Transport layer
 
@@ -273,6 +282,8 @@ from framing. Plain external-event listeners use their own protocol, not this
 signed peer codec.
 
 **Signed peer TCP/UDS wire format**: 4 bytes (big-endian) payload length followed by CBOR-encoded `Envelope` (up to 1 MB max).
+
+A listener that authenticates its peers reads a frame as a generic CBOR tree before it checks it (see [Trust enforcement](#trust-enforcement)): for a frame of the limit that tree can take about 33 MiB of memory, and the deepest frame the reader takes (256 levels) needs about 1 MiB of stack in a debug build and 128 KiB in a release build.
 
 ### Message size
 

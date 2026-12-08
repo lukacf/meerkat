@@ -2226,6 +2226,8 @@ struct MemoryToolArgsWithVerdictReview {
     #[serde(default)]
     verification_evidence: Option<String>,
     #[serde(default)]
+    review_by: Option<String>,
+    #[serde(default)]
     memory_id: Option<String>,
     #[serde(default)]
     query_text: Option<String>,
@@ -2249,6 +2251,7 @@ impl MemoryToolArgsWithVerdictReview {
                 kind: self.kind,
                 epistemic: self.epistemic,
                 verification_evidence: self.verification_evidence,
+                review_by: self.review_by,
                 memory_id: self.memory_id,
                 query_text: self.query_text,
                 max_entries: self.max_entries,

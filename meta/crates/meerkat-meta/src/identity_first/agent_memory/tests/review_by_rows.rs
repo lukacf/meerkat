@@ -3,7 +3,7 @@
 //! held for review cannot do.
 
 use super::*;
-use crate::memory::capabilities::TaintableStore as _;
+use crate::memory::capabilities::{StewardStore as _, TaintableStore as _};
 use crate::memory::taint::{ContentTrustConfig, SessionTaintTracker, TaintLlmWriteGate};
 
 /// `2031-05-06` as a review-by time: the last millisecond of that day, UTC.
@@ -701,5 +701,237 @@ async fn a_persons_own_fact_takes_no_time() -> Result<(), Box<dyn Error>> {
             .await?
             .is_empty()
     );
+    Ok(())
+}
+
+/// The member's `memory` tool where its composition offers the two actions
+/// over the usage audit's verdicts (`verdicts` and `keep`), as a host whose
+/// memory steward is enabled wires it, over the rig's store.
+async fn tool_with_the_verdict_actions(
+    rig: &Rig,
+) -> Result<Arc<dyn AgentToolDispatcher>, Box<dyn Error>> {
+    let provider: Arc<dyn AgentMemoryProvider> = Arc::new(rig.store.clone());
+    let customizer = AgentMemoryCustomizer::new(provider, AgentMemoryConfig::default())
+        .with_verdict_review(true);
+    let mut draft = draft();
+    customizer
+        .customize_build(&build_context()?, &durable_spec()?, &mut draft)
+        .await?;
+    draft
+        .local_external_tools
+        .dispatcher()
+        .ok_or_else(|| "the recorder registers over the bundled store".into())
+}
+
+/// The ids of the member's records under an open verdict, as the tool's
+/// `verdicts` lists them.
+async fn under_an_open_verdict(
+    tool: &Arc<dyn AgentToolDispatcher>,
+) -> Result<Vec<String>, Box<dyn Error>> {
+    let (text, is_error) =
+        call_memory_tool(tool, serde_json::json!({"action": "verdicts"})).await?;
+    assert!(!is_error, "{text}");
+    if !text.starts_with('{') {
+        assert_eq!(text, "No record of yours is under an open verdict.");
+        return Ok(Vec::new());
+    }
+    let page: serde_json::Value = serde_json::from_str(&text)?;
+    Ok(page["records"]
+        .as_array()
+        .ok_or("a page lists its records")?
+        .iter()
+        .filter_map(|record| record["memory_id"].as_str().map(str::to_string))
+        .collect())
+}
+
+/// A tool that has the two actions over the usage audit's verdicts takes a
+/// review-by time as every `memory` tool does: its schema names `review_by`
+/// in the same words, a remember sets the time it names, a recall shows it,
+/// an update may name the time alone, and "none" clears it.
+#[tokio::test]
+async fn a_tool_with_the_verdict_actions_takes_a_review_by_as_any_other()
+-> Result<(), Box<dyn Error>> {
+    let rig = rig().await?;
+    let tool = tool_with_the_verdict_actions(&rig).await?;
+    let def = tool
+        .tools()
+        .iter()
+        .find(|def| def.name.as_ref() == MEMORY_TOOL_NAME)
+        .cloned()
+        .ok_or("the member has a `memory` tool")?;
+    assert_eq!(
+        def.input_schema["properties"]["action"]["enum"],
+        serde_json::json!([
+            "remember",
+            "update",
+            "forget",
+            "recall",
+            "propose_to_mob",
+            "verdicts",
+            "keep"
+        ]),
+        "this is the tool with the two actions"
+    );
+    assert_eq!(
+        def.input_schema["properties"]["review_by"],
+        memory_tool_input_schema()["properties"]["review_by"],
+        "it names `review_by` as every `memory` tool does"
+    );
+
+    let (text, is_error) = call_memory_tool(
+        &tool,
+        serde_json::json!({
+            "action": "remember",
+            "title": "Harbour rota",
+            "body": "The harbour rota changes in May.",
+            "review_by": "2031-05-06",
+        }),
+    )
+    .await?;
+    assert!(!is_error, "{text}");
+    assert!(
+        text.contains("It is due for review by 2031-05-06T23:59:59.999Z."),
+        "{text}"
+    );
+    let records = rig.records().await?;
+    let [(id, _)] = records.as_slice() else {
+        return Err(format!("one record is stored: {records:?}").into());
+    };
+    assert_eq!(rig.times().await?, vec![(id.clone(), END_OF_THE_DAY_MS)]);
+
+    let (text, is_error) = call_memory_tool(&tool, serde_json::json!({"action": "recall"})).await?;
+    assert!(!is_error, "{text}");
+    let recalled: Vec<serde_json::Value> = serde_json::from_str(&text)?;
+    assert_eq!(recalled.len(), 1, "{text}");
+    assert_eq!(
+        recalled[0]["review_by"], "2031-05-06T23:59:59.999Z",
+        "{text}"
+    );
+
+    // An update that names the time alone moves it.
+    let (text, is_error) = call_memory_tool(
+        &tool,
+        serde_json::json!({
+            "action": "update",
+            "memory_id": id,
+            "review_by": "2032-01-01T00:00:00Z",
+        }),
+    )
+    .await?;
+    assert!(!is_error, "{text}");
+    assert_eq!(rig.times().await?, vec![(id.clone(), NEW_YEAR_MS)]);
+
+    // An update that names a field and "none" clears it.
+    let (text, is_error) = call_memory_tool(
+        &tool,
+        serde_json::json!({
+            "action": "update",
+            "memory_id": id,
+            "body": "The harbour rota changes in June.",
+            "review_by": "none",
+        }),
+    )
+    .await?;
+    assert!(!is_error, "{text}");
+    assert_eq!(rig.times().await?, Vec::new());
+    Ok(())
+}
+
+/// The two actions over the usage audit's verdicts take no review-by time.
+/// A `keep` and a `verdicts` that name one are refused before they do
+/// anything, as a `forget`, a `recall` and a `propose_to_mob` are: the
+/// verdict is not settled and no time is set. An update that names only a
+/// time sets it and writes no new version of the record, so it settles no
+/// verdict: the record stays under its open verdict until it is rewritten,
+/// forgotten or kept.
+#[tokio::test]
+async fn a_review_by_on_a_verdict_action_is_refused_and_settles_nothing()
+-> Result<(), Box<dyn Error>> {
+    let rig = rig().await?;
+    let tool = tool_with_the_verdict_actions(&rig).await?;
+    let id = rig
+        .remembered("Harbour rota", "The harbour rota changes in May.")
+        .await?;
+    rig.store
+        .save_dream_audit_verdicts(
+            "default",
+            "run-1",
+            vec![(
+                id.clone(),
+                "dead_weight".to_string(),
+                "no reply leaned on this one".to_string(),
+            )],
+        )
+        .await?;
+    assert_eq!(under_an_open_verdict(&tool).await?, vec![id.clone()]);
+
+    for (action, args) in [
+        (
+            "keep",
+            serde_json::json!({
+                "action": "keep",
+                "memory_id": id,
+                "reason": "the rota is still in force",
+                "review_by": "2031-05-06",
+            }),
+        ),
+        (
+            "verdicts",
+            serde_json::json!({"action": "verdicts", "review_by": "2031-05-06"}),
+        ),
+    ] {
+        let (text, is_error) = call_memory_tool(&tool, args).await?;
+        assert!(
+            is_error,
+            "a `{action}` that names a time is refused: {text}"
+        );
+        assert_eq!(
+            text,
+            format!(
+                "`review_by` is set with action \"remember\" or \"update\"; action \"{action}\" \
+                 takes none, and nothing was done"
+            )
+        );
+        assert_eq!(
+            under_an_open_verdict(&tool).await?,
+            vec![id.clone()],
+            "the verdict is not settled"
+        );
+        assert_eq!(rig.times().await?, Vec::new(), "no time is set");
+    }
+
+    // An update that names only a time sets it, writes no new version and
+    // leaves the verdict open.
+    let (text, is_error) = call_memory_tool(
+        &tool,
+        serde_json::json!({"action": "update", "memory_id": id, "review_by": "2031-05-06"}),
+    )
+    .await?;
+    assert!(!is_error, "{text}");
+    assert_eq!(rig.times().await?, vec![(id.clone(), END_OF_THE_DAY_MS)]);
+    assert_eq!(
+        rig.records().await?,
+        vec![(id.clone(), "Harbour rota".to_string())],
+        "no new version was written"
+    );
+    assert_eq!(
+        under_an_open_verdict(&tool).await?,
+        vec![id.clone()],
+        "an update that names only a time settles no verdict"
+    );
+
+    // A keep that names no time settles the verdict, and the time stays.
+    let (text, is_error) = call_memory_tool(
+        &tool,
+        serde_json::json!({
+            "action": "keep",
+            "memory_id": id,
+            "reason": "the rota is still in force",
+        }),
+    )
+    .await?;
+    assert!(!is_error, "{text}");
+    assert_eq!(under_an_open_verdict(&tool).await?, Vec::<String>::new());
+    assert_eq!(rig.times().await?, vec![(id, END_OF_THE_DAY_MS)]);
     Ok(())
 }

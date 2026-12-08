@@ -152,6 +152,85 @@ fn owner_tests_are_registered_only_for_remaining_canonical_surfaces() {
     assert!(meerkat.iter().all(|spec| spec.features.is_empty()));
 }
 
+/// The test features of the package whose manifest is at `manifest` (a path
+/// from the repository root), as scripts/ci-products.mjs testFeaturesOf
+/// defines them: the features its
+/// `[package.metadata.meerkat.standalone-tests]` lists, then
+/// `workspace-tests` when the package declares that feature.
+fn manifest_test_features(package: &str, manifest: &str) -> Vec<String> {
+    let path = repo_root().expect("repo root").join(manifest);
+    let text = fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    let manifest: toml::Value =
+        toml::from_str(&text).unwrap_or_else(|error| panic!("parse {}: {error}", path.display()));
+    assert_eq!(
+        manifest
+            .get("package")
+            .and_then(|table| table.get("name"))
+            .and_then(toml::Value::as_str),
+        Some(package),
+        "{} is not the manifest of {package}",
+        path.display()
+    );
+    let mut features: Vec<String> = manifest
+        .get("package")
+        .and_then(|table| table.get("metadata"))
+        .and_then(|metadata| metadata.get("meerkat"))
+        .and_then(|meerkat| meerkat.get("standalone-tests"))
+        .and_then(|tests| tests.get("features"))
+        .and_then(toml::Value::as_array)
+        .map(|listed| {
+            listed
+                .iter()
+                .map(|feature| {
+                    feature
+                        .as_str()
+                        .unwrap_or_else(|| panic!("{}: a feature is no string", path.display()))
+                        .to_string()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if manifest
+        .get("features")
+        .and_then(|declared| declared.get("workspace-tests"))
+        .is_some()
+    {
+        features.push("workspace-tests".to_string());
+    }
+    features
+}
+
+/// The Cargo-backed steps of `machine-verify` name a package's test features
+/// by hand. A library test of such a package stops on its test-feature canary
+/// unless the command passes every one of them, so a feature added to a
+/// package's list has to reach the step that builds that package's tests.
+/// This row holds the hand-written lists to the manifests.
+#[test]
+fn cargo_backed_steps_pass_each_packages_test_features() {
+    const MANIFESTS: &[(&str, &str)] = &[
+        ("meerkat-integration-tests", "tests/integration/Cargo.toml"),
+        ("meerkat-mob", "crates/meerkat-mob/Cargo.toml"),
+    ];
+    for slug in ["meerkat_machine", "mob_machine"] {
+        for spec in owner_test_specs_for_machine(slug) {
+            let manifest = MANIFESTS
+                .iter()
+                .find_map(|(package, manifest)| (*package == spec.package).then_some(*manifest))
+                .unwrap_or_else(|| panic!("no manifest is listed here for {}", spec.package));
+            assert_eq!(
+                spec.features,
+                manifest_test_features(spec.package, manifest),
+                "the owner test {}::{}/{} must pass the test features of {}",
+                spec.package,
+                spec.target,
+                spec.filter,
+                spec.package
+            );
+        }
+    }
+}
+
 /// A repository root whose `scripts/repo-cargo` is a stand-in that prints
 /// what a test binary would print, so the owner-test step runs without a
 /// build.

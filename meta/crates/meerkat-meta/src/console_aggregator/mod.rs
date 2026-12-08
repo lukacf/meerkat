@@ -11447,11 +11447,12 @@ fn session_pass_wait(session_id: &str, pass_took: Duration, again_in_a_row: u32)
 /// Run the pass that was asked of `target`'s session, in the session's one
 /// slot.
 ///
-/// Every pass of a session that no person asked for shares the slot, forced
-/// or not: the pass a console event of its member asks, the re-drive of a
-/// pass that found its member unsettled or its boundary moved, the first
-/// pass of a session, a read of its identity, and the pass a sweep makes of
-/// it (the discovery sweep, the sweep at a registration). While one runs,
+/// Every pass of one session shares the slot, forced or not: the pass a
+/// console event of its member asks, the re-drive of a pass that found its
+/// member unsettled or its boundary moved, the first pass of a session, the
+/// pass a read of its member's newest timeline page asks (a person's read
+/// in the Console included), and the pass a sweep makes of it (the
+/// discovery sweep, the sweep at a registration). While one runs,
 /// or waits after it ([`session_pass_wait`]), a request is answered by the
 /// one pass after it, which is forced when any request it answers was. A
 /// request that is neither forced nor asks the settled read is not kept
@@ -11460,8 +11461,9 @@ fn session_pass_wait(session_id: &str, pass_took: Duration, again_in_a_row: u32)
 /// pass has read is asked again by the next discovery sweep.
 /// A pass the console log changed under ([`HistoryPassRunAgain`]) is run
 /// again by the slot after its wait, and said in the log each time. Only a
-/// refresh of every session ([`MetaConsoleAggregator::refresh_session_history`])
-/// reads outside the slots, each session once.
+/// refresh of every session that a host calls
+/// ([`MetaConsoleAggregator::refresh_session_history`]) reads outside the
+/// slots, each session once.
 async fn run_targeted_session_history_backfill(
     inner: Arc<AggregatorInner>,
     mut target: SessionBackfillTarget,

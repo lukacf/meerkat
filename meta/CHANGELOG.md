@@ -125,16 +125,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   whose outcome is not final: one that a pass read on an input in a
   terminal phase with its completion finalized is not asked about again
   while its runtime stays registered and its member holds the session. The
-  passes that events and sweeps ask for are held apart as well: one pass of
-  a session runs at a time, at most one more is owed, and the next starts
-  no sooner than four times the last one's duration after it, five seconds
-  at most. That duration counts from the moment the pass takes the
-  session's slot, so it holds the wait for a pass permit and for the
-  session's projection lock; the rule spaces a session's passes and
-  promises neither a share of a processor nor a time by which a pass ends.
-  An event's own frame is shown at once, as before. What its pass adds
-  (history lines restored from the session, a notice's settlement, the
-  assistant history snapshot) is shown by the next pass, after that wait.
+  passes that events, sweeps and reads of a member's newest timeline page
+  ask for are held apart as well: one pass of a session runs at a time, at
+  most one more is owed, and the next starts no sooner than four times the
+  last one's duration after it, five seconds at most. That duration counts
+  from the moment the pass takes the session's slot, so it holds the wait
+  for a pass permit and for the session's projection lock; the rule spaces
+  a session's passes and promises neither a share of a processor nor a
+  time by which a pass ends. An event's own frame is shown at once, and a
+  timeline read is answered at once from the stored frames, as before.
+  What a pass adds (history lines restored from the session, a notice's
+  settlement, the assistant history snapshot) is shown by the next pass,
+  after that wait.
   Two cases wait longer than five seconds. A pass that fails because the
   Console log changed under it (`retry required` in the gateway's log) is
   run again under the same rule, after a wait that doubles for each such

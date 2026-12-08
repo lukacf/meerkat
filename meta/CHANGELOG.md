@@ -103,13 +103,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   or of a gate that named none; an approval the audit holds after another
   end of the same gate is not applied. Every release whose gateway keeps
   its gating state recorded the approver of a decision, so an approval a
-  gateway kept is read this way. One made under an empty approver id names
-  nobody and is not applied at a start, and its promotion waits for the
-  store's seven-day expiry: only a Rust host records such an approval
-  (`decide_gating_action`; the stdio door refuses an empty approver id,
-  and the Console decides as the signed-in person). Each promotion is
+  gateway kept is read this way. One recorded under an empty approver id
+  names nobody and is not applied at a start, and its promotion waits for
+  the store's seven-day expiry: only a Rust host of an earlier release
+  could record such an approval (see the next entry). Each promotion is
   settled once. A gateway that could not read its stored gating state
   settles nothing: the gates that state holds may still be alive.
+- The Rust door of gating decisions (`UnifiedRuntime::decide_gating_action`
+  and the runtime handle's `decide_gating_action`) refuses a decision under
+  an empty or blank approver id with `GatingDecideError::EmptyPrincipal`.
+  The stdio door always refused one, and the Console decides as the
+  signed-in person; the Rust door took it and recorded the decision under
+  the empty id, so nothing could say whose decision it was. A Rust host
+  that passed an empty approver id is now refused, and the request stays
+  pending.
 - A candidate launch settles no promotion. Its steward was told of the end
   of a gate as any launch's is, so a gate whose deadline passed while a
   candidate ran expired the promotion in the store of the launch the

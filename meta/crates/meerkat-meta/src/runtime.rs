@@ -1330,10 +1330,11 @@ pub(crate) enum GatingRequestStanding {
 
 /// What the gating audit shows of who approved a request, against the
 /// approver the request named when it was raised. The owner refuses a
-/// decision made as another approver than the one a request names and
-/// records the approver of each decision, so its own audit shows
-/// [`Self::AsRequested`], or [`Self::ApproverNotOnRecord`] for a decision
-/// a host made under an empty approver id. A component that applies an
+/// decision made as another approver than the one a request names, and a
+/// decision that names nobody, and records the approver of each decision,
+/// so the audit it writes shows [`Self::AsRequested`]. An earlier
+/// release's owner took a host decision under an empty approver id, which
+/// reads as [`Self::ApproverNotOnRecord`]. A component that applies an
 /// approval it did not hear, from the audit alone, checks this first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GatingRecordedApproval {
@@ -1434,7 +1435,8 @@ pub enum GatingDecideError {
         expected: String,
         provided: String,
     },
-    /// An authenticated decision named no principal.
+    /// A decision named nobody: an authenticated decision without a
+    /// principal, or a host decision under an empty or blank approver id.
     EmptyPrincipal,
     /// Escalation has no configured successor for this entry; it stays pending.
     NoEscalationRoute {

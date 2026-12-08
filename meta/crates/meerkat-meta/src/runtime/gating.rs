@@ -1086,9 +1086,9 @@ impl MetaRuntimeHandle {
                 .get("requested_approver")
                 .and_then(Value::as_str);
             // The owner records the approver of each decision. A row that
-            // names none, or an empty or blank one (the host's Rust door
-            // takes a decision under an empty approver id), is not read as
-            // anybody's approval.
+            // names none, or an empty or blank one (an earlier release's
+            // host door took a decision under an empty approver id), is
+            // not read as anybody's approval.
             match end
                 .detail
                 .get("approver_id")
@@ -1126,7 +1126,8 @@ impl MetaRuntimeHandle {
 
     /// Decide as `request.approver_id`. For trusted embedding hosts and the
     /// host's stdio RPC gateway, where the caller vouches for that id; the
-    /// decision records device trust.
+    /// decision records device trust. An empty or blank approver id names
+    /// nobody and is refused ([`GatingDecideError::EmptyPrincipal`]).
     pub fn decide_gating_action(
         &mut self,
         request: GatingDecideRequest,
@@ -1244,6 +1245,12 @@ impl MetaRuntimeHandle {
         self.gating_ids_available(GATING_IDS_PER_DECISION)
             .map_err(GatingDecideError::IdsUnavailable)?;
         if decider.is_some_and(|decider| decider.principal.trim().is_empty()) {
+            return Err(GatingDecideError::EmptyPrincipal);
+        }
+        // A host decision is made as the approver id the host passes. An
+        // empty or blank one names nobody: nothing could say whose decision
+        // it was, so it is refused as a decision without a principal is.
+        if decider.is_none() && request.approver_id.trim().is_empty() {
             return Err(GatingDecideError::EmptyPrincipal);
         }
         let decision = request.decision.clone();
@@ -2251,8 +2258,8 @@ mod gating_identity_tests {
             Some(GatingRecordedApproval::ApproverNotOnRecord),
             "of a request that named none"
         );
-        // An empty or blank approver id names nobody either. The host's
-        // Rust door takes one; the stdio door refuses it.
+        // An empty or blank approver id names nobody either. The host
+        // door of an earlier release took one; no door takes one now.
         for blank in ["", "  "] {
             owner.gating_audit[decided].detail["approver_id"] = serde_json::json!(blank);
             assert_eq!(

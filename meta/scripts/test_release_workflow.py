@@ -3797,10 +3797,18 @@ class ReproducibleArchiveTests(unittest.TestCase):
             os.utime(path, (when, when))
         (tmp / "meta/scripts").mkdir(parents=True)
         shutil.copy(ARCHIVE_PACKER, tmp / "meta/scripts" / ARCHIVE_PACKER.name)
+        # The step names the interpreter `python` on Windows; this host may
+        # only have `python3`.
+        (tmp / "bin").mkdir()
+        for name in ("python", "python3"):
+            shim = tmp / "bin" / name
+            shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+            shim.chmod(0o755)
         script = step_script("Package artifacts", "build_binaries", META_RELEASE_WORKFLOW)
         self.assertNotIn("${{", script)
         environment = {**os.environ, "TARGET": target, "VERSION": "9.9.9", "ARCHIVE_EXT": extension,
-                       "RUNNER_OS": runner_os, "SOURCE_DATE_EPOCH": str(COMMIT_TIME)}
+                       "RUNNER_OS": runner_os, "SOURCE_DATE_EPOCH": str(COMMIT_TIME),
+                       "PATH": f"{tmp / 'bin'}{os.pathsep}{os.environ['PATH']}"}
         result = subprocess.run(["bash", "-c", script], cwd=tmp, env=environment, capture_output=True, text=True,
                                 check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

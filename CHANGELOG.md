@@ -35,6 +35,34 @@ them.
 
 ## [Unreleased]
 
+### Fixed
+
+- Replaying the same `RecoverRosterMemberRetiring` signal now leaves the
+  complete member state and topology epoch unchanged. The first recovery
+  still marks the member retiring and advances the epoch once. This corrects
+  a latent behavior of the public machine API; the runtime currently has no
+  caller of this signal.
+
+- Replayed assistant transcript deltas for discarded realtime responses are
+  ignored as duplicates instead of returning an ambiguous-transition error.
+  **Store compatibility:** these accepted duplicate events are now persisted in
+  the realtime sidecar. A reader without this fix (0.9.21 and earlier) rejects
+  them during replay.
+  Once such an event is written, do not roll back to that reader or share the
+  store with mixed pre-fix and fixed readers.
+- `meerkat-machine-kernels`, with the opt-in `test-oracle` feature:
+  `KernelValue::None` now sorts before the one-entry map that represents
+  `Some`, matching Rust `Option` ordering and generated TLA+ comparisons. This changes comparisons
+  and serialized set/map entry order for oracle values containing options;
+  the value encoding is unchanged. The feature remains off by default.
+
+- Mob work-submission refusal guards no longer overlap when a request names
+  a stale session and the member is retiring or lacks a delivery route.
+  Callers keep the existing answers: `MemberNotFound` for retirement and
+  `NotExternallyAddressable` for missing external or peer-only internal
+  delivery, with `StaleSessionBinding` reserved for the remaining stale-session
+  cases.
+
 ### Security
 
 - `serde_json` is updated from 1.0.154 to 1.0.157 for RUSTSEC-2026-0649 and
@@ -63,15 +91,6 @@ them.
   the nested form at the plain line classifier: such a line is text, not a
   structured payload, and it is classified without overflowing the stack at
   the depth the advisory uses.
-
-### Fixed
-
-- Mob work-submission refusal guards no longer overlap when a request names
-  a stale session and the member is retiring or lacks a delivery route.
-  Callers keep the existing answers: `MemberNotFound` for retirement and
-  `NotExternallyAddressable` for missing external or peer-only internal
-  delivery, with `StaleSessionBinding` reserved for the remaining stale-session
-  cases.
 
 ## [0.9.21] - 2026-12-07
 

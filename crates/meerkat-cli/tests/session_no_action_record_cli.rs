@@ -13,6 +13,11 @@
 //! of a live `rkat run --resume --stdin lines` is an external event, and the
 //! turn it starts may declare. A declaration on the prompt of `rkat run`
 //! itself is refused, and the last row pins that.
+//!
+//! `--stdin lines` implies keep-alive, which needs comms, so the rows that
+//! wake a session are compiled with the `comms` feature. The row of the
+//! option parser needs neither a wake nor a stored session and runs in every
+//! feature set that has the subcommand.
 
 #![cfg(feature = "session-store")]
 #![allow(
@@ -22,10 +27,17 @@
     clippy::panic
 )]
 
-use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(feature = "comms")]
+use std::io::{BufRead, BufReader};
+use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::process::{Child, Command, Output, Stdio};
-use std::sync::{Arc, Mutex, mpsc};
+#[cfg(feature = "comms")]
+use std::process::Child;
+use std::process::{Command, Output, Stdio};
+#[cfg(feature = "comms")]
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+#[cfg(feature = "comms")]
 use std::time::{Duration, Instant};
 
 const REALM: &str = "no-action-record";
@@ -33,6 +45,7 @@ const MODEL: &str = "scripted-no-action";
 /// How long a row waits for a live run to reach a state it is waiting for.
 /// The wait ends as soon as the state is reached; the bound only stops a
 /// row whose run never gets there.
+#[cfg(feature = "comms")]
 const LIVE_RUN_WAIT: Duration = Duration::from_mins(5);
 
 fn rkat_binary() -> PathBuf {
@@ -204,6 +217,7 @@ auth_profile = "scripted"
 
 /// A live `rkat run --resume --stdin lines` process. Dropping it ends the
 /// process, so a row that fails leaves none behind.
+#[cfg(feature = "comms")]
 struct LiveRun {
     child: Child,
     /// The lines the process wrote to its standard error, as they arrive.
@@ -212,6 +226,7 @@ struct LiveRun {
     seen: Vec<String>,
 }
 
+#[cfg(feature = "comms")]
 impl LiveRun {
     /// Waits until the process has written a line that holds `marker` to its
     /// standard error.
@@ -255,6 +270,7 @@ impl LiveRun {
     }
 }
 
+#[cfg(feature = "comms")]
 impl Drop for LiveRun {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -393,6 +409,7 @@ impl Fixture {
     /// external event, and the model answers the turn it starts by
     /// declaring. The live run is ended once the session's stored record is
     /// that declaration. Answers the session's id.
+    #[cfg(feature = "comms")]
     fn woken_once(&self, reason: &str) -> String {
         let session = self.run_once();
         let asked_before = self.model.requests();
@@ -491,6 +508,7 @@ impl Fixture {
 /// The record of a woken run that declared no action is printed as JSON: the
 /// run's id and the reason. Asking with that run's id prints the same record,
 /// and asking with another run's id prints `none`.
+#[cfg(feature = "comms")]
 #[test]
 fn the_record_of_a_run_that_declared_is_printed_as_json() {
     let fixture = Fixture::new();
@@ -534,7 +552,9 @@ fn a_session_with_nothing_on_record_prints_none() {
 }
 
 /// A `--run-id` that is not a run id is refused, and is not read as a
-/// request without one.
+/// request without one: the session has a record on file, and it is not
+/// printed.
+#[cfg(feature = "comms")]
 #[test]
 fn a_run_id_that_is_not_one_is_refused() {
     let fixture = Fixture::new();
@@ -560,9 +580,38 @@ fn a_run_id_that_is_not_one_is_refused() {
     );
 }
 
+/// The refusal is the option's own and needs no session on record: the
+/// session locator and the run id are read before any config or store is
+/// opened, so a well-formed locator of a session the realm does not hold is
+/// enough.
+#[test]
+fn a_run_id_that_is_not_one_is_refused_before_a_session_is_read() {
+    let fixture = Fixture::new();
+
+    let output = fixture.rkat(&[
+        "session",
+        "no-action-record",
+        "01890a5d-ac96-774b-bcce-b302099a8057",
+        "--run-id",
+        "not-a-run",
+    ]);
+    assert!(
+        !output.status.success(),
+        "a malformed run id is refused; stdout:\n{}",
+        text(&output.stdout)
+    );
+    assert_eq!(text(&output.stdout), "", "a refusal prints nothing");
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains("--run-id is not a run id"),
+        "the refusal names the option: {stderr}"
+    );
+}
+
 /// A well-formed id of a session the realm does not hold: the subcommand
 /// fails with `Session not found: <id>` and prints neither a record nor
 /// `none`.
+#[cfg(feature = "comms")]
 #[test]
 fn a_session_that_does_not_exist_is_not_found() {
     let fixture = Fixture::new();

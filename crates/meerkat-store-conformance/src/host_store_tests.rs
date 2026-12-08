@@ -635,6 +635,9 @@ struct Shape {
     /// of its own acquires returned. A superseded token it leaves to the
     /// store, which names the current one.
     serves_only_its_own_tokens: bool,
+    /// Whether the handle refuses a commit under any token none of its own
+    /// acquires returned as `Invalid`, a superseded token included.
+    refuses_every_commit_of_another_handles_token: bool,
     /// A batch the handle lands though the store refuses it.
     lands: Lands,
     /// Whether the store grants a token nobody asked for, by a takeover,
@@ -725,6 +728,7 @@ impl Shape {
             voids: Voids::Never,
             after_a_void: AfterAVoid::KeepsTheFence,
             serves_only_its_own_tokens: false,
+            refuses_every_commit_of_another_handles_token: false,
             lands: Lands::Nothing,
             meets_a_foreign_grant: false,
         }
@@ -788,6 +792,13 @@ impl Shape {
     const fn serving_only_its_own_tokens(self) -> Self {
         Self {
             serves_only_its_own_tokens: true,
+            ..self
+        }
+    }
+
+    const fn refusing_every_commit_of_another_handles_token(self) -> Self {
+        Self {
+            refuses_every_commit_of_another_handles_token: true,
             ..self
         }
     }
@@ -1513,6 +1524,14 @@ impl HostStore for SteppedAcquire {
 
     async fn commit(&self, batch: &CommitBatch) -> Result<(), HostStoreError> {
         self.void_what_it_owes(At::Commit);
+        if self.shape.refuses_every_commit_of_another_handles_token
+            && !self.returned().contains(&batch.fence())
+        {
+            return Err(HostStoreError::Invalid(format!(
+                "this handle was not returned token {}",
+                batch.fence()
+            )));
+        }
         if let Some(refusal) = self.not_its_own(batch.fence()) {
             return Err(refusal);
         }
@@ -2405,6 +2424,49 @@ async fn store_whose_handles_serve_only_their_own_tokens_passes_the_host_store_c
     let shape = Shape::leaving(Leaves::NothingGrantedAtTheNextLapse)
         .waiting_before_its_read()
         .serving_only_its_own_tokens();
+    let factory = SteppedAcquireFactory::new(shape).dropping_at(&[AcquireDrop::AfterWakes(1)]);
+    chapters::host_store(&factory)
+        .await
+        .unwrap_or_else(|failure| panic!("{shape:?} must satisfy the chapter: {failure}"));
+    assert!(
+        said(
+            &factory,
+            2,
+            "an acquire dropped in an earlier pass was granted"
+        ) && said(&factory, 2, "the acquire was dropped after 1 wake"),
+        "{:?}",
+        factory.notes_of("pass 2: ")
+    );
+}
+
+// A commit binds to its handle more tightly than a renew. Behind these
+// handles a commit under any token the handle was not returned is refused as
+// `Invalid`, a superseded token included, as a store answers that keeps a
+// token's batches with the handle that was returned it. A renew of a
+// superseded token still answers `FencedOut` naming the current one, on
+// every handle. The store passes the chapter in the same two runs as the
+// handles above.
+#[tokio::test]
+async fn store_whose_handles_refuse_every_commit_of_another_handles_token_passes_the_host_store_chapter()
+ {
+    let shape = Shape::leaving(Leaves::Grant)
+        .serving_only_its_own_tokens()
+        .refusing_every_commit_of_another_handles_token();
+    let factory = SteppedAcquireFactory::new(shape);
+    chapters::host_store(&factory)
+        .await
+        .unwrap_or_else(|failure| panic!("{shape:?} must satisfy the chapter: {failure}"));
+    assert!(
+        said(&factory, 1, "answered FencedOut naming token")
+            && said(&factory, 1, "a new process's takeover answered token"),
+        "{:?}",
+        factory.notes_of("pass 1: ")
+    );
+
+    let shape = Shape::leaving(Leaves::NothingGrantedAtTheNextLapse)
+        .waiting_before_its_read()
+        .serving_only_its_own_tokens()
+        .refusing_every_commit_of_another_handles_token();
     let factory = SteppedAcquireFactory::new(shape).dropping_at(&[AcquireDrop::AfterWakes(1)]);
     chapters::host_store(&factory)
         .await

@@ -91,7 +91,10 @@
 //! [`HostStoreError::Conflict`], or at load, by the fixed rules above, and
 //! Core treats both the same way: the conflicting batch is not part of the
 //! realm. It meets obligation 5 at commit, answering
-//! [`HostStoreError::FencedOut`].
+//! [`HostStoreError::FencedOut`] on the handle whose acquire returned the
+//! batch's token; on a handle that was never returned that token it may
+//! refuse the batch as [`HostStoreError::Invalid`] instead
+//! ([`HostStore::renew_fence`]).
 //!
 //! # Fence leases
 //!
@@ -403,9 +406,14 @@ pub struct FenceGrant {
     /// acquire superseded, as the store recorded that lease; zero when no
     /// holder was live. The new holder waits this long before it makes a
     /// model call or dispatches anything. An exclusive grant carries zero,
-    /// or what remains of a lease the store still counts for a lower token
-    /// (a renew it wrote before it refused it); Core waits it out at an
-    /// open.
+    /// with two exceptions, each for a lease that nobody holds. Where the
+    /// highest granted token's own lease has lapsed and the store still
+    /// counts a lease for a token below it (a renew it wrote before it
+    /// refused it), the grant may carry what remains of that lease. And
+    /// where the acquire voids a grant that an earlier call on the same
+    /// handle was not returned ([`HostStore::acquire_fence`]), the grant
+    /// may carry what remains of the voided grant's lease. Core waits it
+    /// out at an open.
     pub superseded_lease: Duration,
 }
 
@@ -950,15 +958,16 @@ pub enum HostStoreError {
     },
     /// A higher fence token than the caller's was granted: the caller is
     /// fenced out and stops writing. The answer is final for the caller's
-    /// token: the store never again applies a batch or records a lease
-    /// under it, whatever becomes of the token the answer named. `current`
-    /// names the highest token whose grant stands when the answer is made,
-    /// never one that an unfinished acquire has yet to be given and never
-    /// one the store voided ([`HostStore::acquire_fence`]). It says where
-    /// the fence stood then, not that anyone holds that token: the call it
-    /// was granted to may never have returned, and a later answer may name
-    /// another token, a lower one included. Answered by `renew_fence`, and
-    /// by `commit` (obligation 5); nothing of the batch is applied.
+    /// token: the store never again applies a batch under it or gives its
+    /// holder a lease, whatever becomes of the token the answer named.
+    /// `current` names the highest token whose grant stands when the answer
+    /// is made, never one that an unfinished acquire has yet to be given
+    /// and never one the store voided ([`HostStore::acquire_fence`]). It
+    /// says where the fence stood then, not that anyone holds that token:
+    /// the call it was granted to may never have returned, and a later
+    /// answer may name another token, a lower one included. Answered by
+    /// `renew_fence`, and by `commit` (obligation 5); nothing of the batch
+    /// is applied.
     #[error("fenced out: token {current} is current")]
     FencedOut { current: FenceToken },
     /// The outcome is unknown: the batch may or may not have landed. Core
@@ -1034,10 +1043,16 @@ pub trait HostStore: Send + Sync {
     /// the grant itself and went on to a higher token (a takeover that
     /// meets a higher claim may write two numbers in one call). The store
     /// may let such a grant stand until its lease lapses, or void it. Where
-    /// the call answered an error the store voids it: an error answer means
-    /// the acquire holds no token, and Core takes a holder it does not know
-    /// for another writer unless an acquire of its own timed out. A void
-    /// takes back that one grant and nothing else:
+    /// the call answered an error, the store voids that grant at once where
+    /// it can, and otherwise no later than that handle's next acquire; a
+    /// store that cannot tell whether the grant was written treats it as
+    /// written. Until it is voided the grant stands, held by nobody, and
+    /// other handles may answer [`HostStoreError::Held`] for it until its
+    /// lease lapses or a higher grant supersedes it. That handle's next
+    /// acquire is the latest point because a stopped writer of Core
+    /// acquires again on the handle it was opened with, and takes a holder
+    /// it does not know for another writer unless an acquire of its own
+    /// timed out. A void takes back that one grant and nothing else:
     ///
     /// - the voided token is never granted again and is named in no later
     ///   answer, and every later grant is above it;
@@ -1046,9 +1061,11 @@ pub trait HostStore: Send + Sync {
     ///   stays refused: [`HostStoreError::Unavailable`] at a commit and at a
     ///   renew while no token above it is granted, `FencedOut` again once
     ///   one is. A lower token that was never answered `FencedOut` may be
-    ///   served again or stay refused the same way. A holder whose renew
-    ///   did not succeed acquires again, which is Core's rule, whether or
-    ///   not the store would have served its token later;
+    ///   served again or stay refused the same way. Core does not wait to
+    ///   find out: a writer whose renew answered `Unavailable`, or did not
+    ///   answer in time, acquires again whether or not the store would have
+    ///   served its token later, and one that was answered `FencedOut`
+    ///   stops until its realm is opened again;
     /// - the lease recorded for a lower token counts to its own end, in a
     ///   [`HostStoreError::Held`] answer and in the
     ///   [`FenceGrant::superseded_lease`] of a takeover.
@@ -1076,11 +1093,15 @@ pub trait HostStore: Send + Sync {
     /// the module documentation), not an obligation of the store.
     ///
     /// Core presents a token only on the handle whose acquire returned it.
-    /// A store may refuse the current token on any other handle
-    /// ([`HostStoreError::Invalid`]), for a renew and for a commit. This
-    /// relaxes what releases up to 0.9.21 said, that a renew of the current
-    /// token succeeds, with no word about handles. A superseded token
-    /// answers `FencedOut` naming the current one on every handle.
+    /// On any other handle a store may refuse, as
+    /// [`HostStoreError::Invalid`], a renew of the current token, and a
+    /// commit under any token, superseded or not. This relaxes what
+    /// releases up to 0.9.21 said, with no word about handles: that a renew
+    /// of the current token succeeds, and that a commit under a superseded
+    /// token answers `FencedOut` (obligation 5). A renew of a superseded
+    /// token answers `FencedOut` naming the current one on every handle, as
+    /// before; for a commit, `FencedOut` binds on the handle whose acquire
+    /// returned the batch's token.
     async fn renew_fence(&self, token: FenceToken) -> Result<(), HostStoreError>;
 
     /// The renew interval and the lease the host chose for this store. The

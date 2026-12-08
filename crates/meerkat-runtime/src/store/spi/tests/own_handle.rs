@@ -2,27 +2,38 @@
 //!
 //! A host store may bind a token to the handle that was returned it: it
 //! serves a commit or a renew of the current token on that handle, and
-//! refuses it on any other as `Invalid`. A superseded token answers
-//! `FencedOut` on every handle. A realm holds one handle for its life, and
-//! every token it presents comes from an acquire it made on that handle: the
-//! open's, and the acquires of each re-acquire of a stopped writer. A realm
-//! that is opened again acquires again, on a handle of its own.
+//! refuses it on any other as `Invalid`. A commit it may refuse so under any
+//! token the handle was not returned, a superseded one included; a renew of
+//! a superseded token answers `FencedOut` on every handle. A realm holds one
+//! handle for its life, and every token it presents comes from an acquire it
+//! made on that handle: the open's, and the acquires of each re-acquire of a
+//! stopped writer. A realm that is opened again acquires again, on a handle
+//! of its own.
 
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 
 use async_trait::async_trait;
 use meerkat_core::host_store::{
-    CommitBatch, FenceGrant, FenceToken, HeadPage, HostStore, Row, RowIndex, ScopeName, ScopeRef,
-    VersionedHead,
+    CommitBatch, CommitId, FenceGrant, FenceToken, HeadPage, HostStore, Row, RowIndex, ScopeName,
+    ScopeRef, ScopeUpdate, ScopeVersion, VersionedHead,
 };
 
 use super::*;
 
+/// What a call presents its token for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Presents {
+    Renew,
+    Commit,
+}
+
 /// One handle on a [`TestHost`] that serves a commit or a renew only for a
-/// token its own acquire returned. A token it was not returned it refuses as
-/// `Invalid` while no higher token is granted, and leaves to the store once
-/// one is: the store then answers `FencedOut`, on this handle as on any.
+/// token its own acquire returned. A commit under a token it was not
+/// returned it refuses as `Invalid`, whatever the token. A renew of such a
+/// token it refuses as `Invalid` while no higher token is granted, and
+/// leaves to the store once one is: the store then answers `FencedOut`, on
+/// this handle as on any.
 struct OwnHandle {
     host: Arc<TestHost>,
     /// The tokens this handle's acquires returned.
@@ -52,14 +63,15 @@ impl OwnHandle {
     }
 
     /// A commit or a renew presents `token` on this handle.
-    fn presented(&self, token: FenceToken) -> Result<(), HostStoreError> {
+    fn presented(&self, token: FenceToken, call: Presents) -> Result<(), HostStoreError> {
         if self.returned.lock().unwrap().contains(&token.get()) {
             self.own.fetch_add(1, Ordering::SeqCst);
             return Ok(());
         }
         self.foreign.fetch_add(1, Ordering::SeqCst);
-        if self.host.token() > token.get() {
-            // Superseded: the store names the current token on every handle.
+        if call == Presents::Renew && self.host.token() > token.get() {
+            // A renew of a superseded token: the store names the current
+            // token on every handle.
             return Ok(());
         }
         Err(HostStoreError::Invalid(format!(
@@ -77,7 +89,7 @@ impl HostStore for OwnHandle {
     }
 
     async fn renew_fence(&self, token: FenceToken) -> Result<(), HostStoreError> {
-        self.presented(token)?;
+        self.presented(token, Presents::Renew)?;
         self.host.renew_fence(token).await
     }
 
@@ -108,7 +120,7 @@ impl HostStore for OwnHandle {
     }
 
     async fn commit(&self, batch: &CommitBatch) -> Result<(), HostStoreError> {
-        self.presented(batch.fence())?;
+        self.presented(batch.fence(), Presents::Commit)?;
         self.host.commit(batch).await
     }
 }
@@ -260,12 +272,39 @@ async fn core_presents_a_token_only_on_the_handle_that_was_returned_it() {
     );
 }
 
+/// A batch under `token` that creates one record scope named `name`.
+fn creating(token: FenceToken, name: &str) -> CommitBatch {
+    let scope = ScopeRef::new(
+        ScopeKind::Record,
+        ScopeName::try_new(format!("own-handle-{name}")).expect("a scope name"),
+    );
+    CommitBatch::try_new(
+        CommitId::try_new(format!("own-handle-{name}")).expect("a commit id"),
+        token,
+        vec![ScopeUpdate {
+            scope,
+            previous: None,
+            next: ScopeVersion::FIRST,
+            head: Some(b"head".to_vec()),
+            append: Vec::new(),
+            truncate_after: None,
+            drop_before: None,
+            delete: false,
+        }],
+    )
+    .expect("a well formed batch")
+}
+
 // What the handle above does with a token it was not returned, so that the
 // row before it means something. A renew of the current token on another
 // handle is refused as `Invalid`; once a higher token is granted, the same
-// renew answers `FencedOut` naming it, on either handle. And a realm whose
-// commits reach the store through another handle than its acquires cannot
-// write: its first commit is refused.
+// renew answers `FencedOut` naming it, on either handle. A commit binds to
+// its handle whatever the token: under the superseded token it answers
+// `FencedOut` on the handle that was returned it and `Invalid` on the other,
+// and under the current one it is refused on the handle that was not
+// returned it and lands on the one that was. And a realm whose commits reach
+// the store through another handle than its acquires cannot write: its
+// first commit is refused.
 #[tokio::test(start_paused = true)]
 async fn a_token_presented_on_another_handle_is_refused() {
     let host = fast_host();
@@ -293,10 +332,33 @@ async fn a_token_presented_on_another_handle_is_refused() {
         assert_eq!(
             handle.renew_fence(one).await,
             Err(HostStoreError::FencedOut { current: two }),
-            "a superseded token answers FencedOut on every handle"
+            "a renew of a superseded token answers FencedOut on every handle"
         );
     }
     assert_eq!((first.foreign(), other.foreign()), (0, 2));
+
+    assert_eq!(
+        first.commit(&creating(one, "superseded-own")).await,
+        Err(HostStoreError::FencedOut { current: two }),
+        "a commit under a superseded token on the handle that was returned it"
+    );
+    assert!(
+        matches!(
+            other.commit(&creating(one, "superseded-other")).await,
+            Err(HostStoreError::Invalid(_))
+        ),
+        "a commit under a superseded token on a handle that was not returned it"
+    );
+    assert!(
+        matches!(
+            first.commit(&creating(two, "current-other")).await,
+            Err(HostStoreError::Invalid(_))
+        ),
+        "a commit under the current token on a handle that was not returned it"
+    );
+    assert_eq!(other.commit(&creating(two, "current-own")).await, Ok(()));
+    assert_eq!(host.commit_count(), 1, "one batch landed");
+    assert_eq!((first.foreign(), other.foreign()), (1, 3));
 
     let host = fast_host();
     let acquires = OwnHandle::on(&host);

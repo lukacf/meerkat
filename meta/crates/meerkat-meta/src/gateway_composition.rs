@@ -1848,7 +1848,8 @@ pub async fn adopt_schedule_mob_targets(
                 schedule_service.clone(),
                 default_mob,
             )
-            .reading(runtime.mob_runtime().private_owners()),
+            .reading(runtime.mob_runtime().private_owners())
+            .reading_the_roster_of(runtime.mob_runtime().handle().read_handle()),
         ))
         .await;
     // Only the launch that speaks for its composition hands its runtime the

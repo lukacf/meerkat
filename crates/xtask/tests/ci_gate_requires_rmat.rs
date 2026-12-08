@@ -1232,9 +1232,9 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
     let expected = [
         (
             "meerkat",
-            80,
+            95,
             1,
-            19.85 + 100.0 + 400.0 + 100.0 + 175.0 + 75.0,
+            19.85 + 100.0 + 400.0 + 100.0 + 175.0 + 75.0 + 100.0 + 75.0 + 75.0,
         ),
         ("mob", 50, 1, 19.25 + 100.0 + 100.0),
         ("workgraph", 100, 1, 889.06 + 300.0),
@@ -1423,7 +1423,10 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
     let mut rotation_calls = 0;
     let mut recovery_calls = 0;
     let mut image_calls = 0;
+    let mut admission_calls = 0;
+    let mut live_token_calls = 0;
     let mut run_start_calls = 0;
+    let mut handoff_calls = 0;
     let mut declared_calls = 0;
     for group in groups {
         let name = group["group"].as_str().expect("group name");
@@ -1479,11 +1482,20 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
         let images = calls.matches("--lib image_terminal_tlc_controls").count();
         assert_eq!(images, usize::from(name == "meerkat"));
         image_calls += images;
+        let admissions = calls.matches("--lib image_admission_tlc_controls").count();
+        assert_eq!(admissions, usize::from(name == "meerkat"));
+        admission_calls += admissions;
+        let live_tokens = calls.matches("--lib live_token_tlc_controls").count();
+        assert_eq!(live_tokens, usize::from(name == "meerkat"));
+        live_token_calls += live_tokens;
         let run_starts = calls
             .matches("--lib run_start_release_tlc_controls")
             .count();
         assert_eq!(run_starts, usize::from(name == "meerkat"));
         run_start_calls += run_starts;
+        let handoffs = calls.matches("--lib routing_handoff_tlc_controls").count();
+        assert_eq!(handoffs, usize::from(name == "meerkat"));
+        handoff_calls += handoffs;
         let declared = calls
             .matches("--lib work_declared_release_tlc_controls")
             .count();
@@ -1505,18 +1517,24 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
             rotation_calls,
             recovery_calls,
             image_calls,
+            admission_calls,
             run_start_calls,
+            handoff_calls,
             declared_calls
         ),
-        (1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
+        (1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
     );
+    assert_eq!(live_token_calls, 1);
     let all = run("", "", false);
     assert!(all.contains("--all"));
-    assert_eq!(all.matches("nextest run").count(), 10);
+    assert_eq!(all.matches("nextest run").count(), 13);
     run("meerkat", "meerkat_rotation_witness_tlc_controls", false);
     run("meerkat", "recovery_cancellation_tlc_controls", false);
     run("meerkat", "image_terminal_tlc_controls", false);
+    run("meerkat", "image_admission_tlc_controls", false);
+    run("meerkat", "live_token_tlc_controls", false);
     run("meerkat", "run_start_release_tlc_controls", false);
+    run("meerkat", "routing_handoff_tlc_controls", false);
     assert!(!run("meerkat", "", true).contains("nextest run"));
     run("mob", "mob_kickoff_exclusivity_tlc_controls", false);
     run("mob", "mob_member_removal_tlc_controls", false);

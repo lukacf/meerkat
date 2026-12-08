@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Python and TypeScript SDKs: token usage is typed on the two completion
+  events. `usage` on `run_completed` is the session's total to date, not
+  this run's share, and `usage` on `turn_completed` is one model call's
+  counters. A host reads both from the agent stream and the mob stream
+  (`subscribe_agent` and `subscribe_mob`, `subscribeAgent` and
+  `subscribeMob`) without the raw event; until now the typed events
+  dropped the member. Both SDKs export `TurnUsage`, `CumulativeUsage` and
+  `ProviderTokenAccounting`.
+  - The two values have a type each, named as on the wire.
+    `TurnCompleted.usage` is a `TurnUsage`: that call's counters and, in
+    `accounting`, the provider, the model and the input presented to the
+    model. A run that calls tools has one `turn_completed` for every model
+    call. `RunCompleted.usage` is a `CumulativeUsage`: the same counters
+    for the session, and no `accounting`.
+  - A session's first run: the total equals the run. Later runs: the total
+    also holds the session's earlier runs, and a member's runs share its
+    session. Take the latest value and never add two. The SDKs do not
+    make a run's share for you, because the runtime publishes none: add
+    `accounting.presented_tokens` and `output_tokens` over the run's turn
+    events. The SDK pages have a worked example.
+  - Missing is not zero. A turn whose provider reported no usage has no
+    `usage` (`None` in Python, absent in TypeScript), and an optional
+    counter that was not reported stays unreported; a reported `0` stays
+    `0`. The gateway always sends the session's total on `run_completed`,
+    so on a session with no measured call that total reads zero: missing
+    and zero are told apart on the turn events, not on the total.
+  - The SDKs compute nothing. A supplied usage that does not fit (a counter
+    that is not a non-negative integer, a required counter missing, an
+    incomplete accounting on a call, and in TypeScript a counter above
+    `Number.MAX_SAFE_INTEGER`) is left out: the event is delivered with
+    its other fields, the stream goes on, and the SDK warns once for that
+    event (the `meerkat_meta` logger in Python, `console.warn` in
+    TypeScript). Members a newer gateway adds are ignored.
+  - Nothing changes on the wire or in the gateway. In Python `usage` is
+    the last field of `RunCompleted` and `TurnCompleted`, so positional
+    construction and positional patterns keep their meaning. See
+    [Token usage on completion events](docs/sdks/python.mdx#token-usage-on-completion-events)
+    and [Token usage payload](docs/concepts/events.mdx#token-usage-payload).
+
 ### Fixed
 
 - Agent memory: a contextual recall reads words with letters outside

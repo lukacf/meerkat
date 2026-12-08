@@ -536,6 +536,153 @@ A wait that ends before a completion (a failed or cancelled run, a broken,
 retiring or deleted identity, or gateway shutdown) rejects with the typed
 `WaitEndedError`, whose `outcome` names why.
 
+## Token usage on completion events
+
+The `usage` of `run_completed` is the session's total to date, not this
+run's share, and the `usage` of `turn_completed` is one model call's
+counters. Both are typed, so a host reads token counts from the events of
+`subscribeAgent` and `subscribeMob` without the raw payload. The two values
+have a type each, named as on the wire:
+
+| Event | `usage` | What it holds |
+|-------|---------|---------------|
+| `turn_completed` | a `TurnUsage`, or absent | The counters of one model call and, in `accounting`, the provider, the model and the input presented to the model. A run that calls tools has one `turn_completed` for every model call. |
+| `run_completed` | a `CumulativeUsage`, or absent | The session's total to date: every call recorded on the agent's session so far, earlier runs included. |
+
+```typescript
+import { isRunCompleted, isTurnCompleted } from "@rkat/meta-sdk";
+import type { CumulativeUsage, TurnUsage } from "@rkat/meta-sdk";
+
+for await (const { event } of rt.mobHandle().subscribeAgent("assistant")) {
+  if (isTurnCompleted(event)) {
+    const call: TurnUsage | undefined = event.usage;
+    if (call === undefined) {
+      console.log("this model call reported no usage");
+    } else {
+      console.log("call:", call.inputTokens, call.outputTokens);
+      console.log(call.accounting?.model, call.accounting?.presentedTokens);
+    }
+  } else if (isRunCompleted(event)) {
+    const total: CumulativeUsage | undefined = event.usage;
+    if (total) console.log("session so far:", total.inputTokens, total.outputTokens);
+  }
+}
+```
+
+```typescript
+export interface TurnUsage { // one model call
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly cacheCreationTokens?: number; // absent: not reported
+  readonly cacheReadTokens?: number;
+  readonly reasoningTokens?: number;
+  readonly accounting?: ProviderTokenAccounting;
+}
+
+export interface CumulativeUsage { // a session's total to date
+  readonly inputTokens: number; // the sum of each recorded call's presented input
+  readonly outputTokens: number;
+  readonly cacheCreationTokens?: number; // absent: reported by no call so far
+  readonly cacheReadTokens?: number;
+  readonly reasoningTokens?: number;
+}
+
+export interface ProviderTokenAccounting {
+  readonly provider: string; // "anthropic", "openai", "gemini", "self_hosted", ...
+  readonly model: string; // the model the request was sent to
+  readonly presentedTokens: number; // the whole input presented to the model for this call
+  readonly convention: string; // how the provider's counters make up presentedTokens
+  readonly aggregation: string;
+}
+```
+
+A `CumulativeUsage` has no `accounting`: a session can span providers and
+models. `provider`, `convention` and `aggregation` are open strings: a value
+this SDK does not know is kept as it was sent. Members a newer gateway adds
+to `usage` are ignored.
+
+**A worked example.** One session, two runs. The first run makes three model
+calls (two ask for tools, the third closes the run), the second run makes
+one. The provider reports cached input separately, so a call's `inputTokens`
+is the uncached part only:
+
+| Run | Event | `inputTokens` | `accounting.presentedTokens` | `outputTokens` |
+|-----|-------|---------------|------------------------------|----------------|
+| 1 | `turn_completed`, `tool_use` | 1000 | 5000 | 200 |
+| 1 | `turn_completed`, `tool_use` | 300 | 4300 | 150 |
+| 1 | `turn_completed`, `end_turn` | 120 | 4420 | 90 |
+| 1 | `run_completed` | 13720 | no accounting | 440 |
+| 2 | `turn_completed`, `end_turn` | 200 | 4700 | 60 |
+| 2 | `run_completed` | 18420 | no accounting | 500 |
+
+- After the first run the total is that run: 5000 + 4300 + 4420 presented,
+  200 + 150 + 90 produced.
+- The second run presented 4700 tokens and produced 60. Its `run_completed`
+  says 18420 and 500, because that is the session. Take the latest total;
+  adding the two (13720 + 18420) counts the first run twice.
+- Adding the calls' `inputTokens` (1000 + 300 + 120) gives 1420 where 13720
+  tokens were presented. Add `accounting.presentedTokens`.
+
+**A run's own share** is what its model calls reported. Add it up from the
+`turn_completed` events between a `run_started` and its `run_completed`; the
+SDK does not do it for you, because the runtime publishes no such number:
+
+```typescript
+let presented = 0;
+let produced = 0;
+let unmeasured = 0;
+for await (const { event } of rt.mobHandle().subscribeAgent("assistant")) {
+  if (event.type === "run_started") {
+    presented = produced = unmeasured = 0;
+  } else if (isTurnCompleted(event)) {
+    if (event.usage === undefined) {
+      unmeasured += 1; // no usage reported: count the call, add no zero
+    } else {
+      presented += event.usage.accounting?.presentedTokens ?? event.usage.inputTokens;
+      produced += event.usage.outputTokens;
+    }
+  } else if (isRunCompleted(event)) {
+    console.log(`this run: ${presented} in, ${produced} out, ${unmeasured} call(s) without usage`);
+  }
+}
+```
+
+- A measured call from a current gateway always carries `accounting`; the
+  fallback above is for an event written before per-call accounting existed.
+- The sum holds the calls that published a `turn_completed`. The session's
+  total also holds calls that publish none: a compaction summary call, and a
+  call whose turn failed after the provider answered. The calls of
+  structured-output extraction report on the extraction events, which this
+  SDK delivers as an unknown event with the payload in `data`.
+- `subscribeAgent` first replays the events the agent still retains (see
+  [Replay and reconnect](/api/sse#replay-and-reconnect)), so a reader that
+  connects late can see earlier runs before the live one. `subscribeMob`
+  does not replay.
+
+**Missing is not zero.**
+
+- A `turn_completed` without `usage` means the provider reported no usage for
+  that call. It is not a call of zero tokens. The runtime names the provider
+  and the model of such a call in a `turn_usage_accounting_unmeasured` event,
+  which this SDK delivers as an unknown event.
+- An optional counter that is absent was not reported. A `0` was reported as
+  zero.
+- The gateway always sends the session's total on `run_completed`, so on a
+  session with no measured call it reads
+  `{ inputTokens: 0, outputTokens: 0 }`: missing and zero are told apart on
+  the turn events, not on that total. `usage` is absent on a `run_completed`
+  only when the event carried none, or one that does not fit (next point).
+- A `usage` that does not fit (a counter that is not a non-negative integer,
+  a required counter missing, an incomplete `accounting` on a call) is left
+  out: the event arrives with its other fields and without `usage`, the
+  stream goes on, and the SDK warns once for that event with `console.warn`.
+  A counter above `Number.MAX_SAFE_INTEGER` (2^53 - 1) does not fit either:
+  `JSON.parse` has already rounded it, so it is not the count that was sent.
+
+The SDK computes nothing: it adds no total and fills in no counter. What each
+counter means for each provider is in Meerkat's
+[usage accounting reference](https://docs.rkat.ai/reference/usage-accounting).
+
 ## Scope-bound dispatch
 
 Capture the identity's scope from `status()`, persist it, and dispatch

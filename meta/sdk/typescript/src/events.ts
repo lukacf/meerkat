@@ -21,29 +21,56 @@
 
 import type { SseEvent } from "./sse.js";
 
-/** Provider attribution supplied with a measured turn; string values are open. */
+/**
+ * Who answered one model call, and how much input it was presented.
+ * `provider` and `model` name the request the call's counters belong to.
+ * `provider`, `convention` and `aggregation` are open strings: a value this
+ * SDK does not know is kept as it was sent.
+ */
 export interface ProviderTokenAccounting {
   readonly provider: string;
   readonly model: string;
-  /** The provider's normalized input accounting. */
+  /** The whole input presented to the model for this call, on every provider. */
   readonly presentedTokens: number;
   readonly convention: string;
   readonly aggregation: string;
 }
 
 /**
- * Token counters supplied by a terminal event, without computed totals.
- * Missing optional counters are unreported, not zero. Raw input and cache
- * counters can overlap, so they must not be summed blindly.
+ * One model call's token counters, as `turn_completed` supplies them.
+ *
+ * `inputTokens` is the provider's own counter: for a provider that reports
+ * cached input separately it is the uncached part only, so add
+ * `accounting.presentedTokens`, not `inputTokens`, when adding calls up. An
+ * optional counter that is absent was not reported, which is not zero. The
+ * SDK computes nothing.
  */
-export interface Usage {
+export interface TurnUsage {
   readonly inputTokens: number;
   readonly outputTokens: number;
   readonly cacheCreationTokens?: number;
   readonly cacheReadTokens?: number;
   readonly reasoningTokens?: number;
-  /** Per-call attribution when supplied; absent on session cumulative usage. */
+  /** Absent only on an event written before per-call accounting existed. */
   readonly accounting?: ProviderTokenAccounting;
+}
+
+/**
+ * A session's token total to date, as `run_completed` supplies it.
+ *
+ * The session's total, not one run's share: on a session's first run the two
+ * are equal, later the total also holds the session's earlier runs. Take the
+ * latest value and never add two. `inputTokens` is the sum of each recorded
+ * call's presented input. An optional counter that is absent was reported by
+ * no call so far. A total names no provider and no model, so it has no
+ * `accounting`. The SDK computes nothing.
+ */
+export interface CumulativeUsage {
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly cacheCreationTokens?: number;
+  readonly cacheReadTokens?: number;
+  readonly reasoningTokens?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -67,8 +94,13 @@ export interface RunCompletedEvent {
    * is still the raw text).
    */
   readonly structuredOutput?: unknown;
-  /** Session cumulative snapshot, not this run's increment. Do not sum snapshots. */
-  readonly usage?: Usage;
+  /**
+   * The session's total to date, not this run's share: see
+   * {@link CumulativeUsage}. A run's own share is what its `turn_completed`
+   * events report. Absent when the payload carried none, or one that did not
+   * fit.
+   */
+  readonly usage?: CumulativeUsage;
 }
 
 /**
@@ -140,8 +172,12 @@ export interface ToolResultReceivedEvent {
 export interface TurnCompletedEvent {
   readonly type: "turn_completed";
   readonly stopReason: string;
-  /** Per-call usage when measured; absence does not mean a zero-token turn. */
-  readonly usage?: Usage;
+  /**
+   * This model call's counters: see {@link TurnUsage}. Absent when the
+   * provider reported no usage for the call (or the payload carried one that
+   * did not fit): it is not a call of zero tokens.
+   */
+  readonly usage?: TurnUsage;
 }
 
 // ---------------------------------------------------------------------------
@@ -226,9 +262,11 @@ function accountingString(raw: Record<string, unknown>, name: string): string {
   return value;
 }
 
-function parseUsage(raw: unknown): Usage | undefined {
-  if (raw === undefined || raw === null) return undefined;
-  if (!isPlainRecord(raw)) throw new Error("usage must be an object");
+/**
+ * The five counters a supplied usage object holds. Members it does not name
+ * are not read, whatever they hold.
+ */
+function parseCounters(raw: Record<string, unknown>): CumulativeUsage {
   const optionalCount = (name: string): number | undefined => {
     const value = raw[name];
     return value === undefined || value === null
@@ -237,36 +275,57 @@ function parseUsage(raw: unknown): Usage | undefined {
   const cacheCreationTokens = optionalCount("cache_creation_tokens");
   const cacheReadTokens = optionalCount("cache_read_tokens");
   const reasoningTokens = optionalCount("reasoning_tokens");
-  let accounting: ProviderTokenAccounting | undefined;
-  if (raw.accounting !== undefined && raw.accounting !== null) {
-    if (!isPlainRecord(raw.accounting)) throw new Error("usage.accounting must be an object");
-    accounting = {
-      provider: accountingString(raw.accounting, "provider"),
-      model: accountingString(raw.accounting, "model"),
-      presentedTokens: tokenCount(raw.accounting.presented_tokens, "usage.accounting.presented_tokens"),
-      convention: accountingString(raw.accounting, "convention"),
-      aggregation: accountingString(raw.accounting, "aggregation"),
-    };
-  }
   return {
     inputTokens: tokenCount(raw.input_tokens, "usage.input_tokens"),
     outputTokens: tokenCount(raw.output_tokens, "usage.output_tokens"),
     ...(cacheCreationTokens === undefined ? {} : { cacheCreationTokens }),
     ...(cacheReadTokens === undefined ? {} : { cacheReadTokens }),
     ...(reasoningTokens === undefined ? {} : { reasoningTokens }),
-    ...(accounting === undefined ? {} : { accounting }),
   };
 }
 
+function parseAccounting(raw: unknown): ProviderTokenAccounting | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isPlainRecord(raw)) throw new Error("usage.accounting must be an object");
+  return {
+    provider: accountingString(raw, "provider"),
+    model: accountingString(raw, "model"),
+    presentedTokens: tokenCount(raw.presented_tokens, "usage.accounting.presented_tokens"),
+    convention: accountingString(raw, "convention"),
+    aggregation: accountingString(raw, "aggregation"),
+  };
+}
+
+/** One model call's counters, as `turn_completed` supplies them. */
+function parseTurnUsage(raw: unknown): TurnUsage | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isPlainRecord(raw)) throw new Error("usage must be an object");
+  const counters = parseCounters(raw);
+  const accounting = parseAccounting(raw.accounting);
+  return accounting === undefined ? counters : { ...counters, accounting };
+}
+
 /**
- * The typed usage a terminal event supplied: `undefined` when none was
- * supplied, and also, with one `console.warn`, when the supplied value does
- * not fit. The event itself is never lost to its usage, and no counter is
- * made from such a value.
+ * The session's total, as `run_completed` supplies it. A total has no
+ * accounting: a member of that name is not read.
  */
-function suppliedUsage(raw: unknown, eventType: string): Usage | undefined {
+function parseCumulativeUsage(raw: unknown): CumulativeUsage | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isPlainRecord(raw)) throw new Error("usage must be an object");
+  return parseCounters(raw);
+}
+
+/**
+ * The typed usage a terminal event supplied, read with `read`: `undefined`
+ * when none was supplied, and also, with one `console.warn`, when the
+ * supplied value does not fit. The event itself is never lost to its usage,
+ * and no counter is made from such a value.
+ */
+function suppliedUsage<T>(
+  read: (raw: unknown) => T | undefined, raw: unknown, eventType: string,
+): T | undefined {
   try {
-    return parseUsage(raw);
+    return read(raw);
   } catch (error) {
     console.warn(
       `[meta] ${eventType} carried a usage that does not fit ` +
@@ -298,7 +357,7 @@ const EVENT_MAP: Record<string, EventFactory> = {
     prompt: String(raw.prompt ?? ""),
   }),
   run_completed: (raw) => {
-    const usage = suppliedUsage(raw.usage, "run_completed");
+    const usage = suppliedUsage(parseCumulativeUsage, raw.usage, "run_completed");
     // `structured_output` is `skip_serializing_if = "Option::is_none"`
     // upstream, so the field is absent (not `null`) when there's no
     // schema-extracted value. Mirror that on the TS side: undefined
@@ -349,7 +408,7 @@ const EVENT_MAP: Record<string, EventFactory> = {
     isError: Boolean(raw.is_error),
   }),
   turn_completed: (raw) => {
-    const usage = suppliedUsage(raw.usage, "turn_completed");
+    const usage = suppliedUsage(parseTurnUsage, raw.usage, "turn_completed");
     return {
       type: "turn_completed",
       stopReason: String(raw.stop_reason ?? ""),

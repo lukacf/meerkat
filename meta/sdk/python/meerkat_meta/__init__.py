@@ -526,6 +526,7 @@ from .types import (
 # Typed events
 from .events import (
     AgentEvent,
+    CumulativeUsage,
     Event,
     EventStream,
     MobEvent,
@@ -541,8 +542,8 @@ from .events import (
     ToolResultReceived,
     TurnCompleted,
     TurnStarted,
+    TurnUsage,
     UnknownEvent,
-    Usage,
 )
 
 # Config modules (importable as meerkat_meta.auth, etc.)
@@ -1046,7 +1047,8 @@ __all__ = [
     "WorkGraphAttentionReassignResult",
     "WorkGraphEventEntry",
     # Typed events
-    "Usage",
+    "TurnUsage",
+    "CumulativeUsage",
     "ProviderTokenAccounting",
     "Event",
     "MobEvent",

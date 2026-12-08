@@ -30,10 +30,13 @@ _log = logging.getLogger("meerkat_meta")
 
 @dataclass(frozen=True, slots=True)
 class ProviderTokenAccounting:
-    """Provider attribution supplied with a measured turn.
+    """Who answered one model call, and how much input it was presented.
 
-    ``presented_tokens`` is the provider's normalized input accounting.
-    Provider, convention, and aggregation remain open strings.
+    ``provider`` and ``model`` name the request the call's counters belong
+    to. ``presented_tokens`` is the whole input presented to the model for
+    that call, on every provider. ``provider``, ``convention`` and
+    ``aggregation`` are open strings: a value this SDK does not know is kept
+    as it was sent.
     """
 
     provider: str
@@ -44,12 +47,15 @@ class ProviderTokenAccounting:
 
 
 @dataclass(frozen=True, slots=True)
-class Usage:
-    """Token counters supplied by a terminal event, without computed totals.
+class TurnUsage:
+    """One model call's token counters, as ``turn_completed`` supplies them.
 
-    Missing optional counters are unreported, not zero. Measured turns may
-    carry ``accounting``; session cumulative usage does not. Raw input and
-    cache counters can overlap, so they must not be summed blindly.
+    ``input_tokens`` is the provider's own counter: for a provider that
+    reports cached input separately it is the uncached part only, so add
+    ``accounting.presented_tokens``, not ``input_tokens``, when adding calls
+    up. An optional counter that is ``None`` was not reported, which is not
+    zero. ``accounting`` is ``None`` only on an event written before per-call
+    accounting existed. The SDK computes nothing.
     """
 
     input_tokens: int
@@ -58,6 +64,25 @@ class Usage:
     cache_read_tokens: int | None = None
     reasoning_tokens: int | None = None
     accounting: ProviderTokenAccounting | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CumulativeUsage:
+    """A session's token total to date, as ``run_completed`` supplies it.
+
+    The session's total, not one run's share: on a session's first run the
+    two are equal, later the total also holds the session's earlier runs.
+    Take the latest value and never add two. ``input_tokens`` is the sum of
+    each recorded call's presented input. An optional counter that is
+    ``None`` was reported by no call so far. A total names no provider and
+    no model, so it has no ``accounting``. The SDK computes nothing.
+    """
+
+    input_tokens: int
+    output_tokens: int
+    cache_creation_tokens: int | None = None
+    cache_read_tokens: int | None = None
+    reasoning_tokens: int | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -94,14 +119,15 @@ class RunCompleted(Event):
     schema, or schema extraction failed (in which case ``result`` is
     still the raw text).
 
-    ``usage`` is a session cumulative snapshot, not this run's increment.
-    Do not sum snapshots across runs. ``None`` means the payload carried
+    ``usage`` is the session's total to date, not this run's share: see
+    :class:`CumulativeUsage`. A run's own share is what its
+    :class:`TurnCompleted` events report. ``None`` means the payload carried
     none, or one that did not fit.
     """
     session_id: str = ""
     result: str = ""
     structured_output: Any = None
-    usage: Usage | None = None
+    usage: CumulativeUsage | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,12 +213,14 @@ class ToolResultReceived(Event):
 
 @dataclass(frozen=True, slots=True)
 class TurnCompleted(Event):
-    """An LLM turn finished, with per-call ``usage`` when measured.
+    """An LLM turn finished: one model call.
 
-    ``None`` means usage is unavailable, not a measured zero-token turn.
+    ``usage`` is that call's counters, a :class:`TurnUsage`. ``None`` means
+    the provider reported no usage for the call (or the payload carried one
+    that did not fit): it is not a call of zero tokens.
     """
     stop_reason: str = ""
-    usage: Usage | None = None
+    usage: TurnUsage | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -256,9 +284,11 @@ def _token_count(value: Any, path: str) -> int:
     return value
 
 
-def _parse_usage(raw: Any) -> Usage | None:
-    if raw is None:
-        return None
+def _counters(raw: Any) -> dict[str, int | None]:
+    """The five counters a supplied usage object holds, by member name.
+
+    Members it does not name are not read, whatever they hold.
+    """
     if not isinstance(raw, dict):
         raise ValueError("usage must be an object")
 
@@ -266,44 +296,63 @@ def _parse_usage(raw: Any) -> Usage | None:
         value = raw.get(name)
         return None if value is None else _token_count(value, f"usage.{name}")
 
-    accounting = None
-    supplied_accounting = raw.get("accounting")
-    if supplied_accounting is not None:
-        if not isinstance(supplied_accounting, dict):
-            raise ValueError("usage.accounting must be an object")
-        for name in ("provider", "model", "convention", "aggregation"):
-            if not isinstance(supplied_accounting.get(name), str):
-                raise ValueError(f"usage.accounting.{name} must be a string")
-        accounting = ProviderTokenAccounting(
-            provider=supplied_accounting["provider"],
-            model=supplied_accounting["model"],
-            presented_tokens=_token_count(
-                supplied_accounting.get("presented_tokens"),
-                "usage.accounting.presented_tokens",
-            ),
-            convention=supplied_accounting["convention"],
-            aggregation=supplied_accounting["aggregation"],
-        )
+    return {
+        "input_tokens": _token_count(raw.get("input_tokens"), "usage.input_tokens"),
+        "output_tokens": _token_count(raw.get("output_tokens"), "usage.output_tokens"),
+        "cache_creation_tokens": optional_count("cache_creation_tokens"),
+        "cache_read_tokens": optional_count("cache_read_tokens"),
+        "reasoning_tokens": optional_count("reasoning_tokens"),
+    }
 
-    return Usage(
-        input_tokens=_token_count(raw.get("input_tokens"), "usage.input_tokens"),
-        output_tokens=_token_count(raw.get("output_tokens"), "usage.output_tokens"),
-        cache_creation_tokens=optional_count("cache_creation_tokens"),
-        cache_read_tokens=optional_count("cache_read_tokens"),
-        reasoning_tokens=optional_count("reasoning_tokens"),
-        accounting=accounting,
+
+def _parse_accounting(raw: Any) -> ProviderTokenAccounting | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("usage.accounting must be an object")
+    for name in ("provider", "model", "convention", "aggregation"):
+        if not isinstance(raw.get(name), str):
+            raise ValueError(f"usage.accounting.{name} must be a string")
+    return ProviderTokenAccounting(
+        provider=raw["provider"],
+        model=raw["model"],
+        presented_tokens=_token_count(
+            raw.get("presented_tokens"), "usage.accounting.presented_tokens",
+        ),
+        convention=raw["convention"],
+        aggregation=raw["aggregation"],
     )
 
 
-def _supplied_usage(raw: Any, event_type: str) -> Usage | None:
-    """The typed usage a terminal event supplied.
+def _parse_turn_usage(raw: Any) -> TurnUsage | None:
+    if raw is None:
+        return None
+    counters = _counters(raw)
+    return TurnUsage(**counters, accounting=_parse_accounting(raw.get("accounting")))
+
+
+def _parse_cumulative_usage(raw: Any) -> CumulativeUsage | None:
+    # A total has no accounting: a member of that name is not read.
+    return None if raw is None else CumulativeUsage(**_counters(raw))
+
+
+# How each terminal event's `usage` is read: a call's counters on a turn, the
+# session's total on a completed run.
+_USAGE_READERS: dict[type[Event], Any] = {
+    TurnCompleted: _parse_turn_usage,
+    RunCompleted: _parse_cumulative_usage,
+}
+
+
+def _supplied_usage(read: Any, raw: Any, event_type: str) -> TurnUsage | CumulativeUsage | None:
+    """The typed usage a terminal event supplied, read with ``read``.
 
     ``None`` when none was supplied, and also, with one warning, when the
     supplied value does not fit: the event itself is never lost to its usage,
     and no counter is made from such a value.
     """
     try:
-        return _parse_usage(raw)
+        return read(raw)
     except ValueError as error:
         _log.warning(
             "%s carried a usage that does not fit (%s); the event is delivered without usage",
@@ -327,12 +376,13 @@ def parse_agent_event(raw: dict[str, Any]) -> Event:
     if cls is None:
         return UnknownEvent(type=event_type, data=raw)
 
+    read_usage = _USAGE_READERS.get(cls)
     kwargs: dict[str, Any] = {}
     for f in cls.__dataclass_fields__:
         if f in raw:
             kwargs[f] = (
-                _supplied_usage(raw[f], event_type)
-                if f == "usage" and cls in (RunCompleted, TurnCompleted)
+                _supplied_usage(read_usage, raw[f], event_type)
+                if f == "usage" and read_usage is not None
                 else raw[f]
             )
     return cls(**kwargs)

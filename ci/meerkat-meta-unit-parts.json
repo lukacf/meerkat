@@ -188,6 +188,7 @@
       "durable_decisions::console::standing_mob_tests",
       "fallback_wake::tests",
       "flow_role_targets::tests",
+      "host_tool_call::tests",
       "hosted_mob_state::tests",
       "http_console::console_access_priming_tests",
       "http_console::console_access_save_refusal_tests",

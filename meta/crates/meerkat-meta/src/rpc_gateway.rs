@@ -64,14 +64,15 @@ use meerkat::{
     AgentEvent, AgentFactory, Config, CreateSessionRequest, FactoryAgent, FactoryAgentBuilder,
     SessionAgentBuilder, SessionError,
 };
-use meerkat_core::ContentBlock;
 use meerkat_core::error::{AgentError, ToolError};
 use meerkat_core::ops::ToolDispatchOutcome;
 use meerkat_core::types::{ToolCallView, ToolDef, ToolProvenance, ToolResult, ToolSourceKind};
 use meerkat_core::{
-    AgentToolDispatcher, ToolCatalogCapabilities, ToolCatalogEntry, ToolDeadlineContributor,
-    ToolDeadlineOwner, ToolExecutionContract, ToolExecutionMode,
+    AgentToolDispatcher, ToolCatalogCapabilities, ToolCatalogEntry, ToolExecutionContract,
+    ToolExecutionMode,
 };
+#[cfg(test)]
+use meerkat_core::{ToolDeadlineContributor, ToolDeadlineOwner};
 use meerkat_mob::{MobDefinition, MobStorage};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -9882,6 +9883,11 @@ comms = true
             accepted["result"]["provider_callback_timeout_ms"],
             PROVIDER_CALLBACK_TIMEOUT.as_millis() as u64
         );
+        // The host tool call limit is advertised beside it, and is the
+        // shorter of the two: the gateway cuts a host tool call itself,
+        // before the callback wire deadline could.
+        assert_eq!(accepted["result"]["host_tool_call_time_limit_ms"], 120_000);
+        assert!(crate::host_tool_call::HOST_TOOL_CALL_TIME_LIMIT < PROVIDER_CALLBACK_TIMEOUT);
         opted_in.accepted.store(true, Ordering::Release);
 
         let progress = opted_in
@@ -14279,6 +14285,10 @@ impl InitSession {
                 "init_state": "accepted",
                 "init_id": init_id,
                 "provider_callback_timeout_ms": PROVIDER_CALLBACK_TIMEOUT.as_millis() as u64,
+                // How long the gateway waits for the host's answer to one
+                // host tool call (`callback/call_tool`). Wire-additive.
+                "host_tool_call_time_limit_ms":
+                    crate::host_tool_call::HOST_TOOL_CALL_TIME_LIMIT.as_millis() as u64,
                 "stdio_shutdown_handshake": true,
                 "stdio_shutdown_horizon_ms": self.shutdown_horizon_ms,
             }
@@ -15053,6 +15063,154 @@ impl StdioCallbackBridge {
 impl crate::identity_first::gateway_bridges::CallbackBridge for StdioCallbackBridge {
     async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
         self.call(method, params).await
+    }
+}
+
+/// How long a cut's notification may wait for room in the host's channel
+/// when the channel is full at the cut.
+const HOST_TOOL_CALL_CUT_NOTICE_BOUND: Duration = Duration::from_secs(5);
+
+/// What the stdio bridge does for the watch of one host tool call: it tells
+/// the host of a cut with a notification, and gives up the call's pending
+/// answer. Neither waits: both run where a wait is being given up.
+struct StdioHostToolCallChannel {
+    stdout_tx: mpsc::Sender<GatewayStdoutLine>,
+    state: Arc<Mutex<StdioCallbackState>>,
+    callback_id: String,
+}
+
+impl crate::host_tool_call::HostToolCallChannel for StdioHostToolCallChannel {
+    fn tell_cut(
+        &self,
+        scope_id: &str,
+        tool: &str,
+        cut: crate::host_tool_call::HostToolCallCut,
+    ) -> bool {
+        let notification =
+            crate::host_tool_call::cut_notification(&self.callback_id, scope_id, tool, cut);
+        let Ok(line) = serde_json::to_string(&notification) else {
+            return false;
+        };
+        match self.stdout_tx.try_send(GatewayStdoutLine::plain(line)) {
+            Ok(()) => true,
+            // The host's channel is full: the line follows as soon as it
+            // has room, without holding the caller that gives up its wait.
+            Err(mpsc::error::TrySendError::Full(line)) => {
+                let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                    return false;
+                };
+                let stdout_tx = self.stdout_tx.clone();
+                runtime.spawn(async move {
+                    let _ =
+                        tokio::time::timeout(HOST_TOOL_CALL_CUT_NOTICE_BOUND, stdout_tx.send(line))
+                            .await;
+                });
+                true
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+
+    fn give_up(&self) {
+        if let Ok(mut state) = self.state.try_lock() {
+            state.pending.remove(&self.callback_id);
+            return;
+        }
+        // The callback state is in use: the slot is removed right after.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let state = Arc::clone(&self.state);
+            let callback_id = self.callback_id.clone();
+            runtime.spawn(async move {
+                state.lock().await.pending.remove(&callback_id);
+            });
+        }
+    }
+}
+
+#[async_trait]
+impl crate::host_tool_call::HostToolCalls for StdioCallbackBridge {
+    /// One `callback/call_tool` over stdio. The request names what the call
+    /// has left (`time_limit_ms`). The wait for the answer ends at the
+    /// gateway's host tool call limit; a wait that ends at a time bound is
+    /// logged and told to the host with `callback/call_tool/cut`
+    /// ([`crate::host_tool_call`]).
+    async fn call_host_tool(
+        &self,
+        scope_id: &str,
+        tool: &str,
+        mut params: Value,
+        bounds: crate::host_tool_call::HostToolCallBounds,
+    ) -> Result<Value, crate::host_tool_call::HostToolCallFailure> {
+        use crate::host_tool_call::{HostToolCallFailure, HostToolCallWatch};
+
+        let id = self
+            .counter
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id_str = format!("cb-{id}");
+        let (tx, mut rx) = oneshot::channel();
+        {
+            let mut state = self.state.lock().await;
+            if state.closed {
+                return Err(HostToolCallFailure::Bridge(
+                    "callback transport closed".to_string(),
+                ));
+            }
+            state.pending.insert(id_str.clone(), tx);
+        }
+        // From here the bridge keeps a slot for the call's answer. The watch
+        // gives it up whenever the wait ends without the host's answer, and
+        // reports the wait's end when a time bound of the call ended it.
+        let watch = HostToolCallWatch::new(
+            StdioHostToolCallChannel {
+                stdout_tx: self.stdout_tx.clone(),
+                state: Arc::clone(&self.state),
+                callback_id: id_str.clone(),
+            },
+            scope_id,
+            tool,
+            bounds,
+        );
+        params["time_limit_ms"] = json!(bounds.time_left_ms());
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": id_str,
+            "method": "callback/call_tool",
+            "params": params,
+        });
+        let line = serde_json::to_string(&request)
+            .map_err(|error| HostToolCallFailure::Bridge(error.to_string()))?;
+        // The request's admission to the host's channel keeps the bridge's
+        // wire deadline; the wait as a whole ends at the gateway's limit.
+        let wire_deadline = tokio::time::Instant::now() + PROVIDER_CALLBACK_TIMEOUT;
+        let answer = tokio::time::timeout(bounds.own_wait(), async {
+            self.send_callback(GatewayStdoutLine::plain(line), &mut rx, wire_deadline)
+                .await
+                .map_err(HostToolCallFailure::Bridge)?;
+            (&mut rx).await.map_err(|_| {
+                HostToolCallFailure::Bridge("callback response channel dropped".to_string())
+            })
+        })
+        .await;
+        match answer {
+            Ok(Ok(value)) => {
+                // The answer's router took the slot.
+                watch.settled();
+                match value.get("error") {
+                    Some(error) => Err(HostToolCallFailure::HostAnswered(
+                        error
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown")
+                            .to_string(),
+                    )),
+                    None => Ok(value.get("result").cloned().unwrap_or(Value::Null)),
+                }
+            }
+            // No bound has passed, so the watch reports nothing as it is
+            // dropped, and gives the slot up.
+            Ok(Err(failure)) => Err(failure),
+            Err(_) => Err(HostToolCallFailure::Cut(watch.cut_at_own_limit())),
+        }
     }
 }
 
@@ -15992,19 +16150,26 @@ impl CallbackToolDispatcher {
     }
 
     /// Send one `callback/call_tool` request for `call`, naming `requester`
-    /// when the run it serves has one, and turn the SDK host's answer into
-    /// the call's result.
+    /// when the run it serves has one, wait for the SDK host's answer within
+    /// the call's time `bounds`, and turn the answer into the call's result.
     async fn call_tool(
         &self,
         call: ToolCallView<'_>,
         requester: Option<&meerkat_core::TurnRequester>,
+        bounds: crate::host_tool_call::HostToolCallBounds,
     ) -> Result<ToolDispatchOutcome, ToolError> {
+        use crate::host_tool_call::HostToolCalls as _;
+
         let params = crate::identity_first::gateway_bridges::callback_call_tool_params(
             &self.scope_id,
             call,
             requester,
         )?;
-        match self.bridge.call("callback/call_tool", params).await {
+        match self
+            .bridge
+            .call_host_tool(&self.scope_id, call.name, params, bounds)
+            .await
+        {
             Ok(result) => Ok(ToolResult {
                 host_metadata: Default::default(),
                 tool_use_id: call.id.to_string(),
@@ -16015,16 +16180,7 @@ impl CallbackToolDispatcher {
                 settlement_failures: Vec::new(),
             }
             .into()),
-            Err(err) => Ok(ToolResult {
-                host_metadata: Default::default(),
-                tool_use_id: call.id.to_string(),
-                content: vec![ContentBlock::Text {
-                    text: format!("Tool execution failed: {err}"),
-                }],
-                is_error: true,
-                settlement_failures: Vec::new(),
-            }
-            .into()),
+            Err(failure) => Ok(crate::host_tool_call::failure_outcome(call, failure)),
         }
     }
 
@@ -16603,11 +16759,10 @@ impl AgentToolDispatcher for CallbackToolDispatcher {
             .ok_or_else(|| meerkat_core::ToolExecutionResolutionError::NotFound {
                 tool_name: call.name.to_string(),
             })?;
+        // The gateway's host tool call limit, as its contribution to the
+        // call's deadline chain ([`crate::host_tool_call`]).
         let resolution_context =
-            resolution_context.with_deadline(ToolDeadlineContributor::finite(
-                ToolDeadlineOwner::ToolInternal,
-                Duration::from_mins(2),
-            ))?;
+            resolution_context.with_deadline(crate::host_tool_call::deadline_contributor())?;
         entry
             .execution
             .resolve_default(resolution_context.deadlines().clone())
@@ -16615,7 +16770,12 @@ impl AgentToolDispatcher for CallbackToolDispatcher {
     }
 
     async fn dispatch(&self, call: ToolCallView<'_>) -> Result<ToolDispatchOutcome, ToolError> {
-        self.call_tool(call, None).await
+        self.call_tool(
+            call,
+            None,
+            crate::host_tool_call::HostToolCallBounds::of_limit(None),
+        )
+        .await
     }
 
     /// A `callback/call_tool` request that names the original requester of
@@ -16625,7 +16785,12 @@ impl AgentToolDispatcher for CallbackToolDispatcher {
         call: ToolCallView<'_>,
         context: &meerkat_core::ToolDispatchContext,
     ) -> Result<ToolDispatchOutcome, ToolError> {
-        self.call_tool(call, context.requester()).await
+        self.call_tool(
+            call,
+            context.requester(),
+            crate::host_tool_call::HostToolCallBounds::of_limit(Some(context)),
+        )
+        .await
     }
 
     async fn dispatch_resolved_with_context(
@@ -16635,7 +16800,15 @@ impl AgentToolDispatcher for CallbackToolDispatcher {
         plan: &meerkat_core::ResolvedToolExecutionPlan,
     ) -> Result<ToolDispatchOutcome, ToolError> {
         match plan.mode() {
-            ToolExecutionMode::Fast => self.dispatch_with_context(call, context).await,
+            // The call's time bounds are those of its resolved plan.
+            ToolExecutionMode::Fast => {
+                self.call_tool(
+                    call,
+                    context.requester(),
+                    crate::host_tool_call::HostToolCallBounds::of_plan(context, plan),
+                )
+                .await
+            }
             ToolExecutionMode::Detached => self.submit_detached(call, context, plan).await,
             ToolExecutionMode::Streaming => Err(ToolError::unavailable(
                 call.name,
@@ -22871,6 +23044,9 @@ external_addressable = true
         {
             Some(Arc::new(
                 GatewayAgentCustomizer::new(bridge.clone())
+                    // The stdio bridge's own way to call a host tool: a
+                    // call it cuts is told to the host.
+                    .with_host_tool_calls(Arc::new(bridge.clone()))
                     .with_runtime_services(irt.runtime_services())
                     .with_installed_artifacts(gateway_options.installed_artifacts.clone()),
             ))

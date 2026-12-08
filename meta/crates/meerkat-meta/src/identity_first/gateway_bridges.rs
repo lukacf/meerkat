@@ -590,6 +590,10 @@ fn callback_mob_id(services: &AgentRuntimeServices) -> Result<Option<String>, St
 /// that does not know the member ignores it.
 pub struct GatewayAgentCustomizer {
     bridge: Arc<dyn CallbackBridge>,
+    /// The bridge's own way to call a host tool, when it has one: it can
+    /// tell the host that a call was cut. `None`: the tools go over
+    /// [`CallbackBridge::call`], which carries requests only.
+    host_tool_calls: Option<Arc<dyn crate::host_tool_call::HostToolCalls>>,
     /// The host's installed artifacts, from its trusted bootstrap. `None`:
     /// the host selected none, and callback tools stay unassociated.
     installed_artifacts: Option<Arc<crate::tool_artifacts::InstalledArtifacts>>,
@@ -602,9 +606,22 @@ impl GatewayAgentCustomizer {
     pub fn new(bridge: impl CallbackBridge + 'static) -> Self {
         Self {
             bridge: Arc::new(bridge),
+            host_tool_calls: None,
             installed_artifacts: None,
             runtime_services: AgentRuntimeServices::empty(),
         }
+    }
+
+    /// Call the tools this customizer's builds register through
+    /// `host_tool_calls`, the bridge's own way to call a host tool: a call
+    /// that is cut is then told to the host.
+    #[must_use]
+    pub(crate) fn with_host_tool_calls(
+        mut self,
+        host_tool_calls: Arc<dyn crate::host_tool_call::HostToolCalls>,
+    ) -> Self {
+        self.host_tool_calls = Some(host_tool_calls);
+        self
     }
 
     /// Verify every callback tool's artifact reference against the host's
@@ -636,6 +653,7 @@ impl GatewayAgentCustomizer {
     pub fn for_runtime_services(&self, runtime_services: AgentRuntimeServices) -> Self {
         Self {
             bridge: Arc::clone(&self.bridge),
+            host_tool_calls: self.host_tool_calls.clone(),
             installed_artifacts: self.installed_artifacts.clone(),
             runtime_services,
         }
@@ -719,6 +737,9 @@ pub(crate) fn callback_call_tool_params(
 
 struct GatewayCallbackToolDispatcher {
     bridge: Arc<dyn CallbackBridge>,
+    /// The bridge's own way to call a host tool, when it has one (see
+    /// [`GatewayAgentCustomizer::with_host_tool_calls`]).
+    host_tool_calls: Option<Arc<dyn crate::host_tool_call::HostToolCalls>>,
     scope_id: String,
     tool_defs: Arc<[Arc<ToolDef>]>,
 }
@@ -726,6 +747,7 @@ struct GatewayCallbackToolDispatcher {
 impl GatewayCallbackToolDispatcher {
     fn new(
         bridge: Arc<dyn CallbackBridge>,
+        host_tool_calls: Option<Arc<dyn crate::host_tool_call::HostToolCalls>>,
         scope_id: String,
         external_tools: Vec<super::types::ExternalToolDef>,
     ) -> Self {
@@ -760,21 +782,40 @@ impl GatewayCallbackToolDispatcher {
             .into();
         Self {
             bridge,
+            host_tool_calls,
             scope_id,
             tool_defs,
         }
     }
 
     /// Send one `callback/call_tool` request for `call`, naming `requester`
-    /// when the run it serves has one, and turn the SDK host's answer into
-    /// the call's result.
+    /// when the run it serves has one, wait for the SDK host's answer within
+    /// the call's time `bounds`, and turn the answer into the call's result.
     async fn call_tool(
         &self,
         call: ToolCallView<'_>,
         requester: Option<&meerkat_core::TurnRequester>,
+        bounds: crate::host_tool_call::HostToolCallBounds,
     ) -> Result<ToolDispatchOutcome, ToolError> {
         let params = callback_call_tool_params(&self.scope_id, call, requester)?;
-        match self.bridge.call("callback/call_tool", params).await {
+        let answer = match self.host_tool_calls.as_ref() {
+            Some(host_tool_calls) => {
+                host_tool_calls
+                    .call_host_tool(&self.scope_id, call.name, params, bounds)
+                    .await
+            }
+            None => {
+                crate::host_tool_call::call_over_request_only_bridge(
+                    self.bridge.as_ref(),
+                    &self.scope_id,
+                    call.name,
+                    params,
+                    bounds,
+                )
+                .await
+            }
+        };
+        match answer {
             Ok(result) => Ok(ToolResult {
                 host_metadata: Default::default(),
                 settlement_failures: Default::default(),
@@ -783,16 +824,7 @@ impl GatewayCallbackToolDispatcher {
                 is_error: false,
             }
             .into()),
-            Err(err) => Ok(ToolResult {
-                host_metadata: Default::default(),
-                settlement_failures: Default::default(),
-                tool_use_id: call.id.to_string(),
-                content: vec![ContentBlock::Text {
-                    text: format!("Tool execution failed: {err}"),
-                }],
-                is_error: true,
-            }
-            .into()),
+            Err(failure) => Ok(crate::host_tool_call::failure_outcome(call, failure)),
         }
     }
 }
@@ -820,8 +852,37 @@ impl AgentToolDispatcher for GatewayCallbackToolDispatcher {
             .into()
     }
 
+    /// The catalog's plan, with the gateway's host tool call limit added to
+    /// the call's deadline chain (see [`crate::host_tool_call`]).
+    fn resolve_execution_plan(
+        &self,
+        call: ToolCallView<'_>,
+        _dispatch_context: &meerkat_core::ToolDispatchContext,
+        resolution_context: &meerkat_core::ToolExecutionResolutionContext,
+    ) -> Result<meerkat_core::ResolvedToolExecutionPlan, meerkat_core::ToolExecutionResolutionError>
+    {
+        let catalog = self.tool_catalog();
+        let entry = catalog
+            .iter()
+            .find(|entry| entry.tool.name == call.name)
+            .ok_or_else(|| meerkat_core::ToolExecutionResolutionError::NotFound {
+                tool_name: call.name.to_string(),
+            })?;
+        let resolution_context =
+            resolution_context.with_deadline(crate::host_tool_call::deadline_contributor())?;
+        entry
+            .execution
+            .resolve_default(resolution_context.deadlines().clone())
+            .map_err(Into::into)
+    }
+
     async fn dispatch(&self, call: ToolCallView<'_>) -> Result<ToolDispatchOutcome, ToolError> {
-        self.call_tool(call, None).await
+        self.call_tool(
+            call,
+            None,
+            crate::host_tool_call::HostToolCallBounds::of_limit(None),
+        )
+        .await
     }
 
     /// A `callback/call_tool` request that names the original requester of
@@ -831,7 +892,37 @@ impl AgentToolDispatcher for GatewayCallbackToolDispatcher {
         call: ToolCallView<'_>,
         context: &meerkat_core::ToolDispatchContext,
     ) -> Result<ToolDispatchOutcome, ToolError> {
-        self.call_tool(call, context.requester()).await
+        self.call_tool(
+            call,
+            context.requester(),
+            crate::host_tool_call::HostToolCallBounds::of_limit(Some(context)),
+        )
+        .await
+    }
+
+    /// [`Self::dispatch_with_context`] under the call's resolved plan: the
+    /// call's time bounds are the plan's.
+    async fn dispatch_resolved_with_context(
+        &self,
+        call: ToolCallView<'_>,
+        context: &meerkat_core::ToolDispatchContext,
+        plan: &meerkat_core::ResolvedToolExecutionPlan,
+    ) -> Result<ToolDispatchOutcome, ToolError> {
+        match plan.mode() {
+            meerkat_core::ToolExecutionMode::Fast => {
+                self.call_tool(
+                    call,
+                    context.requester(),
+                    crate::host_tool_call::HostToolCallBounds::of_plan(context, plan),
+                )
+                .await
+            }
+            meerkat_core::ToolExecutionMode::Streaming
+            | meerkat_core::ToolExecutionMode::Detached => Err(ToolError::unavailable(
+                call.name,
+                meerkat_core::ToolUnavailableReason::ExecutionModeOwnerUnavailable,
+            )),
+        }
     }
 }
 
@@ -900,6 +991,7 @@ impl AgentCustomizer for GatewayAgentCustomizer {
             returned_draft.local_external_tools =
                 LocalExternalToolOverlay::new(Arc::new(GatewayCallbackToolDispatcher::new(
                     self.bridge.clone(),
+                    self.host_tool_calls.clone(),
                     scope_id,
                     returned_draft.external_tools.clone(),
                 )));
@@ -1829,6 +1921,7 @@ model = "gpt-5.5"
         let mock = Arc::new(MockBridge::new());
         let dispatcher = GatewayCallbackToolDispatcher::new(
             Arc::new(mock) as Arc<dyn CallbackBridge>,
+            None,
             "customize-agent:alpha-1".to_string(),
             draft_with_tool(Some(weather_artifact("sha256:aa"))).external_tools,
         );
@@ -1846,11 +1939,13 @@ model = "gpt-5.5"
         let mock: Arc<dyn CallbackBridge> = Arc::new(Arc::new(MockBridge::new()));
         let first = GatewayCallbackToolDispatcher::new(
             Arc::clone(&mock),
+            None,
             "customize-agent:alpha-1".to_string(),
             draft_with_tool(None).external_tools,
         );
         let second = GatewayCallbackToolDispatcher::new(
             mock,
+            None,
             "customize-agent:alpha-2".to_string(),
             draft_with_tool(None).external_tools,
         );
@@ -3098,6 +3193,7 @@ model = "gpt-5.5"
         let dispatcher: Arc<dyn AgentToolDispatcher> =
             Arc::new(GatewayCallbackToolDispatcher::new(
                 Arc::new(mock.clone()),
+                None,
                 "customize-agent:alpha-0".to_string(),
                 vec![ExternalToolDef {
                     name: "my_tool".to_string(),

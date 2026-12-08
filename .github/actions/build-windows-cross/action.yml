@@ -25,6 +25,22 @@ inputs:
       release tag runs included.
     required: false
     default: "false"
+  probe-jobs:
+    description: Probe only. Overrides the Cargo job count.
+    required: false
+    default: ""
+  probe-status-context:
+    description: Probe only. Commit status context the sampler posts each reading to.
+    required: false
+    default: ""
+  probe-exclusive:
+    description: Probe only. Crate names that compile under an exclusive lock.
+    required: false
+    default: ""
+  probe-shared:
+    description: Probe only. Crate names that compile under a shared lock.
+    required: false
+    default: ""
 
 outputs:
   dist-dir:
@@ -133,8 +149,26 @@ runs:
         # The workflow-ref checkout this action is loaded from.
         MEMORY_SAMPLER: ${{ github.action_path }}/../../../scripts/sample-build-memory
         MEMORY_SAMPLES: ${{ runner.temp }}/windows-cross-memory.tsv
+        PROBE_JOBS: ${{ inputs.probe-jobs }}
+        SAMPLE_STATUS_CONTEXT: ${{ inputs.probe-status-context }}
+        PROBE_TOKEN: ${{ github.token }}
+        HEAVY_EXCLUSIVE: ${{ inputs.probe-exclusive }}
+        HEAVY_SHARED: ${{ inputs.probe-shared }}
+        HEAVY_WRAPPER: ${{ github.action_path }}/../../../scripts/probe-windows-rustc-wrapper
       run: |
         set -euo pipefail
+        # PROBE ONLY: the job token goes to the sampler alone, not to the build.
+        probe_token="${PROBE_TOKEN}"
+        unset PROBE_TOKEN
+        if [[ -n "${HEAVY_EXCLUSIVE}${HEAVY_SHARED}" ]]; then
+          export HEAVY_RUSTC_LOCK="${RUNNER_TEMP}/windows-cross-heavy-rustc.lock"
+          : > "${HEAVY_RUSTC_LOCK}"
+          export RUSTC_WRAPPER="${HEAVY_WRAPPER}"
+          flock --no-fork --shared "${HEAVY_RUSTC_LOCK}" true
+          echo "PROBE: RUSTC_WRAPPER=${RUSTC_WRAPPER}; exclusive: ${HEAVY_EXCLUSIVE}; shared: ${HEAVY_SHARED}"
+        fi
+        echo "PROBE: cpu $(grep -m 1 'model name' /proc/cpuinfo | cut -d : -f 2- | sed -e 's/^ *//')"
+        grep -m 1 'model name' /proc/cpuinfo | cut -d : -f 2- | sed -e 's/^ *//' > "${RUNNER_TEMP}/windows-cross-cpu.txt" || true
         # One Cargo job per 7 GiB of the machine's memory, at most one per
         # CPU and at least one: two on the 4-vCPU, 16 GB hosted runner
         # (15.6 GiB reported), where Cargo's default is four. A machine with
@@ -156,6 +190,9 @@ runs:
         if (( jobs > cpus )); then
           jobs="${cpus}"
         fi
+        if [[ -n "${PROBE_JOBS}" ]]; then
+          jobs="${PROBE_JOBS}"
+        fi
         echo "Windows cross-build: --jobs ${jobs} (nproc ${cpus}, MemTotal ${mem_kib} kB)"
         build_group=/sys/fs/cgroup/windows-cross-build
         # A memory reading every 60 seconds in this step's log for as long as
@@ -163,7 +200,7 @@ runs:
         # the step summary when the step ends, also when the build failed.
         # The sampler starts before the build moves into its control group,
         # so it stays outside of it.
-        bash "${MEMORY_SAMPLER}" run "Windows cross-build" "${MEMORY_SAMPLES}" 60 "${build_group}" &
+        GH_TOKEN="${probe_token}" bash "${MEMORY_SAMPLER}" run "Windows cross-build" "${MEMORY_SAMPLES}" 60 "${build_group}" &
         sampler_pid=$!
         stop_memory_sampler() {
           kill "${sampler_pid}" 2>/dev/null || true
@@ -227,6 +264,7 @@ runs:
         # needs.
         # Package names (for cargo build -p); binary names differ via [[bin]].
         cargo xwin build --locked --release --target x86_64-pc-windows-msvc \
+          --timings \
           --jobs "${jobs}" \
           -p rkat -p meerkat-rpc -p meerkat-rest -p meerkat-mcp-server
 

@@ -1,10 +1,11 @@
 name: Validate Windows cross-build
 
-# Exercises the Windows release lane (Linux cross-compile with cargo-xwin, then
-# native verification on a Windows runner) against any ref without cutting a
-# tag. It publishes nothing and attests nothing. workflow_dispatch resolves
-# only once the file exists on the default branch, so ci/windows-cross-*
-# branches also trigger it on push.
+# PROBE BRANCH ONLY, never merged: the Windows cross-build of pull request
+# 3130 (control group, 16 GiB of swap, memory reading) behind a rustc wrapper
+# that keeps its largest crates from compiling side by side, each setting on
+# two hosted runners. Every reading is also posted as a commit status of
+# this probe commit, and Cargo's timing report and the CPU model are
+# uploaded. It publishes nothing and attests nothing.
 on:
   workflow_dispatch:
   push:
@@ -13,15 +14,60 @@ on:
 
 permissions:
   contents: read
+  statuses: write
 
 jobs:
   build_windows_cross:
-    name: Cross-compile Windows binaries on Linux
+    name: Probe ${{ matrix.name }}
     runs-on: ubuntu-24.04
-    # Same build as release.yml's build_binaries_windows_cross; see its measured durations.
     timeout-minutes: 240
-    outputs:
-      version: ${{ steps.version.outputs.version }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The catalog alone; the other five may run beside each other.
+          - name: 6 jobs, catalog alone, runner a
+            slug: catalog-6-a
+            jobs: "6"
+            exclusive: meerkat_machine_schema
+            shared: meerkat_runtime meerkat_mob meerkat_machine_kernels meerkat_core meerkat_contracts
+          - name: 6 jobs, catalog alone, runner b
+            slug: catalog-6-b
+            jobs: "6"
+            exclusive: meerkat_machine_schema
+            shared: meerkat_runtime meerkat_mob meerkat_machine_kernels meerkat_core meerkat_contracts
+          - name: 8 jobs, catalog alone, runner a
+            slug: catalog-8-a
+            jobs: "8"
+            exclusive: meerkat_machine_schema
+            shared: meerkat_runtime meerkat_mob meerkat_machine_kernels meerkat_core meerkat_contracts
+          - name: 8 jobs, catalog alone, runner b
+            slug: catalog-8-b
+            jobs: "8"
+            exclusive: meerkat_machine_schema
+            shared: meerkat_runtime meerkat_mob meerkat_machine_kernels meerkat_core meerkat_contracts
+          # The three large libraries each alone; the three middle ones may
+          # run beside each other, and beside none of the three.
+          - name: 6 jobs, three large alone, runner a
+            slug: three-6-a
+            jobs: "6"
+            exclusive: meerkat_machine_schema meerkat_runtime meerkat_mob
+            shared: meerkat_machine_kernels meerkat_core meerkat_contracts
+          - name: 6 jobs, three large alone, runner b
+            slug: three-6-b
+            jobs: "6"
+            exclusive: meerkat_machine_schema meerkat_runtime meerkat_mob
+            shared: meerkat_machine_kernels meerkat_core meerkat_contracts
+          - name: 8 jobs, three large alone, runner a
+            slug: three-8-a
+            jobs: "8"
+            exclusive: meerkat_machine_schema meerkat_runtime meerkat_mob
+            shared: meerkat_machine_kernels meerkat_core meerkat_contracts
+          - name: 8 jobs, three large alone, runner b
+            slug: three-8-b
+            jobs: "8"
+            exclusive: meerkat_machine_schema meerkat_runtime meerkat_mob
+            shared: meerkat_machine_kernels meerkat_core meerkat_contracts
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -37,77 +83,23 @@ jobs:
           [[ -n "${version}" ]] || { echo "workspace version not found" >&2; exit 1; }
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
 
-      - name: Build and package
+      - name: Build
         uses: ./.github/actions/build-windows-cross
         with:
           version: ${{ steps.version.outputs.version }}
-          # Release builds restore this cache: a dispatch on main would save
-          # it into the default branch's scope, which tag runs restore.
           save-sdk-cache: ${{ github.event_name != 'workflow_dispatch' }}
+          probe-jobs: ${{ matrix.jobs }}
+          probe-status-context: probe/${{ matrix.slug }}
+          probe-exclusive: ${{ matrix.exclusive }}
+          probe-shared: ${{ matrix.shared }}
 
-      - name: Upload artifacts
+      - name: Upload the timing reports and the memory samples
+        if: ${{ always() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: meerkat-x86_64-pc-windows-msvc-windows-latest
-          path: dist/*
-          if-no-files-found: error
-
-  verify_windows_binaries:
-    name: Verify Windows binaries on windows-2025-vs2026
-    needs: build_windows_cross
-    # A pinned runner image: windows-latest moves to a new image on GitHub's
-    # schedule. The windows-2025-vs2026 label is offered to public
-    # repositories only.
-    runs-on: windows-2025-vs2026
-    timeout-minutes: 20
-    steps:
-      # The registration check and the sources it compares a binary's answer
-      # with: this ref's tree, the one the binaries were built from. A full
-      # checkout, so no file the check reads can be missing from it.
-      - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-
-      - name: Download artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: meerkat-x86_64-pc-windows-msvc-windows-latest
-          path: dist
-
-      - name: Run each binary
-        shell: pwsh
-        env:
-          VERSION: ${{ needs.build_windows_cross.outputs.version }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $version = $env:VERSION
-          if (-not $version) { throw 'version output missing' }
-          New-Item -ItemType Directory -Force -Path extracted | Out-Null
-          Get-ChildItem dist -Filter *.zip | ForEach-Object {
-            Expand-Archive -Path $_.FullName -DestinationPath extracted -Force
-          }
-          foreach ($bin in @('rkat', 'rkat-rpc', 'rkat-rest', 'rkat-mcp')) {
-            $exe = Join-Path extracted "$bin.exe"
-            if (-not (Test-Path $exe)) { throw "missing $exe" }
-            $out = & $exe --version 2>&1 | Out-String
-            if ($LASTEXITCODE -ne 0) { throw "$bin --version exited $LASTEXITCODE`n$out" }
-            if ($out -notmatch [regex]::Escape($version)) { throw "$bin --version did not report $version`n$out" }
-            Write-Host "$bin --version: $($out.Trim())"
-          }
-          & (Join-Path extracted 'rkat.exe') --help | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "rkat --help exited $LASTEXITCODE" }
-          Write-Host "all four Windows binaries run on windows-2025-vs2026"
-
-      # Each binary's link-time registrations run: it reports the capabilities
-      # and lists the built-in skills this tree registers. The same step, on
-      # the same runner, as release.yml's verify_windows_binaries, which runs
-      # only in a release run or a prebuild.
-      - name: Require the registrations of each binary
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          foreach ($bin in @('rkat', 'rkat-rpc', 'rkat-rest', 'rkat-mcp')) {
-            & python scripts/check-release-binary-registrations --source-root . (Join-Path extracted "$bin.exe")
-            if ($LASTEXITCODE -ne 0) { throw "$bin.exe: the registration check exited $LASTEXITCODE" }
-          }
+          name: probe-${{ matrix.slug }}
+          path: |
+            target/cargo-timings/
+            ${{ runner.temp }}/windows-cross-memory.tsv
+            ${{ runner.temp }}/windows-cross-cpu.txt
+          if-no-files-found: warn

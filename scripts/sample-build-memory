@@ -162,6 +162,17 @@ run_sampler() {
     fi
     line+=" largest: ${largest}"
     echo "${line}"
+    # PROBE ONLY: the same reading, shortened to 140 characters, as a commit
+    # status, so that the samples before a lost runner stay readable.
+    if [[ -n "${SAMPLE_STATUS_CONTEXT:-}" ]]; then
+      local short="${clock} av$(kib_as_gib "${available}") sw$(kib_as_gib "${swap_used}")/$(kib_as_gib "${swap_total}") st${full}%"
+      if [[ -n "${group_anon}" ]]; then
+        short+=" b$(kib_as_gib "${group_anon}")+$(kib_as_gib "${group_swap}") bst${group_full}% k${group_kills}"
+      fi
+      short+=" | $(printf '%s' "${largest}" | sed -e 's/rustc //g' -e 's/meerkat_//g' -e 's/ GiB//g' -e 's/ and \([0-9.]*\) in swap/+\1/g' -e 's/ for />/g')"
+      timeout 20 gh api "repos/${GITHUB_REPOSITORY}/statuses/${GITHUB_SHA}" \
+        -f state=success -f context="${SAMPLE_STATUS_CONTEXT}" -f description="${short:0:140}" >/dev/null 2>&1 &
+    fi
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
       "${now}" "${clock}" "${total}" "${available}" "${swap_total}" "${swap_used}" \
       "${some}" "${full}" "${oom}" "${disk}" "${largest}" \

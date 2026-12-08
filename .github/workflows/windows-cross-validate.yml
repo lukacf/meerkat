@@ -1,10 +1,11 @@
 name: Validate Windows cross-build
 
 # PROBE BRANCH ONLY, never merged: no build at all. Four processes hold and
-# keep rewriting memory on a hosted runner, more than the runner has, with
-# and without the memory control group of the Windows cross-build, to see
-# which of the two ends the job as a lost runner. Readings are posted every
-# 30 seconds as commit statuses of this probe commit.
+# keep rewriting memory on a hosted runner, more than the runner has, in a
+# control group with a hard limit only (memory.max, the machine's memory less
+# 2 GiB), to see whether the runner keeps answering and whether a need
+# beyond memory and swap ends with a killed process and a log. Readings are
+# posted every 30 seconds as commit statuses of this probe commit.
 on:
   workflow_dispatch:
   push:
@@ -24,22 +25,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: four processes of 5.5 GiB, no limit
-            slug: thrash-open
+          - name: four processes of 5.5 GiB, hard limit only
+            slug: thrash-max
             gib: "5.5"
-            confine: "false"
-          - name: four processes of 5.5 GiB, in a control group
-            slug: thrash-group
-            gib: "5.5"
-            confine: "true"
-          - name: four processes of 8 GiB, no limit
-            slug: exhaust-open
+          - name: four processes of 8 GiB, hard limit only
+            slug: exhaust-max
             gib: "8"
-            confine: "false"
-          - name: four processes of 8 GiB, in a control group
-            slug: exhaust-group
+          - name: four processes of 8 GiB, hard limit only, second runner
+            slug: exhaust-max-2
             gib: "8"
-            confine: "true"
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -56,17 +50,11 @@ jobs:
             sudo swapon /xwin-swapfile
           fi
           free -g
-          for name in Runner.Listener Runner.Worker; do
-            for pid in $(pgrep -x "${name}" || true); do
-              echo "${name} ${pid}: oom_score_adj $(cat "/proc/${pid}/oom_score_adj"), cgroup $(cat "/proc/${pid}/cgroup")"
-            done
-          done
 
       - name: Hold memory for ten minutes
         shell: bash
         env:
           GIB: ${{ matrix.gib }}
-          CONFINE: ${{ matrix.confine }}
           SAMPLE_STATUS_CONTEXT: probe/${{ matrix.slug }}
           PROBE_TOKEN: ${{ github.token }}
         run: |
@@ -77,15 +65,11 @@ jobs:
           build_group=/sys/fs/cgroup/windows-cross-build
           GH_TOKEN="${probe_token}" bash scripts/sample-build-memory run "Memory probe" "${RUNNER_TEMP}/probe-memory.tsv" 30 "${build_group}" &
           sampler_pid=$!
-          if [[ "${CONFINE}" == "true" ]]; then
-            high=$(( (mem_kib - 3 * 1024 * 1024) * 1024 ))
-            max=$(( (mem_kib - 2 * 1024 * 1024) * 1024 ))
-            sudo mkdir "${build_group}"
-            echo "${high}" | sudo tee "${build_group}/memory.high" >/dev/null
-            echo "${max}" | sudo tee "${build_group}/memory.max" >/dev/null
-            echo "$$" | sudo tee "${build_group}/cgroup.procs" >/dev/null
-            echo "in ${build_group}: memory.high ${high}, memory.max ${max}"
-          fi
+          max=$(( (mem_kib - 2 * 1024 * 1024) * 1024 ))
+          sudo mkdir "${build_group}"
+          echo "${max}" | sudo tee "${build_group}/memory.max" >/dev/null
+          echo "$$" | sudo tee "${build_group}/cgroup.procs" >/dev/null
+          echo "in ${build_group}: memory.max ${max}"
           cat /proc/self/cgroup
           pids=()
           for number in 1 2 3 4; do
@@ -94,13 +78,11 @@ jobs:
           done
           for pid in "${pids[@]}"; do
             wait "${pid}"
-            echo "process ${pid} ended with status $?"
+            echo "process ${pid} ended with status $? at $(date -u +%H:%M:%SZ)"
           done
           kill "${sampler_pid}" 2>/dev/null || true
           wait "${sampler_pid}" 2>/dev/null || true
           grep -E '^(oom_kill|pswpin|pswpout) ' /proc/vmstat || true
-          if [[ -r "${build_group}/memory.events" ]]; then
-            echo "control group events: $(tr '\n' ' ' <"${build_group}/memory.events")"
-          fi
+          echo "control group events: $(tr '\n' ' ' <"${build_group}/memory.events")"
           sudo dmesg | grep -i -E 'out of memory|oom-kill|killed process|oom_reaper' | tail -n 20 || true
           bash scripts/sample-build-memory summary "Memory probe" "${RUNNER_TEMP}/probe-memory.tsv" | tee -a "${GITHUB_STEP_SUMMARY}" || true

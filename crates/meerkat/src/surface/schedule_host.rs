@@ -12158,6 +12158,124 @@ mod tests {
         }
     }
 
+    /// A session host that keeps the realm of each create spec it is asked
+    /// to build a session from.
+    struct RealmKeepingHost {
+        asked: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    }
+
+    #[async_trait]
+    impl SurfaceScheduleSessionHost for RealmKeepingHost {
+        async fn probe_session_target(
+            &self,
+            _binding: &SessionTargetBinding,
+        ) -> Result<TargetProbeOutcome, ScheduleDomainError> {
+            Ok(TargetProbeOutcome::Ready)
+        }
+
+        async fn materialize_session(
+            &self,
+            occurrence: &Occurrence,
+            create: &SessionMaterializationSpec,
+        ) -> Result<SessionId, ScheduleDomainError> {
+            self.asked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(create.realm_id.clone());
+            Ok(occurrence.materialized_session_id())
+        }
+
+        async fn deliver_prompt(
+            &self,
+            _session_id: &SessionId,
+            occurrence: &Occurrence,
+            identity: &ScheduleDeliveryIdentity,
+            _dispatch: ScheduledPromptDispatch,
+        ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+            Ok(immediate_completed_dispatch(
+                occurrence,
+                Some(identity.correlation_id.clone()),
+            ))
+        }
+
+        async fn deliver_event(
+            &self,
+            _session_id: &SessionId,
+            occurrence: &Occurrence,
+            identity: &ScheduleDeliveryIdentity,
+            _dispatch: ScheduledEventDispatch,
+        ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+            Ok(immediate_completed_dispatch(
+                occurrence,
+                Some(identity.correlation_id.clone()),
+            ))
+        }
+    }
+
+    /// A SPEC THAT NAMES NO REALM IS BUILT IN THE SCHEDULE'S OWN. The
+    /// session host is asked to build with the schedule's own realm named,
+    /// so no host's own default decides where a schedule's session stands.
+    /// A spec that names that realm is handed on as it is, and where the
+    /// service states no realm a spec that names none is handed on naming
+    /// none.
+    #[tokio::test]
+    async fn a_spec_that_names_no_realm_is_handed_on_naming_the_schedules_own() {
+        let realm = |slug: &str| meerkat_core::RealmId::parse(slug).expect("realm id");
+        for (case, stated, named, handed) in [
+            (
+                "none named, a realm stated",
+                Some("home"),
+                None,
+                Some("home"),
+            ),
+            (
+                "the schedule's own realm named",
+                Some("home"),
+                Some("home"),
+                Some("home"),
+            ),
+            ("none named, none stated", None, None, None),
+        ] {
+            let store =
+                Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+            let service = ScheduleService::new(store);
+            service.stand_in_realm(stated.map(realm));
+            let planned = planned_commissioned_occurrence(&service).await;
+            let occurrence = with_stored_create_spec(planned, |spec| {
+                spec.realm_id = named.map(str::to_string);
+            });
+            let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let session_host: Arc<dyn SurfaceScheduleSessionHost> = Arc::new(RealmKeepingHost {
+                asked: Arc::clone(&asked),
+            });
+            let mob_host: Arc<dyn SurfaceScheduleMobHost> = Arc::new(NoopScheduleMobHost::new(
+                "mob targets unsupported in this test",
+            ));
+            let adapter = SharedScheduleTargetAdapter::new(service, session_host, mob_host);
+            let identity = ScheduleDeliveryIdentity::for_occurrence(&occurrence);
+
+            let dispatch = adapter
+                .deliver_occurrence(&occurrence, &identity)
+                .await
+                .expect("delivery dispatch");
+            let terminal = dispatch.completion.await.expect("delivery completion");
+
+            assert_eq!(
+                terminal.phase,
+                OccurrencePhase::Completed,
+                "{case}: {:?}",
+                terminal.detail
+            );
+            assert_eq!(
+                *asked
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                vec![handed.map(str::to_string)],
+                "{case}: the realm the session host is asked to build in"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn governed_host_fires_a_schedule_its_own_agent_commissioned() {
         let store =

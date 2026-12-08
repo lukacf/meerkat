@@ -1423,8 +1423,12 @@ class CandidateProtocolTests(unittest.TestCase):
                         "the CI run's attestation was read")
         self.assertIn(("show", f"{PARENT_SHA}:scripts/ci-product-evidence.mjs"), self.git_calls)
         os.environ.update(RELEASE_MODE="existing", ARTIFACT_SELECTION="")
-        stdout, _ = self.command("verify-published")
+        stdout, said = self.command("verify-published")
         self.assertIn("trailing tier not added yet", stdout)
+        # Why a run that concluded cancelled is taken, as the gate says it:
+        # the rows its attestation records as cancelled.
+        self.assertIn("which concluded cancelled because a row reached its time limit (cancelled in its "
+                      "attestation: Main unit tests (connect[console])), counts for Meta", said)
 
     def test_a_cancelled_ci_run_with_a_capped_row_meta_depends_on_refuses_the_candidate(self):
         for case, failed, reason in (

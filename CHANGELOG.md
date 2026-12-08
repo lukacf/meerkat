@@ -95,7 +95,48 @@ them.
   `HostStore::renew_fence` names the renews a store refuses in the same
   words.
 
+### Changed
+
+- **The self-tests that run on every CI event fit a pull request's budget
+  again.** The two jobs that run the planner's self-tests on every event
+  (`make ci-lanes-selftest`, `make path-classifier-selftest`) had grown to
+  15 to 23 minutes each on a hosted runner, past the gate's 18 minutes of
+  lane execution, so the `CI gate` failed pull requests whose every job had
+  passed. Nothing they check was dropped. Each Make target runs its
+  independent groups of scripts at once; the lane classifier's contracts
+  are shared out over worker processes (`scripts/ci-selftest-sections.mjs`,
+  each block run by exactly one worker); the planner counts a package's Rust
+  lines in bytes and keeps the count between plans, under the listing of the
+  directory's `.rs` files; the reader guard scans the sources in about half
+  the time and memory, and its contract test runs two scans at a time; and
+  the gate rows that run the TLC lane over a stand-in tlc start their
+  independent runs at once, in two groups
+  (`scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows`) that the path
+  classifier target runs side by side. CI only.
+- The work order guidance (the built-in `work-orders` skill, now version 5)
+  and the description of `workgraph_order_pending` say when an agent reads
+  the offers made to it: once when its turn begins and when a party tells it
+  of an order, never in a loop and not between tool calls. The guidance said
+  "when you start work" with no bound, which a model could read as every
+  round. A session that holds the earlier text is given the new one once, as
+  a skill-context block at its next fresh run start, and keeps the earlier
+  text beside it; a session on a governed runtime, or one built without a
+  skill engine, is not given it and keeps the earlier text. The tools answer
+  as before.
+
 ### Fixed
+
+- WebRTC and WebSocket token-admission guards now require a known token before
+  selecting the consumed-token arm. This removes twenty guard overlaps while
+  preserving the released 0.9.21 error priority, including for recovered states
+  with a consumed token but no token-map entry. No new recovery invariant, input
+  or effect is introduced; unknown tokens keep their binding/not-found errors.
+
+- Image-admission guards no longer overlap when a scoped image operation is
+  already active and a new request also lacks approval or has been denied.
+  The 0.9.21 dispatch priority is preserved: scoped conflict precedes both
+  approval refusals, so no caller is answered differently. The fix removes
+  six overlapping transition pairs across Idle, Attached and Running.
 
 - Image terminal classification guards now select exactly one outcome when
   provider HTTP status and error code imply different failures. Existing
@@ -141,6 +182,18 @@ them.
   completion policy decides a close as `completed` only. WorkGraph's
   behaviour is unchanged: an agent that loads the skill is told one more
   sentence.
+
+- A work order list that names a party (`workgraph_order_pending`,
+  `workgraph_order_list`, and the same reads of the order service) no longer
+  reads the orders of other parties in a SQLite WorkGraph store. The party is
+  now part of the store's query, as a first cut on the stored record, and the
+  comparison of the decoded parties still decides which orders are listed.
+  Before, every order of the realm and namespace in the asked states was
+  decoded and then compared: an order of another party that this build could
+  not decode failed every party's list, and a party that was offered nothing
+  paid for a decode of every undecided offer of the realm. A party whose own
+  order cannot be decoded is still told so, and so is a read that names no
+  party. Nothing stored changes.
 
 ### Security
 

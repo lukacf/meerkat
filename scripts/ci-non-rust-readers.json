@@ -2821,6 +2821,8 @@
         "sources": [
           "crates/xtask/src/machines/live_context_deferral.rs",
           "crates/xtask/src/machines/image_terminal.rs",
+          "crates/xtask/src/machines/run_start_release.rs",
+          "crates/xtask/src/machines/routing_handoff.rs",
           "crates/xtask/src/machines/recovery_cancellation.rs"
         ]
       }
@@ -2858,6 +2860,8 @@
         "sources": [
           "crates/xtask/src/machines/live_context_deferral.rs",
           "crates/xtask/src/machines/image_terminal.rs",
+          "crates/xtask/src/machines/run_start_release.rs",
+          "crates/xtask/src/machines/routing_handoff.rs",
           "crates/xtask/src/machines/recovery_cancellation.rs"
         ]
       }
@@ -2882,6 +2886,8 @@
         "sources": [
           "crates/xtask/src/machines/live_context_deferral.rs",
           "crates/xtask/src/machines/image_terminal.rs",
+          "crates/xtask/src/machines/run_start_release.rs",
+          "crates/xtask/src/machines/routing_handoff.rs",
           "crates/xtask/src/machines/recovery_cancellation.rs"
         ]
       }
@@ -2915,6 +2921,8 @@
         "sources": [
           "crates/xtask/src/machines/live_context_deferral.rs",
           "crates/xtask/src/machines/image_terminal.rs",
+          "crates/xtask/src/machines/run_start_release.rs",
+          "crates/xtask/src/machines/routing_handoff.rs",
           "crates/xtask/src/machines/recovery_cancellation.rs",
           "crates/xtask/src/machines_tests.rs"
         ],

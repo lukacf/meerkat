@@ -672,9 +672,21 @@ async fn a_member_asks_a_person_and_reads_the_answer_on_its_next_turn() {
     assert_eq!(decided["result"]["kind"], json!("question_set"));
     assert_eq!(decided["result"]["outcome"], json!("answered"));
     assert!(told.contains(&pending_id), "{told}");
+    // The turn that reads the answer holds one result for the set.
+    let messages: Vec<meerkat_core::Message> = serde_json::from_str(&told).unwrap();
+    let told_of_the_set = messages
+        .iter()
+        .filter(|message| {
+            matches!(
+                message,
+                meerkat_core::Message::User(input)
+                    if input.text_content().contains("ask_user_result\n")
+                        && input.text_content().contains(&pending_id)
+            )
+        })
+        .count();
     assert_eq!(
-        told.matches("ask_user_result\\n").count(),
-        1,
+        told_of_the_set, 1,
         "the member is told of the set once: {told}"
     );
     assert!(

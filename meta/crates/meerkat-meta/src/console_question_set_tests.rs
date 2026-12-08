@@ -2357,19 +2357,20 @@ async fn a_candidate_launch_refuses_a_decide_before_any_field() {
     let state_dir = tempfile::tempdir().expect("state directory");
     // The launch that speaks for the composition holds the set.
     let speaking = QuestionConsole::start(
-        "questions-candidate",
+        "questions-candidate-1",
         Setup::enforced(),
-        decisions_in(state_dir.path(), "questions-candidate", true),
+        decisions_in(state_dir.path(), "questions-candidate-1", true),
     )
     .await;
     let pending_id = speaking.asked(ASKER, "call-1").await;
     let digest = speaking.digest(&pending_id);
     speaking.stop().await;
-    // A candidate launch over the same state directory.
+    // A candidate launch over the same state directory (under a name of
+    // its own: one process holds a mob's name once).
     let candidate = QuestionConsole::start_as(
-        "questions-candidate",
+        "questions-candidate-2",
         Setup::enforced(),
-        decisions_in(state_dir.path(), "questions-candidate", false),
+        decisions_in(state_dir.path(), "questions-candidate-2", false),
         CompositionAuthority::NonAuthoritative,
     )
     .await;

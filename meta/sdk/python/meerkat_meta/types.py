@@ -1595,6 +1595,240 @@ class AgentMemoryPurgeResult:
         )
 
 
+def _optional_number(data: dict[str, Any], field: str, context: str) -> int | float | None:
+    value = data.get(field)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{context}.{field} must be a number or null")
+    return value
+
+
+def _require_count(data: dict[str, Any], field: str, context: str) -> int:
+    value = data.get(field)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{context}.{field} must be a count")
+    return value
+
+
+def _require_string(data: dict[str, Any], field: str, context: str) -> str:
+    value = data.get(field)
+    if not isinstance(value, str):
+        raise ValueError(f"{context}.{field} must be a string")
+    return value
+
+
+@dataclass(frozen=True)
+class AgentMemoryVerdict:
+    """One open usage-audit verdict on a memory record's current version.
+
+    ``rationale`` is text the memory steward's model wrote over session
+    transcripts, which can hold untrusted content: treat it as untrusted
+    wherever it is shown to an agent.
+    """
+    run_id: str
+    verdict: str
+    rationale: str
+    created_at_ms: int | float
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AgentMemoryVerdict:
+        if not isinstance(data, dict):
+            raise ValueError("agent_memory_verdict must be an object")
+        return cls(
+            run_id=_require_non_empty_string(data, "run_id", "agent_memory_verdict"),
+            verdict=_require_non_empty_string(data, "verdict", "agent_memory_verdict"),
+            rationale=_require_string(data, "rationale", "agent_memory_verdict"),
+            created_at_ms=_require_number(
+                data, "created_at_ms", "agent_memory_verdict"
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class AgentMemoryRecordUsage:
+    """How the current version of a memory record was used.
+
+    ``injected_count`` counts every injection and ``turn_injections`` the
+    ones into a turn; ``explicit_recall_count`` counts recalls an agent
+    made on purpose and ``judged_useful_count`` the usage audits that
+    judged the record load-bearing.
+    """
+    injected_count: int
+    turn_injections: int
+    explicit_recall_count: int
+    judged_useful_count: int
+    last_injected_at_ms: int | float | None = None
+    last_recalled_at_ms: int | float | None = None
+    last_useful_at_ms: int | float | None = None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AgentMemoryRecordUsage:
+        if not isinstance(data, dict):
+            raise ValueError("agent_memory_record_usage must be an object")
+        context = "agent_memory_record_usage"
+        return cls(
+            injected_count=_require_count(data, "injected_count", context),
+            turn_injections=_require_count(data, "turn_injections", context),
+            explicit_recall_count=_require_count(
+                data, "explicit_recall_count", context
+            ),
+            judged_useful_count=_require_count(data, "judged_useful_count", context),
+            last_injected_at_ms=_optional_number(data, "last_injected_at_ms", context),
+            last_recalled_at_ms=_optional_number(data, "last_recalled_at_ms", context),
+            last_useful_at_ms=_optional_number(data, "last_useful_at_ms", context),
+        )
+
+
+@dataclass(frozen=True)
+class AgentMemoryRecordUnderVerdict:
+    """A memory record that an open usage-audit verdict stands against.
+
+    ``record_id`` names the record and stays the same across its updates;
+    ``memory_id`` names its current version, which the verdicts judge and
+    whose usage ``usage`` counts. ``created_at_ms`` is when the record was
+    first written.
+    """
+    record_id: str
+    memory_id: str
+    kind: str
+    title: str
+    description: str
+    body: str
+    tags: tuple[str, ...]
+    trust: str
+    created_at_ms: int | float
+    updated_at_ms: int | float
+    usage: AgentMemoryRecordUsage
+    verdicts: tuple[AgentMemoryVerdict, ...]
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AgentMemoryRecordUnderVerdict:
+        if not isinstance(data, dict):
+            raise ValueError("agent_memory_record_under_verdict must be an object")
+        context = "agent_memory_record_under_verdict"
+        tags = data.get("tags")
+        if not isinstance(tags, list) or any(not isinstance(tag, str) for tag in tags):
+            raise ValueError(f"{context}.tags must be an array of strings")
+        verdicts = data.get("verdicts")
+        if not isinstance(verdicts, list):
+            raise ValueError(f"{context}.verdicts must be an array")
+        return cls(
+            record_id=_require_non_empty_string(data, "record_id", context),
+            memory_id=_require_non_empty_string(data, "memory_id", context),
+            kind=_require_non_empty_string(data, "kind", context),
+            title=_require_string(data, "title", context),
+            description=_require_string(data, "description", context),
+            body=_require_string(data, "body", context),
+            tags=tuple(tags),
+            trust=_require_non_empty_string(data, "trust", context),
+            created_at_ms=_require_number(data, "created_at_ms", context),
+            updated_at_ms=_require_number(data, "updated_at_ms", context),
+            usage=AgentMemoryRecordUsage.from_dict(data.get("usage")),
+            verdicts=tuple(AgentMemoryVerdict.from_dict(row) for row in verdicts),
+        )
+
+
+@dataclass(frozen=True)
+class AgentMemoryVerdictsPage:
+    """One page of ``meta/agent_memory/verdicts``.
+
+    ``next_cursor`` is passed back as ``cursor`` to read the next page;
+    it is ``None`` when no record follows.
+    """
+    records: tuple[AgentMemoryRecordUnderVerdict, ...]
+    next_cursor: str | None = None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AgentMemoryVerdictsPage:
+        if not isinstance(data, dict):
+            raise ValueError("agent_memory_verdicts_page must be an object")
+        records = data.get("records")
+        if not isinstance(records, list):
+            raise ValueError("agent_memory_verdicts_page.records must be an array")
+        next_cursor = data.get("next_cursor")
+        if next_cursor is not None and not isinstance(next_cursor, str):
+            raise ValueError(
+                "agent_memory_verdicts_page.next_cursor must be a string or null"
+            )
+        return cls(
+            records=tuple(
+                AgentMemoryRecordUnderVerdict.from_dict(record) for record in records
+            ),
+            next_cursor=next_cursor,
+        )
+
+
+@dataclass(frozen=True)
+class AgentMemoryKeepNotApplied:
+    """Why a keep was not applied.
+
+    ``kind`` is ``"writes_held"`` when what the identity writes is held
+    for review, and ``reason`` then says why they are held. The kinds may
+    grow: a ``kind`` this SDK does not know is kept as it came, and the
+    keep it belongs to was not applied either.
+    """
+    kind: str
+    reason: str
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AgentMemoryKeepNotApplied:
+        if not isinstance(data, dict):
+            raise ValueError("agent_memory_keep_result.not_applied must be an object")
+        context = "agent_memory_keep_result.not_applied"
+        return cls(
+            kind=_require_non_empty_string(data, "kind", context),
+            reason=_require_string(data, "reason", context),
+        )
+
+
+@dataclass(frozen=True)
+class AgentMemoryKeepResult:
+    """Result of ``meta/agent_memory/keep``.
+
+    ``kept`` is true when the keep was applied. It is false when the id
+    names no record of the identity with a current version (an unknown
+    id, a record of another identity, or a forgotten record) and when the
+    keep was not applied, which ``not_applied`` then explains: a keep
+    recorded as the member's is not applied while what that identity
+    writes is held for review. ``settled`` counts the open verdicts the
+    keep settled; it is 0 for a record no open verdict stood against and
+    for a keep that was not applied. ``memory_id`` names the record's
+    current version.
+    """
+    record_id: str
+    kept: bool
+    settled: int
+    memory_id: str | None = None
+    not_applied: AgentMemoryKeepNotApplied | None = None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AgentMemoryKeepResult:
+        if not isinstance(data, dict):
+            raise ValueError("agent_memory_keep_result must be an object")
+        context = "agent_memory_keep_result"
+        kept = data.get("kept")
+        if not isinstance(kept, bool):
+            raise ValueError(f"{context}.kept must be a boolean")
+        memory_id = data.get("memory_id")
+        if memory_id is not None and not isinstance(memory_id, str):
+            raise ValueError(f"{context}.memory_id must be a string or null")
+        not_applied = data.get("not_applied")
+        if not_applied is not None:
+            if kept:
+                raise ValueError(
+                    f"{context}.not_applied must be absent when kept is true"
+                )
+            not_applied = AgentMemoryKeepNotApplied.from_dict(not_applied)
+        return cls(
+            record_id=_require_non_empty_string(data, "record_id", context),
+            kept=kept,
+            settled=_require_count(data, "settled", context),
+            memory_id=memory_id,
+            not_applied=not_applied,
+        )
+
+
 @dataclass(frozen=True)
 class AgentMemoryUpdateResult:
     """Result of meta/agent_memory/update: the superseding record's id."""

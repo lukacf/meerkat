@@ -721,7 +721,7 @@ trigger carry one `paths` filter with the two files. A pull request always start
 requires that check of a pull request any more, so it holds no merge); for one
 that changes neither file the planner plans no lane (`--candidate-only`), only
 the jobs that run on every event run (the change classification, the stagger
-wait, Format + governance, the two planner self-tests, the ratchets job,
+wait, Format + governance, the three planner self-tests, the ratchets job,
 whose checks are all conditional, and the gate), and local validation
 carries the change. A dispatch is not filtered.
 It is Cargo-only on
@@ -836,10 +836,16 @@ release's product does not depend on (`require_ci_green`):
   test file is left out in both the crate's `[package] exclude` and
   `ci/standalone-workspace-only.toml`, and a crate whose tests need features
   or a stack prints the exact `cargo test` command in its README).
-- `ci-lanes-selftest` (`make ci-lanes-selftest`) and
-  `path-classifier-selftest` (`make path-classifier-selftest`) (always): the
-  planner self-tests, each in a job of its own beside `fmt-governance`; like
-  it they wait for no plan, and the `CI gate` requires both.
+- `ci-lanes-selftest` (`make ci-lanes-selftest`), `path-classifier-selftest`
+  (`make path-classifier-selftest`) and `tlc-lane-selftest` (`make
+  tlc-lane-selftest`) (always): the planner self-tests, each in a job of its
+  own beside `fmt-governance`; like it they wait for no plan, and the `CI
+  gate` requires all three. `tlc-lane-selftest` runs
+  `scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows parts` (the rows
+  that run the TLC lane's parts over a stand-in tlc); `path-classifier-selftest`
+  runs it with `--lane-rows witness` (the rows that run the whole lane under a
+  caller's JVM options) and runs the path classifiers; the script's rows
+  outside the two groups run in both.
 - `ratchets`: generated-contract freshness when contract paths changed;
   `machine-check-drift`/`protocol-check-drift` when machine authority changed;
   `verify-machine-poster-coverage` when machine authority or a poster input
@@ -1110,14 +1116,17 @@ release's product does not depend on (`require_ci_green`):
   and `wasm-timers` to the push (`example_web_wasm` false, named in
   `deferred_to_push`): the cold wasm build of the runtime's closure alone
   took about 20 minutes. On a push or dispatch `example-web` gets 100 minutes,
-  `integration` 110 and `mcp-confinement-positive` 50 (a pull request keeps
-  25, 30 and 40), `feature-check` 120, `closure-check` 90 (120 for a
+  `integration` 110, `mcp-confinement-positive` 50 and `published-floor` 180
+  (a pull request keeps 25, 30, 40 and 60), `feature-check` 120,
+  `closure-check` 90 (120 for a
   product's all-target part), `clippy` and
   `closure-tests` 120 (a pull request's Clippy 90; a Clippy row that names
   meerkat-meta and lints every target 300 on every event) and `main-unit`
   300:
   caps sized from cold runs after a meerkat-core change or a release
-  version bump, which recompiles every workspace crate.
+  version bump, which recompiles every workspace crate, and the published
+  floor's from the first push after a Core release, when no cache holds the
+  registry copies of the new version yet.
 - `push: main` only (no budget): `main-unit` over the whole workspace (the
   unit lane's rows verbatim, then the rest of the workspace in packed
   shards; meerkat-mob's own lanes, its feature suites' included, are no rows

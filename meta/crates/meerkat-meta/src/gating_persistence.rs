@@ -12,6 +12,14 @@
 //! state this build cannot read or restore is left as it is, and the process
 //! keeps gating in memory only: nothing it decides overwrites the stored
 //! state.
+//!
+//! A launch that does not speak for its composition (a candidate) reads the
+//! stored state and writes none of it: the store is the store of the launch
+//! that speaks. Its owner is frozen
+//! ([`crate::runtime::MetaRuntimeHandle::freeze_gating`]): it shows the
+//! stored state as it is and changes none of it, so an approval whose
+//! deadline has passed stays pending, in the store and in the candidate's
+//! reads, until the launch that speaks applies its timeout.
 
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -355,6 +363,27 @@ impl std::fmt::Debug for GatingStatePersistence {
 }
 
 impl GatingStatePersistence {
+    /// The gating state `store` holds, `Some(None)` where it holds none
+    /// yet. `None` where there is nothing to go by: the store keeps no realm
+    /// documents across restarts, or the state could not be read, which is
+    /// logged and leaves the stored state as it is.
+    async fn stored(store: &Arc<dyn PersistentMetadataStore>) -> Option<Option<String>> {
+        if store.realm_document_retention() != Some(RecordRetention::Durable) {
+            return None;
+        }
+        match store.realm_document(GATING_STATE_DOCUMENT).await {
+            Ok(document) => Some(document),
+            Err(error) => {
+                tracing::error!(
+                    %error,
+                    "the stored gating state could not be read; gating stays in memory in this \
+                     process, and the stored state is left as it is"
+                );
+                None
+            }
+        }
+    }
+
     /// Restore `owner`, a gating owner no action was evaluated on yet, from
     /// `store`: the persistence of the restored owner, or `None` when the
     /// process keeps gating in memory only (the store keeps no realm
@@ -364,20 +393,7 @@ impl GatingStatePersistence {
         store: &Arc<dyn PersistentMetadataStore>,
         owner: &mut MetaRuntimeHandle,
     ) -> Option<Arc<Self>> {
-        if store.realm_document_retention() != Some(RecordRetention::Durable) {
-            return None;
-        }
-        let document = match store.realm_document(GATING_STATE_DOCUMENT).await {
-            Ok(document) => document,
-            Err(error) => {
-                tracing::error!(
-                    %error,
-                    "the stored gating state could not be read; gating stays in memory in this \
-                     process, and the stored state is left as it is"
-                );
-                return None;
-            }
-        };
+        let document = Self::stored(store).await?;
         if let Some(stored) = document.as_deref() {
             let restored = serde_json::from_str::<GatingStateSnapshot>(stored)
                 .map_err(|error| error.to_string())
@@ -406,6 +422,54 @@ impl GatingStatePersistence {
             #[cfg(test)]
             fail_writes: std::sync::atomic::AtomicBool::new(false),
         }))
+    }
+
+    /// Restore `owner`, a frozen gating owner
+    /// ([`MetaRuntimeHandle::freeze_gating`]), from `store`, for a launch
+    /// that reads the stored gating state and writes none of it: one that
+    /// does not speak for its composition, whose store is the store of the
+    /// launch that does. The owner then shows the stored state as it is,
+    /// and its audit reads report the store's retention, `durable`: what
+    /// they show is kept.
+    ///
+    /// Answers how many of the stored approvals are past their deadline:
+    /// the stored state keeps them pending, and the launch that writes it
+    /// applies their timeouts. `None` when nothing was read, as for
+    /// [`Self::restore`]: the store keeps no realm documents across
+    /// restarts, or its gating state cannot be read or restored, which is
+    /// logged and left as it is.
+    pub(crate) async fn restore_for_reads(
+        store: &Arc<dyn PersistentMetadataStore>,
+        owner: &mut MetaRuntimeHandle,
+    ) -> Option<usize> {
+        let past_deadline = match Self::stored(store).await? {
+            // The store holds no gating state: none is past its deadline.
+            None => 0,
+            Some(stored) => {
+                let restored = serde_json::from_str::<GatingStateSnapshot>(&stored)
+                    .map_err(|error| error.to_string())
+                    .and_then(|snapshot| {
+                        let past_deadline = snapshot.pending_past_deadline();
+                        owner
+                            .restore_gating_state(snapshot)
+                            .map(|()| past_deadline)
+                            .map_err(|error| error.to_string())
+                    });
+                match restored {
+                    Ok(past_deadline) => past_deadline,
+                    Err(error) => {
+                        tracing::error!(
+                            %error,
+                            "the stored gating state could not be restored; gating stays in \
+                             memory in this process, and the stored state is left as it is"
+                        );
+                        return None;
+                    }
+                }
+            }
+        };
+        owner.set_gating_retention(RecordRetention::Durable);
+        Some(past_deadline)
     }
 
     /// Write the owner's state now, when it changed since the last write.

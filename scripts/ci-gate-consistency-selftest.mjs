@@ -90,11 +90,17 @@ function readJobs(text) {
     if (/^\S/.test(line)) break;
     const header = line.match(/^ {2}([A-Za-z0-9_-]+):\s*$/);
     if (header) {
-      job = { name: header[1], needs: [], if: null, outputs: null, line: index + 1 };
+      job = { name: header[1], display: null, needs: [], if: null, outputs: null, line: index + 1 };
       jobs.push(job);
       continue;
     }
     if (!job) continue;
+    // The job's display name (steps' names sit deeper).
+    const display = line.match(/^ {4}name:\s*(.*\S)\s*$/);
+    if (display) {
+      job.display = display[1];
+      continue;
+    }
     const needs = line.match(/^ {4}needs:\s*(.*)$/);
     if (needs) {
       const value = needs[1].trim();
@@ -475,6 +481,29 @@ assert.deepEqual(
   [],
   "the gate needs every other job, so it sees each result",
 );
+// The gate's budget step measures a job that waits for no plan from the
+// job's own start, and every other job behind the change classification:
+// it adds the classification's seconds, and its runner queue, to the path
+// of each job ROOT_JOB_NAMES does not name. The list goes by display name,
+// and nothing else binds it to the jobs. A job that needs no other job and
+// is absent from it is charged for a classification it never waited for; a
+// name it keeps for a job that does wait hides that wait. So the list is
+// exactly the display names of the jobs that need no other job.
+{
+  const budget = readStep(workflow, "gate", "Enforce lane execution budget");
+  assert.equal(typeof budget.env.ROOT_JOB_NAMES, "string", "the gate's budget step names the jobs that wait for no plan (ROOT_JOB_NAMES)");
+  const listed = budget.env.ROOT_JOB_NAMES.split(",");
+  const roots = jobs.filter((job) => job.needs.length === 0);
+  for (const job of roots) {
+    assert.ok(job.display, `${job.name} needs no other job, so the budget step must find it by a display name, and it has none`);
+  }
+  assert.equal(new Set(listed).size, listed.length, `ROOT_JOB_NAMES names a job twice: ${listed.join(", ")}`);
+  assert.deepEqual(
+    [...listed].sort(),
+    roots.map((job) => job.display).sort(),
+    "ROOT_JOB_NAMES is exactly the display names of the jobs that need no other job",
+  );
+}
 const gate = readStep(workflow, "gate", "Check lane results");
 
 const unnoticedUsed = new Set();

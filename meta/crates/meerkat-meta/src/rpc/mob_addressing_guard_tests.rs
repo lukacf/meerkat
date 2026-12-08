@@ -116,6 +116,7 @@ const HANDLER_FILES: &[(&str, &str)] = &[
         "rpc/topology_methods.rs",
         include_str!("topology_methods.rs"),
     ),
+    ("rpc/verdict_methods.rs", include_str!("verdict_methods.rs")),
     (
         "rpc/work_order_exchange_methods.rs",
         include_str!("work_order_exchange_methods.rs"),

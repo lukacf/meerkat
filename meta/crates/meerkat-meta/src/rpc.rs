@@ -47,6 +47,7 @@ pub(crate) mod storage_methods;
 mod subscribe_methods;
 pub(crate) mod tool_grant_methods;
 pub(crate) mod topology_methods;
+pub(crate) mod verdict_methods;
 pub(crate) mod work_order_exchange_methods;
 pub(crate) mod work_order_methods;
 pub(crate) mod work_register_methods;
@@ -2201,7 +2202,10 @@ fn member_mob_id_not_taken(method: &str, params: &Value) -> Option<JsonRpcError>
 /// rewires members, which is the authoritative launch's to change; decides a
 /// pending gate, whose decision resumes the authoritative launch's work, or
 /// withdraws one, which settles a request the authoritative launch raised
-/// and still waits on;
+/// and still waits on; evaluates a gating action, in any risk tier (an
+/// evaluation is an answer the gating owner records, and may hold for a
+/// decision: the record is the authoritative launch's to make, and a
+/// candidate can decide nothing it holds);
 /// creates a session (a spawn, an ensure, a helper, a fork or an attach),
 /// which nothing holds and whose turns could reach a held member through
 /// peer comms; or admits input to a member or acts on its runs and session. A member input
@@ -2234,6 +2238,7 @@ pub(crate) const CANDIDATE_LAUNCH_REFUSED_METHODS: &[&str] = &[
     "meta/topology/apply",
     "meta/gating/decide",
     "meta/gating/withdraw",
+    "meta/gating/evaluate",
     "meta/spawn_member",
     "meta/ensure_member",
     "meta/spawn_helper",
@@ -2281,6 +2286,7 @@ pub(crate) const CANDIDATE_LAUNCH_REFUSED_METHODS: &[&str] = &[
     "meta/agent_memory/update",
     "meta/agent_memory/forget",
     "meta/agent_memory/forget_in_scope",
+    "meta/agent_memory/keep",
     "meta/mob_labels/set",
     "meta/mob_labels/delete",
     "meta/run_labels/set",
@@ -2493,19 +2499,10 @@ fn resolved_host_path(path: &std::path::Path) -> std::path::PathBuf {
 /// The arms of methods a candidate otherwise serves that run something on
 /// the host or write outside it, other than the Flow Editor's changes
 /// ([`candidate_launch_refuses_mobpack_change`]):
-/// `meta/session_store/bigquery`'s row insert, and a `meta/gating/evaluate`
-/// of an R3 action that names an approval route (`approval_recipient` and
-/// `approval_channel`), which sends the approval request through the
-/// delivery module. Each is decided on the request as its handler parses
-/// it.
+/// `meta/session_store/bigquery`'s row insert. It is decided on the request
+/// as its handler parses it.
 fn candidate_launch_refuses_host_execution(method: &str, params: &Value) -> bool {
     match method {
-        "meta/gating/evaluate" => parse_gating_evaluate_params(params).is_ok_and(|request| {
-            let named = |field: Option<&str>| field.is_some_and(|value| !value.trim().is_empty());
-            request.risk_tier == GatingRiskTier::R3
-                && named(request.approval_recipient.as_deref())
-                && named(request.approval_channel.as_deref())
-        }),
         "meta/session_store/bigquery" => matches!(
             parse_bigquery_session_store_operation(params),
             Ok(BigQuerySessionStoreOperation::StreamInsert)
@@ -3466,6 +3463,18 @@ async fn handle_unified_rpc_json_inner(
             // sets are (the process's, whatever mob a request names): named
             // last, after every method an earlier release named.
             methods.push("meta/gating/alerts");
+            // The open usage-audit verdicts on an identity's records and the
+            // answer that a record is kept: listed wherever the provider
+            // keeps such verdicts, with or without a steward (an empty page
+            // is a truthful answer), and named after every method an earlier
+            // release named.
+            if identity_ctx
+                .and_then(|ctx| ctx.agent_memory_provider.as_ref())
+                .is_some_and(|provider| provider.supports_verdict_review())
+            {
+                methods.push(verdict_methods::VERDICTS_METHOD);
+                methods.push(verdict_methods::KEEP_METHOD);
+            }
             // The promotions a steward staged behind a gate, read by the
             // host with their sources: served where the memory provider has
             // the steward's surface, which keeps them. Named after every
@@ -4576,6 +4585,42 @@ async fn handle_unified_rpc_json_inner(
                 response_id,
             )
             .await
+        }
+        "meta/agent_memory/verdicts" => {
+            let identity_ctx = request_identity!();
+            let identity_runtime = match identity_ctx.map(|ctx| &*ctx.runtime) {
+                Some(identity_runtime) => identity_runtime,
+                None => {
+                    return maybe_error_response(
+                        is_notification,
+                        response_id,
+                        -32601,
+                        "agent memory is not configured".to_string(),
+                    );
+                }
+            };
+            let params =
+                agent_memory_params_for(for_the_launch_mob, identity_runtime, &request.params)
+                    .await;
+            verdict_methods::handle_verdicts(identity_runtime, &params, response_id).await
+        }
+        "meta/agent_memory/keep" => {
+            let identity_ctx = request_identity!();
+            let identity_runtime = match identity_ctx.map(|ctx| &*ctx.runtime) {
+                Some(identity_runtime) => identity_runtime,
+                None => {
+                    return maybe_error_response(
+                        is_notification,
+                        response_id,
+                        -32601,
+                        "agent memory is not configured".to_string(),
+                    );
+                }
+            };
+            let params =
+                agent_memory_params_for(for_the_launch_mob, identity_runtime, &request.params)
+                    .await;
+            verdict_methods::handle_keep(identity_runtime, &params, response_id).await
         }
         "meta/agent_memory/manifest" => {
             let identity_ctx = request_identity!();
@@ -10159,40 +10204,6 @@ mod tests {
                 json!({ "operation": "stream_insert\t" }),
                 json!({ "operation": "stream_insert_rows_later" }),
             ),
-            (
-                "meta/gating/evaluate",
-                json!({
-                    "action": "deploy",
-                    "actor_id": "ops",
-                    "risk_tier": "r3",
-                    "approval_recipient": " lead@example.test ",
-                    "approval_channel": "email",
-                }),
-                json!({
-                    "action": "deploy",
-                    "actor_id": "ops",
-                    "risk_tier": "R3",
-                    "approval_recipient": "lead@example.test",
-                    "approval_channel": "  ",
-                }),
-            ),
-            (
-                "meta/gating/evaluate",
-                json!({
-                    "action": "deploy",
-                    "actor_id": "ops",
-                    "risk_tier": "R3",
-                    "approval_recipient": "lead@example.test",
-                    "approval_channel": "email",
-                }),
-                json!({
-                    "action": "deploy",
-                    "actor_id": "ops",
-                    "risk_tier": "R2",
-                    "approval_recipient": "lead@example.test",
-                    "approval_channel": "email",
-                }),
-            ),
         ] {
             assert_eq!(
                 (
@@ -10202,6 +10213,33 @@ mod tests {
                 (candidate_launch.clone(), None),
                 "{method}: refused with {refused}, served with {served}"
             );
+        }
+        // A gating evaluation is refused in every tier, with an approval
+        // route or without one, and before its params are read: a candidate
+        // records no evaluation, so it gives none.
+        for risk_tier in ["r0", "R1", "r2", "R3"] {
+            let unrouted = json!({ "action": "deploy", "actor_id": "ops", "risk_tier": risk_tier });
+            let mut routed = unrouted.clone();
+            routed["approval_recipient"] = json!("lead@example.test");
+            routed["approval_channel"] = json!("email");
+            for params in [&unrouted, &routed, &no_params] {
+                assert_eq!(
+                    refused_kind("meta/gating/evaluate", params),
+                    candidate_launch,
+                    "a candidate refuses an evaluation with {params}"
+                );
+                assert!(
+                    super::candidate_launch_refusal(
+                        true,
+                        None,
+                        "meta/gating/evaluate",
+                        params,
+                        json!(7)
+                    )
+                    .is_none(),
+                    "an authoritative launch serves an evaluation with {params}"
+                );
+            }
         }
         for method in [
             "meta/status",

@@ -935,7 +935,12 @@ through `scripts/run-memory-limited`: it tops swap up to 16 GiB, runs the
 build in a control group that may hold the runner's memory less 2 GiB, so
 that a build that outgrows a hosted runner pages or fails with its log and
 does not take the runner with it, and prints a memory reading into the
-step's log every 60 seconds (`scripts/sample-build-memory`).
+step's log every 60 seconds and once more when the build has ended
+(`scripts/sample-build-memory`). Where the swap cannot be topped up it sets
+no limit either and says so in a warning: the limit takes 2 GiB of the
+runner's memory from the build, and only the swap makes up for it.
+`scripts/test_run_memory_limited.py` holds the script's contract and runs
+with the release doctor's contract test on every pull request.
 
 `rkat`'s docs-examples test parses
 `crates/meerkat-cli/tests/fixtures/doc_examples.txt`, which the package

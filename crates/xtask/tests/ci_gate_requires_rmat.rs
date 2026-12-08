@@ -1230,11 +1230,11 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
     assert_eq!(strategy["max-parallel"].as_u64(), Some(2));
     let groups = strategy["matrix"]["include"].as_array().expect("groups");
     let expected = [
-        ("meerkat", 45, 1, 19.85 + 100.0),
-        ("mob", 40, 1, 19.25),
+        ("meerkat", 70, 1, 19.85 + 100.0 + 400.0 + 100.0),
+        ("mob", 50, 1, 19.25 + 100.0 + 100.0),
         ("workgraph", 100, 1, 889.06 + 300.0),
         ("session_document", 80, 1, 709.41 + 145.0),
-        ("remaining", 135, 25, 2012.59 + 10.0),
+        ("remaining", 135, 25, 2012.59 + 10.0 + 15.0),
     ];
     assert_eq!(groups.len(), expected.len());
     for (row, (name, minutes, machines, local_seconds)) in groups.iter().zip(expected) {
@@ -1413,6 +1413,11 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
     let mut semantic_calls = 0;
     let mut oom_calls = 0;
     let mut claim_calls = 0;
+    let mut kickoff_calls = 0;
+    let mut removal_calls = 0;
+    let mut rotation_calls = 0;
+    let mut recovery_calls = 0;
+    let mut declared_calls = 0;
     for group in groups {
         let name = group["group"].as_str().expect("group name");
         let calls = run(name, "", false);
@@ -1444,16 +1449,59 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
             .count();
         assert_eq!(claims, usize::from(name == "workgraph"));
         claim_calls += claims;
+        let kickoffs = calls
+            .matches("--lib mob_kickoff_exclusivity_tlc_controls")
+            .count();
+        assert_eq!(kickoffs, usize::from(name == "mob"));
+        kickoff_calls += kickoffs;
+        let removals = calls
+            .matches("--lib mob_member_removal_tlc_controls")
+            .count();
+        assert_eq!(removals, usize::from(name == "mob"));
+        removal_calls += removals;
+        let rotations = calls
+            .matches("--lib meerkat_rotation_witness_tlc_controls")
+            .count();
+        assert_eq!(rotations, usize::from(name == "meerkat"));
+        rotation_calls += rotations;
+        let recoveries = calls
+            .matches("--lib recovery_cancellation_tlc_controls")
+            .count();
+        assert_eq!(recoveries, usize::from(name == "meerkat"));
+        recovery_calls += recoveries;
+        let declared = calls
+            .matches("--lib work_declared_release_tlc_controls")
+            .count();
+        assert_eq!(declared, usize::from(name == "remaining"));
+        declared_calls += declared;
         semantic_calls += semantic;
         oom_calls += oom;
         for line in calls.lines().filter(|line| line.contains("nextest run")) {
             assert!(line.contains("--no-tests=fail --test-threads=1"));
         }
     }
-    assert_eq!((semantic_calls, oom_calls, claim_calls), (1, 1, 1));
+    assert_eq!(
+        (
+            semantic_calls,
+            oom_calls,
+            claim_calls,
+            kickoff_calls,
+            removal_calls,
+            rotation_calls,
+            recovery_calls,
+            declared_calls
+        ),
+        (1, 1, 1, 1, 1, 1, 1, 1)
+    );
     let all = run("", "", false);
     assert!(all.contains("--all"));
-    assert_eq!(all.matches("nextest run").count(), 3);
+    assert_eq!(all.matches("nextest run").count(), 8);
+    run("meerkat", "meerkat_rotation_witness_tlc_controls", false);
+    run("meerkat", "recovery_cancellation_tlc_controls", false);
+    assert!(!run("meerkat", "", true).contains("nextest run"));
+    run("mob", "mob_kickoff_exclusivity_tlc_controls", false);
+    run("mob", "mob_member_removal_tlc_controls", false);
+    assert!(!run("mob", "", true).contains("nextest run"));
     run("workgraph", "workgraph_claim_witness_tlc_controls", false);
     assert!(!run("workgraph", "", true).contains("nextest run"));
     let failed = run("session_document", "artifacts_semantic_model", false);
@@ -1464,6 +1512,8 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
         false,
     );
     assert!(!run("session_document", "", true).contains("nextest run"));
+    run("remaining", "work_declared_release_tlc_controls", false);
+    assert!(!run("remaining", "", true).contains("nextest run"));
 }
 
 #[test]

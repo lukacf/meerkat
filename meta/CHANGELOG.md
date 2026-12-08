@@ -70,8 +70,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     so the bare word no longer finds it. Full-width letters and digits
     are read as letters and digits now: they form words where they used
     to separate them.
-  - Other limits: case is matched by Unicode's lower-case mapping, so `ß`
-    and `ss` stay different; the stopword list is English; the characters
+  - Other limits: case is matched by Unicode's lower-case mapping, which
+    follows no language, so `ß` and `ss` stay different, `İ` becomes `i`
+    and a combining dot, which a plain `i` does not match, and `I` becomes
+    `i`, not the dotless `ı`; a letter with a mark and the bare letter are
+    different letters, so `cafe` does not find `café`, and the same holds
+    for a Greek tonos, Hebrew points, Arabic vowel marks and a Russian
+    stress mark; the stopword list is English; the characters
     of the scripts that write no spaces between their words (Chinese,
     Japanese with katakana included, Thai and others) separate words, so
     a text in such a script gives no words of its own, and a word in Latin

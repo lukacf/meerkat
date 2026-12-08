@@ -312,9 +312,9 @@ async fn a_claim_one_member_makes_under_the_name_of_another_wakes_the_member_it_
 /// whose clock stands four seconds before the time the wake may end at: the
 /// mob host is asked inside that occurrence, nobody is woken, the wake stays
 /// owed and the wait's one carrier is armed for the time the wake may end
-/// at. At that time the carrier's own occurrence asks again and the wake
-/// ends as undeliverable; the pass that follows deletes the carrier. The
-/// waiter reads the holder's wake as owed before that time and as
+/// at. At that time the carrier's own occurrence asks no host again and the
+/// wake ends as undeliverable; the pass that follows deletes the carrier.
+/// The waiter reads the holder's wake as owed before that time and as
 /// undeliverable after it. The test makes no pass of its own.
 async fn a_name_that_names_no_member_ends_as_undeliverable_at_the_age(
     fx: &Fixture,
@@ -612,9 +612,9 @@ async fn a_holder_of_a_kind_no_host_wakes_ends_as_undeliverable_at_the_age() {
 /// Outside a fired occurrence a holder named by a plain name in a mob's
 /// realm is a possible member: its wake waits for the wait's carrier, the
 /// carrier is armed, the mob host is asked nothing and the wait is told
-/// nothing. The pass here observes a day past the time the wake could end
-/// at, so a wait that was told would end the wake in it. Inside the
-/// carrier's occurrence the name is resolved and its member is woken once.
+/// nothing. The pass here observes three days after the wait's deadline,
+/// inside the age. Inside the carrier's occurrence the name is resolved and
+/// its member is woken once.
 #[tokio::test]
 async fn outside_a_fired_occurrence_a_plain_named_holder_waits_for_the_carrier_and_the_wait_is_told_nothing()
  {
@@ -634,7 +634,7 @@ async fn outside_a_fired_occurrence_a_plain_named_holder_waits_for_the_carrier_a
     host.shutdown().await;
     let key = holders_key(&wait_id);
 
-    let late = may_end_at(&stored_in(&fx, &realm, &wait_id).await) + chrono::Duration::days(1);
+    let late = stored_in(&fx, &realm, &wait_id).await.deadline_at + chrono::Duration::days(3);
     clock.set(late);
     let pass = adapter
         .observe_and_deliver_workgraph_wakes(late)
@@ -685,33 +685,212 @@ async fn outside_a_fired_occurrence_a_plain_named_holder_waits_for_the_carrier_a
     );
 }
 
-/// Control: a holder named by its canonical member key is woken once at the
-/// deadline, in the realm of its mob as in any other.
+/// Control: a holder named by its member owner key is woken once at the
+/// deadline, in the realm of its own mob.
 #[tokio::test]
-async fn a_holder_named_by_its_canonical_member_key_is_woken_once_at_the_deadline() {
-    for realm in [realm_of("crew"), REALM.to_string()] {
-        let fx = fixture_in(&realm);
-        let adapter = fx.adapter();
-        let scout = SessionId::new();
-        fx.mobs.enroll("crew", "scout", &scout);
-        let member = WorkOwnerKey::mob_agent("crew", "scout").expect("member key");
-        let (_waiter, wait_id, _fired) = a_wait_that_timed_out_on_an_item_held_by(
-            &fx,
-            &adapter,
-            &realm,
-            json!({ "kind": "agent", "id": member.id }),
+async fn a_holder_named_by_its_member_key_is_woken_once_at_the_deadline_in_the_realm_of_its_mob() {
+    let realm = realm_of("crew");
+    let fx = fixture_in(&realm);
+    let adapter = fx.adapter();
+    let scout = SessionId::new();
+    fx.mobs.enroll("crew", "scout", &scout);
+    let (_waiter, wait_id, _fired) = a_wait_that_timed_out_on_an_item_held_by(
+        &fx,
+        &adapter,
+        &realm,
+        member_key("crew", "scout"),
+    )
+    .await;
+
+    let delivered = fx.mobs.delivered();
+    assert_eq!(delivered.len(), 1, "{delivered:?}");
+    assert_eq!(delivered[0].session_id, scout);
+    assert_eq!(delivered[0].key, holders_key(&wait_id));
+    assert_eq!(
+        holders_wake(&fx, &realm, &wait_id).await,
+        WorkWaitWakeState::Delivered
+    );
+}
+
+/// The owner key of the member `member` of the mob `mob`, as a claim under
+/// it writes it.
+fn member_key(mob: &str, member: &str) -> Value {
+    let key = WorkOwnerKey::mob_agent(mob, member).expect("member key");
+    json!({ "kind": "agent", "id": key.id })
+}
+
+/// The row of the wait `wait_id` as the waiting session reads it through the
+/// status tool an agent is given, without what is this wait's alone: its
+/// ids and its times.
+async fn the_wait_as_the_waiter_reads_it(fx: &Fixture, waiter: &SessionId, wait_id: &str) -> Value {
+    let read = dispatched(
+        &fx.tools_of_session(waiter),
+        "workgraph_wait_status",
+        json!({ "wait_id": wait_id }),
+    )
+    .await;
+    let rows = read["waits"].as_array().expect("the waits of the answer");
+    assert_eq!(rows.len(), 1, "the waiter reads its one wait: {read}");
+    let mut row = rows[0].clone();
+    if let Some(members) = row.as_object_mut() {
+        for of_this_wait in [
+            "wait_id",
+            "item_id",
+            "deadline_at",
+            "created_at",
+            "ended_at",
+        ] {
+            members.remove(of_this_wait);
+        }
+    }
+    row
+}
+
+/// What can be read of the wake a holder named by a member owner key is
+/// owed outside the realm of its mob: by the wait's waiter, and in a host's
+/// pass.
+#[derive(Debug, PartialEq, Eq)]
+struct OutsideTheRealmOfItsMob {
+    /// The wake as a pass before the time it may end at leaves it: the kind
+    /// of its recipient, the reason and the words.
+    left_owed: (WorkWaitWakeTargetKind, WorkWaitWakeOwedReason, String),
+    /// The wait as its waiter reads it then.
+    read_before_the_age: Value,
+    /// The wake ended as undeliverable in the pass at that time, and under
+    /// no other name.
+    ended_as_undeliverable: bool,
+    /// The wait as its waiter reads it after that pass.
+    read_after_the_age: Value,
+    /// Whether a mob host was asked anything, or to deliver.
+    a_mob_host_was_asked: bool,
+    /// How many members were woken.
+    members_woken: usize,
+}
+
+/// A session waits, an hour ahead, on an item the member `scout` of the mob
+/// `crew` holds under its member owner key, in `realm`, which is not the
+/// realm of that mob, and the host stops. A pass four seconds before the
+/// time the wake may end at times the wait out; a pass at that time follows.
+/// With `seated` the mob holds the member; without, no mob holds anybody of
+/// that name.
+async fn a_member_key_holder_outside_the_realm_of_its_mob(
+    realm: &str,
+    seated: bool,
+) -> OutsideTheRealmOfItsMob {
+    let fx = fixture_in(realm);
+    if seated {
+        fx.mobs.enroll("crew", "scout", &SessionId::new());
+    }
+    let clock = SetClock::at(Utc::now());
+    let adapter = fx.adapter_observing_at(&clock);
+    let host = fx.start(&adapter);
+    let waiter = SessionId::new();
+    let item = fx
+        .item_claimed_by(
+            "report its holder runs late on",
+            member_key("crew", "scout"),
         )
         .await;
+    let far = Utc::now() + chrono::Duration::hours(1);
+    let wait_id = wait_id_of(&open_wait(&fx.tools_of_session(&waiter), &item, far).await);
+    host.shutdown().await;
+    let key = holders_key(&wait_id);
+    let ends_at = may_end_at(&stored_in(&fx, realm, &wait_id).await);
 
-        let delivered = fx.mobs.delivered();
-        assert_eq!(delivered.len(), 1, "in realm {realm}: {delivered:?}");
-        assert_eq!(delivered[0].session_id, scout);
-        assert_eq!(delivered[0].key, holders_key(&wait_id));
+    let early = ends_at - chrono::Duration::seconds(4);
+    clock.set(early);
+    let pass = adapter
+        .observe_and_deliver_workgraph_wakes(early)
+        .await
+        .expect("the adapter serves waits");
+    let owed = owed_under(&pass, &key);
+    let left_owed = (owed.recipient, owed.reason, owed.detail.clone());
+    let read_before_the_age = the_wait_as_the_waiter_reads_it(&fx, &waiter, &wait_id).await;
+
+    clock.set(ends_at);
+    let pass = adapter
+        .deliver_owed_workgraph_wakes()
+        .await
+        .expect("the adapter serves waits");
+    OutsideTheRealmOfItsMob {
+        left_owed,
+        read_before_the_age,
+        ended_as_undeliverable: pass.ended_undeliverable == vec![key]
+            && pass.ended_owner_not_found.is_empty()
+            && pass.delivered.is_empty()
+            && pass.still_owed.is_empty(),
+        read_after_the_age: the_wait_as_the_waiter_reads_it(&fx, &waiter, &wait_id).await,
+        a_mob_host_was_asked: !fx.mobs.asked().is_empty() || !fx.mobs.attempts().is_empty(),
+        members_woken: fx.mobs.delivered().len(),
+    }
+}
+
+/// A holder named by its member owner key is woken only in the realm of its
+/// own mob. In the realm of another mob, and in a realm that is no mob's,
+/// this host delivers its wake to nobody: the key and the realm decide, and
+/// no mob host is asked. The wait is told, the wake stays owed until the
+/// wait's deadline plus the fixed age and then ends as undeliverable, and
+/// the waiter reads that. The mob holds the member all the while.
+#[tokio::test]
+async fn a_holder_named_by_its_member_key_is_not_woken_outside_the_realm_of_its_mob() {
+    for realm in [realm_of("patrol"), REALM.to_string()] {
+        let found = a_member_key_holder_outside_the_realm_of_its_mob(&realm, true).await;
         assert_eq!(
-            holders_wake(&fx, &realm, &wait_id).await,
-            WorkWaitWakeState::Delivered
+            (found.left_owed.0, found.left_owed.1),
+            (
+                WorkWaitWakeTargetKind::MobAgentOwner,
+                WorkWaitWakeOwedReason::NotDeliveredByThisHost
+            ),
+            "in realm {realm}, before the age the wake is left owed as one this host delivers \
+             to nobody: {found:?}"
+        );
+        assert_eq!(
+            found.read_before_the_age["owner_wake"],
+            json!("owed"),
+            "in realm {realm}: {found:?}"
+        );
+        assert!(
+            found.ended_as_undeliverable,
+            "in realm {realm}, the wake ends as undeliverable at the age: {found:?}"
+        );
+        assert_eq!(
+            found.read_after_the_age["owner_wake"],
+            json!("undeliverable"),
+            "in realm {realm}, the waiter reads that the holder was not woken: {found:?}"
+        );
+        assert!(
+            !found.a_mob_host_was_asked && found.members_woken == 0,
+            "in realm {realm}, no mob host is asked and no member is woken: {found:?}"
         );
     }
+}
+
+/// Outside the realm of its mob, what can be read of the wake of a holder
+/// named by a member owner key is the same whether the mob holds a member
+/// of that name or nobody does: the waiter's reads and the pass's words are
+/// equal, in the realm of another mob as in a realm that is no mob's. No
+/// roster is read for the decision.
+#[tokio::test]
+async fn outside_the_realm_of_its_mob_a_member_key_reads_the_same_for_a_member_and_for_nobody() {
+    let mut words = Vec::new();
+    for realm in [realm_of("patrol"), REALM.to_string()] {
+        let seated = a_member_key_holder_outside_the_realm_of_its_mob(&realm, true).await;
+        let nobody = a_member_key_holder_outside_the_realm_of_its_mob(&realm, false).await;
+        assert_eq!(
+            seated, nobody,
+            "in realm {realm}, a member the mob holds and a name nobody holds read the same"
+        );
+        assert_eq!(
+            seated.left_owed.1,
+            WorkWaitWakeOwedReason::NotDeliveredByThisHost,
+            "in realm {realm}: {seated:?}"
+        );
+        words.push(seated.left_owed.2);
+    }
+    assert_eq!(
+        words[0], words[1],
+        "one text for the realm of another mob and for a realm that is no mob's"
+    );
 }
 
 /// Control: a holder that is a session is woken once at the deadline, in the
@@ -870,12 +1049,13 @@ async fn a_member_seated_under_the_name_later_is_woken_by_the_next_occurrence_th
 }
 
 /// A wait in the realm of a mob no host holds: the mob host states no fact
-/// about the name and, asked, that it does not hold the mob. The wake ages
-/// as a member's wake of such a mob does and ends as owner not found, never
-/// as undeliverable; no delivery is asked.
+/// about the name and, asked, that it does not hold the mob. Before the age
+/// the wake is left to age as a member's wake of such a mob is. At the age
+/// no host is asked for a holder named by a name alone: the wake ends as
+/// undeliverable, as every such holder's does, and no delivery was asked.
 #[tokio::test]
-async fn a_plain_named_holder_in_the_realm_of_a_mob_no_host_holds_ends_as_owner_not_found_at_the_age()
- {
+async fn a_plain_named_holder_in_the_realm_of_a_mob_no_host_holds_ends_as_undeliverable_at_the_age()
+{
     let realm = realm_of("elsewhere");
     let fx = fixture_in(&realm);
     let clock = SetClock::at(Utc::now());
@@ -919,11 +1099,11 @@ async fn a_plain_named_holder_in_the_realm_of_a_mob_no_host_holds_ends_as_owner_
         .deliver_owed_workgraph_wakes_within(&carried)
         .await
         .expect("the adapter serves waits");
-    assert_eq!(pass.ended_owner_not_found, vec![key], "{pass:?}");
-    assert!(pass.ended_undeliverable.is_empty(), "{pass:?}");
+    assert_eq!(pass.ended_undeliverable, vec![key], "{pass:?}");
+    assert!(pass.ended_owner_not_found.is_empty(), "{pass:?}");
     assert_eq!(
         holders_wake(&fx, &realm, &wait_id).await,
-        WorkWaitWakeState::OwnerNotFound
+        WorkWaitWakeState::Undeliverable
     );
     assert_eq!(
         (
@@ -931,22 +1111,24 @@ async fn a_plain_named_holder_in_the_realm_of_a_mob_no_host_holds_ends_as_owner_
             fx.mobs.asked_for(ASKED_HOLDING),
             fx.mobs.asked_for(ASKED_DELIVERY),
         ),
-        (2, 2, 0),
-        "each occurrence asks which member is named, then whether the mob is held, and \
-         never a delivery: {:?}",
+        (1, 1, 0),
+        "the occurrence before the age asks which member is named, then whether the mob is \
+         held; at the age nothing is asked; never a delivery: {:?}",
         fx.mobs.asked()
     );
     assert!(fx.mobs.delivered().is_empty(), "nobody was woken");
 }
 
 /// A mob host that wraps another and passes on neither the question which
-/// member a name names nor whether it holds a mob states no fact. The wake
-/// of a holder named by its name stays owed with a reason that never ages
-/// out: ten ages past the wait's deadline, inside a fired occurrence,
-/// nothing ends it, no carrier is armed for an age and no redrive is owed.
-/// The host under the wrapper is asked nothing, and nobody is woken.
+/// member a name names nor whether it holds a mob states no fact. Inside
+/// the age the wake of a holder named by its name stays owed with a reason
+/// that does not age: nothing ends it, the wait is told nothing, no carrier
+/// is armed for an age and no redrive is owed. Once the wait's deadline plus
+/// the age has passed, a holder named by a name alone is woken by no host:
+/// the next pass ends the wake as undeliverable. The host under the wrapper
+/// is asked nothing, and nobody is woken.
 #[tokio::test]
-async fn a_mob_host_that_does_not_say_which_member_is_named_keeps_the_wake_owed_however_old() {
+async fn a_mob_host_that_does_not_say_which_member_is_named_keeps_the_wake_owed_until_the_age() {
     let realm = realm_of("crew");
     let fx = fixture_in(&realm);
     let clock = SetClock::at(Utc::now());
@@ -968,12 +1150,12 @@ async fn a_mob_host_that_does_not_say_which_member_is_named_keeps_the_wake_owed_
     let wait_id = wait_id_of(&open_wait(&fx.tools_of_session(&waiter), &item, far).await);
     host.shutdown().await;
     let key = holders_key(&wait_id);
-    let deadline = stored_in(&fx, &realm, &wait_id).await.deadline_at;
+    let ends_at = may_end_at(&stored_in(&fx, &realm, &wait_id).await);
 
-    let late = deadline + owner_not_found_age() * 10;
-    clock.set(late);
+    let inside = ends_at - chrono::Duration::hours(1);
+    clock.set(inside);
     let armed = adapter
-        .observe_and_deliver_workgraph_wakes(late)
+        .observe_and_deliver_workgraph_wakes(inside)
         .await
         .expect("the adapter serves waits");
     assert_eq!(armed.carriers_armed.len(), 1, "{armed:?}");
@@ -1013,6 +1195,22 @@ async fn a_mob_host_that_does_not_say_which_member_is_named_keeps_the_wake_owed_
     assert_eq!(
         holders_wake(&fx, &realm, &wait_id).await,
         WorkWaitWakeState::Owed
+    );
+
+    // The age passes: no host is asked for a holder named by a name alone.
+    clock.set(ends_at);
+    let at_the_age = adapter
+        .deliver_owed_workgraph_wakes()
+        .await
+        .expect("the adapter serves waits");
+    assert_eq!(
+        at_the_age.ended_undeliverable,
+        vec![key],
+        "the wake ends as undeliverable at the age: {at_the_age:?}"
+    );
+    assert_eq!(
+        holders_wake(&fx, &realm, &wait_id).await,
+        WorkWaitWakeState::Undeliverable
     );
     assert!(
         fx.mobs.asked().is_empty(),
@@ -1094,6 +1292,101 @@ async fn the_log_of_a_plain_named_holders_wake_left_owed_names_neither_the_mob_n
         assert!(
             about_the_wake.iter().all(|line| !line.contains(MOB)),
             "{host_says}: no line about the wake names the mob: {about_the_wake:?}"
+        );
+    }
+}
+
+/// What a mob host's delivery answers about the member a holder's name names
+/// reaches no detail of a pass and no log line: for a resolved name the pass
+/// writes fixed words of its own. The mob host of this row names the mob and
+/// the member in each answer: a lane that refuses the delivery, and a lane
+/// that finds no target. Neither the holder's name, which is the member's id
+/// here, nor the mob's name is in a detail the pass leaves the wake owed
+/// with, and neither is in a line of the log about the wake.
+#[tokio::test]
+async fn the_log_of_a_resolved_holders_wake_holds_nothing_the_mob_host_answered() {
+    const MOB: &str = "mob-zebra-417";
+    const NAME: &str = "member-quokka-938";
+    for the_lane in ["refuses the delivery", "finds no target"] {
+        let realm = realm_of(MOB);
+        let fx = fixture_in(&realm);
+        let clock = SetClock::at(Utc::now());
+        let adapter = fx.adapter_observing_at(&clock);
+        let host = fx.start(&adapter);
+        let member = SessionId::new();
+        fx.mobs.enroll(MOB, NAME, &member);
+        if the_lane == "refuses the delivery" {
+            *fx.mobs.refuse_with.lock().expect("refusal") =
+                Some(DeliveryFailureReason::RuntimeRejected);
+        } else {
+            // The roster holds the member and its retirement is recorded.
+            fx.mobs.remove(MOB, NAME);
+            fx.mobs.enroll(MOB, NAME, &member);
+        }
+        let waiter = SessionId::new();
+        let item = fx
+            .item_claimed_by("report its holder runs late on", agent_named(NAME))
+            .await;
+        let far = Utc::now() + chrono::Duration::hours(1);
+        let wait_id = wait_id_of(&open_wait(&fx.tools_of_session(&waiter), &item, far).await);
+        host.shutdown().await;
+        let key = holders_key(&wait_id);
+        let early =
+            may_end_at(&stored_in(&fx, &realm, &wait_id).await) - chrono::Duration::hours(1);
+        clock.set(early);
+        adapter
+            .observe_and_deliver_workgraph_wakes(early)
+            .await
+            .expect("the adapter serves waits");
+        let carried = an_occurrence_of_the_one_carrier(&fx).await;
+
+        let (pass, log) =
+            super::mob_holding_rows::log_of(adapter.deliver_owed_workgraph_wakes_within(&carried))
+                .await;
+        let pass = pass.expect("the adapter serves waits");
+        assert_eq!(
+            fx.mobs.asked(),
+            vec![ASKED_NAMING, ASKED_HOLDING, ASKED_DELIVERY],
+            "a lane that {the_lane}: the name was resolved and the delivery asked"
+        );
+        let about_the_wake: Vec<&str> = log.lines().filter(|line| line.contains(&key)).collect();
+        if the_lane == "refuses the delivery" {
+            assert_eq!(
+                owed_under(&pass, &key).reason,
+                WorkWaitWakeOwedReason::NotWakeableNow,
+                "a lane that {the_lane}: {pass:?}"
+            );
+        } else {
+            assert_eq!(
+                pass.ended_undeliverable,
+                vec![key.clone()],
+                "a lane that {the_lane}: {pass:?}"
+            );
+            assert!(
+                !about_the_wake.is_empty(),
+                "a lane that {the_lane}: the log names the wake: {log}"
+            );
+        }
+        let details: Vec<&str> = pass
+            .still_owed
+            .iter()
+            .filter(|owed| owed.wake_key == key)
+            .map(|owed| owed.detail.as_str())
+            .collect();
+        assert!(
+            details
+                .iter()
+                .all(|detail| !detail.contains(NAME) && !detail.contains(MOB)),
+            "a lane that {the_lane}: no detail of the pass holds the member's id or the mob: \
+             {details:?}"
+        );
+        assert!(
+            !log.contains(NAME),
+            "a lane that {the_lane}: no line of the log holds the member's id: {log}"
+        );
+        assert!(
+            about_the_wake.iter().all(|line| !line.contains(MOB)),
+            "a lane that {the_lane}: no line about the wake names the mob: {about_the_wake:?}"
         );
     }
 }
@@ -1181,11 +1474,380 @@ async fn an_occurrence_of_another_waits_schedule_does_not_ask_again_for_a_name_t
     );
 }
 
-/// The same for a waiter. A raw call names the waiter by an agent key that
-/// holds a name alone, in the realm of a mob. The receipt speaks of the
-/// key's form, which this host delivers no wake to. When the item closes,
-/// the member of that mob the name names is woken once, through the wait's
-/// carrier, with the words of a waiter's wake.
+// ---- A holder named by a name alone is woken only within the age ----
+
+/// Wakes that are already owed when a host starts are treated by the same
+/// rule as every other: a holder named by a name alone is woken only where
+/// the host can name it before the wait's deadline plus the fixed age has
+/// passed. Two waits of one store are owed a wake to the same holder, a
+/// member its mob holds; one deadline is more than the age ago, the other
+/// three days ago. The host's first pass ends the old wake as
+/// undeliverable: no mob host is asked for it, no carrier is armed for it,
+/// and its waiter reads that the holder was not woken. The young wake waits
+/// for its carrier, and the member is woken once inside that occurrence.
+#[tokio::test]
+async fn wakes_owed_to_a_plain_named_holder_when_a_host_starts_end_past_the_age_and_are_delivered_inside_it()
+ {
+    let realm = realm_of("crew");
+    let fx = fixture_in(&realm);
+    let clock = SetClock::at(Utc::now());
+    let adapter = fx.adapter_observing_at(&clock);
+    let host = fx.start(&adapter);
+    let scout = SessionId::new();
+    fx.mobs.enroll("crew", "scout", &scout);
+    let waiter = SessionId::new();
+    let mut waits = Vec::new();
+    for (title, deadline_after) in [
+        (
+            "report its holder ran late on long ago",
+            chrono::Duration::hours(1),
+        ),
+        (
+            "report its holder ran late on lately",
+            chrono::Duration::hours(1) + chrono::Duration::days(5),
+        ),
+    ] {
+        let item = fx.item_claimed_by(title, agent_named("scout")).await;
+        let deadline = Utc::now() + deadline_after;
+        waits.push(wait_id_of(
+            &open_wait(&fx.tools_of_session(&waiter), &item, deadline).await,
+        ));
+    }
+    host.shutdown().await;
+    let (old, young) = (holders_key(&waits[0]), holders_key(&waits[1]));
+
+    // Three days after the later deadline, and so eight after the earlier.
+    let start = stored_in(&fx, &realm, &waits[1]).await.deadline_at + chrono::Duration::days(3);
+    clock.set(start);
+    let first = adapter
+        .observe_and_deliver_workgraph_wakes(start)
+        .await
+        .expect("the adapter serves waits");
+    assert_eq!(
+        first.ended_undeliverable,
+        vec![old],
+        "the wake whose age has passed ends in the first pass: {first:?}"
+    );
+    assert_eq!(
+        owed_under(&first, &young).reason,
+        WorkWaitWakeOwedReason::AwaitsCarrier,
+        "the wake inside the age waits for its carrier: {first:?}"
+    );
+    assert_eq!(
+        first.carriers_armed.len(),
+        1,
+        "one carrier is armed, for the wake inside the age: {first:?}"
+    );
+    assert!(
+        fx.mobs.asked().is_empty() && fx.mobs.attempts().is_empty(),
+        "no mob host is asked for a wake whose age has passed: {:?}",
+        fx.mobs.asked()
+    );
+    assert_eq!(
+        holders_wake_as_the_waiter_reads_it(&fx, &waiter, &waits[0]).await,
+        json!("undeliverable"),
+        "the waiter reads that the holder was not woken"
+    );
+
+    let carried = an_occurrence_of_the_one_carrier(&fx).await;
+    let pass = adapter
+        .deliver_owed_workgraph_wakes_within(&carried)
+        .await
+        .expect("the adapter serves waits");
+    assert_eq!(pass.delivered, vec![young.clone()], "{pass:?}");
+    let delivered = fx.mobs.delivered();
+    assert_eq!(
+        delivered.len(),
+        1,
+        "the holder is woken once, for the wake inside the age: {delivered:?}"
+    );
+    assert_eq!(delivered[0].session_id, scout);
+    assert_eq!(delivered[0].key, young);
+    assert_eq!(
+        (
+            holders_wake(&fx, &realm, &waits[0]).await,
+            holders_wake(&fx, &realm, &waits[1]).await,
+        ),
+        (
+            WorkWaitWakeState::Undeliverable,
+            WorkWaitWakeState::Delivered
+        )
+    );
+}
+
+/// What became of the wake of a holder named by a name alone whose mob could
+/// not be read at the wait's deadline, once the mob can be read again.
+#[derive(Debug, PartialEq, Eq)]
+struct AfterTheMobRunsAgain {
+    /// While the mob could not be read the wake stayed owed, to be asked for
+    /// again, and the wait was told nothing.
+    asked_again_meanwhile: bool,
+    /// The wake's keys the pass after it delivered and ended as
+    /// undeliverable.
+    delivered: Vec<String>,
+    ended_undeliverable: Vec<String>,
+    /// How the wake stands then, and how its waiter reads it.
+    stands: WorkWaitWakeState,
+    read_by_the_waiter: Value,
+    /// How many members were woken.
+    members_woken: usize,
+    /// How often the mob host was asked which member the name names: once
+    /// while it could not read the mob, and after that as the row says.
+    asked_which_member: usize,
+}
+
+/// A session waits on an item the member `scout` of the mob `crew` holds
+/// under its name alone. An hour after the deadline the wait's carrier fires
+/// and the mob host cannot read the mob's membership. `later` after the
+/// deadline it can, and the carrier's occurrence asks again.
+async fn a_plain_named_holder_whose_mob_runs_again(
+    later: chrono::Duration,
+) -> AfterTheMobRunsAgain {
+    let realm = realm_of("crew");
+    let fx = fixture_in(&realm);
+    let clock = SetClock::at(Utc::now());
+    let adapter = fx.adapter_observing_at(&clock);
+    let host = fx.start(&adapter);
+    fx.mobs.enroll("crew", "scout", &SessionId::new());
+    fx.mobs.membership_unread.store(true, Ordering::SeqCst);
+    let waiter = SessionId::new();
+    let item = fx
+        .item_claimed_by("report its holder runs late on", agent_named("scout"))
+        .await;
+    let far = Utc::now() + chrono::Duration::hours(1);
+    let wait_id = wait_id_of(&open_wait(&fx.tools_of_session(&waiter), &item, far).await);
+    host.shutdown().await;
+    let key = holders_key(&wait_id);
+    let deadline = stored_in(&fx, &realm, &wait_id).await.deadline_at;
+
+    let soon_after = deadline + chrono::Duration::hours(1);
+    clock.set(soon_after);
+    let armed = adapter
+        .observe_and_deliver_workgraph_wakes(soon_after)
+        .await
+        .expect("the adapter serves waits");
+    assert_eq!(armed.carriers_armed.len(), 1, "{armed:?}");
+    let carried = an_occurrence_of_the_one_carrier(&fx).await;
+    let meanwhile = adapter
+        .deliver_owed_workgraph_wakes_within(&carried)
+        .await
+        .expect("the adapter serves waits");
+    let asked_again_meanwhile = owed_under(&meanwhile, &key).reason
+        == WorkWaitWakeOwedReason::NotWakeableNow
+        && meanwhile.owes_a_redrive()
+        && meanwhile.ended_undeliverable.is_empty()
+        && meanwhile.ended_owner_not_found.is_empty();
+
+    // The mob runs again.
+    fx.mobs.membership_unread.store(false, Ordering::SeqCst);
+    clock.set(deadline + later);
+    let pass = adapter
+        .deliver_owed_workgraph_wakes_within(&carried)
+        .await
+        .expect("the adapter serves waits");
+    AfterTheMobRunsAgain {
+        asked_again_meanwhile,
+        delivered: pass.delivered.clone(),
+        ended_undeliverable: pass.ended_undeliverable.clone(),
+        stands: holders_wake(&fx, &realm, &wait_id).await,
+        read_by_the_waiter: holders_wake_as_the_waiter_reads_it(&fx, &waiter, &wait_id).await,
+        members_woken: fx.mobs.delivered().len(),
+        asked_which_member: fx.mobs.asked_for(ASKED_NAMING),
+    }
+    .with_keys_named(&key)
+}
+
+impl AfterTheMobRunsAgain {
+    /// The same with the wake's key written as `the holder's wake`, so two
+    /// rows of different waits compare.
+    fn with_keys_named(mut self, key: &str) -> Self {
+        for keys in [&mut self.delivered, &mut self.ended_undeliverable] {
+            for named in keys.iter_mut() {
+                if named == key {
+                    *named = "the holder's wake".to_string();
+                }
+            }
+        }
+        self
+    }
+}
+
+/// A mob that could not be read at the deadline and runs again three days
+/// after it: the holder named by a name alone is inside the age, the mob
+/// host names its member, and the member is woken once.
+#[tokio::test]
+async fn a_plain_named_holder_whose_mob_runs_again_inside_the_age_is_woken_once() {
+    assert_eq!(
+        a_plain_named_holder_whose_mob_runs_again(chrono::Duration::days(3)).await,
+        AfterTheMobRunsAgain {
+            asked_again_meanwhile: true,
+            delivered: vec!["the holder's wake".to_string()],
+            ended_undeliverable: Vec::new(),
+            stands: WorkWaitWakeState::Delivered,
+            read_by_the_waiter: json!("delivered"),
+            members_woken: 1,
+            asked_which_member: 2,
+        }
+    );
+}
+
+/// The same mob runs again thirty days after the deadline: the age has
+/// passed, so the holder named by a name alone is not woken. No mob host is
+/// asked again, the wait is told, the wake ends as undeliverable and the
+/// waiter reads that. A member named by its member owner key has no such
+/// limit.
+#[tokio::test]
+async fn a_plain_named_holder_whose_mob_runs_again_past_the_age_is_not_woken() {
+    assert_eq!(
+        a_plain_named_holder_whose_mob_runs_again(chrono::Duration::days(30)).await,
+        AfterTheMobRunsAgain {
+            asked_again_meanwhile: true,
+            delivered: Vec::new(),
+            ended_undeliverable: vec!["the holder's wake".to_string()],
+            stands: WorkWaitWakeState::Undeliverable,
+            read_by_the_waiter: json!("undeliverable"),
+            members_woken: 0,
+            asked_which_member: 1,
+        }
+    );
+}
+
+/// The schedule mandate gate comes before the question which member a
+/// holder's name names. Two sessions wait, under a host that binds the agent
+/// its service commissions for, on items a member of the realm's mob holds
+/// under its name alone. The timer of the first wait is then redefined under
+/// another agent's mandate, so the host's gate refuses that wait's wakes;
+/// the second wait's timer stands. Outside an occurrence and inside one, the
+/// refused holder's wake stays owed with the mandate's reason and the mob
+/// host is asked nothing for it: the one question which member the name
+/// names, the one whether the mob is held and the one delivery are the
+/// passed wake's, whose holder is woken once. Past the wait's deadline plus
+/// the age the refused wake is still owed, so its wait was told nothing.
+#[tokio::test]
+async fn a_plain_named_holders_wake_the_mandate_gate_refuses_asks_the_mob_host_nothing() {
+    let realm = realm_of("crew");
+    let fx = fixture_in(&realm);
+    let agent = mandate_agent("agent-a");
+    let schedules = fx.commissioning_for(&agent);
+    let clock = SetClock::at(Utc::now());
+    let bound = super::mandate_gate_rows::governed_adapter_observing_at(
+        &fx,
+        &schedules,
+        Some(&agent),
+        &clock,
+    );
+    let host = spawn_schedule_host(schedules.clone(), Arc::clone(&bound), "wait-host-tests");
+    let scout = SessionId::new();
+    fx.mobs.enroll("crew", "scout", &scout);
+    let far = Utc::now() + chrono::Duration::hours(1);
+    let mut waits = Vec::new();
+    for title in [
+        "report whose timer another agent redefined",
+        "report whose timer stands",
+    ] {
+        let item = fx.item_claimed_by(title, agent_named("scout")).await;
+        let receipt = open_wait(&fx.tools_of_session(&SessionId::new()), &item, far).await;
+        let timer = meerkat_schedule::ScheduleId::parse(&timer_of(&receipt)).expect("timer id");
+        waits.push((wait_id_of(&receipt), timer));
+    }
+    host.shutdown().await;
+    let [(refused_wait, refused_timer), (passed_wait, _)] = &waits[..] else {
+        panic!("two waits");
+    };
+    let (refused, passed) = (holders_key(refused_wait), holders_key(passed_wait));
+    super::mandate_gate_rows::redefined_under_another_mandate(&fx, refused_timer).await;
+    let ends_at = may_end_at(&stored_in(&fx, &realm, refused_wait).await);
+    let reason_of = |pass: &WorkWaitDeliveryPass, key: &str| {
+        pass.still_owed
+            .iter()
+            .find(|owed| owed.wake_key == key)
+            .map(|owed| owed.reason)
+    };
+
+    // An hour before the time a wake that ages may end at, both waits time
+    // out and owe the holder a wake.
+    let early = ends_at - chrono::Duration::hours(1);
+    clock.set(early);
+    let outside = bound
+        .observe_and_deliver_workgraph_wakes(early)
+        .await
+        .expect("the adapter serves waits");
+    let outside_an_occurrence = (
+        reason_of(&outside, &refused),
+        reason_of(&outside, &passed),
+        outside.carriers_armed.len(),
+        fx.mobs.asked(),
+    );
+    let carried = an_occurrence_of_the_one_carrier(&fx).await;
+    let inside = bound
+        .deliver_owed_workgraph_wakes_within(&carried)
+        .await
+        .expect("the adapter serves waits");
+    let inside_an_occurrence = (
+        reason_of(&inside, &refused),
+        inside.delivered.clone(),
+        fx.mobs.asked(),
+    );
+    let woken: Vec<(SessionId, String)> = fx
+        .mobs
+        .delivered()
+        .into_iter()
+        .map(|delivery| (delivery.session_id, delivery.key))
+        .collect();
+
+    // A second past that time.
+    let late = ends_at + chrono::Duration::seconds(1);
+    clock.set(late);
+    let past = bound
+        .observe_and_deliver_workgraph_wakes(late)
+        .await
+        .expect("the adapter serves waits");
+    let past_the_age = (
+        reason_of(&past, &refused),
+        holders_wake(&fx, &realm, refused_wait).await,
+        past.ended_undeliverable.clone(),
+        fx.mobs.asked(),
+    );
+
+    let mandate = Some(WorkWaitWakeOwedReason::ScheduleMandateRefused);
+    let the_passed_wakes = vec![ASKED_NAMING, ASKED_HOLDING, ASKED_DELIVERY];
+    assert_eq!(
+        (
+            outside_an_occurrence,
+            inside_an_occurrence,
+            woken,
+            past_the_age
+        ),
+        (
+            (
+                mandate,
+                Some(WorkWaitWakeOwedReason::AwaitsCarrier),
+                1,
+                Vec::<&'static str>::new(),
+            ),
+            (mandate, vec![passed.clone()], the_passed_wakes.clone()),
+            vec![(scout, passed)],
+            (
+                mandate,
+                WorkWaitWakeState::Owed,
+                Vec::<String>::new(),
+                the_passed_wakes,
+            ),
+        ),
+        "outside an occurrence: the refused wake's reason, the passed wake's reason, carriers \
+         armed, what the mob host was asked; inside the carrier's occurrence: the refused \
+         wake's reason, the wakes delivered, what the mob host was asked; the members woken; \
+         past the age: the refused wake's reason, how it stands, what ended as undeliverable, \
+         what the mob host was asked"
+    );
+}
+
+/// A waiter named by a name alone is resolved as a holder is. A raw call
+/// names the waiter by an agent key that holds a name alone, in the realm
+/// of a mob. The receipt speaks of the key's form, which this host delivers
+/// no wake to. When the item closes, the member of that mob the name names
+/// is woken once, through the wait's carrier, with the words of a waiter's
+/// wake.
 #[tokio::test]
 async fn a_waiter_named_by_its_plain_name_in_its_mobs_realm_is_woken_once_when_the_item_closes() {
     let realm = realm_of("crew");

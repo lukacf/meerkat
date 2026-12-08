@@ -489,7 +489,13 @@ impl SurfaceScheduleMobHost for RecordingMobHost {
         };
         let refusal = *self.refuse_with.lock().expect("refusal");
         if let Some(reason) = refusal {
-            return failed("the lane refuses the delivery".to_string(), reason);
+            return failed(
+                format!(
+                    "the lane refuses the delivery to {}/{}",
+                    member.mob_id, member.member
+                ),
+                reason,
+            );
         }
         let key = (member.mob_id, member.member);
         if self.retired.lock().expect("retired members").contains(&key) {

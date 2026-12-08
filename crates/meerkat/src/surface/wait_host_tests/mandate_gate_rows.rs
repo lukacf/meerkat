@@ -73,7 +73,7 @@ impl HostFact {
 /// fixture's store, whose session host binds `bound`, if given, onto its
 /// scheduled sessions, and whose passes observe the waits at the time
 /// `clock` holds.
-fn governed_adapter_observing_at(
+pub(super) fn governed_adapter_observing_at(
     fx: &Fixture,
     schedules: &ScheduleService,
     bound: Option<&meerkat_core::PrincipalRef>,
@@ -116,7 +116,10 @@ async fn wake_of(fx: &Fixture, wait_id: &str) -> WorkWaitWakeState {
 /// Redefine the timer `timer` through the schedule service of another agent
 /// than the one a bound host fires for: the timer then records that agent's
 /// mandate.
-async fn redefined_under_another_mandate(fx: &Fixture, timer: &meerkat_schedule::ScheduleId) {
+pub(super) async fn redefined_under_another_mandate(
+    fx: &Fixture,
+    timer: &meerkat_schedule::ScheduleId,
+) {
     let another = mandate_agent("agent-b");
     fx.commissioning_for(&another)
         .update(

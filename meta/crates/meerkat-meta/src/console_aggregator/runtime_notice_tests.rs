@@ -3477,3 +3477,214 @@ async fn a_sweep_reads_no_session_beside_the_pass_its_slot_holds() -> ConsoleLog
     fixture.runtime.mob_handle().stop().await?;
     Ok(())
 }
+
+/// Wait until nothing holds the entry of a registration any more:
+/// `witness` is of one of the handles every copy of the entry carries.
+async fn entry_let_go(
+    witness: &std::sync::Weak<dyn ConsoleVisibilityPolicy>,
+) -> ConsoleLogResult<()> {
+    let patience = tokio::time::Instant::now() + Duration::from_secs(30);
+    while witness.upgrade().is_some() {
+        if tokio::time::Instant::now() >= patience {
+            return Err("an entry of the registration is still held".into());
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    Ok(())
+}
+
+/// A slot that waits after a pass holds nothing of the pass's registration.
+/// A registration's entry carries its runtime's handles, so a slot that
+/// kept one through its wait would keep a runtime that was shut down alive
+/// for that long, and its host could not open it again in the same process
+/// until the wait ended. The entry is let go while the slot still waits.
+#[tokio::test]
+async fn a_slot_that_waits_after_a_pass_holds_nothing_of_its_registration() -> ConsoleLogResult<()>
+{
+    const PASS_TAKES: Duration = Duration::from_millis(500);
+    let fixture = AttemptReadFixture::new().await?;
+    super::session_pass_floors::keep_for(&fixture.session.to_string());
+    let read = super::tests::HistoryReadGate::new();
+    fixture
+        .service
+        .script_history([super::tests::ScriptedHistoryRead {
+            page: Some(event_pass_page(&fixture.session)?),
+            gate: Some(read.clone()),
+        }]);
+    let AttemptReadFixture {
+        _temp,
+        runtime,
+        aggregator,
+        target,
+        ..
+    } = fixture;
+    let inner = aggregator.inner.clone();
+    let slot = targeted_session_history_active_key(&target);
+    let witness = Arc::downgrade(&target.entry.visibility_policy);
+
+    let running = tokio::spawn(run_targeted_session_history_backfill(
+        inner.clone(),
+        target,
+        true,
+    ));
+    read.wait_until_entered().await;
+    tokio::time::sleep(PASS_TAKES).await;
+    read.release();
+    // The runtime is shut down: its registration ends, and the row holds
+    // no copy of its entry (the target went to the pass).
+    aggregator.unregister_runtime(RUNTIME);
+    entry_let_go(&witness).await?;
+    assert!(
+        inner
+            .targeted_session_backfills
+            .lock()
+            .await
+            .contains_key(&slot),
+        "the slot let the entry go only when its wait had ended"
+    );
+    targeted_pass_ended(running).await?;
+    assert!(
+        inner.targeted_session_backfills.lock().await.is_empty(),
+        "the slot is free once its wait has ended"
+    );
+    runtime.mob_handle().stop().await?;
+    Ok(())
+}
+
+/// The pass a waiting slot owes holds nothing of its registration either,
+/// and is not run for a registration that ended while the slot waited.
+#[tokio::test]
+async fn a_pass_owed_to_a_waiting_slot_holds_nothing_of_its_registration() -> ConsoleLogResult<()> {
+    const PASS_TAKES: Duration = Duration::from_millis(500);
+    let fixture = AttemptReadFixture::new().await?;
+    super::session_pass_floors::keep_for(&fixture.session.to_string());
+    let read = super::tests::HistoryReadGate::new();
+    fixture.service.script_history([
+        super::tests::ScriptedHistoryRead {
+            page: Some(event_pass_page(&fixture.session)?),
+            gate: Some(read.clone()),
+        },
+        super::tests::ScriptedHistoryRead {
+            page: Some(event_pass_page(&fixture.session)?),
+            gate: None,
+        },
+    ]);
+    let reads_before = fixture.service.read_calls();
+    let AttemptReadFixture {
+        _temp,
+        runtime,
+        service,
+        aggregator,
+        target,
+        ..
+    } = fixture;
+    let inner = aggregator.inner.clone();
+    let slot = targeted_session_history_active_key(&target);
+    let witness = Arc::downgrade(&target.entry.visibility_policy);
+
+    let running = tokio::spawn(run_targeted_session_history_backfill(
+        inner.clone(),
+        target.clone(),
+        true,
+    ));
+    read.wait_until_entered().await;
+    tokio::time::sleep(PASS_TAKES).await;
+    read.release();
+    // One more pass is asked while the slot is in use: it is owed.
+    run_targeted_session_history_backfill(inner.clone(), target, true).await?;
+    aggregator.unregister_runtime(RUNTIME);
+    entry_let_go(&witness).await?;
+    assert!(
+        inner
+            .targeted_session_backfills
+            .lock()
+            .await
+            .contains_key(&slot),
+        "the slot let the entry go only when its wait had ended"
+    );
+    targeted_pass_ended(running).await?;
+    assert_eq!(
+        service.read_calls(),
+        reads_before + 1,
+        "the pass that was owed is not run for a registration that ended"
+    );
+    assert!(
+        inner.targeted_session_backfills.lock().await.is_empty(),
+        "the slot is free once its wait has ended"
+    );
+    runtime.mob_handle().stop().await?;
+    Ok(())
+}
+
+/// A pass the slot is to run again holds nothing of its registration while
+/// the slot waits, and is not run again for a registration that ended
+/// meanwhile.
+#[tokio::test]
+async fn a_pass_to_be_run_again_holds_nothing_of_its_registration() -> ConsoleLogResult<()> {
+    const ATTEMPTS: usize = 3;
+    // Two reads of the revision a pass, each finding a commit: one pass
+    // fails as one to be run again.
+    const COMMITS: usize = 2;
+    const READ_TAKES: Duration = Duration::from_millis(250);
+    let fixture = AttemptReadFixture::new().await?;
+    let session = fixture.session.to_string();
+    super::session_pass_floors::keep_for(&session);
+    crate::mob_handle_runtime::notice_attempt_reads::answer_finalized(&session);
+    fixture.append_attempts(0, ATTEMPTS as u128).await?;
+    fixture.pass().await?;
+    let started_before = fixture.store.pass_starts().len();
+    fixture
+        .store
+        .commit_from_outside_before_reads(COMMITS, READ_TAKES);
+    script_backfill_pages(&fixture.service, [Some(event_pass_page(&fixture.session)?)]);
+    let AttemptReadFixture {
+        _temp,
+        runtime,
+        store,
+        aggregator,
+        target,
+        ..
+    } = fixture;
+    let inner = aggregator.inner.clone();
+    let slot = targeted_session_history_active_key(&target);
+    let witness = Arc::downgrade(&target.entry.visibility_policy);
+
+    let running = tokio::spawn(run_targeted_session_history_backfill(
+        inner.clone(),
+        target,
+        true,
+    ));
+    // The pass reads the revision twice, READ_TAKES each, and finds a
+    // commit both times: it fails as one to be run again, and its slot
+    // waits to run it.
+    let read_twice = tokio::time::Instant::now() + Duration::from_secs(30);
+    while store.outside_commits_seen.load(Ordering::SeqCst) < COMMITS {
+        if tokio::time::Instant::now() >= read_twice {
+            return Err("the pass did not read the revision twice".into());
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    aggregator.unregister_runtime(RUNTIME);
+    entry_let_go(&witness).await?;
+    assert!(
+        inner
+            .targeted_session_backfills
+            .lock()
+            .await
+            .contains_key(&slot),
+        "the slot let the entry go only when its wait had ended"
+    );
+    targeted_pass_ended(running).await?;
+    assert_eq!(
+        store.pass_starts().len() - started_before,
+        1,
+        "the pass is not run again for a registration that ended"
+    );
+    assert!(
+        inner.targeted_session_backfills.lock().await.is_empty(),
+        "the slot is free once its wait has ended"
+    );
+    runtime.mob_handle().stop().await?;
+    Ok(())
+}

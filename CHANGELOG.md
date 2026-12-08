@@ -37,6 +37,13 @@ them.
 
 ### Added
 
+- Remote-turn TLC coverage now requires 29 original actions across Running,
+  Stopped and Completed, with separate committed/resolved replay paths and
+  controls for missing coverage, broken custody partitions and guard overlap.
+  Eleven guard pairs are justified conditionally by the existing custody
+  partition invariant; they remain in the structural baseline. No runtime
+  guard, generated model or public API changes.
+
 - TLC now checks live-channel close custody and lost-response replay through
   the original pending and activated channel paths in Idle, Attached and
   Running. All 39 actions in the expanded context witness must execute;

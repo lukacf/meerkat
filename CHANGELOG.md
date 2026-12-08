@@ -228,6 +228,14 @@ them.
   approval refusals, so no caller is answered differently. The fix removes
   six overlapping transition pairs across Idle, Attached and Running.
 
+- A push's `Published floor` job is no longer cancelled while it is still
+  building. After a Core release a product's floor compiles the registry
+  copies of the new version with a cold cache. Connect's floor, which
+  builds 39 published crates, did not finish inside the lane's 60 minutes
+  on such a run and was cancelled; the `CI gate` requires the lane, so a
+  cancelled floor fails the run whatever else passed. A push or a dispatch
+  now gives the job 180 minutes, and a pull request keeps 60. CI only.
+
 - Image terminal classification guards now select exactly one outcome when
   provider HTTP status and error code imply different failures. Existing
   dispatch priority is preserved: timeout precedes HTTP cancellation, which

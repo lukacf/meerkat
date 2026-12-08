@@ -4380,7 +4380,21 @@ jobs:
     # The size check of the crates that step packaged is required everywhere.
     if: ${{ needs.changes.outputs.floor_check_count != '0' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # A floor is cold after a Core release: the registry copies of the new
+    # version are in no cache until one floor has built them. On main push
+    # 48078938837, after 0.9.21 was published, Meta's floor took 37 minutes
+    # for its build step, and Connect's, which compiles the same chain, the
+    # published meerkat-meta and its own crates on top (39 published crates),
+    # was cancelled at the 60 minutes every event had then, with its last
+    # large crates started (job 147522703761). The gate requires this lane
+    # whenever the plan selects it, so a cancelled floor fails the run
+    # whatever else passed. A push or a dispatch gets 180 minutes, what
+    # connect-release.yml allows the build of the same crates beyond its
+    # wait. A pull request keeps 60: its gate counts this lane's seconds
+    # against the 1080 s of lane execution, so a cold floor fails a pull
+    # request by time whatever the cap, and the cap there only ends a hung
+    # job.
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 60 || 180 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.floor_check_matrix) }}
@@ -4438,7 +4452,9 @@ jobs:
       # The floor compiles the product's published dependency graph in a
       # scratch workspace whose objects only earlier floor runs cached: about
       # 150 s when they did, 1529 to 2513 s when a new release or lock entry
-      # left them cold. The statistics name the hit rate of this run.
+      # left them cold, and for Connect more than an hour after 0.9.21 (the
+      # comment at the job's timeout). The statistics name the hit rate of
+      # this run.
       - name: Report the floor's sccache statistics
         if: ${{ always() }}
         # Diagnostics can never fail a lane.

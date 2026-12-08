@@ -6587,6 +6587,9 @@ impl RuntimeLoopTaskSpawner {
                 .worker_threads(2)
                 .thread_name("meerkat-runtime-serving")
                 .thread_stack_size(stack_bytes)
+                // A commit that waits for its durable write hands its
+                // worker back to this runtime (`crate::worker_wait`).
+                .on_thread_start(crate::worker_wait::mark_own_runtime_thread)
                 .enable_all()
                 .build()
                 .map_err(|error| {
@@ -20249,6 +20252,344 @@ mod tests {
 
         // The construction runtime and its handle have been dropped here.
         assert_serving_runtime_thread(spawner);
+    }
+
+    /// More commits than the serving runtime has workers wait for their
+    /// durable writes at once, through a store whose commits do not answer
+    /// until the row lets them: a slow store. A wait that keeps its worker
+    /// stops the runtime at the second commit: the other sessions' commits
+    /// never start, no timer fires and no session's loop runs again until
+    /// the store answers. Here every commit's write must reach the store
+    /// while the others wait, a timer of the runtime must fire meanwhile,
+    /// and every commit must end once the store answers.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_serving_runtime_runs_on_while_more_commits_than_it_has_workers_wait_for_a_slow_store() {
+        use crate::ops_lifecycle::{OpsLifecyclePersistenceRequest, RuntimeOpsLifecycleRegistry};
+        use crate::store::RuntimeStore;
+        use crate::store::spi::{SpiRealm, SpiRealmConfig, SpiRuntimeStore};
+        use meerkat_core::ops_lifecycle::OperationId;
+        use std::sync::atomic::Ordering;
+
+        const BOUND: Duration = Duration::from_secs(5);
+        const SESSIONS: u64 = 6;
+
+        /// A session's registry with one running operation and, as
+        /// production runs it, a persistence worker on a thread and a
+        /// runtime of its own that writes every snapshot through `store`.
+        fn session(
+            store: &Arc<SpiRuntimeStore>,
+            name: String,
+        ) -> (Arc<RuntimeOpsLifecycleRegistry>, OperationId) {
+            let runtime_id = crate::identifiers::LogicalRuntimeId::for_session(&SessionId::new());
+            let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+            let (tx, mut rx) =
+                tokio::sync::mpsc::unbounded_channel::<OpsLifecyclePersistenceRequest>();
+            registry.set_persistence_channel(
+                tx,
+                meerkat_core::RuntimeEpochId::new(),
+                Arc::new(meerkat_core::EpochCursorState::new()),
+            );
+            std::thread::spawn({
+                let store = Arc::clone(store);
+                move || {
+                    let worker = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("worker runtime");
+                    worker.block_on(async move {
+                        while let Some(request) = rx.recv().await {
+                            let result = RuntimeStore::persist_ops_lifecycle(
+                                store.as_ref(),
+                                &runtime_id,
+                                request.snapshot(),
+                            )
+                            .await
+                            .map_err(|error| {
+                                meerkat_core::ops_lifecycle::OpsLifecycleError::Internal(
+                                    error.to_string(),
+                                )
+                            });
+                            request.complete(result);
+                        }
+                    });
+                }
+            });
+            let spec = OperationSpec {
+                id: OperationId::new(),
+                kind: OperationKind::BackgroundToolOp,
+                owner_session_id: SessionId::new(),
+                display_name: name,
+                source_label: "test".into(),
+                operation_source: None,
+                child_session_id: None,
+                expect_peer_channel: false,
+            };
+            let op_id = spec.id.clone();
+            registry
+                .register_operation(spec)
+                .expect("the operation registers");
+            registry
+                .provisioning_succeeded(&op_id)
+                .expect("the operation starts");
+            (registry, op_id)
+        }
+
+        let spawner = RuntimeLoopTaskSpawner::acquire_process_owned()
+            .expect("serving runtime should initialize");
+        let (setup_tx, setup_rx) = std::sync::mpsc::channel();
+        drop(spawner.spawn(async move {
+            let host = Arc::new(crate::store::spi::test_host::TestHost::new());
+            let realm = SpiRealm::open(Arc::clone(&host) as _, SpiRealmConfig::default())
+                .await
+                .expect("realm opens");
+            let store = Arc::new(
+                SpiRuntimeStore::open(Arc::clone(&realm))
+                    .await
+                    .expect("store opens"),
+            );
+            let sessions: Vec<_> = (0..SESSIONS)
+                .map(|index| session(&store, format!("session-{index}")))
+                .collect();
+            // From here on the store answers no commit until the row lets it.
+            let slow = Arc::new(tokio::sync::Notify::new());
+            *host
+                .commit_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&slow));
+            let _ = setup_tx.send((host, slow, sessions));
+        }));
+        let (host, slow, sessions) = setup_rx
+            .recv_timeout(BOUND)
+            .expect("the serving runtime sets the row up");
+        let written_before = host.commits_started.load(Ordering::Acquire);
+
+        // The commits: each ends its session's operation, which waits for
+        // the store's answer to its snapshot.
+        let (ended_tx, ended_rx) = std::sync::mpsc::channel();
+        for (registry, op_id) in sessions {
+            let ended_tx = ended_tx.clone();
+            drop(spawner.spawn(async move {
+                let ended = registry.complete_operation(
+                    &op_id,
+                    OperationResult {
+                        id: op_id.clone(),
+                        content: "done".into(),
+                        is_error: false,
+                        duration_ms: 1,
+                        tokens_used: 0,
+                    },
+                );
+                let _ = ended_tx.send(ended);
+            }));
+        }
+
+        // Every commit's write reaches the store and waits there.
+        let deadline = std::time::Instant::now() + BOUND;
+        let waiting = loop {
+            let waiting = host.commits_started.load(Ordering::Acquire) - written_before;
+            if waiting >= SESSIONS || std::time::Instant::now() >= deadline {
+                break waiting;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        // A timer of the serving runtime fires while they wait.
+        let (ticked_tx, ticked_rx) = std::sync::mpsc::channel();
+        drop(spawner.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = ticked_tx.send(());
+        }));
+        let ticked = ticked_rx.recv_timeout(BOUND).is_ok();
+
+        // The store answers, before anything is asserted, so that a failed
+        // row leaves no commit waiting: every commit ends.
+        *host
+            .commit_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        slow.notify_waiters();
+        let mut ended = Vec::new();
+        let deadline = std::time::Instant::now() + BOUND;
+        while (ended.len() as u64) < SESSIONS && std::time::Instant::now() < deadline {
+            // A commit that reached the store's wait after the line above
+            // takes this one.
+            slow.notify_one();
+            if let Ok(end) = ended_rx.recv_timeout(Duration::from_millis(20)) {
+                ended.push(end);
+            }
+        }
+
+        assert_eq!(
+            (waiting, ticked),
+            (SESSIONS, true),
+            "while {SESSIONS} commits wait for a store that does not answer, every commit's write must have reached the store and the serving runtime must still fire a timer"
+        );
+        assert_eq!(
+            ended.len() as u64,
+            SESSIONS,
+            "every commit ends once the store answers"
+        );
+        for end in ended {
+            end.expect("the end is durable");
+        }
+    }
+
+    /// The serving runtime has two workers, and every session's runtime loop
+    /// and its commits run on it. Two sessions' commits wait for their
+    /// durable writes at once, one on each worker. The store is the host
+    /// store adapter: its snapshot write takes its runtime's scope, and both
+    /// scopes are held by a store call in flight whose task belongs to the
+    /// serving runtime. The store answers that call while both commits wait.
+    /// With both workers held by the waits nothing runs the call's task, the
+    /// scopes are never let go, the persistence workers never answer, and no
+    /// session's loop runs again.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn durable_writes_waited_for_on_both_serving_workers_leave_the_runtime_a_worker() {
+        use crate::ops_lifecycle::{OpsLifecyclePersistenceRequest, RuntimeOpsLifecycleRegistry};
+        use crate::store::RuntimeStore;
+        use crate::store::spi::{
+            RUNTIME_FAMILY, ScopeId, SpiRealm, SpiRealmConfig, SpiRuntimeStore,
+        };
+        use meerkat_core::ops_lifecycle::OperationId;
+
+        const BOUND: Duration = Duration::from_secs(5);
+        let spawner = RuntimeLoopTaskSpawner::acquire_process_owned()
+            .expect("serving runtime should initialize");
+
+        let (setup_tx, setup_rx) = std::sync::mpsc::channel();
+        let (answered_tx, answered_rx) = tokio::sync::oneshot::channel::<()>();
+        drop(spawner.spawn(async move {
+            let host = Arc::new(crate::store::spi::test_host::TestHost::new());
+            let realm = SpiRealm::open(Arc::clone(&host) as _, SpiRealmConfig::default())
+                .await
+                .expect("realm opens");
+            let store = Arc::new(
+                SpiRuntimeStore::open(Arc::clone(&realm))
+                    .await
+                    .expect("store opens"),
+            );
+            // Two sessions' registries, each with a running operation and
+            // its persistence worker as production runs it: a thread and a
+            // runtime of its own, writing every snapshot through the store.
+            let mut sessions = Vec::new();
+            let mut scopes = Vec::new();
+            for name in ["first", "second"] {
+                let runtime_id =
+                    crate::identifiers::LogicalRuntimeId::for_session(&SessionId::new());
+                scopes.push(ScopeId::new(RUNTIME_FAMILY, runtime_id.0.clone()));
+                let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+                let (tx, mut rx) =
+                    tokio::sync::mpsc::unbounded_channel::<OpsLifecyclePersistenceRequest>();
+                registry.set_persistence_channel(
+                    tx,
+                    meerkat_core::RuntimeEpochId::new(),
+                    Arc::new(meerkat_core::EpochCursorState::new()),
+                );
+                std::thread::spawn({
+                    let store = Arc::clone(&store);
+                    move || {
+                        let worker = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .expect("worker runtime");
+                        worker.block_on(async move {
+                            while let Some(request) = rx.recv().await {
+                                let result = RuntimeStore::persist_ops_lifecycle(
+                                    store.as_ref(),
+                                    &runtime_id,
+                                    request.snapshot(),
+                                )
+                                .await
+                                .map_err(|error| {
+                                    meerkat_core::ops_lifecycle::OpsLifecycleError::Internal(
+                                        error.to_string(),
+                                    )
+                                });
+                                request.complete(result);
+                            }
+                        });
+                    }
+                });
+                let spec = OperationSpec {
+                    id: OperationId::new(),
+                    kind: OperationKind::BackgroundToolOp,
+                    owner_session_id: SessionId::new(),
+                    display_name: name.into(),
+                    source_label: "test".into(),
+                    operation_source: None,
+                    child_session_id: None,
+                    expect_peer_channel: false,
+                };
+                let op_id = spec.id.clone();
+                registry
+                    .register_operation(spec)
+                    .expect("the operation registers");
+                registry
+                    .provisioning_succeeded(&op_id)
+                    .expect("the operation starts");
+                sessions.push((registry, op_id));
+            }
+            // A store call of both runtimes in flight on this task of the
+            // serving runtime: it holds their scopes until its store answers.
+            let in_flight = realm.lock_scopes(&scopes).await;
+            let _ = setup_tx.send(sessions);
+            let _ = answered_rx.await;
+            drop(in_flight);
+        }));
+        let sessions = setup_rx
+            .recv_timeout(BOUND)
+            .expect("the serving runtime sets the row up");
+
+        let (ended_tx, ended_rx) = std::sync::mpsc::channel();
+        for (registry, op_id) in sessions {
+            let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+            let ended_tx = ended_tx.clone();
+            drop(spawner.spawn(async move {
+                // Told from the poll that then waits: from here on this
+                // task has the worker that polls it.
+                let _ = waiting_tx.send(());
+                let ended = registry.complete_operation(
+                    &op_id,
+                    OperationResult {
+                        id: op_id.clone(),
+                        content: "done".into(),
+                        is_error: false,
+                        duration_ms: 1,
+                        tokens_used: 0,
+                    },
+                );
+                let _ = ended_tx.send(ended);
+            }));
+            waiting_rx
+                .recv_timeout(BOUND)
+                .expect("a serving worker takes the commit");
+        }
+
+        // The store answers the call in flight: its task is woken.
+        let _ = answered_tx.send(());
+        for _ in 0..2 {
+            ended_rx
+                .recv_timeout(BOUND)
+                .expect(
+                    "a commit that waits for its durable write must leave the serving runtime a worker for the task the store waits for",
+                )
+                .expect("the end is durable");
+        }
+    }
+
+    /// The serving runtime marks its threads: a task of it that waits for a
+    /// durable write hands its worker back (`crate::worker_wait`).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_serving_runtime_marks_its_threads() {
+        let spawner = RuntimeLoopTaskSpawner::acquire_process_owned()
+            .expect("serving runtime should initialize");
+        let (tx, on_serving) = std::sync::mpsc::channel();
+        drop(spawner.spawn(async move {
+            let _ = tx.send(crate::worker_wait::on_own_runtime_thread());
+        }));
+        assert_eq!(on_serving.recv_timeout(Duration::from_secs(5)), Ok(true));
     }
 
     /// The thread stack of the two process-owned runtimes (machine cleanup

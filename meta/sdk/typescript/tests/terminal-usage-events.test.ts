@@ -1,10 +1,13 @@
 /**
- * Fields follow Core's AgentEvent/Usage/TurnUsage on the two terminal events.
- * Meta's console_agent_event_payload preserves those usage objects.
+ * Fields follow Core's AgentEvent with CumulativeUsage and TurnUsage on the
+ * two terminal events. Meta's console_agent_event_payload preserves those
+ * usage objects.
  *
  * A `turn_completed` carries one model call's counters, with the provider's
- * accounting. A `run_completed` carries the session's total to date, which is
- * the run's own share only on a session's first run.
+ * accounting: a `TurnUsage`. A `run_completed` carries the session's total to
+ * date, which is the run's own share only on a session's first run: a
+ * `CumulativeUsage`. The two are different types, named as on the wire, so
+ * the type of a completed run's `usage` says that it is a total.
  */
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
@@ -16,9 +19,17 @@ import {
   parseAgentEventFromSse,
   parseMobEventFromSse,
 } from "../dist/index.js";
-import type { AgentEvent, Usage, ProviderTokenAccounting } from "../dist/index.js";
+import type {
+  AgentEvent,
+  CumulativeUsage,
+  ProviderTokenAccounting,
+  RunCompletedEvent,
+  TurnCompletedEvent,
+  TurnUsage,
+} from "../dist/index.js";
 
 type TerminalKind = "turn_completed" | "run_completed";
+const KINDS = ["turn_completed", "run_completed"] as const;
 
 function terminal(kind: TerminalKind, fields: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -30,14 +41,43 @@ function terminal(kind: TerminalKind, fields: Record<string, unknown> = {}): Rec
   };
 }
 
+const ACCOUNTING = {
+  provider: "anthropic", model: "fixture-model", presented_tokens: 600,
+  convention: "anthropic_disjoint_input_components",
+  aggregation: "sum_disjoint_provider_components",
+};
+
+// What fits neither a call's usage nor a session's total. 2^53 is the first
+// integer past the range a JavaScript number holds exactly.
 const MALFORMED: unknown[] = [
   {}, [], "unknown", false,
   { input_tokens: 1 },
   { input_tokens: 1, output_tokens: "2" },
   { input_tokens: true, output_tokens: 2 },
   { input_tokens: -1, output_tokens: 2 },
+  { input_tokens: 1.5, output_tokens: 2 },
   { input_tokens: 1, output_tokens: 2, cache_read_tokens: "0" },
-  { input_tokens: 1, output_tokens: 2, accounting: {} },
+  { input_tokens: 2 ** 53, output_tokens: 2 },
+  { input_tokens: 1, output_tokens: 2 ** 53 },
+  { input_tokens: 1, output_tokens: 2, reasoning_tokens: 2 ** 53 },
+];
+// A call's usage carries an accounting; one that is not whole does not fit.
+// A session's total has no such member, so the same values are not its
+// concern: see the row for a total that is sent an accounting.
+const MALFORMED_ACCOUNTING: unknown[] = [
+  {},
+  [],
+  "anthropic",
+  { ...ACCOUNTING, aggregation: undefined },
+  { ...ACCOUNTING, provider: 7 },
+  { ...ACCOUNTING, presented_tokens: "600" },
+  { ...ACCOUNTING, presented_tokens: 2 ** 53 },
+];
+const UNFIT: [TerminalKind, unknown][] = [
+  ...KINDS.flatMap((kind) => MALFORMED.map((raw): [TerminalKind, unknown] => [kind, raw])),
+  ...MALFORMED_ACCOUNTING.map((accounting): [TerminalKind, unknown] => [
+    "turn_completed", { input_tokens: 1, output_tokens: 2, accounting },
+  ]),
 ];
 
 /** Runs `run` with `console.warn` captured, and restores it afterwards. */
@@ -54,51 +94,81 @@ function withWarnings<T>(run: () => T): { value: T; said: string[] } {
   }
 }
 
-function usageOf(raw: Record<string, unknown>): Usage | undefined {
+/** The typed event of a terminal payload. */
+function terminalEvent(raw: Record<string, unknown>): RunCompletedEvent | TurnCompletedEvent {
   const event = parseAgentEvent(raw);
   assert.ok(isRunCompleted(event) || isTurnCompleted(event));
+  return event;
+}
+
+/** One model call's usage, as the typed `turn_completed` carries it. */
+function callUsageOf(fields: Record<string, unknown>): TurnUsage | undefined {
+  const event = parseAgentEvent(terminal("turn_completed", fields));
+  assert.ok(isTurnCompleted(event));
+  return event.usage;
+}
+
+/** The session's total, as the typed `run_completed` carries it. */
+function totalOf(fields: Record<string, unknown>): CumulativeUsage | undefined {
+  const event = parseAgentEvent(terminal("run_completed", fields));
+  assert.ok(isRunCompleted(event));
   return event.usage;
 }
 
 describe("terminal usage payload projection", () => {
-  for (const kind of ["turn_completed", "run_completed"] as const) {
+  it("types a call's usage and a session's total apart, named as on the wire", () => {
+    const call = callUsageOf({ usage: { input_tokens: 300, output_tokens: 40, accounting: ACCOUNTING } });
+    const total = totalOf({ usage: { input_tokens: 13720, output_tokens: 440 } });
+    assert.ok(call && total);
+    // A call names the provider and the model its request was sent to.
+    const accounting: ProviderTokenAccounting | undefined = call.accounting;
+    assert.equal(accounting?.presentedTokens, 600);
+    // A total has no such member: a session can span providers and models.
+    // @ts-expect-error `CumulativeUsage` has no `accounting`.
+    const none: unknown = total.accounting;
+    assert.equal(none, undefined);
+    assert.ok(!("accounting" in total));
+  });
+
+  for (const kind of KINDS) {
     it(`${kind} exposes typed supplied counters`, () => {
-      const usage = usageOf(terminal(kind, { usage: {
+      const usage = terminalEvent(terminal(kind, { usage: {
         input_tokens: 600, output_tokens: 40, cache_creation_tokens: null,
         cache_read_tokens: 200, reasoning_tokens: 10,
-      } }));
+      } })).usage;
       assert.ok(usage, "the terminal payload's usage must not be discarded");
-      assert.equal(usage.inputTokens, 600);
-      assert.equal(usage.outputTokens, 40);
+      // A counter sent as null was not reported: it is absent, not zero.
       assert.equal(usage.cacheCreationTokens, undefined);
-      assert.equal(usage.cacheReadTokens, 200);
-      assert.equal(usage.reasoningTokens, 10);
-      assert.equal(usage.accounting, undefined);
+      assert.ok(!("cacheCreationTokens" in usage));
+      assert.ok(!("accounting" in usage));
       assert.ok(!("totalTokens" in usage), "these events carry no total_tokens field");
+      assert.deepEqual(usage, {
+        inputTokens: 600, outputTokens: 40, cacheReadTokens: 200, reasoningTokens: 10,
+      });
     });
 
     for (const fields of [{}, { usage: null }]) {
       it(`${kind} keeps ${"usage" in fields ? "null" : "absent"} usage unavailable`, () => {
-        assert.equal(usageOf(terminal(kind, fields)), undefined);
+        const event = terminalEvent(terminal(kind, fields));
+        assert.equal(event.usage, undefined);
+        assert.ok(!("usage" in event));
       });
     }
 
     it(`${kind} preserves explicit zeros without supplying optional counters`, () => {
-      const usage = usageOf(terminal(kind, { usage: { input_tokens: 0, output_tokens: 0 } }));
+      const usage = terminalEvent(terminal(kind, { usage: { input_tokens: 0, output_tokens: 0 } })).usage;
       assert.ok(usage);
-      assert.equal(usage.inputTokens, 0);
-      assert.equal(usage.outputTokens, 0);
       assert.equal(usage.cacheCreationTokens, undefined);
       assert.equal(usage.cacheReadTokens, undefined);
       assert.equal(usage.reasoningTokens, undefined);
-      assert.equal(usage.accounting, undefined);
+      assert.deepEqual(usage, { inputTokens: 0, outputTokens: 0 });
     });
 
     it(`${kind} preserves explicitly zero cache and reasoning counters`, () => {
-      const usage = usageOf(terminal(kind, { usage: {
+      const usage = terminalEvent(terminal(kind, { usage: {
         input_tokens: 0, output_tokens: 0, cache_creation_tokens: 0,
         cache_read_tokens: 0, reasoning_tokens: 0,
-      } }));
+      } })).usage;
       assert.ok(usage);
       assert.equal(usage.cacheCreationTokens, 0);
       assert.equal(usage.cacheReadTokens, 0);
@@ -121,45 +191,54 @@ describe("terminal usage payload projection", () => {
   }
 
   it("retains per-call accounting without normalizing raw input", () => {
-    const usage = usageOf(terminal("turn_completed", { usage: {
+    const usage = callUsageOf({ usage: {
       input_tokens: 300, output_tokens: 40,
       cache_creation_tokens: 100, cache_read_tokens: 200, reasoning_tokens: 10,
-      accounting: {
-        provider: "anthropic", model: "fixture-model", presented_tokens: 600,
-        convention: "anthropic_disjoint_input_components",
-        aggregation: "sum_disjoint_provider_components",
-      },
-    } }));
+      accounting: ACCOUNTING,
+    } });
     assert.ok(usage, "the measured turn's usage must not be discarded");
-    const accounting: ProviderTokenAccounting | undefined = usage.accounting;
     assert.equal(usage.inputTokens, 300);
-    assert.deepEqual(accounting, {
+    assert.deepEqual(usage.accounting, {
       provider: "anthropic", model: "fixture-model", presentedTokens: 600,
       convention: "anthropic_disjoint_input_components",
       aggregation: "sum_disjoint_provider_components",
     });
   });
 
-  for (const kind of ["turn_completed", "run_completed"] as const) {
-    for (const raw of MALFORMED) {
-      it(`${kind}: malformed usage ${JSON.stringify(raw)} makes no counters and loses no event`, () => {
-        const { value: event, said } = withWarnings(
-          () => parseAgentEvent(terminal(kind, { usage: raw })),
-        );
-        assert.ok(isRunCompleted(event) || isTurnCompleted(event));
-        assert.equal(event.usage, undefined);
-        assert.ok(!("usage" in event));
-        if (isRunCompleted(event)) {
-          assert.equal(event.result, "done");
-          assert.deepEqual(event.structuredOutput, { ok: true });
-        } else {
-          assert.equal(event.stopReason, "end_turn");
-        }
-        assert.equal(said.length, 1, "the usage left out is said once, not silently");
-        const line = said.join("\n");
-        assert.ok(line.includes(kind) && line.includes("usage"));
-      });
-    }
+  for (const accounting of [ACCOUNTING, ...MALFORMED_ACCOUNTING]) {
+    it(`a session's total reads no accounting: ${JSON.stringify(accounting)}`, () => {
+      // The runtime sends no accounting on a total. A value under that name
+      // is one more member the total's type does not have: it is not read,
+      // so it can neither be reported nor make the total unfit.
+      const { value: total, said } = withWarnings(
+        () => totalOf({ usage: { input_tokens: 13720, output_tokens: 440, accounting } }),
+      );
+      assert.deepEqual(total, { inputTokens: 13720, outputTokens: 440 });
+      assert.deepEqual(said, []);
+    });
+  }
+
+  for (const [kind, raw] of UNFIT) {
+    it(`${kind}: malformed usage ${JSON.stringify(raw)} makes no counters and loses no event`, () => {
+      const { value: event, said } = withWarnings(
+        () => parseAgentEvent(terminal(kind, { usage: raw })),
+      );
+      assert.ok(isRunCompleted(event) || isTurnCompleted(event));
+      assert.equal(event.usage, undefined);
+      assert.ok(!("usage" in event));
+      if (isRunCompleted(event)) {
+        assert.equal(event.result, "done");
+        assert.deepEqual(event.structuredOutput, { ok: true });
+      } else {
+        assert.equal(event.stopReason, "end_turn");
+      }
+      assert.equal(said.length, 1, "the usage left out is said once, not silently");
+      const line = said.join("\n");
+      assert.ok(line.includes(kind) && line.includes("usage"));
+    });
+  }
+
+  for (const kind of KINDS) {
     for (const wrapper of ["agent", "mob"] as const) {
       it(`${kind}: a malformed usage does not end the ${wrapper} stream wrapper`, () => {
         const raw = terminal(kind, { usage: { input_tokens: 1 } });
@@ -177,7 +256,7 @@ describe("terminal usage payload projection", () => {
 
   it("a fitting or missing usage says nothing", () => {
     const { said } = withWarnings(() => {
-      for (const kind of ["turn_completed", "run_completed"] as const) {
+      for (const kind of KINDS) {
         for (const fields of [{}, { usage: null }, { usage: { input_tokens: 0, output_tokens: 0 } }]) {
           parseAgentEvent(terminal(kind, fields));
         }
@@ -225,11 +304,7 @@ function callUsage(index: number): Record<string, unknown> {
     output_tokens: call.output,
     cache_creation_tokens: call.cacheWrite,
     cache_read_tokens: call.cacheRead,
-    accounting: {
-      provider: "anthropic", model: "fixture-model", presented_tokens: call.presented,
-      convention: "anthropic_disjoint_input_components",
-      aggregation: "sum_disjoint_provider_components",
-    },
+    accounting: { ...ACCOUNTING, presented_tokens: call.presented },
   };
 }
 
@@ -294,46 +369,49 @@ describe("a run that made several model calls", () => {
 
       // Every model call has a typed row of its own, in order.
       assert.deepEqual(turns.map((row) => row.stopReason), ["tool_use", "tool_use", "end_turn", "end_turn"]);
-      assert.deepEqual(turns.map((row) => ({
-        rawInput: row.usage?.inputTokens,
-        cacheWrite: row.usage?.cacheCreationTokens,
-        cacheRead: row.usage?.cacheReadTokens,
-        presented: row.usage?.accounting?.presentedTokens,
-        output: row.usage?.outputTokens,
+      const calls: (TurnUsage | undefined)[] = turns.map((row) => row.usage);
+      assert.deepEqual(calls.map((call) => ({
+        rawInput: call?.inputTokens,
+        cacheWrite: call?.cacheCreationTokens,
+        cacheRead: call?.cacheReadTokens,
+        presented: call?.accounting?.presentedTokens,
+        output: call?.outputTokens,
       })), CALLS);
-      for (const row of turns) {
-        assert.equal(row.usage?.accounting?.provider, "anthropic");
-        assert.equal(row.usage?.accounting?.model, "fixture-model");
+      for (const call of calls) {
+        assert.equal(call?.accounting?.provider, "anthropic");
+        assert.equal(call?.accounting?.model, "fixture-model");
       }
 
-      // A completed run carries the session's total to date, exactly as supplied.
+      // A completed run carries the session's total to date, exactly as
+      // supplied, and its type says so.
       assert.equal(runs.length, 2);
-      const [first, second] = runs;
-      assert.deepEqual(first.usage, {
+      const first: CumulativeUsage | undefined = runs[0].usage;
+      const second: CumulativeUsage | undefined = runs[1].usage;
+      assert.deepEqual(first, {
         inputTokens: 13720, outputTokens: 440, cacheCreationTokens: 4000, cacheReadTokens: 8300,
       });
-      assert.deepEqual(second.usage, {
+      assert.deepEqual(second, {
         inputTokens: 18420, outputTokens: 500, cacheCreationTokens: 4000, cacheReadTokens: 12800,
       });
-      assert.ok(first.usage && second.usage);
+      assert.ok(first && second);
 
       // On the session's first run that total is what the run's three calls
       // presented and produced: each call's presented input, never its raw
       // `inputTokens`.
-      const firstRun = turns.slice(0, 3);
+      const firstRun = calls.slice(0, 3);
       const sum = (values: (number | undefined)[]) => values.reduce<number>((total, value) => total + (value ?? 0), 0);
-      assert.equal(first.usage.inputTokens, sum(firstRun.map((row) => row.usage?.accounting?.presentedTokens)));
-      assert.equal(first.usage.outputTokens, sum(firstRun.map((row) => row.usage?.outputTokens)));
-      assert.notEqual(first.usage.inputTokens, sum(firstRun.map((row) => row.usage?.inputTokens)));
+      assert.equal(first.inputTokens, sum(firstRun.map((call) => call?.accounting?.presentedTokens)));
+      assert.equal(first.outputTokens, sum(firstRun.map((call) => call?.outputTokens)));
+      assert.notEqual(first.inputTokens, sum(firstRun.map((call) => call?.inputTokens)));
 
       // On the second run it is still the session's total, not that run's
       // share (4700 presented, 60 produced). The share is the difference
       // between the two totals, which is what the run's one call reported.
-      assert.notDeepEqual([second.usage.inputTokens, second.usage.outputTokens], [4700, 60]);
-      assert.equal(second.usage.inputTokens - first.usage.inputTokens, 4700);
-      assert.equal(second.usage.outputTokens - first.usage.outputTokens, 60);
-      assert.equal(turns[3].usage?.accounting?.presentedTokens, 4700);
-      assert.equal(turns[3].usage?.outputTokens, 60);
+      assert.notDeepEqual([second.inputTokens, second.outputTokens], [4700, 60]);
+      assert.equal(second.inputTokens - first.inputTokens, 4700);
+      assert.equal(second.outputTokens - first.outputTokens, 60);
+      assert.equal(calls[3]?.accounting?.presentedTokens, 4700);
+      assert.equal(calls[3]?.outputTokens, 60);
       assert.deepEqual(said, []);
     });
 
@@ -378,15 +456,14 @@ describe("a gateway newer than this SDK", () => {
   const measured = (): Record<string, unknown> & { accounting: Record<string, unknown> } => ({
     input_tokens: 300, output_tokens: 40,
     cache_creation_tokens: 100, cache_read_tokens: 200, reasoning_tokens: 10,
-    accounting: {
-      provider: "anthropic", model: "fixture-model", presented_tokens: 600,
-      convention: "anthropic_disjoint_input_components",
-      aggregation: "sum_disjoint_provider_components",
-    },
+    accounting: { ...ACCOUNTING },
   });
-  const known: Usage = {
+  const knownTotal: CumulativeUsage = {
     inputTokens: 300, outputTokens: 40,
     cacheCreationTokens: 100, cacheReadTokens: 200, reasoningTokens: 10,
+  };
+  const knownCall: TurnUsage = {
+    ...knownTotal,
     accounting: {
       provider: "anthropic", model: "fixture-model", presentedTokens: 600,
       convention: "anthropic_disjoint_input_components",
@@ -394,7 +471,7 @@ describe("a gateway newer than this SDK", () => {
     },
   };
 
-  for (const kind of ["turn_completed", "run_completed"] as const) {
+  for (const kind of KINDS) {
     it(`${kind}: members this SDK does not know do not break the reader`, () => {
       const usage = measured();
       usage.audio_tokens = 7;
@@ -410,11 +487,12 @@ describe("a gateway newer than this SDK", () => {
       })));
       assert.deepEqual(said, []);
       assert.ok(isRunCompleted(event) || isTurnCompleted(event));
-      assert.deepEqual(event.usage, known);
       assert.ok(!("later_member" in event) && !("laterMember" in event));
       if (isRunCompleted(event)) {
+        assert.deepEqual(event.usage, knownTotal);
         assert.deepEqual([event.sessionId, event.result], ["session-1", "done"]);
       } else {
+        assert.deepEqual(event.usage, knownCall);
         assert.equal(event.stopReason, "end_turn");
       }
     });
@@ -425,7 +503,7 @@ describe("a gateway newer than this SDK", () => {
     Object.assign(usage.accounting, {
       provider: "later_provider", convention: "later_convention", aggregation: "later_aggregation",
     });
-    const { value: read, said } = withWarnings(() => usageOf(terminal("turn_completed", { usage })));
+    const { value: read, said } = withWarnings(() => callUsageOf({ usage }));
     assert.deepEqual(said, []);
     assert.deepEqual(
       [read?.accounting?.provider, read?.accounting?.convention, read?.accounting?.aggregation],
@@ -435,7 +513,7 @@ describe("a gateway newer than this SDK", () => {
 
   it("keeps the counters of a turn usage that has no accounting", () => {
     // Events written before per-call accounting existed carry bare counters.
-    const read = usageOf(terminal("turn_completed", { usage: { input_tokens: 300, output_tokens: 40 } }));
+    const read = callUsageOf({ usage: { input_tokens: 300, output_tokens: 40 } });
     assert.deepEqual(read, { inputTokens: 300, outputTokens: 40 });
   });
 });
@@ -445,59 +523,72 @@ describe("counters outside the exact integer range", () => {
   // number JSON.parse returns is no longer the number that was sent: this
   // one comes back as 18446744073709552000.
   const SENT = "18446744073709551615";
-  const ROUNDED: [string, string][] = [
-    ["a required counter", `{"input_tokens":${SENT},"output_tokens":2}`],
-    ["an optional counter", `{"input_tokens":1,"output_tokens":2,"cache_read_tokens":${SENT}}`],
-    ["the presented input", `{"input_tokens":1,"output_tokens":2,"accounting":{` +
+  const ROUNDED: [TerminalKind, string, string][] = [
+    ...KINDS.flatMap((kind): [TerminalKind, string, string][] => [
+      [kind, "a required counter", `{"input_tokens":${SENT},"output_tokens":2}`],
+      [kind, "an optional counter", `{"input_tokens":1,"output_tokens":2,"cache_read_tokens":${SENT}}`],
+    ]),
+    ["turn_completed", "the presented input", `{"input_tokens":1,"output_tokens":2,"accounting":{` +
       `"provider":"anthropic","model":"fixture-model","presented_tokens":${SENT},` +
       `"convention":"anthropic_disjoint_input_components",` +
       `"aggregation":"sum_disjoint_provider_components"}}`],
   ];
 
-  for (const kind of ["turn_completed", "run_completed"] as const) {
-    it(`${kind} keeps the largest exact counter`, () => {
-      const { value: usage, said } = withWarnings(() => usageOf(terminal(kind, { usage: {
-        input_tokens: Number.MAX_SAFE_INTEGER, output_tokens: Number.MAX_SAFE_INTEGER - 1,
+  for (const kind of KINDS) {
+    it(`${kind} keeps the largest exact counter, 2^53 - 1`, () => {
+      const top = Number.MAX_SAFE_INTEGER;
+      assert.equal(top, 2 ** 53 - 1);
+      const { value: event, said } = withWarnings(() => terminalEvent(terminal(kind, { usage: {
+        input_tokens: top, output_tokens: top, cache_creation_tokens: top,
+        cache_read_tokens: top, reasoning_tokens: top,
+        accounting: { ...ACCOUNTING, presented_tokens: top },
       } })));
       assert.deepEqual(said, []);
-      assert.equal(usage?.inputTokens, 9007199254740991);
-      assert.equal(usage?.outputTokens, 9007199254740990);
-    });
-
-    it(`${kind}: the first integer past the exact range does not fit`, () => {
-      const { value: usage, said } = withWarnings(
-        () => usageOf(terminal(kind, { usage: { input_tokens: 2 ** 53, output_tokens: 2 } })),
-      );
-      assert.equal(usage, undefined);
-      assert.equal(said.length, 1, "the usage left out is said once, not silently");
-    });
-
-    for (const [where, usage] of ROUNDED) {
-      for (const wrapper of ["agent", "mob"] as const) {
-        it(`${kind}: ${where} JSON.parse has rounded leaves the usage out on the ${wrapper} stream`, () => {
-          const payload = `{"type":"${kind}","stop_reason":"end_turn",` +
-            `"session_id":"session-1","result":"done","usage":${usage}}`;
-          const data = wrapper === "agent"
-            ? payload
-            : `{"member_id":"agent-1","timestamp_ms":7,"payload":${payload}}`;
-          const { value: envelope, said } = withWarnings(() => wrapper === "agent"
-            ? parseAgentEventFromSse({ id: null, event: kind, data })
-            : parseMobEventFromSse({ id: null, event: kind, data }));
-          const event = envelope.event;
-          assert.ok(isRunCompleted(event) || isTurnCompleted(event));
-          assert.equal(
-            event.usage, undefined,
-            "a counter that is no longer the number that was sent is not reported",
-          );
-          if (isRunCompleted(event)) {
-            assert.deepEqual([event.sessionId, event.result], ["session-1", "done"]);
-          } else {
-            assert.equal(event.stopReason, "end_turn");
-          }
-          assert.equal(said.length, 1, "the usage left out is said once, not silently");
-          assert.ok(said[0].includes(kind) && said[0].includes("usage"), said[0]);
+      const counters = {
+        inputTokens: 9007199254740991, outputTokens: 9007199254740991,
+        cacheCreationTokens: 9007199254740991, cacheReadTokens: 9007199254740991,
+        reasoningTokens: 9007199254740991,
+      };
+      if (isRunCompleted(event)) {
+        assert.deepEqual(event.usage, counters);
+      } else {
+        assert.deepEqual(event.usage, {
+          ...counters,
+          accounting: {
+            provider: "anthropic", model: "fixture-model", presentedTokens: 9007199254740991,
+            convention: "anthropic_disjoint_input_components",
+            aggregation: "sum_disjoint_provider_components",
+          },
         });
       }
+    });
+  }
+
+  for (const [kind, where, usage] of ROUNDED) {
+    for (const wrapper of ["agent", "mob"] as const) {
+      it(`${kind}: ${where} JSON.parse has rounded leaves the usage out on the ${wrapper} stream`, () => {
+        const payload = `{"type":"${kind}","stop_reason":"end_turn",` +
+          `"session_id":"session-1","result":"done","usage":${usage}}`;
+        const data = wrapper === "agent"
+          ? payload
+          : `{"member_id":"agent-1","timestamp_ms":7,"payload":${payload}}`;
+        const { value: envelope, said } = withWarnings(() => wrapper === "agent"
+          ? parseAgentEventFromSse({ id: null, event: kind, data })
+          : parseMobEventFromSse({ id: null, event: kind, data }));
+        const event = envelope.event;
+        assert.ok(isRunCompleted(event) || isTurnCompleted(event));
+        assert.equal(
+          event.usage, undefined,
+          "a counter that is no longer the number that was sent is not reported",
+        );
+        if (isRunCompleted(event)) {
+          assert.deepEqual([event.sessionId, event.result], ["session-1", "done"]);
+        } else {
+          assert.equal(event.stopReason, "end_turn");
+        }
+        assert.equal(said.length, 1, "the usage left out is said once, not silently");
+        assert.ok(said[0].includes(kind) && said[0].includes("usage"), said[0]);
+      });
     }
   }
 });

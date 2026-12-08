@@ -34,7 +34,7 @@ class TestNewSymbolsExist:
         "TurnStarted", "TextDelta", "TextComplete",
         "ToolCallRequested", "ToolResultReceived", "TurnCompleted",
         "ToolExecutionStarted", "ToolExecutionCompleted", "UnknownEvent",
-        "Usage", "ProviderTokenAccounting",
+        "TurnUsage", "CumulativeUsage", "ProviderTokenAccounting",
         "auth", "memory",
     ])
     def test_symbol_exists(self, name):
@@ -43,9 +43,10 @@ class TestNewSymbolsExist:
 
 class TestTerminalUsageExports:
     """The types of a terminal event's ``usage`` are importable from the top
-    level and are the event module's own."""
+    level and are the event module's own: one for a model call, one for a
+    session's total, named as on the wire."""
 
-    NAMES = ["Usage", "ProviderTokenAccounting"]
+    NAMES = ["TurnUsage", "CumulativeUsage", "ProviderTokenAccounting"]
 
     @pytest.mark.parametrize("name", NAMES)
     def test_symbol_is_exported_and_declared(self, name):
@@ -55,8 +56,18 @@ class TestTerminalUsageExports:
     def test_top_level_names_are_the_canonical_objects(self):
         from meerkat_meta import events
 
-        assert meerkat_meta.Usage is events.Usage
+        assert meerkat_meta.TurnUsage is events.TurnUsage
+        assert meerkat_meta.CumulativeUsage is events.CumulativeUsage
         assert meerkat_meta.ProviderTokenAccounting is events.ProviderTokenAccounting
+
+    def test_no_one_type_stands_for_both_accounts(self):
+        # A call's counters and a session's total share their member names
+        # and nothing else. No exported name can be read as either.
+        from meerkat_meta import events
+
+        assert not hasattr(meerkat_meta, "Usage")
+        assert "Usage" not in meerkat_meta.__all__
+        assert not hasattr(events, "Usage")
 
 
 class TestIdentityFirstCustomizerExports:

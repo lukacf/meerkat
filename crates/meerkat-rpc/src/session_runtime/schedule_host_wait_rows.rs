@@ -491,7 +491,7 @@ async fn a_wait_an_agent_opened_ends_at_its_deadline_as_exactly_one_turn_on_the_
             .expect("the wake's request");
         assert!(
             wake.last_messages
-                .contains("its deadline passed and the item is still open"),
+                .contains("its deadline passed and the item was still open then"),
             "the wake says why: {}",
             wake.last_messages
         );

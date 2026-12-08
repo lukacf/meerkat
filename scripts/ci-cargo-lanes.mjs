@@ -63,9 +63,10 @@
 // passes it) a pull request whose diff is known and holds neither file of
 // RELEASE_CANDIDATE_PATHS is planned as a change of nothing: no lane, the
 // reason says so, and `candidate` is false. The jobs that run on every event
-// still run, so the required CI gate reports. A candidate's pull request, a
-// pull request whose diff is unknown and every other event are planned as
-// without the flag.
+// still run, so the CI gate reports on every pull request (it is not a
+// required check: the required context is `Builder check`). A candidate's
+// pull request, a pull request whose diff is unknown and every other event
+// are planned as without the flag.
 //
 // A push runs no unit lane of its own: the rows a pull request's unit lane
 // would run (the same shards, so the same `-p` sets, because Cargo unifies

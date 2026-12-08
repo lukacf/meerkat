@@ -90,7 +90,7 @@ for entry in "${CASES[@]}"; do
   pass "${fixture}: fails with its one finding (${expected})"
 done
 
-# No fixture without a case, and so none the lint is never run on.
+# No fixture without a case: a fixture the lint is never run on pins nothing.
 while IFS= read -r path; do
   name="${path##*/}"
   known=false

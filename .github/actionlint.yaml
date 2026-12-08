@@ -1,13 +1,14 @@
 # Configuration of the workflow lint: `make workflow-lint`
 # (scripts/workflow-lint.sh) runs actionlint, the release
 # scripts/install-actionlint.sh pins, over every file under .github/workflows
-# with this file.
+# with this file. It ignores no finding: one that is not a defect gets a
+# `paths:` entry here for its file, with the reason beside the pattern.
 
-# Every configuration variable (`vars.<NAME>`) a workflow or a local action
-# reads. With this list a name that is not on it is a finding. Without it a
-# misspelled name passes: on GitHub a name no variable has evaluates to an
-# empty string, and the condition or the value that reads it changes without
-# an error. A change that reads a new variable adds its name here.
+# Every configuration variable (`vars.<NAME>`) a workflow reads. With this
+# list a name that is not on it is a finding. Without it a misspelled name
+# passes: on GitHub a name no variable has evaluates to an empty string, and
+# the condition or the value that reads it changes without an error. A change
+# that reads a new variable adds its name here.
 config-variables:
   - MEERKAT_BUILDBUDDY_BATCH_JOBS
   - MEERKAT_BUILDBUDDY_CI_IMAGE
@@ -39,16 +40,3 @@ config-variables:
   - MEERKAT_RELEASE_BUILDBUDDY
   - MEERKAT_RELEASE_BUILDBUDDY_JOBS
   - MEERKAT_SCCACHE_GCS_BUCKET
-
-# Findings that are not defects, each with its reason. A pattern is a regular
-# expression over the finding's message, and applies to its file only.
-paths:
-  .github/workflows/release.yml:
-    ignore:
-      # The full-graph validation job passes the string 'false' to
-      # buildbuddy.yml's `repository_cache` input, whose type is string
-      # ('restore' or 'false'). The value is quoted, so it is a YAML string
-      # and GitHub passes a string. The linter types the text of the value,
-      # whatever the quotes, and so reports a boolean given to a string
-      # input.
-      - 'input "repository_cache" is typed as string by reusable workflow "\./\.github/workflows/buildbuddy\.yml"\. bool value cannot be assigned'

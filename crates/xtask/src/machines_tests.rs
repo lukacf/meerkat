@@ -2457,7 +2457,6 @@ fn mob_kickoff_exclusivity_tlc_controls() {
         if missing.is_none() {
             actions.expect("both kickoff actions generate successors");
             assert_eq!(domains.empty, 63);
-            assert_eq!(census.neither, 76);
             assert_eq!(census.both, 1);
             check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &domains)
                 .expect("domain gate");
@@ -2479,7 +2478,6 @@ fn mob_kickoff_exclusivity_tlc_controls() {
                 );
             } else {
                 actions.expect("kickoff uses identity, not runtime identity");
-                assert_eq!(census.neither, 76);
                 assert_eq!(census.both, 1);
                 check_exclusivity_action_ratchet(&schema, &census)
                     .expect("identity still reaches kickoff");

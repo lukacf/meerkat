@@ -107,6 +107,13 @@ them.
 
 ### Changed
 
+- Transition-exclusivity checking now connects strict and tolerant map reads
+  at known keys and carries equality through pure map reads and set membership.
+  This closes twelve Mob work-rejection proof gaps without changing runtime
+  guards or invariants. The maintained Mob TLC supplement requires checked
+  successors from all nine Running refusal classifications and exercises
+  missing-action and reachable-overlap controls.
+
 - **The self-tests that run on every CI event fit a pull request's budget
   again.** The two jobs that run the planner's self-tests on every event
   (`make ci-lanes-selftest`, `make path-classifier-selftest`) had grown to

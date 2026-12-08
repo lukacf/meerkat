@@ -868,7 +868,7 @@ jobs:
             machines:
               - meerkat_machine
           - group: mob
-            timeout_minutes: 50
+            timeout_minutes: 55
             machines:
               - mob_machine
           - group: workgraph

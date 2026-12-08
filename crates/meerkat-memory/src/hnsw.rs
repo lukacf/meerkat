@@ -3831,6 +3831,758 @@ mod tests {
         assert_eq!(store.hnsw_point_count(), 2);
     }
 
+    /// Insert a row the way an old binary would, with metadata that does not
+    /// decode: the projection cell is NULL and nothing can say whose row it
+    /// is.
+    fn insert_undecodable_old_binary_row(db_path: &std::path::Path, point_id: i64, text: &str) {
+        let conn = Connection::open(db_path).unwrap();
+        conn.execute(
+            "INSERT INTO memory_metadata (point_id, metadata_json) VALUES (?1, ?2)",
+            params![point_id, b"{ not metadata".as_slice()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO memory_text (point_id, content) VALUES (?1, ?2)",
+            params![point_id, text.as_bytes()],
+        )
+        .unwrap();
+    }
+
+    /// The rows whose projection cell is NULL: rows of an old binary that
+    /// nothing has healed yet.
+    fn null_projection_cells(db_path: &std::path::Path) -> i64 {
+        query_i64(
+            db_path,
+            "SELECT COUNT(*) FROM memory_metadata WHERE session_id IS NULL",
+        )
+    }
+
+    /// A row an old binary wrote into a scope this store holds loaded has a
+    /// NULL projection cell, and a count of the scope's rows by that cell
+    /// does not see it. A finalization that finds such a row in the store
+    /// does what a finalization did before it could extend a live index: it
+    /// builds its scope from the database in the call, and the build heals
+    /// the cell first. The row is found after that finalization, after a
+    /// second one, which finds no such row left and adds only its own entry,
+    /// and after a reopen.
+    #[tokio::test]
+    async fn a_late_row_of_an_old_binary_is_found_after_a_finalization_on_a_loaded_scope() {
+        let dir = TempDir::new().unwrap();
+        let memory_dir = dir.path().join("memory");
+        let db_path = memory_dir.join("memory.sqlite3");
+        let session_id = SessionId::new();
+        let scope = MemorySearchScope::for_session(session_id.clone());
+        let model = CountingEmbeddingModel::over(BagOfWordsEmbeddingModel::new(DEFAULT_VOCAB_DIM));
+        let store = counting_store(&memory_dir, &model);
+        store
+            .index_scoped(request("current entry alpha bravo", &session_id))
+            .await
+            .unwrap();
+        assert_eq!(store.hnsw_point_count(), 1, "the scope is loaded");
+
+        insert_old_binary_row(&db_path, 100, &session_id, "legacy entry charlie delta");
+
+        let first = compaction_projection(&session_id, "parent-legacy-a", "revision-legacy-a");
+        store
+            .stage_compaction_batch(
+                first.clone(),
+                batch(&session_id, &["staged entry echo foxtrot"]),
+            )
+            .await
+            .unwrap();
+        model.take_embedded();
+        store.finalize_compaction_batch(&first).await.unwrap();
+        let embedded_by_the_first = model.take_embedded();
+        let texts = [
+            "legacy entry charlie delta",
+            "current entry alpha bravo",
+            "staged entry echo foxtrot",
+        ];
+        for text in texts {
+            assert_eq!(nearest(&store, &scope, text).await, text);
+        }
+        assert_eq!(
+            embedded_by_the_first, 3,
+            "the finalization built the scope from the database, every row of it"
+        );
+        assert_eq!(store.hnsw_point_count(), 3);
+        assert_eq!(
+            null_projection_cells(&db_path),
+            0,
+            "the build healed the projection cell"
+        );
+
+        let second = compaction_projection(&session_id, "parent-legacy-b", "revision-legacy-b");
+        store
+            .stage_compaction_batch(
+                second.clone(),
+                batch(&session_id, &["staged entry golf hotel"]),
+            )
+            .await
+            .unwrap();
+        model.take_embedded();
+        store.finalize_compaction_batch(&second).await.unwrap();
+        assert_eq!(
+            model.take_embedded(),
+            1,
+            "no row of an old binary is left: the finalization adds its own entry"
+        );
+        for text in texts.into_iter().chain(["staged entry golf hotel"]) {
+            assert_eq!(nearest(&store, &scope, text).await, text);
+        }
+        assert_eq!(store.hnsw_point_count(), 4);
+        drop(store);
+
+        let reopened = HnswMemoryStore::open(&memory_dir).unwrap();
+        for text in texts.into_iter().chain(["staged entry golf hotel"]) {
+            assert_eq!(nearest(&reopened, &scope, text).await, text);
+        }
+    }
+
+    /// The old binary's row need not be in the finalization's scope, and the
+    /// scope need not be loaded: with an unhealed row anywhere in the store
+    /// a finalization takes the path it took before, whole. It builds its
+    /// scope in the call, and the build heals the row on its way.
+    #[tokio::test]
+    async fn a_finalization_builds_its_scope_while_the_store_holds_an_unhealed_row_of_an_old_binary()
+     {
+        let dir = TempDir::new().unwrap();
+        let memory_dir = dir.path().join("memory");
+        let db_path = memory_dir.join("memory.sqlite3");
+        let session_id = SessionId::new();
+        let other_session_id = SessionId::new();
+        let scope = MemorySearchScope::for_session(session_id.clone());
+        let projection =
+            compaction_projection(&session_id, "parent-legacy-cold", "revision-legacy-cold");
+        let model = CountingEmbeddingModel::over(BagOfWordsEmbeddingModel::new(1024));
+        {
+            let live = counting_store(&memory_dir, &model);
+            live.index_scoped_batch(entry_batch(&session_id, "earlier", 12))
+                .await
+                .unwrap();
+            live.stage_compaction_batch(projection.clone(), entry_batch(&session_id, "staged", 5))
+                .await
+                .unwrap();
+        }
+
+        let cold = counting_store(&memory_dir, &model);
+        insert_old_binary_row(
+            &db_path,
+            500,
+            &other_session_id,
+            "legacy entry of another scope",
+        );
+        assert_eq!(cold.hnsw_index_count(), 0, "this store has loaded nothing");
+        model.take_embedded();
+        let receipt = cold.finalize_compaction_batch(&projection).await.unwrap();
+        assert_eq!(receipt.indexed_entries, 5);
+        assert_eq!(
+            model.take_embedded(),
+            17,
+            "the scope was built in the call, as before"
+        );
+        assert_eq!(cold.hnsw_point_count(), 17);
+        assert_eq!(
+            null_projection_cells(&db_path),
+            0,
+            "the build healed the other scope's row"
+        );
+        assert_eq!(
+            nearest(&cold, &scope, &entry_text("staged", 3)).await,
+            entry_text("staged", 3)
+        );
+    }
+
+    /// A row of an old binary whose metadata does not decode belongs to no
+    /// scope anyone can name: it is the store's typed fault, met by every
+    /// build of a scope. A finalization meets it where it did before, in the
+    /// build that follows its commit: when the fault is answered the stage is
+    /// finalized, its row is in the memory tables, and the scope is poisoned.
+    /// Once the row decodes, a retry of the same finalization writes nothing
+    /// more and takes no point ID, and the scope is served, every row found.
+    async fn an_undecodable_row_of_an_old_binary_fails_a_finalization_after_its_commit(
+        loaded: bool,
+    ) {
+        let dir = TempDir::new().unwrap();
+        let memory_dir = dir.path().join("memory");
+        let db_path = memory_dir.join("memory.sqlite3");
+        let session_id = SessionId::new();
+        let scope = MemorySearchScope::for_session(session_id.clone());
+        let projection =
+            compaction_projection(&session_id, "parent-undecodable", "revision-undecodable");
+        {
+            let earlier = HnswMemoryStore::open(&memory_dir).unwrap();
+            earlier
+                .index_scoped(request("current entry alpha bravo", &session_id))
+                .await
+                .unwrap();
+            earlier
+                .stage_compaction_batch(
+                    projection.clone(),
+                    batch(&session_id, &["staged entry echo foxtrot"]),
+                )
+                .await
+                .unwrap();
+        }
+        let store = HnswMemoryStore::open(&memory_dir).unwrap();
+        if loaded {
+            assert_eq!(
+                nearest(&store, &scope, "current entry alpha bravo").await,
+                "current entry alpha bravo"
+            );
+        }
+        assert_eq!(store.hnsw_index_count(), usize::from(loaded));
+
+        insert_undecodable_old_binary_row(&db_path, 100, "legacy entry charlie delta");
+
+        let err = store
+            .finalize_compaction_batch(&projection)
+            .await
+            .unwrap_err();
+        assert_eq!(err.error_code(), "memory_embedding");
+        assert_eq!(
+            query_i64(
+                &db_path,
+                "SELECT COUNT(*) FROM memory_compaction_stage WHERE state = 'finalized'",
+            ),
+            1,
+            "the stage was finalized before the fault was met"
+        );
+        assert_eq!(
+            query_i64(&db_path, "SELECT COUNT(*) FROM memory_metadata"),
+            3,
+            "and its row is in the memory tables"
+        );
+        let issued = query_i64(
+            &db_path,
+            "SELECT high_water FROM memory_allocator WHERE id = 0",
+        );
+        let err = store.search(&scope, "current", 5).await.unwrap_err();
+        assert_eq!(err.error_code(), "memory_scope_poisoned");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE memory_metadata SET metadata_json = ?1 WHERE point_id = 100",
+                params![serde_json::to_vec(&meta(&session_id)).unwrap()],
+            )
+            .unwrap();
+        }
+        let receipt = store.finalize_compaction_batch(&projection).await.unwrap();
+        assert_eq!(receipt.indexed_entries, 1);
+        assert_eq!(
+            query_i64(&db_path, "SELECT COUNT(*) FROM memory_compaction_stage"),
+            1,
+            "one stage row"
+        );
+        assert_eq!(
+            query_i64(&db_path, "SELECT COUNT(*) FROM memory_metadata"),
+            3,
+            "the retry wrote no row"
+        );
+        assert_eq!(
+            query_i64(
+                &db_path,
+                "SELECT high_water FROM memory_allocator WHERE id = 0",
+            ),
+            issued,
+            "and took no point ID"
+        );
+        for text in [
+            "legacy entry charlie delta",
+            "current entry alpha bravo",
+            "staged entry echo foxtrot",
+        ] {
+            assert_eq!(nearest(&store, &scope, text).await, text);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_undecodable_row_of_an_old_binary_fails_a_finalization_on_a_loaded_scope_after_its_commit()
+     {
+        an_undecodable_row_of_an_old_binary_fails_a_finalization_after_its_commit(true).await;
+    }
+
+    #[tokio::test]
+    async fn an_undecodable_row_of_an_old_binary_fails_a_finalization_on_an_unloaded_scope_after_its_commit()
+     {
+        an_undecodable_row_of_an_old_binary_fails_a_finalization_after_its_commit(false).await;
+    }
+
+    /// A batch indexed directly into a loaded scope, in a store that holds an
+    /// unhealed row of an old binary, does what such a batch did before: it
+    /// adds its point to the live index it finds, builds nothing and heals
+    /// nothing. The old binary's row stays out of the index until the scope
+    /// is next built.
+    #[tokio::test]
+    async fn a_batch_adds_to_a_loaded_scope_while_the_store_holds_an_unhealed_row_of_an_old_binary()
+    {
+        let dir = TempDir::new().unwrap();
+        let memory_dir = dir.path().join("memory");
+        let db_path = memory_dir.join("memory.sqlite3");
+        let session_id = SessionId::new();
+        let scope = MemorySearchScope::for_session(session_id.clone());
+        let store = HnswMemoryStore::open(&memory_dir).unwrap();
+        store
+            .index_scoped(request("current entry alpha bravo", &session_id))
+            .await
+            .unwrap();
+        insert_old_binary_row(&db_path, 100, &session_id, "legacy entry charlie delta");
+
+        store
+            .index_scoped(request("fresh entry india juliet", &session_id))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.hnsw_point_count(),
+            2,
+            "the batch added its point and built nothing"
+        );
+        assert_eq!(null_projection_cells(&db_path), 1, "and healed nothing");
+        for text in ["current entry alpha bravo", "fresh entry india juliet"] {
+            assert_eq!(nearest(&store, &scope, text).await, text);
+        }
+        let hits = store
+            .search(&scope, "legacy entry charlie delta", 10)
+            .await
+            .unwrap();
+        assert!(
+            hits.iter()
+                .all(|hit| hit.content != "legacy entry charlie delta"),
+            "the old binary's row waits for the scope's next build"
+        );
+        drop(store);
+
+        let reopened = HnswMemoryStore::open(&memory_dir).unwrap();
+        for text in [
+            "legacy entry charlie delta",
+            "current entry alpha bravo",
+            "fresh entry india juliet",
+        ] {
+            assert_eq!(nearest(&reopened, &scope, text).await, text);
+        }
+    }
+
+    /// The same where the batch finds its live index behind the scope's rows
+    /// and the old binary's row does not decode. Before, a batch into a
+    /// loaded scope judged nothing and built nothing, so it met no fault of
+    /// another row. It still succeeds, and its point joins the index it
+    /// found.
+    #[tokio::test]
+    async fn a_batch_into_a_loaded_scope_does_not_meet_the_fault_of_an_undecodable_old_binary_row()
+    {
+        let dir = TempDir::new().unwrap();
+        let memory_dir = dir.path().join("memory");
+        let db_path = memory_dir.join("memory.sqlite3");
+        let session_id = SessionId::new();
+        let scope = MemorySearchScope::for_session(session_id.clone());
+        let store = HnswMemoryStore::open(&memory_dir).unwrap();
+        store
+            .index_scoped(request("current entry alpha bravo", &session_id))
+            .await
+            .unwrap();
+        let other = HnswMemoryStore::open(&memory_dir).unwrap();
+        other
+            .index_scoped(request("foreign entry kilo lima", &session_id))
+            .await
+            .unwrap();
+        insert_undecodable_old_binary_row(&db_path, 100, "legacy entry charlie delta");
+
+        let receipt = store
+            .index_scoped(request("fresh entry india juliet", &session_id))
+            .await
+            .unwrap();
+        assert_eq!(receipt.indexed_entries, 1);
+        assert_eq!(
+            store.hnsw_point_count(),
+            2,
+            "its point joined the index it found"
+        );
+        assert_eq!(
+            query_i64(&db_path, "SELECT COUNT(*) FROM memory_metadata"),
+            4,
+            "the batch's row is durable"
+        );
+        for text in ["current entry alpha bravo", "fresh entry india juliet"] {
+            assert_eq!(nearest(&store, &scope, text).await, text);
+        }
+    }
+
+    /// Remove one row of a scope from both tables, as the rollback of the
+    /// batch that wrote it does.
+    fn remove_row(db_path: &std::path::Path, point_id: i64) {
+        let conn = Connection::open(db_path).unwrap();
+        conn.execute(
+            "DELETE FROM memory_metadata WHERE point_id = ?1",
+            params![point_id],
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM memory_text WHERE point_id = ?1",
+            params![point_id],
+        )
+        .unwrap();
+    }
+
+    fn highest_point_id(db_path: &std::path::Path) -> i64 {
+        query_i64(db_path, "SELECT MAX(point_id) FROM memory_metadata")
+    }
+
+    /// A batch that judged nothing leaves an index nothing has judged. Here
+    /// the index holds a row that left and lacks one another store added
+    /// when such a batch extends it, and another read then heals the old
+    /// binary's row. The next finalization finds no such row, judges the
+    /// index, and does not take it as current: it builds the scope, the row
+    /// that left is not served and the other store's row is found.
+    #[tokio::test]
+    async fn an_index_a_batch_extended_without_judging_it_is_built_at_the_next_judgment() {
+        let dir = TempDir::new().unwrap();
+        let memory_dir = dir.path().join("memory");
+        let db_path = memory_dir.join("memory.sqlite3");
+        let session_id = SessionId::new();
+        let other_session_id = SessionId::new();
+        let scope = MemorySearchScope::for_session(session_id.clone());
+        let store = HnswMemoryStore::open(&memory_dir).unwrap();
+        store
+            .index_scoped_batch(batch(
+                &session_id,
+                &["kept entry alpha", "leaving entry bravo"],
+            ))
+            .await
+            .unwrap();
+        remove_row(&db_path, 1);
+        let other = HnswMemoryStore::open(&memory_dir).unwrap();
+        other
+            .index_scoped(request("newcomer entry charlie", &session_id))
+            .await
+            .unwrap();
+        insert_old_binary_row(
+            &db_path,
+            100,
+            &other_session_id,
+            "legacy entry of another scope",
+        );
+
+        store
+            .index_scoped(request("fresh entry delta", &session_id))
+            .await
+            .unwrap();
+
+        // An enumeration of the old binary's scope heals its row.
+        let enumerated = store
+            .enumerate_scoped(
+                &MemorySearchScope::for_session(other_session_id),
+                enumeration(10, 0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(enumerated.records.len(), 1);
+        assert_eq!(null_projection_cells(&db_path), 0);
+
+        let projection = compaction_projection(&session_id, "parent-unjudged", "revision-unjudged");
+        store
+            .stage_compaction_batch(
+                projection.clone(),
+                batch(&session_id, &["staged entry echo"]),
+            )
+            .await
+            .unwrap();
+        store.finalize_compaction_batch(&projection).await.unwrap();
+        for text in [
+            "kept entry alpha",
+            "newcomer entry charlie",
+            "fresh entry delta",
+            "staged entry echo",
+        ] {
+            assert_eq!(nearest(&store, &scope, text).await, text);
+        }
+        let hits = store
+            .search(&scope, "leaving entry bravo", 10)
+            .await
+            .unwrap();
+        assert!(
+            hits.iter().all(|hit| hit.content != "leaving entry bravo"),
+            "the row that left its scope is not served"
+        );
+        assert_eq!(store.hnsw_point_count(), 4);
+    }
+
+    /// A point ID is issued once. The rollback of a batch that committed
+    /// removes its rows and leaves the allocator's counter where it stood,
+    /// and so does the removal of the highest row: the next row takes an ID
+    /// above every ID ever issued, in the same process and after a reopen.
+    /// The judgment of a live index by its rows' count and highest ID rests
+    /// on this.
+    #[tokio::test]
+    async fn a_point_id_is_not_issued_again_after_its_row_left() {
+        let dir = TempDir::new().unwrap();
+        let memory_dir = dir.path().join("memory");
+        let db_path = memory_dir.join("memory.sqlite3");
+        let session_id = SessionId::new();
+        let store = HnswMemoryStore::open(&memory_dir).unwrap();
+        store
+            .index_scoped_batch(batch(&session_id, &["kept zero", "kept one"]))
+            .await
+            .unwrap();
+        assert_eq!(highest_point_id(&db_path), 1);
+
+        // A batch whose rows committed (IDs 2 and 3) and were rolled back.
+        store.arm_hnsw_insert_failure_after(0);
+        store
+            .index_scoped_batch(batch(
+                &session_id,
+                &["rolled back two", "rolled back three"],
+            ))
+            .await
+            .unwrap_err();
+        store.arm_hnsw_insert_failure_after(-1);
+        assert_eq!(highest_point_id(&db_path), 1, "the batch's rows are gone");
+
+        store
+            .index_scoped(request("after the rollback", &session_id))
+            .await
+            .unwrap();
+        assert_eq!(
+            highest_point_id(&db_path),
+            4,
+            "the rolled back IDs 2 and 3 are not issued again"
+        );
+
+        // The highest row leaves; the store is reopened.
+        remove_row(&db_path, 4);
+        drop(store);
+        let reopened = HnswMemoryStore::open(&memory_dir).unwrap();
+        reopened
+            .index_scoped(request("after the reopen", &session_id))
+            .await
+            .unwrap();
+        assert_eq!(
+            highest_point_id(&db_path),
+            5,
+            "ID 4 is not issued again after its row left and the store was reopened"
+        );
+    }
+
+    /// A live index that holds a row which has since left its scope, while
+    /// another writer added one: the scope has as many rows as the index
+    /// holds, and a different highest ID, because the newcomer's ID is above
+    /// every ID ever issued. The next finalization by the store that holds
+    /// the index does not extend it: it builds the scope from the database.
+    /// The row that left is not served, and the newcomer is found.
+    #[tokio::test]
+    async fn a_finalization_does_not_extend_an_index_that_holds_a_row_that_left() {
+        let dir = TempDir::new().unwrap();
+        let memory_dir = dir.path().join("memory");
+        let db_path = memory_dir.join("memory.sqlite3");
+        let session_id = SessionId::new();
+        let scope = MemorySearchScope::for_session(session_id.clone());
+        let store = HnswMemoryStore::open(&memory_dir).unwrap();
+        store
+            .index_scoped_batch(batch(
+                &session_id,
+                &["kept entry alpha", "leaving entry bravo"],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(store.hnsw_point_count(), 2);
+
+        remove_row(&db_path, 1);
+        let other = HnswMemoryStore::open(&memory_dir).unwrap();
+        other
+            .index_scoped(request("newcomer entry charlie", &session_id))
+            .await
+            .unwrap();
+        assert_eq!(highest_point_id(&db_path), 2);
+        assert_eq!(
+            query_i64(&db_path, "SELECT COUNT(*) FROM memory_metadata"),
+            2,
+            "as many rows as the first store's index holds"
+        );
+
+        let projection = compaction_projection(&session_id, "parent-left", "revision-left");
+        store
+            .stage_compaction_batch(
+                projection.clone(),
+                batch(&session_id, &["staged entry delta"]),
+            )
+            .await
+            .unwrap();
+        store.finalize_compaction_batch(&projection).await.unwrap();
+        assert_eq!(
+            store.hnsw_point_count(),
+            3,
+            "the finalization built the scope from the database"
+        );
+
+        for text in [
+            "kept entry alpha",
+            "newcomer entry charlie",
+            "staged entry delta",
+        ] {
+            assert_eq!(nearest(&store, &scope, text).await, text);
+        }
+        let hits = store
+            .search(&scope, "leaving entry bravo", 10)
+            .await
+            .unwrap();
+        assert!(
+            hits.iter().all(|hit| hit.content != "leaving entry bravo"),
+            "the row that left its scope is not served"
+        );
+    }
+
+    /// The same for a batch indexed directly: it builds the index again.
+    #[tokio::test]
+    async fn a_batch_does_not_extend_an_index_that_holds_a_row_that_left() {
+        let dir = TempDir::new().unwrap();
+        let memory_dir = dir.path().join("memory");
+        let db_path = memory_dir.join("memory.sqlite3");
+        let session_id = SessionId::new();
+        let scope = MemorySearchScope::for_session(session_id.clone());
+        let store = HnswMemoryStore::open(&memory_dir).unwrap();
+        store
+            .index_scoped_batch(batch(
+                &session_id,
+                &["kept entry alpha", "leaving entry bravo"],
+            ))
+            .await
+            .unwrap();
+
+        remove_row(&db_path, 1);
+        let other = HnswMemoryStore::open(&memory_dir).unwrap();
+        other
+            .index_scoped(request("newcomer entry charlie", &session_id))
+            .await
+            .unwrap();
+
+        store
+            .index_scoped(request("fresh entry delta", &session_id))
+            .await
+            .unwrap();
+        assert_eq!(store.hnsw_point_count(), 3);
+        for text in [
+            "kept entry alpha",
+            "newcomer entry charlie",
+            "fresh entry delta",
+        ] {
+            assert_eq!(nearest(&store, &scope, text).await, text);
+        }
+        let hits = store
+            .search(&scope, "leaving entry bravo", 10)
+            .await
+            .unwrap();
+        assert!(hits.iter().all(|hit| hit.content != "leaving entry bravo"));
+    }
+
+    /// The store a host opens to settle a session that no live agent holds
+    /// has loaded nothing. Its reporting finalization answers the stage's
+    /// records and does no index work: no text is embedded and no scope is
+    /// loaded, whatever the scope already holds.
+    #[tokio::test]
+    async fn a_finalization_by_a_store_that_never_loaded_the_scope_embeds_nothing() {
+        let dir = TempDir::new().unwrap();
+        let memory_dir = dir.path().join("memory");
+        let session_id = SessionId::new();
+        let projection = compaction_projection(&session_id, "parent-cold", "revision-cold");
+        let model = CountingEmbeddingModel::over(BagOfWordsEmbeddingModel::new(1024));
+        {
+            let live = counting_store(&memory_dir, &model);
+            live.index_scoped_batch(entry_batch(&session_id, "earlier", 60))
+                .await
+                .unwrap();
+            live.stage_compaction_batch(projection.clone(), entry_batch(&session_id, "staged", 9))
+                .await
+                .unwrap();
+        }
+
+        let cold = counting_store(&memory_dir, &model);
+        model.take_embedded();
+        let published = cold
+            .finalize_compaction_batch_reporting(&projection)
+            .await
+            .unwrap();
+        assert_eq!(
+            published
+                .iter()
+                .map(|record| record.content.clone())
+                .collect::<Vec<_>>(),
+            (0..9)
+                .map(|index| entry_text("staged", index))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(model.take_embedded(), 0);
+        assert_eq!(cold.hnsw_index_count(), 0);
+        assert!(
+            cold.finalize_compaction_batch_reporting(&projection)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(model.take_embedded(), 0);
+        assert_eq!(cold.hnsw_index_count(), 0);
+    }
+
+    /// A finalization that extends a loaded index, or finds its scope not
+    /// loaded, reads none of the scope's earlier rows, so it does not meet a
+    /// text row that was corrupted after the scope was loaded: it publishes
+    /// its stage and the loaded index gains it. The corruption is reported,
+    /// typed, by the reads that meet the row: a search whose candidates
+    /// include it, and the scope's next build.
+    #[tokio::test]
+    async fn a_text_row_corrupted_after_its_scope_was_loaded_fails_the_reads_that_meet_it() {
+        let dir = TempDir::new().unwrap();
+        let memory_dir = dir.path().join("memory");
+        let db_path = memory_dir.join("memory.sqlite3");
+        let session_id = SessionId::new();
+        let scope = MemorySearchScope::for_session(session_id.clone());
+        let store = HnswMemoryStore::open(&memory_dir).unwrap();
+        store
+            .index_scoped(request("current entry alpha bravo", &session_id))
+            .await
+            .unwrap();
+        assert_eq!(store.hnsw_point_count(), 1, "the scope is loaded");
+        corrupt_text_bytes(&db_path, &[0xff, 0x00, 0x41]);
+
+        let projection = compaction_projection(&session_id, "parent-corrupt", "revision-corrupt");
+        store
+            .stage_compaction_batch(
+                projection.clone(),
+                batch(&session_id, &["staged entry echo foxtrot"]),
+            )
+            .await
+            .unwrap();
+        let receipt = store.finalize_compaction_batch(&projection).await.unwrap();
+        assert_eq!(receipt.indexed_entries, 1);
+        assert_eq!(
+            store.hnsw_point_count(),
+            2,
+            "the loaded index gained the stage's entry"
+        );
+
+        // One candidate, the stage's entry: the corrupt row is not read.
+        assert_eq!(
+            nearest(&store, &scope, "staged entry echo foxtrot").await,
+            "staged entry echo foxtrot"
+        );
+        // Both rows are candidates: the corrupt one fails the search.
+        let err = store
+            .search(&scope, "staged entry echo foxtrot", 5)
+            .await
+            .unwrap_err();
+        assert_eq!(err.error_code(), "memory_text_corruption");
+
+        let reopened = HnswMemoryStore::open(&memory_dir).unwrap();
+        let err = reopened
+            .search(&scope, "staged entry echo foxtrot", 1)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.error_code(),
+            "memory_text_corruption",
+            "the scope's next build reads every row"
+        );
+    }
+
     #[tokio::test]
     async fn test_hnsw_index_and_search() {
         let dir = TempDir::new().unwrap();

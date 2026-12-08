@@ -6,21 +6,6 @@ All notable changes to the Python SDK are documented here.
 
 ### Added
 
-- A review-by time on an agent's memory records: the time after which a
-  record is due for a second look. `remember_agent_memory` takes
-  `review_by_ms` (milliseconds since the Unix epoch).
-  `update_agent_memory` takes `review_by_ms` to set or move the time and
-  `clear_review_by=True` to clear it; an update that names neither keeps
-  the time as it is, and one that names both raises `ValueError` before
-  anything is sent. `AgentMemoryRecord`, `AgentMemoryUpdateResult` and
-  `AgentMemoryRecordMeta` carry `review_by_ms`, the time the record holds
-  (`None` where it holds none), so a recall and a manifest show it. The
-  record is written first and its time second: where the time could not
-  be stored the write stands, and `review_by_not_stored` on
-  `AgentMemoryRecord` and `AgentMemoryUpdateResult` says why. A gateway
-  that keeps no review-by times ignores the param, and its answer names
-  neither member.
-
 - `RunCompleted` and `TurnCompleted` gain an optional `usage` field.
   `RunCompleted.usage` is the session's total to date, not this run's
   share: a `CumulativeUsage` (`input_tokens`, `output_tokens` and the
@@ -39,6 +24,21 @@ All notable changes to the Python SDK are documented here.
   - `usage` is the last field in each class, so existing positional
     arguments and positional patterns keep their meaning.
   - See the Meta changelog for what to add up and what not to.
+
+- A review-by time on an agent's memory records: the time after which a
+  record is due for a second look. `remember_agent_memory` takes
+  `review_by_ms` (milliseconds since the Unix epoch).
+  `update_agent_memory` takes `review_by_ms` to set or move the time and
+  `clear_review_by=True` to clear it; an update that names neither keeps
+  the time as it is, and one that names both raises `ValueError` before
+  anything is sent. `AgentMemoryRecord`, `AgentMemoryUpdateResult` and
+  `AgentMemoryRecordMeta` carry `review_by_ms`, the time the record holds
+  (`None` where it holds none), so a recall and a manifest show it. The
+  record is written first and its time second: where the time could not
+  be stored the write stands, and `review_by_not_stored` on
+  `AgentMemoryRecord` and `AgentMemoryUpdateResult` says why. A gateway
+  that keeps no review-by times ignores the param, and its answer names
+  neither member.
 
 ## 0.9.21
 

@@ -4,20 +4,6 @@
 
 ### Added
 
-- A review-by time on an agent's memory records: the time after which a
-  record is due for a second look. `rememberAgentMemory` takes
-  `reviewByMs` (milliseconds since the Unix epoch). `updateAgentMemory`
-  takes `reviewByMs` too: a number sets or moves the time, `null` clears
-  it, and an update that leaves the member out keeps the time as it is.
-  `AgentMemoryRecord` and `AgentMemoryRecordMeta` carry `reviewByMs` where
-  the record holds a time, so a recall and a manifest show it, and
-  `AgentMemoryUpdateResult` carries it after an update that named one
-  (`null` once cleared). The record is written first and its time second:
-  where the time could not be stored the write stands, and
-  `reviewByNotStored` on `AgentMemoryRecord` and `AgentMemoryUpdateResult`
-  says why. A gateway that keeps no review-by times ignores the member,
-  and its answer names neither.
-
 - `RunCompletedEvent` and `TurnCompletedEvent` gain an optional `usage`
   member. On `run_completed` it is the session's total to date, not this
   run's share: a `CumulativeUsage` (`inputTokens`, `outputTokens` and the
@@ -35,6 +21,20 @@
     counter above `Number.MAX_SAFE_INTEGER` does not fit: `JSON.parse` has
     already rounded it. The SDK computes nothing.
   - See the Meta changelog for what to add up and what not to.
+
+- A review-by time on an agent's memory records: the time after which a
+  record is due for a second look. `rememberAgentMemory` takes
+  `reviewByMs` (milliseconds since the Unix epoch). `updateAgentMemory`
+  takes `reviewByMs` too: a number sets or moves the time, `null` clears
+  it, and an update that leaves the member out keeps the time as it is.
+  `AgentMemoryRecord` and `AgentMemoryRecordMeta` carry `reviewByMs` where
+  the record holds a time, so a recall and a manifest show it, and
+  `AgentMemoryUpdateResult` carries it after an update that named one
+  (`null` once cleared). The record is written first and its time second:
+  where the time could not be stored the write stands, and
+  `reviewByNotStored` on `AgentMemoryRecord` and `AgentMemoryUpdateResult`
+  says why. A gateway that keeps no review-by times ignores the member,
+  and its answer names neither.
 
 ## 0.9.21
 

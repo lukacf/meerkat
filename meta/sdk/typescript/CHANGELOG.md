@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Added
+
+- A review-by time on an agent's memory records: the time after which a
+  record is due for a second look. `rememberAgentMemory` takes
+  `reviewByMs` (milliseconds since the Unix epoch). `updateAgentMemory`
+  takes `reviewByMs` too: a number sets or moves the time, `null` clears
+  it, and an update that leaves the member out keeps the time as it is.
+  `AgentMemoryRecord` and `AgentMemoryRecordMeta` carry `reviewByMs` where
+  the record holds a time, so a recall and a manifest show it, and
+  `AgentMemoryUpdateResult` carries it after an update that named one
+  (`null` once cleared). The record is written first and its time second:
+  where the time could not be stored the write stands, and
+  `reviewByNotStored` on `AgentMemoryRecord` and `AgentMemoryUpdateResult`
+  says why. A gateway that keeps no review-by times ignores the member,
+  and its answer names neither.
+
 ## 0.9.21
 
 A gateway with the next-run instruction change answers `applies_at_next_run`

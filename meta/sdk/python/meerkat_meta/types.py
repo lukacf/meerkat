@@ -1475,6 +1475,30 @@ def _optional_record_id(data: dict[str, Any], context: str) -> str | None:
     return record_id
 
 
+def _optional_review_by_ms(data: dict[str, Any], context: str) -> int | None:
+    """The optional `review_by_ms` of an agent memory answer: the record's
+    review-by time in milliseconds since the Unix epoch."""
+    review_by_ms = data.get("review_by_ms")
+    if review_by_ms is None:
+        return None
+    if (
+        isinstance(review_by_ms, bool)
+        or not isinstance(review_by_ms, int)
+        or review_by_ms < 0
+    ):
+        raise ValueError(f"{context}.review_by_ms must be a non-negative integer")
+    return review_by_ms
+
+
+def _optional_review_by_not_stored(data: dict[str, Any], context: str) -> str | None:
+    """The optional `review_by_not_stored` of an agent memory answer: why a
+    review-by time the call named was not stored."""
+    reason = data.get("review_by_not_stored")
+    if reason is not None and not isinstance(reason, str):
+        raise ValueError(f"{context}.review_by_not_stored must be a string")
+    return reason
+
+
 @dataclass(frozen=True)
 class AgentMemoryRecord:
     """Identity-scoped durable agent memory record."""
@@ -1487,6 +1511,13 @@ class AgentMemoryRecord:
     # The record's id: it stays the same across updates, while `memory_id`
     # names one version. Absent with a provider that keeps no record ids.
     record_id: str | None = None
+    # The record's review-by time, in milliseconds since the Unix epoch: the
+    # time after which it is due for a second look. `None` for a record that
+    # holds none.
+    review_by_ms: int | None = None
+    # Why the review-by time a remember named was not stored. The record was
+    # written all the same. `None` when the time was stored or none was named.
+    review_by_not_stored: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AgentMemoryRecord:
@@ -1514,6 +1545,10 @@ class AgentMemoryRecord:
             created_at_ms=created_at_ms,
             updated_at_ms=updated_at_ms,
             record_id=_optional_record_id(data, "agent_memory_record"),
+            review_by_ms=_optional_review_by_ms(data, "agent_memory_record"),
+            review_by_not_stored=_optional_review_by_not_stored(
+                data, "agent_memory_record"
+            ),
         )
 
 
@@ -1603,6 +1638,15 @@ class AgentMemoryUpdateResult:
     # The record's id, which the update leaves as it was. Absent with a
     # provider that keeps no record ids.
     record_id: str | None = None
+    # The record's review-by time after an update that set or moved it, in
+    # milliseconds since the Unix epoch. `None` after an update that cleared
+    # it, and after one that named no time, which leaves the record's time
+    # as it was.
+    review_by_ms: int | None = None
+    # Why the review-by change an update named was not stored. The update
+    # stands all the same. `None` when the change was stored or none was
+    # named.
+    review_by_not_stored: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AgentMemoryUpdateResult:
@@ -1618,6 +1662,10 @@ class AgentMemoryUpdateResult:
             memory_id=memory_id,
             supersedes=supersedes,
             record_id=_optional_record_id(data, "agent_memory_update_result"),
+            review_by_ms=_optional_review_by_ms(data, "agent_memory_update_result"),
+            review_by_not_stored=_optional_review_by_not_stored(
+                data, "agent_memory_update_result"
+            ),
         )
 
 
@@ -1632,6 +1680,9 @@ class AgentMemoryRecordMeta:
     rank: int | None
     # The record's id: `id` names the record's active version.
     record_id: str | None = None
+    # The record's review-by time, in milliseconds since the Unix epoch.
+    # `None` for a record that holds none.
+    review_by_ms: int | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AgentMemoryRecordMeta:
@@ -1655,6 +1706,7 @@ class AgentMemoryRecordMeta:
             age_days=age_days,
             rank=rank,
             record_id=_optional_record_id(data, "agent_memory_record_meta"),
+            review_by_ms=_optional_review_by_ms(data, "agent_memory_record_meta"),
         )
 
 

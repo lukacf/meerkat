@@ -2533,6 +2533,159 @@ describe("MobHandle.updateAgentMemory()", () => {
   });
 });
 
+describe("a review-by time on the agent memory calls", () => {
+  // A review-by time in milliseconds since the Unix epoch, and a later one.
+  const reviewByMs = 1_935_878_399_999;
+  const laterReviewByMs = 1_956_528_000_000;
+  const record = {
+    memory_id: "mem-1",
+    title: "Harbour rota",
+    body: "The harbour rota changes in May.",
+    tags: [],
+    created_at_ms: 1,
+    updated_at_ms: 1,
+    record_id: "mem-1",
+  };
+
+  it("leaves only when the call names it, and is read where answered", async () => {
+    const { handle, calls, setResponse } = createMockRuntime();
+
+    setResponse(() => ({ ...record, review_by_ms: reviewByMs }));
+    const remembered = await handle.rememberAgentMemory("identity:desk", {
+      title: "Harbour rota",
+      body: "The harbour rota changes in May.",
+      reviewByMs,
+    });
+    assert.deepEqual(calls[0].params, {
+      identity: "identity:desk",
+      title: "Harbour rota",
+      body: "The harbour rota changes in May.",
+      review_by_ms: reviewByMs,
+    });
+    assert.equal(remembered.reviewByMs, reviewByMs);
+    assert.equal(remembered.reviewByNotStored, undefined);
+
+    setResponse(() => ({
+      memory_id: "mem-2",
+      supersedes: "mem-1",
+      record_id: "mem-1",
+      review_by_ms: laterReviewByMs,
+    }));
+    const moved = await handle.updateAgentMemory("identity:desk", null, {
+      recordId: "mem-1",
+      title: "Harbour rota",
+      body: "The harbour rota changes in June.",
+      reviewByMs: laterReviewByMs,
+    });
+    assert.deepEqual(calls[1].params, {
+      identity: "identity:desk",
+      record_id: "mem-1",
+      title: "Harbour rota",
+      body: "The harbour rota changes in June.",
+      review_by_ms: laterReviewByMs,
+    });
+    assert.equal(moved.reviewByMs, laterReviewByMs);
+
+    setResponse(() => ({
+      records: [{ ...record, memory_id: "mem-2", review_by_ms: laterReviewByMs }],
+    }));
+    const recalled = await handle.recallAgentMemory("identity:desk", { recordId: "mem-1" });
+    assert.equal(recalled[0]!.reviewByMs, laterReviewByMs);
+
+    setResponse(() => ({
+      records: [
+        { id: "mem-9", kind: "fact", title: "Harbour office", age_days: 0 },
+        {
+          id: "mem-2",
+          kind: "fact",
+          title: "Harbour rota",
+          age_days: 0,
+          record_id: "mem-1",
+          review_by_ms: laterReviewByMs,
+        },
+      ],
+    }));
+    const manifest = await handle.manifestAgentMemory("identity:desk", { tier: "full" });
+    // A row of a record that holds no time carries no member of one.
+    assert.equal("reviewByMs" in manifest[0]!, false);
+    assert.equal(manifest[1]!.reviewByMs, laterReviewByMs);
+  });
+
+  it("is kept by an update that names none, cleared by null, and reported when not stored", async () => {
+    const { handle, calls, setResponse } = createMockRuntime();
+    const edit = { title: "T", body: "B" };
+
+    // Kept: no member of a time leaves, and the answer carries none.
+    setResponse(() => ({ memory_id: "mem-2", supersedes: "mem-1" }));
+    const kept = await handle.updateAgentMemory("identity:desk", "mem-1", edit);
+    assert.deepEqual(calls[0].params, {
+      identity: "identity:desk",
+      memory_id: "mem-1",
+      title: "T",
+      body: "B",
+    });
+    assert.equal("reviewByMs" in kept, false);
+    assert.equal("reviewByNotStored" in kept, false);
+
+    // Cleared: null leaves, and the answer's null is the record holding no time.
+    setResponse(() => ({ memory_id: "mem-3", supersedes: "mem-2", review_by_ms: null }));
+    const cleared = await handle.updateAgentMemory("identity:desk", "mem-2", {
+      ...edit,
+      reviewByMs: null,
+    });
+    assert.deepEqual(calls[1].params, {
+      identity: "identity:desk",
+      memory_id: "mem-2",
+      title: "T",
+      body: "B",
+      review_by_ms: null,
+    });
+    assert.equal(cleared.reviewByMs, null);
+
+    // Not stored: the update stands and the answer says why its time does not.
+    setResponse(() => ({
+      memory_id: "mem-4",
+      supersedes: "mem-3",
+      review_by_not_stored: "agent memory unsupported operation: no times",
+    }));
+    const notStored = await handle.updateAgentMemory("identity:desk", "mem-3", {
+      ...edit,
+      reviewByMs,
+    });
+    assert.equal(notStored.memoryId, "mem-4");
+    assert.equal("reviewByMs" in notStored, false);
+    assert.equal(
+      notStored.reviewByNotStored,
+      "agent memory unsupported operation: no times",
+    );
+  });
+
+  it("is not read from an answer whose review_by_ms is no time", async () => {
+    const { handle, setResponse } = createMockRuntime();
+    for (const noTime of ["2031-05-06", 1.5, -5, true]) {
+      setResponse(() => ({ ...record, review_by_ms: noTime }));
+      await assert.rejects(
+        handle.rememberAgentMemory("identity:desk", { title: "T", body: "B" }),
+        /review_by_ms/,
+      );
+      setResponse(() => ({ memory_id: "mem-2", supersedes: "mem-1", review_by_ms: noTime }));
+      await assert.rejects(
+        handle.updateAgentMemory("identity:desk", "mem-1", { title: "T", body: "B" }),
+        /review_by_ms/,
+      );
+      setResponse(() => ({
+        records: [{ id: "mem-1", kind: "fact", title: "T", age_days: 0, review_by_ms: noTime }],
+      }));
+      await assert.rejects(handle.manifestAgentMemory("identity:desk"), /review_by_ms/);
+    }
+    setResponse(() => ({ memory_id: "mem-2", supersedes: "mem-1", review_by_not_stored: 7 }));
+    await assert.rejects(
+      handle.updateAgentMemory("identity:desk", "mem-1", { title: "T", body: "B" }),
+      /review_by_not_stored/,
+    );
+  });
+});
+
 describe("MobHandle.manifestAgentMemory()", () => {
   it("sends meta/agent_memory/manifest and parses record metas", async () => {
     const { handle, calls, setResponse } = createMockRuntime();

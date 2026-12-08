@@ -2316,6 +2316,11 @@ export class MetaRuntime {
       runtimeOptions.console_list_nested_mobs =
         this._config.consoleListNestedMobs;
     }
+    if (this._config.consoleLogRetentionMs !== null) {
+      runtimeOptions.console_log = {
+        retention_ms: this._config.consoleLogRetentionMs,
+      };
+    }
     if (this._config.httpListen) {
       runtimeOptions.http_listen = this._config.httpListen;
     }

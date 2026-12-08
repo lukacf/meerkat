@@ -2044,6 +2044,10 @@ class MetaRuntime:
             runtime_options["console_list_nested_mobs"] = (
                 self._config.console_list_nested_mobs
             )
+        if self._config.console_log_retention_ms is not None:
+            runtime_options["console_log"] = {
+                "retention_ms": self._config.console_log_retention_ms
+            }
         if self._config.console_fetch_timeout_ms is not None:
             runtime_options["console_fetch_timeout_ms"] = (
                 self._config.console_fetch_timeout_ms

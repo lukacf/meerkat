@@ -385,6 +385,20 @@ describe("MetaRuntime", () => {
     assert.equal(params.runtime_options.console_list_nested_mobs, false);
   });
 
+  it("builds console_log runtime option only when a retention is set", () => {
+    const { rt } = createMockRuntime();
+
+    const unset = (rt as any)._buildInitParams();
+    assert.equal("console_log" in (unset.runtime_options ?? {}), false);
+
+    (rt as any)._config.consoleLogRetentionMs = 2_592_000_000;
+    const params = (rt as any)._buildInitParams();
+
+    assert.deepEqual(params.runtime_options.console_log, {
+      retention_ms: 2_592_000_000,
+    });
+  });
+
   it("builds access_config_path runtime option", () => {
     const { rt } = createMockRuntime();
     (rt as any)._config.accessConfigPath = "config/access.toml";

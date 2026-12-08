@@ -17,6 +17,9 @@ from .models import AuthBindingRef, NativeRealm, ToolArtifactRef
 
 _log = logging.getLogger("meerkat_meta")
 
+# The shortest console log retention a gateway takes: one hour.
+CONSOLE_LOG_MIN_RETENTION_MS = 60 * 60 * 1_000
+
 if TYPE_CHECKING:
     # Named by the annotation of `MetaBuilder.build`, which imports it when
     # it runs. Without this a type checker cannot tell what `build` returns.
@@ -36,6 +39,7 @@ class MetaBuilderConfig:
     runtime_store: Any | None = None
     console_read_only: bool | None = None
     console_list_nested_mobs: bool | None = None
+    console_log_retention_ms: int | None = None
     console_fetch_timeout_ms: int | None = None
     console_require_app_auth: bool | None = None
     console_config_path: str | None = None
@@ -993,6 +997,32 @@ class MetaBuilder:
         ``consoleListNestedMobs``.
         """
         self._config.console_list_nested_mobs = bool(listed)
+        return self
+
+    def console_log(self, *, retention_ms: int) -> MetaBuilder:
+        """Declare how long the console log keeps the frames retention removes.
+
+        Emitted as ``runtime_options.console_log = {"retention_ms": N}``, a
+        whole number of milliseconds, at least 3600000 (one hour). The
+        gateway then removes, at its start and every hour, the console log's
+        frames older than that from the old end of the log, and keeps the
+        frames a person looks back for however old they are: send records,
+        private replies, agent lifecycle records, app locators and the
+        record of each removal. Without this call nothing is sent and the
+        console log keeps every frame. A gateway older than the option
+        refuses the launch as an unsupported runtime option. Mirrors the
+        TypeScript builder's ``consoleLog``.
+        """
+        if isinstance(retention_ms, bool) or not isinstance(retention_ms, int):
+            raise ValueError(
+                "console_log retention_ms must be a whole number of milliseconds"
+            )
+        if retention_ms < CONSOLE_LOG_MIN_RETENTION_MS:
+            raise ValueError(
+                "console_log retention_ms must be at least "
+                f"{CONSOLE_LOG_MIN_RETENTION_MS} (one hour)"
+            )
+        self._config.console_log_retention_ms = retention_ms
         return self
 
     def console_auth_required(self, required: bool) -> MetaBuilder:

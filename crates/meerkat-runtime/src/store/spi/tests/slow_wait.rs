@@ -1,6 +1,8 @@
 //! A call that waits for a scope says who holds it: the scope, the store
 //! call that has it, and for how long. The record behind that line names a
-//! call only while it holds the scope.
+//! call only while it holds the scope. A call that waits for the store's
+//! gate, or for the end of a controller custody of the in-memory image,
+//! says what it waits behind in the same way.
 
 use super::*;
 use crate::store::spi::RUNTIME_FAMILY;
@@ -238,4 +240,163 @@ async fn a_call_dropped_in_the_wait_for_a_later_scope_leaves_no_holder_behind() 
         "a dropped call is still counted in the queue it left"
     );
     drop(held);
+}
+
+// A call that waits for a share of the store's gate behind a cross-scope
+// read says which read is queued for the gate whole, and that read says
+// which call inside the gate has held a scope longest.
+#[tokio::test(start_paused = true)]
+async fn calls_that_wait_at_the_gate_name_the_read_queued_for_it_and_the_call_inside() {
+    let (lines, _capturing) = capture();
+    // A host whose declared longest commit is well past the point at which
+    // a watched await is reported: a cross-scope read stays in the gate's
+    // queue for that long before it steps out.
+    let timing = FenceTiming::try_new(Duration::from_secs(10), Duration::from_secs(30))
+        .and_then(|timing| timing.try_with_max_commit_latency(Duration::from_secs(10)))
+        .unwrap();
+    let host = Arc::new(TestHost::with_timing(timing));
+    let (realm, store) = open(&host).await;
+    assert!(
+        realm.timing().max_commit_latency() > meerkat_core::slow_await::SLOW_AWAIT_WARN_AFTER * 2,
+        "the row needs a read that stays queued past the point of the first line"
+    );
+    let store = Arc::new(store);
+    let healthy = LogicalRuntimeId::new("healthy");
+    store
+        .persist_input_state(
+            &healthy,
+            &persistable(StoredInputState::new_accepted(InputId::new())),
+        )
+        .await
+        .expect("the healthy runtime lands");
+
+    // A call that stays inside: it holds a share of the gate and a scope.
+    let inside = store
+        .locked_for_test(&[ScopeId::new(RUNTIME_FAMILY, "stays-inside")])
+        .await
+        .expect("the call's locks");
+    // A cross-scope read queues for the gate whole behind it.
+    let listing = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move { store.list_runtime_delivery_authorities().await })
+    };
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !listing.is_finished(),
+        "the listing waits for the call inside"
+    );
+    // A read of another runtime queues for a share behind the read.
+    let reader = {
+        let store = Arc::clone(&store);
+        let healthy = healthy.clone();
+        tokio::spawn(async move { store.load_input_states(&healthy).await })
+    };
+    tokio::time::sleep(
+        meerkat_core::slow_await::SLOW_AWAIT_WARN_AFTER + Duration::from_millis(100),
+    )
+    .await;
+
+    let reported = still_pending(&lines);
+    assert!(
+        reported.iter().any(|line| {
+            line.contains("host store: wait for a share of the runtime store's gate")
+                && line.contains("the gate, which list_runtime_delivery_authorities has waited")
+        }),
+        "no line names the read that the waiting call stands behind: {reported:?}"
+    );
+    assert!(
+        reported.iter().any(|line| {
+            line.contains("host store: wait for the runtime store's gate, whole")
+                && line.contains("locked_for_test has held a scope")
+        }),
+        "no line names the call inside that the read waits for: {reported:?}"
+    );
+
+    drop(inside);
+    listing
+        .await
+        .unwrap()
+        .expect("the listing answers once the call inside returned");
+    reader.await.unwrap().expect("the read answers");
+}
+
+// A call that waits for a share of the gate while a controller custody
+// holds it whole says so.
+#[tokio::test(start_paused = true)]
+async fn a_call_that_waits_at_the_gate_names_the_custody_that_holds_it_whole() {
+    let (lines, _capturing) = capture();
+    let host = Arc::new(TestHost::new());
+    let (_realm, store) = open(&host).await;
+    let store = Arc::new(store);
+    let claim = RuntimeStore::execution_custody(&*store)
+        .expect("the store's execution custody")
+        .try_acquire_governed()
+        .expect("the governed claim");
+    let custody = RuntimeStore::try_controller_mutation_custody(&*store, &claim)
+        .expect("the controller custody");
+
+    let reader = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move {
+            store
+                .load_input_states(&LogicalRuntimeId::new("kept-out"))
+                .await
+        })
+    };
+    tokio::time::sleep(
+        meerkat_core::slow_await::SLOW_AWAIT_WARN_AFTER + Duration::from_millis(100),
+    )
+    .await;
+
+    let reported = still_pending(&lines);
+    assert!(
+        reported.iter().any(|line| {
+            line.contains("host store: wait for a share of the runtime store's gate")
+                && line.contains("the gate, held whole by try_controller_mutation_custody for")
+        }),
+        "no line names the custody that holds the gate whole: {reported:?}"
+    );
+
+    drop(custody);
+    reader.await.unwrap().expect("the read answers");
+}
+
+// A call that waits for the image of the in-memory runtime store while a
+// controller custody holds it says so.
+#[tokio::test(start_paused = true)]
+async fn a_call_that_waits_for_the_image_names_the_custody_that_holds_it() {
+    let (lines, _capturing) = capture();
+    let store = Arc::new(crate::store::InMemoryRuntimeStore::new());
+    let claim = RuntimeStore::execution_custody(store.as_ref())
+        .expect("the store's execution custody")
+        .try_acquire_governed()
+        .expect("the governed claim");
+    let custody = RuntimeStore::try_controller_mutation_custody(store.as_ref(), &claim)
+        .expect("the controller custody");
+
+    let reader = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move {
+            RuntimeStore::load_input_states(store.as_ref(), &LogicalRuntimeId::new("kept-out"))
+                .await
+        })
+    };
+    tokio::time::sleep(
+        meerkat_core::slow_await::SLOW_AWAIT_WARN_AFTER + Duration::from_millis(100),
+    )
+    .await;
+
+    let reported = still_pending(&lines);
+    assert!(
+        reported.iter().any(|line| {
+            line.contains("runtime store: wait for the end of a controller custody")
+                && line.contains("the in-memory image, in a controller custody for")
+        }),
+        "no line says that the image is in a controller custody: {reported:?}"
+    );
+
+    drop(custody);
+    reader.await.unwrap().expect("the read answers");
 }

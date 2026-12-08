@@ -111,16 +111,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   after the retirement began as it is while the record has not read up to
   the member that holds the name, and its fire is read anew.
 
-- Console: the gateway's work for a long-lived member no longer grows with
-  every message or notice that reached the member while it was running.
-  After each such delivery, at the end of each run, and while a member
-  works through queued input, the Console brings the member's history up
-  to date, and each time it asked the runtime store about every earlier
-  delivery of the session again, with up to four store operations for
-  each. A delivery is now asked about until its input has ended and its
-  completion is recorded, and not after that, so these reads follow the
-  deliveries still open. The first pass after a gateway starts still asks
-  about each once. What the Console shows is unchanged.
+- Console: a gateway's processor use, and with it the time its members'
+  tool rounds take, grew with every message or notice delivered to a member
+  while it was running: a peer message, request or response sent with
+  handling mode `steer`, a lifecycle notice, an external event, a flow
+  step, the record of a job's end. It did so in every release since 0.9.0.
+  Each such delivery is recorded as a boundary append and asks for a pass
+  over the member's session history, and each pass asked the runtime store
+  again about every boundary append the session had ever taken, with up to
+  four store operations for each. A pass now asks only about the appends
+  whose outcome is not final: one that a pass read on an input in a
+  terminal phase with its completion finalized is not asked about again
+  while its runtime stays registered and its member holds the session. The
+  passes that events and sweeps ask for are held apart as well: one pass of
+  a session runs at a time, at most one more is owed, and the next starts
+  no sooner than four times the last one's duration after it, five seconds
+  at most; an event that arrives inside that time is shown by the next
+  pass, at most five seconds later. A pass that fails because the Console
+  log changed under it (`retry required` in the gateway's log) is run again
+  under the same rule, after a wait that doubles for each such pass in a
+  row, thirty seconds at most. Until now every sweep ran it again, which
+  kept an idle gateway busy beside a second writer of its Console log.
+  What stands: every pass still builds the whole list of a session's
+  settled appends and writes it into each notice snapshot; a session that
+  left the cache of 16 sessions is scanned again from its stored frames;
+  the first pass of a session after a gateway start asks about each
+  recorded append once; and a commit to the Console log by a connection
+  other than the gateway's (a truncating checkpoint, ANALYZE, optimize,
+  VACUUM or a write from outside) still makes every session's pass run
+  again, now no more often than the floor allows. One change in what the
+  Console shows: a notice whose append a pass read as final stays settled
+  until its runtime is registered again or the gateway restarts, where a
+  later read that could not answer (a degraded session, a failed store
+  read, a governed input whose result may no longer be disclosed) used to
+  turn it provisional again.
 - Agent memory: a contextual recall reads words with letters outside
   ASCII as whole words, which changes the records it selects for such
   text. Until now every character outside ASCII ended a word. A query made

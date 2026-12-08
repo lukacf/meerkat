@@ -159,6 +159,28 @@ describe("WorkGraph panel default", () => {
     expect(outlineIds(view)).toEqual(["ship", "build", "sign", "tag", "triage"]);
   });
 
+  it("lists the agents of a hidden finished goal with the goal, not apart from it", () => {
+    const binding = (id: string, itemId: string) => ({
+      binding_id: id,
+      work_ref: { item_id: itemId },
+      mode: "pursue",
+      status: { state: "active" },
+    });
+    const view = panel(data({
+      attention: [binding("bind-archive", "archive"), binding("bind-ship", "ship"), binding("bind-elsewhere", "not-read")],
+    }));
+    rest(view);
+    const bindings = () => Array.from(view.container.querySelectorAll('[data-testid^="workgraph-panel-binding:"]'))
+      .map((element) => element.getAttribute("data-testid")!.slice("workgraph-panel-binding:".length))
+      .sort();
+    // The open goal's agent on its card, and the agent of a goal the read
+    // did not return; the finished goal's agent waits with its goal.
+    expect(bindings()).toEqual(["bind-elsewhere", "bind-ship"]);
+    fireEvent.click(view.getByTestId("workgraph-show-finished"));
+    expect(bindings()).toEqual(["bind-archive", "bind-elsewhere", "bind-ship"]);
+    rest(view);
+  });
+
   it("says so when every item is finished, and offers to show them", () => {
     const view = panel(data({
       items: [item("done-1", 0, { status: "completed" }), item("done-2", 1, { status: "cancelled" })],
@@ -291,6 +313,44 @@ describe("WorkGraph panel list", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("WorkGraph panel outline drawer", () => {
+  it("opens an item's drawer from its row and a goal's from its title, beside the list", () => {
+    const view = panel();
+    rest(view);
+    fireEvent.click(view.getByTestId("workgraph-panel-item:sign"));
+    const title = () => view.getByTestId("workgraph-graph-detail").querySelector(".workgraph-graph__detail-title")?.textContent;
+    expect(title()).toBe("Sign the binaries");
+    expect(view.getByTestId("workgraph-drawer:blocked-by").textContent?.includes("Build the binaries")).toBe(true);
+    // The Outline stays the view, with its rows.
+    expect(pressed(view, "workgraph-view-toggle:tree")).toBe(true);
+    expect(outlineIds(view)).toEqual(["ship", "build", "sign", "tag", "triage"]);
+    // A link in the drawer opens the linked item.
+    const blocker = Array.from(view.getByTestId("workgraph-drawer:blocked-by").querySelectorAll("button"))
+      .find((button) => button.textContent === "Build the binaries")!;
+    fireEvent.click(blocker);
+    expect(title()).toBe("Build the binaries");
+    // A goal's title opens the goal; the same title again closes it.
+    fireEvent.click(view.getByTestId("workgraph-goal-open:ship"));
+    expect(title()).toBe("Ship the release");
+    fireEvent.click(view.getByTestId("workgraph-goal-open:ship"));
+    expect(view.queryByTestId("workgraph-graph-detail")).toBeNull();
+  });
+
+  it("leads from an item's drawer to its dependencies in the Graph", () => {
+    const view = panel();
+    rest(view);
+    fireEvent.click(view.getByTestId("workgraph-panel-item:sign"));
+    fireEvent.click(view.getByTestId("workgraph-focus-item"));
+    expect(pressed(view, "workgraph-view-toggle:graph")).toBe(true);
+    expect(view.getByTestId("workgraph-focus").textContent?.includes("Sign the binaries")).toBe(true);
+    expect(graphIds(view)).toEqual(["build", "sign"]);
+    fireEvent.click(view.getByTestId("workgraph-focus-exit"));
+    expect(view.queryByTestId("workgraph-focus")).toBeNull();
+    // The panel remembers its view between mounts: leave it in the Outline.
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
   });
 });
 

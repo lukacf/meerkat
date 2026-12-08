@@ -371,6 +371,16 @@ async function composedGraphAndPeer(host) {
     if (host === "stock") {
       await page.getByTestId("nav:workgraph").click();
       await page.getByTestId("workgraph-view-toggle:graph").click();
+      // Every item of this graph is finished and the panel opens on open
+      // work: it says there is none, counts what it hides, and draws the
+      // finished items when asked.
+      await page.getByTestId("workgraph-nothing-shown").waitFor();
+      assert.equal(await page.getByTestId("workgraph-graph-node").count(), 0, "finished items are hidden until asked for");
+      await eventually(
+        async () => ((await page.getByTestId("workgraph-scope").textContent()) ?? "").includes("3 finished items hidden (3 completed)"),
+        "the panel counts the finished items it hides",
+      );
+      await page.getByTestId("workgraph-show-finished").click();
       await eventually(async () => await page.getByTestId("workgraph-graph-node").count() === 3, "three real completed graph nodes");
       assert.equal(await page.locator('[data-testid="workgraph-graph-node"][data-status="completed"]').count(), 3);
       assert.equal(await page.locator('[data-testid="workgraph-graph-edge"][data-kind="blocks"]').count(), 2);

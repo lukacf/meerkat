@@ -49,6 +49,7 @@ import { useNavigationFocus } from "../lib/navigation-focus";
 import {
   Button,
   Chip,
+  DrawerLayout,
   EmptyState,
   FigureTile,
   FilterBar,
@@ -94,6 +95,7 @@ import {
   WorkGraphActivityList,
   WorkGraphAttentionRow,
   WorkGraphGraphView,
+  WorkGraphItemDrawer,
   WorkGraphPerson,
   workGraphItemActions,
 } from "./WorkGraphGraphView";
@@ -432,11 +434,14 @@ function PriorityChip({ priority, className }: { priority: string | undefined; c
 const MAX_INDENT_DEPTH = 8;
 
 /// One row of the Outline, as a person reads it: the title, what the item
-/// waits on, then its status, priority, holder and age. A context row (kept
-/// only to place a row under it) is quiet and offers no action.
+/// waits on, then its status, priority, holder and age. A click opens the
+/// item's drawer. A context row (kept only to place a row under it) is
+/// quiet and offers no action.
 function ItemRow({
   row,
   context,
+  selected,
+  onOpen,
   blockers,
   bindings,
   canManage,
@@ -446,6 +451,8 @@ function ItemRow({
 }: {
   row: WorkGraphPanelTreeRow;
   context?: boolean;
+  selected?: boolean;
+  onOpen?: (itemId: string) => void;
   blockers?: string[];
   bindings: WorkGraphWireBinding[];
   canManage: boolean;
@@ -470,6 +477,8 @@ function ItemRow({
         "data-depth": String(Math.min(depth, MAX_INDENT_DEPTH)),
         "data-context": context ? "true" : undefined,
       }}
+      onActivate={onOpen ? () => onOpen(itemId) : undefined}
+      selected={selected}
       lead={<StatusSquare status={status} size={12} />}
       title={item.title || "Untitled work item"}
       titleAttr={item.description || item.title || undefined}
@@ -524,6 +533,8 @@ function GoalCard({
   model,
   context,
   isContext,
+  selectedId,
+  onOpen,
   bindings,
   bindingsOf,
   blockers,
@@ -538,6 +549,10 @@ function GoalCard({
   /// The goal is listed only to place an item under it.
   context: boolean;
   isContext: (itemId: string) => boolean;
+  /// The item whose drawer is open, if any.
+  selectedId: string | null;
+  /// Opens an item's drawer.
+  onOpen: (itemId: string) => void;
   bindings: WorkGraphWireBinding[];
   bindingsOf: (itemId: string) => WorkGraphWireBinding[];
   blockers: Map<string, string[]>;
@@ -566,7 +581,7 @@ function GoalCard({
   }
   return (
     <article
-      className={cx("workgraph-goal", context && "is-context")}
+      className={cx("workgraph-goal", context && "is-context", selectedId === itemId && "is-selected")}
       data-testid={`workgraph-panel-item:${itemId}`}
       data-status={status}
       data-state={frame?.state}
@@ -576,7 +591,15 @@ function GoalCard({
         <div className="workgraph-goal__name">
           <KitGlyph name="flag" className="workgraph-goal__flag" />
           <h3 className="workgraph-goal__title" title={item.description || item.title || undefined}>
-            {item.title || "Untitled work item"}
+            <button
+              type="button"
+              className="workgraph-goal__open"
+              aria-current={selectedId === itemId ? "true" : undefined}
+              data-testid={`workgraph-goal-open:${itemId}`}
+              onClick={() => onOpen(itemId)}
+            >
+              {item.title || "Untitled work item"}
+            </button>
           </h3>
         </div>
         {progress.total > 0 ? (
@@ -621,6 +644,8 @@ function GoalCard({
               key={row.itemId}
               row={row}
               context={isContext(row.itemId)}
+              selected={selectedId === row.itemId}
+              onOpen={onOpen}
               blockers={blockers.get(row.itemId)}
               bindings={bindingsOf(row.itemId)}
               canManage={canManage}
@@ -917,6 +942,8 @@ export function WorkGraphPanel({
   const showFigures = !data.denied && !loading && model.items.size > 0;
   const narrowed = workGraphFilterNarrows(filter);
   const nothingShown = shownView.shown.size === 0;
+  /// The body shows items (a view of them), not a state on its own.
+  const showsItems = !data.denied && !loading && model.items.size > 0 && !nothingShown;
 
   // ── Outline: goals as cards, plain roots in Other work ────────────────
   const visibleCount = allRows ? rows.length : Math.min(rows.length, WORKGRAPH_OUTLINE_ROW_CAP);
@@ -930,9 +957,13 @@ export function WorkGraphPanel({
   }
   const bindingsOf = (itemId: string) => bindingsByItem.get(itemId) || [];
   const renderedIds = new Set(rows.slice(0, visibleCount).map((row) => row.itemId));
+  // Agents on goals the Outline has no card for: a goal outside the read, or
+  // one past the row cap. The agents of a goal the filters hide are not
+  // listed here: they are on its card when the goal is shown.
   const otherAttention = data.attention.filter((binding) => {
     const itemId = binding.work_ref?.item_id;
-    return !itemId || !renderedIds.has(itemId);
+    if (!itemId || !model.items.has(itemId)) return true;
+    return visibleSet.has(itemId) && !renderedIds.has(itemId);
   });
   // A root with descendants or attention is a goal and gets a card; other
   // roots are plain work items in one list.
@@ -1100,7 +1131,8 @@ export function WorkGraphPanel({
       />
     );
   } else {
-    content = (
+    const openItem = (itemId: string) => select(selected === itemId ? null : itemId);
+    const outlineList = (
       <div className="workgraph__outline">
         {goals.length ? (
           <div className="workgraph__goals">
@@ -1115,6 +1147,8 @@ export function WorkGraphPanel({
                   model={model}
                   context={isContext(goalId)}
                   isContext={isContext}
+                  selectedId={selected}
+                  onOpen={openItem}
                   bindings={bindingsOf(goalId)}
                   bindingsOf={bindingsOf}
                   blockers={blockers}
@@ -1136,6 +1170,8 @@ export function WorkGraphPanel({
                   key={group.root.itemId}
                   row={group.root}
                   context={isContext(group.root.itemId)}
+                  selected={selected === group.root.itemId}
+                  onOpen={openItem}
                   blockers={blockers.get(group.root.itemId)}
                   bindings={[]}
                   canManage={canManage}
@@ -1163,6 +1199,36 @@ export function WorkGraphPanel({
           {data.events.length === 0 ? <EmptyState inline title="No activity yet" /> : activityList}
         </PanelSection>
       </div>
+    );
+    // A row or a goal's title opens the item's drawer beside the list, the
+    // one the Graph opens: its description, what blocks it, what it
+    // unblocks, timing, evidence and actions.
+    content = (
+      <DrawerLayout
+        className="workgraph__split"
+        main={outlineList}
+        drawer={selected ? (
+          <WorkGraphItemDrawer
+            model={model}
+            itemId={selected}
+            items={data.items}
+            events={data.events}
+            canManage={canManage}
+            handlers={handlers}
+            onSelect={select}
+            // The dependencies are a picture: the Graph draws them.
+            onFocus={(itemId) => {
+              setViewMode("graph");
+              setFocusChoice(itemId);
+            }}
+          />
+        ) : null}
+        open={Boolean(selected)}
+        onClose={() => select(null)}
+        persistKey="workgraph"
+        backLabel="Back to the outline"
+        testId="workgraph-outline-layout"
+      />
     );
   }
 
@@ -1488,9 +1554,15 @@ export function WorkGraphPanel({
       <PanelBody
         className={cx(
           "workgraph__body",
-          viewMode === "graph" && model.items.size > 0 && !data.denied && !loading && "is-graph",
-          // A state on its own (no access, failed, nothing yet) sits mid-pane.
-          (data.denied || (!loading && model.items.size === 0 && data.attention.length === 0)) && "is-state",
+          // The Graph, and the Outline beside its drawer, fill the body and
+          // scroll inside it.
+          showsItems && viewMode === "graph" && "is-graph",
+          showsItems && viewMode !== "graph" && "is-split",
+          // A state on its own (no access, failed, nothing yet, nothing
+          // shown) sits mid-pane.
+          (data.denied
+            || (!loading && model.items.size === 0 && data.attention.length === 0)
+            || (!loading && model.items.size > 0 && nothingShown)) && "is-state",
         )}
       >
         <div ref={measureRef} className="workgraph__measure" aria-hidden="true" />

@@ -6,11 +6,14 @@
 // unenforced console), seeds a deterministic six-item fixture through the
 // real `POST /console/rpc` wire contract (goal/create root + 5 children,
 // 5 parent edges + 1 blocks edge, one claim/close/block each), then
-// asserts the graph view (console v2 spec B2): the goal's frame holds its
-// five items (containment, not parent lines), the one blocks edge is drawn
-// with its word, per-status classes, the glance figures, the critical path
-// and its toggle, wheel-zoom + drag-pan, Fit, a refresh that keeps the
-// person's pan and zoom, and click-select into the drawer.
+// asserts the panel's default (open work shown, the finished item hidden
+// and counted, in the Outline and the Graph; a status chip narrows both) and
+// the graph view (console v2 spec B2): the goal's frame holds its five
+// items (containment, not parent lines), the one blocks edge is drawn with
+// its word, per-status classes, the glance figures, the critical path and
+// its toggle, a wheel that scrolls and zooms with Ctrl, drag-pan, Fit, a
+// refresh that keeps the person's pan and zoom, click-select into the
+// drawer, and the focus on one item's dependencies with its way back.
 //
 // Then, against the same gateway, the Work orders panel as a signed-in
 // person uses it: the panel is shown because the gateway's capabilities
@@ -214,6 +217,7 @@ async function seedWorkGraph(baseUrl) {
     childIds: children.map((child) => child.id),
     claimedId: children[0].id,
     claimedRevision: claimed.item.revision,
+    completedId: children[1].id,
     blockedTargetId: children[3].id,
   };
 }
@@ -227,13 +231,53 @@ async function runBrowserChecks(page, baseUrl, seeded) {
 
   await page.click('[data-testid="workgraph-view-toggle:graph"]');
   await page.waitForSelector('[data-testid="workgraph-graph"]', { timeout: 15_000 });
-  // Snapshot hydration is async; wait for the full fixture to draw: the
-  // goal's header is a node, so 6 nodes.
-  await page.waitForFunction(
-    () => document.querySelectorAll('[data-testid="workgraph-graph-node"]').length === 6,
-    null,
+  // Snapshot hydration is async; wait for the fixture to draw. The panel
+  // opens on open work: the goal's header is a node, and the completed child
+  // is hidden, so 5 nodes.
+  const nodeCount = (count) => page.waitForFunction(
+    (wanted) => document.querySelectorAll('[data-testid="workgraph-graph-node"]').length === wanted,
+    count,
     { timeout: 15_000 },
   );
+  await nodeCount(5);
+  assert.equal(
+    await page.locator('[data-testid="workgraph-graph-node"][data-status="completed"]').count(),
+    0,
+    "a finished item is hidden until asked for",
+  );
+  assert.equal(
+    ((await page.locator('[data-testid="workgraph-scope"]').textContent()) ?? "").trim(),
+    "5 open items · 1 finished item hidden (1 completed)",
+    "the panel says how much it shows and how much it hides",
+  );
+  // The same default in the Outline: the completed child has no row.
+  await page.click('[data-testid="workgraph-view-toggle:tree"]');
+  await page.waitForSelector(`[data-testid="workgraph-panel-item:${seeded.rootId}"]`, { timeout: 5_000 });
+  assert.equal(await page.locator('[data-testid^="workgraph-panel-item:"]').count(), 5, "the outline lists the open work");
+  assert.equal(
+    await page.locator(`[data-testid="workgraph-panel-item:${seeded.completedId}"]`).count(),
+    0,
+    "the outline hides the finished item too",
+  );
+  // A status chip narrows both views; its goal stays as context.
+  await page.click('[data-testid="workgraph-filter:blocked"]');
+  await page.waitForFunction(
+    () => document.querySelectorAll('[data-testid^="workgraph-panel-item:"]').length === 2,
+    null,
+    { timeout: 5_000 },
+  );
+  assert.equal(
+    await page.locator(`[data-testid="workgraph-panel-item:${seeded.rootId}"]`).getAttribute("data-context"),
+    "true",
+    "the goal of the one blocked item stays as context",
+  );
+  await page.click('[data-testid="workgraph-filters-clear"]');
+  await page.click('[data-testid="workgraph-view-toggle:graph"]');
+  await nodeCount(5);
+  // Asked for, the finished item is drawn with the others; the rest of the
+  // walk keeps it in view.
+  await page.click('[data-testid="workgraph-show-finished"]');
+  await nodeCount(6);
 
   assert.equal(await page.locator('[data-testid="workgraph-graph-node"]').count(), 6);
   for (const status of ["in_progress", "completed", "blocked"]) {
@@ -338,7 +382,9 @@ async function runBrowserChecks(page, baseUrl, seeded) {
   await criticalToggle.click();
   assert.equal(await criticalToggle.getAttribute("aria-pressed"), "true");
 
-  // Pan/zoom smoke: both gestures must move the viewport transform.
+  // Scroll, zoom and pan smoke: each gesture must move the viewport
+  // transform. The picture reads top to bottom, so a plain wheel scrolls it
+  // (the zoom stays) and the wheel with Ctrl held zooms.
   const viewport = page.locator('[data-testid="workgraph-graph-viewport"]');
   const initialTransform = await viewport.getAttribute("transform");
   assert.ok(initialTransform, "viewport carries a transform");
@@ -346,19 +392,28 @@ async function runBrowserChecks(page, baseUrl, seeded) {
   assert.ok(box, "graph svg has a bounding box");
   const cx = box.x + box.width / 2;
   const cy = box.y + box.height / 2;
-
-  await page.mouse.move(cx, cy);
-  await page.mouse.wheel(0, -240);
-  await page.waitForFunction(
-    (previous) =>
+  const scaleOf = (transform) => Number(/scale\(([\d.]+)\)/.exec(transform ?? "")?.[1] ?? "1");
+  const moved = (previous) => page.waitForFunction(
+    (before) =>
       document
         .querySelector('[data-testid="workgraph-graph-viewport"]')
-        ?.getAttribute("transform") !== previous,
-    initialTransform,
+        ?.getAttribute("transform") !== before,
+    previous,
     { timeout: 5_000 },
   );
+
+  await page.mouse.move(cx, cy);
+  await page.mouse.wheel(0, 120);
+  await moved(initialTransform);
+  const scrolledTransform = await viewport.getAttribute("transform");
+  assert.equal(scaleOf(scrolledTransform), scaleOf(initialTransform), "a plain wheel scrolls and leaves the zoom alone");
+
+  await page.keyboard.down("Control");
+  await page.mouse.wheel(0, -240);
+  await page.keyboard.up("Control");
+  await moved(scrolledTransform);
   const zoomedTransform = await viewport.getAttribute("transform");
-  assert.notEqual(zoomedTransform, initialTransform, "wheel zoom changes the transform");
+  assert.ok(scaleOf(zoomedTransform) > scaleOf(scrolledTransform), "the wheel with Ctrl held zooms in");
 
   // Drag from a corner of the canvas (background, not a node label).
   const panStartX = box.x + box.width - 30;
@@ -425,6 +480,17 @@ async function runBrowserChecks(page, baseUrl, seeded) {
   assert.ok(/Open|Blocked/.test(detailText), `drawer carries the readable status: ${detailText}`);
   assert.equal(await detail.getByRole("heading").count(), 1, "the drawer has one heading");
   assert.equal(await detail.locator("[data-status]").count(), 1, "the drawer has one status");
+
+  // The item's dependencies on their own: the item it waits on and itself,
+  // and the way back to all work.
+  await page.click('[data-testid="workgraph-focus-item"]');
+  const focusBar = page.locator('[data-testid="workgraph-focus"]');
+  await focusBar.waitFor({ timeout: 5_000 });
+  await nodeCount(2);
+  assert.ok(((await focusBar.textContent()) ?? "").includes("1 before it"), "the focus says what comes before the item");
+  await page.click('[data-testid="workgraph-focus-exit"]');
+  await focusBar.waitFor({ state: "detached", timeout: 5_000 });
+  await nodeCount(6);
 
   const screenshotPath = path.join(screenshotDir, "workgraph-graph.png");
   await page.screenshot({ path: screenshotPath, fullPage: true });

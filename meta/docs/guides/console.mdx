@@ -1476,9 +1476,62 @@ checks a five-second summary budget while retaining exact context values:
 
 The right column shows user-meaningful signals: requests, assistant replies, peer messages, image events, relevant tool activity, and alert levels. Low-level transport envelopes, scaffold prompts, raw checksum tokens, and raw tool metadata are filtered out before reaching the user-facing view.
 
-### WorkGraph panel - Tree and Graph views
+### WorkGraph panel - Outline and Graph views
 
-The WorkGraph panel (sidebar nav entry, visible when the runtime wires a WorkGraph service) reads `meta/workgraph/snapshot` and offers two views of the same data via the Tree | Graph toggle in the panel head. Tree is the default: an indented item list with claim/close actions plus the attention-binding and recent-event sections. Graph draws a read-only layered DAG - roots leftmost, one column per parent-edge depth, solid arrows into parents, dashed amber `blocks` edges, node borders/dots in the item-status palette (pulsing blue in progress, green completed, red failed, amber blocked, struck-through cancelled). Drag to pan, wheel to zoom, Fit resets, clicking a node shows its id/status/owner detail underneath. The view caps at 200 nodes and reports the overflow; all mutations stay in the tree and attention sections.
+The WorkGraph panel (sidebar nav entry, visible when the runtime wires a
+WorkGraph service) shows the shared work ledger in two views, switched by the
+Graph | Outline toggle in the panel head. Both views show the same items.
+
+**What is shown.** The panel opens on open work: items that are open, in
+progress or blocked. Completed, cancelled and failed items are hidden. The
+line under the filters says how many items are shown and how many finished
+ones are hidden, by status, and **Show finished** shows them (**Hide
+finished** hides them again). The choice holds while the page is open; a
+reload starts from the default. A goal's own finished items open in place
+with "Show N finished items" on its card. The figures in the strip above the
+filters (done, in progress, blocked, ready, to finish) count the ledger as
+the panel read it, whatever is shown.
+
+**Filters.** The filter row narrows both views: a search over title,
+description, label, holder name and item ID; status chips with counts (In
+progress, Blocked and Ready, and Completed, Cancelled and Failed once
+finished items are shown); a Holder menu by name, with Unassigned; and a
+Label menu. Filters combine, and Clear removes them. When an item matches and
+its goal does not, the goal stays in view as a quiet context row. A filter
+only narrows what the gateway answered for the signed-in person: it cannot
+show an item that person was not given.
+
+**Outline.** Goals are cards, the ones in progress first, then blocked, open
+and (when shown) finished ones. Under a goal its items are listed by status
+and then age. A row reads the item's title, what it waits on, its priority,
+who holds it (or Unassigned), its status and its age. A row, or a goal's
+title, opens the item's drawer beside the list: its description, what blocks
+it and what it unblocks, its holder and timing, evidence, activity and
+actions. Claim and Done are on the rows too; the agents on a goal and the
+recent activity have their own sections. The Outline lists 200 rows and
+offers the rest with "Show all".
+
+**Graph.** Each goal is a frame holding its items. Items that depend on one
+another read left to right along their `blocks` links; items with no
+dependency wrap in rows across the pane. A link between items of two goals
+is not drawn until one of them is selected: the number on a card's corner
+counts such links, and "Draw every link between goals" in the panel menu
+draws them all. Selecting a card opens the same drawer. **Show its
+dependencies** in the drawer (from either view) redraws the picture as that
+one item with everything that blocks it and everything it blocks, across
+goals, and **Back to all work** returns. The wheel scrolls the picture, Ctrl
+or Cmd with the wheel zooms, dragging the background pans, and Fit shows the
+whole picture. The Graph draws at most 300 cards: when more are shown it
+draws the most pressing first (in progress, blocked, the critical path,
+ready) and says how many it left out, and the filters bring the rest within
+reach.
+
+**Large ledgers.** The panel reads `meta/workgraph/snapshot` once for the
+1,000 most recently updated items of every status. When the ledger holds
+more, it reads the unfinished items in a second call, so the open items (up
+to 1,000) are in the panel however long the history of finished items is. A
+notice then says which finished items the panel holds, or, when more than
+1,000 items are open, that it shows a part of them.
 
 ## Agent grouping
 

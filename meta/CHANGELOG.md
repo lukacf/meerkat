@@ -48,6 +48,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     [Token usage on completion events](docs/sdks/python.mdx#token-usage-on-completion-events)
     and [Token usage payload](docs/concepts/events.mdx#token-usage-payload).
 
+### Changed
+
+- Console, WorkGraph panel: the panel opens on open work, both views can be
+  filtered, and the Graph is laid out and moved differently. This changes
+  what the panel shows by default.
+  - Default: items that are open, in progress or blocked are shown, in the
+    Outline and in the Graph alike. Completed, cancelled and failed items
+    are hidden; the line under the filters counts them by status, and
+    "Show finished" shows them. Before, every item was listed, and a
+    finished goal was shown folded. The choice holds while the page is
+    open. A goal's own finished items open in place from its card, and a
+    finished ancestor of an unfinished item stays as a quiet context row.
+    The figures (done, in progress, blocked, ready, to finish) still count
+    the ledger as the panel read it. The menu entries "Show done goals"
+    and "Show cancelled" are gone.
+  - Filters over both views: text (title, description, label, holder name,
+    item ID), status chips with counts (In progress, Blocked and Ready, and
+    the finished statuses once those are shown), holder by name with
+    Unassigned, and label. A filter narrows what the gateway answered for
+    the signed-in person and shows nothing else.
+  - Outline: goals in progress come first, then blocked, open and finished
+    ones (they were listed oldest first). A goal's items are listed by
+    status and then age, and a row reads title, what the item waits on,
+    priority, holder, status and age. A row, or a goal's title, opens the
+    item's drawer beside the list (the drawer the Graph opens); before,
+    only the Graph had it.
+  - Graph: items with no dependency wrap in rows across the pane, where
+    each goal was one column of cards. A link that skips a step no longer
+    runs through the card between. A link between items of two goals is
+    drawn only while one of them is selected and is counted on both cards
+    until then; "Draw every link between goals" in the panel menu draws
+    them all, as before. "Show its dependencies" in an item's drawer draws
+    that item alone with everything that blocks it and everything it
+    blocks, across goals. Fit shows the whole picture. The wheel scrolls
+    the picture, and zooms with Ctrl or Cmd held; the plain wheel zoomed
+    before. When more items are shown than the 300 cards the Graph draws,
+    the most pressing are drawn first and the rest are counted.
+  - Read: when the ledger holds more items than one read returns (1,000),
+    the panel reads the unfinished items in a second call, so open items
+    are in the panel however many finished ones there are (up to 1,000
+    open items; past that the panel says that it shows a part). Before,
+    the 1,000 most recently updated items were shown and open items
+    updated longer ago were left out. No gateway method and no wire type
+    changes.
+  - See the WorkGraph panel section of the
+    [Console guide](docs/guides/console.mdx).
+
 ### Fixed
 
 - Console: `meta/capabilities` on `/console/rpc` now lists a method that

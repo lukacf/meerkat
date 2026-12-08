@@ -645,6 +645,46 @@ function WorkItemDrawer({ model, itemId, events, items, doneBy, canManage, handl
 
 // ── The graph view ───────────────────────────────────────────────────────
 
+/// The drawer of one item for a view other than the Graph (the Outline):
+/// the same sections, links and actions, read from the same model.
+export function WorkGraphItemDrawer({
+  model,
+  itemId,
+  items,
+  events = NO_EVENTS,
+  canManage = false,
+  handlers = NO_HANDLERS,
+  onSelect,
+  onFocus,
+}: {
+  model: WorkGraphModel;
+  itemId: string;
+  items: readonly WorkGraphWireItem[];
+  events?: readonly WorkGraphWireEvent[];
+  canManage?: boolean;
+  handlers?: WorkGraphActionHandlers;
+  onSelect?: (itemId: string | null) => void;
+  onFocus?: (itemId: string) => void;
+}): React.JSX.Element {
+  const directory = useAgentDirectory();
+  const doneBy = React.useMemo(() => workGraphDoneBy(events, directory), [events, directory]);
+  return (
+    <div className="workgraph-drawer" data-testid="workgraph-drawer">
+      <WorkItemDrawer
+        model={model}
+        itemId={itemId}
+        events={events}
+        items={items}
+        doneBy={doneBy}
+        canManage={canManage}
+        handlers={handlers}
+        onSelect={onSelect}
+        onFocus={onFocus}
+      />
+    </div>
+  );
+}
+
 export interface WorkGraphGraphViewProps {
   items: WorkGraphWireItem[];
   edges: WorkGraphWireEdge[];

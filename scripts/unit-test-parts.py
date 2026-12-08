@@ -90,7 +90,9 @@ Assignment is sticky: a gated module keeps its part while that is
 consistent; an unassigned group goes to the lightest part.
 References are found by name, without expanding macros: a use this misses is
 a compile error of a part build, and a name matched by accident only keeps
-two modules together.
+two modules together. A bare `NAME::` is read in the scope it stands in:
+where the file, or the inline module around the line, declares a module
+NAME of its own, the name is that module's and no use of another.
 Test-only items that are no modules (a `#[cfg(test)]` function or impl
 beside product code, a test function outside every test module) compile in
 every part and are not counted.
@@ -704,13 +706,31 @@ class Tree:
             test_only |= module["own"]
         return {self.package_path(path) for path in self.reached if path not in test_only and self.package_path(path)}
 
+    def names_another(self, path, index, candidate):
+        """Whether a bare `NAME::` on this line names another module than the candidate.
+
+        A bare path starts in the scope it stands in: the file's own module,
+        or the innermost inline module around the line. Where that scope
+        declares a module NAME of its own, the name is that module's.
+        """
+        items = self.sources[path].items
+        while True:
+            around = next((item for item in items if item["opened"] and item["line"] <= index <= item["end"]), None)
+            if around is None:
+                break
+            items = around["items"]
+        declared = next((item for item in items if item["name"] == candidate["name"]), None)
+        return declared is not None and not (path == candidate["path"] and declared["line"] == candidate["decl_line"])
+
     def uses_of(self, candidate):
         """The sites outside the module's own lines that seem to name it."""
         name = candidate["name"]
         parent = candidate["path"]
         # The module that declares it: an inline module of the file, or the file's own.
         parent_name = candidate["scope"][-1] if candidate["scope"] else os.path.basename(parent[:-3] if os.path.basename(parent) not in ("mod.rs", "lib.rs", "main.rs") else os.path.dirname(parent))
-        near = re.compile(r"(?:\bsuper::|\bself::|\bcrate::(?:\w+::)*)" + re.escape(name) + r"\b|(?<![:\w])" + re.escape(name) + r"::")
+        # Under the declaring module: a path that leads to the name, or the bare name.
+        led = re.compile(r"(?:\bsuper::|\bself::|\bcrate::(?:\w+::)*)" + re.escape(name) + r"\b")
+        bare = re.compile(r"(?<![:\w])" + re.escape(name) + r"::")
         if not candidate["scope"] and parent_name == os.path.basename(self.src):
             far = re.compile(r"\bcrate::" + re.escape(name) + r"\b")
             far_word = "crate"
@@ -722,11 +742,8 @@ class Tree:
         for path, lines in self.files.items():
             if path in candidate["own"] or name not in self.words[path]:
                 continue
-            if path in parent_files:
-                pattern = near
-            elif far_word in self.words[path]:
-                pattern = far
-            else:
+            near = path in parent_files
+            if not near and far_word not in self.words[path]:
                 continue
             for index, line in enumerate(lines):
                 if path == parent:
@@ -734,7 +751,13 @@ class Tree:
                         continue
                     if candidate["body"] and candidate["body"][0] <= index < candidate["body"][1]:
                         continue
-                if pattern.search(line) and not line.lstrip().startswith("//"):
+                if line.lstrip().startswith("//"):
+                    continue
+                if near:
+                    named = led.search(line) or (bare.search(line) and not self.names_another(path, index, candidate))
+                else:
+                    named = far.search(line)
+                if named:
                     sites.append((path, index))
         return sites
 

@@ -4125,6 +4125,20 @@ mod tests {
                 false,
                 "",
             ),
+            row(
+                "a word with a hyphen and digits as a whole",
+                "höst-2024",
+                "Planen för höst-2024 är klar",
+                true,
+                "höst-2024",
+            ),
+            row(
+                "a part of a word with a hyphen and digits",
+                "höst",
+                "Planen för höst-2024 är klar",
+                false,
+                "höst",
+            ),
         ];
 
         const LETTER_FIELD_ROWS: &[FieldRow] = &[
@@ -4348,9 +4362,9 @@ mod tests {
         /// Words whose letters carry marks that no precomposed letter holds:
         /// a Devanagari word with a conjunct (a vowel sign, the conjunct's
         /// sign, a vowel sign), `o` with a dot below and a grave accent
-        /// (U+1ECD U+0300, also typed as `o` + U+0300 + U+0323), and `l`
-        /// with a tilde (`l` + U+0303). A mark stays in the word of the
-        /// letter it follows.
+        /// (U+1ECD U+0300, also typed as `o` + U+0300 + U+0323), `l` with a
+        /// tilde (`l` + U+0303), and a Cyrillic vowel with a stress mark
+        /// (U+0301). A mark stays in the word of the letter it follows.
         const MARK_ROWS: &[Row] = &[
             row(
                 "a Devanagari word with a conjunct",
@@ -4393,6 +4407,13 @@ mod tests {
                 "Tai vil\u{303}kas",
                 false,
                 "vil",
+            ),
+            row(
+                "a Cyrillic word with a stress mark",
+                "за\u{301}мок",
+                "Старый за\u{301}мок на холме",
+                true,
+                "за\u{301}мок",
             ),
         ];
 

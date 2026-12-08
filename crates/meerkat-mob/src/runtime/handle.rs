@@ -3097,7 +3097,8 @@ fn spawn_many_failure_observation(error: &MobError) -> mob_dsl::MobSpawnManyFail
         }
         // Bridge reply deadline: transport-class (matches
         // `MobError::failure_class`), folded with the comms transport lane.
-        MobError::BridgeRequestTimedOut { .. } => {
+        // A host whose address took no connection is the same class.
+        MobError::BridgeRequestTimedOut { .. } | MobError::HostUnreachable { .. } => {
             mob_dsl::MobSpawnManyFailureObservationKind::CommsError
         }
         // Fork-source session history unavailable (typed W-G retype): the
@@ -18069,6 +18070,15 @@ impl MobHandle {
     /// epoch, and capability record. A failed ceremony leaves the machine in
     /// the `Requested` bind phase; retrying `bind_host` is idempotent
     /// (DEC-P2-10) and `revoke_host` clears the window.
+    ///
+    /// A bind whose send made no connection to the host's address (nothing
+    /// listens there, the host does not answer within the send's wait, or
+    /// the address is one that is never dialled) is refused with
+    /// [`MobError::HostUnreachable`]: nothing was sent, the window stays
+    /// `Requested` and the mob keeps running. A bind that the host's address
+    /// took and that got no usable answer has an uncertain outcome: the
+    /// mob's actor stops until a cold restart, after which the same bind is
+    /// retried.
     pub async fn bind_host(&self, request: HostBindRequest) -> Result<HostBindReport, MobError> {
         self.send_actor_command(|reply_tx| MobCommand::BindHost {
             request: Box::new(request),
@@ -18114,6 +18124,10 @@ impl MobHandle {
     /// durable terminal receipt after disposing every materialized member;
     /// only then are the controlling machine facts and durable authority row
     /// cleared. Reply loss is retryable through the host's durable receipt.
+    /// A revoke whose send made no connection to the host's address (the
+    /// host is down) is refused with [`MobError::HostUnreachable`]: nothing
+    /// was sent, the host stays bound and the mob keeps running, and the
+    /// same revoke goes through once the host answers at its address.
     /// `host_id` is the canonical peer id from [`HostBindReport::host_id`].
     /// Returns the typed [`HostRevokeReport`] naming placements affected on
     /// the controlling side.

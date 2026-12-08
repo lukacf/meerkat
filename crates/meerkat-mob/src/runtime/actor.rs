@@ -11947,6 +11947,28 @@ impl MobActor {
         MobError::from(rejection)
     }
 
+    /// The refusal of a host command whose send made no connection to the
+    /// host's address. The comms runtime answers such a send with its typed
+    /// transport failure: no byte of the command left this process, so the
+    /// host cannot have received it. The refusal names the host and the
+    /// address; every other error is returned as it is.
+    fn host_unreachable_refusal(
+        host_id: &mob_dsl::HostId,
+        address: &str,
+        error: MobError,
+    ) -> MobError {
+        match error {
+            MobError::CommsError(meerkat_core::comms::SendError::Transport(detail)) => {
+                MobError::HostUnreachable {
+                    host_id: host_id.as_str().to_string(),
+                    address: address.to_string(),
+                    detail,
+                }
+            }
+            other => other,
+        }
+    }
+
     /// Whether an authenticated `BindHost` rejection proves that the host
     /// could not have installed the offered binding. Only causes emitted
     /// strictly before host persistence belong here. `AlreadyBound` and
@@ -61817,7 +61839,8 @@ impl MobActor {
             let value = self
                 .supervisor_bridge
                 .send_bridge_command(&peer, &command, std::time::Duration::from_mins(1))
-                .await?;
+                .await
+                .map_err(|error| Self::host_unreachable_refusal(&host_id, &address, error))?;
             if let Some(rejection) =
                 Self::bridge_rejection_reply(command.protocol_version(), &value)
             {
@@ -62040,6 +62063,9 @@ impl MobActor {
         {
             Ok(value) => value,
             Err(super::supervisor_bridge::BridgeRequestFailure::BeforeSend(send_error)) => {
+                // A send that made no connection to the host's address is
+                // refused as that, naming the address.
+                let send_error = Self::host_unreachable_refusal(&host_id, &address, send_error);
                 if bind_anchor_is_new {
                     if let Err(anchor_error) =
                         self.abort_host_bind_anchor_no_effect(&bind_anchor).await
@@ -63638,7 +63664,15 @@ impl MobActor {
                 {
                     Ok(value) => value,
                     Err(super::supervisor_bridge::BridgeRequestFailure::BeforeSend(error)) => {
-                        return Err(error);
+                        // Nothing reached the host: the binding, the trust
+                        // and the revoke's Started anchor stay as the retry
+                        // anchor. A send that made no connection to the
+                        // host's address is refused as that.
+                        return Err(Self::host_unreachable_refusal(
+                            &host_id,
+                            endpoint.0.as_str(),
+                            error,
+                        ));
                     }
                     Err(super::supervisor_bridge::BridgeRequestFailure::AfterSend(error)) => {
                         return Err(self.quarantine_uncertain_host_revoke(&host_id, error));

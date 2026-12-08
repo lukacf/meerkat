@@ -996,6 +996,23 @@ pub enum MobError {
         timeout_ms: u64,
     },
 
+    /// A command for a member host made no connection to the host's address:
+    /// the dial failed, was still waiting when the send's wait ended, or the
+    /// address is one that is never dialled. Nothing was sent to the host,
+    /// so the command had no effect there and can be sent again, to the same
+    /// address once it answers or to the right one.
+    #[error(
+        "host '{host_id}' could not be reached at '{address}', and nothing was sent to it: {detail}"
+    )]
+    HostUnreachable {
+        /// The host the command was for.
+        host_id: String,
+        /// The address that took no connection.
+        address: String,
+        /// What ended the send before any connection was made.
+        detail: String,
+    },
+
     /// The member failed to restore durable session state and is broken until repaired.
     ///
     /// `hold` is meerkat's typed durable resume hold when the restore failure
@@ -3886,6 +3903,8 @@ impl MobError {
             | Self::KickoffWaitTimedOut { .. }
             | Self::ReadyWaitTimedOut { .. }
             | Self::BridgeRequestTimedOut { .. }
+            // No connection to the host's address: nothing was sent.
+            | Self::HostUnreachable { .. }
             | Self::ActorCommandTimedOut { .. }
             | Self::MemberReloadRefused { .. }
             | Self::MemberReloadRepairBlocked { .. }
@@ -3957,7 +3976,9 @@ impl MobError {
     /// - `CommsError(SendError::PeerOffline)` does NOT map to
     ///   `HostUnavailable` — it also names member↔member comms failures, so
     ///   laundering it into a host-liveness verdict would be a false typed
-    ///   claim.
+    ///   claim. A host command that made no connection to the host's own
+    ///   address is [`Self::HostUnreachable`], which does map to it and
+    ///   names the host: there the hop is known.
     /// - `SupervisorRotationIncomplete` keeps its bespoke
     ///   `mob_rotate_supervisor_error` renderer and richer data envelope.
     pub fn wire_detail(&self) -> Option<WireMobErrorDetail> {
@@ -4016,6 +4037,13 @@ impl MobError {
                     timeout_ms: Some(*timeout_ms),
                 }),
             ),
+            // The hop is the host's own address, so the host is named.
+            Self::HostUnreachable { host_id, .. } => Some(WireMobErrorDetail::HostUnavailable(
+                WireHostUnavailableDetail {
+                    host: Some(meerkat_contracts::wire::WireHostRef(host_id.clone())),
+                    timeout_ms: None,
+                },
+            )),
             Self::BridgeCommandRejected { cause, .. } => match cause {
                 // Remote `StaleFence` rejections carry no fence numbers on
                 // the cause — typed absence, never fabricated numbers.
@@ -5717,6 +5745,36 @@ mod tests {
                 "{err} must NOT map to a console wire code"
             );
         }
+    }
+
+    /// A host command that made no connection to the host's address answers
+    /// the host-unavailable code naming the host, classifies as a transport
+    /// failure, and names the address in its text.
+    #[test]
+    fn host_unreachable_names_the_host_and_the_address() {
+        let err = MobError::HostUnreachable {
+            host_id: "host-west".to_string(),
+            address: "tcp://198.51.100.7:4300".to_string(),
+            detail: "no connection was made: Connection refused (os error 111)".to_string(),
+        };
+        match err.wire_detail() {
+            Some(WireMobErrorDetail::HostUnavailable(detail)) => {
+                assert_eq!(
+                    detail.host.map(|host| host.0),
+                    Some("host-west".to_string())
+                );
+                assert_eq!(detail.timeout_ms, None);
+            }
+            other => panic!("HostUnreachable must project HostUnavailable, got {other:?}"),
+        }
+        assert_eq!(err.failure_class(), MobFailureClass::Transport);
+        let text = err.to_string();
+        assert!(
+            text.contains("host-west")
+                && text.contains("tcp://198.51.100.7:4300")
+                && text.contains("nothing was sent"),
+            "{text}"
+        );
     }
 
     #[test]

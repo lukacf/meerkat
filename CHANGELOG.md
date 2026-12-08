@@ -82,6 +82,50 @@ them.
   behaviour is unchanged: an agent that loads the skill is told one more
   sentence.
 
+- `meerkat-mob`, `meerkat-comms`: binding a mob to a member host whose
+  address takes no connection no longer stops the mob. When the descriptor
+  given to `rkat mob bind-host` (`mob/bind_host`, `MobHandle::bind_host`)
+  named an address at which nothing listened, a host that did not answer, or
+  an address with no port, the mob's actor stopped: the bind answered
+  "BindHost outcome ... is uncertain after request send", every later command
+  of that mob was refused, and so were its members' sends, retirements and
+  wakes, until the process was restarted. A retry after the restart stopped
+  the mob again, and so did `revoke_host` of a bound host that was down.
+  Nothing had been sent in any of these cases. The comms runtime answered a
+  send that never connected exactly as it answers a frame that was written
+  and not acknowledged, and a mob treats a bind or a revoke with such an
+  outcome as one the host may have applied.
+
+  A send that never held a connection to the host's address is now told
+  apart: the dial failed, it was still waiting when the send's wait
+  (`ack_timeout_secs`) ended, or the address is one that is never dialled.
+  The bind or the revoke is refused with the new `MobError::HostUnreachable`
+  (wire code `host_unavailable` with the host in `details.host` and the
+  address in the message; JSON-RPC code -32026, `rkat` exit status 46), and
+  the mob keeps running. A bind leaves its window `requested`: the same bind
+  can be repeated, the host can be bound at its right address, and
+  `revoke_host` clears the window. A revoke leaves the host bound and goes
+  through once the host answers at its address.
+
+  What does not change: a bind or a revoke that the host's address took and
+  that got no usable answer still has an uncertain outcome, and the mob's
+  actor still stops until a restart. So does one whose own deadline (60
+  seconds for a bind, 120 for a revoke) ends while it is in flight; with
+  `ack_timeout_secs` set to 0, or to that deadline or more, that includes a
+  dial that is still waiting.
+
+  In `meerkat-comms` only the exact-correlation peer requests change
+  (`CommsRuntime::send_peer_request_with_id`,
+  `send_peer_request_with_id_before`, `send_peer_request_at_endpoint`,
+  `send_peer_request_at_endpoint_with_id` and
+  `send_peer_request_at_endpoint_with_id_before`): a send that never held a
+  connection answers `SendError::Transport` and the request is closed in the
+  session's machine, where it answered `SendError::AmbiguousDelivery` and
+  stayed sent. Every other send answers what it did: `CommsCommand` through
+  `send`, the REST, JSON-RPC and MCP sends and an agent's send tools still
+  report a peer that cannot be connected to as `send_ambiguous`. No wire
+  type changes; `MobError` is non-exhaustive and gains the one variant.
+
 ### Security
 
 - `serde_json` is updated from 1.0.154 to 1.0.157 for RUSTSEC-2026-0649 and

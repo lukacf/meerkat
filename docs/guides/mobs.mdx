@@ -3998,6 +3998,21 @@ rkat --realm team-alpha mob bind-host release-triage \
 rkat --realm team-alpha mob hosts release-triage --json
 ```
 
+If `bind-host` cannot connect to the descriptor's address (nothing listens
+there, the host does not answer within the send's wait, or the address has no
+port), nothing was sent to the host. The command fails with `host_unavailable`,
+naming the host and the address, the mob keeps running, and `mob hosts` lists
+the host as `requested`. Repeat the bind once the host answers, bind the host
+again with a descriptor that carries its right address, or clear the entry
+with `rkat mob revoke-host`. `revoke-host` of a bound host that is down fails
+the same way and leaves the host bound; it goes through once the host answers
+at its address.
+
+A bind or a revoke that the host's address took and that got no usable answer
+is different: the host may have applied it, so its outcome is uncertain. The
+mob's actor then stops and the mob's commands are refused until the process is
+restarted and the same command is sent again.
+
 Mixed local/placed edges also need a reverse lane on the controlling process,
 so member hosts can deliver to members that remain local. Configure this in
 the controlling realm's effective configuration:

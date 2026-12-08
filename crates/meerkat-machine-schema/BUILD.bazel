@@ -3135,8 +3135,12 @@ rust_test(
     ],
     srcs = [
         "tests/transition_arm_exclusivity.rs",
+        "tests/transition_arm_exclusivity/bounded_successor_controls.rs",
         "tests/transition_arm_exclusivity/live_context_invariant_controls.rs",
+        "tests/transition_arm_exclusivity/live_supersession_controls.rs",
         "tests/transition_arm_exclusivity/map_congruence_controls.rs",
+        "tests/transition_arm_exclusivity/placed_completion_custody_controls.rs",
+        "tests/transition_arm_exclusivity/remote_turn_custody_controls.rs",
     ],
     visibility = ["//visibility:public"],
     rustc_env = {

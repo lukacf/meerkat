@@ -297,7 +297,10 @@ print(
 for name in left_out:
     print(f"  left out of the scan: {name}")
 PY
-  if grep -v -E '^[[:space:]]*\\\*' "${audit_module}" | grep -q -F 'input_is_prompt'; then
+  # The reader counts to the end of the module. One that left at its first
+  # match would end the grep before it while a long module is still being
+  # written, and under pipefail that reads here as no naming.
+  if grep -v -E '^[[:space:]]*\\\*' "${audit_module}" | grep -c -F 'input_is_prompt' >/dev/null; then
     echo "error: the audit module now names input_is_prompt outside a comment; ${consequence}" >&2
     exit 1
   fi

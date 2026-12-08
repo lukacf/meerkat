@@ -176,8 +176,8 @@ jobs:
       # evidence or moves a package. A parent without the reader, or a
       # failure to list the changes, leaves only a green run counting. A run
       # that concluded cancelled is judged as a failed one when it has that
-      # attestation: a run in which a row reached its time cap has it, a run
-      # cancelled before its gate has not.
+      # attestation: a run in which a row reached its time cap has it, an
+      # attempt cancelled before its gate has not.
       - name: Checkout the release commit and its parent
         if: ${{ needs.resolve_release.outputs.ci_bypass != 'true' }}
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -740,9 +740,9 @@ jobs:
                 // is. A row that reaches its time cap is cancelled, and
                 // GitHub then concludes the run cancelled although the run
                 // itself was not: its gate ran and attested every job, the
-                // capped row as cancelled. A run cancelled before its gate
-                // (superseded, or cancelled by hand) left no attestation, so
-                // nothing accepts it.
+                // capped row as cancelled. An attempt cancelled before its
+                // gate (superseded, or cancelled by hand) left no
+                // attestation, so nothing accepts it.
                 for (const run of runs.filter(
                   (candidate) => candidate.status === "completed" && ["failure", "cancelled"].includes(candidate.conclusion)
                 )) {

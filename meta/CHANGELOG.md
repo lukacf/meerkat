@@ -28,23 +28,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - The rule: a word is a run of letters and digits of one script. ASCII
     letters, digits, `_` and `-` are Latin, so an ASCII word ends where
     another script begins (`API` in `API를`). Only the ASCII hyphen joins,
-    and only Latin: after a letter of another script a hyphen or a digit
-    run opens the next word, the hyphen included. `Санкт-Петербург` reads
-    as `санкт` and `петербург`, and `Ту-154` as `ту` and `-154`, so a
-    query for the bare number does not find it.
+    and only Latin: after a letter of another script a hyphen or a run of
+    ASCII digits opens the next word, the hyphen included.
+    `Санкт-Петербург` reads as `санкт` and `петербург`, and `Ту-154` as
+    `ту` and `-154`, so a query for the bare number does not find it.
   - Two things change beside an ASCII word in text that is not plain
     ASCII. A combining mark, a variation selector or a zero width joiner
-    directly after a word now belongs to that word, so the bare word no
-    longer finds it. Full-width letters and digits are read as letters
-    and digits now: they form words where they used to separate them.
+    directly after a word that ends in a letter now belongs to that word,
+    so the bare word no longer finds it. Full-width letters and digits
+    are read as letters and digits now: they form words where they used
+    to separate them.
   - Other limits: case is matched by Unicode's lower-case mapping, so `ß`
     and `ss` stay different; the stopword list is English; the characters
     of the scripts that write no spaces between their words (Chinese,
     Japanese with katakana included, Thai and others) separate words, so
     a text in such a script gives no words of its own, and a word in Latin
     letters or digits inside it is read.
-  - For an embedder: a host's own memory provider receives the query
-    terms of a recall read this way.
+  - For an embedder: in the recalls Meta makes for a turn and at an
+    agent's build, a host's own memory provider receives query terms read
+    this way.
   - No stored record changes, and tags are stored as before. See
     [Reading agent memory](docs/concepts/memory.mdx#reading-agent-memory).
 

@@ -3269,7 +3269,7 @@ async fn a_sessions_next_event_pass_waits_four_times_the_last_ones_duration() ->
     first_read.wait_until_entered().await;
     // One more is asked while the first reads; the first then takes HELD
     // at least.
-    run_targeted_session_history_backfill(inner.clone(), fixture.target.clone(), true).await?;
+    run_targeted_session_history_backfill(inner, fixture.target.clone(), true).await?;
     tokio::time::sleep(HELD).await;
     first_read.release();
     let first_released = tokio::time::Instant::now();

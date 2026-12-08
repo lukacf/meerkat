@@ -219,16 +219,18 @@ pub(crate) fn durable_inputs_owe_work(
 }
 
 /// What one read of a session's notice attempts found settled
-/// ([`MobRuntime::settled_notice_attempts`]).
+/// ([`MobRuntime::settled_notice_attempts`]). An attempt is the run and the
+/// input of one boundary append.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct SettledNoticeAttempts {
     /// Every attempt the read found settled.
-    pub(crate) settled: BTreeSet<(String, String)>,
+    pub(crate) settled: BTreeSet<(uuid::Uuid, uuid::Uuid)>,
     /// Those of `settled` whose input the read found in a terminal phase
-    /// with its completion finalized. An input never leaves that state, so
-    /// no later read of such an attempt answers otherwise: a caller that
-    /// keeps it need not ask about the attempt again.
-    pub(crate) finalized: BTreeSet<(String, String)>,
+    /// with its completion finalized. Nothing in production moves an input
+    /// out of that state, so no later read of such an attempt answers
+    /// otherwise: a caller that keeps it need not ask about the attempt
+    /// again.
+    pub(crate) finalized: BTreeSet<(uuid::Uuid, uuid::Uuid)>,
 }
 
 /// Test seam for [`MobRuntime::settled_notice_attempts`]: what the reads of
@@ -290,7 +292,7 @@ pub(crate) mod notice_attempt_reads {
     /// scripted the session. The read is counted.
     pub(super) fn answer(
         session_id: &str,
-        attempts: &BTreeSet<(String, String)>,
+        attempts: &BTreeSet<(uuid::Uuid, uuid::Uuid)>,
     ) -> Option<SettledNoticeAttempts> {
         let scripted = *SCRIPTED
             .lock()
@@ -15981,7 +15983,7 @@ impl MobRuntime {
     pub(crate) async fn settled_notice_attempts(
         &self,
         session_id_str: &str,
-        attempts: &BTreeSet<(String, String)>,
+        attempts: &BTreeSet<(uuid::Uuid, uuid::Uuid)>,
     ) -> SettledNoticeAttempts {
         use meerkat_runtime::input_state::InputLifecycleState;
         use meerkat_runtime::service_ext::SessionServiceRuntimeExt;
@@ -16006,11 +16008,8 @@ impl MobRuntime {
             .session_service
             .as_ref()
             .and_then(|service| observed_runtime_adapter(service.as_ref()));
-        for (run_id, input_id) in attempts {
-            let Ok(input_uuid) = uuid::Uuid::parse_str(input_id) else {
-                continue;
-            };
-            let input = meerkat_core::lifecycle::InputId(input_uuid);
+        for &(run_id, input_id) in attempts {
+            let input = meerkat_core::lifecycle::InputId(input_id);
             let Ok(Some(state)) = store.load_input_state(&runtime_id, &input).await else {
                 continue;
             };
@@ -16021,7 +16020,7 @@ impl MobRuntime {
                 .seed
                 .last_run_id
                 .as_ref()
-                .is_some_and(|run| run.to_string() == *run_id);
+                .is_some_and(|run| run.0 == run_id);
             let newer_attempt = state.seed.last_run_id.is_some() && !same_attempt;
             let queued = state.seed.phase == InputLifecycleState::Queued;
             let terminal = matches!(
@@ -16040,12 +16039,13 @@ impl MobRuntime {
                 false
             };
             if newer_attempt || queued || finalized {
-                found.settled.insert((run_id.clone(), input_id.clone()));
+                found.settled.insert((run_id, input_id));
             }
-            // A terminal phase is never left and a finalized completion is
-            // never reopened: this attempt reads settled from now on.
+            // The read found a terminal phase and a finalized completion,
+            // which nothing in production moves an input out of: this
+            // attempt reads settled from now on.
             if finalized {
-                found.finalized.insert((run_id.clone(), input_id.clone()));
+                found.finalized.insert((run_id, input_id));
             }
         }
         found

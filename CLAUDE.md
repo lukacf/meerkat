@@ -701,8 +701,7 @@ deletion of `main` and force pushes to it. `Governance paths: owner review,
 builder exempt` requires a code owner's review, which `.github/CODEOWNERS`
 asks for `/.github/` and `/renovate.json` alone (their owner is the
 repository owner); its bypass list holds the GitHub App `meerkat-builder`, so
-a pull request that App merges needs no such review. The repository admin
-role is on both bypass lists.
+a pull request that App merges needs no such review.
 
 **CI** (`.github/workflows/ci.yml`) runs on pushes to `main` and to
 `release/**` integration branches, PRs, and manual dispatch (any other branch

@@ -404,7 +404,7 @@ force pushes to it. `Governance paths: owner review, builder exempt` requires
 a code owner's review, which `.github/CODEOWNERS` asks for `.github/` and
 `renovate.json` alone; a pull request that the GitHub App `meerkat-builder`
 merges needs no such review, because that App is on the ruleset's bypass
-list. The repository admin role is on both bypass lists.
+list.
 
 Pull-request CI is `.github/workflows/ci.yml`. It runs on pull requests,
 pushes to `main` and to `release/**` integration branches, and manual

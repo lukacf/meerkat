@@ -8,6 +8,7 @@ use meerkat_core::turn_execution_authority::ContentShape;
 use meerkat_machine_codegen::{
     render_composition_semantic_model, render_machine_ci_cfg, render_machine_exclusivity_cfg,
     render_machine_exclusivity_model, render_machine_semantic_model,
+    render_machine_verification_artifacts,
 };
 use meerkat_machine_schema::catalog::dsl::{
     dsl_meerkat_machine as meerkat_machine, dsl_mob_machine as mob_machine,
@@ -372,11 +373,22 @@ fn exclusivity_allocates_distinct_operators_and_shared_payload_locals() {
             .expect("deep config")
             .contains("\n  NoAmbiguousTransition_3\n")
     );
+    let bundled = render_machine_verification_artifacts(&schema).expect("bundled collision model");
+    assert_eq!(
+        bundled.model,
+        render_machine_semantic_model(&schema).expect("original model")
+    );
+    assert_eq!(bundled.exclusivity_model, model);
+    assert_eq!(bundled.exclusivity_ci_cfg, cfg);
+    assert_eq!(
+        bundled.exclusivity_deep_cfg,
+        render_machine_exclusivity_cfg(&schema, true).expect("standalone deep config")
+    );
     record_exclusivity_control(
         "name_collisions",
         &schema,
-        &model,
-        &cfg,
+        &bundled.exclusivity_model,
+        &bundled.exclusivity_ci_cfg,
         Some("NoAmbiguousTransition_3"),
     );
 
@@ -482,11 +494,19 @@ fn exclusivity_avoids_imported_generated_loop_helpers() {
     let model = render_machine_exclusivity_model(&schema).expect("companion with fresh wrapper");
     assert!(model.contains("Checked_A_ForEach0_paused_for_target_1(at_utc_ms) =="));
     let cfg = render_machine_exclusivity_cfg(&schema, false).expect("companion config");
+    let bundled = render_machine_verification_artifacts(&schema).expect("bundled collision model");
+    assert_eq!(bundled.model, original);
+    assert_eq!(bundled.exclusivity_model, model);
+    assert_eq!(bundled.exclusivity_ci_cfg, cfg);
+    assert_eq!(
+        bundled.exclusivity_deep_cfg,
+        render_machine_exclusivity_cfg(&schema, true).expect("standalone deep config")
+    );
     record_exclusivity_control(
         "generated_helper_collision",
         &schema,
-        &model,
-        &cfg,
+        &bundled.exclusivity_model,
+        &bundled.exclusivity_ci_cfg,
         Some("NoAmbiguousTransition"),
     );
 }
@@ -1110,6 +1130,10 @@ fn explicit_model_rejects_unconsumed_sample_domain() {
         );
     assert!(matches!(
         render_machine_semantic_model(&schema),
+        Err(meerkat_machine_codegen::CompositionTlaError::InvalidTlcModel { .. })
+    ));
+    assert!(matches!(
+        render_machine_verification_artifacts(&schema),
         Err(meerkat_machine_codegen::CompositionTlaError::InvalidTlcModel { .. })
     ));
     let did_not_unwind = [false, true]

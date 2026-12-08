@@ -22131,6 +22131,22 @@ mod tests {
         };
     }
 
+    /// How long a row waits for work it started before it reports a hang.
+    ///
+    /// Every wait under it ends as soon as its event happens, so it costs a
+    /// passing row nothing. It is above the slowest such wait measured on a
+    /// starved host (the whole library in one process at 192 test threads on
+    /// two processors) and below the four minutes after which the CI test
+    /// profiles end a test, so a wait that never ends still fails with the
+    /// row's own message.
+    pub(crate) const HANG_GUARD: Duration = Duration::from_mins(3);
+
+    /// How long a row that waits for a flag rests between two looks. A wait
+    /// that spins on `yield_now` keeps a processor, and on a host with more
+    /// test threads than processors that is time taken from the work the
+    /// row waits for.
+    const LOOK_INTERVAL: Duration = Duration::from_millis(5);
+
     // The lineage of a mob and of a member across the hosted set.
     #[cfg(not(target_arch = "wasm32"))]
     mod lineage_rows;
@@ -28710,9 +28726,9 @@ mod tests {
             let restored = Arc::clone(&restored);
             tokio::spawn(async move { restored.mob_list().await })
         };
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_GUARD, async {
             while !hold.reached.load(std::sync::atomic::Ordering::SeqCst) {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(LOOK_INTERVAL).await;
             }
         })
         .await
@@ -28730,9 +28746,9 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         hold.release.notify_one();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_GUARD, async {
             while !restored.hosted.read().await.is_managed(&mob_id) {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(LOOK_INTERVAL).await;
             }
         })
         .await
@@ -32170,7 +32186,7 @@ mod tests {
         hold: &TeardownPreflightHold,
     ) {
         let mut future = std::pin::pin!(future);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + HANG_GUARD;
         while !hold.reached.load(std::sync::atomic::Ordering::SeqCst) {
             assert!(
                 tokio::time::Instant::now() < deadline,
@@ -32179,7 +32195,7 @@ mod tests {
             tokio::select! {
                 biased;
                 _ = &mut future => panic!("the transfer completed before its preflight"),
-                () = tokio::task::yield_now() => {}
+                () = tokio::time::sleep(LOOK_INTERVAL) => {}
             }
         }
     }
@@ -35982,7 +35998,7 @@ mod tests {
         assert!(!restore_has_run(&state).await, "nothing has restored yet");
 
         let _dispatcher = MobMcpDispatcher::new(state.clone());
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(HANG_GUARD, async {
             while !restore_has_run(&state).await {
                 sleep(Duration::from_millis(5)).await;
             }
@@ -36494,9 +36510,9 @@ mod tests {
             let running = running.clone();
             tokio::spawn(async move { restored.mob_restore_retry(&running).await })
         };
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_GUARD, async {
             while !hold.reached.load(std::sync::atomic::Ordering::SeqCst) {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(LOOK_INTERVAL).await;
             }
         })
         .await
@@ -36512,11 +36528,12 @@ mod tests {
                 .any(|row| row.mob_id == running && row.retrying),
             "{inventory:?}"
         );
-        let concurrent =
-            tokio::time::timeout(Duration::from_secs(5), restored.mob_status(&running))
-                .await
-                .expect("a verb during an attempt in flight does not wait for it")
-                .expect_err("the mob is quarantined while the attempt runs");
+        // The attempt stays parked until the row releases it below, so a
+        // verb or a second retry that waited for it would never answer.
+        let concurrent = tokio::time::timeout(HANG_GUARD, restored.mob_status(&running))
+            .await
+            .expect("a verb during an attempt in flight does not wait for it")
+            .expect_err("the mob is quarantined while the attempt runs");
         assert!(
             matches!(
                 &concurrent,
@@ -36527,11 +36544,10 @@ mod tests {
             ),
             "{concurrent:?}"
         );
-        let second =
-            tokio::time::timeout(Duration::from_secs(5), restored.mob_restore_retry(&running))
-                .await
-                .expect("a second retry does not wait for the first")
-                .expect_err("a second retry is refused while one runs");
+        let second = tokio::time::timeout(HANG_GUARD, restored.mob_restore_retry(&running))
+            .await
+            .expect("a second retry does not wait for the first")
+            .expect_err("a second retry is refused while one runs");
         assert!(
             matches!(&second, MobError::MobQuarantined { .. }),
             "{second:?}"
@@ -36608,9 +36624,9 @@ mod tests {
 
     /// Wait until `hold` is reached.
     async fn hold_reached(hold: &InsertHold, what: &str) {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_GUARD, async {
             while !hold.reached.load(std::sync::atomic::Ordering::SeqCst) {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(LOOK_INTERVAL).await;
             }
         })
         .await
@@ -36680,7 +36696,7 @@ mod tests {
         );
 
         answer_hold.release.notify_one();
-        let answered = tokio::time::timeout(Duration::from_secs(10), verb)
+        let answered = tokio::time::timeout(HANG_GUARD, verb)
             .await
             .expect("the verb answers")
             .expect("the verb task joins");
@@ -36758,11 +36774,11 @@ mod tests {
         assert!(!quarantine_row(&restored, &running).await.retrying);
 
         drop_a_verb_inside_its_re_attempt(&restored, &running).await;
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_GUARD, async {
             while !restored.hosted.read().await.is_managed(&running)
                 || keeps_quarantine_record(&restored, &running).await
             {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                tokio::time::sleep(LOOK_INTERVAL).await;
             }
         })
         .await
@@ -36800,9 +36816,9 @@ mod tests {
         assert!(!quarantine_row(&restored, &running).await.retrying);
 
         drop_a_verb_inside_its_re_attempt(&restored, &running).await;
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_GUARD, async {
             while restored.handle_for(&running).await.is_err() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                tokio::time::sleep(LOOK_INTERVAL).await;
             }
         })
         .await
@@ -36894,13 +36910,13 @@ mod tests {
                 .expect("the quarantined mobs read")
                 .is_empty()
         );
-        let matches = tokio::time::timeout(
-            Duration::from_secs(5),
-            restored.session_member_matches(&member_session),
-        )
-        .await
-        .expect("a member lookup does not wait for the re-attempt")
-        .expect("the member lookup reads the managed mob");
+        // The re-attempt stays parked until the row releases it below, so a
+        // lookup that waited for it would never answer.
+        let matches =
+            tokio::time::timeout(HANG_GUARD, restored.session_member_matches(&member_session))
+                .await
+                .expect("a member lookup does not wait for the re-attempt")
+                .expect("the member lookup reads the managed mob");
         assert!(
             matches
                 .iter()
@@ -39309,7 +39325,8 @@ mod tests {
         ]
     }
 
-    /// The refusal of one agent mob tool call, answered within a minute.
+    /// The refusal of one agent mob tool call, answered within the rows'
+    /// hang guard.
     async fn mob_tool_refusal(
         surface: &AgentMobToolSurface,
         tool: &'static str,
@@ -39321,9 +39338,9 @@ mod tests {
             name: tool,
             args: &raw,
         });
-        let answer = tokio::time::timeout(Duration::from_mins(1), call)
+        let answer = tokio::time::timeout(HANG_GUARD, call)
             .await
-            .unwrap_or_else(|_| panic!("{tool} answers within a minute"));
+            .unwrap_or_else(|_| panic!("{tool} answers"));
         match answer {
             Err(refusal) => refusal,
             Ok(outcome) => panic!(
@@ -39913,7 +39930,7 @@ mod tests {
         let raw =
             serde_json::value::RawValue::from_string(list_members.to_string()).expect("raw args");
         let listed = tokio::time::timeout(
-            Duration::from_mins(1),
+            HANG_GUARD,
             creator.dispatch(ToolCallView {
                 id: "creator-list",
                 name: "mob_list_members",
@@ -41750,7 +41767,7 @@ mod tests {
             let mob_id = mob_id.clone();
             async move { dispatch_destroy(&surface, &mob_id).await.map(|_| ()) }
         });
-        tokio::time::timeout(Duration::from_secs(30), wait_until_reached(&archive))
+        tokio::time::timeout(HANG_GUARD, wait_until_reached(&archive))
             .await
             .expect("the native destroy archives its member");
         requester.abort();
@@ -41762,7 +41779,7 @@ mod tests {
         );
         archive.release.notify_one();
 
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(HANG_GUARD, async {
             while !existing_storage_files(&storage_path).is_empty() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -41773,7 +41790,7 @@ mod tests {
         // verifies the removal before it records that nothing is owed, and
         // a running attempt counts as owed.
         let recorded = recorded_destroy(&state, &mob_id).await;
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(HANG_GUARD, async {
             while recorded.cleanup_owed() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -46579,9 +46596,11 @@ mod tests {
                 .expect("the task")
         }
 
-        /// A call that must not wait for the launch's serve.
+        /// A call that must not wait for the launch's serve. What it must
+        /// not wait for does not happen until its row goes on, so a call
+        /// that waited would not answer: the bound is a hang guard.
         async fn at_once<T>(call: impl std::future::Future<Output = T>, what: &str) -> T {
-            tokio::time::timeout(Duration::from_secs(20), call)
+            tokio::time::timeout(HANG_GUARD, call)
                 .await
                 .unwrap_or_else(|_| panic!("{what} does not wait for the launch's serve"))
         }
@@ -48628,7 +48647,7 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             assert_eq!(
                 tokio::time::timeout(
-                    Duration::from_secs(30),
+                    HANG_GUARD,
                     state.mob_create_definition(explicit_definition("created-dropped")),
                 )
                 .await
@@ -52260,7 +52279,7 @@ mod tests {
             );
             assert_eq!(mob_store_files(root.path()), 1);
 
-            let torn_down = tokio::time::timeout(Duration::from_mins(1), lazy.sweep_dormant_mobs())
+            let torn_down = tokio::time::timeout(HANG_GUARD, lazy.sweep_dormant_mobs())
                 .await
                 .expect("the sweep finishes");
             assert_eq!(torn_down, vec![mob_id.clone()], "the sweep tore it down");
@@ -52609,7 +52628,7 @@ mod tests {
                 Ok(meerkat_mob::LiveDurableSourceObservation::Archived),
             );
             let torn_down = tokio::time::timeout(
-                Duration::from_mins(1),
+                HANG_GUARD,
                 lazy.scavenge_orphaned_bridge_session_scoped_mobs(),
             )
             .await
@@ -52931,7 +52950,7 @@ mod tests {
                 "the census leaves the mob not loaded"
             );
             assert!(
-                tokio::time::timeout(Duration::from_mins(1), lazy.sweep_dormant_mobs())
+                tokio::time::timeout(HANG_GUARD, lazy.sweep_dormant_mobs())
                     .await
                     .expect("the sweep finishes")
                     .is_empty(),

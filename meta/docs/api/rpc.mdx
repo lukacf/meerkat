@@ -4035,6 +4035,21 @@ labels, so a rule about a role or a label holds for an agent no member is
 seated for as it holds for a seated one. A read-only Console refuses the
 changes.
 
+On main after Meta 0.9.21, the Console's `meta/capabilities` list accounts
+for scoped allow rules when it advertises `get`, `tools`, `update`,
+`archive`, `unarchive`, `remove` and `adopt`. In 0.9.21 the list could omit
+a method even when a direct call on the selected agent was allowed. The
+Console also lists `plan` when it lists a create or change the caller could
+plan. Listing a method does not mean any particular call will succeed:
+scoped deny rules can cover every agent selected by an allow rule. The list
+is one for the whole Console and not one for each mob: it says that the
+caller holds the action somewhere on this host, not in which mob, and a
+call for a mob in which no rule gives the caller the action is not served.
+A caller who holds a change on an agent it may not view (a caller who views
+no agent, for one) is listed the change, and each such call is answered as
+for a name no agent holds, as said above. See
+[What gets enforced](/concepts/access-control#what-gets-enforced).
+
 The caller is the requester the policy judges: a signed-in person
 (`{"kind": "human"}`), or the host on its `console` surface for a Console
 that signs nobody in. `GET /console/experience` carries `identity_changes:
@@ -9568,9 +9583,12 @@ Known limits:
 - **Edits from an older view.** An update is checked against the revision
   the gateway read for that call, so an edit made from an older view of a
   schedule still replaces a newer one.
-- **Names reused.** A schedule of an agent that is deleted stays until it is
-  deleted, and fires into a new agent declared later under the same name,
-  as its sender, while that sender may still send to it.
+- **Names reused.** A surviving Console schedule addresses a member by name,
+  but reusing the name does not guarantee delivery. If the schedule belonged
+  to a private member who has ended, the gateway does not send to the new
+  holder. If the gateway cannot establish who held the name, the occurrence
+  fails without sending, and the schedule is kept. See
+  [When a member name changes hands](/concepts/scheduling#when-a-member-name-changes-hands).
 
 ### Scheduling migration
 

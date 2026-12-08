@@ -216,6 +216,7 @@
       "memory::distiller::tests",
       "memory::factory_handle::tests",
       "memory::own_memory_only::tests",
+      "memory::prompt_render::tests",
       "memory::review::tests",
       "memory::set_aside::tests",
       "memory::side_chat_memory::tests",

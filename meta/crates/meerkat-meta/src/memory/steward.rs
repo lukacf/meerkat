@@ -1888,19 +1888,23 @@ impl StewardEngine {
         // Consolidate.
         let mob_context_text = self.render_mob_context_for(partition);
         let consolidate_template = self.profile.phase_template("consolidate")?;
-        let consolidate_prompt = consolidate_template
-            .replace("{{mob_context}}", &mob_context_text)
-            .replace("{{overview}}", &orient.text)
-            .replace("{{signals}}", &signals_text)
-            .replace("{{usage_verdicts}}", &usage_text)
-            .replace(
-                "{{gathered}}",
-                if gathered.is_empty() {
-                    "(nothing gathered)"
-                } else {
-                    &gathered
-                },
-            );
+        let consolidate_prompt = crate::memory::prompt_render::fill(
+            &consolidate_template,
+            &[
+                ("{{mob_context}}", mob_context_text.as_str()),
+                ("{{overview}}", orient.text.as_str()),
+                ("{{signals}}", signals_text.as_str()),
+                ("{{usage_verdicts}}", usage_text.as_str()),
+                (
+                    "{{gathered}}",
+                    if gathered.is_empty() {
+                        "(nothing gathered)"
+                    } else {
+                        gathered.as_str()
+                    },
+                ),
+            ],
+        );
         let reply: ConsolidateReply = self
             .structured_call(
                 consolidate_prompt,
@@ -2588,10 +2592,15 @@ impl StewardEngine {
         let mut rounds = 0usize;
         while rounds < self.profile.params.max_gather_rounds && budget > 0 {
             rounds += 1;
-            let mut prompt = template
-                .replace("{{overview}}", overview)
-                .replace("{{signals}}", signals)
-                .replace("{{request_budget}}", &budget.to_string());
+            let budget_text = budget.to_string();
+            let mut prompt = crate::memory::prompt_render::fill(
+                &template,
+                &[
+                    ("{{overview}}", overview),
+                    ("{{signals}}", signals),
+                    ("{{request_budget}}", budget_text.as_str()),
+                ],
+            );
             if !gathered.is_empty() {
                 prompt.push_str(&format!(
                     "\n\nALREADY GATHERED (round {rounds}):\n{gathered}\nRequest only what is \
@@ -2895,9 +2904,13 @@ impl StewardEngine {
             evidence_text.push_str("(no evidence windows resolvable)");
         }
         let template = self.profile.phase_template("usage_audit")?;
-        let prompt = template
-            .replace("{{usage_sample}}", &sample_text)
-            .replace("{{evidence}}", &evidence_text);
+        let prompt = crate::memory::prompt_render::fill(
+            &template,
+            &[
+                ("{{usage_sample}}", sample_text.as_str()),
+                ("{{evidence}}", evidence_text.as_str()),
+            ],
+        );
         let verdicts: Vec<UsageVerdict> = self
             .structured_call(
                 prompt,
@@ -3685,11 +3698,14 @@ impl StewardEngine {
         } else {
             "inactive: the shell holds every accept until the operator scope is turned on."
         };
-        let prompt = self
-            .profile
-            .phase_template("operator_proposals")?
-            .replace("{{operator_scope}}", operator_scope)
-            .replace("{{proposals}}", &render_operator_proposals(&shown));
+        let proposals_text = render_operator_proposals(&shown);
+        let prompt = crate::memory::prompt_render::fill(
+            &self.profile.phase_template("operator_proposals")?,
+            &[
+                ("{{operator_scope}}", operator_scope),
+                ("{{proposals}}", proposals_text.as_str()),
+            ],
+        );
         let reply: OperatorProposalReply = self
             .structured_call(
                 prompt,
@@ -4719,16 +4735,18 @@ impl StewardEngine {
                 truncate_utf8_boundary(&render_defanged(&record.body), MAX_RENDERED_BODY_BYTES),
             ));
         }
-        let prompt = template
-            .replace("{{mob_context}}", mob_context_text)
-            .replace(
-                "{{identity}}",
-                &format!(
-                    "identity '{}' (retired: {})",
-                    harvest.identity, harvest.cause
-                ),
-            )
-            .replace("{{records}}", &records_text);
+        let identity_text = format!(
+            "identity '{}' (retired: {})",
+            harvest.identity, harvest.cause
+        );
+        let prompt = crate::memory::prompt_render::fill(
+            template,
+            &[
+                ("{{mob_context}}", mob_context_text),
+                ("{{identity}}", identity_text.as_str()),
+                ("{{records}}", records_text.as_str()),
+            ],
+        );
         let verdicts: Vec<HarvestVerdict> = self
             .structured_call(
                 prompt,
@@ -5353,13 +5371,16 @@ pub mod eval {
         usage_verdicts: &str,
         gathered: &str,
     ) -> Result<String, super::StewardError> {
-        Ok(profile
-            .phase_template("consolidate")?
-            .replace("{{mob_context}}", mob_context)
-            .replace("{{overview}}", overview)
-            .replace("{{signals}}", signals)
-            .replace("{{usage_verdicts}}", usage_verdicts)
-            .replace("{{gathered}}", gathered))
+        Ok(crate::memory::prompt_render::fill(
+            &profile.phase_template("consolidate")?,
+            &[
+                ("{{mob_context}}", mob_context),
+                ("{{overview}}", overview),
+                ("{{signals}}", signals),
+                ("{{usage_verdicts}}", usage_verdicts),
+                ("{{gathered}}", gathered),
+            ],
+        ))
     }
 }
 

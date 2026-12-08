@@ -321,7 +321,8 @@ impl HygienistProfile {
 
     fn validate(&self) -> Result<(), HygienistError> {
         for placeholder in [TRANSCRIPT_PLACEHOLDER, PROTECTED_RANGES_PLACEHOLDER] {
-            if !self.prompt_template.contains(placeholder) {
+            // Where the bundle is sent: its maintainer comment is not.
+            if !crate::memory::prompt_render::bundle_holds(&self.prompt_template, placeholder) {
                 return Err(HygienistError::Profile(format!(
                     "prompt bundle '{}' is missing placeholder `{placeholder}`",
                     self.prompt_bundle
@@ -1111,18 +1112,23 @@ fn render_protected_ranges(spans: &[SpanReference]) -> String {
         .join("\n")
 }
 
+/// The curation prompt: the profile's bundle without its maintainer
+/// comment, with each of its two placeholders replaced where it stands, in
+/// one pass. What the transcript holds is never read as a placeholder.
 pub fn render_prompt(
     profile: &HygienistProfile,
     messages: &[Message],
     spans: &[SpanReference],
 ) -> String {
-    profile
-        .prompt_template
-        .replace(TRANSCRIPT_PLACEHOLDER, &render_transcript(messages))
-        .replace(
-            PROTECTED_RANGES_PLACEHOLDER,
-            &render_protected_ranges(spans),
-        )
+    let transcript_text = render_transcript(messages);
+    let protected_text = render_protected_ranges(spans);
+    crate::memory::prompt_render::render_bundle(
+        &profile.prompt_template,
+        &[
+            (TRANSCRIPT_PLACEHOLDER, transcript_text.as_str()),
+            (PROTECTED_RANGES_PLACEHOLDER, protected_text.as_str()),
+        ],
+    )
 }
 
 // ---------------------------------------------------------------------------

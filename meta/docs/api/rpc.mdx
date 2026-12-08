@@ -5025,6 +5025,11 @@ not a rejection.
 
 List all pending gated actions awaiting approval.
 
+On a candidate launch (`mob_composition.authority = "candidate"`) this list
+and `meta/gating/audit` show the stored gating state as it is. A candidate
+applies no deadline, so a request whose deadline has passed is still listed,
+with no timeout row in the audit, until the authoritative launch applies it.
+
 While the gateway still owes a first read of who its members are private to
 (the read of its mobs' journals, and the memory store's read of the private
 members that ended), an HTTP console that identifies people answers a caller

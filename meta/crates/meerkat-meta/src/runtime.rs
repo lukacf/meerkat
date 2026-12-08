@@ -1502,8 +1502,12 @@ pub struct MetaRuntimeHandle {
     delivery_idempotency_by_delivery: BTreeMap<String, Vec<String>>,
     delivery_rate_window_counts: BTreeMap<DeliveryRateWindowKey, u32>,
     /// This owner's random epoch, carried by every gate identity it mints.
-    /// `None` when entropy was unavailable at boot: minting then fails.
+    /// `None` when entropy was unavailable at boot, and on a frozen owner
+    /// (`freeze_gating`): minting then fails.
     gating_epoch: Option<String>,
+    /// Whether this owner is frozen (`freeze_gating`): it holds the gating
+    /// state it was restored from and changes none of it.
+    gating_frozen: bool,
     /// Next sequence under `gating_epoch`; starts at 0 for every owner.
     gating_sequence: u64,
     gating_pending: BTreeMap<String, GatingPendingEntry>,

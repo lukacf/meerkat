@@ -611,11 +611,18 @@ pub struct UnifiedRuntimeCore {
     gating_persistence: tokio::sync::Mutex<Option<GatingPersistence>>,
 }
 
-/// The gating owner's state kept in the realm's metadata store, and the task
-/// that writes it after every gating change.
-struct GatingPersistence {
-    persistence: Arc<crate::gating_persistence::GatingStatePersistence>,
-    task: Option<JoinHandle<()>>,
+/// What the composition does with the gating owner's state, once it was asked
+/// to keep it (`keep_gating_state_in_realm`).
+enum GatingPersistence {
+    /// Kept in the realm's metadata store: the state's writer, and the task
+    /// that writes it after every gating change.
+    Kept {
+        persistence: Arc<crate::gating_persistence::GatingStatePersistence>,
+        task: Option<JoinHandle<()>>,
+    },
+    /// Read from the realm's metadata store and never written: the launch
+    /// does not speak for its composition.
+    ReadOnly,
 }
 
 enum MobEventIngress {
@@ -1120,6 +1127,14 @@ impl UnifiedRuntime {
         // the host's module runtime too: what that keeps under a mob's id is
         // released when a mob is created under the id.
         let console_log_store: Arc<dyn ConsoleLogStore> = Arc::new(InMemoryConsoleLogStore::new());
+        // A launch that does not speak for its composition gives and
+        // records no gating answer: its gating owner is frozen before
+        // anything can reach it. It shows the gating state it is restored
+        // from, where the composition keeps one, and changes none of it.
+        let mut module_runtime = module_runtime;
+        if !mob_runtime.speaks_for_composition() {
+            module_runtime.freeze_gating();
+        }
         let module_runtime = Arc::new(tokio::sync::Mutex::new(module_runtime));
         // The host's record of the register's host facts: a candidate
         // launch declares nothing and writes nothing. The record keeps the

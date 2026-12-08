@@ -22,6 +22,9 @@ use crate::store::{
     WholeBlobStoreAuthority,
 };
 
+// The way back to a release that knows only whole documents.
+mod way_back;
+
 /// The most head and row bytes one save of a long session may send in these
 /// rows: a few segments, the manifest and the call's small entries. The
 /// shortest document here is eight times as long.

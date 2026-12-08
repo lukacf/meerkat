@@ -394,6 +394,10 @@ pub(super) struct SegmentedDocuments {
     /// Whether a save writes a document as segments.
     segmented: bool,
     stored: StdMutex<HashMap<String, Stored>>,
+    /// Test support: this layer does nothing at all
+    /// ([`Self::absent_for_test`]).
+    #[cfg(test)]
+    absent: bool,
 }
 
 impl SegmentedDocuments {
@@ -401,6 +405,21 @@ impl SegmentedDocuments {
         Self {
             segmented: matches!(layout, SessionDocumentLayout::Segmented),
             stored: StdMutex::new(HashMap::new()),
+            #[cfg(test)]
+            absent: false,
+        }
+    }
+
+    /// Test support: the layer of a release that has none. A loaded body
+    /// reaches the importer as the host holds it, and a call's export
+    /// reaches the journal as the call made it, so a store opened with it
+    /// reads and writes a realm the way such a release does.
+    #[cfg(test)]
+    pub(super) fn absent_for_test() -> Self {
+        Self {
+            segmented: false,
+            stored: StdMutex::new(HashMap::new()),
+            absent: true,
         }
     }
 
@@ -450,6 +469,10 @@ impl SegmentedDocuments {
         export: &ScopeExport,
         changes: Vec<(String, Option<Arc<Vec<u8>>>)>,
     ) -> Result<Vec<(String, Option<Arc<Vec<u8>>>)>, SpiError> {
+        #[cfg(test)]
+        if self.absent {
+            return Ok(changes);
+        }
         // Each document as the call left it, when the call touched it: its
         // group is exported whole, with its one entry or none.
         let touched = DOCUMENTS.map(|(whole, _)| {
@@ -563,6 +586,10 @@ impl SegmentedDocuments {
         runtime_id: &str,
         mut image: BTreeMap<String, Arc<Vec<u8>>>,
     ) -> Result<BTreeMap<String, Arc<Vec<u8>>>, SpiError> {
+        #[cfg(test)]
+        if self.absent {
+            return Ok(image);
+        }
         let mut stored = Stored::default();
         if self.segmented {
             let known: Vec<Arc<Manifest>> =
@@ -601,6 +628,10 @@ impl SegmentedDocuments {
         runtime_id: &str,
         mut body: BTreeMap<String, Arc<Vec<u8>>>,
     ) -> Result<BTreeMap<String, Arc<Vec<u8>>>, SpiError> {
+        #[cfg(test)]
+        if self.absent {
+            return Ok(body);
+        }
         let first = format!("{SEGMENT_GROUP}/");
         // The key after every key of the group: `/` is followed by `0`.
         let past = format!("{SEGMENT_GROUP}0");

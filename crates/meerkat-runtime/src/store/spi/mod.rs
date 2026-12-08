@@ -119,7 +119,10 @@ pub use realm::{
     ArmedScopes, PoisonedScope, QuarantinedScope, ScopeCell, ScopeDelta, ScopeFamily, ScopeGuard,
     ScopeId, ScopeState, SpiRealm, SpiRealmConfig,
 };
-pub use runtime::{RUNTIME_FAMILY, SpiRuntimeStore};
+pub use runtime::{
+    RUNTIME_FAMILY, SegmentedSessions, SessionDocumentsRefusal, SpiRuntimeStore,
+    WholeDocumentsReport,
+};
 pub use session::SpiSessionStore;
 
 use super::{RefusedScope, RuntimeStoreError};

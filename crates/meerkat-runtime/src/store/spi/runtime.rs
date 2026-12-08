@@ -371,6 +371,71 @@ fn lock_tool_grants(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// One session of a host store realm whose session documents a call could
+/// not answer for ([`SpiRuntimeStore::sessions_holding_segments`],
+/// [`SpiRuntimeStore::save_session_documents_whole`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SessionDocumentsRefusal {
+    /// The session's runtime.
+    pub runtime_id: LogicalRuntimeId,
+    /// Why: the refusal of the session's scope, or the failure of its read
+    /// or of its save.
+    pub cause: String,
+}
+
+/// The sessions of a host store realm that hold a session document as
+/// segments ([`SpiRuntimeStore::sessions_holding_segments`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SegmentedSessions {
+    /// How many sessions hold no segment.
+    pub whole: usize,
+    /// The sessions that hold a document as segments, in id order.
+    pub segmented: Vec<LogicalRuntimeId>,
+    /// The sessions the store could not examine, in id order, each with the
+    /// cause. Each may hold segments.
+    pub unexamined: Vec<SessionDocumentsRefusal>,
+    /// The quarantined sessions the store cannot name by their id (the
+    /// store name of such a session hashes the id, and no call named it
+    /// yet), each by its scope's name. Each may hold segments.
+    pub unnamed: Vec<RefusedScope>,
+}
+
+impl SegmentedSessions {
+    /// Whether no session of the realm holds a document as segments: none
+    /// was found, and none was left unexamined.
+    #[must_use]
+    pub fn is_clear(&self) -> bool {
+        self.segmented.is_empty() && self.unexamined.is_empty() && self.unnamed.is_empty()
+    }
+}
+
+/// What [`SpiRuntimeStore::save_session_documents_whole`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WholeDocumentsReport {
+    /// How many sessions held no segment when the call examined them.
+    pub whole: usize,
+    /// The sessions whose documents the call saved whole, in id order.
+    pub saved: Vec<LogicalRuntimeId>,
+    /// The sessions the call could not examine or could not save, in id
+    /// order, each with the cause. Each may still hold segments.
+    pub not_saved: Vec<SessionDocumentsRefusal>,
+    /// The quarantined sessions the store cannot name by their id, each by
+    /// its scope's name. Each may hold segments.
+    pub unnamed: Vec<RefusedScope>,
+}
+
+impl WholeDocumentsReport {
+    /// Whether no session of the realm holds a document as segments after
+    /// the call: it saved every one that did, and left none unexamined.
+    #[must_use]
+    pub fn is_clear(&self) -> bool {
+        self.not_saved.is_empty() && self.unnamed.is_empty()
+    }
+}
+
 /// The [`RuntimeStore`] over a host store. See the module documentation.
 pub struct SpiRuntimeStore {
     realm: Arc<SpiRealm>,
@@ -560,9 +625,27 @@ impl SpiRuntimeStore {
     /// # Errors
     /// Host failures and data that does not decode.
     pub async fn open(realm: Arc<SpiRealm>) -> Result<Self, SpiError> {
+        let documents = SegmentedDocuments::new(realm.session_document_layout());
+        Self::open_with(realm, documents).await
+    }
+
+    /// Test support: [`Self::open`] without the layer that keeps session
+    /// documents as segments, as a release that has none opens a realm. A
+    /// body reaches the importer as the host holds it, and a save writes
+    /// what the call exported.
+    #[cfg(test)]
+    pub(super) async fn open_as_release_without_segments(
+        realm: Arc<SpiRealm>,
+    ) -> Result<Self, SpiError> {
+        Self::open_with(realm, SegmentedDocuments::absent_for_test()).await
+    }
+
+    async fn open_with(
+        realm: Arc<SpiRealm>,
+        documents: SegmentedDocuments,
+    ) -> Result<Self, SpiError> {
         realm.check_realm()?;
         let memory = InMemoryRuntimeStore::new_journaled();
-        let documents = SegmentedDocuments::new(realm.session_document_layout());
         for cell in realm.claim(KEY_BINDING_FAMILY)? {
             let mut state = cell.lock().await;
             let Some(pinned) = record_at_boot(&realm, &mut state).await? else {
@@ -735,6 +818,66 @@ impl SpiRuntimeStore {
     #[must_use]
     pub fn realm(&self) -> &Arc<SpiRealm> {
         &self.realm
+    }
+
+    /// The sessions of this realm that hold a session document as segments
+    /// (`SessionDocumentLayout::Segmented`): what a release without the
+    /// segmented layout cannot read. Nothing is written.
+    ///
+    /// Every session the realm lists is examined, archived, retired and
+    /// destroyed ones included, up to 16 at once. A session whose body is in
+    /// memory answers from memory. For any other the store reads the
+    /// session's journal rows and none of its documents: a whole document
+    /// above the inline limit sits in a chunk, which this read does not
+    /// open. A session found without segments is remembered until its body
+    /// loads, so a later call does not read it again.
+    ///
+    /// A session the store refuses (poisoned or quarantined), or whose rows
+    /// do not read, is answered in [`SegmentedSessions::unexamined`] with
+    /// the cause, never left out: it may hold segments.
+    ///
+    /// # Errors
+    /// A realm that refuses every call.
+    pub async fn sessions_holding_segments(&self) -> Result<SegmentedSessions, RuntimeStoreError> {
+        // Not built yet: the rows of this commit fail on what it answers.
+        Ok(SegmentedSessions::default())
+    }
+
+    /// Save whole every session document this realm holds as segments, so
+    /// that a release without the segmented layout reads the realm again.
+    ///
+    /// Call it on a store whose host no longer declares
+    /// `SessionDocumentLayout::Segmented`. While the host declares it the
+    /// call is refused and writes nothing: the next save would cut the
+    /// documents again. Nothing calls it at an open; the host does, before
+    /// it goes back to such a release.
+    ///
+    /// Every session the realm lists is examined as
+    /// [`Self::sessions_holding_segments`] examines it, archived, retired and
+    /// destroyed ones included. For each that holds segments the store loads
+    /// the session's body once and commits its documents whole, with their
+    /// manifests and every segment removed, in one batch (after the chunk
+    /// batches of a document above the inline limit): the host holds the
+    /// session in one form or the other, never between. A session in the
+    /// middle of a run is saved like any other: the call waits for the
+    /// session's lock as a save does and changes no document's bytes. An
+    /// archived session's body leaves memory again once its batch landed.
+    ///
+    /// The answer names the sessions the call saved and the ones it could
+    /// not save, each with the cause. A session whose batch did not land
+    /// refuses every call until the realm is reopened, as after any batch
+    /// that did not land. The call can be made again at any time, in this
+    /// process or after a restart: it examines every session again and
+    /// saves what still holds segments.
+    ///
+    /// # Errors
+    /// A host that still declares the segmented layout, a realm that
+    /// refuses every call, and a writer that cannot write now.
+    pub async fn save_session_documents_whole(
+        &self,
+    ) -> Result<WholeDocumentsReport, RuntimeStoreError> {
+        // Not built yet: the rows of this commit fail on what it answers.
+        Ok(WholeDocumentsReport::default())
     }
 
     /// This store's handles for a task of its own: the same realm, memory,

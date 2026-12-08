@@ -67,7 +67,9 @@ g add -A && g commit -qm xtask
 # The workflow hands the verdict its log through a secret filter, so every
 # verdict case reads its log through that same filter.
 workflow="${ROOT}/.github/workflows/live-gate.yml"
-gate_filter="$(grep -o "grep -v -E '[^']*'" "$workflow" | head -n 1 | sed -e "s/^grep -v -E '//" -e "s/'\$//" || true)"
+# sed takes the first filter and reads the others to the end: a `head -n 1`
+# between the two would leave grep to die of SIGPIPE on a workflow with more.
+gate_filter="$(grep -o "grep -v -E '[^']*'" "$workflow" | sed -n -e '1{' -e "s/^grep -v -E '//" -e "s/'\$//" -e 'p' -e '}' || true)"
 [[ -n "$gate_filter" ]] || fail "live-gate.yml no longer filters the gate log with grep -v -E"
 filtered() { grep -v -E "$gate_filter" "$1" > "$work/filtered.log" || true; }
 run_verdict() {
@@ -268,9 +270,18 @@ grep -q 'tee "\$out/live-gate.log"' "$workflow" \
 grep -q 'out="\${RUNNER_TEMP}/live-gate"' "$workflow" \
   || fail "live-gate.yml must root its outputs at \$RUNNER_TEMP/live-gate"
 # runfiles_exclude_logs <BUILD file>: whether its workspace_runfiles rule
-# excludes logs.
+# excludes logs. The awk reads the rule and decides, and nothing reads the
+# rule after it on a pipe. A `grep -q` there left at the first match while
+# the awk was still writing the rule, the awk died of SIGPIPE, and under
+# `set -o pipefail` that failed the check on a rule that does exclude logs:
+# now and then on the rule in BUILD.bazel, every time on a longer one.
 runfiles_exclude_logs() {
-  awk '/name = "workspace_runfiles"/{f=1} f&&/^\)/{exit} f' "$1" | grep -q '"\*\*/\*.log"'
+  awk '
+    /name = "workspace_runfiles"/ { in_rule = 1 }
+    in_rule && /^\)/ { exit }
+    in_rule && index($0, "\"**/*.log\"") { found = 1 }
+    END { exit found ? 0 : 1 }
+  ' "$1"
 }
 runfiles_exclude_logs "${ROOT}/BUILD.bazel" \
   || fail "workspace_runfiles must exclude logs so a stray log is never a test input"

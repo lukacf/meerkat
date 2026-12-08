@@ -683,6 +683,23 @@ list.
 
 ### GitHub Workflows
 
+**Builder check** (`.github/workflows/builder-check.yml`) runs on every pull
+request and on every push to `main`. Its gate job, `Builder check`, is the
+one status check the rulesets on `main` require of a pull request (until
+4 December 2026 that was `CI gate`). On a pull request it checks formatting
+(`make fmt-check`) and nothing else: it compiles nothing and runs no test. On
+a push to `main` it also compiles the library and binary targets of each
+product (`cargo check`, one job per product: Core, Meta, Connect), so a
+change that breaks the build shows as a failed run on `main` after its merge.
+Two rulesets apply to `main`. `Protect MAIN` requires a pull request (no
+approving review) and the status check `Builder check`, and refuses the
+deletion of `main` and force pushes to it. `Governance paths: owner review,
+builder exempt` requires a code owner's review, which `.github/CODEOWNERS`
+asks for `/.github/` and `/renovate.json` alone (their owner is the
+repository owner); its bypass list holds the GitHub App `meerkat-builder`, so
+a pull request that App merges needs no such review. The repository admin
+role is on both bypass lists.
+
 **CI** (`.github/workflows/ci.yml`) runs on pushes to `main` and to
 `release/**` integration branches, PRs, and manual dispatch (any other branch
 head runs once, via its PR; a release-branch push runs the same push-only
@@ -695,9 +712,10 @@ stamp only the release hook moves) or `ci/release-candidate` (one line,
 changed only to declare the change's head a candidate: a head that lands
 after the release commit and is to be tagged, or a release's parent that is
 to get a whole-workspace run). A push that changes neither file starts no run
-of either workflow: both push triggers and Meta CI's pull-request trigger
-carry one `paths` filter with the two files. A pull request always starts
-`ci.yml`, so that the required `CI gate` reports by a job of its own; for one
+of `ci.yml` or `meta-ci.yml`: both push triggers and Meta CI's pull-request
+trigger carry one `paths` filter with the two files. A pull request always starts
+`ci.yml`, so that its `CI gate` reports by a job of its own (no ruleset
+requires that check of a pull request any more, so it holds no merge); for one
 that changes neither file the planner plans no lane (`--candidate-only`), only
 the jobs that run on every event run (the change classification, the stagger
 wait, Format + governance, the two planner self-tests, the ratchets job,
@@ -713,9 +731,9 @@ variable
 reads it; Meta CI's jobs that compile Rust on a push or a dispatch read the
 same variable; see `docs/reference/build-and-ci.mdx`, which also says how a
 dispatch on a `rel/**` branch fills the compile cache before a release
-merge). A pull request runs what fits the 20-minute cap from
-the start of the pre-push hook to a green `CI gate`; the push runs every lane,
-and its CI must be green before a release tag (`require_ci_green`):
+merge). A candidate's pull request runs what fits the 20-minute cap from
+the start of the pre-push hook to a green `CI gate`; its push runs every lane,
+and that CI must be green before a release tag (`require_ci_green`):
 - `changes` classifies the diff with `scripts/ci-cargo-lanes.mjs --event
   <event>` (fail closed: every Rust-relevant change yields lanes; unmapped
   Rust paths, a missing base, or global build configuration escalate to the
@@ -1064,8 +1082,11 @@ and its CI must be green before a release tag (`require_ci_green`):
   row's member count, so a repack keeps the measurement while the bin's
   heaviest member stays the same), or never measured, start first, and the
   rest and the short lanes wait for the `stagger` job. A red main run is
-  a failed `CI gate` on the main commit and blocks `require_ci_green`.
-- `gate` (`CI gate`, the only required context): fail-closed aggregate; on
+  a failed `CI gate` on the main commit and blocks `require_ci_green`, unless
+  its attestation's product evidence clears the release's product (below).
+- `gate` (`CI gate`; no ruleset requires it of a pull request, see Builder
+  check above, while a release tag reads its verdict on the push run,
+  `require_ci_green`): fail-closed aggregate; on
   pull requests a 1080-second lane execution budget (classification, the
   stagger job for the lanes that wait for it, and each lane's own run time,
   runner queue excluded) and a 1200-second
@@ -1318,17 +1339,19 @@ duplicated is the authority; heavy lanes are CI's, below):
 
 **Manual** (`pre-commit run --hook-stage manual <id> --from-ref <base> --to-ref HEAD`):
 the push stage ran these before 0.9.3, 68-116 minutes of every push on 2026-10-14..16,
-and CI runs each of them before merge or on the push a release tag requires
-green, except the deterministic gate's lib tests under the workspace's unified
-features, which only nightly's workspace unit lane runs:
+and a release candidate's CI runs each of them before merge or on the push a
+release tag requires green (for any other change CI runs only the release
+contracts of the last entry), except the deterministic gate's lib tests under
+the workspace's unified features, which only nightly's workspace unit lane runs:
 - `machine-codegen-drift` / `machine-codegen-verify`: `scripts/pre-push-machines.sh --codegen-only|--verify-only` (machine and protocol codegen under the clean-tree contract; the canonical TLC lane). CI: the `ratchets` job's `machine-check-drift`/`protocol-check-drift` and the `tlc-audits` shards on a machine-authority change; the `machine-verify --all` sweep nightly and on the release gate
 - `cargo-test`: `scripts/pre-push-unit.sh` (deterministic Cargo/nextest gate: when fresh execution is needed, runs workspace unit, integration-fast, HeadCanonical cold-restart, and `e2e-fast` lanes; serializes identical source evidence and retries a timed-out lane once. `MEERKAT_BUILDBUDDY` does not switch this hook's backend). CI: the pull request's unit lanes for the changed packages, the push's `main-unit` and `closure-tests` rows, nightly's workspace unit lane
 - `release-test-code-guards-contract`, `release-doctor-workflow-contract`, `release-find-prebuild-contract`, `release-standalone-gate-contract`, `macos-x86-release-binary-check-contract`, `release-sqlite-profile-check-contract`, `release-registration-check-contract`, `release-asset-provenance-contract`: CI's `Format + governance` job runs these on every pull request (the registration check's contract test as the last section of `scripts/test-release-doctor-workflow-contract.sh`, not as a step of its own)
 
 The manual deterministic gate's source-test cache uses a source fingerprint that excludes
 root `Cargo.lock` and `MODULE.bazel.lock`. On a lock-only cache hit, the current
-lock graph is compiled by the required CI Clippy lanes but is not re-tested locally;
-the reused tests ran against the prior lock graph, and CI remains
+lock graph is compiled by a release candidate's CI Clippy lanes (for any other
+change only by `Builder check`'s compile on the push to `main`) but is not
+re-tested locally; the reused tests ran against the prior lock graph, and CI remains
 authoritative. Fail-closed `release-projection-only` and
 `pre-push-harness-only` classifiers can also reuse existing parent source-test
 evidence; CI's `release-projection` plan uses the same
@@ -1350,15 +1373,21 @@ Run the change-specific regression and required stress checks during development
 For a candidate proceeding through normal commit hooks, one normal push and its
 pull request, use that pull request's CI for overlapping final lint, governance
 and deterministic tests instead of prepending another standalone `make test` or
-`node scripts/affected-tests.mjs --run`. If no pull request will run, retain an appropriate standalone
+`node scripts/affected-tests.mjs --run`. Only a release candidate's pull
+request has those lanes (see GitHub Workflows): for any other pull request
+`ci.yml` plans no lane (its Format + governance job and the planner
+self-tests still run, and hold no merge) and `Builder check` checks
+formatting alone, so no CI lane lints or tests the change and local
+validation carries it. If no pull request will run, retain an appropriate standalone
 gate before declaring the work qualified. This changes scheduling, not required
 coverage or hook behavior.
 
 Only deduplicate an inventory actually covered by the selected push backend,
 paths, test targets and features. The push hook runs no Clippy, no ratchets
-and no tests: CI runs them before merge (the pull request's Clippy, unit,
-integration, ratchet and TLC lanes) or on the push to `main` (the
-`closure-tests` rows, `main-unit`, the closure and feature checks).
+and no tests: for a release candidate CI runs them before merge (the pull
+request's Clippy, unit, integration, ratchet and TLC lanes) or on the push to
+`main` (the `closure-tests` rows, `main-unit`, the closure and feature
+checks), and for any other change no CI lane runs them.
 `scripts/affected-tests.mjs` diffs from `merge-base(origin/main, HEAD)` and adds
 uncommitted changes, which can differ from the dispatcher's remote-ref range.
 The manual deterministic lane covers workspace

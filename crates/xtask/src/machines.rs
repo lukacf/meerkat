@@ -36,6 +36,7 @@ use syn::visit::Visit;
 
 mod detached_delivery;
 mod exclusivity_groups;
+mod image_terminal;
 mod live_context_deferral;
 mod mob_member_removal;
 mod recovery_cancellation;
@@ -576,7 +577,10 @@ fn run_tlc_lane(
                     || (exclusivity
                         && (has_unresolved_exclusivity_pairs(&machine.schema, &baseline)
                             || (matches!(profile, VerifyProfile::Ci)
-                                && machine.schema.machine.as_str() == "MobMachine"))),
+                                && matches!(
+                                    machine.schema.machine.as_str(),
+                                    "MobMachine" | "WorkDeclaredRowsLifecycleMachine"
+                                )))),
             );
             if exclusivity
                 && matches!(profile, VerifyProfile::Ci)
@@ -650,6 +654,32 @@ fn run_tlc_lane(
                 capture.result = capture.result.and_then(|mut coverage| {
                     let witness_coverage =
                         witness.result?.context("recovery-cancellation coverage")?;
+                    merge_tlc_coverage(
+                        coverage.get_or_insert_with(TlcCoverageSummary::default),
+                        Some(&witness_coverage),
+                    );
+                    Ok(coverage)
+                });
+            }
+            if exclusivity
+                && matches!(profile, VerifyProfile::Ci)
+                && machine.schema.machine.as_str() == "MeerkatMachine"
+                && capture.result.is_ok()
+            {
+                let witness = image_terminal::run(
+                    &machine_dir(root, &machine.slug),
+                    &machine.schema,
+                    job_budget,
+                );
+                // Keep the original payload-domain census separate from the
+                // explicit-payload witness. Only successful action hits join.
+                for line in witness.output.lines() {
+                    capture.output.push_str("[Image terminal witness] ");
+                    capture.output.push_str(line);
+                    capture.output.push('\n');
+                }
+                capture.result = capture.result.and_then(|mut coverage| {
+                    let witness_coverage = witness.result?.context("image-terminal coverage")?;
                     merge_tlc_coverage(
                         coverage.get_or_insert_with(TlcCoverageSummary::default),
                         Some(&witness_coverage),
@@ -744,6 +774,17 @@ fn run_tlc_lane(
                         coverage
                             .as_ref()
                             .context("Mob kickoff TLC counters missing")?,
+                    )?;
+                }
+                if exclusivity
+                    && matches!(profile, VerifyProfile::Ci)
+                    && machine.schema.machine.as_str() == "WorkDeclaredRowsLifecycleMachine"
+                {
+                    ensure_work_declared_release_coverage(
+                        &machine.schema,
+                        coverage
+                            .as_ref()
+                            .context("declared-rows release TLC counters missing")?,
                     )?;
                 }
                 if exclusivity && let Some(coverage) = &mut coverage {
@@ -1003,6 +1044,28 @@ const WORKGRAPH_CLAIM_WITNESS_ACTIONS: &[&str] = &[
     "ClassifyConfirmationAdmissionSelfAttestEmptyInProgress",
     "ClassifyConfirmationAdmissionSupervisorMismatchInProgress",
 ];
+
+// Keep both release paths covered after the structural checker closes the
+// machine's last unresolved pair. A static proof is not reachability evidence.
+fn ensure_work_declared_release_coverage(
+    schema: &MachineSchema,
+    coverage: &TlcCoverageSummary,
+) -> Result<()> {
+    let wrappers = machine_exclusivity_transition_names(schema)?;
+    for action in ["ReleaseOwed", "ReleaseRows"] {
+        let wrapper = wrappers.get(action).with_context(|| {
+            format!("declared-rows release action {action} missing from catalog")
+        })?;
+        if coverage
+            .counts_by_operator
+            .get(wrapper)
+            .is_none_or(|counts| counts.evaluations == 0)
+        {
+            bail!("declared-rows release did not generate a checked successor for {action}");
+        }
+    }
+    Ok(())
+}
 
 fn ensure_mob_kickoff_exclusivity_coverage(
     schema: &MachineSchema,
@@ -5435,7 +5498,7 @@ fn check_exclusivity_domain_ratchet(
     // Mob includes pairs whose record domains alias empty *ValuesCi
     // operators, as evaluated by TLC (not just literal {} in the config).
     let ceiling = match (profile, schema.machine.as_str()) {
-        (VerifyProfile::Ci, "MeerkatMachine") => 168,
+        (VerifyProfile::Ci, "MeerkatMachine") => 153,
         (VerifyProfile::Ci, "MobMachine") => 64,
         _ => 0,
     };
@@ -5504,7 +5567,7 @@ fn check_exclusivity_action_ratchet(
     // Initial measured CI allowance. Lower this after improving coverage.
     // Deep runs use the same ceiling: they must not lose checked pairs.
     let ceiling = match schema.machine.as_str() {
-        "MeerkatMachine" => 101,
+        "MeerkatMachine" => 77,
         "MobMachine" => 77,
         _ => 0,
     };

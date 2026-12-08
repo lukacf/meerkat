@@ -18,13 +18,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   end is written, and no longer inside the call that ended the request.
   While that write fails the observer is not told; the write is tried
   again, and the observer is told once, with the same end, after the write
-  that succeeds. A host that expects to have been told when
-  `decide_gating_action`, `withdraw_gating_action` or a read that applies
-  a deadline returns must wait for the observer's call, or read the
-  request's state (`list_gating_pending`, the gating audit). On a runtime
-  that keeps its gating state in memory only nothing changes, and nothing
-  changes for an observer registered on a `MetaRuntimeHandle`. The defect
-  this closes is under Fixed (the record of the end of a gate).
+  that succeeds. Once the runtime has made its last write of the gating
+  state, at its shutdown, no write is tried and the observer is not told.
+  A host that expects to have been told when `decide_gating_action`,
+  `withdraw_gating_action` or a read that applies a deadline returns must
+  wait for the observer's call, or read the request's state
+  (`list_gating_pending`, the gating audit). Nothing changes on a runtime
+  that keeps its gating state in memory only, in a launch that does not
+  speak for its composition (a candidate), or for an observer registered
+  on a `MetaRuntimeHandle`: there the observer is told inside the call.
+  The defect this closes is under Fixed (the record of the end of a
+  gate).
 
 ### Added
 
@@ -248,7 +252,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   promotion waits; the gateway tries the write again, at intervals of up
   to half a minute, and settles the promotion once it succeeds, and a
   gateway that ends before that leaves the promotion to the next start
-  whose stored state holds the end. The runtime does this for every
+  whose stored state holds the end. Nothing writes the gating state after
+  the last write a gateway makes at its shutdown, and a candidate launch
+  writes none of it for an observer. The runtime does this for every
   observer of the ends of gates (see Breaking).
 
 ### Security

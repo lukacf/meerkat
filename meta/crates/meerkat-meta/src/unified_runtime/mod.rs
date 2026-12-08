@@ -610,8 +610,9 @@ pub struct UnifiedRuntimeCore {
     /// composition keeps it (`keep_gating_state_in_realm`).
     gating_persistence: tokio::sync::Mutex<Option<GatingPersistence>>,
     /// The writer of that state, from when the composition keeps it; empty
-    /// in a runtime that keeps its gating state in memory only. Shared with
-    /// the observers of the ends of gates, each of which is told of an end
+    /// in a runtime that keeps its gating state in memory only, and in a
+    /// launch that does not speak for its composition. Shared with the
+    /// observers of the ends of gates, each of which is told of an end
     /// once this writer has stored it
     /// ([`crate::gating_persistence::ToldOnceStored`]).
     gating_state_writer: crate::gating_persistence::GatingStateWriter,
@@ -1847,11 +1848,21 @@ impl UnifiedRuntime {
     /// with the same end, after the write that succeeds. So no observer
     /// acts on an end, an approval included, whose record a restart would
     /// not find. A runtime that keeps its gating state in memory only tells
-    /// the observer inside the call that ends the gate.
+    /// the observer inside the call that ends the gate. So does a launch
+    /// that does not speak for its composition (a candidate): the stored
+    /// state is another launch's, no write of it is made for an observer
+    /// there, and the launch says so in its log when one is registered.
     pub async fn register_gating_resolution_observer(
         &self,
         observer: Arc<dyn crate::runtime::GatingResolutionObserver>,
     ) {
+        if !self.speaks_for_composition() {
+            tracing::info!(
+                "candidate launch census: an observer of the ends of gating requests is \
+                 registered; no write of the gating state is made for it in this launch, \
+                 before it is told or afterwards"
+            );
+        }
         let observer = Arc::new(crate::gating_persistence::ToldOnceStored::new(
             observer,
             Arc::downgrade(&self.module_runtime),

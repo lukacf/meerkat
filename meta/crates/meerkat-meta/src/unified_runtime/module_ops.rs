@@ -286,10 +286,16 @@ impl UnifiedRuntime {
             .keep_gating_state(std::sync::Arc::clone(&persistence));
         // From here on an observer of this runtime is told of the end of a
         // gate once the state that records it is written
-        // ([`crate::gating_persistence::ToldOnceStored`]).
-        let _ = self
-            .gating_state_writer
-            .set(std::sync::Arc::clone(&persistence));
+        // ([`crate::gating_persistence::ToldOnceStored`]). Not in a launch
+        // that does not speak for its composition (a candidate): the
+        // stored state is the state of the launch that speaks, so a
+        // candidate hands its observers no writer, and no write is made or
+        // tried again for them there.
+        if self.speaks_for_composition() {
+            let _ = self
+                .gating_state_writer
+                .set(std::sync::Arc::clone(&persistence));
+        }
         *slot = Some(super::GatingPersistence { persistence, task });
     }
 
@@ -299,9 +305,14 @@ impl UnifiedRuntime {
     /// its effect: a process that ends after the write starts again with
     /// the record, and one that ends before it starts again with the gate
     /// as it was. The observers of this runtime are told of an end the same
-    /// way ([`Self::register_gating_resolution_observer`]). A runtime that
-    /// never kept its state, or could not read the stored one, keeps gating
-    /// in memory and has nothing to write.
+    /// way ([`Self::register_gating_resolution_observer`]).
+    ///
+    /// A runtime that never kept its state, or could not read the stored
+    /// one, keeps gating in memory and has nothing to write; neither has a
+    /// launch that does not speak for its composition, whose stored state
+    /// is another launch's. A runtime that has made its last write, at its
+    /// shutdown, writes nothing more: a state that changed since is not
+    /// stored.
     pub(crate) async fn store_gating_state(&self) -> crate::gating_persistence::GatingStateStored {
         use crate::gating_persistence::GatingStateStored;
 
@@ -341,7 +352,9 @@ impl UnifiedRuntime {
         if let Some(task) = task {
             let _ = task.await;
         }
-        persistence.persist(&self.module_runtime).await;
+        // The last write: nothing writes the gating state after it, also
+        // not a write an observer waits for.
+        persistence.persist_last(&self.module_runtime).await;
     }
 
     /// See [`crate::runtime::MetaRuntimeHandle::set_gating_escalation_routes`].

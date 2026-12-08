@@ -268,6 +268,7 @@
       "storage_layout::tests",
       "storage_migrate::tests",
       "storage_migrate_native::identity::tests",
+      "storage_migrate_native::layout_status::offline_copy_tests",
       "storage_migrate_native::offline_identities::tests",
       "topology_control::coordinator::tests",
       "unified_runtime::bootstrap_completion_tests",

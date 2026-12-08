@@ -950,59 +950,6 @@ mod tests {
         ));
     }
 
-    /// A copy of a state directory made for the offline readers leaves out
-    /// exactly the databases the layout names and neither reader opens by
-    /// name, each with its log and journal. The scan skips every one of
-    /// them by name, so it answers the same over the copy; a file under a
-    /// name the layout does not know is never left out, since the scan
-    /// looks into it.
-    #[test]
-    fn what_an_offline_copy_leaves_out_is_named_by_the_layout_and_read_by_no_one() {
-        let read_by_name = [
-            "runtime.sqlite",
-            "event_log.sqlite3",
-            "continuity.sqlite3",
-            "continuity.db",
-            "identity_continuity.sqlite",
-            "sessions.sqlite3",
-            "sessions.db",
-            "sessions.sqlite",
-        ];
-        let named_by_the_layout: Vec<&str> = DatabaseSlot::ALL
-            .into_iter()
-            .flat_map(spellings)
-            .chain([
-                EXTENSION_STATE_DB_FILE_NAME,
-                MOB_ANNOUNCEMENTS_DB_FILE_NAME,
-                WORKGRAPH_ADMISSION_SIDECAR_FILE,
-            ])
-            .collect();
-        for name in read_by_name {
-            assert!(named_by_the_layout.contains(&name), "{name}");
-        }
-        for name in named_by_the_layout {
-            for suffix in ["", "-wal", "-journal"] {
-                let file = format!("{name}{suffix}");
-                assert_eq!(
-                    is_store_file_no_offline_reader_opens(&file),
-                    !read_by_name.contains(&name),
-                    "{file}"
-                );
-                assert!(is_known_state_file(&file), "{file}");
-            }
-        }
-        for unknown in [
-            "stray.sqlite",
-            "stray.sqlite-wal",
-            "mob.sqlite3",
-            "notes.txt",
-            "meta_console.sqlite3.bak",
-            "meta_console.sqlite3-shm",
-        ] {
-            assert!(!is_store_file_no_offline_reader_opens(unknown), "{unknown}");
-        }
-    }
-
     /// The census and the startup predicate reach the scan through the one
     /// helper: neither keeps a scan of its own.
     #[test]
@@ -1236,6 +1183,67 @@ mod tests {
             "profile not pinned",
         ] {
             assert!(text.contains(needle), "{needle:?} missing from {text:?}");
+        }
+    }
+}
+
+/// The row of what an offline copy leaves out: in the unit part of the
+/// identity census's own rows.
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod offline_copy_tests {
+    use super::*;
+
+    /// A copy of a state directory made for the offline readers leaves out
+    /// exactly the databases the layout names and neither reader opens by
+    /// name, each with its log and journal. The scan skips every one of
+    /// them by name, so it answers the same over the copy; a file under a
+    /// name the layout does not know is never left out, since the scan
+    /// looks into it.
+    #[test]
+    fn what_an_offline_copy_leaves_out_is_named_by_the_layout_and_read_by_no_one() {
+        let read_by_name = [
+            "runtime.sqlite",
+            "event_log.sqlite3",
+            "continuity.sqlite3",
+            "continuity.db",
+            "identity_continuity.sqlite",
+            "sessions.sqlite3",
+            "sessions.db",
+            "sessions.sqlite",
+        ];
+        let named_by_the_layout: Vec<&str> = DatabaseSlot::ALL
+            .into_iter()
+            .flat_map(spellings)
+            .chain([
+                EXTENSION_STATE_DB_FILE_NAME,
+                MOB_ANNOUNCEMENTS_DB_FILE_NAME,
+                WORKGRAPH_ADMISSION_SIDECAR_FILE,
+            ])
+            .collect();
+        for name in read_by_name {
+            assert!(named_by_the_layout.contains(&name), "{name}");
+        }
+        for name in named_by_the_layout {
+            for suffix in ["", "-wal", "-journal"] {
+                let file = format!("{name}{suffix}");
+                assert_eq!(
+                    is_store_file_no_offline_reader_opens(&file),
+                    !read_by_name.contains(&name),
+                    "{file}"
+                );
+                assert!(is_known_state_file(&file), "{file}");
+            }
+        }
+        for unknown in [
+            "stray.sqlite",
+            "stray.sqlite-wal",
+            "mob.sqlite3",
+            "notes.txt",
+            "meta_console.sqlite3.bak",
+            "meta_console.sqlite3-shm",
+        ] {
+            assert!(!is_store_file_no_offline_reader_opens(unknown), "{unknown}");
         }
     }
 }

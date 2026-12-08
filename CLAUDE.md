@@ -723,7 +723,7 @@ trigger carry one `paths` filter with the two files. A pull request always start
 requires that check of a pull request any more, so it holds no merge); for one
 that changes neither file the planner plans no lane (`--candidate-only`), only
 the jobs that run on every event run (the change classification, the stagger
-wait, Format + governance, the two planner self-tests, the ratchets job,
+wait, Format + governance, the three planner self-tests, the ratchets job,
 whose checks are all conditional, and the gate), and local validation
 carries the change. A dispatch is not filtered.
 It is Cargo-only on
@@ -868,10 +868,16 @@ release's product does not depend on (`require_ci_green`):
   inside a composite action, the `run:` scripts, the inputs of another
   repository's action (each is pinned by commit, and the linter knows such
   inputs by release tag), or whether a `secrets.` name exists.
-- `ci-lanes-selftest` (`make ci-lanes-selftest`) and
-  `path-classifier-selftest` (`make path-classifier-selftest`) (always): the
-  planner self-tests, each in a job of its own beside `fmt-governance`; like
-  it they wait for no plan, and the `CI gate` requires both.
+- `ci-lanes-selftest` (`make ci-lanes-selftest`), `path-classifier-selftest`
+  (`make path-classifier-selftest`) and `tlc-lane-selftest` (`make
+  tlc-lane-selftest`) (always): the planner self-tests, each in a job of its
+  own beside `fmt-governance`; like it they wait for no plan, and the `CI
+  gate` requires all three. `tlc-lane-selftest` runs
+  `scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows parts` (the rows
+  that run the TLC lane's parts over a stand-in tlc); `path-classifier-selftest`
+  runs it with `--lane-rows witness` (the rows that run the whole lane under a
+  caller's JVM options) and runs the path classifiers; the script's rows
+  outside the two groups run in both.
 - `ratchets`: generated-contract freshness when contract paths changed;
   `machine-check-drift`/`protocol-check-drift` when machine authority changed;
   `verify-machine-poster-coverage` when machine authority or a poster input

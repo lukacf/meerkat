@@ -37,6 +37,20 @@ them.
 
 ### Added
 
+- Machine verification exercises 43 placed-completion custody and replay
+  actions through the original lifecycle and recovery paths. Seven real TLC
+  controls detect missing replay/recovery coverage, broken partition or
+  sequence updates, and overlapping replay guards. Eleven remaining guard
+  pairs receive conditional proofs from the existing invariants, with native
+  assumption-removal controls and an independent finite oracle.
+
+- Remote-turn TLC coverage now requires 29 original actions across Running,
+  Stopped and Completed, with separate committed/resolved replay paths and
+  controls for missing coverage, broken custody partitions and guard overlap.
+  Eleven guard pairs are justified conditionally by the existing custody
+  partition invariant; they remain in the structural baseline. No runtime
+  guard, generated model or public API changes.
+
 - TLC now checks live-channel close custody and lost-response replay through
   the original pending and activated channel paths in Idle, Attached and
   Running. All 39 actions in the expanded context witness must execute;
@@ -167,6 +181,16 @@ them.
   successors from all nine Running refusal classifications and exercises
   missing-action and reachable-overlap controls.
 
+- The Clippy row over every target of `meerkat-meta` takes its build-job
+  count from its runner's memory. It ran one build job on every runner, a
+  rule written for hosted runners with 15 GiB, on which the crate's library
+  and its library test target must not be checked side by side. On a push
+  runner with 30 processors and 117.9 GiB that made the crate's 258 units
+  run one after another: 187 minutes, with 16 GiB in use at the most. From
+  48 GiB of memory on the row now runs eight build jobs; below, one, as
+  before. The lint command is unchanged, and so are its targets, features
+  and lints. CI only.
+
 - **The self-tests that run on every CI event fit a pull request's budget
   again.** The two jobs that run the planner's self-tests on every event
   (`make ci-lanes-selftest`, `make path-classifier-selftest`) had grown to
@@ -210,6 +234,14 @@ them.
   The 0.9.21 dispatch priority is preserved: scoped conflict precedes both
   approval refusals, so no caller is answered differently. The fix removes
   six overlapping transition pairs across Idle, Attached and Running.
+
+- A push's `Published floor` job is no longer cancelled while it is still
+  building. After a Core release a product's floor compiles the registry
+  copies of the new version with a cold cache. Connect's floor, which
+  builds 39 published crates, did not finish inside the lane's 60 minutes
+  on such a run and was cancelled; the `CI gate` requires the lane, so a
+  cancelled floor fails the run whatever else passed. A push or a dispatch
+  now gives the job 180 minutes, and a pull request keeps 60. CI only.
 
 - Image terminal classification guards now select exactly one outcome when
   provider HTTP status and error code imply different failures. Existing
@@ -273,7 +305,7 @@ them.
   them during replay.
   Once such an event is written, do not roll back to that reader or share the
   store with mixed pre-fix and fixed readers.
-- A compaction no longer keeps a session idle after its run. With a memory
+- Finalizing compaction usually avoids rebuilding the whole session memory index. With a memory
   store, a compaction's close took time that grew with the rows the
   session's conversation had put into memory: finalizing the compaction
   built the session's whole semantic memory index again from the database,

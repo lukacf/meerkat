@@ -58,6 +58,13 @@ build:buildbuddy-linux-gcp-ci-rbe --remote_default_exec_properties=Pool=meerkat-
 # properties (dockerNetwork=off is what its former parent set); the wrapper
 # adds the digest-pinned container image at run time.
 build:buildbuddy-linux-gcp-ci-rbe --remote_default_exec_properties=dockerNetwork=off
+# The self-hosted backend is reached through an IAP tunnel. With Bazel's
+# default of 100 connections a lane that uploads many files at once (the
+# whole checkout into an empty cache) opens them in a burst, the tunnel drops
+# connections during the TLS handshake, and the upload fails (UNAVAILABLE: io
+# exception, exit 34). gRPC multiplexes about a hundred requests on each
+# connection, so eight carry every lane.
+build:buildbuddy-linux-gcp-ci-rbe --remote_max_connections=8
 
 build:buildbuddy-linux-arm64-rbe --config=buildbuddy
 build:buildbuddy-linux-arm64-rbe --remote_executor=grpcs://remote.buildbuddy.io

@@ -1182,6 +1182,16 @@ else
   pass "buildbuddy.yml verifies the installed config, tunnels submitters, passes the CA and stops the control plane after use"
 fi
 
+# Submitters reach the control plane through an IAP tunnel, which drops a
+# burst of new connections: the self-hosted config keeps Bazel's connections
+# few (its default is 100).
+tunnel_connections="$(sed -n 's/^build:buildbuddy-linux-gcp-ci-rbe --remote_max_connections=\([0-9][0-9]*\)$/\1/p' "${REPO_ROOT}/.bazelrc")"
+if [[ "${tunnel_connections}" =~ ^[0-9]+$ ]] && ((tunnel_connections >= 1 && tunnel_connections <= 16)); then
+  pass "the self-hosted config limits Bazel to ${tunnel_connections} connections through the tunnel"
+else
+  fail "the self-hosted config sets no small --remote_max_connections (got '${tunnel_connections}'): a lane that uploads the whole checkout does not survive the IAP tunnel (UNAVAILABLE, exit 34)"
+fi
+
 if [[ "${failures}" -gt 0 ]]; then
   echo "${failures} failure(s)" >&2
   exit 1

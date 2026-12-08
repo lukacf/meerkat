@@ -3,17 +3,18 @@
 
 The script tops up swap, starts the memory readings, moves itself into a
 control group with a hard limit and runs a command there. Each of those needs
-the machine's own files and sudo, so every row runs a copy of the script
-whose four machine paths (the control group root, /proc/meminfo, /proc/swaps
-and the swap file) point at scratch files, beside a copy of the sampler whose
-one path for the kernel's counters (/proc/vmstat) does, with stand-ins on
-PATH: a sudo that refuses or that acts as the calling user on those scratch
-files, a df that reports the free space the row names, and a ps that lists no
-process, so the sampler reads none of the host's. Where the script's next
-step depends on what the kernel did, the sudo stand-in does the same to the
-scratch files: a file switched on as swap joins the machine's total, less the
-page mkswap keeps, and a removed control group takes its own files with it.
-Nothing else in the copies differs from the scripts.
+the machine's own files and sudo, so every row runs a copy of the script in
+which the four lines that name those files (the control group root,
+/proc/meminfo, /proc/swaps and the swap file) name scratch files, beside a
+copy of the sampler in which the one line for the kernel's counters
+(/proc/vmstat) does, with stand-ins on PATH: a sudo that refuses or that acts
+as the calling user on those scratch files, a df that reports the free space
+the row names, and a ps that lists no process, so the sampler reads none of
+the host's. Where the script's next step depends on what the kernel did, the
+sudo stand-in does the same to the scratch files: a file switched on as swap
+joins the machine's total, less the page mkswap keeps, and a removed control
+group takes its own files with it. Nothing else in the copies differs from
+the scripts, and a row holds them to that.
 """
 
 from pathlib import Path
@@ -234,6 +235,26 @@ class RunMemoryLimitedTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory(prefix="run-memory-limited-")
         self.addCleanup(directory.cleanup)
         return Machine(directory.name, **options)
+
+    def test_the_copies_differ_from_the_scripts_in_the_lines_that_name_the_machines_files(self):
+        """Every row runs copies. They stand for the scripts as long as the
+        only lines that differ are the ones in which the scripts name the
+        files of the machine that a row replaces: four in the script, one in
+        the sampler. A file of the machine's named anywhere else would be the
+        real one in a row."""
+        machine = self.machine()
+        for script, copy, names in (
+                (WRAPPER, machine.scripts / "run-memory-limited",
+                 ["cgroup_root=/sys/fs/cgroup", "meminfo=/proc/meminfo", "swaps=/proc/swaps",
+                  "swap_file=/memory-limited-swapfile"]),
+                (SAMPLER, machine.scripts / "sample-build-memory", ["vmstat=/proc/vmstat"])):
+            with self.subTest(script=script.name):
+                ours, theirs = script.read_text().splitlines(), copy.read_text().splitlines()
+                self.assertEqual(len(ours), len(theirs))
+                self.assertEqual([line for line, other in zip(ours, theirs) if line != other], names)
+        # The script itself reads nothing else under /proc or /sys.
+        self.assertEqual([line for line in WRAPPER.read_text().splitlines() if "/proc/" in line or "/sys/" in line],
+                         ["cgroup_root=/sys/fs/cgroup", "meminfo=/proc/meminfo", "swaps=/proc/swaps"])
 
     def test_the_commands_status_is_the_scripts_status(self):
         for command, status in ((("true",), 0), (("sh", "-c", "exit 7"), 7), (("sh", "-c", "exit 101"), 101),

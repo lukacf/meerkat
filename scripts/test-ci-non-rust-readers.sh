@@ -150,9 +150,9 @@ printf 'RED   a part row that would select no test: %s\n' "$(grep -F 'gets a row
 # placement. RED: a row that states a part which compiles its own test out,
 # while another module's test of the same name compiles there. meerkat-meta's
 # memory/hygienist.rs defines embedded_prompt_matches_calibration_bundle in a
-# test module of part 3; memory/steward.rs defines a test of that name in an
-# ungated module, which every part compiles. Judged by the name alone the
-# part 1 row would pass, and run the other module's test.
+# test module of part 3; memory/distiller.rs defines a test of that name in
+# a test module of part 2. Judged by the name alone the part 2 row would
+# pass, and run the other module's test.
 # RED: a stated part the split does not have, and stated parts on a library
 # whose tests do not compile in parts. GREEN: the same row stating part 3.
 node - "$INVENTORY" "${TEST_ROOT}" <<'NODE'
@@ -171,7 +171,7 @@ const hygienist = (doc) => {
   if (row.tests.join() !== "embedded_prompt_matches_calibration_bundle") throw new Error("fixture: the hygienist prompt row names other tests");
   return row;
 };
-write("stated-wrong-part", (doc) => { hygienist(doc).parts = [1]; });
+write("stated-wrong-part", (doc) => { hygienist(doc).parts = [2]; });
 write("stated-right-part", (doc) => { hygienist(doc).parts = [3]; });
 write("stated-part-beyond", (doc) => { hygienist(doc).parts = [4]; });
 // A row whose sources define no test of the name it gives, while several
@@ -190,7 +190,7 @@ write("stated-on-unsplit", (doc) => {
 });
 NODE
 expect_red "stated part that compiles the row's own test out, masked by another module's test of the same name" "${TEST_ROOT}/stated-wrong-part.log" \
-  'names test embedded_prompt_matches_calibration_bundle, which none of its part rows compiles (part 1: --features unit-split,unit-part-1): cfg(any(not(feature = "unit-split"), feature = "unit-part-3")); the row states those parts' \
+  'names test embedded_prompt_matches_calibration_bundle, which none of its part rows compiles (part 2: --features unit-split,unit-part-2): cfg(any(not(feature = "unit-split"), feature = "unit-part-3")); the row states those parts' \
   node "$GUARD" --inventory "${TEST_ROOT}/stated-wrong-part.json"
 node "$GUARD" --inventory "${TEST_ROOT}/stated-right-part.json" >"${TEST_ROOT}/stated-right-part.log" 2>&1 \
   || { cat "${TEST_ROOT}/stated-right-part.log" >&2; fail "a row that states the part of its own test is refused"; }
@@ -202,8 +202,8 @@ expect_red "stated parts on a library whose tests do not compile in parts" "${TE
   '(meerkat-integration-tests lib) states parts, and the library tests of meerkat-integration-tests do not compile in parts' \
   node "$GUARD" --inventory "${TEST_ROOT}/stated-on-unsplit.json"
 # RED: a part row whose sources define no test of its name, which several
-# other files of the library define (one of them in a module every part
-# compiles): the row would run whichever its part compiles.
+# other files of the library define, in modules of other parts: the row
+# would run whichever its part compiles.
 expect_red "named test its sources do not define and several other files do" "${TEST_ROOT}/name-of-several-files.log" \
   'names test embedded_prompt_matches_calibration_bundle, which none of its sources (meta/crates/meerkat-meta/src/mcp_apps_sandbox.rs) defines and 3 files of the target do' \
   node "$GUARD" --inventory "${TEST_ROOT}/name-of-several-files.json"

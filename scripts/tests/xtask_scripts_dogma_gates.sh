@@ -16,10 +16,10 @@
 #            exactly-once rows, the runners' own refusals and the watchdog
 #            rows (the lane three times over).
 # Without the option, or with `all`, both groups run. Every other row runs
-# whatever the option says. `make path-classifier-selftest` runs the two
-# groups as two runs of this script, at once (the second is
-# `make tlc-lane-selftest`): one run of the lane uses one CPU, and the two
-# groups together use every CPU of a hosted runner.
+# whatever the option says. CI runs the groups as two jobs
+# (`make path-classifier-selftest` and `make tlc-lane-selftest`): the two
+# together are more than one hosted runner works off in the time a job that
+# runs on every pull request should take.
 # Within a group the lane's runs are independent processes and run at once.
 
 set -euo pipefail
@@ -289,10 +289,10 @@ fi
 # The lane rows' two groups are both run.
 # --lane-rows selects one group of the rows that run the TLC lane, and a
 # group no target ran would drop its rows with every check green. The
-# Makefile runs `witness` in path-classifier-selftest-gates and `parts` in
-# tlc-lane-selftest; path-classifier-selftest runs both of those targets;
-# `make ci` and `make ci-smoke` run path-classifier-selftest; and CI runs it
-# in a job.
+# Makefile runs `witness` in path-classifier-selftest (its gates group) and
+# `parts` in tlc-lane-selftest; `make ci` and `make ci-smoke` run both
+# targets; and CI runs each target in a job of its own (that the CI gate
+# requires both jobs is held by the gate's own self-tests).
 echo "lane row groups are both run:"
 # make_recipe <target>: the recipe lines of that Makefile target.
 make_recipe() {
@@ -301,13 +301,15 @@ make_recipe() {
 if make_recipe path-classifier-selftest-gates | grep -Fq 'scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows witness' \
   && make_recipe tlc-lane-selftest | grep -Fq 'scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows parts' \
   && make_recipe path-classifier-selftest | grep -Eq '(^| )path-classifier-selftest-gates( |$)' \
-  && make_recipe path-classifier-selftest | grep -Eq '(^| )tlc-lane-selftest( |$)' \
   && grep -E '^ci:' Makefile | grep -Eq ' path-classifier-selftest( |$)' \
+  && grep -E '^ci:' Makefile | grep -Eq ' tlc-lane-selftest( |$)' \
   && grep -E '^ci-smoke:' Makefile | grep -Eq ' path-classifier-selftest( |$)' \
-  && grep -Fxq '        run: make path-classifier-selftest' .github/workflows/ci.yml; then
-  ok "the witness and parts groups of the lane rows each have a Make target, path-classifier-selftest runs both, and make ci, make ci-smoke and CI run it"
+  && grep -E '^ci-smoke:' Makefile | grep -Eq ' tlc-lane-selftest( |$)' \
+  && grep -Fxq '        run: make path-classifier-selftest' .github/workflows/ci.yml \
+  && grep -Fxq '        run: make tlc-lane-selftest' .github/workflows/ci.yml; then
+  ok "the witness and parts groups of the lane rows each have a Make target, make ci and ci-smoke run both, and CI runs each in a job"
 else
-  bad "a group of the lane rows has no Make target, is left out of path-classifier-selftest, or that target is left out of make ci, make ci-smoke or CI"
+  bad "a group of the lane rows has no Make target, is left out of make ci or ci-smoke, or runs in no CI job"
 fi
 
 # ── #221: TLC lane fails closed when tlc is absent ───────────────────────────

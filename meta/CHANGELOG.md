@@ -16,10 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `UnifiedRuntimeBuilder::keep_gating_state`). The observer is told of an
   end from a task of the runtime, after the gating state that records the
   end is written, and no longer inside the call that ended the request.
-  While that write fails the observer is not told; the write is tried
-  again, and the observer is told once, with the same end, after the write
-  that succeeds. Once the runtime has made its last write of the gating
-  state, at its shutdown, no write is tried and the observer is not told.
+  One task tells every observer, in the order the ends were decided.
+  While that write fails nobody is told; the write is tried again, and
+  each end is told once, in that order, after the write that succeeds.
+  Once the runtime has made its last write of the gating state, at its
+  shutdown, no write is tried and nobody is told.
   A host that expects to have been told when `decide_gating_action`,
   `withdraw_gating_action` or a read that applies a deadline returns must
   wait for the observer's call, or read the request's state
@@ -252,10 +253,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   promotion waits; the gateway tries the write again, at intervals of up
   to half a minute, and settles the promotion once it succeeds, and a
   gateway that ends before that leaves the promotion to the next start
-  whose stored state holds the end. Nothing writes the gating state after
-  the last write a gateway makes at its shutdown, and a candidate launch
-  writes none of it for an observer. The runtime does this for every
-  observer of the ends of gates (see Breaking).
+  whose stored state holds the end. The ends are told in the order they
+  were decided, so an escalation is followed before the approval of the
+  gate it led to is applied, also after a write that failed. Nothing
+  writes the gating state after the last write a gateway makes at its
+  shutdown, and a candidate launch writes none of it for an observer. The
+  runtime does this for every observer of the ends of gates (see
+  Breaking).
 
 ### Security
 

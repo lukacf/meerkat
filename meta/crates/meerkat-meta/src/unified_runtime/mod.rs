@@ -611,11 +611,13 @@ pub struct UnifiedRuntimeCore {
     gating_persistence: tokio::sync::Mutex<Option<GatingPersistence>>,
     /// The writer of that state, from when the composition keeps it; empty
     /// in a runtime that keeps its gating state in memory only, and in a
-    /// launch that does not speak for its composition. Shared with the
-    /// observers of the ends of gates, each of which is told of an end
-    /// once this writer has stored it
-    /// ([`crate::gating_persistence::ToldOnceStored`]).
+    /// launch that does not speak for its composition.
     gating_state_writer: crate::gating_persistence::GatingStateWriter,
+    /// The ends of gates that wait for that writer to store them, and the
+    /// one task that tells them to the observers of this runtime, in the
+    /// order they were decided
+    /// ([`crate::gating_persistence::EndsToldOnceStored`]).
+    gating_ends: Arc<crate::gating_persistence::EndsToldOnceStored>,
 }
 
 /// The gating owner's state kept in the realm's metadata store, and the task
@@ -1173,6 +1175,12 @@ impl UnifiedRuntime {
         // the rows of a mob incarnation that has ended since is asked here,
         // before this load is brought to the image of that read.
         work_register.bring_load(&mob_runtime.handle()).await;
+        let gating_state_writer: crate::gating_persistence::GatingStateWriter =
+            Arc::new(std::sync::OnceLock::new());
+        let gating_ends = Arc::new(crate::gating_persistence::EndsToldOnceStored::new(
+            Arc::downgrade(&module_runtime),
+            Arc::clone(&gating_state_writer),
+        ));
         Self::assemble(
             UnifiedRuntimeCore {
                 other_mobs,
@@ -1279,7 +1287,8 @@ impl UnifiedRuntime {
                 console_attention,
                 work_register,
                 gating_persistence: tokio::sync::Mutex::new(None),
-                gating_state_writer: Arc::new(std::sync::OnceLock::new()),
+                gating_state_writer,
+                gating_ends,
             },
             public_owner,
         )
@@ -1843,11 +1852,13 @@ impl UnifiedRuntime {
     /// Where this runtime keeps its gating state across restarts, the
     /// observer is told of the end of a gate once that state, which holds
     /// the record of the end, is written: from a task of the runtime, after
-    /// the call that ended the gate. While the write fails the observer is
-    /// not told; the write is tried again, and the observer is told once,
-    /// with the same end, after the write that succeeds. So no observer
-    /// acts on an end, an approval included, whose record a restart would
-    /// not find. A runtime that keeps its gating state in memory only tells
+    /// the call that ended the gate. One task tells the ends to every
+    /// observer of this runtime, in the order they were decided. While the
+    /// write fails nobody is told; the write is tried again, and the ends
+    /// are told once each, in their order, after the write that succeeds.
+    /// So no observer acts on an end, an approval included, whose record a
+    /// restart would not find, or before an end that was decided before
+    /// it. A runtime that keeps its gating state in memory only tells
     /// the observer inside the call that ends the gate. So does a launch
     /// that does not speak for its composition (a candidate): the stored
     /// state is another launch's, no write of it is made for an observer
@@ -1865,8 +1876,7 @@ impl UnifiedRuntime {
         }
         let observer = Arc::new(crate::gating_persistence::ToldOnceStored::new(
             observer,
-            Arc::downgrade(&self.module_runtime),
-            Arc::clone(&self.gating_state_writer),
+            Arc::clone(&self.gating_ends),
         ));
         self.module_runtime
             .lock()

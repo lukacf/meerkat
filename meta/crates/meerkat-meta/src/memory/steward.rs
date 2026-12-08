@@ -5090,29 +5090,55 @@ pub(crate) const GATE_NOT_KNOWN_CAUSE: &str = "gate_not_known";
 /// runtime notifies synchronously from inside its handle lock; this
 /// resolver defers the store work onto the runtime.
 ///
-/// It settles a promotion as soon as it is told of the end of its gate.
-/// Registered through `UnifiedRuntime::register_gating_resolution_observer`
-/// on a runtime that keeps its gating state across restarts, it is told
-/// once the state that records that end is written, so no approval is
-/// applied whose record a restart would not find.
+/// It settles the ends it is told one at a time, in the order it is told
+/// them: an escalation re-keys its promotion to the successor gate before
+/// the end of that successor is settled, also where the two are told one
+/// right after the other. Registered through
+/// `UnifiedRuntime::register_gating_resolution_observer` on a runtime that
+/// keeps its gating state across restarts, it is told of an end once the
+/// state that records it is written, in the order the ends were decided,
+/// so no approval is applied whose record a restart would not find.
 pub struct PromotionGateResolver {
-    engine: Arc<StewardEngine>,
-    handle: tokio::runtime::Handle,
+    /// The ends this resolver was told, on their way to the one task that
+    /// settles them in that order.
+    ends: tokio::sync::mpsc::UnboundedSender<GatingResolutionNotice>,
 }
 
 impl PromotionGateResolver {
     pub fn new(engine: Arc<StewardEngine>, handle: tokio::runtime::Handle) -> Self {
-        Self { engine, handle }
+        let (ends, mut told) = tokio::sync::mpsc::unbounded_channel::<GatingResolutionNotice>();
+        handle.spawn(async move {
+            while let Some(notice) = told.recv().await {
+                let pending_id = notice.pending_id.clone();
+                let engine = Arc::clone(&engine);
+                // Each settlement runs in a task of its own, so that one
+                // that fails does not end the ones after it, and is awaited
+                // here, so that the next end is settled after this one.
+                let settled =
+                    tokio::spawn(async move { engine.resolve_gating_notice(notice).await }).await;
+                if let Err(error) = settled {
+                    tracing::error!(
+                        %pending_id,
+                        %error,
+                        "agent memory steward: the settlement of the end of a gate did not \
+                         complete"
+                    );
+                }
+            }
+        });
+        Self { ends }
     }
 }
 
 impl GatingResolutionObserver for PromotionGateResolver {
     fn on_gating_resolution(&self, notice: &GatingResolutionNotice) {
-        let engine = self.engine.clone();
-        let notice = notice.clone();
-        self.handle.spawn(async move {
-            engine.resolve_gating_notice(notice).await;
-        });
+        if self.ends.send(notice.clone()).is_err() {
+            tracing::warn!(
+                pending_id = %notice.pending_id,
+                "agent memory steward: the task that settles the ends of gates is gone; this \
+                 end is not settled here"
+            );
+        }
     }
 }
 

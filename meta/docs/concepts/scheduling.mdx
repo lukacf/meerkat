@@ -117,8 +117,11 @@ in the handler.
 For a schedule addressed by member name in a mob the gateway serves, Meta
 checks who held the name when the schedule was created and when it was last
 changed. On main after 0.9.21, if that record is behind the current roster,
-the gateway first tries to catch it up from the mob's journal. The record
-can lead to three different outcomes:
+the gateway first tries to catch it up from the mob's journal. If two reads
+overlap for the same member name, the next read starts from the furthest
+position either reached, even if the shorter read finished last. A new mob
+under the same ID starts with its own journal. Progress in reading is not
+proof of delivery. The record can lead to three different outcomes:
 
 - **Ordinary delivery:** If the record establishes that the schedule was not
   for an ended private member, the ordinary delivery checks run for the

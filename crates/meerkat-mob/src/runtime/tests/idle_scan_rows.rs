@@ -1031,13 +1031,13 @@ async fn an_exit_this_actor_never_bound_and_an_unanswered_read_are_unknown() {
     assert_eq!(answered.standing(), MobStanding::Idle, "{answered:?}");
 }
 
-/// THE OPERATIONS ADAPTER'S BINDINGS ARE TAKEN BY A TRY. Holders of the
-/// bindings' lock call the operations registry under it, and such a call can
-/// wait behind a store write, so the scan never waits for that lock. With
-/// the lock held by another thread the observation answers at once, and what
-/// it says of the members' operations is that they were not validated:
-/// `member_work_unvalidated`, never idle. With the lock free again the
-/// cause is gone.
+/// THE OPERATIONS ADAPTER'S BINDINGS ARE TAKEN BY A TRY. A holder of the
+/// bindings' lock can read an operations registry under it, and the scan
+/// does not wait for another caller's read, so it never waits for that
+/// lock. With the lock held by another thread the observation answers at
+/// once, and what it says of the members' operations is that they were not
+/// validated: `member_work_unvalidated`, never idle. With the lock free
+/// again the cause is gone.
 #[tokio::test]
 async fn the_scan_does_not_wait_for_the_operations_adapters_bindings() {
     let _serial = lock_real_comms_tests();
@@ -1522,10 +1522,22 @@ async fn a_seated_member_whose_operation_ended_behind_the_mob_is_unknown() {
         .mark_retired(&operation_id)
         .expect("end the member's operation: retired");
 
+    // The observation the row judges names the missing operation alone. One
+    // taken while the retirement above is still settling can name it beside
+    // `unstable` and `member_work_unvalidated`: the retirement is a terminal
+    // transition in the registry a member's quiescence read waits on, and it
+    // moves that member's generation between the scan's two passes. That is
+    // a correct answer, never idle, and no repeat of the scan cures it (a
+    // missing operation is no passing obstacle), so the row asks again.
     let observed = scene
-        .observed_when("unknown by the missing member operation", |observed| {
-            observed.unread.member_operation_missing == 1 && observed.accounted.is_none()
-        })
+        .observed_when(
+            "unknown by the missing member operation alone",
+            |observed| {
+                observed.unread.member_operation_missing == 1
+                    && observed.accounted.is_none()
+                    && causes_of(observed) == [MobUnknownCause::MemberOperationMissing]
+            },
+        )
         .await;
     eprintln!("ROW a seated member's operation ended behind the mob: {observed:?}");
     assert_eq!(

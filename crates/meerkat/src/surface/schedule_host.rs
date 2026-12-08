@@ -793,6 +793,29 @@ pub enum MobIdentityHolding {
     CannotSay,
 }
 
+/// Which member of a mob a name names, as the mob's host states it from the
+/// mob's recorded membership ([`SurfaceScheduleMobHost::member_named`]). It
+/// is a fact for the host's own composition, asked for the delivery of one
+/// wake: no caller, tool or wire answer carries it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MobMemberNamed {
+    /// Exactly one member of the mob is named: `member_id` is its id as the
+    /// mob's roster holds it. A delivery for that id is asked next, and
+    /// decides as it does for a member named by its id.
+    Member { member_id: String },
+    /// This host answers for the mob, and the mob's membership holds no
+    /// member the name names, or two. Nobody is woken for the name.
+    NoMember,
+    /// This host answers for the mob and cannot read its membership now: the
+    /// mob is stopped, or it could not be read. That is no statement about
+    /// the name: the question is put again.
+    NotNow,
+    /// This host states no such fact: it does not answer for the mob, or it
+    /// does not answer this question.
+    CannotSay,
+}
+
 #[async_trait]
 pub trait SurfaceScheduleMobHost: Send + Sync {
     async fn probe_mob_target(
@@ -864,6 +887,35 @@ pub trait SurfaceScheduleMobHost: Send + Sync {
     async fn identity_holding(&self, binding: &IdentityTargetBinding) -> MobIdentityHolding {
         let _ = binding;
         MobIdentityHolding::CannotSay
+    }
+
+    /// Which member of the mob `mob_id` the name `name` names.
+    ///
+    /// An agent that claims a work item as itself can name itself by its
+    /// name alone: an agent owner key that holds a name and no mob. The
+    /// wait host asks this for such a key, with the mob whose WorkGraph
+    /// realm the wait is in, inside the fired occurrence that would deliver
+    /// the wake, and for nothing else. The mob's host answers from the
+    /// mob's recorded membership, by the rule a mob reads a name by: a name
+    /// names the member whose id it is, and the member whose id is the name
+    /// in the mob's encoding of a name into a member id. A name that names
+    /// two members names none ([`MobMemberNamed::NoMember`]).
+    ///
+    /// The name is what an agent wrote. The answer decides which member of
+    /// that one mob is asked to take the wake the item's holder is owed,
+    /// and nothing else: it grants nothing, and it is read from the mob's
+    /// own record alone. Answering may load the mob as a delivery to one of
+    /// its members would; it starts no member and delivers nothing.
+    ///
+    /// An implementation writes no log line that names the mob or the name
+    /// beside its answer, and no caller is answered with it. A host that
+    /// wraps another forwards this method, or the wrapped host is never
+    /// asked and the wake of a holder named by its name stays owed.
+    ///
+    /// The default states no fact.
+    async fn member_named(&self, mob_id: &str, name: &str) -> MobMemberNamed {
+        let _ = (mob_id, name);
+        MobMemberNamed::CannotSay
     }
 
     /// Deliver a wake the host itself writes, outside any fired occurrence
@@ -1031,6 +1083,11 @@ impl SurfaceScheduleMobHost for NoopScheduleMobHost {
         _binding: &IdentityTargetBinding,
     ) -> Result<Option<DeliveryDispatch>, ScheduleDomainError> {
         Ok(None)
+    }
+
+    /// A host that has no mobs holds no member of any name.
+    async fn member_named(&self, _mob_id: &str, _name: &str) -> MobMemberNamed {
+        MobMemberNamed::NoMember
     }
 }
 

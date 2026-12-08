@@ -838,9 +838,13 @@ elif name == "reusable-tag-repository-restore":
     replace_once(
         "      # This job mints OIDC tokens: no lane restores a Bazel repository\n"
         "      # cache entry another run saved.\n"
-        '      repository_cache: "false"\n',
+        "      repository_cache: ${{ 'false' }}\n",
         "",
     )
+elif name == "reusable-tag-repository-restore-expression":
+    # The same call with an expression whose value is 'restore': the check
+    # reads the value of the expression, not the presence of one.
+    replace_once("      repository_cache: ${{ 'false' }}\n", "      repository_cache: ${{ 'restore' }}\n")
 elif name == "reusable-tag-unreadable":
     # A reusable workflow the check cannot read, called on a tag.
     replace_once(
@@ -1447,6 +1451,9 @@ expect_fail_named cache-buildbuddy-repository-restore "${TEST_ROOT}/cache-buildb
   "job \`build_binaries_buildbuddy\` (in \`.github/actions/setup-buildbuddy-ci\`) restores \`buildbuddy-bazel-repository-*-*\` on a tag push; a release job restores no cache" release-caches
 mutate reusable-tag-repository-restore "${TEST_ROOT}/reusable-tag-repository-restore.yml"
 expect_fail_named reusable-tag-repository-restore "${TEST_ROOT}/reusable-tag-repository-restore.yml" \
+  "job \`release_validate_buildbuddy_full\` (through buildbuddy.yml job \`prebuild-submit\` in \`.github/actions/run-buildbuddy-ci-lane-batch\` > \`.github/actions/setup-buildbuddy-ci\`) restores \`buildbuddy-bazel-repository-*-*\` on a tag push; a release job restores no cache" release-caches
+mutate reusable-tag-repository-restore-expression "${TEST_ROOT}/reusable-tag-repository-restore-expression.yml"
+expect_fail_named reusable-tag-repository-restore-expression "${TEST_ROOT}/reusable-tag-repository-restore-expression.yml" \
   "job \`release_validate_buildbuddy_full\` (through buildbuddy.yml job \`prebuild-submit\` in \`.github/actions/run-buildbuddy-ci-lane-batch\` > \`.github/actions/setup-buildbuddy-ci\`) restores \`buildbuddy-bazel-repository-*-*\` on a tag push; a release job restores no cache" release-caches
 mutate reusable-tag-unreadable "${TEST_ROOT}/reusable-tag-unreadable.yml"
 expect_fail_named reusable-tag-unreadable "${TEST_ROOT}/reusable-tag-unreadable.yml" \

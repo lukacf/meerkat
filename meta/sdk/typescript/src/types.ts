@@ -676,6 +676,231 @@ export function parseAgentMemoryPurgeResult(raw: unknown): AgentMemoryPurgeResul
   };
 }
 
+/**
+ * One open usage-audit verdict on a memory record's current version.
+ * `rationale` is text the memory steward's model wrote over session
+ * transcripts, which can hold untrusted content: treat it as untrusted
+ * wherever it is shown to an agent.
+ */
+export interface AgentMemoryVerdict {
+  readonly runId: string;
+  readonly verdict: string;
+  readonly rationale: string;
+  readonly createdAtMs: number;
+}
+
+/**
+ * How the current version of a memory record was used. `injectedCount`
+ * counts every injection and `turnInjections` the ones into a turn;
+ * `explicitRecallCount` counts recalls an agent made on purpose and
+ * `judgedUsefulCount` the usage audits that judged the record load-bearing.
+ */
+export interface AgentMemoryRecordUsage {
+  readonly injectedCount: number;
+  readonly turnInjections: number;
+  readonly explicitRecallCount: number;
+  readonly judgedUsefulCount: number;
+  readonly lastInjectedAtMs: number | null;
+  readonly lastRecalledAtMs: number | null;
+  readonly lastUsefulAtMs: number | null;
+}
+
+/**
+ * A memory record that an open usage-audit verdict stands against.
+ * `recordId` names the record and stays the same across its updates;
+ * `memoryId` names its current version, which the verdicts judge and whose
+ * usage `usage` counts. `createdAtMs` is when the record was first written.
+ */
+export interface AgentMemoryRecordUnderVerdict {
+  readonly recordId: string;
+  readonly memoryId: string;
+  readonly kind: string;
+  readonly title: string;
+  readonly description: string;
+  readonly body: string;
+  readonly tags: readonly string[];
+  readonly trust: string;
+  readonly createdAtMs: number;
+  readonly updatedAtMs: number;
+  readonly usage: AgentMemoryRecordUsage;
+  readonly verdicts: readonly AgentMemoryVerdict[];
+}
+
+/**
+ * One page of meta/agent_memory/verdicts. `nextCursor` is passed back as
+ * `cursor` to read the next page; it is null when no record follows.
+ */
+export interface AgentMemoryVerdictsPage {
+  readonly records: readonly AgentMemoryRecordUnderVerdict[];
+  readonly nextCursor: string | null;
+}
+
+/**
+ * Why a keep was not applied. `kind` is `"writes_held"` when what the
+ * identity writes is held for review, and `reason` then says why they are
+ * held. The kinds may grow: a `kind` this SDK does not know is kept as it
+ * came, and the keep it belongs to was not applied either.
+ */
+export interface AgentMemoryKeepNotApplied {
+  readonly kind: string;
+  readonly reason: string;
+}
+
+/**
+ * Result of meta/agent_memory/keep. `kept` is true when the keep was
+ * applied. It is false when the id names no record of the identity with a
+ * current version (an unknown id, a record of another identity, or a
+ * forgotten record) and when the keep was not applied, which `notApplied`
+ * then explains: a keep recorded as the member's is not applied while what
+ * that identity writes is held for review. `settled` counts the open
+ * verdicts the keep settled; it is 0 for a record no open verdict stood
+ * against and for a keep that was not applied. `memoryId` names the
+ * record's current version.
+ */
+export interface AgentMemoryKeepResult {
+  readonly recordId: string;
+  readonly kept: boolean;
+  readonly settled: number;
+  readonly memoryId?: string;
+  readonly notApplied?: AgentMemoryKeepNotApplied;
+}
+
+function stringField(record: Record<string, unknown>, field: string, label: string): string {
+  const value = record[field];
+  if (typeof value !== "string") {
+    throw new Error(`${label}.${field} must be a string`);
+  }
+  return value;
+}
+
+function countField(record: Record<string, unknown>, field: string, label: string): number {
+  const value = record[field];
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new Error(`${label}.${field} must be a count`);
+  }
+  return value;
+}
+
+function numberOrNullField(
+  record: Record<string, unknown>,
+  field: string,
+  label: string,
+): number | null {
+  const value = record[field];
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new Error(`${label}.${field} must be a finite number or null`);
+  }
+  return value;
+}
+
+function parseAgentMemoryVerdict(raw: unknown): AgentMemoryVerdict {
+  const d = asRecord(raw);
+  const label = "agent_memory_verdict";
+  return {
+    runId: requiredStringField(d, "run_id", label),
+    verdict: requiredStringField(d, "verdict", label),
+    rationale: stringField(d, "rationale", label),
+    createdAtMs: requiredNumberField(d, "created_at_ms", label),
+  };
+}
+
+function parseAgentMemoryRecordUsage(raw: unknown): AgentMemoryRecordUsage {
+  if (typeof raw !== "object" || raw === null) {
+    throw new Error("agent_memory_record_usage must be an object");
+  }
+  const d = asRecord(raw);
+  const label = "agent_memory_record_usage";
+  return {
+    injectedCount: countField(d, "injected_count", label),
+    turnInjections: countField(d, "turn_injections", label),
+    explicitRecallCount: countField(d, "explicit_recall_count", label),
+    judgedUsefulCount: countField(d, "judged_useful_count", label),
+    lastInjectedAtMs: numberOrNullField(d, "last_injected_at_ms", label),
+    lastRecalledAtMs: numberOrNullField(d, "last_recalled_at_ms", label),
+    lastUsefulAtMs: numberOrNullField(d, "last_useful_at_ms", label),
+  };
+}
+
+function parseAgentMemoryRecordUnderVerdict(raw: unknown): AgentMemoryRecordUnderVerdict {
+  const d = asRecord(raw);
+  const label = "agent_memory_record_under_verdict";
+  const tags = d.tags;
+  if (!Array.isArray(tags) || tags.some((tag) => typeof tag !== "string")) {
+    throw new Error(`${label}.tags must be an array of strings`);
+  }
+  if (!Array.isArray(d.verdicts)) {
+    throw new Error(`${label}.verdicts must be an array`);
+  }
+  return {
+    recordId: requiredStringField(d, "record_id", label),
+    memoryId: requiredStringField(d, "memory_id", label),
+    kind: requiredStringField(d, "kind", label),
+    title: stringField(d, "title", label),
+    description: stringField(d, "description", label),
+    body: stringField(d, "body", label),
+    tags: tags as string[],
+    trust: requiredStringField(d, "trust", label),
+    createdAtMs: requiredNumberField(d, "created_at_ms", label),
+    updatedAtMs: requiredNumberField(d, "updated_at_ms", label),
+    usage: parseAgentMemoryRecordUsage(d.usage),
+    verdicts: d.verdicts.map(parseAgentMemoryVerdict),
+  };
+}
+
+export function parseAgentMemoryVerdictsPage(raw: unknown): AgentMemoryVerdictsPage {
+  const d = asRecord(raw);
+  if (!Array.isArray(d.records)) {
+    throw new Error("agent_memory_verdicts_page.records must be an array");
+  }
+  const nextCursor = d.next_cursor;
+  if (nextCursor !== undefined && nextCursor !== null && typeof nextCursor !== "string") {
+    throw new Error("agent_memory_verdicts_page.next_cursor must be a string or null");
+  }
+  return {
+    records: d.records.map(parseAgentMemoryRecordUnderVerdict),
+    nextCursor: nextCursor ?? null,
+  };
+}
+
+function parseAgentMemoryKeepNotApplied(raw: unknown): AgentMemoryKeepNotApplied {
+  const label = "agent_memory_keep_result.not_applied";
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error(`${label} must be an object`);
+  }
+  const d = asRecord(raw);
+  return {
+    kind: requiredStringField(d, "kind", label),
+    reason: stringField(d, "reason", label),
+  };
+}
+
+export function parseAgentMemoryKeepResult(raw: unknown): AgentMemoryKeepResult {
+  const d = asRecord(raw);
+  const label = "agent_memory_keep_result";
+  if (typeof d.kept !== "boolean") {
+    throw new Error(`${label}.kept must be a boolean`);
+  }
+  const memoryId = d.memory_id;
+  if (memoryId !== undefined && memoryId !== null && typeof memoryId !== "string") {
+    throw new Error(`${label}.memory_id must be a string or null`);
+  }
+  const notApplied =
+    d.not_applied === undefined || d.not_applied === null
+      ? undefined
+      : parseAgentMemoryKeepNotApplied(d.not_applied);
+  if (notApplied !== undefined && d.kept) {
+    throw new Error(`${label}.not_applied must be absent when kept is true`);
+  }
+  return {
+    recordId: requiredStringField(d, "record_id", label),
+    kept: d.kept,
+    settled: countField(d, "settled", label),
+    ...(typeof memoryId === "string" ? { memoryId } : {}),
+    ...(notApplied !== undefined ? { notApplied } : {}),
+  };
+}
+
 /** Result of meta/agent_memory/update: the superseding record's id. */
 export interface AgentMemoryUpdateResult {
   readonly memoryId: string;

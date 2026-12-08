@@ -33,6 +33,13 @@
 //! run (an event log cannot be read, the hosted mobs cannot be read from
 //! the agent mob tools, or the store refuses it) writes nothing, and the
 //! launch is refused: the next start tries again.
+//!
+//! The same start of a composition over the store, at every start and not
+//! only the first, blanks what purges by an earlier release left of purged
+//! records in the realm's memory database: the rationale of the
+//! usage-audit verdicts on them ([`blank_rationale_left_on_purged_records`]).
+//! A launch that does not speak for its composition reads and writes
+//! nothing for it either.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -376,7 +383,9 @@ impl MemoryStart {
 }
 
 /// Run the first start's step ([`set_aside_at_first_start`]) and say what
-/// the composition does with the store.
+/// the composition does with the store. A store the composition attaches
+/// to is also cleared of what earlier purges left
+/// ([`blank_rationale_left_on_purged_records`]).
 async fn memory_start(
     store: &SqliteAgentMemoryStore,
     realm: &str,
@@ -385,7 +394,7 @@ async fn memory_start(
     speaks_for_composition: bool,
     created_before_ms: u64,
 ) -> MemoryStart {
-    MemoryStart::of(
+    let start = MemoryStart::of(
         set_aside_at_first_start(
             store,
             realm,
@@ -395,7 +404,52 @@ async fn memory_start(
             created_before_ms,
         )
         .await,
-    )
+    );
+    if matches!(start, MemoryStart::Attach) {
+        blank_rationale_left_on_purged_records(store, realm, speaks_for_composition).await;
+    }
+    start
+}
+
+/// Blank what a purge by an earlier release left of a purged record in the
+/// memory database of `realm`: the rationale of the usage-audit verdicts on
+/// it, which is the memory steward's own text about the record
+/// ([`SqliteAgentMemoryStore::blank_rationale_left_on_purged_records`]).
+///
+/// Every start of a launch that speaks for its composition does this, and
+/// finds nothing once it is done. A launch that does not speak for its
+/// composition reads and writes nothing here, as with the first start's
+/// step, and leaves it to the launch that does. A store that cannot do it
+/// now does not refuse the launch: the Memory panel lists no verdict of a
+/// purged record, and the next start tries again.
+async fn blank_rationale_left_on_purged_records(
+    store: &SqliteAgentMemoryStore,
+    realm: &str,
+    speaks_for_composition: bool,
+) {
+    if !speaks_for_composition {
+        tracing::info!(
+            realm,
+            "candidate launch: the usage-audit rationale earlier purges left on purged records \
+             is not blanked; the authoritative launch blanks it at its start"
+        );
+        return;
+    }
+    match store.blank_rationale_left_on_purged_records(realm).await {
+        Ok(0) => {}
+        Ok(blanked) => tracing::info!(
+            realm,
+            blanked,
+            "agent memory: blanked the usage-audit rationale earlier purges left on purged \
+             records"
+        ),
+        Err(error) => tracing::warn!(
+            realm,
+            %error,
+            "agent memory: the usage-audit rationale earlier purges left on purged records was \
+             not blanked at this start; the next start tries again"
+        ),
+    }
 }
 
 /// [`memory_start`] for a composition whose agent mob tools answer

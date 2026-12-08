@@ -4233,7 +4233,20 @@ impl MemoryPanelStore for SqliteAgentMemoryStore {
             store.with_realm_conn(&realm, |conn| {
                 let mut stmt = conn
                     .prepare(
-                        "SELECT run_id, record_id, verdict, rationale, created_at_ms,                          resolved_at_ms, resolution FROM dream_audit_verdicts                          WHERE resolved_at_ms IS NULL                          ORDER BY created_at_ms DESC, record_id ASC LIMIT ?1",
+                        // A verdict on a record that was forgotten or purged since is
+                        // left out here, in the query, so that `limit` counts the
+                        // records somebody might still correct. A verdict whose record
+                        // this file does not hold is listed as before.
+                        "SELECT v.run_id, v.record_id, v.verdict, v.rationale, v.created_at_ms, \
+                         v.resolved_at_ms, v.resolution \
+                         FROM dream_audit_verdicts AS v \
+                         LEFT JOIN records AS r ON r.memory_id = v.record_id \
+                         WHERE v.resolved_at_ms IS NULL \
+                           AND (r.memory_id IS NULL \
+                                OR NOT (r.status_kind = 'tombstoned' \
+                                        OR (r.status_kind = 'superseded' \
+                                            AND r.title = '' AND r.body = ''))) \
+                         ORDER BY v.created_at_ms DESC, v.record_id ASC LIMIT ?1",
                     )
                     .map_err(sql_err)?;
                 let rows = stmt

@@ -397,7 +397,9 @@ A member that is private to a person and is not a registered agent keeps its mem
 
 A note that was set aside from a plain member name is no member's memory. Under the name it was set aside from, a host purges it, and retires it where it is not retired yet; on the Console an access administrator alone does, and anybody else's request changes nothing. `forget_in_scope` reaches neither kind of record.
 
-What a purge blanks, in one transaction: the record's title, description, body and tags, and the free text of its verification claim; the same in every earlier version the record replaced (each `update` leaves one); and the rationale text in those records' own audit rows, the op's and a quarantine reviewer's. The content digest column of each blanked record is set to a fixed value. The rows stay, with their ids, scope, kind, trust, status and timestamps, so references to them stay valid, and one audit row per record blanked records the purge and who made it. `purged_ids` lists every record that was blanked.
+What a purge blanks, in one transaction: the record's title, description, body and tags, and the free text of its verification claim; the same in every earlier version the record replaced (each `update` leaves one); the rationale text in those records' own audit rows, the op's and a quarantine reviewer's; and the rationale of the memory steward's usage-audit verdicts on those records, which is the steward's own text about a record and can restate it. The content digest column of each blanked record is set to a fixed value. The rows stay, with their ids, scope, kind, trust, status and timestamps, so references to them stay valid, and one audit row per record blanked records the purge and who made it. `purged_ids` lists every record that was blanked.
+
+A purge made before this behaviour left the usage-audit rationale of the records it blanked in the realm's memory database. That text is blanked at the next start of a launch that speaks for its composition, for the launch's memory realm (a candidate launch reads and writes nothing for it), and in any realm by the next purge made there, a second purge of the same record included, which answers `purged: false`.
 
 The SQLite store follows committed replacements, including when an older version has since been retired. A quarantined update that did not replace its prior does not bring that prior into the purge. If the store cannot establish the history, the purge fails without blanking any revision. The record's id is kept, and an id made by the store was derived from the title and body the record was created with.
 
@@ -407,7 +409,7 @@ What a purge does not touch:
 
 - copies that are records of their own: a quarantined record and the copy its release made (each holds the text, and a purge of one leaves the other), a promotion into the mob's scope, a record the steward derived from it. Retire and purge each by its own id;
 - a proposal made from the record (`propose_to_mob`, an operator proposal), which keeps the proposed text whatever its status, and a batch the steward staged for approval;
-- rationale text the steward wrote about the record elsewhere (a pending promotion, a dream's usage verdicts and run notes), a promotion's approval entry and Console timeline frames that carry the record's title;
+- rationale text the steward wrote about the record elsewhere (a pending promotion and a dream's run notes), a promotion's approval entry and Console timeline frames that carry the record's title;
 - session transcripts, compaction summaries and semantic memory, where the text was said, injected or recalled. With the distiller on, the same text can be learned again from a transcript; a purged record no longer blocks its exact re-creation;
 - the bytes of the old text in the database file's free pages and its `-wal` file, backups, logs, and what the model provider retains.
 
@@ -498,7 +500,7 @@ When the bundled SQLite agent-memory store is wired, the console gains a **Memor
 | `meta/memory/panel/quarantine` | The quarantine queue plus pending gated promotions. Gated promotions are decided through the gating flow; quarantined records through `meta/memory/quarantine/decide` or the steward's dream |
 | `meta/memory/panel/dreams` | Steward dream-run summaries reconstructed from the audit rows (op counts and kinds, quarantined ops, sampled record ids and rationales), and `withheld_by_access` |
 | `meta/memory/panel/dream_runs` | Durable dream-run detail, including partition, timestamps, committed-op count, and saved detail, and `withheld_by_access` |
-| `meta/memory/panel/audit_verdicts` | Open usage-audit verdicts awaiting operator action, with record/run ids and rationales |
+| `meta/memory/panel/audit_verdicts` | Open usage-audit verdicts awaiting operator action, with record/run ids and rationales. A verdict on a record that was forgotten or purged since is not listed |
 | `meta/memory/panel/overview` | Per-scope status counts and body bytes, with store floors and pressure indicators |
 | `meta/memory/panel/proposals` | Pending mob/operator proposal metadata and a propose-time taint flag; bodies are withheld |
 | `meta/memory/panel/injections` | Recent injection-ledger rows, newest first, with record, identity, session key, surface, and timestamp |

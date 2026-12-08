@@ -7,6 +7,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Agent memory: a record can hold a review-by time, the time after which it
+  is due for a second look. A record whose time has passed is still stored,
+  recalled, injected and listed. It is placed after the records whose time
+  has not passed and the records that hold none: in a recall, and so in the
+  records injected when an agent is built and on each turn, in the manifest,
+  and in the memory index an agent is given. Where a bound leaves no room
+  for every record, the ones past their time are the first left out.
+  Nothing is deleted, withdrawn or hidden by a time, and a store in which
+  no record holds one orders and answers exactly as before.
+  - An agent sets, moves and clears the time of its own records with the
+    `memory` tool: `review_by` on `remember` and `update`, an RFC 3339
+    date-time or date (a date stands for the end of that day in UTC), and
+    `"none"` in an `update` to clear it. An `update` may name `review_by`
+    alone, which writes no revision. `recall` shows `review_by` on a record
+    that holds a time.
+  - A host does it with `review_by_ms` on `meta/agent_memory/remember` and
+    `meta/agent_memory/update`, on the stdio gateway and on the Console's
+    RPC: milliseconds since the Unix epoch set or move the time, `null`
+    clears it, and a request without the member keeps it. The answer
+    carries `review_by_ms`, and a manifest row and a recalled record carry
+    it where the record holds a time. Python: `review_by_ms` and
+    `clear_review_by`; TypeScript: `reviewByMs`.
+  - The record is written first and its time second. Where the time cannot
+    be stored, the record write stands and the answer says so:
+    `review_by_not_stored` with the reason, and the tool says it in its
+    answer.
+  - A session whose memory writes are held for review (it has read
+    untrusted content, or `llm_writes` is `"quarantined"`) sets, moves and
+    clears no time: a time changes which records a reader is shown first,
+    and it has no held form that a review could release. This is decided
+    from the gateway's own record of the session and the write posture,
+    never from what the call says. A call that names only a time is refused
+    with a typed tool error (`data.kind` is `review_by_held`) that names the
+    gate's reason and nothing of the record. A host's call is not held.
+  - The time is the record's: it stays with the record across updates, and
+    forgetting or purging the record drops it.
+  - The bundled SQLite store keeps the times in storage of their own in the
+    realm's memory database, which the first stored time creates. Opening a
+    store and reading from it create nothing, also on a candidate launch,
+    so a database in which no time was set is the file it was. An earlier
+    release opens a database that holds times and shows none of them.
+    `meta/storage/doctor` lists the new storage among a realm database's
+    schema domains and has no finding about it, and `meta_gateway
+    storage-migrate` reports it without changing it.
+  - For an embedder: `AgentMemoryProvider` has two new provided methods,
+    `set_review_by` (refused as unsupported by default) and `review_by_of`
+    (no times by default), so an existing provider compiles unchanged and
+    keeps no times. `ReviewByOutcome` and `RecordReviewBy` are their types.
+  - Not included: the Console's Memory panel does not show the time. The
+    memory steward and the distiller set no time and are shown none; the
+    manifest they read lists the records past their time after the others,
+    as every manifest does.
+  - See [Review-by times](docs/concepts/memory.mdx#review-by-times).
+
 ### Fixed
 
 - Agent memory: a contextual recall reads words with letters outside

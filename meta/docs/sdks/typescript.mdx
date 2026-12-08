@@ -897,6 +897,18 @@ const newest = await handle.recallAgentMemory("scout", {
 });
 ```
 
+A record can hold a review-by time, after which it is due for a second look:
+it is still recalled and listed, after the records that are not past theirs
+(see [Review-by times](/concepts/memory#review-by-times)).
+`rememberAgentMemory(identity, { ..., reviewByMs })` sets it, in
+milliseconds since the Unix epoch. In `updateAgentMemory`, a `reviewByMs`
+number sets or moves it, `null` clears it, and an update without the member
+keeps it. `reviewByMs` on a recalled record and a manifest row is the time
+the record holds, and on an update's result the time it holds after an
+update that named one (`null` once cleared). Where a time the call named
+could not be stored, the record write stands and the result's
+`reviewByNotStored` says why.
+
 A record of a shared scope is retired with `handle.forgetAgentMemoryInScope({ kind: "mob", key: mobId }, memoryId, { realm })` (or `{ kind: "realm" }`), and the content of a retired record is blanked for good with `handle.purgeAgentMemory({ kind: "identity", key: identity }, memoryId, { realm })`, which answers `{ memoryId, purged, purgedIds }`. The memory steward's write limit is `agentMemory({ steward: { writeScopes: "all" | "identity" | "own_identity" } })`. See [Removing and purging records](/concepts/memory#removing-and-purging-records) and [Where the memory steward writes](/concepts/memory#where-the-memory-steward-writes).
 
 ## Type definitions

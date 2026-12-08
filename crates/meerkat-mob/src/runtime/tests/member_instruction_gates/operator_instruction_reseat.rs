@@ -312,6 +312,77 @@ async fn a_record_that_waits_for_the_wake_is_not_asked_again_on_a_timer() {
     fixture.finish().await;
 }
 
+/// A record that waits for its member's wake follows what changes for the
+/// member, not a clock. A later write for the sleeping member owes it
+/// another generation: the mob asks the member's session for it once, and
+/// that answer waits for the wake as the first did. The wake then records
+/// the later write, and the member's first run is under it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_later_write_for_a_sleeping_member_asks_its_session_once_more() {
+    const REVISED: &str = "Open every answer with the word REVISED.";
+    let (fixture, session_id) = Fixture::unseated(ServiceDouble::RecordsNeedALiveActor, None).await;
+    fixture.seat_dormant_under_the_record(&session_id).await;
+    fixture
+        .wait_for_delivery("the mob's first attempt was answered", WAIT, |state| {
+            matches!(
+                state,
+                MemberInstructionDeliveryState::Owed {
+                    last_failure: Some(_),
+                    ..
+                }
+            )
+        })
+        .await;
+    let asked = fixture.records.calls();
+
+    fixture
+        .handle
+        .set_operator_instruction(write(
+            "standing",
+            2,
+            REVISED,
+            OperatorInstructionTarget::Member {
+                agent_identity: fixture.identity.clone(),
+                include_forks: false,
+            },
+        ))
+        .await
+        .expect("the later write commits while the member sleeps");
+    tokio::time::timeout(WAIT, async {
+        while fixture.records.calls() == asked {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the mob asks the sleeping member's session for the later write");
+
+    // On a timer the next attempts start about 0.2, 0.6 and 1.4 s after it.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        fixture.records.calls(),
+        asked + 1,
+        "the later write is asked for once: its answer waits for the member's wake too"
+    );
+
+    let request = fixture
+        .first_request_of_a_turn("the first task after the seat")
+        .await;
+    assert_eq!(
+        (
+            entries_with(&request, REVISED),
+            entries_with(&request, STANDING)
+        ),
+        (1, 0),
+        "the wake recorded the later write before the member's first run"
+    );
+    fixture
+        .wait_for_delivery("the later write landed at the wake", WAIT, |state| {
+            matches!(state, MemberInstructionDeliveryState::Current)
+        })
+        .await;
+    fixture.finish().await;
+}
+
 /// The mob's own delivery to the seated member is in the member's session,
 /// which does not answer yet, when a turn wakes the member. The wake waits
 /// for that delivery off the mob's actor: the mob answers another command

@@ -926,6 +926,13 @@ Neither command runs tests. To run the Meta tests, use the repository
 checkout: the published `meerkat-meta` 0.9.18 archive omits the `tests/`
 directory and the test-only source files named in its package manifest.
 
+In the release workflows of Meta and Connect the release-mode build runs at
+two Cargo jobs through `scripts/run-memory-limited`: it tops swap up to
+16 GiB, runs the build in a control group that may hold the runner's memory
+less 2 GiB, so that a build that outgrows a hosted runner pages or fails
+with its log and does not take the runner with it, and prints a memory
+reading into the step's log every 60 seconds (`scripts/sample-build-memory`).
+
 `rkat`'s docs-examples test parses
 `crates/meerkat-cli/tests/fixtures/doc_examples.txt`, which the package
 carries, instead of reading `docs/`. The repository test

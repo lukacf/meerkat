@@ -227,13 +227,15 @@ jobs:
   # It first waits (bounded, 120 minutes) until every crate of Core's publish
   # list and of Meta's publish order is in the sparse index at the declared
   # versions, so the tag may be pushed before Core and Meta are published;
-  # the job's timeout covers that wait plus the 90-minute build.
+  # the job's timeout covers that wait plus 180 minutes for the build, which
+  # took 56 to 69 minutes from 0.9.11 to 0.9.16 at Cargo's default of four
+  # jobs and now runs two jobs inside a memory limit (see the step).
   floor_check:
     name: Connect published-floor check
     needs: [resolve, require_ci_green]
     if: needs.resolve.outputs.mode == 'tag' && needs.require_ci_green.result == 'success'
     runs-on: ubuntu-24.04
-    timeout-minutes: 210
+    timeout-minutes: 300
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -316,8 +318,17 @@ jobs:
             sleep 30
           done
           echo "every Core crate (${#core_crates[@]}) at ${CORE_VERSION} and Meta crate (${#meta_crates[@]}) at ${META_VERSION} is on crates.io"
+      # The same crates as Meta's floor check (meta-release.yml, whose step
+      # comment gives the reason), and Meta's on top: the build runs through
+      # scripts/run-memory-limited (swap topped up to 16 GiB, a control group
+      # that may hold the machine's memory less 2 GiB, a memory reading in
+      # this step's log every 60 seconds) at two Cargo jobs.
       - name: Build Connect against published Core and Meta
-        run: python3 scripts/published_crates_standalone.py floor --product connect --mode release --out "${RUNNER_TEMP}/connect-floor"
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: >-
+          bash scripts/run-memory-limited "Connect floor check"
+          python3 scripts/published_crates_standalone.py floor --product connect --mode release --out "${RUNNER_TEMP}/connect-floor"
 
   create_release:
     name: Create the Connect release (not latest)

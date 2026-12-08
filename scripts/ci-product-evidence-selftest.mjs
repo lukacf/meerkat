@@ -6,8 +6,10 @@
 // network.
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { dirname, relative, resolve } from "node:path";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { deflateRawSync } from "node:zlib";
 
@@ -799,6 +801,123 @@ assert.ok(!gateBlock.includes("WAVE_COUNTS"), "the record reads no count of a wa
     /HTTP 502/,
     "a server error after the last retry fails",
   );
+}
+
+// --- The record command ----------------------------------------------------------
+
+// The gate runs the record as a command. It takes the attempt's jobs from
+// GitHub, or from a file where --jobs names one, and the plan's rows, the
+// lanes the lane check flagged and its plan-level errors from three
+// variables, and writes what recordEvidence makes of exactly those four.
+// Here the plan has a Core row of the main unit lane that the listing lacks.
+{
+  const script = resolve(here, "ci-product-evidence.mjs");
+  const scratch = mkdtempSync(join(tmpdir(), "product-evidence-"));
+  try {
+    const rowProducts = {
+      clippy: [{ name: "core", product: "core" }, { name: "meta", product: "meta" }],
+      main_unit: [{ name: "core 1/2", product: "core" }, { name: "core 2/2", product: "core" }],
+    };
+    const listed = [
+      { name: "Clippy (core)", conclusion: "success" },
+      { name: "Clippy (meta)", conclusion: "failure" },
+      { name: "Main unit tests (core 1/2)", conclusion: "success" },
+      { name: "Format + governance", conclusion: "success" },
+      { name: GATE_JOB, conclusion: null },
+    ];
+    const jobsFile = join(scratch, "jobs.json");
+    writeFileSync(jobsFile, JSON.stringify(listed));
+    const output = join(scratch, "evidence.json");
+    const record = (env, args = ["--output", output, "--jobs", jobsFile]) => {
+      rmSync(output, { force: true });
+      const result = spawnSync(process.execPath, [script, "record", ...args], {
+        encoding: "utf8",
+        env: { PATH: process.env.PATH, ...env },
+      });
+      return { result, evidence: existsSync(output) ? JSON.parse(readFileSync(output, "utf8")) : null };
+    };
+    const judged = (evidence, product) =>
+      verdict({ validation_result: "failure", plan: { mode: "workspace" }, product_evidence: evidence }, product);
+    const variables = { ROW_PRODUCTS: JSON.stringify(rowProducts), FAILED_LANES: '["Clippy"]', PLAN_ERRORS: "0" };
+
+    const full = record(variables);
+    assert.equal(full.result.status, 0, `the record command failed: ${full.result.stderr}`);
+    assert.deepEqual(
+      full.evidence,
+      {
+        version: EVIDENCE_VERSION,
+        plan_errors: 0,
+        failed_lanes: ["Clippy"],
+        jobs: [
+          job("Clippy (core)", "success", "core"),
+          job("Clippy (meta)", "failure", "meta"),
+          job("Main unit tests (core 1/2)", "success", "core"),
+          job("Format + governance", "success", "core"),
+          job("Main unit tests (core 2/2)", "not_run", "core"),
+        ],
+      },
+      "the command records the file's jobs with the products of ROW_PRODUCTS, and the planned row the file lacks",
+    );
+    assert.equal(
+      full.result.stdout,
+      "recorded 4 jobs and 1 planned rows the listing lacks; 0 that ran or were planned have no known product\n",
+    );
+    assert.equal(judged(full.evidence, "core").accepted, false, "the Core row that did not run refuses Core");
+    assert.match(judged(full.evidence, "core").reasons.join(" "), /Main unit tests \(core 2\/2\)/, "by its name");
+    // The same listing with that row in it: only Meta's Clippy row is red.
+    writeFileSync(jobsFile, JSON.stringify([...listed, { name: "Main unit tests (core 2/2)", conclusion: "success" }]));
+    const whole = record(variables);
+    assert.equal(judged(whole.evidence, "core").accepted, true, "with every Core row run, Meta's red row leaves Core accepted");
+    assert.equal(judged(whole.evidence, "meta").accepted, false, "and refuses Meta");
+    writeFileSync(jobsFile, JSON.stringify(listed));
+
+    // Each variable is read. Without them nothing is made up: no row has a
+    // product from a plan, no planned row is missed, and what the lane check
+    // did not say stays unsaid, which clears no product.
+    const bare = record({});
+    assert.equal(bare.result.status, 0, `the record command failed without its variables: ${bare.result.stderr}`);
+    assert.deepEqual(bare.evidence, recordEvidence({ rowProducts: {}, jobs: listed, failedLanes: null, planErrors: null }));
+    assert.deepEqual([bare.evidence.failed_lanes, bare.evidence.plan_errors], [null, null]);
+    assert.deepEqual(
+      bare.evidence.jobs.map((entry) => [entry.name, entry.product]),
+      [["Clippy (core)", null], ["Clippy (meta)", null], ["Main unit tests (core 1/2)", null], ["Format + governance", "core"]],
+    );
+    for (const product of ["core", "meta", "connect"]) {
+      assert.equal(judged(bare.evidence, product).accepted, false, `a record without the gate's variables clears ${product}`);
+    }
+    assert.deepEqual(record({ ...variables, FAILED_LANES: "[]" }).evidence.failed_lanes, []);
+    assert.equal(record({ ...variables, PLAN_ERRORS: "3" }).evidence.plan_errors, 3);
+    assert.equal(record({ ...variables, PLAN_ERRORS: "" }).evidence.plan_errors, null, "an empty count is no count");
+
+    // No output file named: usage, and nothing is listed or written.
+    const unnamed = record(variables, ["--jobs", jobsFile]);
+    assert.equal(unnamed.result.status, 2);
+    assert.match(unnamed.result.stderr, /^usage: ci-product-evidence\.mjs record --output FILE \[--jobs FILE\]/);
+    assert.equal(unnamed.evidence, null);
+
+    // Without --jobs, as the gate runs it: the listing is GitHub's, asked
+    // for with the run's own variables. A stand-in gh answers.
+    const bin = join(scratch, "bin");
+    mkdirSync(bin);
+    const gh = join(bin, "gh");
+    writeFileSync(gh, `#!/bin/sh\nprintf '%s\\n' "$@" > "${scratch}/gh-arguments"\ncat "${scratch}/gh-answer"\n`, { mode: 0o755 });
+    writeFileSync(join(scratch, "gh-answer"), `${listed.map((entry) => JSON.stringify(entry)).join("\n")}\n`);
+    const run = { ...variables, PATH: `${bin}:${process.env.PATH}`, GITHUB_REPOSITORY: "o/r", GITHUB_RUN_ID: "42", GITHUB_RUN_ATTEMPT: "3" };
+    const asked = record(run, ["--output", output]);
+    assert.equal(asked.result.status, 0, `the record command failed on GitHub's listing: ${asked.result.stderr}`);
+    assert.deepEqual(asked.evidence, full.evidence, "GitHub's listing is recorded as the file's");
+    assert.deepEqual(
+      readFileSync(join(scratch, "gh-arguments"), "utf8").trim().split("\n"),
+      ["api", "--paginate", "repos/o/r/actions/runs/42/attempts/3/jobs?per_page=30", "--jq", ".jobs[] | {name, conclusion}"],
+    );
+    // A listing that fails leaves no record, and the command says so by its status.
+    writeFileSync(gh, "#!/bin/sh\necho 'gh: HTTP 404: Not Found' >&2\nexit 1\n");
+    const unlisted = record(run, ["--output", output]);
+    assert.notEqual(unlisted.result.status, 0, "a listing that fails fails the command");
+    assert.equal(unlisted.evidence, null, "and writes no record");
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 }
 
 // --- The artifact reader ---------------------------------------------------

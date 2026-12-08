@@ -1860,19 +1860,35 @@ impl SessionMaterializationSpec {
     }
 
     /// What a host does not build a session from when a schedule fires:
-    /// a spec whose realm is not the schedule's own, and what no writer
-    /// may write ([`Self::reserved_member`]). `schedule_realm` is the realm
-    /// of the host that fires the schedule; where the host states none, no
-    /// realm can be shown to be the schedule's own and a spec that names
-    /// one is not built.
+    /// a spec whose realm is not the schedule's own
+    /// ([`Self::realm_refusal`]), and what no writer may write
+    /// ([`Self::reserved_member`]). `schedule_realm` is the realm of the
+    /// host that fires the schedule.
     pub fn fire_refusal(
         &self,
         schedule_realm: Option<&meerkat_core::RealmId>,
     ) -> Option<SessionSpecRefusal> {
-        if !self.realm_is_absent_or(schedule_realm) {
-            return Some(SessionSpecRefusal::RealmNotTheSchedules);
+        if let Some(refusal) = self.realm_refusal(schedule_realm) {
+            return Some(refusal);
         }
         self.reserved_member()
+    }
+
+    /// The refusal of a spec that names a realm other than `schedule_realm`,
+    /// the realm the schedule's service stands in: the session a schedule
+    /// creates stands in the schedule's own realm. A spec that names that
+    /// realm, or none, is not refused. Where the service states no realm,
+    /// no realm can be shown to be the schedule's own and a spec that names
+    /// one is refused. It is asked when a spec is written, so that no
+    /// schedule is stored whose fire could never build its session, and
+    /// again when the schedule fires ([`Self::fire_refusal`]), for a spec
+    /// stored before.
+    pub fn realm_refusal(
+        &self,
+        schedule_realm: Option<&meerkat_core::RealmId>,
+    ) -> Option<SessionSpecRefusal> {
+        (!self.realm_is_absent_or(schedule_realm))
+            .then_some(SessionSpecRefusal::RealmNotTheSchedules)
     }
 
     /// Whether this spec names no realm, or names exactly `realm`.

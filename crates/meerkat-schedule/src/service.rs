@@ -737,7 +737,10 @@ impl ScheduleService {
     }
 
     /// Refuse a target whose create spec this host builds no session from
-    /// for a reason of its own: a label the host keeps for itself
+    /// for a reason of its own: a realm that is not the realm this service
+    /// stands in ([`crate::SessionMaterializationSpec::realm_refusal`]), so
+    /// that no schedule is stored whose fire could never build its session,
+    /// or a label the host keeps for itself
     /// ([`Self::reserved_session_label_in`]). What every host refuses is
     /// the request's own validation
     /// ([`crate::TargetBinding::validate_public_api`]). A target that
@@ -746,9 +749,12 @@ impl ScheduleService {
         &self,
         target: Option<&TargetBinding>,
     ) -> Result<(), ScheduleDomainError> {
-        match target
-            .and_then(TargetBinding::session_creation_spec)
-            .and_then(|create| self.reserved_session_label_in(create))
+        let Some(create) = target.and_then(TargetBinding::session_creation_spec) else {
+            return Ok(());
+        };
+        match create
+            .realm_refusal(self.realm().as_ref())
+            .or_else(|| self.reserved_session_label_in(create))
         {
             Some(refusal) => Err(ScheduleDomainError::InvalidSchedule(refusal.to_string())),
             None => Ok(()),

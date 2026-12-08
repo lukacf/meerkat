@@ -554,7 +554,9 @@ fn writer_is_unrestricted(context: &meerkat_core::ToolDispatchContext) -> bool {
 /// the one the call writes or the one the schedule holds, carries no comms
 /// name, no realm but the writer's own as the composition that built the
 /// writer's tools states it
-/// ([`meerkat_core::ToolDispatchContext::session_realm_stated`]), and no
+/// ([`meerkat_core::ToolDispatchContext::session_realm_stated`]) and only
+/// where that is the realm the schedule's service stands in
+/// ([`crate::SessionMaterializationSpec::realm_refusal`]), and no
 /// label, peer-metadata label or app-context key the host reserves
 /// ([`crate::SessionMaterializationSpec::turn_refusal`]), nor a label this
 /// host keeps for itself ([`ScheduleService::reserve_session_label`]). The
@@ -658,11 +660,15 @@ pub(crate) async fn refuse_write_out_of_reach(
         return Err(schedule_session_creation_not_allowed(name));
     }
     // A writer that may have the host create a session still does not name
-    // or place it: the spec is held to what a session's turn may write, and
-    // to the labels this host keeps for itself.
+    // or place it: the spec is held to what a session's turn may write, to
+    // the realm the schedule's service stands in (a realm the writer may
+    // name is still no realm the host builds this schedule's session in
+    // unless it is the schedule's own), and to the labels this host keeps
+    // for itself.
     if let Some(refusal) = target.session_creation_spec().and_then(|create| {
         create
             .turn_refusal(context.session_realm_stated())
+            .or_else(|| create.realm_refusal(service.realm().as_ref()))
             .or_else(|| service.reserved_session_label_in(create))
     }) {
         return Err(schedule_session_spec_not_allowed(name, &refusal));
@@ -9262,7 +9268,8 @@ mod tests {
 
     /// WHAT A HOST'S OWN CALL MAY WRITE IN A CREATE SPEC. A call of no
     /// session's turn keeps the members a session's turn may not write: a
-    /// comms name, a realm. It is held to the rule every door that takes
+    /// comms name, and a realm where it is the realm the schedule's service
+    /// stands in. It is held to the rule every door that takes
     /// labels from a caller asks: no label, peer-metadata label or
     /// app-context key the host reserves for facts it owns. And it names no
     /// session by a mob member's form of comms name. Each such spec is
@@ -9271,6 +9278,8 @@ mod tests {
     #[tokio::test]
     async fn a_hosts_create_spec_keeps_its_name_and_realm_and_carries_no_reserved_key() {
         let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        // The realm the realm case names is the schedule's own here.
+        service.stand_in_realm(Some(meerkat_core::RealmId::parse("another").unwrap()));
         let tools = ScheduleToolDispatcher::new(service.clone());
         let hosts = meerkat_core::ToolDispatchContext::default();
         let kept = |case: &str| case == "a comms name" || case.starts_with("a realm");
@@ -9336,7 +9345,9 @@ mod tests {
     /// one the composition that built the writer's tools states for it.
     /// Another realm is refused. The tools built for a session state the
     /// realm for that session's turn only, and a statement that arrives
-    /// with a call is not kept.
+    /// with a call is not kept. The service of these cases stands in the
+    /// writer's realm, so the realm the writer names is the schedule's own
+    /// too (`a_sessions_create_spec_names_no_realm_but_the_schedules_own`).
     #[tokio::test]
     async fn a_sessions_create_spec_names_no_realm_but_the_writers_own() {
         let realm = |slug: &str| meerkat_core::RealmId::parse(slug).unwrap();
@@ -9345,6 +9356,7 @@ mod tests {
         };
         let writer = SessionId::new();
         let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        service.stand_in_realm(Some(realm("writers")));
         let tools = ScheduleToolDispatcher::new(service.clone());
         let stated = || {
             turn_of(&writer)

@@ -212,9 +212,39 @@ impl UnifiedRuntime {
     /// evaluates a gating action: an owner that already holds state is not
     /// restored, and keeps its state in memory only, as does an owner whose
     /// metadata store keeps nothing across restarts.
+    ///
+    /// A launch that does not speak for its composition (a candidate)
+    /// restores its owner, which is frozen, and writes nothing: no writer is
+    /// started, none is handed to the table of the host's other mobs, and
+    /// the shutdown writes none. Its reads show the stored state as it is,
+    /// an approval past its deadline still pending. The stored state is the
+    /// state of the launch that speaks, which applies the timeout of every
+    /// approval the candidate found or left past its deadline; the
+    /// candidate logs how many it found so.
     pub(crate) async fn keep_gating_state_in_realm(&self) {
         let mut slot = self.gating_persistence.lock().await;
         if slot.is_some() {
+            return;
+        }
+        if !self.speaks_for_composition() {
+            let past_deadline = {
+                let mut owner = self.module_runtime.lock().await;
+                crate::gating_persistence::GatingStatePersistence::restore_for_reads(
+                    &self.persistent_metadata,
+                    &mut owner,
+                )
+                .await
+            };
+            let Some(past_deadline) = past_deadline else {
+                return;
+            };
+            tracing::warn!(
+                past_deadline,
+                "candidate launch census: the stored gating state is read and not written; the \
+                 approvals past their deadline stay pending in it, and the launch that speaks \
+                 for the composition applies their timeouts"
+            );
+            *slot = Some(super::GatingPersistence::ReadOnly);
             return;
         }
         let restored = {
@@ -232,13 +262,14 @@ impl UnifiedRuntime {
         let task = persistence.spawn(std::sync::Arc::downgrade(&self.module_runtime), changes);
         self.other_mobs()
             .keep_gating_state(std::sync::Arc::clone(&persistence));
-        *slot = Some(super::GatingPersistence { persistence, task });
+        *slot = Some(super::GatingPersistence::Kept { persistence, task });
     }
 
     /// Stop writing the gating owner's state after every change, and write
-    /// its last state once.
+    /// its last state once. A launch that only read the stored state writes
+    /// nothing here either.
     pub(super) async fn stop_gating_persistence(&self) {
-        let Some(super::GatingPersistence { persistence, task }) =
+        let Some(super::GatingPersistence::Kept { persistence, task }) =
             self.gating_persistence.lock().await.take()
         else {
             return;

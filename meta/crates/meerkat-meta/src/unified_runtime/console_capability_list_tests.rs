@@ -604,7 +604,9 @@ async fn a_rule_that_lists_a_mob_lists_its_holder_the_reads_of_one_agent() {
 ///
 /// And the rule adds nothing else to a list: beyond what a caller no rule
 /// names is listed, that caller is listed exactly the methods that act on
-/// one agent and the methods that make a member.
+/// one agent and the methods that make a member. (The topology family is
+/// left out of the comparison: it lists its reads by a rule of its own,
+/// which this caller's rule passes with or without this one.)
 #[tokio::test]
 async fn a_method_the_door_serves_a_caller_for_an_agent_is_listed_to_that_caller() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -658,6 +660,7 @@ async fn a_method_the_door_serves_a_caller_for_an_agent_is_listed_to_that_caller
     let beyond_a_strangers: BTreeSet<&str> = to_the_caller
         .difference(&to_the_stranger)
         .map(String::as_str)
+        .filter(|method| !method.starts_with("meta/topology/"))
         .collect();
     let of_one_agent_or_a_new_member: BTreeSet<&str> = OF_ONE_AGENT
         .iter()

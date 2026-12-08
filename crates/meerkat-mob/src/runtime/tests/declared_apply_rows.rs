@@ -18,8 +18,9 @@ use crate::machines::mob_machine as dsl;
 use crate::runtime::actor::member_wake::MemberWakeFailure;
 use crate::runtime::dormant_seat::fresh_seat_session_id;
 use crate::runtime::{
-    DECLARED_APPLY_CHUNK, DeclaredBuild, DeclaredEntry, DeclaredEntryOutcome, DeclaredEntryRefusal,
-    DeclaredEntryVerdict, DeclaredRoster, DeclaredRosterOutcome, DormantSeatOutcome, EntryStanding,
+    DECLARED_APPLY_CHUNK, DeclaredBuild, DeclaredEntry, DeclaredEntryOutcome, DeclaredEntryPreview,
+    DeclaredEntryRefusal, DeclaredEntryVerdict, DeclaredResume, DeclaredRoster,
+    DeclaredRosterOutcome, DeclaredRosterPreview, DormantSeatOutcome, EntryStanding,
     FirstBootRequest, HistoryUnavailable, HostPreparationCause, IDENTITY_ENTRY_PAGE_MAX,
     IdentityEntryRead, MemberIdentityManagement, MemberLifecycleEvent, MemberRetirementCause,
     MobCompositionAuthority, MobJournalCursor, NotAdoptedReason, UnlistedEntryOutcome,
@@ -5130,4 +5131,1163 @@ async fn the_composition_authority_is_read_only_with_the_list_scope() {
         authority_read_through(&handle),
         MobCompositionAuthority::Authoritative
     );
+}
+
+// ---------------------------------------------------------------------------
+// The roster preview ([`MobHandle::preview_declared_roster`])
+// ---------------------------------------------------------------------------
+
+/// `name`'s preview in `preview`.
+fn previewed<'a>(preview: &'a DeclaredRosterPreview, name: &str) -> &'a DeclaredEntryPreview {
+    preview
+        .entries
+        .get(&id(name))
+        .unwrap_or_else(|| panic!("{name} is previewed: {preview:?}"))
+}
+
+/// The verdict `name` is previewed with, when its preview is a verdict.
+fn previewed_verdict(preview: &DeclaredRosterPreview, name: &str) -> Option<DeclaredEntryVerdict> {
+    match previewed(preview, name) {
+        DeclaredEntryPreview::Verdict(verdict) => Some(*verdict),
+        _ => None,
+    }
+}
+
+impl ApplyMob {
+    /// Preview `roster`; the read itself answers.
+    async fn preview(&self, roster: DeclaredRoster) -> DeclaredRosterPreview {
+        tokio::time::timeout(STEP, self.handle.preview_declared_roster(roster))
+            .await
+            .expect("the preview answers")
+            .expect("the preview reads")
+    }
+
+    /// Stop the mob.
+    async fn stop(&self) {
+        tokio::time::timeout(STEP, self.handle.stop())
+            .await
+            .expect("the stop answers")
+            .expect("the mob stops");
+    }
+
+    /// Lift the mob's stop.
+    async fn lift(&self) {
+        tokio::time::timeout(STEP, self.handle.resume())
+            .await
+            .expect("the lift answers")
+            .expect("the stop is lifted");
+    }
+
+    /// The mob's lifecycle phase.
+    async fn phase(&self) -> MobState {
+        self.handle.status().await.expect("the mob's phase reads")
+    }
+}
+
+/// A roster preview answers, for each identity the roster declares, the
+/// verdict the roster's apply gets, and changes nothing. Over a running mob
+/// it is decided on the mob's state as it is. Over a stopped mob it is
+/// decided as after the mob's resume, and the mob stays stopped: here the
+/// same four verdicts, a kept seat, a role migration the roster declares, a
+/// role move it does not declare (held) and an identity owed its seat. The
+/// preview writes no journal row, the machine state the actor publishes is
+/// the same before and after it, no identity is declared and no member
+/// leaves Dormant. The apply made once the stop is lifted answers what the
+/// preview said.
+///
+/// RED: the code before the read existed does not compile this row. Decide a
+/// stopped mob's preview without the copy's resume (drop the `Resume` from
+/// `preview_declared_entries`): MobMachine answers every declaration
+/// `MobNotRunning`, and the stopped preview reads no verdict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_roster_preview_answers_the_verdicts_of_the_apply_and_writes_nothing() {
+    let mob = ApplyMob::new("preview-verdicts").await;
+    let seated = mob
+        .apply(DeclaredRoster::complete([
+            declared("kept"),
+            declared("moved"),
+            declared("held"),
+        ]))
+        .await;
+    for name in ["kept", "moved", "held"] {
+        assert!(seated_on(&seated, name).is_some(), "{name}: {seated:?}");
+    }
+    // The member the roster migrates has run: its session is one a build
+    // created, which the migration's restamp keeps.
+    mob.wake("moved").await;
+    let roster = || {
+        DeclaredRoster::complete([
+            declared("kept"),
+            declared_as("moved", "lead", crate::MobRuntimeMode::TurnDriven),
+            declared_as("held", "lead", crate::MobRuntimeMode::TurnDriven),
+            declared("new"),
+        ])
+        .with_role_migration("moved", "worker")
+    };
+    let expected = [
+        ("kept", DeclaredEntryVerdict::Kept),
+        ("moved", DeclaredEntryVerdict::RoleMigrate),
+        ("held", DeclaredEntryVerdict::RoleMigrationHeld),
+        ("new", DeclaredEntryVerdict::SeatOwed),
+    ];
+
+    // Running: decided over the state as it is.
+    let journal = mob.journal().await.len();
+    let state = mob.handle.machine_state_watch_rx.borrow().clone();
+    let running = mob.preview(roster()).await;
+    assert!(
+        !running.decided_as_resumed,
+        "a running mob is previewed as it is: {running:?}"
+    );
+    for (name, verdict) in expected {
+        assert_eq!(
+            previewed_verdict(&running, name),
+            Some(verdict),
+            "{name} over the running mob: {running:?}"
+        );
+    }
+    assert_eq!(
+        mob.journal().await.len(),
+        journal,
+        "a preview writes no row"
+    );
+    assert!(
+        *mob.handle.machine_state_watch_rx.borrow() == state,
+        "a preview changes no machine state"
+    );
+
+    // Stopped: decided as after the resume, and the mob stays stopped.
+    mob.stop().await;
+    let journal = mob.journal().await.len();
+    let state = mob.handle.machine_state_watch_rx.borrow().clone();
+    let stopped = mob.preview(roster()).await;
+    assert!(
+        stopped.decided_as_resumed,
+        "a stopped mob is previewed as after its resume: {stopped:?}"
+    );
+    for (name, verdict) in expected {
+        assert_eq!(
+            previewed_verdict(&stopped, name),
+            Some(verdict),
+            "{name} over the stopped mob: {stopped:?}"
+        );
+    }
+    assert!(
+        stopped.resumes.is_empty(),
+        "a member that holds its seat and an identity that never existed resume no session: \
+         {stopped:?}"
+    );
+    assert_eq!(
+        mob.journal().await.len(),
+        journal,
+        "a preview of a stopped mob writes no row"
+    );
+    assert!(
+        *mob.handle.machine_state_watch_rx.borrow() == state,
+        "a preview of a stopped mob changes no machine state"
+    );
+    assert_eq!(
+        mob.phase().await,
+        MobState::Stopped,
+        "the mob stays stopped"
+    );
+    assert_eq!(mob.standing("new"), None, "a preview declares nothing");
+    for name in ["kept", "moved", "held"] {
+        assert_eq!(
+            mob.role(name).await,
+            Some(ProfileName::from("worker")),
+            "{name}: a preview moves no member"
+        );
+    }
+    assert_eq!(
+        mob.materialization("kept"),
+        Some(dsl::MemberMaterializationPhase::Dormant),
+        "a preview wakes no member"
+    );
+
+    // The apply, once the stop is lifted, answers what the preview said.
+    mob.lift().await;
+    let applied = mob.apply_settled(roster(), "moved").await;
+    assert!(
+        matches!(answer(&applied, "kept"), DeclaredEntryOutcome::Kept),
+        "{applied:?}"
+    );
+    assert!(
+        matches!(
+            answer(&applied, "moved"),
+            DeclaredEntryOutcome::RoleMigrated { .. }
+        ),
+        "{applied:?}"
+    );
+    assert!(
+        matches!(
+            answer(&applied, "held"),
+            DeclaredEntryOutcome::RoleMigrationHeld { from, to }
+                if from.as_str() == "worker" && to.as_str() == "lead"
+        ),
+        "{applied:?}"
+    );
+    assert!(seated_on(&applied, "new").is_some(), "{applied:?}");
+}
+
+/// A candidate composition over a stopped mob reads, from the preview, the
+/// verdict the authoritative composition's apply gives each identity once it
+/// has lifted the mob. Its own apply answers nothing of the roster there: a
+/// stopped mob opens no apply, and a candidate lifts no stopped mob. The
+/// preview writes nothing, lifts nothing and names only the identities the
+/// roster declares. The authoritative composition that then lifts the mob
+/// and applies the roster answers what the candidate's preview said, and
+/// unlists the identity the roster left out.
+///
+/// RED: the code before the read existed does not compile this row; its
+/// apply over the stopped mob is the invalid transition the row shows first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_candidate_previews_a_stopped_mob_as_the_authoritative_apply_decides_it() {
+    let mut mob = ApplyMob::new("preview-candidate-stopped").await;
+    let seated = mob
+        .apply(DeclaredRoster::complete([
+            declared("listed"),
+            declared("moved"),
+            declared("left-out"),
+        ]))
+        .await;
+    for name in ["listed", "moved", "left-out"] {
+        assert!(seated_on(&seated, name).is_some(), "{name}: {seated:?}");
+    }
+    mob.stop().await;
+    mob.restart_as(MobCompositionAuthority::NonAuthoritative)
+        .await;
+    assert_eq!(
+        mob.phase().await,
+        MobState::Stopped,
+        "the candidate resumes the store as stopped as it was left"
+    );
+    let journal = mob.journal().await.len();
+    let roster = || {
+        DeclaredRoster::complete([
+            declared("listed"),
+            declared_as("moved", "lead", crate::MobRuntimeMode::TurnDriven),
+            declared("new"),
+        ])
+    };
+
+    let refused = tokio::time::timeout(STEP, mob.handle.apply_declared_roster(roster()))
+        .await
+        .expect("the apply answers");
+    assert!(
+        matches!(refused, Err(MobError::InvalidTransition { .. })),
+        "a stopped mob opens no apply: {refused:?}"
+    );
+
+    let preview = mob.preview(roster()).await;
+    assert!(preview.decided_as_resumed, "{preview:?}");
+    for (name, verdict) in [
+        ("listed", DeclaredEntryVerdict::Kept),
+        ("moved", DeclaredEntryVerdict::RoleMigrationHeld),
+        ("new", DeclaredEntryVerdict::SeatOwed),
+    ] {
+        assert_eq!(
+            previewed_verdict(&preview, name),
+            Some(verdict),
+            "{name}: {preview:?}"
+        );
+    }
+    assert!(
+        !preview.entries.contains_key(&id("left-out")),
+        "the preview answers the identities the roster declares: {preview:?}"
+    );
+    assert_eq!(
+        mob.journal().await.len(),
+        journal,
+        "a candidate's preview writes no row"
+    );
+    assert_eq!(
+        mob.phase().await,
+        MobState::Stopped,
+        "a candidate's preview lifts nothing"
+    );
+    assert!(mob.is_member("left-out").await);
+    assert_eq!(mob.standing("new"), None);
+
+    mob.restart().await;
+    assert_eq!(mob.phase().await, MobState::Stopped);
+    mob.lift().await;
+    let applied = mob.apply_settled(roster(), "moved").await;
+    assert!(
+        matches!(answer(&applied, "listed"), DeclaredEntryOutcome::Kept),
+        "{applied:?}"
+    );
+    assert!(
+        matches!(
+            answer(&applied, "moved"),
+            DeclaredEntryOutcome::RoleMigrationHeld { from, to }
+                if from.as_str() == "worker" && to.as_str() == "lead"
+        ),
+        "{applied:?}"
+    );
+    assert!(seated_on(&applied, "new").is_some(), "{applied:?}");
+    assert!(
+        matches!(
+            applied.unlisted.get(&id("left-out")),
+            Some(UnlistedEntryOutcome::Retired)
+        ),
+        "{applied:?}"
+    );
+}
+
+/// A listed legacy member (a member a host seated under its identity before
+/// identity entries existed) is previewed on the basis the apply's adoption
+/// of it gives, by an authoritative composition and by a candidate alike,
+/// over a stopped mob: a member with both marks is kept, one the roster
+/// moves to another role with no migration declared is held, and a raw
+/// member with no mark keeps the name a worker's. The preview adopts
+/// nothing: no member becomes an entry and no row is written.
+///
+/// RED: preview a listed legacy member without offering the copy its
+/// adoption (drop the `AdoptLegacyIdentityEntry` loop from
+/// `preview_declared_entries`): the authoritative composition reads both
+/// legacy members `NameHeldByWorker`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_roster_preview_decides_a_listed_legacy_member_as_after_its_adoption() {
+    let mut mob = ApplyMob::new("preview-legacy").await;
+    for spec in [
+        durably_marked(identity_labelled("legacy", "legacy")),
+        durably_marked(identity_labelled("moved", "moved")),
+        worker_spec("raw"),
+    ] {
+        mob.handle
+            .spawn_spec(spec)
+            .await
+            .expect("a host's member, seated before identity entries existed");
+    }
+    mob.stop().await;
+    let roster = || {
+        DeclaredRoster::partial([
+            declared("legacy"),
+            declared_as("moved", "lead", crate::MobRuntimeMode::TurnDriven),
+            declared("raw"),
+        ])
+    };
+    for authority in [
+        MobCompositionAuthority::Authoritative,
+        MobCompositionAuthority::NonAuthoritative,
+    ] {
+        mob.restart_as(authority).await;
+        assert_eq!(mob.phase().await, MobState::Stopped, "{authority:?}");
+        let journal = mob.journal().await.len();
+        let preview = mob.preview(roster()).await;
+        assert!(preview.decided_as_resumed, "{authority:?}: {preview:?}");
+        for (name, verdict) in [
+            ("legacy", DeclaredEntryVerdict::Kept),
+            ("moved", DeclaredEntryVerdict::RoleMigrationHeld),
+            ("raw", DeclaredEntryVerdict::NameHeldByWorker),
+        ] {
+            assert_eq!(
+                previewed_verdict(&preview, name),
+                Some(verdict),
+                "{name}, {authority:?}: {preview:?}"
+            );
+        }
+        assert_eq!(
+            mob.journal().await.len(),
+            journal,
+            "{authority:?}: a preview writes no row"
+        );
+        for name in ["legacy", "moved", "raw"] {
+            assert!(mob.is_member(name).await, "{name} keeps its member");
+            assert_eq!(
+                mob.standing(name),
+                None,
+                "{name}, {authority:?}: a preview adopts nothing"
+            );
+        }
+    }
+}
+
+/// The preview answers each identity for itself, as the apply does: an
+/// identity declared twice and a first-boot request for an identity the
+/// roster does not declare are refused typed, a declaration whose role does
+/// not resolve in the mob's definition is undecided, and none of them keeps
+/// another identity from its verdict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_roster_preview_answers_each_identity_for_itself() {
+    let mob = ApplyMob::new("preview-typed").await;
+    let preview = mob
+        .preview(
+            DeclaredRoster::partial([
+                declared("twice"),
+                declared("twice"),
+                DeclaredEntry::new(SpawnMemberSpec::new("no-such-role", id("unresolved"))),
+                declared("fine"),
+            ])
+            .with_first_boot_request("undeclared", FirstBootRequest::Fresh),
+        )
+        .await;
+    assert!(
+        matches!(
+            previewed(&preview, "twice"),
+            DeclaredEntryPreview::Refused(DeclaredEntryRefusal::DuplicateDeclaration)
+        ),
+        "{preview:?}"
+    );
+    assert!(
+        matches!(
+            previewed(&preview, "undeclared"),
+            DeclaredEntryPreview::Refused(DeclaredEntryRefusal::UndeclaredFirstBootRequest)
+        ),
+        "{preview:?}"
+    );
+    assert!(
+        matches!(
+            previewed(&preview, "unresolved"),
+            DeclaredEntryPreview::Undecided(_)
+        ),
+        "{preview:?}"
+    );
+    assert_eq!(
+        previewed_verdict(&preview, "fine"),
+        Some(DeclaredEntryVerdict::SeatOwed),
+        "{preview:?}"
+    );
+    assert_eq!(preview.entries.len(), 4, "{preview:?}");
+    for name in ["twice", "unresolved", "fine", "undeclared"] {
+        assert_eq!(mob.standing(name), None, "{name}: nothing is declared");
+    }
+}
+
+/// The preview is the host's read: the agent lane is refused it, as it is
+/// refused the apply. It opens no apply of the mob and waits for none: while
+/// an apply of the mob is open (here held in the retirement its seal
+/// started), the preview answers, where a second apply is refused
+/// retryable. A mob that is completed has no next start to preview.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_roster_preview_is_the_hosts_read_and_opens_no_apply() {
+    let mob = ApplyMob::new("preview-read").await;
+    mob.apply(DeclaredRoster::complete([
+        declared("listed"),
+        declared("unlisted"),
+    ]))
+    .await;
+
+    let on_the_agent_lane = mob
+        .handle
+        .clone()
+        .with_command_authority(crate::control_policy::CommandAuthority::agent_lane());
+    let denied = on_the_agent_lane
+        .preview_declared_roster(DeclaredRoster::partial([declared("listed")]))
+        .await;
+    assert!(
+        matches!(denied, Err(MobError::ScopeDenied(_))),
+        "the agent lane is refused the preview: {denied:?}"
+    );
+
+    let hold = crate::runtime::actor::retirement_stage_hold::install(
+        &id("unlisted"),
+        "retire-runtime-quiesce",
+    );
+    let sealing = {
+        let handle = mob.handle.clone();
+        tokio::spawn(async move {
+            handle
+                .apply_declared_roster(DeclaredRoster::complete([declared("listed")]))
+                .await
+        })
+    };
+    tokio::time::timeout(STEP, hold.entered())
+        .await
+        .expect("the running apply's seal retires the unlisted entry's member");
+    let journal = mob.journal().await.len();
+    let preview = mob
+        .preview(DeclaredRoster::partial([
+            declared("listed"),
+            declared("other"),
+        ]))
+        .await;
+    assert_eq!(
+        previewed_verdict(&preview, "listed"),
+        Some(DeclaredEntryVerdict::Kept),
+        "{preview:?}"
+    );
+    assert_eq!(
+        previewed_verdict(&preview, "other"),
+        Some(DeclaredEntryVerdict::SeatOwed),
+        "{preview:?}"
+    );
+    assert_eq!(mob.journal().await.len(), journal, "and writes nothing");
+    hold.release();
+    tokio::time::timeout(STEP, sealing)
+        .await
+        .expect("the running apply answers")
+        .expect("the running apply's task")
+        .expect("the running apply runs");
+
+    tokio::time::timeout(STEP, mob.handle.complete())
+        .await
+        .expect("the completion answers")
+        .expect("the mob completes");
+    let completed = mob
+        .handle
+        .preview_declared_roster(DeclaredRoster::partial([declared("listed")]))
+        .await;
+    assert!(
+        matches!(completed, Err(MobError::InvalidTransition { .. })),
+        "a completed mob is not previewed: {completed:?}"
+    );
+}
+
+/// Whether an apply's answer for one identity is the answer the previewed
+/// verdict names. The match names every verdict and has no wildcard arm, so
+/// a verdict added to the vocabulary does not compile until this says how
+/// an apply answers it.
+fn apply_answers_as_previewed(
+    verdict: DeclaredEntryVerdict,
+    outcome: &DeclaredEntryOutcome,
+) -> bool {
+    match verdict {
+        DeclaredEntryVerdict::Kept => matches!(outcome, DeclaredEntryOutcome::Kept),
+        DeclaredEntryVerdict::SeatOwed => matches!(
+            outcome,
+            DeclaredEntryOutcome::Seated { .. } | DeclaredEntryOutcome::Embodied { .. }
+        ),
+        DeclaredEntryVerdict::HostedOnFirstUse => {
+            matches!(outcome, DeclaredEntryOutcome::HostedOnFirstUse)
+        }
+        DeclaredEntryVerdict::AwaitHeldCreation => {
+            matches!(outcome, DeclaredEntryOutcome::AwaitingHeldCreation)
+        }
+        DeclaredEntryVerdict::PreparationPending => {
+            matches!(outcome, DeclaredEntryOutcome::PreparationPending)
+        }
+        DeclaredEntryVerdict::RuntimeModeRestamp => {
+            matches!(outcome, DeclaredEntryOutcome::Restamped { .. })
+        }
+        DeclaredEntryVerdict::RoleMigrate => {
+            matches!(outcome, DeclaredEntryOutcome::RoleMigrated { .. })
+        }
+        DeclaredEntryVerdict::RoleRotate => {
+            matches!(outcome, DeclaredEntryOutcome::RoleRotated { .. })
+        }
+        DeclaredEntryVerdict::RoleMigrationHeld => {
+            matches!(outcome, DeclaredEntryOutcome::RoleMigrationHeld { .. })
+        }
+        DeclaredEntryVerdict::LifecycleInFlight => {
+            matches!(outcome, DeclaredEntryOutcome::Deferred { .. })
+        }
+        DeclaredEntryVerdict::NameHeldByWorker => matches!(
+            outcome,
+            DeclaredEntryOutcome::Refused {
+                refusal: DeclaredEntryRefusal::NameHeldByWorker
+            }
+        ),
+        DeclaredEntryVerdict::HostAdopted => matches!(
+            outcome,
+            DeclaredEntryOutcome::Refused {
+                refusal: DeclaredEntryRefusal::HostAdopted
+            }
+        ),
+        // The verdict of a store-owned identity's update (a declaration
+        // under created custody) of an archived identity, or of one awaiting
+        // its host's preparation: its row is the whole change, and the
+        // apply answers no roster outcome for it. No roster's declaration
+        // is given it, and no row below previews one.
+        DeclaredEntryVerdict::RecordOnly => false,
+    }
+}
+
+/// Apply `roster` again, within one step, while any of `names` is answered
+/// deferred (a member step of its own still in flight).
+async fn applied_once_settled(
+    mob: &ApplyMob,
+    roster: impl Fn() -> DeclaredRoster,
+    names: &[&str],
+) -> DeclaredRosterOutcome {
+    let deadline = tokio::time::Instant::now() + STEP;
+    loop {
+        let outcome = mob.apply(roster()).await;
+        if !names.iter().any(|name| {
+            matches!(
+                answer(&outcome, name),
+                DeclaredEntryOutcome::Deferred { .. }
+            )
+        }) {
+            return outcome;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{names:?} stayed deferred: {outcome:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// For every verdict MobMachine gives a roster's declaration over a mob
+/// whose sessions are durable, the preview of the stopped mob and the apply
+/// made once the mob is lifted agree: a kept seat, an owed seat, an identity
+/// hosted on its first use, one awaiting its held creation, one awaiting its
+/// host's preparation, a restamp of the runtime mode, a declared role
+/// migration, an undeclared role move (held) and a name a worker holds. The
+/// candidate composition over the stopped store answers them through the
+/// verdict MobMachine reports an authoritative composition would give
+/// (`would_be`), the authoritative composition through its own verdict, and
+/// both answer the same. The rotation, the lifecycle operation in flight and
+/// the host's adoption have rows of their own below; `RecordOnly` is a
+/// store-owned update's verdict, which no roster's declaration is given
+/// (see `apply_answers_as_previewed`).
+///
+/// RED: decide the copy's declarations without its resume (drop the
+/// `Resume` from `preview_declared_entries`): every identity reads
+/// undecided. Post-process a verdict in the shell (answer `SeatOwed` for an
+/// identity MobMachine answers `PreparationPending`): the apply answers it
+/// pending, and the row names the identity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_verdict_of_a_stopped_mobs_preview_is_the_applys_answer_once_it_is_lifted() {
+    let mut mob = ApplyMob::new("preview-every-verdict").await;
+    let seated = mob
+        .apply(DeclaredRoster::partial([
+            declared("kept"),
+            declared("restamped"),
+            declared("migrated"),
+            declared("held-role"),
+        ]))
+        .await;
+    for name in ["kept", "restamped", "migrated", "held-role"] {
+        assert!(seated_on(&seated, name).is_some(), "{name}: {seated:?}");
+    }
+    // The members a restamp keeps on their own sessions have run.
+    mob.wake("restamped").await;
+    mob.wake("migrated").await;
+    mob.handle
+        .spawn_spec(worker_spec("worker-held"))
+        .await
+        .expect("a worker member");
+    mob.stop().await;
+
+    let roster = || {
+        let mut placed = worker_spec("placed");
+        placed.placement = Some(dsl::HostId("preview-every-verdict-host".to_string()));
+        DeclaredRoster::partial([
+            declared("kept"),
+            declared("owed"),
+            DeclaredEntry::new(placed),
+            declared("held-creation").with_held_creation(true),
+            declared("prepared")
+                .with_preparation(crate::identity::IdentityPreparationMode::Required),
+            declared_as("restamped", "worker", crate::MobRuntimeMode::AutonomousHost),
+            declared_as("migrated", "lead", crate::MobRuntimeMode::TurnDriven),
+            declared_as("held-role", "lead", crate::MobRuntimeMode::TurnDriven),
+            declared("worker-held"),
+        ])
+        .with_role_migration("migrated", "worker")
+    };
+    let expected = [
+        ("kept", DeclaredEntryVerdict::Kept),
+        ("owed", DeclaredEntryVerdict::SeatOwed),
+        ("placed", DeclaredEntryVerdict::HostedOnFirstUse),
+        ("held-creation", DeclaredEntryVerdict::AwaitHeldCreation),
+        ("prepared", DeclaredEntryVerdict::PreparationPending),
+        ("restamped", DeclaredEntryVerdict::RuntimeModeRestamp),
+        ("migrated", DeclaredEntryVerdict::RoleMigrate),
+        ("held-role", DeclaredEntryVerdict::RoleMigrationHeld),
+        ("worker-held", DeclaredEntryVerdict::NameHeldByWorker),
+    ];
+
+    for authority in [
+        MobCompositionAuthority::NonAuthoritative,
+        MobCompositionAuthority::Authoritative,
+    ] {
+        mob.restart_as(authority).await;
+        assert_eq!(mob.phase().await, MobState::Stopped, "{authority:?}");
+        let journal = mob.journal().await.len();
+        let preview = mob.preview(roster()).await;
+        assert!(preview.decided_as_resumed, "{authority:?}: {preview:?}");
+        for (name, verdict) in expected {
+            assert_eq!(
+                previewed_verdict(&preview, name),
+                Some(verdict),
+                "{name}, {authority:?}: {preview:?}"
+            );
+        }
+        assert_eq!(preview.entries.len(), expected.len(), "{preview:?}");
+        assert_eq!(
+            mob.journal().await.len(),
+            journal,
+            "{authority:?}: a preview writes no row"
+        );
+        assert_eq!(mob.phase().await, MobState::Stopped, "{authority:?}");
+    }
+
+    // The authoritative composition lifts the mob and applies the roster.
+    mob.lift().await;
+    let applied = applied_once_settled(&mob, roster, &["restamped", "migrated"]).await;
+    for (name, verdict) in expected {
+        assert!(
+            apply_answers_as_previewed(verdict, answer(&applied, name)),
+            "{name} was previewed {verdict:?} and applied {:?}",
+            answer(&applied, name)
+        );
+    }
+}
+
+/// On a service whose member sessions live in memory only, a role move
+/// rotates the member onto a fresh session. The stopped mob's preview
+/// answers the rotation, and the apply made once the mob is lifted rotates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_previewed_rotation_is_the_applys_answer_once_the_mob_is_lifted() {
+    let mob = ApplyMob::new("preview-rotation").await;
+    let seated = mob
+        .apply(DeclaredRoster::partial([declared("rotating")]))
+        .await;
+    let (session, _) = seated_on(&seated, "rotating").expect("the identity is seated");
+    mob.service.keep_member_sessions_in_memory();
+    let roster = || {
+        DeclaredRoster::partial([declared_as(
+            "rotating",
+            "lead",
+            crate::MobRuntimeMode::TurnDriven,
+        )])
+    };
+    mob.stop().await;
+    let preview = mob.preview(roster()).await;
+    assert!(preview.decided_as_resumed, "{preview:?}");
+    assert_eq!(
+        previewed_verdict(&preview, "rotating"),
+        Some(DeclaredEntryVerdict::RoleRotate),
+        "{preview:?}"
+    );
+    assert_eq!(
+        mob.session("rotating").await,
+        session,
+        "a preview rotates nothing"
+    );
+
+    mob.lift().await;
+    let applied = applied_once_settled(&mob, roster, &["rotating"]).await;
+    assert!(
+        apply_answers_as_previewed(
+            DeclaredEntryVerdict::RoleRotate,
+            answer(&applied, "rotating")
+        ),
+        "{applied:?}"
+    );
+    assert_ne!(mob.session("rotating").await, session);
+}
+
+/// A declared identity whose member's retirement is in flight is previewed
+/// as the apply answers it: left to the next apply. (A lifecycle operation
+/// in flight is a fact of a running mob: a Stop closes every one before the
+/// mob reads stopped, so this row previews the running mob.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_previewed_lifecycle_operation_in_flight_is_the_applys_deferral() {
+    let mob = ApplyMob::new("preview-in-flight").await;
+    mob.apply(DeclaredRoster::partial([declared("retiring")]))
+        .await;
+    let hold = crate::runtime::actor::retirement_stage_hold::install(
+        &id("retiring"),
+        "retire-runtime-quiesce",
+    );
+    let retiring = {
+        let handle = mob.handle.clone();
+        tokio::spawn(async move { handle.retire(id("retiring")).await })
+    };
+    tokio::time::timeout(STEP, hold.entered())
+        .await
+        .expect("the member's retirement is in flight");
+    let roster = || DeclaredRoster::partial([declared("retiring")]);
+
+    let preview = mob.preview(roster()).await;
+    assert!(!preview.decided_as_resumed, "{preview:?}");
+    assert_eq!(
+        previewed_verdict(&preview, "retiring"),
+        Some(DeclaredEntryVerdict::LifecycleInFlight),
+        "{preview:?}"
+    );
+    let applied = mob.apply(roster()).await;
+    assert!(
+        apply_answers_as_previewed(
+            DeclaredEntryVerdict::LifecycleInFlight,
+            answer(&applied, "retiring")
+        ),
+        "{applied:?}"
+    );
+
+    hold.release();
+    tokio::time::timeout(STEP, retiring)
+        .await
+        .expect("the retirement answers")
+        .expect("the retirement's task")
+        .expect("the member retires");
+}
+
+/// An identity a host adopted into its own management (an identity intent
+/// row names it) is not the roster's to drive. The stopped mob's preview
+/// answers the adoption, and the apply made once the mob is lifted refuses
+/// the identity for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_previewed_host_adoption_is_the_applys_refusal_once_the_mob_is_lifted() {
+    let session_store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
+    let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> =
+        Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
+    let blob_store: Arc<dyn meerkat_core::BlobStore> =
+        Arc::new(meerkat_store::MemoryBlobStore::new());
+    let service = Arc::new(meerkat_session::PersistentSessionService::new(
+        PersistentMockBuilder,
+        16,
+        session_store,
+        runtime_store,
+        blob_store,
+    ));
+    let handle = MobBuilder::new(
+        with_unique_mob_id(sample_definition(), "preview-host-adopted"),
+        MobStorage::in_memory(),
+    )
+    .with_session_service(service)
+    .create()
+    .await
+    .expect("create the mob");
+    handle
+        .spawn_spec(worker_spec("taken").with_entry_custody(true))
+        .await
+        .expect("the host declares its entry");
+    let session = handle
+        .resolve_bridge_session_id(&id("taken"))
+        .await
+        .expect("a session-backed member");
+    super::member_history::adopt_existing_member(&handle, &id("taken"), &session, "worker").await;
+    super::member_history::await_adoption_convergence(&handle, &id("taken")).await;
+    tokio::time::timeout(STEP, handle.stop())
+        .await
+        .expect("the stop answers")
+        .expect("the mob stops");
+
+    let roster = || DeclaredRoster::partial([declared("taken")]);
+    let preview = tokio::time::timeout(STEP, handle.preview_declared_roster(roster()))
+        .await
+        .expect("the preview answers")
+        .expect("the preview reads");
+    assert!(preview.decided_as_resumed, "{preview:?}");
+    assert_eq!(
+        previewed_verdict(&preview, "taken"),
+        Some(DeclaredEntryVerdict::HostAdopted),
+        "{preview:?}"
+    );
+
+    tokio::time::timeout(STEP, handle.resume())
+        .await
+        .expect("the lift answers")
+        .expect("the stop is lifted");
+    let applied = tokio::time::timeout(STEP, handle.apply_declared_roster(roster()))
+        .await
+        .expect("the apply answers")
+        .expect("the apply runs");
+    assert!(
+        apply_answers_as_previewed(DeclaredEntryVerdict::HostAdopted, answer(&applied, "taken")),
+        "{applied:?}"
+    );
+}
+
+/// The copy a preview decides on takes MobMachine's own resume, and that
+/// step names what a resume of the mob realizes: its journal row, the
+/// release of the run starts its Stop held, the reopening of its members'
+/// peer ingress. The preview realizes none of it and changes nothing of the
+/// live authority. The journal is row for row what it was. The actor's own
+/// machine state, asked of the actor (not read from what it last published),
+/// is what it was: the mob stopped and its members' run starts held. No
+/// session is created or read and none becomes active, no member is seated,
+/// and the mob's next apply opens: the preview left no apply open.
+///
+/// RED: realize the copy's effects (hand the transition of the copy's
+/// `Resume` to the actor's effect realization, or take the step on the live
+/// authority): the journal gains its resume marker and the actor's state
+/// reads Running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_copy_of_a_roster_preview_resumes_and_none_of_its_effects_is_realized() {
+    let mob = ApplyMob::new("preview-effects").await;
+    mob.apply(DeclaredRoster::partial([declared("seated")]))
+        .await;
+    mob.stop().await;
+
+    let kinds = |journal: &[MobEvent]| -> Vec<String> {
+        journal
+            .iter()
+            .map(|event| format!("{:?}", event.kind))
+            .collect()
+    };
+    let journal = kinds(&mob.journal().await);
+    let live = mob
+        .handle
+        .query_machine_state()
+        .await
+        .expect("the actor's own machine state");
+    assert_eq!(live.lifecycle_phase, dsl::MobPhase::Stopped);
+    assert!(
+        live.member_run_starts_held,
+        "a stopped mob holds its members' run starts"
+    );
+    let reads = (
+        mob.service.session_read_calls(),
+        mob.service.persisted_session_load_call_count(),
+    );
+    let created = mob.service.recorded_create_requests().await.len();
+    let active = mob.service.active_session_count().await;
+
+    let preview = mob
+        .preview(DeclaredRoster::partial([
+            declared("seated"),
+            declared("new"),
+        ]))
+        .await;
+    assert!(preview.decided_as_resumed, "{preview:?}");
+    assert_eq!(
+        previewed_verdict(&preview, "seated"),
+        Some(DeclaredEntryVerdict::Kept),
+        "{preview:?}"
+    );
+    assert_eq!(
+        previewed_verdict(&preview, "new"),
+        Some(DeclaredEntryVerdict::SeatOwed),
+        "{preview:?}"
+    );
+
+    // The copy's steps named effects, the resume's among them.
+    let dropped: Vec<String> =
+        crate::runtime::declared_apply::preview_dropped_effects_for_test(mob.handle.mob_id())
+            .iter()
+            .map(|effect| format!("{effect:?}"))
+            .collect();
+    assert!(
+        dropped.iter().any(
+            |effect| effect.starts_with("AppendLifecycleJournal") && effect.contains("Resumed")
+        ),
+        "the copy's resume names the resume's journal row: {dropped:?}"
+    );
+    for effect in ["ReleaseMemberRunStarts", "ReopenMemberPeerIngress"] {
+        assert!(
+            dropped.iter().any(|named| named.starts_with(effect)),
+            "the copy's resume names {effect}: {dropped:?}"
+        );
+    }
+
+    // None of them was realized, and the live authority is as it was.
+    assert_eq!(
+        kinds(&mob.journal().await),
+        journal,
+        "the journal is row for row what it was"
+    );
+    let now = mob
+        .handle
+        .query_machine_state()
+        .await
+        .expect("the actor's own machine state");
+    assert!(now == live, "the actor's own machine state is what it was");
+    assert_eq!(
+        (
+            mob.service.session_read_calls(),
+            mob.service.persisted_session_load_call_count(),
+        ),
+        reads,
+        "no session was read"
+    );
+    assert_eq!(
+        mob.service.recorded_create_requests().await.len(),
+        created,
+        "no session was created"
+    );
+    assert_eq!(
+        mob.service.active_session_count().await,
+        active,
+        "no session became active"
+    );
+    assert!(!mob.is_member("new").await, "no member was seated");
+    assert_eq!(mob.phase().await, MobState::Stopped);
+
+    // No apply was left open: once the stop is lifted, the next apply runs.
+    mob.lift().await;
+    let applied = mob.apply(DeclaredRoster::partial([declared("new")])).await;
+    assert!(seated_on(&applied, "new").is_some(), "{applied:?}");
+}
+
+/// For an identity no member holds, the preview names the session its seat
+/// would resume and the role that session was last built under
+/// ([`DeclaredRosterPreview::resumes`]): the observation the apply decides
+/// it over. Here five identities were seated, four of them ran, and the
+/// roster stopped listing all five, so MobMachine holds an archived session
+/// for each; the store then lost one of the sessions. Over the stopped mob,
+/// for a candidate composition and for the authoritative one, the preview
+/// names each identity's archived session, with the role it was built under
+/// where a build created it, and no session for an identity that never
+/// existed. The apply made once the mob is lifted seats each owed identity
+/// on the session the preview named (under its declared role, where the
+/// roster declares the migration from the role the session was built
+/// under), holds the identity whose role move the roster does not declare
+/// off its session, seats the identity whose session the store lost on a
+/// fresh one with the notice, and seats the new identity on a fresh one.
+///
+/// RED: leave the observed sessions out of the preview (answer no
+/// `resumes`): a host reads every owed seat as a fresh one, and the row
+/// names the first identity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_roster_preview_names_the_session_an_owed_seat_resumes() {
+    let mut mob = ApplyMob::new("preview-resumes").await;
+    let names = ["revived", "moved", "held-off", "never-woken", "purged"];
+    let seated = mob
+        .apply(DeclaredRoster::complete(names.map(declared)))
+        .await;
+    let sessions: BTreeMap<&str, SessionId> = names
+        .iter()
+        .map(|name| {
+            let (session, _) =
+                seated_on(&seated, name).unwrap_or_else(|| panic!("{name} is seated: {seated:?}"));
+            (*name, session)
+        })
+        .collect();
+    // Four of them have run: the session of each is one a build created,
+    // and records the role it was built under.
+    for name in ["revived", "moved", "held-off", "purged"] {
+        mob.wake(name).await;
+    }
+    // The roster stops listing them: each is retired, and MobMachine records
+    // the session its retirement archived.
+    let unlisted = mob.apply(empty_roster()).await;
+    assert_eq!(unlisted.unlisted.len(), names.len(), "{unlisted:?}");
+    for name in names {
+        assert_eq!(
+            mob.archived_record(name),
+            Some(dsl::SessionId::from_domain(&sessions[name])),
+            "{name}"
+        );
+    }
+    // The store's retention purges one archived session.
+    mob.service
+        .delete_persisted_session(&sessions["purged"])
+        .await;
+    mob.stop().await;
+
+    let roster = || {
+        DeclaredRoster::partial([
+            declared("revived"),
+            declared_as("moved", "lead", crate::MobRuntimeMode::TurnDriven),
+            declared_as("held-off", "lead", crate::MobRuntimeMode::TurnDriven),
+            declared("never-woken"),
+            declared("purged"),
+            declared("new"),
+        ])
+        .with_role_migration("moved", "worker")
+    };
+    let expected = [
+        ("revived", DeclaredEntryVerdict::SeatOwed),
+        ("moved", DeclaredEntryVerdict::SeatOwed),
+        ("held-off", DeclaredEntryVerdict::RoleMigrationHeld),
+        ("never-woken", DeclaredEntryVerdict::SeatOwed),
+        ("purged", DeclaredEntryVerdict::SeatOwed),
+        ("new", DeclaredEntryVerdict::SeatOwed),
+    ];
+    let resumed = |name: &str, last_built_under: Option<&str>| DeclaredResume {
+        session_id: sessions[name].clone(),
+        last_built_under: last_built_under.map(ProfileName::from),
+    };
+
+    for authority in [
+        MobCompositionAuthority::NonAuthoritative,
+        MobCompositionAuthority::Authoritative,
+    ] {
+        mob.restart_as(authority).await;
+        assert_eq!(mob.phase().await, MobState::Stopped, "{authority:?}");
+        let journal = mob.journal().await.len();
+        let preview = mob.preview(roster()).await;
+        assert!(preview.decided_as_resumed, "{authority:?}: {preview:?}");
+        for (name, verdict) in expected {
+            assert_eq!(
+                previewed_verdict(&preview, name),
+                Some(verdict),
+                "{name}, {authority:?}: {preview:?}"
+            );
+        }
+        // A session a build created records the role it was built under.
+        for name in ["revived", "moved", "held-off"] {
+            assert_eq!(
+                preview.resumes.get(&id(name)),
+                Some(&resumed(name, Some("worker"))),
+                "{name}, {authority:?}: {preview:?}"
+            );
+        }
+        // A session no build created, and one the store no longer holds,
+        // record none.
+        for name in ["never-woken", "purged"] {
+            assert_eq!(
+                preview.resumes.get(&id(name)),
+                Some(&resumed(name, None)),
+                "{name}, {authority:?}: {preview:?}"
+            );
+        }
+        assert_eq!(
+            preview.resumes.get(&id("new")),
+            None,
+            "an identity that never existed resumes nothing: {preview:?}"
+        );
+        assert_eq!(
+            mob.journal().await.len(),
+            journal,
+            "{authority:?}: a preview writes no row"
+        );
+        for name in names {
+            assert_eq!(
+                mob.archived_record(name),
+                Some(dsl::SessionId::from_domain(&sessions[name])),
+                "{name}, {authority:?}: a preview lets no archived session go"
+            );
+            assert!(
+                !mob.is_member(name).await,
+                "{name}, {authority:?}: a preview seats nothing"
+            );
+        }
+    }
+
+    // The authoritative composition lifts the mob and applies the roster:
+    // each owed seat is taken on the session the preview named.
+    mob.lift().await;
+    let applied = mob.apply(roster()).await;
+    for name in ["revived", "moved"] {
+        assert_eq!(
+            seated_on(&applied, name),
+            Some((sessions[name].clone(), None)),
+            "{name}: {applied:?}"
+        );
+    }
+    assert_eq!(
+        mob.role("moved").await,
+        Some(ProfileName::from("lead")),
+        "the declared migration seats the identity under its declared role"
+    );
+    assert!(
+        matches!(
+            answer(&applied, "held-off"),
+            DeclaredEntryOutcome::RoleMigrationHeld { from, to }
+                if from.as_str() == "worker" && to.as_str() == "lead"
+        ),
+        "{applied:?}"
+    );
+    assert!(
+        !mob.is_member("held-off").await,
+        "a held role move seats nothing"
+    );
+    assert!(
+        matches!(seated_on(&applied, "never-woken"), Some((_, None))),
+        "{applied:?}"
+    );
+    let (purged, notice) = seated_on(&applied, "purged").expect("the identity is seated");
+    assert_ne!(
+        purged, sessions["purged"],
+        "a session the store lost is not resumed"
+    );
+    assert_eq!(
+        notice,
+        Some(HistoryUnavailable::new(sessions["purged"].clone())),
+        "{applied:?}"
+    );
+    let (new, notice) = seated_on(&applied, "new").expect("the identity is seated");
+    assert!(
+        !sessions.values().any(|session| *session == new),
+        "a new identity is seated on a session of its own"
+    );
+    assert_eq!(notice, None, "{applied:?}");
 }

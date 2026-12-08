@@ -865,9 +865,10 @@ unless an Actions policy allows it, and this repository has none: such a
 workflow ends every run as a startup failure with no job and no stated
 reason. `pull_request` is the event to use. A pull request from a branch of
 this repository can be given a write token there; one from a fork gets a
-read-only token whatever the workflow asks for. One workflow of the tree is
-still started by that event and does not start; the lint script names it as
-its one exception, prints it as a note, and fails once that workflow no
+read-only token whatever the workflow asks for. No workflow of the tree is
+started by that event. Should one have to be (with an Actions policy that
+allows the event for that file), the lint script can name it as its one
+exception: it then prints that file as a note, and fails once the file no
 longer names the event.
 
 The target's own checks read lines, not YAML. Each reads one spelling of

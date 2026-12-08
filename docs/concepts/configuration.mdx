@@ -741,6 +741,12 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
   [native governed embedding](/rust/native-authorization)), and the absolute
   working directory of the command hooks and MCP stdio servers it confines.
 
+On macOS, unrestricted networking also permits the system DNS resolver,
+system CA files and the native `com.apple.TrustEvaluationAgent` service used
+to verify TLS certificates. These compatibility allowances are absent with denied
+networking. They do not grant the keychain service, other Unix sockets or
+additional writable paths; filesystem exclusions still apply.
+
 Confinement applies to launched processes only. The file tools (`apply_patch`,
 `view_image`, `blob_save_file`, `blob_load_file`) run inside the host and are
 not confined, so a `custom` requirement for `shell` whose `write` list leaves
@@ -806,9 +812,15 @@ resolver's is the only one it can connect to. Without IP access the profile
 adds none of these: a process then creates Unix sockets, and connects to one,
 only where its requirement grants a Unix socket (a `custom` requirement can;
 the `workspace` mode grants none). A denied read (`deny_read`) still wins over
-the file and socket allowances. They reach no other system service and no
-keychain: a program that verifies certificates through the system trust
-service instead of a certificate file is not served by them.
+the file and socket allowances. Unrestricted IP access also permits lookup of
+`com.apple.TrustEvaluationAgent`, which the system TLS backend uses for
+certificate verification. Denied IP and host-limited IP grant no Mach
+services. This TLS allowance adds no other Mach service, including
+`com.apple.SecurityServer`, and no additional keychain path or writable path.
+The trust service is closed source: the acceptance evidence is measured
+behavior, with trusted HTTPS passing and a certificate from an untrusted
+local authority refused. Those checks do not establish every permission
+available through that service.
 
 On Linux each confined launch runs in a pid namespace of its own. Its first
 process, the one the host holds (the launch's PID and the leader of its

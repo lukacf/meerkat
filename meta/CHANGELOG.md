@@ -163,6 +163,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   archived agents (and with it the unarchive), nor the read and the
   withdrawal of a change that waits for a decision.
 
+- **A scheduled fire addressed to a member by name is read against the
+  member that holds the name now.** A launch reads such a fire against its
+  record of who held each member name and when, which follows the mob's
+  journal. Where that record has not yet read the journal up to the member
+  that holds the name now, it reads those rows first, and the fire is then
+  delivered or ended as before, instead of being decided from the earlier
+  state. Where the journal cannot be read at that moment, or holds more
+  rows than one read takes (2,048), or the mob does not answer within five
+  seconds, the fire is kept and asked again, as where the record has not
+  read the journal at all; a Console caller's scheduled send that comes due
+  then is not sent for that occurrence. On a long journal a member seated
+  long ago and seated again just now can be thousands of rows from the row
+  the read starts at, so more than one ask is usual there; where the
+  launch's own reader of the journal stays behind for the whole misfire
+  window and more than about 12,000 rows are to be read, the fire ends as
+  misfired, with a warning, and the read goes on at the schedule's next
+  fire. The follower of a private member's end leaves a schedule created
+  after the retirement began as it is while the record has not read up to
+  the member that holds the name, and its fire is read anew.
+
 - Agent memory: a contextual recall reads words with letters outside
   ASCII as whole words, which changes the records it selects for such
   text. Until now every character outside ASCII ended a word. A query made
@@ -208,6 +228,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     this way.
   - No stored record changes, and tags are stored as before. See
     [Reading agent memory](docs/concepts/memory.mdx#reading-agent-memory).
+- The documentation of `meta/mob_status` said more than the read does. It
+  said that the mob records a member's work in flight and health class
+  when the member's status is read (`meta/member_status`). The mob records
+  them when a status read observes the member: the member's session answers
+  the read within the short time the read waits for it. A member in a turn
+  answers only when the turn ends, so a status read that meets it in a turn
+  longer than that wait is answered with the run state the runtime reports
+  and `progress.health` `unknown`, and records nothing. `meta/mob_status`
+  then answers the facts of the last status read that observed the member,
+  or `never_observed` when none has, however often the member's status was
+  read. The API reference now says so. Behaviour is unchanged.
+- **Memory stage prompts are made in one pass, and a distill call sends its
+  evidence once.** Two defects in how the distiller, the memory steward and
+  the hygienist made a prompt from their prompt bundle are fixed.
+  - The distiller's bundle opens with a comment for the people who maintain
+    it. The comment names the bundle's placeholders, and it was filled like
+    the rest of the bundle. Every extraction therefore sent the agent's
+    record list, the list of deleted records and the transcript window
+    twice, the first copy ahead of the instructions. A distill call now
+    sends each once, which is about half the input for a full transcript
+    window. The instructions, the three sections and the output contract
+    are sent as before; only the comment is no longer sent. The hygienist's
+    bundle has the same kind of comment and sent its transcript and its
+    protected spans twice.
+  - Each stage replaced one placeholder after another over the whole text
+    built so far, so text it had just put in was read again. A record whose
+    title held the name of a placeholder filled later, such as
+    `Release notes {{transcript}}`, had that name replaced by the section
+    it stands for: in the distiller by the deleted records or the
+    transcript window; in the steward's request for evidence, usage audit
+    and consolidation by the signals, the request budget, the evidence
+    windows, the usage verdicts or the gathered evidence; in the hygienist,
+    a transcript message that held `{{protected_ranges}}` by the protected
+    spans. Each placeholder is now replaced where it stands in the bundle,
+    and text from a record, a transcript or a proposal is never read as a
+    placeholder.
+
+  For text that holds no placeholder name, every request of a steward dream
+  is byte-identical to before. No bundle file changed. The calibration
+  scorecard was not rerun for this change (it needs live providers), so
+  what a model does with the shorter distiller request is not measured
+  here. The hygienist is parked: the gateway refuses every option that
+  would switch it on, so its part changes nothing for a deployment that has
+  not built that stage in through the Rust crate.
 - A promotion whose gate ended while the gateway was down is settled when
   the gateway starts. A gate whose deadline had passed ended at the start,
   before the steward listened, so the promotion stayed pending until the
@@ -289,39 +353,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   shutdown, and a candidate launch writes none of it for an observer. The
   runtime does this for every observer of the ends of gates (see
   Breaking).
-- **Memory stage prompts are made in one pass, and a distill call sends its
-  evidence once.** Two defects in how the distiller, the memory steward and
-  the hygienist made a prompt from their prompt bundle are fixed.
-  - The distiller's bundle opens with a comment for the people who maintain
-    it. The comment names the bundle's placeholders, and it was filled like
-    the rest of the bundle. Every extraction therefore sent the agent's
-    record list, the list of deleted records and the transcript window
-    twice, the first copy ahead of the instructions. A distill call now
-    sends each once, which is about half the input for a full transcript
-    window. The instructions, the three sections and the output contract
-    are sent as before; only the comment is no longer sent. The hygienist's
-    bundle has the same kind of comment and sent its transcript and its
-    protected spans twice.
-  - Each stage replaced one placeholder after another over the whole text
-    built so far, so text it had just put in was read again. A record whose
-    title held the name of a placeholder filled later, such as
-    `Release notes {{transcript}}`, had that name replaced by the section
-    it stands for: in the distiller by the deleted records or the
-    transcript window; in the steward's request for evidence, usage audit
-    and consolidation by the signals, the request budget, the evidence
-    windows, the usage verdicts or the gathered evidence; in the hygienist,
-    a transcript message that held `{{protected_ranges}}` by the protected
-    spans. Each placeholder is now replaced where it stands in the bundle,
-    and text from a record, a transcript or a proposal is never read as a
-    placeholder.
-
-  For text that holds no placeholder name, every request of a steward dream
-  is byte-identical to before. No bundle file changed. The calibration
-  scorecard was not rerun for this change (it needs live providers), so
-  what a model does with the shorter distiller request is not measured
-  here. The hygienist is parked: the gateway refuses every option that
-  would switch it on, so its part changes nothing for a deployment that has
-  not built that stage in through the Rust crate.
 - **A profile's own prompt bundle must hold each placeholder below the
   comment it opens with.** This concerns a host that loads a distiller or
   hygienist calibration profile from a file (`DistillerProfile::load`,

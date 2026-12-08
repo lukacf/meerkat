@@ -54,6 +54,77 @@ fn read_workflow(path: &Path) -> serde_json::Value {
         .unwrap_or_else(|e| panic!("cannot parse {} as YAML: {e}", path.display()))
 }
 
+fn check_exclusivity_step_environments(job: &serde_json::Value) -> Result<(), String> {
+    let steps = job["steps"].as_array().ok_or("missing exclusivity steps")?;
+    let expected = serde_json::json!({
+        "JAVA_TOOL_OPTIONS": "${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}"
+    });
+    let mut checked = 0;
+    for step in steps {
+        let Some(run) = step["run"].as_str() else {
+            continue;
+        };
+        // The Make sweep and standalone nextest controls inherit the same
+        // matrix group and TLC opt-in. Step env may only relocate Java tmpdir.
+        if run != "make machine-verify-exclusivity"
+            && !run.starts_with("./scripts/repo-cargo nextest run ")
+        {
+            continue;
+        }
+        checked += 1;
+        if step["env"] != expected {
+            return Err(format!(
+                "exclusivity step {:?} must inherit the job environment and only extend JAVA_TOOL_OPTIONS",
+                step["name"]
+            ));
+        }
+    }
+    if checked == 0 {
+        return Err("no exclusivity verification steps were checked".to_owned());
+    }
+    Ok(())
+}
+
+#[test]
+fn nightly_exclusivity_steps_preserve_the_job_environment() {
+    let workflow = read_workflow(&workflow_yml_path("nightly.yml"));
+    check_exclusivity_step_environments(&workflow["jobs"]["machine-verify-exclusivity"])
+        .expect("verification steps must inherit group selection and the TLC opt-in");
+}
+
+#[test]
+fn exclusivity_environment_contract_rejects_group_and_tlc_overrides() {
+    let fixture = serde_json::json!({
+        "steps": [
+            {
+                "name": "Companion sweep",
+                "run": "make machine-verify-exclusivity",
+                "env": {"JAVA_TOOL_OPTIONS": "${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}"}
+            },
+            {
+                "name": "Standalone witness controls",
+                "run": "./scripts/repo-cargo nextest run -p xtask --features machine-authority --lib witness_controls --no-tests=fail --test-threads=1",
+                "env": {"JAVA_TOOL_OPTIONS": "${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}"}
+            }
+        ]
+    });
+    check_exclusivity_step_environments(&fixture).expect("ordinary verification steps");
+    for step in 0..2 {
+        for (variable, value) in [
+            ("MACHINE_EXCLUSIVITY_GROUP", "mob"),
+            ("MEERKAT_EXCLUSIVITY_TLC", "0"),
+        ] {
+            let mut mutated = fixture.clone();
+            mutated["steps"][step]["env"][variable] = value.into();
+            assert!(
+                check_exclusivity_step_environments(&mutated).is_err(),
+                "step {step} must not override {variable}"
+            );
+        }
+    }
+    assert!(check_exclusivity_step_environments(&serde_json::json!({"steps": []})).is_err());
+}
+
 /// Every step's `run` body and `uses:` reference, for content checks that do
 /// not depend on how a YAML emitter would render the job.
 fn job_step_text(job: &serde_json::Map<String, serde_json::Value>) -> String {

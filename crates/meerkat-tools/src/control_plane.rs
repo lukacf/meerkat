@@ -88,14 +88,6 @@ impl CatalogControlVisibilityProvider {
         *guard = Some(successful_reads);
     }
 
-    fn visible_tool_names(&self) -> Option<BTreeSet<meerkat_core::ToolName>> {
-        self.scope
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .and_then(|scope| scope.visible_tool_names().ok())
-    }
-
     /// Resolve the visibility facts the deferred-load path needs from a *bound*
     /// scope authority. Returns [`NoToolScope`] when no scope is present so the
     /// caller fails closed instead of serving default visibility.
@@ -317,11 +309,28 @@ impl CatalogControlDispatcher {
         };
 
         let limit = args.limit.unwrap_or(10).clamp(1, 50);
-        let query = args.query.unwrap_or_default().to_lowercase();
+        let words = SearchWords::of(args.query.as_deref().unwrap_or_default());
         let pending_sources = self.session_dispatcher.pending_catalog_sources();
-        let visible_tool_names = self.visibility_provider.visible_tool_names();
 
-        let results = catalog
+        // Fail closed: without a readable scope there is no telling which
+        // entries the session's filters allow, so the answer names none of
+        // them. It says so at the result level, the same for every query.
+        let scope_unreadable = || SearchResponse {
+            catalog_exact: true,
+            total_matches: 0,
+            results: Vec::new(),
+            pending_sources: pending_sources.iter().cloned().collect(),
+            empty_result_status: Some(SearchVisibilityStatus::TemporarilyUnavailable),
+        };
+        let Ok(ResolvedLoadVisibility {
+            visible_tool_names, ..
+        }) = self.visibility_provider.resolve_load_visibility()
+        else {
+            return scope_unreadable();
+        };
+        let filters_unreadable = std::cell::Cell::new(false);
+
+        let mut results = catalog
             .iter()
             .filter(|entry| entry.plane == ToolPlaneClass::Session)
             .filter(|entry| {
@@ -330,11 +339,9 @@ impl CatalogControlDispatcher {
                     ToolCatalogDeferredEligibility::DeferredEligible { .. }
                 )
             })
-            .filter(|entry| matches_query(entry, &query))
-            .map(|entry| {
-                let currently_loaded = visible_tool_names
-                    .as_ref()
-                    .is_some_and(|names| names.contains(entry.tool.name.as_str()));
+            .filter_map(|entry| words.rank(entry).map(|rank| (rank, entry)))
+            .filter_map(|(rank, entry)| {
+                let currently_loaded = visible_tool_names.contains(entry.tool.name.as_str());
                 let visibility_status = if currently_loaded {
                     SearchVisibilityStatus::Loaded
                 } else {
@@ -342,11 +349,18 @@ impl CatalogControlDispatcher {
                         .visibility_provider
                         .staged_session_filters_allow_name(&entry.tool.name)
                     {
-                        // No bound scope authority: fail closed. Without
-                        // visibility truth the entry cannot honestly be
-                        // advertised as loadable or as filter-blocked.
-                        Err(NoToolScope) => SearchVisibilityStatus::TemporarilyUnavailable,
-                        Ok(false) => SearchVisibilityStatus::BlockedByFilter,
+                        // The scope stopped answering for its filters: no
+                        // row, and the whole answer fails closed below.
+                        Err(NoToolScope) => {
+                            filters_unreadable.set(true);
+                            return None;
+                        }
+                        // The session's filters do not allow the tool: the
+                        // model is not shown its name or its description.
+                        // No row, and so no total and no limit slot that
+                        // counts it. Its load and its call stay refused as
+                        // they were.
+                        Ok(false) => return None,
                         Ok(true) if !entry.currently_callable() => {
                             SearchVisibilityStatus::TemporarilyUnavailable
                         }
@@ -354,14 +368,24 @@ impl CatalogControlDispatcher {
                     }
                 };
 
-                SearchResultItem {
-                    name: entry.tool.name.clone().into(),
-                    description: entry.tool.description.clone(),
-                    currently_callable: currently_loaded,
-                    visibility_status,
-                }
+                Some((
+                    rank,
+                    SearchResultItem {
+                        name: entry.tool.name.clone().into(),
+                        description: entry.tool.description.clone(),
+                        currently_callable: currently_loaded,
+                        visibility_status,
+                    },
+                ))
             })
             .collect::<Vec<_>>();
+        if filters_unreadable.get() {
+            return scope_unreadable();
+        }
+        // The fullest matches first. The sort is stable, so rows that hold
+        // the query alike keep catalog order, and a query of one word (every
+        // row holds it alike) is answered in catalog order.
+        results.sort_by(|(left, _), (right, _)| right.cmp(left));
 
         let empty_result_status = if results.is_empty() && !pending_sources.is_empty() {
             Some(SearchVisibilityStatus::PendingSource)
@@ -372,7 +396,11 @@ impl CatalogControlDispatcher {
         SearchResponse {
             catalog_exact: true,
             total_matches: results.len(),
-            results: results.into_iter().take(limit).collect(),
+            results: results
+                .into_iter()
+                .take(limit)
+                .map(|(_, item)| item)
+                .collect(),
             pending_sources: pending_sources.iter().cloned().collect(),
             empty_result_status,
         }
@@ -741,6 +769,11 @@ impl AgentToolDispatcher for CatalogControlDispatcher {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SearchArgs {
+    /// Words to look for in tool names and descriptions, separated by spaces
+    /// and read without regard to case. A tool that holds any of the words
+    /// is found; a tool that holds the whole query as one phrase is listed
+    /// first, then the tools that hold more of its words. Omit it to list
+    /// every deferred tool.
     #[serde(default)]
     query: Option<String>,
     #[serde(default)]
@@ -778,7 +811,6 @@ struct SearchResultItem {
 enum SearchVisibilityStatus {
     Loaded,
     Deferred,
-    BlockedByFilter,
     PendingSource,
     TemporarilyUnavailable,
 }
@@ -791,17 +823,68 @@ struct LoadResponse {
     resolutions: Vec<ToolCatalogLoadResolution>,
 }
 
-fn matches_query(entry: &ToolCatalogEntry, query: &str) -> bool {
-    if query.is_empty() {
-        return true;
+/// A search query read as words: split at whitespace, lowercased, each word
+/// kept once in the order it first occurs.
+struct SearchWords {
+    words: Vec<String>,
+    /// The query's words as it wrote them, repeats included, joined by
+    /// single spaces: what an entry holds when it holds the whole query as
+    /// one phrase.
+    phrase: String,
+}
+
+impl SearchWords {
+    fn of(query: &str) -> Self {
+        let lowered = query.to_lowercase();
+        let mut words: Vec<String> = Vec::new();
+        let mut phrase = String::with_capacity(lowered.len());
+        for word in lowered.split_whitespace() {
+            if !phrase.is_empty() {
+                phrase.push(' ');
+            }
+            phrase.push_str(word);
+            if !words.iter().any(|held| held == word) {
+                words.push(word.to_string());
+            }
+        }
+        Self { words, phrase }
     }
 
-    let haystack = format!(
-        "{} {}",
-        entry.tool.name.to_lowercase(),
-        entry.tool.description.to_lowercase()
-    );
-    haystack.contains(query)
+    /// How fully `entry` holds the query, or `None` when its name and its
+    /// description hold none of the query's words. A query without a word
+    /// is held by every entry alike.
+    fn rank(&self, entry: &ToolCatalogEntry) -> Option<SearchRank> {
+        if self.words.is_empty() {
+            return Some(SearchRank {
+                whole_phrase: false,
+                words_held: 0,
+            });
+        }
+        let haystack = format!(
+            "{} {}",
+            entry.tool.name.to_lowercase(),
+            entry.tool.description.to_lowercase()
+        );
+        let words_held = self
+            .words
+            .iter()
+            .filter(|word| haystack.contains(word.as_str()))
+            .count();
+        (words_held > 0).then(|| SearchRank {
+            whole_phrase: haystack.contains(&self.phrase),
+            words_held,
+        })
+    }
+}
+
+/// How fully one catalog entry holds a search query. The derived order
+/// compares the members as declared: an entry that holds the whole query as
+/// one phrase ranks above an entry that does not, and of two entries alike
+/// in that, the one that holds more of the query's words ranks higher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct SearchRank {
+    whole_phrase: bool,
+    words_held: usize,
 }
 
 fn control_provenance() -> Option<ToolProvenance> {
@@ -817,7 +900,7 @@ fn search_tool_def() -> ToolDef {
         audience: Default::default(),
         name: SEARCH_TOOL_NAME.into(),
         description:
-            "Search the deferred session tool catalog by name or description. Returns deferred-eligible session tools without loading them."
+            "Search the deferred session tool catalog by words in a tool's name or description. A query of several words finds the tools that hold any of them and lists the fullest matches first. Returns deferred-eligible session tools without loading them."
                 .to_string(),
         input_schema: schema_for::<SearchArgs>(),
         provenance: control_provenance(),

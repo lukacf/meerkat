@@ -9295,6 +9295,21 @@ where
                                     )
                                     .into_iter()
                                     .filter(|name| !closed_by_grant_gate.contains(name))
+                                    // The notice offers only what the
+                                    // session's filters allow: a tool they
+                                    // do not allow is not announced as
+                                    // available. The scope's own predicate
+                                    // decides, as it does for the search;
+                                    // when it cannot be read, nothing is
+                                    // offered. A name offered at an earlier
+                                    // boundary and no longer allowed leaves
+                                    // this set, so the delta below reports
+                                    // it once as no longer available.
+                                    .filter(|name| {
+                                        self.tool_scope
+                                            .staged_session_filters_allow_name(name.as_str())
+                                            .unwrap_or(false)
+                                    })
                                     .collect()
                                 })
                                 .unwrap_or_default()

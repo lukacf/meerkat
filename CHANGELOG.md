@@ -35,8 +35,40 @@ them.
 
 ## [Unreleased]
 
+### Added
+
+- `meerkat-core`: `ToolArgumentsRefusal` and `RefusedToolArguments`, for a
+  tool call whose arguments are refused where they enter a session.
+  `ToolArgumentsRefusal` is the reason (`ReservedKey`, `NotJson`; the enum
+  is `#[non_exhaustive]`), and its text is what the model reads in the tool
+  error. `RefusedToolArguments` is one refused call: its id, the reason and
+  the size of its arguments in bytes; it holds nothing of the arguments. An
+  `AgentLlmClient` reports such calls with its response through
+  `LlmStreamResult::with_refused_tool_arguments`, and
+  `LlmStreamResult::refused_tool_arguments` reads the report; the stream
+  adapter of `meerkat-llm-core` reports the calls whose arguments it cannot
+  carry this way. The agent loop answers each reported call with an
+  invalid-arguments tool error in place of dispatching it. A consumer of an
+  `LlmStreamResult` that ignores the report gets, for such a call, a block
+  whose arguments are not an object and cannot be dispatched.
+
 ### Fixed
 
+- Tool calls: arguments in which an object uses a key that starts with
+  `$serde_json::private::`, a namespace the JSON layer keeps for itself, are
+  refused where they enter a session. In a model response the call is
+  answered with an invalid-arguments tool error that names the namespace,
+  its tool does not run, and the other calls of the round run as usual. The
+  transcript keeps the call with an empty argument object, and one warning
+  is logged with the size of the arguments and nothing of them. A call the
+  host dispatches outside a round, which is how the tool calls of a live
+  session arrive, is answered the same way. A round with such a call takes
+  only its second round commit, so a crash during its tools asks the model
+  again for that round (`docs/guides/durable-runs.mdx`, What A Round
+  Commits). Arguments in which the first key of an object is the layer's
+  own key for raw values, `$serde_json::private::RawValue`, are not carried
+  at all: the provider response that holds them fails with a stream parse
+  error, as arguments that are not JSON do, at every provider.
 - Mob work-submission refusal guards no longer overlap when a request names
   a stale session and the member is retiring or lacks a delivery route.
   Callers keep the existing answers: `MemberNotFound` for retirement and

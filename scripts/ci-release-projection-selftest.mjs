@@ -163,7 +163,11 @@ try {
   assert.ok(projectionPlan.closure_test_rows.length > 0, "the readers' hook-parity rows are planned");
   const rowBinaries = projectionPlan.closure_test_rows.flatMap((row) => row.binaries);
   assert.ok(rowBinaries.includes("xtask::buildbuddy_static_lanes"), "the retired-surface-tokens test that reads CHANGELOG.md runs");
-  assert.deepEqual(projectionPlan.integration_suites.map((suite) => suite.name), ["xtask"], "the sdks/ paths select the xtask suite");
+  assert.deepEqual(
+    projectionPlan.integration_suites.map((suite) => suite.name),
+    ["xtask"],
+    "the sdks/ paths select xtask; a re-stamped fixture BUILD.bazel must not select the no-op probes",
+  );
   assert.deepEqual(projectionPlan.hook_coverage.missing, [], "the readers' hook binaries are all covered");
   // Their lib and bin unit tests too (the hook reuses the parent's evidence
   // for a projection, so nothing else runs them), and meerkat-contracts'.

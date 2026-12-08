@@ -112,10 +112,17 @@ In `.github/workflows/release.yml`, `build_binaries_windows_cross` runs on
 `ubuntu-24.04` and invokes `.github/actions/build-windows-cross/action.yml`.
 That action uses cargo-xwin with clang-cl, lld-link, and the Windows SDK to
 cross-compile the four surface binaries and package their ZIP archives. It
-adds an 8 GiB swap file when total swap is below 8 GiB and runs one Cargo job
-per 7 GiB of the runner's memory (`--jobs`; two on the 16 GB hosted runner,
-never more than one per CPU); it does not inject the per-package optimization
-pins shown below.
+runs one Cargo job per 7 GiB of the runner's memory (`--jobs`; two on the
+16 GB hosted runner, never more than one per CPU) through
+`scripts/run-memory-limited`: swap is topped up to 16 GiB in total, and the
+build's processes run in a control group that may hold the machine's memory
+less 2 GiB, so the runner's own process keeps its memory while the build
+pages, and `scripts/sample-build-memory` writes a memory reading into the
+step's log every 60 seconds and once more when the build has ended. Where
+the swap cannot be topped up, no limit is set either, with a warning: the
+limit alone would leave the build less than the machine gave it before. The
+action does not inject the per-package
+optimization pins shown below.
 The subsequent `verify_windows_binaries` job runs on `windows-2025-vs2026`,
 extracts the archives, executes each binary's `--version`, checks
 `rkat --help`, checks the SQLite lock profile `rkat storage doctor --json`

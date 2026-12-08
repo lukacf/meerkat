@@ -7,6 +7,116 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Agent memory: a contextual recall reads words with letters outside
+  ASCII as whole words, which changes the records it selects for such
+  text. Until now every character outside ASCII ended a word. A query made
+  only of words such as `blåbär`, `höst` or `Москва` left no word and
+  selected nothing; it now selects the records that hold those words, in
+  upper or lower case. The pieces of such a word matched as words of their
+  own (`stlig` of `höstlig`); they no longer do, so a record that was
+  selected only by such a piece is no longer selected by it. This holds
+  wherever records are selected by a query: for a turn, at an agent's
+  build, in the `memory` tool's `recall` and in
+  `meta/agent_memory/recall`. A letter typed as a base letter and a
+  combining mark matches the same letter typed as one character.
+  - Queries and records made only of ASCII are read exactly as before.
+    The least lengths (three characters for a word, five for a word
+    matched inside a longer one) count characters, which is what they
+    counted for ASCII.
+  - The rule: a word is a run of letters and digits of one script. ASCII
+    letters, digits, `_` and `-` are Latin, so an ASCII word ends where
+    another script begins (`API` in `API를`). Only the ASCII hyphen joins,
+    and only Latin: after a letter of another script a hyphen or a run of
+    ASCII digits opens the next word, the hyphen included.
+    `Санкт-Петербург` reads as `санкт` and `петербург`, and `Ту-154` as
+    `ту` and `-154`, so a query for the bare number does not find it.
+  - Two things change beside an ASCII word in text that is not plain
+    ASCII. A combining mark, a variation selector or a zero width joiner
+    directly after a word that ends in a letter now belongs to that word,
+    so the bare word no longer finds it. Full-width letters and digits
+    are read as letters and digits now: they form words where they used
+    to separate them.
+  - Other limits: case is matched by Unicode's lower-case mapping, which
+    follows no language, so `ß` and `ss` stay different, `İ` becomes `i`
+    and a combining dot, which a plain `i` does not match, and `I` becomes
+    `i`, not the dotless `ı`; a letter with a mark and the bare letter are
+    different letters, so `cafe` does not find `café`, and the same holds
+    for a Greek tonos, Hebrew points, Arabic vowel marks and a Russian
+    stress mark; the stopword list is English; the characters
+    of the scripts that write no spaces between their words (Chinese,
+    Japanese with katakana included, Thai and others) separate words, so
+    a text in such a script gives no words of its own, and a word in Latin
+    letters or digits inside it is read.
+  - For an embedder: in the recalls Meta makes for a turn and at an
+    agent's build, a host's own memory provider receives query terms read
+    this way.
+  - No stored record changes, and tags are stored as before. See
+    [Reading agent memory](docs/concepts/memory.mdx#reading-agent-memory).
+- **Memory stage prompts are made in one pass, and a distill call sends its
+  evidence once.** Two defects in how the distiller, the memory steward and
+  the hygienist made a prompt from their prompt bundle are fixed.
+  - The distiller's bundle opens with a comment for the people who maintain
+    it. The comment names the bundle's placeholders, and it was filled like
+    the rest of the bundle. Every extraction therefore sent the agent's
+    record list, the list of deleted records and the transcript window
+    twice, the first copy ahead of the instructions. A distill call now
+    sends each once, which is about half the input for a full transcript
+    window. The instructions, the three sections and the output contract
+    are sent as before; only the comment is no longer sent. The hygienist's
+    bundle has the same kind of comment and sent its transcript and its
+    protected spans twice.
+  - Each stage replaced one placeholder after another over the whole text
+    built so far, so text it had just put in was read again. A record whose
+    title held the name of a placeholder filled later, such as
+    `Release notes {{transcript}}`, had that name replaced by the section
+    it stands for: in the distiller by the deleted records or the
+    transcript window; in the steward's request for evidence, usage audit
+    and consolidation by the signals, the request budget, the evidence
+    windows, the usage verdicts or the gathered evidence; in the hygienist,
+    a transcript message that held `{{protected_ranges}}` by the protected
+    spans. Each placeholder is now replaced where it stands in the bundle,
+    and text from a record, a transcript or a proposal is never read as a
+    placeholder.
+
+  For text that holds no placeholder name, every request of a steward dream
+  is byte-identical to before. No bundle file changed. The calibration
+  scorecard was not rerun for this change (it needs live providers), so
+  what a model does with the shorter distiller request is not measured
+  here. The hygienist is parked: the gateway refuses every option that
+  would switch it on, so its part changes nothing for a deployment that has
+  not built that stage in through the Rust crate.
+- **A profile's own prompt bundle must hold each placeholder below the
+  comment it opens with.** This concerns a host that loads a distiller or
+  hygienist calibration profile from a file (`DistillerProfile::load`,
+  `HygienistProfile::load`, and the calibration tools when their input
+  names a `profile_path`). A gateway uses the embedded bundles and is not
+  affected. An HTML comment that such a bundle opens with, after its title,
+  is no longer sent, like the comment of the embedded bundles. The loader
+  refuses a bundle that lacks a placeholder, and that check now looks at
+  the bundle as it is sent. A bundle that names a placeholder in its
+  opening comment and nowhere else used to pass, and the comment was sent
+  filled. It is now refused at the moment the profile is loaded, with the
+  existing profile error, which names the bundle and the placeholder:
+
+  ```text
+  distiller profile error: prompt bundle 'prompts/own.md' is missing placeholder `{{recent_tombstones}}`
+  ```
+
+  The hygienist's error is the same text after `hygienist profile error:`.
+  To keep such a bundle, write the placeholder into the bundle's text below
+  the comment, at the place where its content belongs in the prompt.
+
+### Security
+
+- `serde_json` is updated from 1.0.154 to 1.0.157 for RUSTSEC-2026-0649 and
+  RUSTSEC-2026-0650 (Core's changelog has the detail). Meta's crates that
+  state the requirement themselves (`meerkat-meta`, `meta-extension-state`
+  and `meta-store-conformance`) now require `serde_json` 1.0.157; they
+  accepted any 1.x release, so a build that resolves `serde_json` with a
+  lock of its own could keep an earlier version.
+
 ## [0.9.21] - 2026-12-07
 
 ### Breaking
@@ -384,50 +494,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   incomplete: a write by a named operator owes the bound member one
   turn, and a write nobody is named for owes none. No wire change: no
   answer and no stored item carries the origin.
-- `rpc_gateway`: idle pursuit of WorkGraph work, as a launch opt-in. A launch
-  that states `runtime_options.workgraph_pursuit: true` starts a turn of a
-  member of its own mob when work that the member's attention is bound to is
-  written: a committed write to the item or to the binding, through the
-  gateway's `meta/workgraph/*` methods or through the `workgraph_*` tools of
-  a member that does not pursue that work. The member is told by the
-  attention notice; no prompt is sent. The default is off, and a launch that does not state the key, or
-  states it `false`, behaves as before.
-  - Pursued are the active bindings in the `pursue` mode whose target is a
-    member of the launch's own mob. `pursue` is the mode of a goal created
-    without a `mode`, so a goal made with the defaults is pursued once the
-    key is on. A binding in any other mode is left as it is, and so is a mob
-    hosted beside the launch's own.
-  - A member's own write to work it pursues starts no turn. Time by itself
-    starts none, and neither does work the store already held when the
-    launch started: the next committed write of its item is the first one
-    weighed.
-  - An accepted launch can still wake nobody: a pursued binding whose target
-    is a member key that no member of the launch's mob holds gets no turn.
-    The write commits and the gateway logs a warning for the hand-over it
-    could not make; nothing is kept of it.
-  - Two limits. A peer's message that waits in a member's queue beside a
-    pursuit's turn is answered in that turn, which is offered the tools of
-    the binding's mode only: the member answers its peer without its other
-    tools. And a member that is hosted on another host, or that has no
-    session, takes no pursuit turn: the write commits and the hand-over is
-    refused and logged, as for a key no member holds.
-  - The key needs the WorkGraph, a state directory and a mob id that forms a
-    WorkGraph realm. With `workgraph: false`, without `persistent_state`, or
-    for a mob id that forms none, a launch that states `true` fails
-    initialization, and so does a value that is not a boolean. A launch that
-    states `true` and whose WorkGraph store does not open fails
-    initialization too, after its state directory has been made.
-  - A candidate launch (`mob_composition.authority = "candidate"`) composes
-    no pursuit, whatever the key says: the key is validated there as on any
-    launch, and nothing is attached.
-  - A gateway from before this key refuses a launch that names it at all
-    (`unsupported runtime_options fields: workgraph_pursuit`), whatever the
-    value, so name it only to opt in.
-  - No new RPC method or permission, and no new stored type. A turn that
-    was handed over and still waits is stored, though, as a continuation
-    that a 0.9.19 gateway refuses when it starts: read the warning in
-    Upgrade notes before going back to 0.9.19. `meta_gateway` and a Rust host that
-    embeds Meta compose no pursuit from this key.
+- `rpc_gateway`: do not send `runtime_options.workgraph_pursuit` in `meta/init`.
+  Both boolean values are refused. The host opts in to the attention ledger
+  through its configuration, and the launch composes pursuit as described below.
 - `meta_gateway`: the launch composes the WorkGraph pursuit for its launch
   mob, as `rpc_gateway` does. At the launch's start it asks once, after the
   WorkGraph's start steps, what attention turn each member of the launch mob
@@ -1524,12 +1593,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   pair absent. Older readers accept an absent target, but older
   writers can drop it when rewriting an item.
 - Warning, idle pursuit and going back to a 0.9.19 gateway: do not go back
-  to 0.9.19 on a state directory on which
-  `runtime_options.workgraph_pursuit` is on while pursuit work is pending
-  or running. If you did, go forward again. A turn that was handed to a
+  to 0.9.19 on a state directory with pending or running pursuit work. If you did, go forward again. A turn that was handed to a
   member and is not ended stays in the state directory as a stored
   continuation, and the recovery of 0.9.19 refuses a continuation of this
-  kind. A state directory on which the key was never on is not affected.
+  kind. This warning concerns stored pursuit continuations.
   What was observed, point by point:
   - The process starts, the mob does not start normally. A 0.9.19 gateway
     on such a state directory starts and answers `meta/init` without an
@@ -1547,7 +1614,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     a prompt (observed once, on a directory the gateway left at a kill
     after its turn had ended).
   - Going forward again. This release's gateway, started again on that
-    state directory with the key on, reported no broken agent, and a
+    state directory with pursuit enabled, reported no broken agent, and a
     waiting continuation whose work had not changed took its one turn.
   - Work that changed in between. A waiting continuation whose item was
     revised, or whose binding was paused, while the 0.9.19 gateway held the

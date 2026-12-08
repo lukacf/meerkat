@@ -8,8 +8,8 @@
 // (ci/nushell-pin.json, through scripts/fetch-pinned-nushell.py), puts it in
 // front of PATH for the rows alone and runs them with MEERKAT_REQUIRE_NUSHELL=1,
 // under which a row that needs Nushell and finds no `nu` fails
-// (scripts/ci-nightly-nushell-rows.sh). It stands in nightly.yml, at the end
-// of one of its chains, and in no push or pull-request workflow: no gate
+// (scripts/ci-nightly-nushell-rows.sh). It stands in nightly.yml, before the
+// independent exclusivity checks, and in no push or pull-request workflow: no gate
 // reads its result.
 //
 // This file runs as the first step of that job and in no push or
@@ -99,14 +99,17 @@ for (const platform of platforms) {
 }
 assert.equal(digests.size, platforms.length, "no two platforms share a digest");
 
-// 2. The job: the end of one chain, under the nightly condition, with the
+// 2. The job: in the release-stack-budget chain, under the nightly condition, with the
 // checkout's rights and no secret; its last step is the rows script and
 // nothing lets that step be skipped or fail unseen.
 const job = jobLines(JOB);
 assert.ok(job.includes(`    name: ${NAME}`));
 assert.ok(job.includes("    needs: sdk-host"), "it joins the end of the release-stack-budget chain");
 assert.equal(nightlyLines.filter((line) => line === "    needs: sdk-host").length, 1, "and is the only job that follows sdk-host");
-assert.equal(nightlyLines.filter((line) => line === `    needs: ${JOB}`).length, 0, "nothing follows it yet: it is the chain's end");
+assert.equal(nightlyLines.filter((line) => line === `    needs: ${JOB}`).length, 1, "one job follows it: the independent exclusivity checks");
+const exclusivity = jobLines("machine-verify-exclusivity");
+assert.ok(exclusivity.includes(`    needs: ${JOB}`), "exclusivity follows the Nushell job within the same chain");
+assert.ok(exclusivity.includes(CONDITION), "exclusivity also runs after a failed Nushell job, without gating on its result");
 assert.ok(job.includes(CONDITION), "it runs every night, after a red predecessor too, and not on a graph-only dispatch");
 assert.ok(job.includes("    runs-on: ubuntu-24.04"), "on the platform the pin's first row is for");
 assert.equal(job.filter((line) => /timeout-minutes/.test(line)).length, 1, "one time limit");

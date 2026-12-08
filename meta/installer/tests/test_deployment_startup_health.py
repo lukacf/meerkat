@@ -15,12 +15,18 @@ from test_deployment import Guide, Implementation, Service, submit
 
 
 TOKEN = "private-health-fixture-token"
+# A Console check that passes ends when the Console answers well, so a wide
+# window costs a row nothing: it only has to outlast a slow host. A row whose
+# outcome is the end of that window brings the end about itself.
+CONSOLE_START_WINDOW = 30
 
 
 class ConsoleFixture:
-    def __init__(self, responses, *, blocked=False):
+    def __init__(self, responses, *, blocked=False, delay=0):
         self.responses = responses
         self.blocked = blocked
+        # Seconds between a request's arrival and its answer: a slow host.
+        self.delay = delay
         self.requests = []
         self.admitted = asyncio.Event()
         self.release = asyncio.Event()
@@ -35,6 +41,8 @@ class ConsoleFixture:
             self.admitted.set()
             if self.blocked:
                 await self.release.wait()
+            if self.delay:
+                await asyncio.sleep(self.delay)
             response = self.responses[min(len(self.requests) - 1, len(self.responses) - 1)]
             status, payload = response
             if b"Authorization: Bearer " + TOKEN.encode() not in request:
@@ -68,13 +76,13 @@ async def fixture(tmp_path, monkeypatch):
         "status": "available", "observed_at": "2026-10-03T08:00:00+00:00"}
     monkeypatch.setattr(module, "require_available_console_port", available)
     monkeypatch.setattr(deployment, "require_available_console_port", available)
-    monkeypatch.setattr(module, "CONSOLE_START_TIMEOUT", 0.15)
+    monkeypatch.setattr(module, "CONSOLE_START_TIMEOUT", CONSOLE_START_WINDOW)
     monkeypatch.setattr(module, "CONSOLE_START_RETRY_INTERVAL", 0.01)
     monkeypatch.setattr(module, "console_health_headers", lambda destination: {"Authorization": "Bearer " + TOKEN})
     consoles, servers, supervisors = [], [], []
 
-    async def create(responses, *, blocked=False, child_lifetime=60, readiness_extra=None):
-        console = ConsoleFixture(responses, blocked=blocked)
+    async def create(responses, *, blocked=False, child_release=False, readiness_extra=None, console_delay=0):
+        console = ConsoleFixture(responses, blocked=blocked, delay=console_delay)
         server = await asyncio.start_server(console.handle, "127.0.0.1", 0)
         consoles.append(console)
         servers.append(server)
@@ -95,13 +103,16 @@ async def fixture(tmp_path, monkeypatch):
         settings = destination / ".env"
         settings.write_text(settings.read_text().replace("MOBKIT_PORT=18088", "MOBKIT_PORT=" + str(port)))
         bootstrap = {"complete": True, "ready": True, "counts": {"broken": 0}, "identities": {"lead:main": {}}}
+        # With child_release the child lives until the row creates this file.
+        release = destination / "release-child"
         (destination / "app.py").write_text(
             "import json,os,time\n"
             f"payload={{'pid':os.getpid(),'bootstrap':{bootstrap!r},'console_url':'http://127.0.0.1:{port}/console',"
             f"**{dict(readiness_extra or {})!r}}}\n"
             "fd=int(os.environ['MOBKIT_LAUNCH_READY_FD'])\n"
             "os.write(fd,(json.dumps(payload)+'\\n').encode())\nos.close(fd)\n"
-            f"time.sleep({child_lifetime!r})\n")
+            + (f"while not os.path.exists({str(release)!r}):\n time.sleep(.01)\n" if child_release
+               else "time.sleep(60)\n"))
         supervisor = Supervisor(directory)
         supervisors.append(supervisor)
         return supervisor, definition, console
@@ -126,6 +137,23 @@ def assert_unready(supervisor):
     assert supervisor.child is None
     assert TOKEN not in json.dumps(receipt)
     return receipt
+
+
+async def reported_pending(supervisor, task):
+    """The receipt once the worker has recorded its child's pending admission.
+
+    A wait on that record, not on a number of polls: the child may take as
+    long to start as a slow host makes it.
+    """
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if task.done():
+            await task
+        receipt = read_receipt(supervisor.directory)
+        if receipt.get("health") == "pending":
+            return receipt
+        await asyncio.sleep(.01)
+    pytest.fail("The owned child never reported pending admission")
 
 
 @pytest.mark.parametrize("reported", [392_000, None], ids=["reported", "unreported"])
@@ -154,32 +182,27 @@ async def test_pending_admission_waits_for_later_native_ready_before_console_pro
         "pending['pid']=ready['pid']=os.getpid()\n"
         "os.write(fd,(json.dumps(pending)+'\\n').encode())\n"
         f"while not os.path.exists({str(release)!r}):\n"
-        " time.sleep(.05)\n os.write(fd,(json.dumps(pending)+'\\n').encode())\n"
+        " time.sleep(.25)\n os.write(fd,(json.dumps(pending)+'\\n').encode())\n"
         "os.write(fd,(json.dumps(ready)+'\\n').encode())\nos.close(fd)\ntime.sleep(60)\n")
-    monkeypatch.setattr(worker, "START_TIMEOUT", .2)
-    monkeypatch.setattr(worker, "PENDING_HEALTH_WINDOW", .15)
+    # The child has seconds to start and seconds between its reports, so a
+    # slow host cannot use either window up. The pending phase below outlasts
+    # both windows.
+    monkeypatch.setattr(worker, "START_TIMEOUT", 3)
+    monkeypatch.setattr(worker, "PENDING_HEALTH_WINDOW", 3)
     published = []
     def on_ready():
         published.append(True)
         supervisor.stop.set()
     task = asyncio.create_task(supervisor.start(definition, on_ready=on_ready))
     try:
-        for _ in range(100):
-            if task.done():
-                await task
-            receipt = read_receipt(supervisor.directory)
-            if receipt.get("health") == "pending":
-                break
-            await asyncio.sleep(.01)
-        else:
-            pytest.fail("The owned child never reported pending admission")
+        receipt = await reported_pending(supervisor, task)
         assert receipt["status"] == "starting" and receipt["bootstrap"] == pending["bootstrap"]
         assert receipt["admission_health"] == {"attempt_id": receipt["startup_attempt_id"], **pending["admission"]}
         assert receipt["console_url"] is None and console.requests == [] and published == []
         assert receipt["gateway_shutdown_horizon_ms"] is None
         assert widened == [(None, receipt["admission_health"])]
         # A known pending condition is not an absent startup handshake.
-        await asyncio.sleep(.25)
+        await asyncio.sleep(3.25)
         assert not task.done() and console.requests == []
         release.touch()
         await asyncio.wait_for(task, 3)
@@ -213,14 +236,7 @@ async def test_pending_admission_preserves_later_child_refusal(fixture, linger):
     published = []
     task = asyncio.create_task(supervisor.start(definition, on_ready=lambda: published.append(True)))
     try:
-        for _ in range(100):
-            if task.done():
-                await task
-            if read_receipt(supervisor.directory).get("health") == "pending":
-                break
-            await asyncio.sleep(.01)
-        else:
-            pytest.fail("The child never reported pending admission")
+        await reported_pending(supervisor, task)
         release.touch()
         with pytest.raises(RuntimeError) as raised:
             await asyncio.wait_for(task, 3)
@@ -273,14 +289,7 @@ async def test_exit_observed_before_refusal_pipe_delivery_preserves_the_refusal(
     monkeypatch.setattr(asyncio.StreamReader, "readline", delayed_refusal)
     task = asyncio.create_task(supervisor.start(definition, on_ready=lambda: pytest.fail("Refusal is not ready")))
     try:
-        for _ in range(100):
-            if task.done():
-                await task
-            if read_receipt(supervisor.directory).get("health") == "pending":
-                break
-            await asyncio.sleep(.01)
-        else:
-            pytest.fail("The child never reported pending admission")
+        await reported_pending(supervisor, task)
         release.touch()
         with pytest.raises(RuntimeError) as raised:
             await asyncio.wait_for(task, 3)
@@ -307,8 +316,10 @@ async def test_pending_child_must_keep_reporting_within_frame_deadline(fixture, 
     monkeypatch.setattr(worker, "PENDING_HEALTH_WINDOW", .15, raising=False)
     task = asyncio.create_task(supervisor.start(definition))
     try:
+        # The wait is as long as a slow host needs to start the child; the
+        # worker's own deadline ends it 0.15 seconds after the one report.
         with pytest.raises(TimeoutError):
-            await asyncio.wait_for(asyncio.shield(task), 1)
+            await asyncio.wait_for(asyncio.shield(task), 30)
         assert task.done(), "The worker frame deadline must expire without test cancellation"
         assert supervisor.child is None and console.requests == []
     finally:
@@ -328,14 +339,7 @@ async def test_pending_admission_can_be_stopped_without_publishing_ready(fixture
         "os.write(fd,(json.dumps(payload)+'\\n').encode())\ntime.sleep(60)\n")
     task = asyncio.create_task(supervisor.start(definition, on_ready=lambda: pytest.fail("Pending is not ready")))
     try:
-        for _ in range(100):
-            if task.done():
-                await task
-            if read_receipt(supervisor.directory).get("health") == "pending":
-                break
-            await asyncio.sleep(.01)
-        else:
-            pytest.fail("The owned child never reported pending admission")
+        await reported_pending(supervisor, task)
         supervisor.stop.set()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, 3)
@@ -386,14 +390,7 @@ async def test_pending_admission_stop_uses_the_first_frame_service_budget(fixtur
     monkeypatch.setattr(worker.asyncio, "wait_for", observe)
     task = asyncio.create_task(supervisor.start(definition, on_ready=lambda: pytest.fail("Pending is not ready")))
     try:
-        for _ in range(100):
-            if task.done():
-                await task
-            if read_receipt(supervisor.directory).get("health") == "pending":
-                break
-            await asyncio.sleep(.01)
-        else:
-            pytest.fail("The child never reported pending admission")
+        await reported_pending(supervisor, task)
         # Repeated pending frames must not repeatedly reload the service.
         await asyncio.sleep(.1)
         supervisor.stop.set()
@@ -435,6 +432,25 @@ async def test_delayed_authenticated_console_and_complete_identities_gate_ready(
     assert receipt["health"] == "ready"
     assert all(request.startswith(b"GET /console/identities ") for request in console.requests)
     assert TOKEN not in json.dumps(receipt) and "response content" not in json.dumps(receipt)
+    assert supervisor.child is None
+
+
+async def test_a_console_that_answers_late_still_gates_ready(fixture):
+    # A loaded host answers correctly, only late: here 0.3 seconds after the
+    # probe arrives. The start is healthy and waits for that answer.
+    supervisor, definition, console = await fixture([(200, {"identities": [{"identity": "lead:main"}]})],
+        console_delay=0.3)
+    published = []
+
+    def ready():
+        published.append(True)
+        supervisor.stop.set()
+
+    await asyncio.wait_for(supervisor.start(definition, on_ready=ready), 5)
+    receipt = read_receipt(supervisor.directory)
+    assert published == [True] and receipt["health"] == "ready"
+    assert receipt["startup_console_health"]["status"] == "pass"
+    assert receipt["startup_console_health"]["attempts"] == 1 and len(console.requests) == 1
     assert supervisor.child is None
 
 
@@ -500,6 +516,21 @@ async def test_pre_bootstrap_eof_cannot_retain_previous_ready_health(fixture):
 async def test_never_ready_is_bounded_and_reports_only_safe_diagnostic(fixture, monkeypatch, status, payload, category):
     supervisor, definition, console = await fixture([(status, payload)])
     import launchkit.deployment_worker as module
+    loop = asyncio.get_running_loop()
+
+    class ProbeClock:
+        # The row decides when the window ends. Once the Console has been
+        # asked twice, the worker's startup deadline clock is past the window,
+        # however long the host took over the two probes. asyncio's own timers
+        # keep their real clock.
+        def time(self):
+            return loop.time() + (2 * CONSOLE_START_WINDOW if len(console.requests) >= 2 else 0)
+
+        def __getattr__(self, name):
+            return getattr(loop, name)
+
+    clock = ProbeClock()
+    monkeypatch.setattr(asyncio, "get_running_loop", lambda: clock)
     original = module.update_receipt
     observed = []
     def capture(directory, **changes):
@@ -511,10 +542,13 @@ async def test_never_ready_is_bounded_and_reports_only_safe_diagnostic(fixture, 
     before = time.monotonic()
     with pytest.raises(RuntimeError, match="actual Console identities health check failed") as error:
         await asyncio.wait_for(supervisor.start(definition, on_ready=lambda: published.append(True)), 3)
-    assert time.monotonic() - before < 2 and len(console.requests) >= 2
+    # The worker gives up at its first look at the clock after the window
+    # ended, and probes no more.
+    assert time.monotonic() - before < 2 and len(console.requests) == 2
     receipt = assert_unready(supervisor)
     assert not published and receipt["startup_console_health"]["status"] == "fail"
-    assert receipt["startup_console_health"]["category"] in {category, "timeout"}
+    assert receipt["startup_console_health"]["attempts"] == 2
+    assert receipt["startup_console_health"]["category"] == category
     assert any(value.get("category") == category for value in observed)
     if status != 200:
         assert any(value.get("http_status") == status for value in observed)
@@ -544,12 +578,30 @@ async def test_private_authorization_failure_is_safe_and_never_sends(fixture, mo
     assert TOKEN not in str(error.value)
 
 
-async def test_deadline_cancels_inflight_probe_and_reaps_owned_child(fixture):
+async def test_deadline_cancels_inflight_probe_and_reaps_owned_child(fixture, monkeypatch):
     supervisor, definition, console = await fixture([(200, {"identities": [{"identity": "lead:main"}]})], blocked=True)
+    actual_wait = asyncio.wait
+    armed = []
+
+    async def wait(tasks, **options):
+        tasks = set(tasks)
+        if any(getattr(getattr(getattr(task, "get_coro", lambda: None)(), "cr_code", None), "co_name", None) == "probe"
+               for task in tasks):
+            # The row decides when the window ends. The wait the worker armed
+            # for its probe runs out once the Console holds that probe,
+            # however long the host took to deliver it.
+            armed.append(options["timeout"])
+            await console.admitted.wait()
+            options["timeout"] = 0
+        return await actual_wait(tasks, **options)
+
+    monkeypatch.setattr(asyncio, "wait", wait)
     with pytest.raises(RuntimeError, match="health check failed \\(timeout\\)"):
         await asyncio.wait_for(supervisor.start(definition), 3)
     receipt = assert_unready(supervisor)
     assert len(console.requests) == 1 and receipt["startup_console_health"]["category"] == "timeout"
+    # The worker waited on the probe once, for what was left of the window.
+    assert len(armed) == 1 and 0 < armed[0] <= CONSOLE_START_WINDOW
 
 
 async def test_successful_identity_response_parsed_after_deadline_never_publishes_ready(fixture, monkeypatch):
@@ -587,8 +639,7 @@ async def test_successful_identity_response_parsed_after_deadline_never_publishe
     assert receipt["startup_console_health"]["category"] == "timeout"
 
 
-async def test_stop_interrupts_inflight_probe_without_waiting_for_deadline(fixture, monkeypatch):
-    monkeypatch.setattr("launchkit.deployment_worker.CONSOLE_START_TIMEOUT", 60)
+async def test_stop_interrupts_inflight_probe_without_waiting_for_deadline(fixture):
     supervisor, definition, console = await fixture([(200, {"identities": [{"identity": "lead:main"}]})], blocked=True)
     task = asyncio.create_task(supervisor.start(definition, on_ready=lambda: pytest.fail("must not publish ready")))
     await asyncio.wait_for(console.admitted.wait(), 30)
@@ -599,17 +650,24 @@ async def test_stop_interrupts_inflight_probe_without_waiting_for_deadline(fixtu
     assert receipt["startup_console_health"]["status"] == "interrupted"
 
 
-async def test_child_exit_interrupts_inflight_probe_without_readiness(fixture, monkeypatch):
-    monkeypatch.setattr("launchkit.deployment_worker.CONSOLE_START_TIMEOUT", 60)
-    supervisor, definition, console = await fixture([(200, {"identities": [{"identity": "lead:main"}]})], blocked=True, child_lifetime=0.15)
-    with pytest.raises(RuntimeError, match="child_exited"):
-        await asyncio.wait_for(supervisor.start(definition, on_ready=lambda: pytest.fail("must not publish ready")), 3)
+async def test_child_exit_interrupts_inflight_probe_without_readiness(fixture):
+    supervisor, definition, console = await fixture([(200, {"identities": [{"identity": "lead:main"}]})], blocked=True,
+        child_release=True)
+    task = asyncio.create_task(supervisor.start(definition, on_ready=lambda: pytest.fail("must not publish ready")))
+    try:
+        await asyncio.wait_for(console.admitted.wait(), 30)
+        # The child exits only now, while the Console holds its probe.
+        (supervisor.destination / "release-child").touch()
+        with pytest.raises(RuntimeError, match="child_exited"):
+            await asyncio.wait_for(task, 3)
+    finally:
+        supervisor.stop.set()
+        await asyncio.gather(task, return_exceptions=True)
     receipt = assert_unready(supervisor)
     assert len(console.requests) == 1 and receipt["startup_console_health"]["category"] == "child_exited"
 
 
-async def test_task_cancellation_reaps_child_and_does_not_publish_ready(fixture, monkeypatch):
-    monkeypatch.setattr("launchkit.deployment_worker.CONSOLE_START_TIMEOUT", 60)
+async def test_task_cancellation_reaps_child_and_does_not_publish_ready(fixture):
     supervisor, definition, console = await fixture([(200, {"identities": [{"identity": "lead:main"}]})], blocked=True)
     task = asyncio.create_task(supervisor.start(definition, on_ready=lambda: pytest.fail("must not publish ready")))
     await asyncio.wait_for(console.admitted.wait(), 30)

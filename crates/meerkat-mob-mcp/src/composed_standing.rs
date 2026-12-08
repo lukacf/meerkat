@@ -2576,10 +2576,17 @@ mod tests {
 
     /// The observation of a quiet running mob that read everything: a real
     /// actor's answer, with every part set to the value that reads idle.
+    ///
+    /// Every call makes its mob under an id of its own. A seated mob's
+    /// supervisor holds `<mob_id>/__mob_supervisor__` in the process-global
+    /// in-process comms registry, so two rows that seat one id while both
+    /// run collide with `ParticipantNameOccupied`.
     async fn quiet() -> MobIdleObservation {
+        static MOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let mob = MOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let state = MobMcpState::new_in_memory();
         let mob_id = state
-            .mob_create_definition(definition("composed-rows"))
+            .mob_create_definition(definition(&format!("composed-rows-{mob}")))
             .await
             .expect("create the mob");
         let mut observation = state

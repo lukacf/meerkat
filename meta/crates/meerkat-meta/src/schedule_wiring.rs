@@ -4276,6 +4276,7 @@ fn attach_schedule_tools_with_store_and_binding(
             .tools
             .agent_schedules_may_create_sessions,
     );
+    keep_the_labels_only_meta_writes(&service);
     let mob_target_registry = ScheduleMobTargetRegistry::default();
     let gated = FiringHostGatedScheduleTools {
         inner: agent_schedule_tool_chain(service.clone(), mob_target_registry.clone()),
@@ -4286,6 +4287,23 @@ fn attach_schedule_tools_with_store_and_binding(
         service,
         mob_target_registry,
         firing_host_binding,
+    }
+}
+
+/// Keep the labels only Meta writes on a session
+/// ([`crate::member_comms_id::RESERVED_AUTHORITY_LABELS`]) off the create
+/// spec of every schedule of `service`. A schedule that creates a session
+/// builds it from a spec its writer chose, and Meta reads these labels as
+/// facts about a session: whose side chat it is, who created it, whom it is
+/// private to. The service then takes no write whose create spec carries
+/// one, the schedule tools over it refuse one from an agent's turn, and the
+/// fire of a schedule that holds one builds no session
+/// ([`ScheduleService::reserve_session_label`]). Every composition of the
+/// schedule tools goes through
+/// [`attach_schedule_tools_with_store_and_binding`], which calls this.
+pub(crate) fn keep_the_labels_only_meta_writes(service: &ScheduleService) {
+    for label in crate::member_comms_id::RESERVED_AUTHORITY_LABELS {
+        service.reserve_session_label(label);
     }
 }
 

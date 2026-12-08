@@ -55,8 +55,10 @@ them.
   longer go back to such a release. Core reads both forms whatever a store
   declares, an open or a read rewrites nothing, and each document takes the
   declared form at its own next save, so withdrawing the declaration returns
-  sessions to the whole form as they are saved. See "Session Documents" in
-  `docs/reference/host-store-spi.mdx`.
+  sessions to the whole form as they are saved. The reference host store of
+  `meerkat-store-conformance` declares a layout with
+  `InMemoryHostStore::with_session_document_layout`. See "Session Documents"
+  in `docs/reference/host-store-spi.mdx`.
 
 ### Fixed
 

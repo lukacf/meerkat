@@ -182,8 +182,11 @@ The declaration decides only what a save writes:
   writes every entry, so it writes both in the declared form too. A session
   nobody runs keeps the form it has.
 - The store's obligations do not change, and no conformance row depends on
-  the layout. The large-document check (see [Conformance](#conformance))
-  runs under the layout your store declares.
+  the layout. Core's large-document check
+  (`meerkat_runtime::store::spi::chapter::large_documents`, built with that
+  crate's `test-support` feature) runs under the layout your store declares,
+  and the reference store of `meerkat-store-conformance` declares one with
+  `InMemoryHostStore::with_session_document_layout`.
 
 **Declare it once you no longer go back.** A release that does not know the
 segmented form (0.9.21 and earlier) refuses a session saved in it: a read of
@@ -209,14 +212,29 @@ Before you go back to such a release:
 What the segmented form costs:
 
 - Segments are row entries like any other (see [Retention](#retention)): a
-  superseded segment stays visible until its scope's next re-base, so a load
-  of a long session can read several times its document, and a re-base
-  writes every live segment again.
+  superseded segment stays visible until its scope's next re-base. A load of
+  a long session therefore reads between one and about five times its
+  document, the more the longer ago the scope was re-based, and the re-base
+  itself is one save that writes every live segment again.
 - A load checks every segment against its digest and its length before it
   hands the document on. A manifest that names a segment the scope does not
   hold, a segment that differs from its digest, a manifest whose length does
   not match its segments, and a manifest of a form the release does not know
   each refuse the session as corrupt, typed, with nothing put together.
+
+Measured on Core's in-memory test store, with rounds that each append about
+1 KiB to the session. Bytes are the heads and rows of the batches a save
+sends, and the rows a restart reads with a run in flight:
+
+| Document | A round, whole | A round, segmented | A boundary, segmented | Rounds between re-bases | A restart reads, whole | A restart reads, segmented |
+|----------|----------------|--------------------|-----------------------|-------------------------|------------------------|----------------------------|
+| 4 MiB | 4.2 MB in 2 batches | 21 to 24 KB in 1 batch | 7 KB | about 630 | 8.4 MB | 4.3 MB after its first rounds, 5.0 MB right after a re-base, 19.8 MB right before the next |
+| 8 MiB | 8.4 MB in 3 batches | 36 to 40 KB in 1 batch | 14 KB | about 1,200 | 16.8 MB | 8.6 MB, 9.8 MB, 47.8 MB |
+| 16 MiB | 16.8 MB in 4 batches | 48 to 51 KB in 1 batch | 25 KB | about 1,700 | 33.6 MB | 17.1 MB, 18.8 MB, 92.0 MB |
+
+About half of a segmented round's bytes at 16 MiB is the manifest. The save
+that re-bases the scope sends the live document once: 5.0, 9.8 and 18.8 MB
+in these three runs, in 1, 3 and 4 batches.
 
 What it does not change: a call that names a session waits for that
 session's scope, and a save holds the scope until its batch settled. A read
@@ -819,7 +837,8 @@ The segments of a segmented session document (see
 scope, so they count in that bound: before a re-base the scope's visible rows
 can reach about four times the document, most of it superseded segments, and
 the re-base writes the document's segments again, through chunk batches when
-they do not fit one batch.
+they do not fit one batch. A load reads such a chunk beside the scope's rows
+until the next re-base replaces it.
 
 Core re-bases only a scope it has opened. A dormant member's scope keeps its
 rows until the member is woken and commits again; Core does not read them

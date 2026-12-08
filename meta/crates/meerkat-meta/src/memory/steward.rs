@@ -9603,13 +9603,13 @@ mod tests {
         };
         assert_eq!(run.verdicts.proposals_held, 1, "{:?}", run.skips);
         assert_eq!(run.verdicts.proposals_accepted, 0);
-        assert!(
-            run.skips
-                .iter()
-                .any(|skip| skip.contains("operator scope while operator_scope is off")),
-            "{:?}",
-            run.skips
+        // The skip is shown to a reader as it is written: its whole text
+        // is pinned, with single spaces between the words.
+        let held = format!(
+            "proposal '{proposal_id}' targets operator scope while operator_scope is off; held \
+             for re-dream"
         );
+        assert!(run.skips.contains(&held), "{:?}", run.skips);
         let manifest = fixture
             .store
             .manifest(&[operator_scope()], ManifestTier::Full)

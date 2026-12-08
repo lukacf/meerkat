@@ -114,6 +114,24 @@ them.
   (`scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows`) that the path
   classifier target runs side by side. CI only.
 
+- **The durable runs guide says what a restart repeats.** After a restart
+  Meerkat repeats work only under the identity it had before: a tool call
+  under its call id and dedupe key, a turn sent to a member on another host
+  under its input id, a schedule occurrence under its delivery identity.
+  Three kinds of call are not repeated, because no key would make the repeat
+  safe (a call whose process may have run, a message to another agent, a
+  detached job whose runner cannot resume or repeat work): the model is told
+  that their outcome is uncertain. Two things run that are not a repeat of
+  an interrupted call: the notice a mob's orchestrator receives when its mob
+  resumes, and a monitor whose owner declared that it may be run again.
+  [What A Restart Repeats](docs/guides/durable-runs.mdx#what-a-restart-repeats)
+  lists each case. Two of them need a host's attention, because the dedupe
+  key does not catch the repeat: where Core keeps no process custody records
+  (Windows, or a Rust embedding whose agent factory has no runtime root) a
+  foreground shell call of an interrupted round is dispatched again, and an
+  input whose run had committed no round runs again as a new run whose tool
+  calls carry new dedupe keys. Documentation only: no behaviour changes.
+
 ### Fixed
 
 - Image-admission guards no longer overlap when a scoped image operation is

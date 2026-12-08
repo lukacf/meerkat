@@ -163,6 +163,22 @@ describe("alertRefusal", () => {
     expect(alertRefusal(notPending())).toEqual({ kind: "not_accepted", words: ALERT_REFUSAL_WORDS.not_accepted, detail: "gating decision failed" });
   });
 
+  it("reads a field the gateway named in an acknowledgement as a refusal of its own, in the alert's own words", () => {
+    // An acknowledgement holds nothing a person fills in: the field is kept
+    // out of the words, and the gateway's sentence is the detail.
+    expect(alertRefusal(rpcError(
+      -32602, { kind: "decision_field_invalid", field: { name: "presented_digest" }, reason: "malformed" }, "invalid presented_digest: not a digest",
+    ))).toEqual({ kind: "field_invalid", words: ALERT_REFUSAL_WORDS.field_invalid, detail: "invalid presented_digest: not a digest" });
+    // A rule or a field a later gateway writes is the plain refusal it was before fields were named.
+    for (const data of [
+      { kind: "decision_field_invalid", field: { name: "presented_digest" }, reason: "shown_too_long_ago" },
+      { kind: "decision_field_invalid", field: { name: "seen_at" }, reason: "malformed" },
+    ]) {
+      expect(alertRefusal(rpcError(-32602, data, "the alert was shown too long ago")))
+        .toEqual({ kind: "not_accepted", words: ALERT_REFUSAL_WORDS.not_accepted, detail: "the alert was shown too long ago" });
+    }
+  });
+
   it("keeps only the kind of a refusal it does not know, and reads no refusal into a failure", () => {
     expect(alertRefusal(refusedError("held_elsewhere"))).toEqual({
       kind: "not_taken", words: ALERT_REFUSAL_WORDS.not_taken, detail: "The gateway's refusal: held_elsewhere",

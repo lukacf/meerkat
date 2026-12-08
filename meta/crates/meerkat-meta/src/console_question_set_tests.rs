@@ -1590,11 +1590,12 @@ fn answer_field(question: &str) -> Value {
 
 /// Requests that do not answer the set are invalid params that name the
 /// field at fault, typed, and the set stays open: an approval without
-/// answers, answers that are no list of answers, an unknown question, an
-/// unknown choice, a written answer where none is accepted, an empty and an
-/// over-long written answer, a question answered twice, an answer that says
-/// `unanswered`, a missing digest and one that is none, a missing decision,
-/// an escalation, another word, and a dismissal that carries answers.
+/// answers, answers that are no list, an entry that names no question, an
+/// answer of another shape, an unknown question, an unknown choice, a
+/// written answer where none is accepted, an empty and an over-long written
+/// answer, a question answered twice, an answer that says `unanswered`, a
+/// missing digest and one that is none, a missing decision, an escalation,
+/// another word, and a dismissal that carries answers.
 /// Another digest than the set's is the decision's own refusal, as before.
 #[tokio::test]
 async fn an_invalid_answer_leaves_the_set_open() {
@@ -1627,9 +1628,14 @@ async fn an_invalid_answer_leaves_the_set_open() {
             field_invalid(request_field("answers"), "malformed"),
         ),
         (
-            "an answer of another shape",
-            approve(json!([{ "question_id": "q1" }])),
+            "an entry that names no question",
+            approve(json!([{ "answer": { "kind": "choice", "choice_id": "a" } }])),
             field_invalid(request_field("answers"), "malformed"),
+        ),
+        (
+            "an answer of another shape",
+            approve(json!([choice("q2", "x"), { "question_id": "q1" }])),
+            field_invalid(answer_field("q1"), "malformed"),
         ),
         (
             "empty answers",
@@ -1695,6 +1701,11 @@ async fn an_invalid_answer_leaves_the_set_open() {
             "no decision",
             json!({ "pending_id": pending_id, "presented_digest": digest }),
             field_invalid(request_field("decision"), "required"),
+        ),
+        (
+            "a decision that is no word",
+            json!({ "pending_id": pending_id, "decision": 7, "presented_digest": digest }),
+            field_invalid(request_field("decision"), "malformed"),
         ),
         (
             "escalate",
@@ -2001,6 +2012,11 @@ async fn the_host_is_told_the_field_of_its_request() {
             field_invalid(request_field("approver_id"), "required"),
         ),
         (
+            "a blank approver",
+            with("approver_id", json!("  ")),
+            field_invalid(request_field("approver_id"), "malformed"),
+        ),
+        (
             "a reason that is no string",
             with("reason", json!(7)),
             field_invalid(request_field("reason"), "malformed"),
@@ -2009,6 +2025,11 @@ async fn the_host_is_told_the_field_of_its_request() {
             "no decision",
             without("decision"),
             field_invalid(request_field("decision"), "required"),
+        ),
+        (
+            "a decision that is no word",
+            with("decision", json!(7)),
+            field_invalid(request_field("decision"), "malformed"),
         ),
         (
             "deny",

@@ -9946,6 +9946,7 @@ fn serialize_response(response: &JsonRpcResponse) -> String {
 /// Gateway RPC waits over a scripted ticket bridge; in-crate because they
 /// use pub(crate) view constructors (D67).
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(
     dead_code,
     reason = "shared fixtures moved with the turn-ticket RPC tests; not every test uses every helper"
@@ -20359,6 +20360,7 @@ comms = true
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod memory_operator_contract {
     //! The Console contract for retiring and purging shared memory. Only setup and

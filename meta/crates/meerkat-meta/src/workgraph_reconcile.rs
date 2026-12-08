@@ -1345,6 +1345,7 @@ pub fn run_storage_reconcile_attention(args: &[String]) -> i32 {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod tests {
     //! Rows of `meta_gateway storage-reconcile-attention`, over a real WorkGraph
     //! store file in a temporary state directory, with the ledger's continuity

@@ -2827,7 +2827,9 @@
           "image_terminal_profile_preserves_model_and_requires_all_classifications",
           "image_terminal_tlc_controls",
           "recovery_cancellation_profile_preserves_model_and_requires_scenario_successors",
-          "recovery_cancellation_tlc_controls"
+          "recovery_cancellation_tlc_controls",
+          "image_admission_profile_preserves_model_and_requires_all_admissions",
+          "image_admission_tlc_controls"
         ],
         "features": [
           "machine-authority"
@@ -2837,7 +2839,8 @@
           "crates/xtask/src/machines/image_terminal.rs",
           "crates/xtask/src/machines/run_start_release.rs",
           "crates/xtask/src/machines/routing_handoff.rs",
-          "crates/xtask/src/machines/recovery_cancellation.rs"
+          "crates/xtask/src/machines/recovery_cancellation.rs",
+          "crates/xtask/src/machines/image_admission.rs"
         ]
       }
     ],
@@ -2866,7 +2869,9 @@
           "image_terminal_profile_preserves_model_and_requires_all_classifications",
           "image_terminal_tlc_controls",
           "recovery_cancellation_profile_preserves_model_and_requires_scenario_successors",
-          "recovery_cancellation_tlc_controls"
+          "recovery_cancellation_tlc_controls",
+          "image_admission_profile_preserves_model_and_requires_all_admissions",
+          "image_admission_tlc_controls"
         ],
         "features": [
           "machine-authority"
@@ -2876,7 +2881,8 @@
           "crates/xtask/src/machines/image_terminal.rs",
           "crates/xtask/src/machines/run_start_release.rs",
           "crates/xtask/src/machines/routing_handoff.rs",
-          "crates/xtask/src/machines/recovery_cancellation.rs"
+          "crates/xtask/src/machines/recovery_cancellation.rs",
+          "crates/xtask/src/machines/image_admission.rs"
         ]
       }
     ],
@@ -2892,7 +2898,9 @@
           "image_terminal_profile_preserves_model_and_requires_all_classifications",
           "image_terminal_tlc_controls",
           "recovery_cancellation_profile_preserves_model_and_requires_scenario_successors",
-          "recovery_cancellation_tlc_controls"
+          "recovery_cancellation_tlc_controls",
+          "image_admission_profile_preserves_model_and_requires_all_admissions",
+          "image_admission_tlc_controls"
         ],
         "features": [
           "machine-authority"
@@ -2902,7 +2910,8 @@
           "crates/xtask/src/machines/image_terminal.rs",
           "crates/xtask/src/machines/run_start_release.rs",
           "crates/xtask/src/machines/routing_handoff.rs",
-          "crates/xtask/src/machines/recovery_cancellation.rs"
+          "crates/xtask/src/machines/recovery_cancellation.rs",
+          "crates/xtask/src/machines/image_admission.rs"
         ]
       }
     ],
@@ -2930,7 +2939,9 @@
           "image_terminal_profile_preserves_model_and_requires_all_classifications",
           "image_terminal_tlc_controls",
           "recovery_cancellation_profile_preserves_model_and_requires_scenario_successors",
-          "recovery_cancellation_tlc_controls"
+          "recovery_cancellation_tlc_controls",
+          "image_admission_profile_preserves_model_and_requires_all_admissions",
+          "image_admission_tlc_controls"
         ],
         "sources": [
           "crates/xtask/src/machines/live_context_deferral.rs",
@@ -2938,7 +2949,8 @@
           "crates/xtask/src/machines/run_start_release.rs",
           "crates/xtask/src/machines/routing_handoff.rs",
           "crates/xtask/src/machines/recovery_cancellation.rs",
-          "crates/xtask/src/machines_tests.rs"
+          "crates/xtask/src/machines_tests.rs",
+          "crates/xtask/src/machines/image_admission.rs"
         ],
         "features": [
           "machine-authority"

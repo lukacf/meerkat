@@ -280,6 +280,24 @@ them.
   and serialized set/map entry order for oracle values containing options;
   the value encoding is unchanged. The feature remains off by default.
 
+- Destroying a session whose runtime registration holds no runtime binding
+  no longer announces a destroyed runtime. `MeerkatMachine` answered
+  `Destroy` with a `RuntimeDestroyed` effect whether or not the registration
+  held a binding, so a registration with no runtime id, or with a runtime id
+  and no fence (what a reset leaves), produced a notice that named an empty
+  runtime id or fence 0. A mob that composes the session received it as
+  `ObserveRuntimeDestroyed` and did not act on it: it matched no live
+  member, or it failed the member's fence check and the refusal was logged
+  as an error. Such a registration is now destroyed without a notice, as it
+  is already retired without one. A registration that holds both its
+  runtime id and its fence announces its destroy as before. A registration
+  that has not initialized was destroyed only with a runtime id; it now
+  needs the fence as well, a difference no transition of the machine can
+  reach, because none leaves an uninitialized registration with a runtime
+  id and no fence. `meerkat-machine-kernels` with the opt-in `test-oracle`
+  feature refused a destroy in these states with an evaluation error and
+  now gives the generated authority's answer.
+
 - Mob work-submission refusal guards no longer overlap when a request names
   a stale session and the member is retiring or lacks a delivery route.
   Callers keep the existing answers: `MemberNotFound` for retirement and
@@ -336,24 +354,6 @@ them.
   paid for a decode of every undecided offer of the realm. A party whose own
   order cannot be decoded is still told so, and so is a read that names no
   party. Nothing stored changes.
-
-- Destroying a session whose runtime registration holds no runtime binding
-  no longer announces a destroyed runtime. `MeerkatMachine` answered
-  `Destroy` with a `RuntimeDestroyed` effect whether or not the registration
-  held a binding, so a registration with no runtime id, or with a runtime id
-  and no fence (what a reset leaves), produced a notice that named an empty
-  runtime id or fence 0. A mob that composes the session received it as
-  `ObserveRuntimeDestroyed` and did not act on it: it matched no live
-  member, or it failed the member's fence check and the refusal was logged
-  as an error. Such a registration is now destroyed without a notice, as it
-  is already retired without one. A registration that holds both its
-  runtime id and its fence announces its destroy as before. A registration
-  that has not initialized was destroyed only with a runtime id; it now
-  needs the fence as well, a difference no transition of the machine can
-  reach, because none leaves an uninitialized registration with a runtime
-  id and no fence. `meerkat-machine-kernels` with the opt-in `test-oracle`
-  feature refused a destroy in these states with an evaluation error and
-  now gives the generated authority's answer.
 
 ### Security
 

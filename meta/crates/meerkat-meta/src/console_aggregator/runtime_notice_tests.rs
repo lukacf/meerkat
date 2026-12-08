@@ -233,13 +233,21 @@ async fn notice_scan_uses_latest_exact_history_snapshot_and_ignores_foreign_hist
 }
 
 // The rows still live in the real in-memory store. This wrapper injects only a
-// read boundary race or a page failure, not a simulated scan result.
+// read boundary race, a page failure or a log that another connection commits
+// to, not a simulated scan result.
 struct ObservedStore {
     inner: InMemoryConsoleLogStore,
     append_after_cursor: std::sync::Mutex<Vec<NewConsoleFrame>>,
     query_count: AtomicUsize,
     fail_query: AtomicUsize,
     query_afters: std::sync::Mutex<Vec<Option<u64>>>,
+    // How many more reads of the history prefix revision find a commit of
+    // another connection since the read before, and how long each takes.
+    outside_commits: std::sync::Mutex<(usize, Duration)>,
+    outside_commits_seen: AtomicUsize,
+    // When each pass read its session's history watermark: once a pass, at
+    // its start.
+    pass_starts: std::sync::Mutex<Vec<tokio::time::Instant>>,
 }
 
 impl ObservedStore {
@@ -250,7 +258,28 @@ impl ObservedStore {
             query_count: AtomicUsize::new(0),
             fail_query: AtomicUsize::new(fail_query.unwrap_or(0)),
             query_afters: std::sync::Mutex::new(Vec::new()),
+            outside_commits: std::sync::Mutex::new((0, Duration::ZERO)),
+            outside_commits_seen: AtomicUsize::new(0),
+            pass_starts: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// Let each of the next `reads` reads of the history prefix revision
+    /// find a commit of another connection since the read before it, and
+    /// take `each_takes`. After them the log stands at the last commit.
+    fn commit_from_outside_before_reads(&self, reads: usize, each_takes: Duration) {
+        *self
+            .outside_commits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = (reads, each_takes);
+    }
+
+    /// When each pass so far started, oldest first.
+    fn pass_starts(&self) -> Vec<tokio::time::Instant> {
+        self.pass_starts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -306,7 +335,28 @@ impl ConsoleLogStore for ObservedStore {
     }
 
     async fn history_prefix_revision(&self) -> ConsoleLogResult<Option<String>> {
-        self.inner.history_prefix_revision().await
+        let commit_takes = {
+            let mut left = self
+                .outside_commits
+                .lock()
+                .map_err(|_| std::io::Error::other("outside commit lock poisoned"))?;
+            if left.0 == 0 {
+                None
+            } else {
+                left.0 -= 1;
+                Some(left.1)
+            }
+        };
+        if let Some(takes) = commit_takes {
+            tokio::time::sleep(takes).await;
+            self.outside_commits_seen.fetch_add(1, Ordering::SeqCst);
+        }
+        // A log no other connection committed to answers its own revision;
+        // after such commits it stands at the last of them.
+        match self.outside_commits_seen.load(Ordering::SeqCst) {
+            0 => self.inner.history_prefix_revision().await,
+            seen => Ok(Some(format!("outside-commit-{seen}"))),
+        }
     }
 
     async fn record_source_watermark(
@@ -325,6 +375,12 @@ impl ConsoleLogStore for ObservedStore {
         runtime: &str,
         kind: ConsoleFrameSourceKind,
     ) -> ConsoleLogResult<Option<String>> {
+        if matches!(kind, ConsoleFrameSourceKind::SessionHistory) {
+            self.pass_starts
+                .lock()
+                .map_err(|_| std::io::Error::other("pass start log lock poisoned"))?
+                .push(tokio::time::Instant::now());
+        }
         self.inner.source_watermark(runtime, kind).await
     }
 }
@@ -2791,7 +2847,9 @@ impl AttemptReadFixture {
     }
 
     /// One discovery sweep of the registration, as its loop makes at each
-    /// interval.
+    /// interval, and the end of the passes it asked for (a row reads what
+    /// the sweep keeps, so a pass that does not end in time is not its
+    /// failure).
     async fn sweep(&self) -> ConsoleLogResult<()> {
         backfill_session_history(
             self.aggregator.inner.clone(),
@@ -2799,7 +2857,13 @@ impl AttemptReadFixture {
             false,
             AssistantHistoryRefreshReason::PositiveOnly,
         )
-        .await
+        .await?;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(10),
+            self.aggregator.history_backfill_converged(),
+        )
+        .await;
+        Ok(())
     }
 
     /// Retire the member [`SEATED`] and wait until the roster lists it no
@@ -3281,6 +3345,133 @@ async fn a_sessions_next_event_pass_waits_four_times_the_last_ones_duration() ->
         waited >= HELD * 4,
         "the pass after read {waited:?} after the first was let go, sooner than four times the \
          {HELD:?} the first took at least"
+    );
+    fixture.runtime.mob_handle().stop().await?;
+    Ok(())
+}
+
+/// A connection other than the console's own that commits to the console
+/// log changes the log's revision under a pass, and the pass fails as one
+/// to be run again. Its session's slot runs it again, each time after a
+/// longer wait (the floor or a quarter of a second, doubled for each such
+/// pass in a row), so the commits cost the session a pass per wait and not
+/// a pass per commit; once they stop, one more pass reads the session and
+/// the slot is free. What the passes kept of the session's attempts is not
+/// touched by the changed revision: no attempt is asked about again.
+#[tokio::test]
+async fn a_pass_the_console_log_changed_under_is_run_again_by_its_slot_after_a_growing_wait()
+-> ConsoleLogResult<()> {
+    const ATTEMPTS: usize = 3;
+    // Two reads of the revision a pass, each finding a commit: six commits
+    // fail three passes.
+    const COMMITS: usize = 6;
+    const READ_TAKES: Duration = Duration::from_millis(40);
+    // The least a pass that has to be run again waits.
+    const FIRST_WAIT: Duration = Duration::from_millis(250);
+    let fixture = AttemptReadFixture::new().await?;
+    let session = fixture.session.to_string();
+    super::session_pass_floors::keep_for(&session);
+    crate::mob_handle_runtime::notice_attempt_reads::answer_finalized(&session);
+    fixture.append_attempts(0, ATTEMPTS as u128).await?;
+    fixture.pass().await?;
+    assert_eq!(fixture.asked(), ATTEMPTS);
+    let started_before = fixture.store.pass_starts().len();
+
+    fixture
+        .store
+        .commit_from_outside_before_reads(COMMITS, READ_TAKES);
+    script_backfill_pages(&fixture.service, [Some(event_pass_page(&fixture.session)?)]);
+    let inner = fixture.aggregator.inner.clone();
+    let ended = targeted_pass_ended(tokio::spawn(run_targeted_session_history_backfill(
+        inner.clone(),
+        fixture.target.clone(),
+        true,
+    )))
+    .await;
+
+    let starts = fixture.store.pass_starts().split_off(started_before);
+    assert_eq!(
+        starts.len(),
+        COMMITS / 2 + 1,
+        "three passes the log changed under, and the one after the commits stopped"
+    );
+    let waits: Vec<Duration> = starts
+        .windows(2)
+        .map(|pair| pair[1].duration_since(pair[0]))
+        .collect();
+    assert!(
+        waits[0] >= READ_TAKES * 2 * 4 && waits[0] >= FIRST_WAIT,
+        "the first pass took two reads and was run again {:?} after its start",
+        waits[0]
+    );
+    assert!(
+        waits[1] >= FIRST_WAIT * 2 && waits[2] >= FIRST_WAIT * 4,
+        "each further pass run again waits twice as long: {waits:?}"
+    );
+    ended?;
+    assert_eq!(
+        fixture.asked(),
+        ATTEMPTS,
+        "no attempt is asked about again after the log's revision changed"
+    );
+    assert_eq!(fixture.kept(), Some(ATTEMPTS));
+    assert!(
+        inner.targeted_session_backfills.lock().await.is_empty(),
+        "the session's slot is free once a pass read it"
+    );
+    fixture.runtime.mob_handle().stop().await?;
+    Ok(())
+}
+
+/// The discovery sweep asks each session's slot for its pass: while a pass
+/// of the session is in flight, the sweep reads the session with no pass of
+/// its own beside it.
+#[tokio::test]
+async fn a_sweep_reads_no_session_beside_the_pass_its_slot_holds() -> ConsoleLogResult<()> {
+    let fixture = AttemptReadFixture::seated().await?;
+    let held = super::tests::HistoryReadGate::new();
+    fixture
+        .service
+        .script_history([super::tests::ScriptedHistoryRead {
+            page: Some(event_pass_page(&fixture.session)?),
+            gate: Some(held.clone()),
+        }]);
+    let inner = fixture.aggregator.inner.clone();
+    let started_before = fixture.store.pass_starts().len();
+
+    let running = tokio::spawn(run_targeted_session_history_backfill(
+        inner.clone(),
+        fixture.target.clone(),
+        true,
+    ));
+    held.wait_until_entered().await;
+    let sweep = tokio::spawn(backfill_session_history(
+        inner,
+        RUNTIME.to_string(),
+        false,
+        AssistantHistoryRefreshReason::PositiveOnly,
+    ));
+    // A sweep that asks the slot is answered at once, and what it asked is
+    // decided a moment after. One that read the session itself would wait
+    // behind the pass in flight: it is given the time to show which it is.
+    let answered = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !sweep.is_finished() && tokio::time::Instant::now() < answered {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    held.release();
+    targeted_pass_ended(running).await?;
+    targeted_pass_ended(sweep).await?;
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        fixture.aggregator.history_backfill_converged(),
+    )
+    .await
+    .map_err(|_| std::io::Error::other("the passes asked for did not all end"))?;
+    assert_eq!(
+        fixture.store.pass_starts().len() - started_before,
+        1,
+        "the sweep started no pass of the session beside the one in flight"
     );
     fixture.runtime.mob_handle().stop().await?;
     Ok(())

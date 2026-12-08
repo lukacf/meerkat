@@ -433,6 +433,26 @@ targets, the console backends and fixtures, the flow editor and the cache
 warm-up; `meta/scripts/test_ci_workflow.py` names them), so one variable moves
 the long jobs of both workflows.
 
+Two more repository variables name runners. Each holds one JSON string, each
+is the repository owner's decision, and unset each leaves its jobs on
+`ubuntu-24.04`:
+
+- `MEERKAT_CI_META_UNIT_RUNNER` names the runner of a unit row that builds
+  meerkat-meta (in the `unit`, `main-unit` and `main-unit-rest` jobs), on a
+  pull request, and on a push or a dispatch while `MEERKAT_CI_PUSH_RUNNER` is
+  unset. A pull request reads it, so its label must be a GitHub-hosted x64
+  Linux one, such as a larger runner of the account; nothing checks the
+  value.
+- `MEERKAT_CI_RUNNER` names the runner of seven jobs of `release.yml`
+  (`require_ci_green`, `release_validate_buildbuddy`, `release_validate_gate`,
+  `build_binaries_buildbuddy`, `build_binaries_buildbuddy_macos_x86`,
+  `build_web_sdk_package` and `build_binaries_gate`), of the census job of
+  `published-crates-standalone.yml` and of the build job of
+  `release-binaries-check.yml`. The release's registry preflight fails,
+  before any crate publishes, when it names a label that is not a
+  GitHub-hosted Ubuntu label (see
+  [CD and distribution](/guides/cd-and-distribution)).
+
 A release changes the version of every workspace crate, so no object in the
 compile cache (sccache, a GCS bucket both workflows share) serves the release
 tree until something has compiled it. A dispatch of either workflow on a
@@ -473,10 +493,10 @@ push on `main` plans every change since the last green, attested main commit
 the run at the commit a tag names covers what landed without a run before
 it.
 
-A pull request runs what fits the owner's cap of 20 minutes from
+A candidate's pull request runs what fits the owner's cap of 20 minutes from
 the start of the pre-push hook to a green `CI gate`, and the gate also
 enforces 1080 s of lane execution and a 1200 s push-to-terminal ceiling on
-it, runner queue excluded; the push runs every lane.
+it, runner queue excluded; its push runs every lane.
 Compiled
 objects are cached by sccache (a release pinned by sha256, content-addressed
 and shared by every lane; push and schedule runs, and a dispatch on a
@@ -498,7 +518,7 @@ the exact-tree attestation; nightly and the release tag carry the rest):
 | `changes`: classify the diff with `scripts/ci-cargo-lanes.mjs --event <event>`; a `Cargo.lock`-only global change is scoped to the members that resolve a changed lock entry; a push to `main` diffs against the last main commit whose run completed green with an attestation (`scripts/ci-push-base.mjs`, run by the payload base's own copy of `scripts/ci-push-plan-base.mjs` from HEAD's first parent only when that parent is the payload base, its answer accepted only as an ancestor of HEAD), or plans the whole workspace without one or for a push of several commits | yes | yes | - | - |
 | `fmt-governance`: fmt, docs, semver self-test, version parity, lock consistency, generated BUILD freshness (`node scripts/generate-bazel-rust-builds.mjs --check`), release config, ripgrep tombstone scans (legacy surface, session-control routes, deprecated backend) | yes | yes | - | - |
 | `ci-lanes-selftest` and `path-classifier-selftest`: the lane and path classifier self-tests (`make ci-lanes-selftest`, `make path-classifier-selftest`), each in a job of its own beside `fmt-governance` | yes | yes | - | - |
-| `ratchets`: schema/SDK/RPC/REST freshness when contract paths changed; machine and protocol drift when machine authority changed; machine poster coverage and freshness when machine authority or a poster input (`scripts/machine-posters-changed`) changed; the runtime authority bypass audit (`runtime-authority-bypass`, which reads every production Rust source of the workspace) when Rust, machine authority or a dogma document changed | yes | yes | - | - |
+| `ratchets`: schema/SDK/RPC/REST freshness when contract paths changed; machine and protocol drift when machine authority changed; machine poster coverage and freshness when machine authority or a poster input (`scripts/machine-posters-changed`) changed; the runtime authority bypass audit (`runtime-authority-bypass`, which reads every production Rust source of the workspace) when Rust, machine authority or a dogma document changed, and on the same changes the wrapper forwarding gate (`wrapper-forwarding-gate`: every production wrapper of a trait declared in `ci/trait-wrapper-forwarding.toml` forwards each method of the trait or lists it there with a reason) | yes | yes | - | - |
 | `governance-gates`: the typed governance gates (`rmat-audit`, whose three audits run concurrently, and `seam-inventory`), and beside it `governance-docs-gate` (`machine-authority-docs-gate`), when machine authority or a dogma document changed | yes | yes | - | - |
 | `tlc-audits`: the fifty-three hand-written TLC audit shards (`audits-a` through `audits-o`, `audits-q` through `audits-z`, `audits-aa` through `audits-aq`, `audits-as` through `audits-av`, `audits-ax` through `audits-az`, and `audits-ba` through `audits-bd`) on a machine-authority change | yes | yes | bounded TLC sweep (`make machine-verify`) | Bazel graph |
 | `clippy` per shard of every changed package: `--no-deps --all-features -D warnings` over every target; a pull request lints the meerkat-mob chain's lib and bin targets only, and one that invalidates meerkat-mob's build (workspace mode, or a change to meerkat-mob or a crate its library compiles) leaves the Clippy of rkat, meerkat-integration-tests and meerkat-rpc to the push | yes | yes | whole workspace (`make lint`) | Bazel clippy lanes |
@@ -519,6 +539,45 @@ the exact-tree attestation; nightly and the release tag carry the rest):
 | the shell tool's ignored real-shell rows (`scripts/ci-nightly-nushell-rows.sh`): the ignored rows of `meerkat-tools` under the script's filter: its library's behind `integration-real-tests` (most run the default shell, Nushell; a few of the shell tool's set `sh`, and the job tools' rows launch `sh` over durable job stores) and those of its integration target `integration_shell_jobs`, which launch `sh` the same way; run against the one Nushell release `ci/nushell-pin.json` pins (`scripts/fetch-pinned-nushell.py` fetches it, verifies the archive's sha256 before it unpacks the binary, and installs no Nushell) with `MEERKAT_REQUIRE_NUSHELL=1`, under which a row that needs Nushell and finds no `nu` fails; without the variable such a row of the shell tool's own tests passes without running Nushell (it prints that it skips, or runs on the shell the tool falls back to), and the composite tests' Nushell launches fail without `nu` either way. Read by no gate, so a pull request that changes the shell tool gets no result of these rows before it merges; a red night is one line in the "Nightly failures" issue. Not run: any Nushell version but the pinned one, and the composite tests' zsh launch behind that feature (the job installs no zsh) | - | - | yes | - |
 | dense Mob topology, feature matrices, minimal builds, audit, `e2e-system`, release packaging | - | - | yes | BuildBuddy `full-fresh` graph |
 | `gate` (`CI gate`): fail-closed aggregate; on pull requests a 1080-second lane execution budget and a 1200-second push-to-terminal runaway ceiling, both excluding runner queue, which is reported as a warning; it prints what the pull request left to the push and refuses a push plan that left anything; schema-4 attestation on `main` | yes | yes (no budget) | - | consumed by `require_ci_green` |
+
+Unit rows in parts. meerkat-meta's library test binary compiles in three
+parts (`UNIT_SPLIT_PACKAGES` in `scripts/ci-cargo-lanes.mjs`), because the
+whole binary no longer fits a hosted runner's memory with margin: each of its
+unit rows, its feature suites' included, runs as `<row> part k of 3` with
+`--features unit-split,unit-part-k`. A test module gated to a part compiles
+only there and an ungated one in every part, under a line budget
+(`ungated_lines_budget` in `ci/meerkat-meta-unit-parts.json`).
+`scripts/unit-test-parts.py` keeps the gates, that list and the test module
+files the manifest's `[package] exclude` leaves out of the crate's package:
+`apply` writes them, and `check`, which `make ci-lanes-selftest` runs, fails
+when the tree does not match them (`meta/CONTRIBUTING.md`, "Unit-test
+modules and parts").
+
+Archived unit lanes. On a push or a dispatch meerkat-mob's unit lanes, its
+feature suites' included, are no `main-unit` rows (`ARCHIVED_UNIT_LANES`):
+`main-unit-archive-build` compiles each lane's library test binary once into
+a nextest archive, and `main-unit-archive-run` runs it in two jobs with
+`--partition hash:k/2`. That crate's compile alone fills most of a 4-vCPU
+lane, and partitions that each rebuilt it would all miss the cache at once.
+
+Mode rows. Two entries of `INTEGRATION_SUITES` are no nextest rows:
+`transition-exclusivity-feature-off` and
+`transition-exclusivity-debug-assertions-off` run
+`scripts/check-transition-exclusivity-mode <mode>`, which builds
+machine-dsl-tests' `transition_exclusivity` target with the
+`transition-exclusivity-checks` feature off, or on with debug assertions
+off, and runs it. A change to meerkat-machine-dsl-core, meerkat-machine-dsl,
+machine-dsl-tests, that script or `ci.yml` selects them.
+
+Clippy and the compile cache. The Clippy lanes' `RUSTC_WRAPPER` is
+`scripts/ci-clippy-sccache-wrapper`: it sends the crates Clippy does not
+lint to sccache as plain rustc, so they are cached like the crates of a
+`cargo check`, and the lane's own packages still go through clippy-driver.
+It lints the library test target of each crate in its
+`DEP_GRAPH_TEST_TARGETS` (meerkat-meta) with `-C incremental`, whatever the
+lane's `CARGO_INCREMENTAL` says: without its dependency graph rustc numbers
+every task of that compilation afresh, and Clippy over that target passes a
+32-bit limit about an hour in (`assertion failed: value <= 0xFFFF_FF00`).
 
 Reader rows. Some tests read files that belong to no crate: the rkat
 doc-example test walks `docs/`, the machine-authority docs alignment test
@@ -594,13 +653,15 @@ that holds rows succeeded. Other runs on the account (pull-request CI,
 nightly, dispatches) take runners from the same pool: keep them off while a
 release commit's main run is in progress.
 
-"Deferred" lanes run on the push of the merge to `main` (or a `release/**`
-branch), whose CI must be green before a release tag. A pull request's plan
-names them (`deferred_to_push`) and the gate prints them. They are deferred
-because each needs 9-30 minutes on a 4-vCPU runner, mostly to compile the
-meerkat-mob chain (meerkat-mob alone compiles for 5-11 minutes whenever it
-misses the cache), and the owner's cap is 20 minutes from the start of the
-pre-push hook to a green `CI gate` on every pull request.
+"Deferred" lanes run on the candidate's push to `main` (or to a `release/**`
+branch), whose run a release tag needs green, or failed or capped only in
+rows the release's product does not depend on. A candidate's pull request
+names them in its plan (`deferred_to_push`) and the gate prints them. They
+are deferred because each needs 9-30 minutes on a 4-vCPU runner, mostly to
+compile the meerkat-mob chain (meerkat-mob alone compiles for 5-11 minutes
+whenever it misses the cache), and the owner's cap is 20 minutes from the
+start of the pre-push hook to a green `CI gate` on every pull request that
+runs lanes.
 
 How the budget is measured: the gate reads every completed lane from the
 Actions jobs API and splits its time into runner queue (`created_at` to
@@ -825,8 +886,9 @@ pull-request jobs waited up to 11 minutes for a runner. Three kinds of run keep
 one group per commit (`main-main-<sha>`) and are never superseded:
 
 - a release commit, whose head commit message contains `chore: release v`,
-  because `require_ci_green` in the release workflow needs a successful
-  exact-main run on exactly the release commit;
+  because `require_ci_green` in the release workflow needs a run on exactly
+  the release commit that reached its gate: a successful one, or a failed or
+  capped one whose product evidence clears the release's product;
 - every re-run attempt (`run_attempt` above 1): when a superseded commit is
   needed after all (a tag on it, or bisecting a red main), `gh run rerun <id>`
   gives it an attempt that runs to the end and emits its attestation.
@@ -834,12 +896,17 @@ one group per commit (`main-main-<sha>`) and are never superseded:
   run cancelled;
 - `workflow_dispatch` runs.
 
+A push to a `release/**` integration branch keeps a group of its own too
+(`main-<branch>-<sha>`) and is never superseded: each merge there needs its
+own verdict.
+
 The `CI gate` job runs under `!cancelled()`, so a superseded run surfaces as
-cancelled rather than leaving a failed `CI gate` context on the head, and it
-never builds an exact-tree attestation, so no release gate accepts it; a run
-that concluded cancelled is judged as a failed one when it has that
-attestation, which a run in which a row reached its time cap has (see
-[CD and distribution](/guides/cd-and-distribution)). The
+cancelled rather than leaving a failed `CI gate` context on the head, and
+that attempt never builds an exact-tree attestation, so no release gate
+accepts it (a later attempt of the run whose gate ran is judged on its own
+attestation); a run that concluded cancelled is judged as a failed one when
+it has that attestation, which a run in which a row reached its time cap has
+(see [CD and distribution](/guides/cd-and-distribution)). The
 reusable BuildBuddy workflow (nightly and release) serializes its shared
 executor lifecycle with its own concurrency group; that group's
 `cancel-in-progress` is `false`.
@@ -896,6 +963,12 @@ demand (`.github/workflows/nightly.yml`) on GitHub-hosted runners:
 - the 300-member/150-peer dense Mob topology stress
   (`mob-dense-topology.yml`)
 - bounded TLC machine verification (`make machine-verify`)
+- the generated machines' transition-exclusivity companions under bounded
+  TLC, with the generator's real TLC controls
+  (`make machine-verify-exclusivity`): a lane apart from the canonical
+  sweep, in five machine groups, each a job with a time limit of its own, at
+  most two at once, and an aggregate job that requires every group (see
+  [Machine authority](/reference/machine-authority))
 - the Python + TypeScript SDK suites, unconditionally
 - clippy across all targets and all features for the whole workspace
 - feature-matrix lint and tests, minimal-feature and surface-modularity tests
@@ -966,8 +1039,10 @@ invocations in `docs/**/*.mdx`: after adding or changing one, refresh it with
 
 ## Release Validation
 
-The tag release workflow requires successful exact-`main` CI for the release
-commit and downloads that run's schema-4 attestation (legacy schema 1-3
+The tag release workflow requires exact-`main` CI for the release commit that
+`require_ci_green` accepts (a successful push run, or a failed or capped one
+whose product evidence clears Core) and downloads that run's schema-4
+attestation (legacy schema 1-3
 attestations are still accepted for older commits). While the repository
 variable `MEERKAT_GCP_BUILDBUDDY_ENABLED` is `true` it then runs the whole
 BuildBuddy/Bazel graph in `full-fresh` mode (`release_validate_buildbuddy_full`)

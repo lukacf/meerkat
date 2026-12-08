@@ -386,7 +386,7 @@ ANTHROPIC_API_KEY=... ./scripts/repo-cargo run --example simple
 
 ## Build Efficiency
 
-This is a large workspace (50 members). Careless builds waste minutes. Follow these rules:
+This is a large workspace (~60 members: Core's and the two products'). Careless builds waste minutes. Follow these rules:
 
 **Use package-scoped commands during development.** Do NOT default to `--workspace` for every build or check. Scope to the crate you're changing and its immediate dependents:
 
@@ -506,6 +506,9 @@ meerkat-rpc       → JSON-RPC stdio server (stateful SessionRuntime, IDE/deskto
 meerkat-rest      → Optional REST API server
 meerkat-comms     → Inter-agent communication (Ed25519-signed messaging, transports, trust model)
 meerkat-capabilities → Typed capability vocabulary and feature-owned declaration collection
+meerkat-authorization-contracts → Portable host-trusted authorization contracts
+meerkat-authorization → Process-local generated grant authority
+meerkat-sandbox   → OS enforcement of process confinement requirements
 meerkat-contracts → Wire types, error codes, generated schemas, supervisor bridge protocol
                      (canonical over all surfaces; BridgeCommand/BridgeReply for mob↔runtime boundary)
 meerkat-atif      → ATIF-v1.7 trajectory model and canonical committed-event exporter
@@ -843,7 +846,10 @@ and that CI must be green before a release tag (`require_ci_green`):
   (`scripts/machine-posters-changed`, a separate classifier so poster-only
   changes never start the machine lanes) changed; `make
   runtime-authority-bypass` on every Rust change and every governance change
-  (the audit reads every production Rust source of the workspace).
+  (the audit reads every production Rust source of the workspace), and on the
+  same changes `make wrapper-forwarding-gate` (every production wrapper of a
+  trait declared in `ci/trait-wrapper-forwarding.toml` forwards each method
+  of the trait or lists it there with a reason).
 - `governance-gates`: the typed governance gates (`make rmat-audit
   seam-inventory`; `rmat-audit` runs its three audits concurrently once
   xtask is built) in a job of their own, and
@@ -903,7 +909,8 @@ and that CI must be green before a release tag (`require_ci_green`):
   module of another part or when the budget is exceeded
   (`meta/CONTRIBUTING.md`, "Unit-test modules and parts").
 - Feature-gated unit suites (`FEATURE_UNIT_SUITES` in
-  `scripts/ci-cargo-lanes.mjs`): the unit lanes build default features only,
+  `scripts/ci-cargo-lanes.mjs`): the unit lanes build each package's default
+  features and its own test features (see Build Efficiency) only,
   so each suite adds a `nextest -p <package> --features <list>` row to
   `main-unit` on every Rust-relevant main push, and to a pull request's
   `unit` lane when that package changed outside the meerkat-mob chain
@@ -1218,8 +1225,11 @@ row that needs Nushell and finds no `nu` fails; no gate reads its result),
 (`buildbuddy.yml` in `full-fresh` mode: the whole Bazel graph), plus the
 existing `lint` (clippy `--all-targets`), `lint-feature-matrix`,
 `test-feature-matrix`, `test-minimal`, `test-surface-modularity`,
-`e2e-system`, `test-sdk-web`, `wasm-contract`, `check-rust-release-packaging`,
-and cargo-deny sweep.
+`stack-budget-release`, `e2e-system`, `test-sdk-web`, `wasm-contract`,
+`check-rust-release-packaging`, the cargo-deny sweep, the Meta docs mirror
+lag check (`meta-docs-lag`), and two jobs no gate reads: `example-standalone`
+(the standalone example workspaces 034 and 035) and `meta-example-006` (Meta
+example pack 006's keyless script).
 
 **Published crates standalone** (`.github/workflows/published-crates-standalone.yml`,
 daily after nightly's chains and on dispatch) runs
@@ -1370,12 +1380,14 @@ Installed via `make install-hooks`. Two stages:
 - `repo-cargo fmt --all`
 - `node scripts/precommit-build-hook.mjs` (runs `scripts/generate-bazel-rust-builds.mjs` to regenerate Bazel rust build metadata when the staged changes, deletions included, touch Cargo metadata, a Rust source under `crates/` or `tests/`, or a generator input; about 5 s. It refuses the commit while a Rust file under `crates/` or `tests/` is not in the index, since the generator would read it from disk)
 - `scripts/sync-meerkat-dogma-skill-docs.sh` (syncs dogma docs into the skill)
+- `scripts/gpt-live-scrub-provider-stream check` (on a staged `tests/integration/fixtures/gpt_live_replay/*.jsonl`: a recorded gpt-live provider stream must be scrubbed of credentials, SDP, host details and voice audio)
 
 **On push** (`pre-push`), sized to finish in a few minutes warm (the CI it
 duplicated is the authority; heavy lanes are CI's, below):
 - Secret detection (gitleaks)
 - Trailing whitespace, end-of-file, YAML/TOML validation, merge conflict check, large file check
 - `repo-cargo fmt --all -- --check`
+- `scripts/sync-meerkat-dogma-skill-docs.sh --check` (verify-only, on every push: a skill copy of the dogma docs that differs from the canonical ones fails the push)
 - `scripts/pre-push-audit-generated-headers.sh`
 - `scripts/pre-push-bridge-no-responsestatus.sh` (thin wrapper over `xtask bridge-classifier`)
 - `scripts/pre-push-bazel-locks.sh` (generated BUILD freshness, offline MODULE.bazel.lock recorded-input check, the release test-code gate `scripts/check-bazel-release-features.py` (every Bazel release build passes `--define=meerkat_release_build=1`, under which no target the shipped binaries link enables a feature from `scripts/non-shipping-features.json`, and no crate_universe repository of an external crate listed there under `external_crate_features` enables one of its listed features: tokio's `test-util`, which `tools/third-party/patches/rules_rust-release-stripped-crate-features.patch` moves behind the release select), `bb mod deps --lockfile_mode=error` when the pinned CLI is present; `--require-bb` makes that last gate mandatory and the release preflight passes it)

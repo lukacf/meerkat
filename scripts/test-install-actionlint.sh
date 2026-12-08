@@ -929,6 +929,17 @@ jobs:
       - uses: !!str ./.github/actions/used-more
       - uses: >-
           ./.github/actions/used-more
+  listed:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        script:
+          - |
+            - uses: ./not-a-step-in-a-list
+          - >-
+            uses: ./nor-this-one
+    steps:
+      - run: echo x
 EOF
 run_lint lint-unread-uses unread-uses "$STANDINS/pinned"
 check "lint-unread-uses: a \`uses\` in a form the checks do not read is exit 1" exit_is 1

@@ -12,7 +12,7 @@
 //! (obligation 5), and a scope that loads as a typed conflict must be listed
 //! as one, per scope, never by failing its page (obligation 4).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -2214,11 +2214,44 @@ async fn an_acquire_dropped_part_way(
 ) -> Result<Writer, ConformanceFailure> {
     let mut points = vec![AcquireDrop::FirstWait];
     points.extend(chapter.factory.further_acquire_drops());
+    let mut acquires = DroppedAcquires::default();
     let mut writer = writer;
     for (index, point) in points.into_iter().enumerate() {
-        writer = an_acquire_dropped_at(chapter, writer, index + 1, point).await?;
+        writer = an_acquire_dropped_at(chapter, writer, index + 1, point, &mut acquires).await?;
     }
     Ok(writer)
+}
+
+/// What the passes of [`an_acquire_dropped_part_way`] dropped, and what the
+/// store named that no call of the row was returned. A store grants only
+/// what an acquire asked for, and a dropped acquire is granted once at most:
+/// the tokens the store names that no call was returned are never more than
+/// the acquires the row dropped. One more is a token nobody asked for.
+#[derive(Default)]
+struct DroppedAcquires {
+    /// Acquires the row dropped in flight.
+    dropped: usize,
+    /// Tokens the store named in an answer, which no call was returned.
+    unreturned: BTreeSet<FenceToken>,
+}
+
+impl DroppedAcquires {
+    /// The store named `token`, which no call of the row was returned:
+    /// whether a dropped acquire accounts for it.
+    fn account_for(&mut self, token: FenceToken) -> bool {
+        self.unreturned.insert(token);
+        self.unreturned.len() <= self.dropped
+    }
+
+    /// Why no dropped acquire accounts for the token named last.
+    fn unaccounted(&self) -> String {
+        format!(
+            "the store has named {} token(s) that no call was returned ({:?}) and the row has dropped {} acquire(s): a store grants only what an acquire asked for",
+            self.unreturned.len(),
+            self.unreturned,
+            self.dropped
+        )
+    }
 }
 
 /// One pass of [`an_acquire_dropped_part_way`]: the holder's acquire is
@@ -2260,47 +2293,66 @@ async fn an_acquire_dropped_part_way(
 /// The dropped acquire is exclusive, not a takeover: a store may complete a
 /// request its caller dropped, and a takeover completed after this row's own
 /// would supersede it. A store may complete a dropped exclusive acquire too,
-/// once no lease is live: in a pass after the first, the leases the pass
-/// lets lapse may let through an acquire that an earlier pass dropped. The
-/// pass's own acquire then answers `Held` by that grant before its drop
-/// point; the holder takes the fence over and the pass checks nothing more.
-/// In the first pass no acquire was dropped before, and that answer fails.
+/// once no lease is live: the leases a pass lets lapse may let through an
+/// acquire that an earlier pass dropped. The pass's own acquire then answers
+/// `Held` by that grant before its drop point; the holder takes the fence
+/// over, every lease lapses again, and the pass starts again at the same
+/// point. A store grants only what an acquire asked for, so it names no more
+/// tokens that no call was returned than the row has dropped acquires
+/// ([`DroppedAcquires`]): one more, there or in any later answer of the
+/// pass, is a token nobody asked for, and fails. In the first pass no
+/// acquire was dropped before.
 async fn an_acquire_dropped_at(
     chapter: &mut Chapter<'_>,
     writer: Writer,
     pass: usize,
     point: AcquireDrop,
+    acquires: &mut DroppedAcquires,
 ) -> Result<Writer, ConformanceFailure> {
     const STEP: &str = "an_acquire_dropped_part_way";
     let steps = chapter.steps;
     let factory = chapter.factory;
     let note = |line: String| factory.row_note(STEP, &format!("pass {pass}: {line}"));
-    let Writer { store, token: held } = writer;
-    chapter.factory.lapse_fence_leases().await?;
-
-    let mut pending = store.acquire_fence(AcquireMode::Exclusive);
-    let early = poll_until(&mut pending, point).await;
-    // A call still in flight is dropped here, part way.
-    drop(pending);
-    if let Some(answered) = early {
-        return match answered {
+    let Writer {
+        store,
+        token: mut held,
+    } = writer;
+    // The pass's acquire, dropped at its point. Where a grant of an earlier
+    // dropped acquire holds the fence first, the holder takes the fence
+    // over and the pass starts again, at the same point.
+    loop {
+        chapter.factory.lapse_fence_leases().await?;
+        let mut pending = store.acquire_fence(AcquireMode::Exclusive);
+        let early = poll_until(&mut pending, point).await;
+        // A call still in flight is dropped here, part way.
+        drop(pending);
+        match early {
+            None => break,
             // The acquire answered before its drop point: an ordinary grant.
-            Ok(grant) if grant.token > held && grant.superseded_lease.is_zero() => {
+            Some(Ok(grant)) if grant.token > held && grant.superseded_lease.is_zero() => {
                 note(format!(
                     "the acquire answered before its drop {point}, with token {}",
                     grant.token
                 ));
-                Ok(Writer {
+                return Ok(Writer {
                     store,
                     token: grant.token,
-                })
+                });
             }
             // The leases this pass let lapse let through an acquire that an
             // earlier pass dropped: its grant holds the fence, and nobody
             // holds its answer. The holder takes the fence over.
-            Err(HostStoreError::Held { holder, remaining })
-                if pass > 1 && holder > held && !remaining.is_zero() =>
+            Some(Err(HostStoreError::Held { holder, remaining }))
+                if holder > held && !remaining.is_zero() =>
             {
+                steps.ensure(
+                    STEP,
+                    acquires.account_for(holder),
+                    format!(
+                        "an exclusive acquire after every lease lapsed must answer a token above {held} and supersede no lease, got Held by token {holder}, which no dropped acquire accounts for: {}",
+                        acquires.unaccounted()
+                    ),
+                )?;
                 let holder_renewed = store.renew_fence(holder).await;
                 steps.ensure(
                     STEP,
@@ -2333,19 +2385,23 @@ async fn an_acquire_dropped_at(
                     "the acquire answered before its drop {point}, held by token {holder}: an acquire dropped in an earlier pass was granted; a takeover answered token {}",
                     grant.token
                 ));
-                Ok(Writer {
-                    store,
-                    token: grant.token,
-                })
+                note(format!(
+                    "a renew of the superseded token {held} answered FencedOut naming the takeover's token {}",
+                    grant.token
+                ));
+                held = grant.token;
             }
-            answered => Err(steps.fail(
-                STEP,
-                format!(
-                    "an exclusive acquire after every lease lapsed must answer a token above {held} and supersede no lease, got {answered:?}"
-                ),
-            )),
-        };
+            Some(answered) => {
+                return Err(steps.fail(
+                    STEP,
+                    format!(
+                        "an exclusive acquire after every lease lapsed must answer a token above {held} and supersede no lease, got {answered:?}"
+                    ),
+                ));
+            }
+        }
     }
+    acquires.dropped += 1;
     note(format!("the acquire was dropped {point}"));
 
     // What the dropped call left, as the store answers the holder's own
@@ -2378,10 +2434,26 @@ async fn an_acquire_dropped_at(
             None
         }
         Err(HostStoreError::FencedOut { current }) => {
+            let current = *current;
+            steps.ensure(
+                STEP,
+                current > held,
+                format!(
+                    "a commit of token {held} after its holder's acquire was dropped answered FencedOut naming token {current}, which is not above token {held}"
+                ),
+            )?;
+            steps.ensure(
+                STEP,
+                acquires.account_for(current),
+                format!(
+                    "a commit of token {held} answered FencedOut naming token {current}, which no dropped acquire accounts for: {}",
+                    acquires.unaccounted()
+                ),
+            )?;
             note(format!(
                 "a commit of the holder's token {held} answered FencedOut naming token {current}"
             ));
-            Some(*current)
+            Some(current)
         }
         Err(error) => {
             return Err(steps.fail(
@@ -2424,6 +2496,14 @@ async fn an_acquire_dropped_at(
                 current > held && refused_naming.is_none_or(|named| current >= named),
                 format!(
                     "a renew of token {held} after its holder's acquire was dropped answered FencedOut naming token {current}, which is not above token {held}, or is below the token its commit was refused for ({refused_naming:?})"
+                ),
+            )?;
+            steps.ensure(
+                STEP,
+                acquires.account_for(current),
+                format!(
+                    "a renew of token {held} answered FencedOut naming token {current}, which no dropped acquire accounts for: {}",
+                    acquires.unaccounted()
                 ),
             )?;
             let current_renewed = store.renew_fence(current).await;
@@ -2490,6 +2570,14 @@ async fn an_acquire_dropped_at(
                 Err(HostStoreError::Held { holder, remaining })
                     if holder > held && !remaining.is_zero() =>
                 {
+                    steps.ensure(
+                        STEP,
+                        acquires.account_for(holder),
+                        format!(
+                            "a new process's exclusive acquire was held by token {holder}, which no dropped acquire accounts for: {}",
+                            acquires.unaccounted()
+                        ),
+                    )?;
                     note(format!(
                         "a new process's exclusive acquire was held by token {holder}"
                     ));
@@ -2562,6 +2650,16 @@ async fn an_acquire_dropped_at(
             "a takeover of the live holder {holder} must answer the holder's remaining lease as the store records it in that call, got none"
         ),
     )?;
+    // A holder later than the live one is a token no call was returned: the
+    // dropped call's grant, made on a read that missed the lease.
+    steps.ensure(
+        STEP,
+        holder == current || acquires.account_for(holder),
+        format!(
+            "the handle's exclusive acquire was held by token {holder}, above the live holder {current}, which no dropped acquire accounts for: {}",
+            acquires.unaccounted()
+        ),
+    )?;
     note(format!(
         "the handle's takeover answered token {}, superseding a lease of {:?}",
         grant.token, grant.superseded_lease
@@ -2578,6 +2676,10 @@ async fn an_acquire_dropped_at(
             grant.token
         ),
     )?;
+    note(format!(
+        "a renew of the superseded token {held} answered FencedOut naming the takeover's token {}",
+        grant.token
+    ));
 
     let shown = steps.wrap(STEP, store.load_head(&probe).await)?;
     match (&committed, &renewed) {

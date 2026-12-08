@@ -523,11 +523,7 @@ async fn a_pass_leaves_the_runtime_to_other_tasks() -> ConsoleLogResult<()> {
         }]);
         drop(timed.take_first_scan());
         let ticker = Ticker::start().await?;
-        let pass = tokio::spawn(backfill_one_session_history(
-            aggregator.inner.clone(),
-            target,
-            true,
-        ));
+        let pass = tokio::spawn(backfill_one_session_history(aggregator.inner, target, true));
         pass.await??;
         let ticks = ticker.stop();
         // The pass's rescan: the pages of the member's frames it read first,
@@ -661,15 +657,20 @@ async fn a_page_read_whose_caller_left_runs_to_its_end_and_changes_nothing() -> 
     );
 
     // The page read stops at its look at the log until the row lets it go
-    // on.
+    // on, where it runs on a thread that is not its caller's. A read that
+    // runs inside its caller's poll is not held: the row fails on that
+    // poll's answer.
+    let caller = std::thread::current().id();
     let (reached, at_the_look) = mpsc::channel();
     let (go_on, let_go) = mpsc::channel::<()>();
     let (ended, the_look_ended) = mpsc::channel();
     mob_check_probe::arm(0, move || {
         let _ = reached.send(());
-        // A read that runs inside its caller's poll is let go by this bound
-        // and not by the row, which then fails on that poll's answer.
-        let _ = let_go.recv_timeout(Duration::from_secs(2));
+        if std::thread::current().id() != caller {
+            // Until the row lets the read go on, or ends and so closes
+            // the channel.
+            let _ = let_go.recv();
+        }
         let _ = ended.send(());
     });
     let mut read = Box::pin(PageRead::Frames.of(&store));

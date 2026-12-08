@@ -203,9 +203,17 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/**
+ * A token counter as it was sent. The runtime's counters are unsigned 64-bit
+ * integers; above `Number.MAX_SAFE_INTEGER` the number `JSON.parse` returns
+ * is no longer the number that was sent, so such a counter does not fit.
+ */
 function tokenCount(value: unknown, path: string): number {
   if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
     throw new Error(`${path} must be a non-negative integer`);
+  }
+  if (!Number.isSafeInteger(value)) {
+    throw new Error(`${path} is past the integers a JavaScript number holds exactly`);
   }
   return value;
 }

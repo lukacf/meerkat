@@ -4078,3 +4078,6 @@ mod concurrent_listing;
 /// One conflicted scope is contained: quarantined, refused typed, never
 /// left out of a listing, and kept through a re-acquire.
 mod containment;
+
+/// A lock let go by a task that then waits is served to another caller.
+mod lock_handoff;

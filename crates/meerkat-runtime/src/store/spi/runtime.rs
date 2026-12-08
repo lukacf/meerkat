@@ -1322,6 +1322,12 @@ impl SpiRuntimeStore {
             .await
             .is_loaded()
     }
+
+    /// Hold the in-memory image's lock, as any in-memory step does while it
+    /// runs.
+    pub(crate) async fn hold_image_lock_for_test(&self) -> impl Drop + '_ {
+        self.memory.hold_state_lock_for_test().await
+    }
 }
 
 /// The controller custody of an [`SpiRuntimeStore`]: the in-memory custody

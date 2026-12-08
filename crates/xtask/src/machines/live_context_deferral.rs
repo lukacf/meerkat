@@ -1,6 +1,6 @@
-//! Reach conversation, turn, close and recovery deferrals and delivered replay
-//! and assistant playback using original lifecycle actions. The ordinary CI
-//! profile has no such channel.
+//! Reach conversation, turn, close and recovery deferrals, delivered replay,
+//! assistant playback and worker supersession using original lifecycle actions.
+//! The ordinary CI profile has no such channel.
 
 use super::{
     Context, Duration, MachineSchema, Path, Result, TlcCapture, TlcCoverageSummary, TlcRunBudget,
@@ -10,6 +10,7 @@ use super::{
 
 const INVARIANT: &str = "live_provider_turn_requires_started_conversation";
 const BINDING_INVARIANT: &str = "live_execution_binding_is_complete_and_channel_scoped";
+const TERMINAL_INVARIANT: &str = "live_delegation_terminal_is_worker_bound";
 const PHASES: &[&str] = &["Idle", "Attached", "Running"];
 const REQUIRED_FAMILIES: &[&str] = &[
     "AuthorizeLiveContextAppendDeferredByConversation",
@@ -21,6 +22,8 @@ const REQUIRED_FAMILIES: &[&str] = &[
     "ObserveLiveAssistantTurnStarted",
     "AdvanceLiveAssistantPlaybackSegment",
     "ReplayLiveAssistantPlaybackSegment",
+    "SupersedeLiveInteractionWithDelegationCancellation",
+    "SupersedeLiveInteractionWithoutDelegationCancellation",
 ];
 const RUNNING_CHOICE: &str = r#" \/ Checked_PrepareAttached("sessionid_1", "run_1")"#;
 const PREFIX: &[&str] = &[
@@ -46,6 +49,7 @@ fn profile(model: &str, companion: &str, config: &str) -> Result<(String, String
         || config.matches("  CiStateConstraint\n").count() != 1
         || config.matches(&format!("  {INVARIANT}\n")).count() != 1
         || config.matches(&format!("  {BINDING_INVARIANT}\n")).count() != 1
+        || config.matches(&format!("  {TERMINAL_INVARIANT}\n")).count() != 1
         || companion.matches("\nExclusivityNext ==").count() != 1
     {
         bail!("context-deferral witness profile or invariant anchor changed");
@@ -74,6 +78,18 @@ fn profile(model: &str, companion: &str, config: &str) -> Result<(String, String
         r#"model_step_count = 8 /\ (Checked_Reset \/ Checked_ObserveLiveContextDeliveryReadinessAttached("sessionid_1", "channel_a"){RUNNING_CHOICE})"#
     ));
     for phase in PHASES {
+        // The existing original-action delegation path below reaches both
+        // StartAuthorized and Running, then a completed worker. Superseding
+        // the live worker cancels it; superseding the terminal worker does not.
+        for (step, family) in [
+            (12, "SupersedeLiveInteractionWithDelegationCancellation"),
+            (13, "SupersedeLiveInteractionWithDelegationCancellation"),
+            (14, "SupersedeLiveInteractionWithoutDelegationCancellation"),
+        ] {
+            branches.push(format!(
+                r#"model_step_count = {step} /\ Checked_{family}{phase}("sessionid_1", "channel_a", "runtime_1", 1, 1, "interaction_1", "interaction_2", "operation_1", "worker_1")"#
+            ));
+        }
         // The same original channel binding also admits a provider-initiated
         // assistant turn. Advance and replay two segments without manufacturing
         // a playback map or weakening a guard in the model.
@@ -302,7 +318,7 @@ pub(super) fn run(source: &Path, schema: &MachineSchema, budget: TlcRunBudget) -
             .context("context-deferral counters missing")?;
         ensure_coverage(&machine_exclusivity_transition_names(schema)?, &coverage)?;
         output.push_str(
-            "context-deferral/playback witness: all 27 required actions generated checked successors\n",
+            "context-deferral/playback/supersession witness: all 33 required actions generated checked successors\n",
         );
         Ok(Some(coverage))
     })();
@@ -379,6 +395,14 @@ mod tests {
             .is_err()
         );
         assert!(profile(&model, &companion, &format!("{config}{config}")).is_err());
+        assert!(
+            profile(
+                &model,
+                &companion,
+                &config.replace(&format!("  {TERMINAL_INVARIANT}\n"), "")
+            )
+            .is_err()
+        );
         assert!(
             profile(
                 &model,
@@ -565,6 +589,63 @@ mod tests {
                 let expected = "Some((previous_segment + 1))";
                 assert_eq!(body.matches(expected).count(), 1);
                 body.replacen(expected, "Some(previous_segment)", 1)
+            });
+        }
+        assert_invariant_failure(capture(dir.path(), budget()), "NoAmbiguousTransition");
+    }
+
+    #[test]
+    fn live_context_deferral_tlc_requires_terminal_supersession() {
+        if std::env::var("MEERKAT_EXCLUSIVITY_TLC").as_deref() != Ok("1") {
+            return;
+        }
+        let dir = tempdir().expect("missing supersession directory");
+        prepare(&source(), dir.path()).expect("witness");
+        let path = dir.path().join("exclusivity.tla");
+        let original = fs::read_to_string(&path).expect("companion");
+        let action = r#"Checked_SupersedeLiveInteractionWithoutDelegationCancellationRunning("sessionid_1", "channel_a", "runtime_1", 1, 1, "interaction_1", "interaction_2", "operation_1", "worker_1")"#;
+        assert_eq!(original.matches(action).count(), 1);
+        fs::write(path, original.replacen(action, "FALSE", 1)).expect("remove required successor");
+        let coverage = capture(dir.path(), budget())
+            .result
+            .expect("TLC invariants still pass")
+            .expect("counters");
+        let error = ensure_coverage(
+            &machine_exclusivity_transition_names(&schema()).expect("wrappers"),
+            &coverage,
+        )
+        .expect_err("terminal supersession required");
+        assert!(
+            error
+                .to_string()
+                .contains("SupersedeLiveInteractionWithoutDelegationCancellationRunning")
+        );
+    }
+
+    #[test]
+    fn live_context_deferral_tlc_detects_terminal_supersession_overlap() {
+        if std::env::var("MEERKAT_EXCLUSIVITY_TLC").as_deref() != Ok("1") {
+            return;
+        }
+        let dir = tempdir().expect("supersession overlap directory");
+        prepare(&source(), dir.path()).expect("witness");
+        for (file, operator) in [
+            (
+                "model.tla",
+                "SupersedeLiveInteractionWithDelegationCancellationRunning",
+            ),
+            (
+                "exclusivity.tla",
+                "GuardEnabled_SupersedeLiveInteractionWithDelegationCancellationRunning",
+            ),
+        ] {
+            mutate_operator(&dir.path().join(file), operator, |body| {
+                // A terminal worker is admitted by the wrong arm as well as
+                // the unchanged WithoutCancellation arm. Catch the actual
+                // overlap at the original terminal state, before any update.
+                let expected = "Some(\"StartAuthorized\")";
+                assert_eq!(body.matches(expected).count(), 1);
+                body.replacen(expected, "Some(\"Terminal\")", 1)
             });
         }
         assert_invariant_failure(capture(dir.path(), budget()), "NoAmbiguousTransition");

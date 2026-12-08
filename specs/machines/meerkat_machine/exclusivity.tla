@@ -2000,28 +2000,34 @@ GuardEnabled_BeginImageOperationScopedConflictRunning ==
 
 GuardEnabled_BeginImageOperationApprovalUnavailableIdle(requires_approval, approval_available) ==
     /\ phase = "Idle"
+    /\ (model_routing_operation_override_id = None)
     /\ (requires_approval /\ ~(approval_available))
 
 GuardEnabled_BeginImageOperationApprovalUnavailableAttached(requires_approval, approval_available) ==
     /\ phase = "Attached"
+    /\ (model_routing_operation_override_id = None)
     /\ (requires_approval /\ ~(approval_available))
 
 GuardEnabled_BeginImageOperationApprovalUnavailableRunning(requires_approval, approval_available) ==
     /\ phase = "Running"
+    /\ (model_routing_operation_override_id = None)
     /\ (requires_approval /\ ~(approval_available))
 
 GuardEnabled_BeginImageOperationApprovalDeniedIdle(requires_approval, approval_available, approval_denied, approval_reason) ==
     /\ phase = "Idle"
+    /\ (model_routing_operation_override_id = None)
     /\ (requires_approval /\ approval_available /\ approval_denied)
     /\ (approval_reason # None)
 
 GuardEnabled_BeginImageOperationApprovalDeniedAttached(requires_approval, approval_available, approval_denied, approval_reason) ==
     /\ phase = "Attached"
+    /\ (model_routing_operation_override_id = None)
     /\ (requires_approval /\ approval_available /\ approval_denied)
     /\ (approval_reason # None)
 
 GuardEnabled_BeginImageOperationApprovalDeniedRunning(requires_approval, approval_available, approval_denied, approval_reason) ==
     /\ phase = "Running"
+    /\ (model_routing_operation_override_id = None)
     /\ (requires_approval /\ approval_available /\ approval_denied)
     /\ (approval_reason # None)
 
@@ -13923,6 +13929,7 @@ GuardEnabled_ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedIdle(arg_sessio
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_webrtc_token_channel_by_token)
     /\ (token \in live_webrtc_consumed_tokens)
 
 GuardEnabled_ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedAttached(arg_session_id, channel_id, token, observed_at_ms) ==
@@ -13931,6 +13938,7 @@ GuardEnabled_ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedAttached(arg_se
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_webrtc_token_channel_by_token)
     /\ (token \in live_webrtc_consumed_tokens)
 
 GuardEnabled_ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedRunning(arg_session_id, channel_id, token, observed_at_ms) ==
@@ -13939,6 +13947,7 @@ GuardEnabled_ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedRunning(arg_ses
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_webrtc_token_channel_by_token)
     /\ (token \in live_webrtc_consumed_tokens)
 
 GuardEnabled_ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedRetired(arg_session_id, channel_id, token, observed_at_ms) ==
@@ -13947,6 +13956,7 @@ GuardEnabled_ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedRetired(arg_ses
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_webrtc_token_channel_by_token)
     /\ (token \in live_webrtc_consumed_tokens)
 
 GuardEnabled_ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedStopped(arg_session_id, channel_id, token, observed_at_ms) ==
@@ -13955,6 +13965,7 @@ GuardEnabled_ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedStopped(arg_ses
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_webrtc_token_channel_by_token)
     /\ (token \in live_webrtc_consumed_tokens)
 
 GuardEnabled_ResolveLiveWebrtcAnswerAdmissionTokenChannelMismatchIdle(arg_session_id, channel_id, token, observed_at_ms) ==
@@ -14355,6 +14366,7 @@ GuardEnabled_ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedIdle(arg_sess
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_websocket_token_channel_by_token)
     /\ (token \in live_websocket_consumed_tokens)
 
 GuardEnabled_ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedAttached(arg_session_id, channel_id, token, observed_at_ms) ==
@@ -14363,6 +14375,7 @@ GuardEnabled_ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedAttached(arg_
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_websocket_token_channel_by_token)
     /\ (token \in live_websocket_consumed_tokens)
 
 GuardEnabled_ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedRunning(arg_session_id, channel_id, token, observed_at_ms) ==
@@ -14371,6 +14384,7 @@ GuardEnabled_ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedRunning(arg_s
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_websocket_token_channel_by_token)
     /\ (token \in live_websocket_consumed_tokens)
 
 GuardEnabled_ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedRetired(arg_session_id, channel_id, token, observed_at_ms) ==
@@ -14379,6 +14393,7 @@ GuardEnabled_ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedRetired(arg_s
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_websocket_token_channel_by_token)
     /\ (token \in live_websocket_consumed_tokens)
 
 GuardEnabled_ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedStopped(arg_session_id, channel_id, token, observed_at_ms) ==
@@ -14387,6 +14402,7 @@ GuardEnabled_ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedStopped(arg_s
     /\ (channel_id # "")
     /\ (token # "")
     /\ (observed_at_ms > 0)
+    /\ (token \in DOMAIN live_websocket_token_channel_by_token)
     /\ (token \in live_websocket_consumed_tokens)
 
 GuardEnabled_ResolveLiveWebsocketTokenAdmissionTokenChannelMismatchIdle(arg_session_id, channel_id, token, observed_at_ms) ==

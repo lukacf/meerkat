@@ -9297,9 +9297,11 @@ mod tests {
             )
             .await;
             if kept(case) {
-                let answer = answer.unwrap_or_else(|error| {
-                    panic!("{case}: a host's own call keeps this member: {error:?}")
-                });
+                assert!(
+                    answer.is_ok(),
+                    "{case}: a host's own call keeps this member: {answer:?}"
+                );
+                let answer = answer.unwrap();
                 stored.push(ScheduleId::parse(answer["schedule_id"].as_str().unwrap()).unwrap());
             } else {
                 assert!(is_refused_arguments(&answer), "{case}: {answer:?}");

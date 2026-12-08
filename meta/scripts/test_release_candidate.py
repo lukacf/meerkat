@@ -38,6 +38,9 @@ CI = 99
 # CI evidence reader judges a failed exact-main CI run, and the commit's tree.
 PARENT_SHA = "1" * 40
 SOURCE_TREE = "2" * 40
+# The release commit's committer time, as `git show -s --format=%ct` gives
+# it: the one time the candidate's archives carry.
+COMMIT_TIME = "1765180800"
 EVIDENCE_READER = Path(__file__).resolve().parents[2] / "scripts" / "ci-product-evidence.mjs"
 # The Core release the root Cargo.toml pins, and the tree of crates/ that
 # both the source commit and Core's tag carry unless a test changes one.
@@ -264,6 +267,7 @@ class CandidateProtocolTests(unittest.TestCase):
         self.crates_trees = {f"{SHA}:crates": CRATES_TREE, f"{CORE_TAG}^{{commit}}:crates": CRATES_TREE}
         self.core_pin = f'"={CORE}"'
         self.core_tag_on_origin = True
+        self.commit_time = COMMIT_TIME
         self.git_calls = []
         # The crates.io sparse index by crate (a crate absent here reads as
         # HTTP 404), crates whose read fails, and the toolchain.
@@ -349,6 +353,8 @@ class CandidateProtocolTests(unittest.TestCase):
             return SHA
         if args[:2] == ("rev-parse", "--verify"):
             return SHA
+        if args == ("show", "-s", "--format=%ct", SHA):
+            return self.commit_time
         if args == ("show", f"{SHA}:Cargo.toml"):
             return f'[workspace.dependencies]\nmeerkat-core = {{ version = {self.core_pin}, path = "crates/meerkat-core" }}\n'
         if args == ("show", f"{SHA}:ci/products.json"):
@@ -2409,6 +2415,14 @@ class CandidateProtocolTests(unittest.TestCase):
         self.assertEqual(value["ci_bypass"], "false")
         self.assertEqual(value["sha"], SHA)
         self.assertEqual(value["tier"], "core")
+        # The release commit's own time, which its legs pack into every
+        # archive: read from the commit, never from a clock.
+        self.assertEqual(value["source_date_epoch"], COMMIT_TIME)
+        self.assertIn(("show", "-s", "--format=%ct", SHA), self.git_calls)
+        for answer in ("", "yesterday", "-5", "1765180800 extra", "17651808001765180800"):
+            with self.subTest(commit_time=answer), mock.patch.object(self, "commit_time", answer):
+                _, error = self.command("resolve", success=False)
+                self.assertIn("commit time", error)
         for tier in helper.assets.TIERS:
             with mock.patch.dict(os.environ, {"RELEASE_TIER": tier}):
                 stdout, _ = self.command("resolve")
@@ -2441,6 +2455,7 @@ class CandidateProtocolTests(unittest.TestCase):
         self.assertEqual(value["dry_run"], "false")
         self.assertEqual(value["ci_bypass"], "false")
         self.assertTrue(output.read_text().startswith("previous=retained\nmode=tag\n"))
+        self.assertIn(f"\nsource_date_epoch={COMMIT_TIME}\n", output.read_text())
         self.assertFalse(self.writes())
 
     def test_resolver_existing_truth_table_untagged_bypass_only(self):

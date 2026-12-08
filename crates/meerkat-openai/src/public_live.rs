@@ -4211,8 +4211,9 @@ impl SessionState {
         let transcript = join_segments(&open.segments);
         self.window.push(open.role, open.window_transcript());
         if open.role == GptLiveTurnRole::User {
+            let wordless = transcript.trim().is_empty();
             if let Some(delegation) = self.continuation_of.take()
-                && !transcript.trim().is_empty()
+                && !wordless
             {
                 self.queued_observations.push_back(
                     GptLiveBrokerObservation::UserTurnContinuesDelegation {
@@ -4222,12 +4223,17 @@ impl SessionState {
                     },
                 );
             }
-            let row = GptLiveRepresentedUserTurn {
-                turn: GptLiveTurnRef(open.provider_ref.clone()),
-                transcript: transcript.clone(),
-            };
-            self.window_finished_user_turns.push(row.clone());
-            self.last_user_turn = Some(FinishedUserTurn { rows: vec![row] });
+            // A user turn without words (a transcript delta that carried
+            // none opened it) is no request: a later delegation never
+            // re-presents it, so the last utterance with words stands.
+            if !wordless {
+                let row = GptLiveRepresentedUserTurn {
+                    turn: GptLiveTurnRef(open.provider_ref.clone()),
+                    transcript: transcript.clone(),
+                };
+                self.window_finished_user_turns.push(row.clone());
+                self.last_user_turn = Some(FinishedUserTurn { rows: vec![row] });
+            }
         }
         tracing::info!(
             turn = %open.provider_ref,
@@ -4316,18 +4322,27 @@ impl SessionState {
         // user turn finished since the previous delegation (or, with none,
         // the rows behind the last user utterance), so the canonical commit
         // verifies those rows and appends none.
+        //
+        // An open user turn without words is no row either: a transcript
+        // delta that carried none opened it (the transcriber's lone space
+        // after the model began answering). The delegation still ends it, as
+        // it ends any open user turn, and re-presents the committed user
+        // turns the way a detached delegation does. No fresh turn is
+        // announced, since this one is the channel's open user turn.
         let finished_in_window = std::mem::take(&mut self.window_finished_user_turns);
         // A new client delegation ends any earlier continuation; one taking
         // an open user turn starts its own (the user may still be speaking).
         self.continuation_of = None;
         let (turn_ref, transcript, represented_turns) = match self.open_turn.take() {
-            Some(open) if open.role == GptLiveTurnRole::User => {
+            Some(open)
+                if open.role == GptLiveTurnRole::User
+                    && !join_segments(&open.segments).trim().is_empty() =>
+            {
                 self.continuation_of = Some(reference.0.clone());
                 let transcript = join_segments(&open.segments);
                 (open.provider_ref, transcript, Vec::new())
             }
-            other => {
-                self.open_turn = other;
+            open => {
                 let represented = if finished_in_window.is_empty() {
                     self.last_user_turn
                         .as_ref()
@@ -4341,11 +4356,17 @@ impl SessionState {
                 } else {
                     join_window_chunks(represented.iter().map(|row| row.transcript.as_str()))
                 };
-                (
-                    self.mint_turn(GptLiveTurnRole::User).0,
-                    transcript,
-                    represented,
-                )
+                let turn_ref = match open {
+                    Some(wordless) if wordless.role == GptLiveTurnRole::User => {
+                        self.continuation_of = Some(reference.0.clone());
+                        wordless.provider_ref
+                    }
+                    other => {
+                        self.open_turn = other;
+                        self.mint_turn(GptLiveTurnRole::User).0
+                    }
+                };
+                (turn_ref, transcript, represented)
             }
         };
         tracing::debug!(

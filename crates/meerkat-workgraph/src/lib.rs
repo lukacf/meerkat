@@ -182,6 +182,8 @@ mod feed_actor_tests;
 mod order_service_tests;
 #[cfg(test)]
 mod order_store_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod store_worker_rows;
 
 pub use order::*;
 pub use order_hold::{WorkOrderCommitHold, WorkOrderHeldStepOutcome};

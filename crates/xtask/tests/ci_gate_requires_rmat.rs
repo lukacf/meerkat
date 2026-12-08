@@ -1150,7 +1150,7 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
     let job = doc["jobs"]["machine-verify-exclusivity"]
         .as_object()
         .expect("dedicated transition-exclusivity job");
-    assert_eq!(job["timeout-minutes"].as_u64(), Some(150));
+    assert_eq!(job["timeout-minutes"].as_u64(), Some(180));
     let env = job["env"].as_object().expect("companion environment");
     for (name, value) in [
         ("TLC_RUN_CAP_SECS", "3300"),
@@ -1185,6 +1185,7 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
         "exclusivity_tlc_oom_is_a_visible_failure",
         "workgraph_claim_witness_tlc_controls",
         "mob_kickoff_exclusivity_tlc_controls",
+        "meerkat_rotation_witness_tlc_controls",
     ] {
         assert!(
             recipe.lines().any(|line| {

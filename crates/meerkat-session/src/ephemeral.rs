@@ -2961,9 +2961,12 @@ impl InstalledToolRestrictions {
 /// build stated (`stated`, the create request's
 /// [`SessionBuildOptions::mob_member_binding`]): a builder that records
 /// nothing of the build on the session it answers still built that session
-/// as the member its creator stated. `None` for a session built as no
-/// member, or the reason when the session the build answered is not this
-/// one or its metadata does not decode.
+/// as the member its creator stated. A binding the session records is the
+/// one answered; where the build stated another mob or another member, that
+/// is logged as a warning and nothing is refused, since the recorded
+/// binding is what the stored session answers once it is no longer live.
+/// `None` for a session built as no member, or the reason when the session
+/// the build answered is not this one or its metadata does not decode.
 fn built_as_member(
     id: &SessionId,
     stated: Option<meerkat_core::MobMemberBinding>,
@@ -2973,9 +2976,21 @@ fn built_as_member(
         Ok(session) if session.id() == id => session
             .try_session_metadata()
             .map(|metadata| {
-                metadata
-                    .and_then(|metadata| metadata.mob_member_binding)
-                    .or(stated)
+                let recorded = metadata.and_then(|metadata| metadata.mob_member_binding);
+                if let (Some(recorded), Some(stated)) = (&recorded, &stated)
+                    && (recorded.mob_id != stated.mob_id || recorded.member != stated.member)
+                {
+                    tracing::warn!(
+                        session_id = %id,
+                        recorded_mob_id = %recorded.mob_id,
+                        recorded_member = %recorded.member,
+                        stated_mob_id = %stated.mob_id,
+                        stated_member = %stated.member,
+                        "the member binding the built session records is not the one its build \
+                         stated; the recorded binding is the one answered"
+                    );
+                }
+                recorded.or(stated)
             })
             .map_err(|error| error.to_string()),
         Ok(_) => Err(format!(

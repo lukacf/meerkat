@@ -4735,7 +4735,12 @@ pub trait SessionService: Send + Sync {
     /// other session they are only what its creator wrote.
     ///
     /// Answered for a session this service holds, live or stored, and
-    /// `NotFound` for any other. The default answers that the read is
+    /// `NotFound` for any other. A stored session answers the binding its
+    /// metadata records. A live one answers that binding too, and where its
+    /// builder recorded none on the session, the binding its build stated:
+    /// a session service of a host's own answers the same way, so that a
+    /// member's session is not answered as built as no member because its
+    /// builder records nothing. The default answers that the read is
     /// unavailable, so a wrapper that does not forward it fails where the
     /// answer is needed and never answers that a member's session was built
     /// as no member.

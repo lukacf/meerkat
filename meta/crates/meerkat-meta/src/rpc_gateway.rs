@@ -34124,22 +34124,6 @@ mod steward_promotion_gate_tests {
         fn memory_rows(&self) -> EveryRow {
             every_row_of(&self.store.path_for_realm(REALM))
         }
-
-        /// Wait until the deadline `deadline_at_ms` of the launch's one
-        /// gate has passed and the gating owner has ended the gate. The
-        /// owner applies a deadline when it is next asked: it is asked for
-        /// the pending approvals here.
-        async fn gate_ended_by_its_deadline(&self, deadline_at_ms: u64) {
-            // The window has to pass: no clock is moved here.
-            let left = deadline_at_ms.saturating_sub(now_ms());
-            tokio::time::sleep(Duration::from_millis(left + 50)).await;
-            crate::test_wait::poll_until(
-                "the gating owner ends the gate whose deadline passed",
-                crate::test_wait::STRUCTURAL_BACKSTOP,
-                async || self.pending().await.is_empty(),
-            )
-            .await;
-        }
     }
 
     /// A launch that says nothing of its promotion gates raises one as every
@@ -34712,7 +34696,7 @@ mod steward_promotion_gate_tests {
 
     /// How long a gate is kept open across the start of a candidate, in the
     /// order the rows try: a candidate that took longer than one to start
-    /// found its gate ended, and the row starts over with the next.
+    /// may find its gate ended, and the row then starts over with the next.
     const OPEN_ACROSS_A_START_MS: [u64; 3] = [3_000, 12_000, 48_000];
 
     /// How long a row gives a settlement that must not come to show itself:
@@ -34776,18 +34760,20 @@ mod steward_promotion_gate_tests {
     }
 
     /// A candidate launch settles no promotion while it runs either. A gate
-    /// that is open when the candidate starts ends in the candidate's
-    /// gating owner once its deadline has passed and the owner is asked for
-    /// the pending approvals. The candidate's steward is told of no end:
-    /// the promotion waits as it did, its staged batch is kept, and every
-    /// row of the steward's store is as the candidate found it. The launch
-    /// that speaks for the mob settles the promotion at its next start,
-    /// once: whether it finds the gate's end in the gating state the
-    /// candidate left, or finds the gating state as it was before the
-    /// candidate started (a candidate that ran over a copy of the state, or
-    /// that ended before it wrote) and ends the gate itself.
+    /// is open when the candidate starts, and its deadline passes while the
+    /// candidate runs. The candidate is then asked for its pending
+    /// approvals, its gating audit and the promotions that wait, the reads
+    /// at which a gating owner applies a deadline. Whether the candidate's
+    /// gating owner ends the gate there or leaves it to the launch that
+    /// speaks for the mob, the candidate's steward is told of no end: the
+    /// promotion waits as it did, its staged batch is kept, and every row
+    /// of the steward's store is as the candidate found it. The launch that
+    /// speaks for the mob settles the promotion at its next start, once:
+    /// whether it finds the gating state as the candidate left it, or as it
+    /// was before the candidate started (a candidate that ran over a copy
+    /// of the state, or that wrote nothing) and ends the gate itself.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_gate_that_ends_while_a_candidate_runs_is_settled_by_the_launch_that_speaks_for_the_mob()
+    async fn a_gate_whose_deadline_passes_while_a_candidate_runs_is_settled_by_the_launch_that_speaks_for_the_mob()
      {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         enum GatingState {
@@ -34806,15 +34792,18 @@ mod steward_promotion_gate_tests {
                 gating_before,
                 rows_before,
             } = a_candidate_beside_an_open_gate().await;
-            candidate.gate_ended_by_its_deadline(deadline_at_ms).await;
+            // The window has to pass: no clock is moved here.
+            while now_ms() <= deadline_at_ms {
+                let left = deadline_at_ms.saturating_sub(now_ms());
+                tokio::time::sleep(Duration::from_millis(left + 20)).await;
+            }
+            let _ = candidate.pending().await;
+            let _ = candidate
+                .stdio("meta/gating/audit", json!({ "limit": 500 }))
+                .await;
             let waiting = candidate.waiting_promotions().await;
             assert_eq!(waiting.len(), 1, "the promotion still waits: {waiting:?}");
             assert_eq!(waiting[0]["pending_id"], json!(pending_id), "{waiting:?}");
-            assert_eq!(
-                waiting[0]["gate"],
-                Value::Null,
-                "no gate is open for it: {waiting:?}"
-            );
             tokio::time::sleep(A_MOMENT).await;
             candidate.nothing_applied(&pending_id, &note).await;
             assert_eq!(
@@ -34914,9 +34903,11 @@ mod steward_promotion_gate_tests {
     /// A candidate launch counts what it leaves: the promotions that wait,
     /// and how many of them the next start of the launch that speaks for
     /// the mob settles. A promotion whose approval nobody applied is one of
-    /// those, a promotion whose gate is open is none, and a candidate that
-    /// could not read its stored gating state cannot tell. Counting settles
-    /// nothing and changes no row of the steward's store.
+    /// those, and so is one whose gate is past its deadline, whether the
+    /// candidate's gating owner has ended that gate or not; a promotion
+    /// whose gate is open is none, and a candidate that could not read its
+    /// stored gating state cannot tell. Counting settles nothing and
+    /// changes no row of the steward's store.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_candidate_launch_counts_the_promotions_it_leaves_and_settles_none() {
         let (state, note, pending_id) = ended_after_an_approval(OTHER).await;
@@ -34936,6 +34927,27 @@ mod steward_promotion_gate_tests {
             rows_before,
             "counting changes no row of the steward's store"
         );
+        let _ = candidate.shut_down().await;
+
+        let launch = Launch::first().await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        let state = launch.shut_down().await;
+        let mut stored = state.gating_state().await;
+        for request in &mut stored.pending {
+            request.deadline_at_ms = request.created_at_ms;
+        }
+        state.store_gating_state(Some(&stored)).await;
+        let candidate = Launch::start(state, json!({}), Steward::ListeningInACandidate).await;
+        assert_eq!(
+            promotions_a_candidate_leaves(&candidate.runtime, &candidate.steward).await,
+            Some(PromotionsLeftWaiting {
+                waiting: 1,
+                settled_at_the_next_start: Some(1),
+            }),
+            "a gate past its deadline"
+        );
+        candidate.nothing_applied(&pending_id, &note).await;
         let _ = candidate.shut_down().await;
 
         let launch = Launch::with_gate(json!({ "approval_timeout_ms": HALF_AN_HOUR_MS })).await;

@@ -26,6 +26,7 @@ CASES=(
   'local-action-unknown-input.yml|input "componet" is not defined in action "Fixture action"'
   'reusable-workflow-unknown-input.yml|input "mod" is not defined in "./scripts/tests/fixtures/workflow-lint/support/reusable-workflow.yml" reusable workflow'
   'unlisted-configuration-variable.yml|undefined configuration variable "meerkat_no_such_variable"'
+  'pull-request-target-event.yml|event "pull_request_target" starts no workflow here'
 )
 
 cd "${REPO_ROOT}"

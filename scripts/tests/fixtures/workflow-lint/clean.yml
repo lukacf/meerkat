@@ -1,10 +1,16 @@
 # Workflow lint fixture: the control. Every construct the defect fixtures
 # break is here in its valid form (the runner context in a step-level env, a
 # known job key, a `needs` on a job that exists, the declared inputs of the
-# fixture action and of the fixture reusable workflow), and the lint must
-# pass it. scripts/test-workflow-lint.sh runs the lint command on it.
+# fixture action and of the fixture reusable workflow, a pull request event
+# GitHub does start workflows for), and the lint must pass it. The blocked
+# event's name outside `on:` (this comment's pull_request_target, the step's
+# condition) is no finding. scripts/test-workflow-lint.sh runs the lint
+# command on it.
 name: Clean
 on:
+  pull_request:
+    types:
+      - opened
   workflow_dispatch: {}
 jobs:
   build:
@@ -16,6 +22,7 @@ jobs:
         with:
           component: clippy
       - name: Show the options
+        if: github.event_name != 'pull_request_target'
         env:
           JAVA_TOOL_OPTIONS: -Djava.io.tmpdir=${{ runner.temp }}
         run: echo "${JAVA_TOOL_OPTIONS}"

@@ -28,7 +28,12 @@
 #   then PATH;
 # - gives the linter the configuration file, switches its shellcheck and
 #   pyflakes integrations off, and passes file arguments through;
-# - exits 1 on findings, and on a local action no workflow uses.
+# - exits 1 on findings, and on a local action no workflow uses;
+# - exits 1 on a workflow whose top-level `on:` names `pull_request_target`
+#   (GitHub starts no workflow for it in a public repository without an
+#   Actions policy that allows it), however YAML writes the event there, in
+#   the tree and in named files; the event's name anywhere else is no
+#   finding.
 #
 # The wiring:
 # - ci.yml's always-run Format + governance job installs the linter with the
@@ -590,6 +595,133 @@ check "lint-unused-action: a local action no workflow uses is exit 1" exit_is 1
 check "lint-unused-action: the action is named" has_line stdout \
   ".github/actions/used/action.yml: no workflow under .github/workflows uses this local action, so the linter read neither its metadata nor a step that passes it inputs"
 check "lint-unused-action: the action a workflow uses is not" test "$(grep -c 'no workflow under' "$case_dir/stdout")" = 1
+
+# A workflow started by `pull_request_target`, which GitHub blocks by default
+# in a public repository: found however YAML names the event under the
+# top-level `on:`, at its line and column, and not found where the name
+# stands anywhere else.
+blocked='event "pull_request_target" starts no workflow here: GitHub blocks it by default in a public repository with no Actions policy that allows it, so each run ends as a startup failure with no job [blocked-event]'
+make_repo blocked-event
+blocked_workflows="$TEST_ROOT/repo-blocked-event/.github/workflows"
+cat > "$blocked_workflows/mapping.yml" <<'EOF'
+name: Mapping
+on:
+  push:
+    branches: [main]
+  pull_request_target:
+    types: [opened]
+jobs: {}
+EOF
+cat > "$blocked_workflows/scalar.yml" <<'EOF'
+name: Scalar
+on: pull_request_target
+jobs: {}
+EOF
+cat > "$blocked_workflows/flow-sequence.yml" <<'EOF'
+name: Flow sequence
+on: [push, pull_request_target]
+jobs: {}
+EOF
+cat > "$blocked_workflows/block-sequence.yml" <<'EOF'
+name: Block sequence
+on:
+  - push
+  - pull_request_target
+jobs: {}
+EOF
+cat > "$blocked_workflows/unindented-sequence.yml" <<'EOF'
+name: Unindented sequence
+on:
+- push
+- pull_request_target
+jobs: {}
+EOF
+cat > "$blocked_workflows/quoted.yml" <<'EOF'
+name: Quoted
+"on":
+  'pull_request_target':
+    types: [opened]
+jobs: {}
+EOF
+cat > "$blocked_workflows/flow-mapping.yml" <<'EOF'
+name: Flow mapping
+on: {push: {}, pull_request_target: {types: [opened]}}
+jobs: {}
+EOF
+cat > "$blocked_workflows/spread-flow.yml" <<'EOF'
+name: Spread flow
+on: [
+  push,
+  pull_request_target
+  ]
+jobs: {}
+EOF
+cat > "$blocked_workflows/commented.yml" <<'EOF'
+name: Commented
+on:
+      # the events, under a comment indented further than they are
+  pull_request_target: # for every pull request
+    types: [opened]
+jobs: {}
+EOF
+cat > "$blocked_workflows/indented.yml" <<'EOF'
+  name: Indented
+  on:
+    pull_request_target: {}
+  jobs: {}
+EOF
+cat > "$blocked_workflows/elsewhere.yml" <<'EOF'
+# pull_request_target is not an event of this workflow
+name: Elsewhere
+on:
+  pull_request: # not pull_request_target
+    types: [opened]
+  workflow_dispatch:
+    inputs:
+      pull_request_target:
+        description: "An input with the event's name # and no more"
+        type: string
+env:
+  pull_request_target: a variable with the event's name
+jobs:
+  build:
+    if: github.event_name != 'pull_request_target'
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo pull_request_target
+EOF
+cat > "$blocked_workflows/nested-on.yml" <<'EOF'
+name: Nested on
+env:
+  on: pull_request_target
+on:
+  push: {}
+jobs: {}
+EOF
+cat > "$blocked_workflows/lookalike.yml" <<'EOF'
+name: Lookalike
+on: [pull_request, pull_request_targeted, a_pull_request_target]
+jobs: {}
+EOF
+run_lint lint-blocked-event blocked-event "$STANDINS/pinned"
+check "lint-blocked-event: a workflow started by the blocked event is exit 1" exit_is 1
+for found in "mapping.yml:5:3" "scalar.yml:2:5" "flow-sequence.yml:2:12" "block-sequence.yml:4:5" \
+  "unindented-sequence.yml:4:3" "quoted.yml:3:3" "flow-mapping.yml:2:16" "spread-flow.yml:4:3" \
+  "commented.yml:4:3" "indented.yml:3:5"; do
+  check "lint-blocked-event: found at ${found}" has_line stdout ".github/workflows/${found}: ${blocked}"
+done
+check "lint-blocked-event: and nowhere else (a comment, an input, a variable, a condition, a script, a nested \`on\`, a longer name)" \
+  test "$(grep -c -F '[blocked-event]' "$case_dir/stdout")" = 10
+check "lint-blocked-event: the verdict says the check failed" has_line stderr \
+  "workflow-lint: the findings above fail the check (actionlint ${version}); one that is not a defect gets an ignore in .github/actionlint.yaml, with its reason"
+
+run_lint lint-blocked-event-files blocked-event "$STANDINS/pinned" -- .github/workflows/scalar.yml .github/workflows/elsewhere.yml
+check "lint-blocked-event-files: a named file started by the blocked event is exit 1" exit_is 1
+check "lint-blocked-event-files: only that file is reported" test "$(cat "$case_dir/stdout")" = ".github/workflows/scalar.yml:2:5: ${blocked}"
+
+run_lint lint-blocked-event-absent blocked-event "$STANDINS/pinned" -- .github/workflows/elsewhere.yml .github/workflows/nested-on.yml .github/workflows/lookalike.yml
+check "lint-blocked-event-absent: named files that only mention the event pass" exit_is 0
+check "lint-blocked-event-absent: nothing is reported" is_empty stdout
 
 # --- The wiring: ci.yml's steps and the Makefile ----------------------------
 

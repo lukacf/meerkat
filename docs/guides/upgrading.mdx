@@ -55,6 +55,16 @@ Meerkat is pre-1.0, and patch releases can carry declared breaking changes.
 - `rkat storage doctor` reports no new problems.
 - An SDK `connect()` succeeds.
 
+## Realtime stores written by unreleased builds
+
+On main after 0.9.21, a replayed assistant transcript delta for a discarded
+realtime response is accepted as a duplicate. It does not add the text to
+the transcript a second time, but the realtime sidecar **records the event**.
+Once such an event is written, 0.9.21 and earlier cannot replay that store.
+Do not roll it back to a pre-fix reader or share it with a mix of old and
+fixed readers. For a rollback, use a backup from before the event was written.
+Merely opening a store with the new build does not trigger this incompatibility.
+
 ## Upgrading to 0.9.21
 
 ### A changed operator instruction and a rollback

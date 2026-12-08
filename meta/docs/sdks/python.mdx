@@ -867,6 +867,152 @@ without end. See the
 for the affected releases and what to do.
 </Warning>
 
+### Token usage on completion events
+
+The typed `usage` fields below are on main, after Meta 0.9.21. The 0.9.21 SDK does not expose them on its typed completion events, even when the gateway sends `usage` on the wire.
+
+`RunCompleted.usage` is the session's total to date, not this run's share,
+and `TurnCompleted.usage` is one model call's counters. Both are typed, so a
+host reads token counts from the events it already receives, without the raw
+payload. The two values have a type each, named as on the wire:
+
+| Event | `usage` | What it holds |
+|-------|---------|---------------|
+| `TurnCompleted` | a `TurnUsage`, or `None` | The counters of one model call and, in `accounting`, the provider, the model and the input presented to the model. Tool-loop turns are included; calls such as compaction summaries publish no turn-completion event. |
+| `RunCompleted` | a `CumulativeUsage`, or `None` | The session's total to date: every call recorded on the member's session so far, earlier runs included. |
+
+```python
+from meerkat_meta import CumulativeUsage, RunCompleted, TurnCompleted, TurnUsage
+
+async for event in handle.subscribe_agent("agent-1"):
+    match event.event:
+        case TurnCompleted(usage=None):
+            print("no usable counters for this model call")
+        case TurnCompleted(usage=TurnUsage() as call):
+            print("call:", call.input_tokens, call.output_tokens)
+            if call.accounting is not None:
+                print(call.accounting.model, call.accounting.presented_tokens)
+        case RunCompleted(usage=CumulativeUsage() as total):
+            print("session so far:", total.input_tokens, total.output_tokens)
+```
+
+Both streams carry it: `subscribe_agent` and `subscribe_mob`.
+
+```python
+@dataclass(frozen=True, slots=True)
+class TurnUsage:  # one model call
+    input_tokens: int
+    output_tokens: int
+    cache_creation_tokens: int | None = None  # None: not reported
+    cache_read_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    accounting: ProviderTokenAccounting | None = None
+
+@dataclass(frozen=True, slots=True)
+class CumulativeUsage:  # a session's total to date
+    input_tokens: int  # the sum of each recorded call's presented input
+    output_tokens: int
+    cache_creation_tokens: int | None = None  # None: reported by no call so far
+    cache_read_tokens: int | None = None
+    reasoning_tokens: int | None = None
+
+@dataclass(frozen=True, slots=True)
+class ProviderTokenAccounting:
+    provider: str          # "anthropic", "openai", "gemini", "self_hosted", ...
+    model: str             # the model the request was sent to
+    presented_tokens: int  # the whole input presented to the model for this call
+    convention: str        # how the provider's counters make up presented_tokens
+    aggregation: str
+```
+
+A `CumulativeUsage` has no `accounting`: a session can span providers and
+models. A `TurnUsage` and a `CumulativeUsage` are never equal, and a type
+checker refuses a session's total where one call's usage is expected.
+`provider`, `convention` and `aggregation` are open strings: a value this SDK
+does not know is kept as it was sent. Members a newer gateway adds to `usage`
+are ignored.
+
+**A worked example.** One session, two runs. The first run makes three model
+calls (two ask for tools, the third closes the run), the second run makes
+one. The provider reports cached input separately, so a call's `input_tokens`
+is the uncached part only:
+
+| Run | Event | `input_tokens` | `accounting.presented_tokens` | `output_tokens` |
+|-----|-------|----------------|-------------------------------|-----------------|
+| 1 | `TurnCompleted`, `tool_use` | 1000 | 5000 | 200 |
+| 1 | `TurnCompleted`, `tool_use` | 300 | 4300 | 150 |
+| 1 | `TurnCompleted`, `end_turn` | 120 | 4420 | 90 |
+| 1 | `RunCompleted` | 13720 | no accounting | 440 |
+| 2 | `TurnCompleted`, `end_turn` | 200 | 4700 | 60 |
+| 2 | `RunCompleted` | 18420 | no accounting | 500 |
+
+- After the first run the total is that run: 5000 + 4300 + 4420 presented,
+  200 + 150 + 90 produced.
+- The second run presented 4700 tokens and produced 60. Its `RunCompleted`
+  says 18420 and 500, because that is the session. Take the latest total;
+  adding the two (13720 + 18420) counts the first run twice.
+- Adding the calls' `input_tokens` (1000 + 300 + 120) gives 1420 where 13720
+  tokens were presented. Add `accounting.presented_tokens`.
+
+**A run's own share** is what its model calls reported. Add it up from the
+`TurnCompleted` events between a `RunStarted` and its `RunCompleted`; the SDK
+does not do it for you, because the runtime publishes no such number:
+
+```python
+from meerkat_meta import RunCompleted, RunStarted, TurnCompleted
+
+presented = produced = unmeasured = 0
+async for event in handle.subscribe_agent("agent-1"):
+    match event.event:
+        case RunStarted():
+            presented = produced = unmeasured = 0
+        case TurnCompleted(usage=None):
+            unmeasured += 1  # no usable counters: count the call, add no zero
+        case TurnCompleted(usage=call):
+            accounting = call.accounting
+            presented += accounting.presented_tokens if accounting else call.input_tokens
+            produced += call.output_tokens
+        case RunCompleted():
+            print(f"this run: {presented} in, {produced} out, "
+                  f"{unmeasured} call(s) without usage")
+```
+
+- A measured call from a current gateway always carries `accounting`; the
+  fallback above is for an event written before per-call accounting existed.
+- The sum holds the calls that published a `TurnCompleted`. The session's
+  total also holds calls that publish none: a compaction summary call, and a
+  call whose turn failed after the provider answered. The calls of
+  structured-output extraction report on the extraction events, which this
+  SDK delivers as `UnknownEvent` with the payload in `data`.
+- `subscribe_agent` first replays the events the member still retains (see
+  [Replay and reconnect](/api/sse#replay-and-reconnect)), so a reader that
+  connects late can see earlier runs before the live one. `subscribe_mob`
+  does not replay.
+
+**Missing is not zero.**
+
+- `TurnCompleted.usage is None` means the SDK has no usable counters for
+  that call: usage was missing, null, or rejected as malformed. It is not a call of zero tokens. When the provider reports no usage, the runtime names the provider
+  and the model of the call in a `turn_usage_accounting_unmeasured` event,
+  which this SDK delivers as `UnknownEvent`.
+- An optional counter that is `None` was not reported. A `0` was reported as
+  zero.
+- The gateway always sends the session's total on `run_completed`, so on a
+  session with no measured call it reads
+  `CumulativeUsage(input_tokens=0, output_tokens=0)`: missing and zero are
+  told apart on the turn events, not on that total. `RunCompleted.usage` is
+  `None` only when the event carried none, or one that does not fit (next
+  point).
+- A `usage` that does not fit (a counter that is not a non-negative integer,
+  a required counter missing, an incomplete `accounting` on a call) is left
+  out: the event arrives with its other fields and `usage=None`, the stream
+  goes on, and the SDK logs one warning for that event on the `meerkat_meta`
+  logger.
+
+The SDK computes nothing: it adds no total and fills in no counter. What each
+counter means for each provider is in Meerkat's
+[usage accounting reference](https://docs.rkat.ai/reference/usage-accounting).
+
 ### Structural mob events — durable observability
 
 `MobHandle.query_mob_events()` and `subscribe_mob_events()` project
@@ -2874,6 +3020,7 @@ from meerkat_meta import (
     AgentMemoryPurgeResult,
     # Events
     MobEvent, AgentEvent, EventStream,
+    TurnUsage, CumulativeUsage, ProviderTokenAccounting,
     # Structural mob events + flow runs
     MobStructuralEvent, MobRun, MobRunStatus,
     StepRecord, FailureRecord, FrameRecord, LoopRecord, LoopIterationRecord,

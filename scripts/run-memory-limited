@@ -47,7 +47,8 @@
 # 4. COMMAND runs, inside that group. The exit status is COMMAND's.
 # A part the machine does not allow (no passwordless sudo, no cgroup v2
 # memory controller, too little disk) is left out with a warning annotation
-# titled "LABEL memory", and COMMAND runs all the same.
+# titled "LABEL memory", and COMMAND runs all the same. A build that ran
+# without the limit is named in the step summary too, with the reason.
 #
 # The number of jobs a build runs stays with the caller.
 set -uo pipefail
@@ -83,8 +84,9 @@ warn() {
   echo "::warning title=${label} memory::$1"
 }
 
-# Succeeds when the swap stands at 16 GiB or the machine needs none, fails
-# when it could not be topped up.
+# Succeeds when the swap stands at 16 GiB or the machine needs none. Fails
+# when it could not be topped up, and leaves the reason in no_swap.
+no_swap=""
 ensure_swap() {
   local want_kib=$((16 * 1024 * 1024))
   local swap_kib add_mib free_kib
@@ -96,11 +98,11 @@ ensure_swap() {
     return 0
   fi
   if ! sudo -n true 2>/dev/null; then
-    warn "no swap added: sudo is not available without a password"
+    no_swap="sudo is not available without a password"
     return 1
   fi
   if grep -q "^${swap_file} " "${swaps}" 2>/dev/null; then
-    warn "no swap added: ${swap_file} is in use already and the total is under 16 GiB"
+    no_swap="${swap_file} is in use already and the total is under 16 GiB"
     return 1
   fi
   # What is missing, and one MiB more: mkswap keeps a page of the file for
@@ -110,7 +112,7 @@ ensure_swap() {
   add_mib=$(((want_kib - swap_kib + 1023) / 1024 + 1))
   free_kib="$(df --output=avail -k / 2>/dev/null | tail -n 1 | tr -d ' ')"
   if [[ ! "${free_kib}" =~ ^[0-9]+$ ]] || ((free_kib < (add_mib + 40 * 1024) * 1024)); then
-    warn "no swap added: a ${add_mib} MiB swap file would leave under 40 GiB free on /"
+    no_swap="a ${add_mib} MiB swap file would leave under 40 GiB free on /"
     return 1
   fi
   if ! {
@@ -119,7 +121,7 @@ ensure_swap() {
       sudo mkswap "${swap_file}" &&
       sudo swapon "${swap_file}"
   }; then
-    warn "no swap added: the ${add_mib} MiB swap file ${swap_file} could not be set up"
+    no_swap="the ${add_mib} MiB swap file ${swap_file} could not be set up"
     return 1
   fi
 }
@@ -142,22 +144,60 @@ confine() {
   echo "${label}: runs in ${group} (memory.max ${max} bytes)"
 }
 
-swap_stands=1
-ensure_swap || swap_stands=0
+# Why the build runs without a memory limit; empty for a build that has one.
+unlimited=""
+if ! ensure_swap; then
+  warn "no swap added: ${no_swap}"
+  unlimited="the swap could not be topped up (${no_swap})"
+fi
 free -g || true
 df -h / || true
 
+# The readings start from an empty file here, and not only where the sampler
+# begins: a build can end before the sampler has got that far, and the last
+# reading would then join what an earlier call with this label left in the
+# temp directory and count the kernel's kills from that call's first sample.
+# (2>/dev/null first: a redirection after the file's would not silence it.)
+: 2>/dev/null >"${samples}" || true
 bash "${here}/sample-build-memory" run "${label}" "${samples}" 60 "${group}" &
 sampler=$!
+
+# The readings' extremes, and what the build ran without.
+print_summary() {
+  bash "${here}/sample-build-memory" summary "${label}" "${samples}" || true
+  if [[ -n "${unlimited}" ]]; then
+    echo
+    echo "The build ran without a memory limit: ${unlimited}."
+  fi
+}
+
 finish() {
   # The sampler handles no signal and has nothing to put in order. It is
   # stopped where it stands, the sleep it may be in is ended, and then it
   # is: nothing of it is left behind, and this script cannot be left waiting
   # for it.
-  kill -STOP "${sampler}" 2>/dev/null || true
-  pkill -KILL -P "${sampler}" -x sleep 2>/dev/null || true
-  kill -KILL "${sampler}" 2>/dev/null || true
-  wait "${sampler}" 2>/dev/null || true
+  # It is addressed as this shell's job and not by its number: bash sends a
+  # job's signal only to a process it has not seen end, and once it has seen
+  # one end the kernel may give the number to another process. The sampler
+  # is the first job this script starts, so it is job 1 for as long as bash
+  # keeps its job. bash drops the job of a sampler that a signal killed
+  # once it has reported it, and the next job, the build, is then job 1:
+  # this function also runs while the build does, when a signal ends the
+  # script. So %1 is used only while `jobs -p %1` prints the sampler's
+  # number.
+  # The sleep can only be found by the sampler's number, so it is looked for
+  # only while that number is among the jobs bash lists as running (the
+  # build can be another). Stopped, the sampler does not end by itself, so
+  # the number stays its own until the next lines have ended it, unless
+  # something else kills it in between.
+  if [[ "$(jobs -p %1 2>/dev/null)" == "${sampler}" ]]; then
+    kill -STOP %1 2>/dev/null || true
+    if [[ $'\n'"$(jobs -pr)"$'\n' == *$'\n'"${sampler}"$'\n'* ]]; then
+      pkill -KILL -P "${sampler}" -x sleep 2>/dev/null || true
+    fi
+    kill -KILL %1 2>/dev/null || true
+    wait %1 2>/dev/null || true
+  fi
   # The reading for the moment COMMAND ended.
   bash "${here}/sample-build-memory" once "${label}" "${samples}" "${group}" || true
   if [[ -r "${group}/memory.events" ]]; then
@@ -165,16 +205,17 @@ finish() {
     echo "${label}: control group peaks in bytes: memory $(cat "${group}/memory.peak" 2>/dev/null || echo "?"), swap $(cat "${group}/memory.swap.peak" 2>/dev/null || echo "?")"
   fi
   if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
-    bash "${here}/sample-build-memory" summary "${label}" "${samples}" | tee -a "${GITHUB_STEP_SUMMARY}" || true
+    print_summary | tee -a "${GITHUB_STEP_SUMMARY}" || true
   else
-    bash "${here}/sample-build-memory" summary "${label}" "${samples}" || true
+    print_summary || true
   fi
 }
 trap finish EXIT
 
-if ((swap_stands == 0)); then
+if [[ -n "${unlimited}" ]]; then
   warn "the swap could not be topped up, so the build runs without a memory limit: the limit takes 2 GiB of the machine's memory from the build, and without the swap that makes up for it a build the machine carried before could lose a process"
 elif ! confine; then
+  unlimited="it could not be moved into a control group of its own"
   warn "the build could not be moved into a control group of its own and runs without a memory limit"
 fi
 

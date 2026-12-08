@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Python and TypeScript SDKs: token usage is typed on the two completion
+  events. `usage` on `run_completed` is the session's total to date, not
+  this run's share, and `usage` on `turn_completed` is one model call's
+  counters. A host reads both from the agent stream and the mob stream
+  (`subscribe_agent` and `subscribe_mob`, `subscribeAgent` and
+  `subscribeMob`) without the raw event; until now the typed events
+  dropped the member. Both SDKs export `TurnUsage`, `CumulativeUsage` and
+  `ProviderTokenAccounting`.
+  - The two values have a type each, named as on the wire.
+    `TurnCompleted.usage` is a `TurnUsage`: that call's counters and, in
+    `accounting`, the provider, the model and the input presented to the
+    model. A run that calls tools has one `turn_completed` for every model
+    call. `RunCompleted.usage` is a `CumulativeUsage`: the same counters
+    for the session, and no `accounting`.
+  - A session's first run: the total equals the run. Later runs: the total
+    also holds the session's earlier runs, and a member's runs share its
+    session. Take the latest value and never add two. The SDKs do not
+    make a run's share for you, because the runtime publishes none: add
+    `accounting.presented_tokens` and `output_tokens` over the run's turn
+    events. The SDK pages have a worked example.
+  - Missing is not zero. A turn whose provider reported no usage has no
+    `usage` (`None` in Python, absent in TypeScript), and an optional
+    counter that was not reported stays unreported; a reported `0` stays
+    `0`. The gateway always sends the session's total on `run_completed`,
+    so on a session with no measured call that total reads zero: missing
+    and zero are told apart on the turn events, not on the total.
+  - The SDKs compute nothing. A supplied usage that does not fit (a counter
+    that is not a non-negative integer, a required counter missing, an
+    incomplete accounting on a call, and in TypeScript a counter above
+    `Number.MAX_SAFE_INTEGER`) is left out: the event is delivered with
+    its other fields, the stream goes on, and the SDK warns once for that
+    event (the `meerkat_meta` logger in Python, `console.warn` in
+    TypeScript). Members a newer gateway adds are ignored.
+  - Nothing changes on the wire or in the gateway. In Python `usage` is
+    the last field of `RunCompleted` and `TurnCompleted`, so positional
+    construction and positional patterns keep their meaning. See
+    [Token usage on completion events](docs/sdks/python.mdx#token-usage-on-completion-events)
+    and [Token usage payload](docs/concepts/events.mdx#token-usage-payload).
+
 ### Fixed
 
 - A member that holds a work item under its own name is now woken when a
@@ -45,6 +86,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     stood at the deadline, which a wake delivered late (after a gateway was
     down, or to a mob that was not running) would otherwise state as the
     present. Core's changelog has the wording of every ending.
+
+- Console: `meta/capabilities` on `/console/rpc` now lists a method that
+  acts on one agent to a caller whose access rule gives its action through
+  a resource selector (`agents`, `roles`, `match_labels` or `mobs`). The
+  methods are the changes and reads of one long-term agent
+  (`meta/identity/update`, `archive`, `unarchive`, `adopt`, `remove`, `get`,
+  `tools` and `plan`) and the methods that make a member under a name the
+  request gives it (`meta/ensure_member`, `meta/spawn_helper`,
+  `meta/attach_existing_session`, `meta/fork_member` and
+  `meta/fork_helper`). They were listed to an administrator, and to any
+  other caller only by a rule with no selector, though the gateway served
+  the call of a caller whose rule selects the agent. The stock Console
+  sends a command only when its method is listed, so for such a person a
+  change of an agent the rule selects ended in the browser with nothing
+  sent; a client that called the method without reading the list was
+  served. A mob other than the default one was affected for every person
+  who is no administrator: a rule reaches such a mob only by listing it in
+  `mobs`, which is a selector, so the list followed only what a rule with
+  no selector gave that person in the default mob. Such a method is now
+  listed to a caller an allow rule gives its action, whatever the rule
+  selects, and `meta/identity/plan` also to a caller who is listed a create
+  or a change it could plan. A caller a `deny` rule with no selector takes
+  the action from is not listed the method, since that rule refuses the
+  action on every agent. The list can still name a method to a caller who
+  is given it on no agent of the mob a call names: where a `deny` rule
+  with a selector (which the list does not read) refuses every agent an
+  allow selects, where an allow names an agent no record holds, and where
+  an allow reaches another mob only (the Console has one list for all its
+  mobs). The gateway refuses such a call as before: every call is judged
+  on the agent it names, and no method is taken from a list. A Console
+  whose access rules are not enforced, or that has no access
+  configuration, lists what it listed. `meta/identity/list`, `directory`,
+  `operation` and `withdraw` name no agent and are still listed, and
+  served, only to an administrator and to a caller who views agents by a
+  rule with no selector. So in the stock Console a person whose rule gives
+  `agent.view` and the change's action on the agents it selects can now
+  archive and remove such an agent (those dialogs read the agent and the
+  plan of the change). The edit form still does not work for that person,
+  since it reads the directory first, and neither does the list of
+  archived agents (and with it the unarchive), nor the read and the
+  withdrawal of a change that waits for a decision.
+
+- **A scheduled fire addressed to a member by name is read against the
+  member that holds the name now.** A launch reads such a fire against its
+  record of who held each member name and when, which follows the mob's
+  journal. Where that record has not yet read the journal up to the member
+  that holds the name now, it reads those rows first, and the fire is then
+  delivered or ended as before, instead of being decided from the earlier
+  state. Where the journal cannot be read at that moment, or holds more
+  rows than one read takes (2,048), or the mob does not answer within five
+  seconds, the fire is kept and asked again, as where the record has not
+  read the journal at all; a Console caller's scheduled send that comes due
+  then is not sent for that occurrence. On a long journal a member seated
+  long ago and seated again just now can be thousands of rows from the row
+  the read starts at, so more than one ask is usual there; where the
+  launch's own reader of the journal stays behind for the whole misfire
+  window and more than about 12,000 rows are to be read, the fire ends as
+  misfired, with a warning, and the read goes on at the schedule's next
+  fire. The follower of a private member's end leaves a schedule created
+  after the retirement began as it is while the record has not read up to
+  the member that holds the name, and its fire is read anew.
+
 - Agent memory: a contextual recall reads words with letters outside
   ASCII as whole words, which changes the records it selects for such
   text. Until now every character outside ASCII ended a word. A query made
@@ -74,8 +177,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     so the bare word no longer finds it. Full-width letters and digits
     are read as letters and digits now: they form words where they used
     to separate them.
-  - Other limits: case is matched by Unicode's lower-case mapping, so `ß`
-    and `ss` stay different; the stopword list is English; the characters
+  - Other limits: case is matched by Unicode's lower-case mapping, which
+    follows no language, so `ß` and `ss` stay different, `İ` becomes `i`
+    and a combining dot, which a plain `i` does not match, and `I` becomes
+    `i`, not the dotless `ı`; a letter with a mark and the bare letter are
+    different letters, so `cafe` does not find `café`, and the same holds
+    for a Greek tonos, Hebrew points, Arabic vowel marks and a Russian
+    stress mark; the stopword list is English; the characters
     of the scripts that write no spaces between their words (Chinese,
     Japanese with katakana included, Thai and others) separate words, so
     a text in such a script gives no words of its own, and a word in Latin
@@ -85,6 +193,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     this way.
   - No stored record changes, and tags are stored as before. See
     [Reading agent memory](docs/concepts/memory.mdx#reading-agent-memory).
+- **Memory stage prompts are made in one pass, and a distill call sends its
+  evidence once.** Two defects in how the distiller, the memory steward and
+  the hygienist made a prompt from their prompt bundle are fixed.
+  - The distiller's bundle opens with a comment for the people who maintain
+    it. The comment names the bundle's placeholders, and it was filled like
+    the rest of the bundle. Every extraction therefore sent the agent's
+    record list, the list of deleted records and the transcript window
+    twice, the first copy ahead of the instructions. A distill call now
+    sends each once, which is about half the input for a full transcript
+    window. The instructions, the three sections and the output contract
+    are sent as before; only the comment is no longer sent. The hygienist's
+    bundle has the same kind of comment and sent its transcript and its
+    protected spans twice.
+  - Each stage replaced one placeholder after another over the whole text
+    built so far, so text it had just put in was read again. A record whose
+    title held the name of a placeholder filled later, such as
+    `Release notes {{transcript}}`, had that name replaced by the section
+    it stands for: in the distiller by the deleted records or the
+    transcript window; in the steward's request for evidence, usage audit
+    and consolidation by the signals, the request budget, the evidence
+    windows, the usage verdicts or the gathered evidence; in the hygienist,
+    a transcript message that held `{{protected_ranges}}` by the protected
+    spans. Each placeholder is now replaced where it stands in the bundle,
+    and text from a record, a transcript or a proposal is never read as a
+    placeholder.
+
+  For text that holds no placeholder name, every request of a steward dream
+  is byte-identical to before. No bundle file changed. The calibration
+  scorecard was not rerun for this change (it needs live providers), so
+  what a model does with the shorter distiller request is not measured
+  here. The hygienist is parked: the gateway refuses every option that
+  would switch it on, so its part changes nothing for a deployment that has
+  not built that stage in through the Rust crate.
+- **A profile's own prompt bundle must hold each placeholder below the
+  comment it opens with.** This concerns a host that loads a distiller or
+  hygienist calibration profile from a file (`DistillerProfile::load`,
+  `HygienistProfile::load`, and the calibration tools when their input
+  names a `profile_path`). A gateway uses the embedded bundles and is not
+  affected. An HTML comment that such a bundle opens with, after its title,
+  is no longer sent, like the comment of the embedded bundles. The loader
+  refuses a bundle that lacks a placeholder, and that check now looks at
+  the bundle as it is sent. A bundle that names a placeholder in its
+  opening comment and nowhere else used to pass, and the comment was sent
+  filled. It is now refused at the moment the profile is loaded, with the
+  existing profile error, which names the bundle and the placeholder:
+
+  ```text
+  distiller profile error: prompt bundle 'prompts/own.md' is missing placeholder `{{recent_tombstones}}`
+  ```
+
+  The hygienist's error is the same text after `hygienist profile error:`.
+  To keep such a bundle, write the placeholder into the bundle's text below
+  the comment, at the place where its content belongs in the prompt.
 
 ### Security
 
@@ -472,50 +633,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   incomplete: a write by a named operator owes the bound member one
   turn, and a write nobody is named for owes none. No wire change: no
   answer and no stored item carries the origin.
-- `rpc_gateway`: idle pursuit of WorkGraph work, as a launch opt-in. A launch
-  that states `runtime_options.workgraph_pursuit: true` starts a turn of a
-  member of its own mob when work that the member's attention is bound to is
-  written: a committed write to the item or to the binding, through the
-  gateway's `meta/workgraph/*` methods or through the `workgraph_*` tools of
-  a member that does not pursue that work. The member is told by the
-  attention notice; no prompt is sent. The default is off, and a launch that does not state the key, or
-  states it `false`, behaves as before.
-  - Pursued are the active bindings in the `pursue` mode whose target is a
-    member of the launch's own mob. `pursue` is the mode of a goal created
-    without a `mode`, so a goal made with the defaults is pursued once the
-    key is on. A binding in any other mode is left as it is, and so is a mob
-    hosted beside the launch's own.
-  - A member's own write to work it pursues starts no turn. Time by itself
-    starts none, and neither does work the store already held when the
-    launch started: the next committed write of its item is the first one
-    weighed.
-  - An accepted launch can still wake nobody: a pursued binding whose target
-    is a member key that no member of the launch's mob holds gets no turn.
-    The write commits and the gateway logs a warning for the hand-over it
-    could not make; nothing is kept of it.
-  - Two limits. A peer's message that waits in a member's queue beside a
-    pursuit's turn is answered in that turn, which is offered the tools of
-    the binding's mode only: the member answers its peer without its other
-    tools. And a member that is hosted on another host, or that has no
-    session, takes no pursuit turn: the write commits and the hand-over is
-    refused and logged, as for a key no member holds.
-  - The key needs the WorkGraph, a state directory and a mob id that forms a
-    WorkGraph realm. With `workgraph: false`, without `persistent_state`, or
-    for a mob id that forms none, a launch that states `true` fails
-    initialization, and so does a value that is not a boolean. A launch that
-    states `true` and whose WorkGraph store does not open fails
-    initialization too, after its state directory has been made.
-  - A candidate launch (`mob_composition.authority = "candidate"`) composes
-    no pursuit, whatever the key says: the key is validated there as on any
-    launch, and nothing is attached.
-  - A gateway from before this key refuses a launch that names it at all
-    (`unsupported runtime_options fields: workgraph_pursuit`), whatever the
-    value, so name it only to opt in.
-  - No new RPC method or permission, and no new stored type. A turn that
-    was handed over and still waits is stored, though, as a continuation
-    that a 0.9.19 gateway refuses when it starts: read the warning in
-    Upgrade notes before going back to 0.9.19. `meta_gateway` and a Rust host that
-    embeds Meta compose no pursuit from this key.
+- `rpc_gateway`: do not send `runtime_options.workgraph_pursuit` in `meta/init`.
+  Both boolean values are refused. The host opts in to the attention ledger
+  through its configuration, and the launch composes pursuit as described below.
 - `meta_gateway`: the launch composes the WorkGraph pursuit for its launch
   mob, as `rpc_gateway` does. At the launch's start it asks once, after the
   WorkGraph's start steps, what attention turn each member of the launch mob
@@ -1612,12 +1732,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   pair absent. Older readers accept an absent target, but older
   writers can drop it when rewriting an item.
 - Warning, idle pursuit and going back to a 0.9.19 gateway: do not go back
-  to 0.9.19 on a state directory on which
-  `runtime_options.workgraph_pursuit` is on while pursuit work is pending
-  or running. If you did, go forward again. A turn that was handed to a
+  to 0.9.19 on a state directory with pending or running pursuit work. If you did, go forward again. A turn that was handed to a
   member and is not ended stays in the state directory as a stored
   continuation, and the recovery of 0.9.19 refuses a continuation of this
-  kind. A state directory on which the key was never on is not affected.
+  kind. This warning concerns stored pursuit continuations.
   What was observed, point by point:
   - The process starts, the mob does not start normally. A 0.9.19 gateway
     on such a state directory starts and answers `meta/init` without an
@@ -1635,7 +1753,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     a prompt (observed once, on a directory the gateway left at a kill
     after its turn had ended).
   - Going forward again. This release's gateway, started again on that
-    state directory with the key on, reported no broken agent, and a
+    state directory with pursuit enabled, reported no broken agent, and a
     waiting continuation whose work had not changed took its one turn.
   - Work that changed in between. A waiting continuation whose item was
     revised, or whose binding was paused, while the 0.9.19 gateway held the

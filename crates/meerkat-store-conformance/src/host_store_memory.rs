@@ -417,6 +417,17 @@ impl InMemoryHostStore {
         realm.landed.insert(batch.commit_id().clone(), print);
         Ok(())
     }
+
+    /// The highest token acquired and what remains now of its holder's
+    /// lease, zero when none is live: what an acquire reads before it
+    /// decides, read without acquiring.
+    pub(crate) fn fence(&self) -> (FenceToken, Duration) {
+        let realm = self.realm();
+        (
+            FenceToken::new(realm.fence),
+            realm.live_lease(self.now(&realm)),
+        )
+    }
 }
 
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]

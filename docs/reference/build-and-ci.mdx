@@ -493,10 +493,10 @@ push on `main` plans every change since the last green, attested main commit
 the run at the commit a tag names covers what landed without a run before
 it.
 
-A pull request runs what fits the owner's cap of 20 minutes from
+A candidate's pull request runs what fits the owner's cap of 20 minutes from
 the start of the pre-push hook to a green `CI gate`, and the gate also
 enforces 1080 s of lane execution and a 1200 s push-to-terminal ceiling on
-it, runner queue excluded; the push runs every lane.
+it, runner queue excluded; its push runs every lane.
 Compiled
 objects are cached by sccache (a release pinned by sha256, content-addressed
 and shared by every lane; push and schedule runs, and a dispatch on a
@@ -653,13 +653,15 @@ that holds rows succeeded. Other runs on the account (pull-request CI,
 nightly, dispatches) take runners from the same pool: keep them off while a
 release commit's main run is in progress.
 
-"Deferred" lanes run on the push of the merge to `main` (or a `release/**`
-branch), whose CI must be green before a release tag. A pull request's plan
-names them (`deferred_to_push`) and the gate prints them. They are deferred
-because each needs 9-30 minutes on a 4-vCPU runner, mostly to compile the
-meerkat-mob chain (meerkat-mob alone compiles for 5-11 minutes whenever it
-misses the cache), and the owner's cap is 20 minutes from the start of the
-pre-push hook to a green `CI gate` on every pull request.
+"Deferred" lanes run on the candidate's push to `main` (or to a `release/**`
+branch), whose run a release tag needs green, or failed or capped only in
+rows the release's product does not depend on. A candidate's pull request
+names them in its plan (`deferred_to_push`) and the gate prints them. They
+are deferred because each needs 9-30 minutes on a 4-vCPU runner, mostly to
+compile the meerkat-mob chain (meerkat-mob alone compiles for 5-11 minutes
+whenever it misses the cache), and the owner's cap is 20 minutes from the
+start of the pre-push hook to a green `CI gate` on every pull request that
+runs lanes.
 
 How the budget is measured: the gate reads every completed lane from the
 Actions jobs API and splits its time into runner queue (`created_at` to
@@ -884,8 +886,9 @@ pull-request jobs waited up to 11 minutes for a runner. Three kinds of run keep
 one group per commit (`main-main-<sha>`) and are never superseded:
 
 - a release commit, whose head commit message contains `chore: release v`,
-  because `require_ci_green` in the release workflow needs a successful
-  exact-main run on exactly the release commit;
+  because `require_ci_green` in the release workflow needs a run on exactly
+  the release commit that reached its gate: a successful one, or a failed or
+  capped one whose product evidence clears the release's product;
 - every re-run attempt (`run_attempt` above 1): when a superseded commit is
   needed after all (a tag on it, or bisecting a red main), `gh run rerun <id>`
   gives it an attempt that runs to the end and emits its attestation.
@@ -893,12 +896,17 @@ one group per commit (`main-main-<sha>`) and are never superseded:
   run cancelled;
 - `workflow_dispatch` runs.
 
+A push to a `release/**` integration branch keeps a group of its own too
+(`main-<branch>-<sha>`) and is never superseded: each merge there needs its
+own verdict.
+
 The `CI gate` job runs under `!cancelled()`, so a superseded run surfaces as
-cancelled rather than leaving a failed `CI gate` context on the head, and it
-never builds an exact-tree attestation, so no release gate accepts it; a run
-that concluded cancelled is judged as a failed one when it has that
-attestation, which a run in which a row reached its time cap has (see
-[CD and distribution](/guides/cd-and-distribution)). The
+cancelled rather than leaving a failed `CI gate` context on the head, and
+that attempt never builds an exact-tree attestation, so no release gate
+accepts it (a later attempt of the run whose gate ran is judged on its own
+attestation); a run that concluded cancelled is judged as a failed one when
+it has that attestation, which a run in which a row reached its time cap has
+(see [CD and distribution](/guides/cd-and-distribution)). The
 reusable BuildBuddy workflow (nightly and release) serializes its shared
 executor lifecycle with its own concurrency group; that group's
 `cancel-in-progress` is `false`.
@@ -1031,8 +1039,10 @@ invocations in `docs/**/*.mdx`: after adding or changing one, refresh it with
 
 ## Release Validation
 
-The tag release workflow requires successful exact-`main` CI for the release
-commit and downloads that run's schema-4 attestation (legacy schema 1-3
+The tag release workflow requires exact-`main` CI for the release commit that
+`require_ci_green` accepts (a successful push run, or a failed or capped one
+whose product evidence clears Core) and downloads that run's schema-4
+attestation (legacy schema 1-3
 attestations are still accepted for older commits). While the repository
 variable `MEERKAT_GCP_BUILDBUDDY_ENABLED` is `true` it then runs the whole
 BuildBuddy/Bazel graph in `full-fresh` mode (`release_validate_buildbuddy_full`)

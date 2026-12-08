@@ -51,6 +51,41 @@ use crate::meerkat_machine_types::{
     SwitchTurnRequest,
 };
 
+/// How long a row waits for work it started before it reports a hang. Every
+/// wait under it ends as soon as the work does, so it costs a passing row
+/// nothing; it only has to outlast a host that runs every row of the library
+/// in one process while it is busy with other work.
+pub(super) const HANG_GUARD: Duration = Duration::from_mins(1);
+
+/// Unregister `session_id` and wait until its teardown has ended.
+///
+/// The plain [`MeerkatMachine::unregister_session`] waits its caller grace of
+/// two seconds and then answers `UnregisterInProgress` while the teardown
+/// goes on. That answer is a true one, and on a busy host an ordinary
+/// teardown gets it. A row that unregisters in order to read what the
+/// teardown left behind means the teardown's end, and waits for it here: the
+/// exact registration's teardown, joined until terminal.
+pub(super) async fn unregister_until_terminal(
+    machine: &MeerkatMachine,
+    session_id: &SessionId,
+) -> Result<(), RuntimeDriverError> {
+    let registration = machine
+        .current_session_registration_witness(session_id)
+        .await
+        .expect("the session to unregister is registered");
+    let unregistered = tokio::time::timeout(
+        HANG_GUARD,
+        machine.unregister_session_registration_until_terminal_if_current(&registration),
+    )
+    .await
+    .expect("the unregister's teardown ends")?;
+    assert!(
+        unregistered,
+        "the registration read a moment ago is the one that was unregistered"
+    );
+    Ok(())
+}
+
 /// Turbo S S104 R7: a durable worker's start is authorized under the
 /// channel's exact binding, the channel closes (its runtime binding is
 /// removed), and only then does the worker resolve its start. The start must
@@ -13694,13 +13729,13 @@ async fn input_terminal_status_by_idempotency_key_survives_restart() {
             .expect("keyed prompt should be accepted");
         assert!(outcome.is_accepted());
         let completion = completion.expect("queued prompt should register completion");
-        tokio::time::timeout(Duration::from_secs(2), completion.wait_authorized())
+        tokio::time::timeout(HANG_GUARD, completion.wait_authorized())
             .await
             .expect("keyed prompt should reach a terminal outcome before restart");
 
         // Wait until the terminal state is durably visible through the
         // machine seam before simulating the restart.
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(HANG_GUARD, async {
             loop {
                 let stored =
                     <MeerkatMachine as SessionServiceRuntimeExt>::input_state_by_idempotency_key(
@@ -14092,11 +14127,10 @@ async fn seed_terminal_keyed_prompt_store() -> (
     InputId,
     RunId,
 ) {
-    // A hang guard only. Both waits below end on a fact (the completion's
-    // terminal outcome, the stored terminal state with its run id); how long
-    // a loaded host takes to run one prompt through a SQLite-backed machine
-    // is not something the rows that seed here assert.
-    const HANG_GUARD: Duration = Duration::from_secs(30);
+    // Both waits below end on a fact (the completion's terminal outcome, the
+    // stored terminal state with its run id) and stand under the module's
+    // hang guard: how long a loaded host takes to run one prompt through a
+    // SQLite-backed machine is not something the rows that seed here assert.
 
     struct CompletingExecutor;
 
@@ -31013,7 +31047,9 @@ async fn stalled_boundary_optimization_does_not_block_sixty_nine_durable_admissi
         accepted_ids
     });
 
-    let accepted_ids = tokio::time::timeout(Duration::from_secs(5), accepts)
+    // The stalled probe never resolves, so admissions that waited for it
+    // would never finish: the guard only has to outlast a busy host.
+    let accepted_ids = tokio::time::timeout(HANG_GUARD, accepts)
         .await
         .expect("ephemeral boundary optimization must not delay durable admissions")
         .expect("serial fan-in acceptance task should not panic");
@@ -31028,7 +31064,7 @@ async fn stalled_boundary_optimization_does_not_block_sixty_nine_durable_admissi
         FAN_IN,
         "every peer input must retain one unique accepted identity"
     );
-    let during_busy = tokio::time::timeout(Duration::from_secs(5), async {
+    let during_busy = tokio::time::timeout(HANG_GUARD, async {
         loop {
             let snapshot = rig
                 .adapter

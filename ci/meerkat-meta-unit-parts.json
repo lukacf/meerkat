@@ -312,6 +312,7 @@
       "child_mob_storage::tests",
       "compaction_policy::tests",
       "console_aggregator::delta_compaction_tests",
+      "console_aggregator::event_batch_tests",
       "console_aggregator::member_frame_access_tests",
       "console_aggregator::mob_read_bound_tests",
       "console_aggregator::mob_writers::tests",

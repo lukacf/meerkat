@@ -15,6 +15,9 @@ mod delta_compaction;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod delta_compaction_tests;
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+mod event_batch_tests;
 pub(crate) mod faults;
 mod last_activity;
 #[cfg(test)]

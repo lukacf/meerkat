@@ -103,6 +103,7 @@ mod lifecycle_effect_restart_tests;
 mod lifecycle_projection_off_tests;
 pub mod live_compose;
 #[cfg(all(test, feature = "openai-live"))]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod live_raw_session_tests;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
@@ -6546,6 +6547,7 @@ impl crate::memory::events::MemoryEventSink for ConsoleMemoryEventSink {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use std::sync::atomic::Ordering;

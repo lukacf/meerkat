@@ -19,7 +19,7 @@ path = "src/main.rs"
 
 [features]
 default = []
-machine-authority = ["dep:meerkat-machine-codegen", "dep:which"]
+machine-authority = ["dep:meerkat-machine-codegen", "dep:which", "dep:serde-saphyr"]
 
 [dependencies]
 anyhow.workspace = true
@@ -28,6 +28,7 @@ proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = "1"
 serde.workspace = true
 serde_json.workspace = true
+serde-saphyr = { workspace = true, optional = true }
 syn = { version = "2", features = ["full", "visit"] }
 toml.workspace = true
 which = { workspace = true, optional = true }

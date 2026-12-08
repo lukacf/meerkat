@@ -672,6 +672,72 @@ rust_test(
 )
 
 rust_test(
+    name = "macos_confined_node_test",
+    aliases = aliases(
+        package_name = "crates/meerkat-mcp",
+        normal = True,
+        normal_dev = True,
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    crate_name = "macos_confined_node",
+    crate_root = "tests/macos_confined_node.rs",
+    crate_features = [
+        "test-support",
+        "workspace-tests",
+    ],
+    edition = "2024",
+    rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
+    compile_data = [
+        "Cargo.toml",
+        "skills/mcp-server-setup/SKILL.md",
+        "src/transport/protected.rs",
+    ],
+    srcs = [
+        "tests/macos_confined_node.rs",
+    ],
+    visibility = ["//visibility:public"],
+    rustc_env = {
+        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_BIN_NAME": "macos_confined_node",
+        "CARGO_MANIFEST_DIR": "./crates/meerkat-mcp",
+    },
+    tags = [
+        "fast",
+    ],
+    size = "medium",
+    data = [
+        ":package_runfiles",
+        "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
+    ],
+    env = {
+        "RUST_MIN_STACK": "8388608",
+        "RUST_TEST_THREADS": "1",
+        "MEERKAT_MCP_TEST_SERVER": "$(rootpath //tests/fixtures/mcp-test-server:mcp_test_server_bin)",
+    },
+    proc_macro_deps = all_crate_deps(
+        package_name = "crates/meerkat-mcp",
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    deps = [
+        "//crates/meerkat-auth-core:meerkat_auth_core",
+        "//crates/meerkat-capabilities:meerkat_capabilities",
+        "//crates/meerkat-contracts:meerkat_contracts",
+        "//crates/meerkat-core:meerkat_core",
+        "//crates/meerkat-mcp:meerkat_mcp_test_support",
+        "//crates/meerkat-runtime:meerkat_runtime_test_support",
+        "//crates/meerkat-sandbox:meerkat_sandbox",
+        "//crates/meerkat-skills:meerkat_skills",
+        "//tests/fixtures/mcp-test-server:mcp_test_server",
+    ] + all_crate_deps(
+        package_name = "crates/meerkat-mcp",
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
     name = "session_expiry_replay_test",
     aliases = aliases(
         package_name = "crates/meerkat-mcp",
@@ -742,6 +808,7 @@ test_suite(
         ":account_selection_test",
         ":m6_composition_test",
         ":m6_staged_boundary_test",
+        ":macos_confined_node_test",
         ":meerkat_mcp_unit_test",
         ":session_expiry_replay_test",
     ],

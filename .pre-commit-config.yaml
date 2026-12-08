@@ -117,6 +117,9 @@ repos:
         stages: [pre-push]
       - id: check-added-large-files
         args: ['--maxkb=1000']
+        # Generated companions import the existing large models; machine drift
+        # validation checks their exact contents. Keep the size gate elsewhere.
+        exclude: '^specs/machines/(meerkat_machine|mob_machine)/exclusivity\.tla$'
         stages: [pre-push]
 
   # On push: formatting check

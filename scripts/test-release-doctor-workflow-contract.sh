@@ -1852,4 +1852,19 @@ if ! registrations_log="$("$PYTHON" "${REPO_ROOT}/scripts/test_check_release_bin
     "${registrations_log}"
 fi
 
+# 8. The builds that once took a hosted runner's memory, and the runner with
+#    it, run through scripts/run-memory-limited: the cross-build of the
+#    Windows binaries and the published-floor builds of Meta and Connect
+#    (their own workflow tests pin the two floor steps). The script's
+#    contract test runs here for the reason given under 7: its status is the
+#    build's, it sets no limit where the swap that makes up for the limit
+#    could not be made and says so in the summary, and its summary holds a
+#    reading taken when the build has ended and none of an earlier call's.
+#    No privilege and no network: copies of the script and of its sampler on
+#    scratch files, with stand-ins for sudo, df, ps, free and pkill.
+if ! memory_limited_log="$("$PYTHON" "${REPO_ROOT}/scripts/test_run_memory_limited.py" 2>&1)"; then
+  fail "scripts/run-memory-limited does not keep the contract scripts/test_run_memory_limited.py requires" \
+    "${memory_limited_log}"
+fi
+
 echo "release doctor workflow contract holds"

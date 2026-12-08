@@ -94,6 +94,13 @@ launches the SDK client, serves the web assets, executes the two callback tools,
 exposes the browser control routes, and polls mob state. Media still terminates
 in Meerkat's WebRTC transport, not in Node.
 
+When comparing `rkat-rpc` versions, use fresh disposable state for each
+version. On `main` after [#3123](https://github.com/lukacf/meerkat/pull/3123),
+the runtime records duplicate assistant transcript events for discarded
+responses in the realtime sidecar. Once one is recorded, 0.9.21 and older
+readers cannot replay that sidecar. Do not reuse the affected store for a
+downgrade or share it between old and fixed readers.
+
 `MEERKAT_LIVE_MODEL` and `MEERKAT_LIVE_WORKER_MODEL` set server-side defaults.
 The current page submits its prefilled model fields, so clear or replace those
 values in the cockpit if you want different settings.

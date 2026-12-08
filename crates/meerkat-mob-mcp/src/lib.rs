@@ -22117,6 +22117,20 @@ mod tests {
     use super::*;
     use crate::workgraph_flow::{WorkGraphFlowBridge, WorkGraphFlowHost};
 
+    /// A mob id of the row's own, made from the line that asks for it, so
+    /// two rows cannot hold the same one. A mob's supervisor registers
+    /// `<mob_id>/__mob_supervisor__` in the process-global in-process comms
+    /// registry, so two rows that seat one id while both run collide with
+    /// `ParticipantNameOccupied`. A row asks once per id, into a constant,
+    /// and every host, reopen and assertion of the row reads that constant:
+    /// a row that declares a default mob opens with
+    /// `const LAUNCH: &str = row_id!("launch-mob");`.
+    macro_rules! row_id {
+        ($prefix:literal) => {
+            concat!($prefix, "-", line!())
+        };
+    }
+
     // The lineage of a mob and of a member across the hosted set.
     #[cfg(not(target_arch = "wasm32"))]
     mod lineage_rows;
@@ -34969,16 +34983,17 @@ mod tests {
     /// writes to no store any more.
     #[tokio::test]
     async fn a_stood_down_state_refuses_a_stored_definition_update() {
+        const STOOD_DOWN: &str = row_id!("stood-down");
         let svc = Arc::new(MockSessionSvc::new());
         let root = tempfile::tempdir().expect("tempdir");
-        let mob_id = a_stored_mob_before_a_restart(&svc, root.path(), "stood-down").await;
+        let mob_id = a_stored_mob_before_a_restart(&svc, root.path(), STOOD_DOWN).await;
         let state = restored_state(&svc, root.path());
         assert_eq!(
             state.close_admission(far_deadline()).await,
             MobStateStandDown::Clean
         );
         let closed = state
-            .mob_update_stored_definition(&mob_id, 1, definition_with_reviewer("stood-down"))
+            .mob_update_stored_definition(&mob_id, 1, definition_with_reviewer(STOOD_DOWN))
             .await
             .expect_err("a state whose admission is closed admits no stored definition update");
         assert!(closed.to_string().contains("stood down"), "{closed}");
@@ -34988,13 +35003,13 @@ mod tests {
         );
 
         let refused = state
-            .mob_update_stored_definition(&mob_id, 1, definition_with_reviewer("stood-down"))
+            .mob_update_stored_definition(&mob_id, 1, definition_with_reviewer(STOOD_DOWN))
             .await
             .expect_err("a stood-down state admits no stored definition update");
         assert!(refused.to_string().contains("stood down"), "{refused}");
         assert_eq!(
             stored_definition(root.path(), &mob_id).await,
-            (explicit_definition("stood-down"), 1),
+            (explicit_definition(STOOD_DOWN), 1),
             "nothing is written"
         );
     }
@@ -44478,20 +44493,6 @@ mod tests {
     /// the set creates, loads, lists and quarantines that mob like any other.
     mod host_composition {
         use super::*;
-
-        /// A mob id of the row's own, made from the line that asks for it,
-        /// so two rows cannot hold the same one. A mob's supervisor
-        /// registers `<mob_id>/__mob_supervisor__` in the process-global
-        /// in-process comms registry, so two rows that seat one id while
-        /// both run collide with `ParticipantNameOccupied`. A row asks once
-        /// per id, into a constant, and every host, reopen and assertion of
-        /// the row reads that constant: a row that declares a default mob
-        /// opens with `const LAUNCH: &str = row_id!("launch-mob");`.
-        macro_rules! row_id {
-            ($prefix:literal) => {
-                concat!($prefix, "-", line!())
-            };
-        }
 
         /// A host composition that records each build it is asked for and
         /// gives the builder what a host build needs: the session service
@@ -55281,6 +55282,7 @@ mod tests {
         /// later mob is loaded or not.
         #[tokio::test]
         async fn a_destroy_this_state_ran_is_read_until_a_mob_is_created_under_its_id() {
+            const DESTROYED_HERE: &str = row_id!("destroyed-here");
             async fn destroyed_here(state: &MobMcpState, mob_id: &MobId) -> bool {
                 state
                     .mob_destroyed_here(mob_id)
@@ -55292,7 +55294,7 @@ mod tests {
             let root = tempfile::tempdir().expect("tempdir");
             let lazy = lazy_state(&svc, root.path());
             let mob_id = lazy
-                .mob_create_definition(explicit_definition("destroyed-here"))
+                .mob_create_definition(explicit_definition(DESTROYED_HERE))
                 .await
                 .expect("create the mob");
             assert!(
@@ -55320,7 +55322,7 @@ mod tests {
             );
 
             let again = lazy
-                .mob_create_definition(explicit_definition("destroyed-here"))
+                .mob_create_definition(explicit_definition(DESTROYED_HERE))
                 .await
                 .expect("create a mob under the id again");
             assert_eq!(again, mob_id);
@@ -55403,17 +55405,18 @@ mod tests {
         /// the answer, and a listing names it from then on.
         #[tokio::test]
         async fn who_created_one_dormant_mob_is_read_in_one_open_of_its_store_and_kept() {
+            const ASKED_FOR: &str = row_id!("asked-for");
+            const NOT_ASKED_FOR: &str = row_id!("not-asked-for");
             let svc = Arc::new(MockSessionSvc::new());
             let root = tempfile::tempdir().expect("tempdir");
             let mobs = sorted(
-                mobs_of_an_earlier_process(&svc, root.path(), &["asked-for", "not-asked-for"])
-                    .await,
+                mobs_of_an_earlier_process(&svc, root.path(), &[ASKED_FOR, NOT_ASKED_FOR]).await,
             );
             let lazy = lazy_state(&svc, root.path());
             assert!(inventory(&lazy).await.dormant_creation.is_empty());
             assert_eq!(lazy.store_opens_for_test(), 0);
 
-            let asked = MobId::from("asked-for");
+            let asked = MobId::from(ASKED_FOR);
             assert_eq!(
                 lazy.unloaded_mob_creation(&asked)
                     .await
@@ -55469,17 +55472,16 @@ mod tests {
         /// and nothing for an id no store has.
         #[tokio::test]
         async fn a_member_of_a_dormant_mob_is_read_from_its_store_without_a_load() {
+            const ASKED_FOR: &str = row_id!("asked-for");
+            const NOT_ASKED_FOR: &str = row_id!("not-asked-for");
             let svc = Arc::new(MockSessionSvc::new());
             let root = tempfile::tempdir().expect("tempdir");
-            let staffed = staffed_mobs_of_an_earlier_process(
-                &svc,
-                root.path(),
-                &["asked-for", "not-asked-for"],
-            )
-            .await;
+            let staffed =
+                staffed_mobs_of_an_earlier_process(&svc, root.path(), &[ASKED_FOR, NOT_ASKED_FOR])
+                    .await;
             let (asked, incarnation, _) = staffed
                 .iter()
-                .find(|(mob_id, _, _)| mob_id.as_str() == "asked-for")
+                .find(|(mob_id, _, _)| mob_id.as_str() == ASKED_FOR)
                 .cloned()
                 .expect("the mob that is asked for");
             let lazy = lazy_state(&svc, root.path());
@@ -55548,14 +55550,16 @@ mod tests {
         /// not asked for.
         #[tokio::test]
         async fn the_read_of_who_created_one_dormant_mob_keeps_its_incarnation_too() {
+            const ASKED_FOR: &str = row_id!("asked-for");
+            const NOT_ASKED_FOR: &str = row_id!("not-asked-for");
             let svc = Arc::new(MockSessionSvc::new());
             let root = tempfile::tempdir().expect("tempdir");
-            mobs_of_an_earlier_process(&svc, root.path(), &["asked-for", "not-asked-for"]).await;
+            mobs_of_an_earlier_process(&svc, root.path(), &[ASKED_FOR, NOT_ASKED_FOR]).await;
             let lazy = lazy_state(&svc, root.path());
             assert!(inventory(&lazy).await.dormant_incarnation.is_empty());
             assert_eq!(lazy.store_opens_for_test(), 0);
 
-            let asked = MobId::from("asked-for");
+            let asked = MobId::from(ASKED_FOR);
             assert_eq!(
                 lazy.unloaded_mob_creation(&asked)
                     .await
@@ -57942,7 +57946,12 @@ mod tests {
             )
             .with_session_service(svc.clone())
             .allow_ephemeral_sessions(true)
-            .with_network_member_comms()
+            // The seat takes its endpoint from a key of its own under this
+            // root, so it owes no boot. On network comms a seat's endpoint is
+            // owed, and the mob wakes the member for it as soon as the seat
+            // is made: that wake builds the session this row holds never
+            // built, a few milliseconds after the seat.
+            .with_member_comms_identity_root(root.path().join("member-comms"))
             .create()
             .await
             .expect("create the mob");
@@ -58291,7 +58300,8 @@ mod tests {
 
             let svc = Arc::new(MockSessionSvc::new());
             let root = tempfile::tempdir().expect("tempdir");
-            let staffed = staffed_mobs_of_an_earlier_process(&svc, root.path(), &["asleep"]).await;
+            let staffed =
+                staffed_mobs_of_an_earlier_process(&svc, root.path(), &[row_id!("asleep")]).await;
             let svc = Arc::new(svc.cold_restart().await);
             let (mob_id, _, _) = staffed[0].clone();
             let lazy = lazy_state(&svc, root.path());
@@ -58437,7 +58447,8 @@ mod tests {
 
             let svc = Arc::new(MockSessionSvc::new());
             let root = tempfile::tempdir().expect("tempdir");
-            let staffed = staffed_mobs_of_an_earlier_process(&svc, root.path(), &["asleep"]).await;
+            let staffed =
+                staffed_mobs_of_an_earlier_process(&svc, root.path(), &[row_id!("asleep")]).await;
             let svc = Arc::new(svc.cold_restart().await);
             let (stored_mob, _, _) = staffed[0].clone();
             let lazy = lazy_state(&svc, root.path());
@@ -58838,7 +58849,8 @@ mod tests {
             let svc = Arc::new(MockSessionSvc::new());
             let root = tempfile::tempdir().expect("tempdir");
             let staffed =
-                staffed_mobs_of_an_earlier_process(&svc, root.path(), &["destroyed-here"]).await;
+                staffed_mobs_of_an_earlier_process(&svc, root.path(), &[row_id!("destroyed-here")])
+                    .await;
             let (mob_id, _, bound) = staffed[0].clone();
             // A second session that carries the member's binding: the
             // destroy retires the member, and a retired member's own
@@ -58991,7 +59003,8 @@ mod tests {
             let svc = Arc::new(MockSessionSvc::new());
             let root = tempfile::tempdir().expect("tempdir");
             let staffed =
-                staffed_mobs_of_an_earlier_process(&svc, root.path(), &["binding-unread"]).await;
+                staffed_mobs_of_an_earlier_process(&svc, root.path(), &[row_id!("binding-unread")])
+                    .await;
             let svc = Arc::new(svc.cold_restart().await);
             let (mob_id, _, session) = staffed[0].clone();
             let lazy = lazy_state(&svc, root.path());
@@ -59256,7 +59269,8 @@ mod tests {
         async fn a_lookup_during_a_stand_down_leaves_the_mob_dormant_and_not_retired() {
             let svc = Arc::new(MockSessionSvc::new());
             let root = tempfile::tempdir().expect("tempdir");
-            let mobs = mobs_of_an_earlier_process(&svc, root.path(), &["stood-down"]).await;
+            let mobs =
+                mobs_of_an_earlier_process(&svc, root.path(), &[row_id!("stood-down")]).await;
             let lazy = lazy_state(&svc, root.path());
             assert_eq!(inventory(&lazy).await.dormant, mobs);
             assert_eq!(
@@ -59731,6 +59745,23 @@ mod tests {
             Shared,
         }
 
+        impl StateShape {
+            /// `name` as a mob id of the row that runs this shape. One
+            /// helper runs both shapes of a row, and each shape is a row of
+            /// its own: a seated mob's supervisor holds
+            /// `<mob_id>/__mob_supervisor__` in the process-global
+            /// in-process comms registry, so two rows that seat one id
+            /// while both run collide with `ParticipantNameOccupied`. A row
+            /// asks once per mob, before its predecessors are made, and
+            /// its restart reads the same ids from the stores they left.
+            fn mob_id(self, name: &str) -> String {
+                match self {
+                    Self::Inline => format!("{name}-inline"),
+                    Self::Shared => format!("{name}-shared"),
+                }
+            }
+        }
+
         fn lazy_state_of(
             shape: StateShape,
             svc: &Arc<MockSessionSvc>,
@@ -59766,8 +59797,9 @@ mod tests {
         async fn dropped_first_verb_leaves_the_start_loads_to_the_next(shape: StateShape) {
             let svc = Arc::new(MockSessionSvc::new());
             let root = tempfile::tempdir().expect("tempdir");
+            let [first, second] = [shape.mob_id("owed-load-a"), shape.mob_id("owed-load-b")];
             let mobs = sorted(
-                mobs_of_an_earlier_process(&svc, root.path(), &["owed-load-a", "owed-load-b"])
+                mobs_of_an_earlier_process(&svc, root.path(), &[first.as_str(), second.as_str()])
                     .await,
             );
             let lazy = lazy_state_of(shape, &svc, root.path());
@@ -59822,10 +59854,11 @@ mod tests {
         async fn the_next_verb_loads_the_named_mobs_and_lists_the_rest(shape: StateShape) {
             let svc = Arc::new(MockSessionSvc::new());
             let root = tempfile::tempdir().expect("tempdir");
+            let [first, second] = [shape.mob_id("named-by-the-scan"), shape.mob_id("not-named")];
             let staffed = staffed_mobs_of_an_earlier_process(
                 &svc,
                 root.path(),
-                &["named-by-the-scan", "not-named"],
+                &[first.as_str(), second.as_str()],
             )
             .await;
             let svc = Arc::new(svc.cold_restart().await);
@@ -60272,7 +60305,8 @@ mod tests {
         async fn a_member_lookup_that_cannot_read_the_binding_refuses_while_a_mob_is_dormant() {
             let svc = Arc::new(MockSessionSvc::new());
             let root = tempfile::tempdir().expect("tempdir");
-            let mobs = mobs_of_an_earlier_process(&svc, root.path(), &["binding-unread"]).await;
+            let mobs =
+                mobs_of_an_earlier_process(&svc, root.path(), &[row_id!("binding-unread")]).await;
             let lazy = lazy_state(&svc, root.path());
             assert_eq!(inventory(&lazy).await.dormant, mobs);
             let session = SessionId::new();

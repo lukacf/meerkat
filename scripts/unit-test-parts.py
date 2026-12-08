@@ -74,9 +74,11 @@ file):
     that one. A source a build reads whose name a pattern matches is
     renamed, or listed as `!path` after the pattern;
   - no code outside a test module includes a file the package leaves out
-    (`include_str!` and its kin, of a path written out), and no bin target
+    (`include_str!` and its kin, wherever they stand), and no bin target
     loads a test module file as a module of its own: state such a test
-    module file in `packaged_test_files`;
+    module file in `packaged_test_files`. An include there whose path is not
+    one string written out stops check: the tool cannot tell which file a
+    build reads;
   - every `mod` of the crate is read. check, plan and apply stop on a module
     declared inside a macro or a block, a `mod NAME;` that resolves to no
     file or to a file another `mod` loads, a source file no `mod` reaches, a
@@ -242,8 +244,10 @@ class Source:
         self.inner = []    # the file's inner attributes
         self.blocked = []  # (line, why) of each `mod` this tool does not read
         self.tests = []    # the line of each test attribute
-        self.includes = []  # (line, path as written) of each include!, include_str! and include_bytes! of a literal
+        self.includes = []  # (line, path as written) of each include!, include_str! and include_bytes! of one string
+        self.unread_includes = []  # the line of each include whose path is not one string written out
         self.read(tree, 0, len(self.tokens), self.items, self.inner, None)
+        self.read_includes()
 
     def attribute(self, tree, sharp, bracket):
         """The attribute whose `#` is token `sharp` and whose `[` is token `bracket`."""
@@ -304,14 +308,28 @@ class Source:
                         self.tests.append(tokens[at - 1][2])
                 elif not (text == "[" and before == "!" and at >= 2 and tokens[at - 2][1] == "#"):
                     macro = before == "!" or (at >= 3 and tokens[at - 1][0] == "word" and tokens[at - 2][1] == "!" and tokens[at - 3][1] == "macro_rules")
-                    if before == "!" and at >= 2 and tokens[at - 2][1] in INCLUDES and match[at] == at + 2 and re.fullmatch(r'"[^"\\]*"', tokens[at + 1][1]):
-                        self.includes.append((tokens[at - 2][2], tokens[at + 1][1][1:-1]))
                     self.read(tree, at + 1, match[at], items, inner, "a macro" if macro or blocked == "a macro" else "a block")
                 at = match[at] + 1
             elif kind == "word" and text == "mod":
                 at = self.module(tree, at, items, blocked)
             else:
                 at += 1
+
+    def read_includes(self):
+        """Every include of the file, wherever it stands: in an item, in an attribute, in a macro."""
+        tokens, match = self.tokens, self.match
+        for at in range(len(tokens) - 2):
+            if tokens[at][0] != "word" or tokens[at][1] not in INCLUDES or tokens[at + 1][1] != "!":
+                continue
+            if tokens[at + 2][0] != "punct" or tokens[at + 2][1] not in OPEN:
+                continue
+            inside = tokens[at + 3:match[at + 2]]
+            # One string, and after it at most the comma that closes a path laid out on a line of its own.
+            written = bool(inside) and inside[0][0] == "string" and re.fullmatch(r'"[^"\\]*"', inside[0][1])
+            if written and (len(inside) == 1 or (len(inside) == 2 and inside[1][1] == ",")):
+                self.includes.append((tokens[at][2], inside[0][1][1:-1]))
+            else:
+                self.unread_includes.append(tokens[at][2])
 
     def module(self, tree, at, items, blocked):
         """The `mod` at token `at`; returns the token to read on from."""
@@ -372,7 +390,13 @@ class Package:
         self.name = os.path.relpath(self.path, ROOT)
         with open(self.path, encoding="utf-8") as handle:
             self.lines = handle.read().split("\n")
-        declared = (tomllib.loads("\n".join(self.lines)).get("package") or {}).get("exclude")
+        package = tomllib.loads("\n".join(self.lines)).get("package") or {}
+        if "include" in package:
+            raise SystemExit(
+                f"unit-test-parts: {self.name} sets `[package] include`: Cargo then does not read `exclude`, and this tool "
+                "answers for `exclude` only"
+            )
+        declared = package.get("exclude")
         self.first = next((index for index, line in enumerate(self.lines) if line.rstrip() == "exclude = ["), None)
         self.last = None
         written = None
@@ -391,6 +415,13 @@ class Package:
 
     def rule(self, entry):
         """One entry in the form this tool reads it."""
+        if entry != entry.strip():
+            # Cargo drops white space at the end of an entry: read with it, a
+            # name would match other files here than in the package Cargo makes.
+            raise SystemExit(
+                f"unit-test-parts: {self.name} `[package] exclude` holds {entry!r}: an entry begins and ends without white "
+                "space. Cargo drops it at the end of an entry, so this tool would read another entry than Cargo does"
+            )
         keep = entry.startswith("!")
         text = entry[1:] if keep else entry
         if re.fullmatch(r"(?:/[^/*?\[\]!{}]+)+/?", text) and not (keep and text.endswith("/")):
@@ -900,6 +931,12 @@ def package_problems(tree):
                 found.append(
                     f"{tree.rel(path)}:{line + 1} includes {inside}, which {package.name} `[package] exclude` leaves out (`{by['text']}`), "
                     "from code outside every test module: a build of the package would not find it"
+                )
+        for line in tree.sources[path].unread_includes:
+            if not tree.in_test_module(path, line):
+                found.append(
+                    f"{tree.rel(path)}:{line + 1} includes a path that is not one string written out, from code outside every "
+                    "test module: this tool cannot tell whether the package holds that file. Write the path as one string"
                 )
     for path, line, target in tree.bin_loads:
         if target in left_out:

@@ -13709,18 +13709,21 @@ impl MobMcpState {
     /// place that holds no mob:
     ///
     /// - The file holds no mob (the create wrote none, or it destroyed the
-    ///   mob it had written): the file is removed and the id is free again
-    ///   in this step. The caller is answered the create's own failure, and
-    ///   a retry is a create.
+    ///   mob it had written): the file is removed, whether or not this
+    ///   create made it, and the id is free again in this step. The caller
+    ///   is answered the create's own failure, and a retry is a create.
     /// - The file still holds the mob the create wrote and could not destroy
     ///   again (`creation_kept`, the reason): the store is kept as found.
     ///   In one step under the hosted set's lock the create's record is
     ///   released and the file is listed and quarantined, so the id is never
-    ///   free while the file holds a mob, and nothing starts that mob on its
-    ///   own: only an explicit retry of the store's restore does
-    ///   ([`Self::mob_restore_retry`]). The caller is answered the
-    ///   quarantine, whose cause is why the mob could not be destroyed; the
-    ///   create's own failure is logged with the mob's id.
+    ///   free while the file holds a mob, and in this process nothing starts
+    ///   that mob on its own: only an explicit retry of the store's restore
+    ///   does ([`Self::mob_restore_retry`]). The quarantine is this
+    ///   process's record and is not kept across a restart: the next start
+    ///   restores the kept store like any other, and the mob then runs
+    ///   without a retry. The caller is answered the quarantine, whose
+    ///   cause is why the mob could not be destroyed; the create's own
+    ///   failure is logged with the mob's id.
     /// - The file holds a mob this create did not write (a store put at the
     ///   place between the create's look and its open): the create's record
     ///   is released and the file is listed in the same step, as the census
@@ -13794,8 +13797,9 @@ impl MobMcpState {
     /// Whether the store file at `path`, which a create that failed had
     /// opened, still holds a mob. A file that holds none (an empty event
     /// log and no live creation record: the create wrote no creation, or
-    /// the mob it wrote was destroyed again) is removed here, as the census
-    /// sweeps an empty store; a file that is not there holds none either.
+    /// the mob it wrote was destroyed again) is removed here, whether or
+    /// not this create made the file, as the census sweeps an empty store;
+    /// a file that is not there holds none either.
     /// A store that cannot be read is answered as holding a mob: it is kept.
     #[cfg(not(target_arch = "wasm32"))]
     async fn failed_create_left_a_mob_at(&self, path: &Path) -> bool {

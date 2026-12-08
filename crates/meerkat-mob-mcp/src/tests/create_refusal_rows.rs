@@ -379,9 +379,11 @@ async fn a_refused_mobpack_create_leaves_nothing_for_its_retry_to_adopt() {
 }
 
 /// A create whose mob could not be destroyed again answers the truth: its
-/// store is kept as found and quarantined, the id is not free, and nothing
-/// starts the mob on its own. An explicit retry of the store's restore and
-/// a destroy then clear it.
+/// store is kept as found and quarantined, the id is not free, and in this
+/// process nothing starts the mob on its own. An explicit retry of the
+/// store's restore and a destroy then clear it. The quarantine is this
+/// process's record: a restart restores the kept store like any other,
+/// which this row does not run.
 ///
 /// The teardown is kept from completing without any timing: the hook that
 /// refuses the create parks the next read of the mob's store, which is the

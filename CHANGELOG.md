@@ -157,11 +157,19 @@ them.
     the create's own failure, and a retry is a create.
   - When that destroy cannot complete, the create answers
     `MobError::MobQuarantined` (`resume_refused`), whose cause is why the
-    mob could not be destroyed: the store is kept as found, the id is not
-    free, and nothing starts the mob without an explicit retry of its
-    restore.
+    mob could not be destroyed. The create's own failure is not in that
+    answer: it is in two log lines that carry the mob's id (an error from
+    the builder, a warning from the hosted mob set). The store is kept as
+    found and the id is not free. Until the host is started again, nothing
+    starts the mob without an explicit retry of its restore. The
+    quarantine is not kept across a restart: the next start restores the
+    kept store like any other stored mob, so with the default restore
+    policy the mob is then managed and running without a retry, although
+    its create answered an error. A destroy clears it.
   - A create that fails before it wrote a creation no longer leaves an
-    empty store file under the persistent root.
+    empty store file under the persistent root. A store file at the mob's
+    place that holds no mob is removed when the create fails, whether or
+    not that create made the file, as the restore sweeps an empty store.
 
   For a Rust host that drives `MobBuilder` itself: `create` is unchanged
   for a failure after the mob's creation was written (the mob stays in the

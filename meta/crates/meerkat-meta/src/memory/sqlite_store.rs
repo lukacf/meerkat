@@ -981,6 +981,35 @@ impl HostedStores {
     }
 }
 
+/// Test seam: the promotions, by the pending id each waits on, whose
+/// approval the store is made to fail once while it writes it: after the
+/// staged batch was applied, inside the transaction that holds the
+/// approval's writes, so that the transaction is rolled back.
+#[cfg(test)]
+static GATED_COMMITS_MADE_TO_FAIL: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+impl SqliteAgentMemoryStore {
+    /// Make the store's write of the approval of the promotion that waits
+    /// on `pending_id` fail once, after its batch was applied and before
+    /// its transaction commits.
+    pub(crate) fn fail_gated_commit_after_its_batch_for_test(pending_id: &str) {
+        GATED_COMMITS_MADE_TO_FAIL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(pending_id.to_string());
+    }
+
+    /// Whether the failure armed for `pending_id` has not been taken yet.
+    pub(crate) fn gated_commit_failure_waits_for_test(pending_id: &str) -> bool {
+        GATED_COMMITS_MADE_TO_FAIL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|armed| armed == pending_id)
+    }
+}
+
 impl SqliteAgentMemoryStore {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, AgentMemoryError> {
         let root = root.into();

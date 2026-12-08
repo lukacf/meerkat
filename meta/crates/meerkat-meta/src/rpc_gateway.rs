@@ -34599,15 +34599,15 @@ mod steward_promotion_gate_tests {
         let _ = launch.shut_down().await;
     }
 
-    /// The same window for a promotion made from a proposal. The record its
-    /// batch creates names no source, and the proposal is resolved only
-    /// once the batch is committed: a proposal left open would be asked
-    /// again by a later dream, and a second approval would publish its
-    /// record twice. The next start finds the record the batch created (the
-    /// proposal's content in the mob's shared memory, written by the
-    /// steward after the promotion was staged), settles the promotion
-    /// committed and resolves the proposal: a later dream that is asked the
-    /// proposal's promotion again raises no gate.
+    /// The same window for a promotion made from a proposal, as an earlier
+    /// release could leave it: the batch is published, the proposal is
+    /// still held and the promotion still waits. A proposal left open would
+    /// be asked again by a later dream, and a second approval would publish
+    /// its record twice. The store tells that this batch was applied: its
+    /// stage row is gone and the audit rows it wrote in its own transaction
+    /// carry the promotion's stage token. The next start settles the
+    /// promotion committed and resolves the proposal, and a later dream
+    /// that is asked the proposal's promotion again raises no gate.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_proposal_published_before_its_promotion_was_settled_is_settled_committed_at_the_next_start()
      {
@@ -34652,36 +34652,96 @@ mod steward_promotion_gate_tests {
         let _ = launch.shut_down().await;
     }
 
-    /// After a commit the steward resolves the proposal first and settles
-    /// the promotion after that. A gateway that ended between the two left
-    /// a published record, a resolved proposal and a promotion that still
-    /// waits. The next start publishes nothing twice. Nothing tells it any
-    /// more what the batch created (a resolved proposal is not listed), so
-    /// it settles this promotion expired although its record was
-    /// published. The proposal stays resolved: no later dream asks it
-    /// again.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_proposal_resolved_before_its_promotion_was_settled_is_settled_expired_at_the_next_start()
-     {
-        let launch = Launch::start(State::new(), json!({}), Steward::NotListening).await;
+    /// A gateway whose store failed while it applied an approval: a dream
+    /// asks the promotion of a proposal, the host approves the gate, and
+    /// the store's write of that approval fails after the batch, inside
+    /// its transaction. The launch, the proposal's id and the gate's id.
+    async fn approved_while_the_store_failed() -> (Launch, String, String) {
+        let launch = Launch::first().await;
         let proposal = launch.propose(TITLE, BODY).await;
         launch.model.promote_proposal(&proposal);
         let run = launch.dream().await;
         assert_eq!(run.verdicts.proposals_gated, 1, "{:?}", run.skips);
         let pending_id = id_of(&launch.gate_of(&proposal).await);
+        crate::SqliteAgentMemoryStore::fail_gated_commit_after_its_batch_for_test(&pending_id);
         let decided = launch.decide(&pending_id, OTHER, "approve").await;
         assert!(decided["error"].is_null(), "{decided}");
-        launch.commit_staged_batch_of(&pending_id).await;
-        launch
-            .store
-            .set_proposal_status(REALM, &proposal, "accepted")
-            .await
-            .expect("the proposal is resolved");
-        assert_eq!(launch.promotion(&pending_id), "pending");
-        assert!(launch.open_proposals().await.is_empty());
+        crate::test_wait::poll_until(
+            "the store's write of the approval takes the failure a test armed for it",
+            crate::test_wait::STRUCTURAL_BACKSTOP,
+            async || {
+                !crate::SqliteAgentMemoryStore::gated_commit_failure_waits_for_test(&pending_id)
+            },
+        )
+        .await;
+        (launch, proposal, pending_id)
+    }
+
+    /// An approval is three writes in the launch's store: the staged batch,
+    /// the resolution of the proposal it was made from, and the settlement
+    /// of the promotion. They are one unit: a failure after the batch,
+    /// inside the store's transaction, leaves none of them. Nothing is
+    /// published, the proposal is still held and the promotion still
+    /// waits. The gating audit kept the approval, and the next start
+    /// applies it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_approval_whose_write_failed_after_the_batch_leaves_nothing_and_is_applied_at_the_next_start()
+     {
+        let (launch, proposal, pending_id) = approved_while_the_store_failed().await;
+        assert_eq!(
+            launch.promotion(&pending_id),
+            "pending",
+            "the promotion is not settled"
+        );
+        assert!(
+            launch.shared_titles().await.is_empty(),
+            "the batch is not applied"
+        );
+        assert_eq!(
+            launch.open_proposals().await,
+            vec![proposal],
+            "the proposal is not resolved"
+        );
+        assert!(launch.pending().await.is_empty(), "the gate was decided");
 
         let launch = launch.restart().await;
-        assert_eq!(launch.promotion(&pending_id), "expired");
+        assert_eq!(launch.settled_at_start, 1);
+        assert_eq!(launch.promotion(&pending_id), "committed");
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+        assert!(launch.open_proposals().await.is_empty());
+        let _ = launch.shut_down().await;
+    }
+
+    /// The start that applies such an approval applies it once: a second
+    /// start commits nothing more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_approval_applied_at_a_start_is_applied_at_no_later_start() {
+        let (launch, _, pending_id) = approved_while_the_store_failed().await;
+        let launch = launch.restart().await;
+        assert_eq!(launch.settled_at_start, 1);
+        assert_eq!(launch.promotion(&pending_id), "committed");
+
+        let launch = launch.restart().await;
+        assert_eq!(
+            launch.settled_at_start, 0,
+            "a second start commits nothing more"
+        );
+        assert_eq!(launch.promotion(&pending_id), "committed");
+        assert_eq!(
+            launch.shared_titles().await,
+            vec![TITLE.to_string()],
+            "the proposal's record is in the mob's shared memory once"
+        );
+        let _ = launch.shut_down().await;
+    }
+
+    /// The start that applies such an approval resolves the proposal with
+    /// it: a later dream that is asked the proposal's promotion again
+    /// raises no gate, and nothing is published twice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_proposal_whose_approval_was_applied_at_a_start_is_asked_by_no_later_dream() {
+        let (launch, proposal, _) = approved_while_the_store_failed().await;
+        let launch = launch.restart().await;
         assert_eq!(launch.settled_at_start, 1);
         assert!(launch.open_proposals().await.is_empty());
 

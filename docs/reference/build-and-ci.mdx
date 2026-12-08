@@ -665,7 +665,8 @@ request over its lib and bin targets (`--all-targets` of meerkat-mob took
 1226 s on run 38859112297, most of it its 54 test targets and lib test,
 which lint on the push). A red `push: main` run shows as a
 failed `CI gate` check on the main commit and blocks the release gate
-(`require_ci_green` needs a successful exact-main run).
+(`require_ci_green` needs a successful exact-main run, or one whose every
+failure sits in rows Core does not depend on).
 
 The classifier fails closed. Any `.rs`, `Cargo.toml`, `Cargo.lock`,
 `.cargo/`, nextest, toolchain, build-wrapper, or `ci.yml` change yields at
@@ -819,8 +820,11 @@ one group per commit (`main-main-<sha>`) and are never superseded:
 
 The `CI gate` job runs under `!cancelled()`, so a superseded run surfaces as
 cancelled rather than leaving a failed `CI gate` context on the head, and it
-never builds an exact-tree attestation; `require_ci_green` accepts only a run
-that completed with success. The
+never builds an exact-tree attestation, so no release gate accepts it. A run
+in which a row reached its time cap also concludes cancelled, since a job at
+its timeout is cancelled, but its gate ran and attested every job: the
+release gates judge that run by its attestation, as they judge a failed one
+(see [CD and distribution](/guides/cd-and-distribution)). The
 reusable BuildBuddy workflow (nightly and release) serializes its shared
 executor lifecycle with its own concurrency group; that group's
 `cancel-in-progress` is `false`.

@@ -1800,9 +1800,13 @@ def _check_ci_run_lookup(ci_block: list[str]) -> list[str]:
     its exact-tree attestation's product evidence shows every failure in rows
     Core does not depend on, judged by the release commit's first parent's
     copy of scripts/ci-product-evidence.mjs with the commit's changed paths
-    (never the checkout's own copy, a cancelled run, a release projection, a
-    run without that evidence, a parent without the reader, or a commit that
-    changes what decides the evidence or whose changes are unknown).
+    (never the checkout's own copy, a release projection, a run without that
+    evidence, a parent without the reader, or a commit that changes what
+    decides the evidence or whose changes are unknown). A run that concluded
+    cancelled is judged the same way: a row that reaches its time cap is
+    cancelled and GitHub then concludes the run cancelled, although its gate
+    ran and attested every job; a run cancelled before its gate left no
+    attestation and never counts.
     The step runs under node as actions/github-script v7 runs it, against a
     stub of the runs and artifacts APIs and a fake clock: once with the API
     applying its own filters, and once with an API that ignores them, where

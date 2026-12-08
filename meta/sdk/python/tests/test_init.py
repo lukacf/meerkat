@@ -34,10 +34,29 @@ class TestNewSymbolsExist:
         "TurnStarted", "TextDelta", "TextComplete",
         "ToolCallRequested", "ToolResultReceived", "TurnCompleted",
         "ToolExecutionStarted", "ToolExecutionCompleted", "UnknownEvent",
+        "Usage", "ProviderTokenAccounting",
         "auth", "memory",
     ])
     def test_symbol_exists(self, name):
         assert hasattr(meerkat_meta, name), f"{name} should be in public surface"
+
+
+class TestTerminalUsageExports:
+    """The types of a terminal event's ``usage`` are importable from the top
+    level and are the event module's own."""
+
+    NAMES = ["Usage", "ProviderTokenAccounting"]
+
+    @pytest.mark.parametrize("name", NAMES)
+    def test_symbol_is_exported_and_declared(self, name):
+        assert hasattr(meerkat_meta, name), f"{name} should be importable from meerkat_meta"
+        assert name in meerkat_meta.__all__, f"{name} should be declared in __all__"
+
+    def test_top_level_names_are_the_canonical_objects(self):
+        from meerkat_meta import events
+
+        assert meerkat_meta.Usage is events.Usage
+        assert meerkat_meta.ProviderTokenAccounting is events.ProviderTokenAccounting
 
 
 class TestIdentityFirstCustomizerExports:

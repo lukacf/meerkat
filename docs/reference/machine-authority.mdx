@@ -904,7 +904,7 @@ those controls; set `MACHINE_EXCLUSIVITY_GROUP=mob` to run a single group.
 
 At most two groups run concurrently. Each runner uses one TLC process
 with four workers, a 10 GiB heap and a 512 MiB young generation. Group limits
-are 45, 45, 100, 80 and 135 minutes respectively. These are projections: scale
+are 65, 45, 100, 80 and 135 minutes respectively. These are projections: scale
 the measured group and control time by the slow hosted factor 2.13, add 30
 minutes for setup, then allow at least 1.3 times that whole figure. Every later
 coverage addition must recalculate its group's budget. The coverage
@@ -986,11 +986,33 @@ by the caller's per-run cap, and uses the same worker and heap settings.
 The structural checker now proves another 76 pairs exclusive, leaving 290
 unresolved pairs. This shrinks the baseline, without adding reachable-state
 coverage: the model inputs and bounds have not changed. The action-firing
-ratchet allows 179 unresolved pairs with neither action firing for
-MeerkatMachine and 77 for MobMachine, and zero for every other machine: 256 of
+ratchet allows 101 unresolved pairs with neither action firing for
+MeerkatMachine and 77 for MobMachine, and zero for every other machine: 178 of
 290 in total. This is a different measurement from the 232 pairs blocked by
 empty domains. The nightly lane does not claim that all 290 pairs have been
 exercised, or that one representative owner covers every claim.
+
+A supplemental supervisor-rotation profile reaches all six Meerkat lifecycle
+phases through original actions and requires checked successors from 102 named
+actions. Its generated model, initializer, guards and invariants are unchanged.
+The supplement selects original Next disjuncts, supplies one typed string,
+session and run sample, and combines the original Deep constraints with a
+six-step bound. The canonical sweep and its domain census remain separate.
+
+Real TLC controls remove each payload sample, shorten the path, or plant an
+ambiguous guard in an action excluded from the selected Next relation. Missing
+coverage must fail even when invariant checking succeeds; the excluded sibling
+must still violate `NoAmbiguousTransition`. Only the deliberately empty-string
+control disables deadlock checking. The production witness retains it. The
+supplement has a three-minute cap further bounded by the caller's cap, and
+uses the same worker and heap budget. Its controls run only in the Meerkat
+group or an ungrouped local Make run, with `--no-tests=fail`.
+
+The 65-minute Meerkat group reserves 400 additional local seconds for the
+rotation supplement and controls alongside the existing context witness reserve.
+This establishes bounded coverage of selected values and paths, not arbitrary
+payloads or every unresolved pair. The lane prints the current joined census;
+its 102 required rotation actions remain independent of the static baseline.
 
 Boolean-literal folding is scoped to the guards the typed DSL can produce.
 A catalog fence rejects bare lenient reads compared with Boolean literals,

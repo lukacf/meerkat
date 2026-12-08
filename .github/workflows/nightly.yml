@@ -864,7 +864,7 @@ jobs:
       matrix:
         include:
           - group: meerkat
-            timeout_minutes: 45
+            timeout_minutes: 65
             machines:
               - meerkat_machine
           - group: mob
@@ -936,11 +936,12 @@ jobs:
       # WorkGraph reserves 300 more local seconds for its 117-second claim
       # witness and 166-second controls, within the 100-minute group budget.
       # Meerkat reserves 100 additional local seconds for the context-deferral
-      # witness and its real reachability/invariant controls; 45 minutes keeps
-      # the same 1.3x margin over the slow projection plus setup.
+      # witness and its real reachability/invariant controls.
       # The remaining group reserves another 10 local seconds for the
       # DetachedJob delivery witness (initially 1.27 s) and controls (5.14 s).
       # Its rounded 135-minute limit still exceeds 1.3x the slow projection.
+      # Meerkat reserves 400 more local seconds for its six-phase rotation
+      # witness and six controls, within the 65-minute group budget.
       # These remain projections until the grouped jobs run hosted.
       # A job timeout is cancellation, never a pass; a TLC cap is INCOMPLETE.
       TLC_RUN_CAP_SECS: "3300"

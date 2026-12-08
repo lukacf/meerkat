@@ -103,6 +103,13 @@ them.
 
 ### Fixed
 
+- Mob work-submission refusal guards no longer overlap when a request names
+  a stale session and the member is retiring or lacks a delivery route.
+  Callers keep the existing answers: `MemberNotFound` for retirement and
+  `NotExternallyAddressable` for missing external or peer-only internal
+  delivery, with `StaleSessionBinding` reserved for the remaining stale-session
+  cases.
+
 - **WorkGraph rollback correction to the 0.9.20 notes:** A realm with no waits can still have a `workgraph` schema that 0.9.19 cannot open. Enabling named audiences advances it to version 5, independently of waits, orders or register entries. To preserve a rollback point, stop all writers and back up the complete realm before upgrading. See the [upgrade guide](docs/guides/upgrading.mdx#workgraph-waits-what-to-know-before-you-roll-back).
 
 - Native model clients disable reqwest retries for ordinary requests as well as authorization-checked requests. An explicit provider or agent retry can still send another request; the HTTP client no longer makes that decision. Browser transport is unchanged.

@@ -84,6 +84,237 @@ fn option_some(value: KernelValue) -> KernelValue {
     )]))
 }
 
+/// A stale expected session must not compete with an earlier refusal. TLC
+/// found all three overlaps after roster recovery: external addressability,
+/// peer-only internal delivery, and retirement. Reach those states through
+/// ordinary signals, then compare the exhaustive kernel with the mutator's
+/// existing refusal priority, including requests that need no refusal.
+#[test]
+fn mob_submit_rejection_has_one_arm_and_preserves_refusal_priority() {
+    use meerkat_machine_schema::catalog::dsl::mob_machine::{
+        AgentIdentity, AgentRuntimeId, FenceToken, Generation, MobMachineAuthority,
+        MobMachineEffect, MobMachineInput, MobMachineMutator, MobMachineSignal, SessionId,
+        SpawnPolicyRuntimeMode, SubmitWorkRejectReasonKind as Reason, WorkOrigin,
+    };
+
+    let kernel = GeneratedMachineKernel::new(mob_machine());
+    let mut ambiguities = Vec::new();
+    let mut checked = 0;
+    for externally_addressable in [false, true] {
+        // A fresh peer-only member, one with a recovered session, and a
+        // retiring peer-only member are all reachable without fabricated state.
+        for (bound, retiring) in [(false, false), (true, false), (false, true)] {
+            let mut authority = MobMachineAuthority::new();
+            let mut state = kernel.initial_state().expect("initial Mob state");
+            let mut advance = |name: &str, fields, actual_signal| {
+                state = kernel
+                    .transition_signal(
+                        &state,
+                        &KernelSignal {
+                            variant: signal(name),
+                            fields,
+                        },
+                    )
+                    .expect("the recovery/retirement signal has one arm")
+                    .next_state;
+                authority
+                    .apply_signal(actual_signal)
+                    .expect("mutator reaches the same state");
+            };
+            advance(
+                "RecoverRosterMember",
+                BTreeMap::from([
+                    (
+                        field("agent_identity"),
+                        named_string("AgentIdentity", "member"),
+                    ),
+                    (
+                        field("agent_runtime_id"),
+                        named_string("AgentRuntimeId", "runtime"),
+                    ),
+                    (field("fence_token"), named_u64("FenceToken", 1)),
+                    (field("generation"), named_u64("Generation", 1)),
+                    (field("profile_name"), KernelValue::String("worker".into())),
+                    (
+                        field("runtime_mode"),
+                        named_variant("SpawnPolicyRuntimeMode", "TurnDriven"),
+                    ),
+                    (
+                        field("external_addressable"),
+                        KernelValue::Bool(externally_addressable),
+                    ),
+                ]),
+                MobMachineSignal::RecoverRosterMember {
+                    agent_identity: AgentIdentity::from("member"),
+                    agent_runtime_id: AgentRuntimeId::from("runtime"),
+                    fence_token: FenceToken(1),
+                    generation: Generation(1),
+                    profile_name: "worker".into(),
+                    runtime_mode: SpawnPolicyRuntimeMode::TurnDriven,
+                    external_addressable: externally_addressable,
+                },
+            );
+            if bound {
+                advance(
+                    "RecoverMemberSessionBinding",
+                    BTreeMap::from([
+                        (
+                            field("agent_identity"),
+                            named_string("AgentIdentity", "member"),
+                        ),
+                        (
+                            field("agent_runtime_id"),
+                            named_string("AgentRuntimeId", "runtime"),
+                        ),
+                        (
+                            field("bridge_session_id"),
+                            named_string("SessionId", "current"),
+                        ),
+                        (field("replacing"), KernelValue::None),
+                    ]),
+                    MobMachineSignal::RecoverMemberSessionBinding {
+                        agent_identity: AgentIdentity::from("member"),
+                        agent_runtime_id: AgentRuntimeId::from("runtime"),
+                        bridge_session_id: SessionId::from("current"),
+                        replacing: None,
+                    },
+                );
+            }
+            if retiring {
+                advance(
+                    "RetireMember",
+                    BTreeMap::from([
+                        (
+                            field("agent_identity"),
+                            named_string("AgentIdentity", "member"),
+                        ),
+                        (
+                            field("agent_runtime_id"),
+                            named_string("AgentRuntimeId", "runtime"),
+                        ),
+                        (field("fence_token"), named_u64("FenceToken", 1)),
+                        (field("session_id"), KernelValue::None),
+                    ]),
+                    MobMachineSignal::RetireMember {
+                        agent_identity: AgentIdentity::from("member"),
+                        agent_runtime_id: AgentRuntimeId::from("runtime"),
+                        fence_token: FenceToken(1),
+                        session_id: None,
+                    },
+                );
+            }
+            for (origin_name, origin) in [
+                ("External", WorkOrigin::External),
+                ("Internal", WorkOrigin::Internal),
+                ("Ingest", WorkOrigin::Ingest),
+            ] {
+                for expected_session in [None, Some("current"), Some("stale")] {
+                    for fence in [1, 2] {
+                        checked += 1;
+                        let expected = if fence != 1 {
+                            Some(Reason::StaleFenceToken)
+                        } else if retiring {
+                            Some(Reason::MemberNotFound)
+                        } else if (origin == WorkOrigin::External && !externally_addressable)
+                            || (origin == WorkOrigin::Internal && !bound)
+                        {
+                            Some(Reason::NotExternallyAddressable)
+                        } else if expected_session.is_some()
+                            && expected_session != bound.then_some("current")
+                        {
+                            Some(Reason::StaleSessionBinding)
+                        } else {
+                            None
+                        };
+                        let result = kernel.transition(
+                            &state,
+                            &KernelInput {
+                                variant: input("ResolveSubmitWorkRejection"),
+                                fields: BTreeMap::from([
+                                    (
+                                        field("agent_identity"),
+                                        named_string("AgentIdentity", "member"),
+                                    ),
+                                    (
+                                        field("agent_runtime_id"),
+                                        named_string("AgentRuntimeId", "runtime"),
+                                    ),
+                                    (field("fence_token"), named_u64("FenceToken", fence)),
+                                    (
+                                        field("expected_session_id"),
+                                        expected_session.map_or(KernelValue::None, |s| {
+                                            option_some(named_string("SessionId", s))
+                                        }),
+                                    ),
+                                    (field("origin"), named_variant("WorkOrigin", origin_name)),
+                                ]),
+                            },
+                        );
+                        match result {
+                            Ok(result) => {
+                                assert_eq!(result.next_state, state, "a refusal changes no state");
+                                let [answer] = result.effects.as_slice() else {
+                                    panic!("one refusal effect")
+                                };
+                                assert_eq!(answer.variant, effect("SubmitWorkRejected"));
+                                let reason = expected.expect("a refusal is required");
+                                assert_eq!(
+                                    answer.fields.get(&field("reason")),
+                                    Some(&named_variant(
+                                        "SubmitWorkRejectReasonKind",
+                                        &format!("{reason:?}")
+                                    ))
+                                );
+                            }
+                            Err(TransitionRefusal::NoMatchingTransition { .. }) => {
+                                assert_eq!(expected, None);
+                            }
+                            Err(TransitionRefusal::AmbiguousTransition { transitions, .. }) => {
+                                ambiguities.push(format!("external={externally_addressable} bound={bound} retiring={retiring} origin={origin_name} expected_session={expected_session:?} fence={fence}: {transitions:?}"));
+                            }
+                            Err(error) => panic!("unexpected refusal: {error}"),
+                        }
+                        let before = authority.state().clone();
+                        let actual = MobMachineMutator::apply(
+                            &mut authority,
+                            MobMachineInput::ResolveSubmitWorkRejection {
+                                agent_identity: AgentIdentity::from("member"),
+                                agent_runtime_id: AgentRuntimeId::from("runtime"),
+                                fence_token: FenceToken(fence),
+                                expected_session_id: expected_session.map(SessionId::from),
+                                origin,
+                            },
+                        );
+                        match expected {
+                            Some(reason) => {
+                                let actual = actual.expect("the existing refusal still applies");
+                                let [
+                                    MobMachineEffect::SubmitWorkRejected {
+                                        reason: actual_reason,
+                                        ..
+                                    },
+                                ] = actual.effects()
+                                else {
+                                    panic!("one refusal effect")
+                                };
+                                assert_eq!(*actual_reason, reason);
+                            }
+                            None => assert!(actual.is_err(), "no refusal should be manufactured"),
+                        }
+                        assert_eq!(authority.state(), &before);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 108);
+    assert!(
+        ambiguities.is_empty(),
+        "refusal guards overlap:\n{}",
+        ambiguities.join("\n")
+    );
+}
+
 fn identity_reconciliation_fields(
     intent: &str,
     session_creation_receipt: &str,

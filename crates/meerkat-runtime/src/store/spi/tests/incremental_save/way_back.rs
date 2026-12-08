@@ -34,6 +34,43 @@ fn in_id_order(mut ids: Vec<LogicalRuntimeId>) -> Vec<LogicalRuntimeId> {
     ids
 }
 
+/// How many journal operations in `runtime`'s visible rows on the host name
+/// a manifest or a segment, spilled rows included: zero once nothing of the
+/// segmented form is left on the host, not even a superseded row.
+fn segment_operations(host: &TestHost, runtime: &LogicalRuntimeId) -> usize {
+    fn naming_segments(operations: &[RowOp]) -> usize {
+        operations
+            .iter()
+            .filter(|operation| match operation {
+                RowOp::Put(key, _) | RowOp::PutChunk(key, _) | RowOp::Delete(key) => {
+                    key == "ssm" || key == "wptm" || key.starts_with("sg/")
+                }
+                RowOp::Reset | RowOp::Spill(_) => false,
+            })
+            .count()
+    }
+    let window = host_window(host, runtime);
+    let mut found = 0;
+    for index in window.start..window.end {
+        let row = host
+            .row_at(ScopeKind::Session, &window.name, index)
+            .expect("a visible row");
+        let operations = codec::decode_row(&row).expect("the row decodes");
+        found += naming_segments(&operations);
+        for operation in operations {
+            if let RowOp::Spill(chunk) = operation {
+                let packed = chunk_bytes(host, chunk.name.as_str());
+                for inner in codec::unpack_rows(&packed).expect("the spill unpacks") {
+                    found += naming_segments(
+                        &codec::decode_row(&inner).expect("the spilled row decodes"),
+                    );
+                }
+            }
+        }
+    }
+    found
+}
+
 /// Open the realm over `host`, once the last writer's lease ended, as a
 /// release without segments does.
 async fn open_without_segments(
@@ -236,6 +273,10 @@ async fn a_release_without_segments_serves_the_realm_once_every_document_was_sav
     );
     assert!(!listing.is_clear());
     assert!(host_image(&host) == before, "the listing wrote nothing");
+    assert!(
+        segment_operations(&host, &written.idle_id) > 0,
+        "before the call the idle session's rows carry its segments"
+    );
 
     let report = opened
         .1
@@ -253,6 +294,17 @@ async fn a_release_without_segments_serves_the_realm_once_every_document_was_sav
         whole_form(true),
         "the run's two documents are whole"
     );
+    for id in written.segmented() {
+        assert!(
+            host_window(&host, &id).start > 0,
+            "the save started the rows of {id:?} over"
+        );
+        assert_eq!(
+            segment_operations(&host, &id),
+            0,
+            "no row of {id:?} names a manifest or a segment any more"
+        );
+    }
     assert!(
         !opened
             .1
@@ -657,7 +709,17 @@ async fn a_session_that_does_not_hold_together_is_named_and_the_others_are_saved
         listing.segmented,
         in_id_order(vec![broken_id.clone(), sound_id.clone()])
     );
-    let before = stored_form(&host, &broken_id);
+    // The broken session's scope as the host holds it: its version, its
+    // head and its rows.
+    let broken_scope = |host: &TestHost| {
+        let prefix = runtime_scope_prefix(&broken_id);
+        host.scopes_of(ScopeKind::Session)
+            .into_iter()
+            .find(|(name, _)| name.starts_with(&prefix))
+            .map(|(_, scope)| (scope.version.get(), scope.head, scope.rows))
+            .expect("the session's scope is on the host")
+    };
+    let before = broken_scope(&host);
 
     let report = opened
         .1
@@ -675,12 +737,59 @@ async fn a_session_that_does_not_hold_together_is_named_and_the_others_are_saved
         unsaved.cause
     );
     assert_eq!(stored_form(&host, &sound_id), whole_form(false));
-    assert_eq!(
-        stored_form(&host, &broken_id),
-        before,
+    assert!(
+        broken_scope(&host) == before,
         "nothing of the session that does not hold together was rewritten"
     );
     assert!(committed_document(&opened.1, &sound_id).await == document(&sound));
+}
+
+// A call dropped while a session's batch is in flight. The batch runs on a
+// task that owns the session's scope, so it lands and is adopted without its
+// caller: the session is whole on the host, nothing refuses, and the next
+// call finds nothing left to save.
+#[tokio::test]
+async fn a_call_dropped_during_a_batch_leaves_the_session_whole_and_nothing_refusing() {
+    let host = segmented_host();
+    let opened = open(&host).await;
+    // A short document: its whole form is one value in the batch, with no
+    // chunk batch before it, so one commit is in flight.
+    let session = long_session(1, 16 * 1024);
+    let runtime_id = LogicalRuntimeId::for_session(session.id());
+    commit_base(&opened.1, &runtime_id, &session).await;
+    host.declare_segmented_documents(false);
+    let (realm, store) = reopen(&host, opened).await;
+    let store = Arc::new(store);
+
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let started = host.commits_started.load(Ordering::Acquire);
+    *host.commit_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let call = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move { store.save_session_documents_whole().await })
+    };
+    while host.commits_started.load(Ordering::Acquire) == started {
+        tokio::task::yield_now().await;
+    }
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    *host.commit_gate.lock().unwrap() = None;
+    gate.notify_one();
+
+    // The next call waits for the session's lock, which the batch's task
+    // holds until the batch settled.
+    let report = store
+        .save_session_documents_whole()
+        .await
+        .expect("the next call answers");
+    assert!(report.saved.is_empty() && report.is_clear(), "{report:?}");
+    assert_eq!(
+        report.whole, 1,
+        "the dropped call's batch saved the session"
+    );
+    assert_eq!(stored_form(&host, &runtime_id), whole_form(false));
+    assert!(realm.realm_poisoned().is_none() && !realm.has_poisoned_scopes());
+    assert!(committed_document(&store, &runtime_id).await == document(&session));
 }
 
 // A session the store refuses (here a quarantined one: the host reports a

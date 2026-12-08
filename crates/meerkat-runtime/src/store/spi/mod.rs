@@ -38,6 +38,15 @@
 //! form whatever is declared, and puts a segmented document together only
 //! after it checked every segment against its digest.
 //!
+//! A release without the segmented layout cannot read a session that holds
+//! segments, and no turn saves an archived session, or the session of a
+//! retired or destroyed member, again. A host that withdrew the declaration
+//! therefore has [`SpiRuntimeStore::save_session_documents_whole`]: it saves
+//! whole every document the realm still holds as segments, each session in
+//! one batch that checkpoints the session's journal, and
+//! [`SpiRuntimeStore::sessions_holding_segments`] lists the sessions that
+//! still hold any. Nothing calls either at an open.
+//!
 //! # Boot and memory
 //!
 //! A boot lists every head once. The pinned entries of every runtime are
@@ -71,7 +80,10 @@
 //! [`realm::CHECKPOINT_MIN_BYTES`], whichever is larger, its next commit
 //! writes the live image and drops every earlier row in one batch. Only a
 //! loaded scope is checkpointed: a body that stays on the host keeps its
-//! rows until its next commit.
+//! rows until its next commit. An adapter can ask for a checkpoint whatever
+//! a scope's rows amount to (`ScopeState::checkpoint_at_next_commit`): the
+//! call that saves segmented session documents whole does, so that no row
+//! that carried a segment stays on the host.
 //!
 //! # Limits of this adapter
 //!

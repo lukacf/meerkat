@@ -686,6 +686,102 @@ async fn a_change_set_over_the_batch_limit_spills_and_reloads() {
     assert_eq!(image, expected);
 }
 
+// The two halves of a body's read ([`SpiRealm::fold_rows_of`] and
+// [`SpiRealm::load_folded`]). A scope holds forty entries whose change set
+// spilled to a chunk, an entry kept as a chunk of its own, a small entry, and
+// no longer an entry that was removed. The fold of its rows names exactly
+// the entries the scope holds; it reads the scope's rows and the spill, and
+// not the chunk of the entry kept as one; the scope stays unloaded. Finishing
+// the load reads that chunk and answers the body a plain load answers.
+#[tokio::test]
+async fn a_fold_names_every_entry_and_reads_no_entry_kept_as_a_chunk() {
+    let host = Arc::new(TestHost::new());
+    let realm = SpiRealm::open(Arc::clone(&host) as _, SpiRealmConfig::default())
+        .await
+        .unwrap();
+    let id = ScopeId::new(TEST_FAMILY, "folded");
+    let wide: Vec<_> = (0..40)
+        .map(|index| {
+            (
+                format!("entry/{index}"),
+                Some(Arc::new(vec![index as u8; INLINE_VALUE_LIMIT - 64])),
+            )
+        })
+        .collect();
+    commit_one(&realm, &id, ScopeDelta::Changes(wide))
+        .await
+        .unwrap();
+    commit_one(
+        &realm,
+        &id,
+        ScopeDelta::Changes(vec![
+            (
+                "big".into(),
+                Some(Arc::new(vec![7_u8; INLINE_VALUE_LIMIT + 1])),
+            ),
+            ("gone".into(), Some(Arc::new(b"for now".to_vec()))),
+            ("small".into(), Some(Arc::new(b"small".to_vec()))),
+        ]),
+    )
+    .await
+    .unwrap();
+    commit_one(
+        &realm,
+        &id,
+        ScopeDelta::Changes(vec![("gone".into(), None)]),
+    )
+    .await
+    .unwrap();
+    let (realm, expected) = reload(&host, realm).await;
+    assert_eq!(
+        expected.len(),
+        42,
+        "forty entries, the big one, the small one"
+    );
+
+    drop(realm);
+    host.expire_lease();
+    let realm = SpiRealm::open(Arc::clone(&host) as _, SpiRealmConfig::default())
+        .await
+        .unwrap();
+    let cell = realm
+        .claim(TEST_FAMILY)
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("the scope is listed");
+    let mut state = cell.lock().await;
+    let chunks_read = |host: &TestHost| -> BTreeSet<String> {
+        host.take_calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                HostCall::ReadRows { name, .. } if name.starts_with("ch:") => Some(name),
+                _ => None,
+            })
+            .collect()
+    };
+
+    host.take_calls();
+    let rows = realm.fold_rows_of(&mut state).await.expect("the rows fold");
+    assert_eq!(
+        rows.entry_keys().collect::<Vec<_>>(),
+        expected.keys().map(String::as_str).collect::<Vec<_>>(),
+        "the fold names the entries the scope holds"
+    );
+    assert!(!state.is_loaded(), "the fold leaves the scope unloaded");
+    let spill = chunks_read(&host);
+    assert_eq!(spill.len(), 1, "the fold reads the spill: {spill:?}");
+
+    let body = realm
+        .load_folded(&mut state, rows)
+        .await
+        .expect("the load finishes");
+    let entry = chunks_read(&host);
+    assert_eq!(entry.len(), 1, "the entry's chunk is read: {entry:?}");
+    assert!(spill.is_disjoint(&entry), "and it is not the spill");
+    assert!(body == expected, "the body is the one a plain load answers");
+}
+
 // Unrun until the candidate's validation.
 #[tokio::test]
 async fn a_checkpoint_drops_every_earlier_row_in_one_batch() {
@@ -721,6 +817,78 @@ async fn a_checkpoint_drops_every_earlier_row_in_one_batch() {
     assert!(scope.start > 0, "the checkpoint dropped the earlier rows");
     let (_realm, image) = reload(&host, realm).await;
     assert_eq!(image.get("hot"), Some(&value(round)));
+}
+
+// A checkpoint the adapter asks for ([`ScopeState::checkpoint_at_next_commit`]).
+// A scope's rows are far below the size at which the journal checkpoints by
+// itself, so a full image committed to it appends a row: it sets what
+// differs, removes what the image lacks, and every earlier row stays. Once
+// the adapter asked, the next full image starts the rows over in its one
+// batch and drops every earlier row, whatever the scope's size. The request
+// is spent by that checkpoint: a further full image appends again. The
+// scope reloads as its last image.
+#[tokio::test]
+async fn a_checkpoint_the_adapter_asks_for_is_written_by_the_next_full_image() {
+    let host = Arc::new(TestHost::new());
+    let realm = SpiRealm::open(Arc::clone(&host) as _, SpiRealmConfig::default())
+        .await
+        .unwrap();
+    let id = ScopeId::new(TEST_FAMILY, "asked");
+    let image = |entries: &[(&str, &str)]| {
+        ScopeDelta::Full(
+            entries
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), Arc::new(value.as_bytes().to_vec())))
+                .collect(),
+        )
+    };
+    let window = |host: &TestHost| {
+        let scope = host
+            .window_of(ScopeKind::Record, "tst:")
+            .expect("the scope is on the host");
+        (scope.start, scope.end)
+    };
+
+    commit_one(&realm, &id, image(&[("kept", "one"), ("gone", "two")]))
+        .await
+        .unwrap();
+    commit_one(&realm, &id, image(&[("kept", "one"), ("new", "three")]))
+        .await
+        .unwrap();
+    assert_eq!(
+        window(&host),
+        (0, 2),
+        "a full image the journal does not want as a checkpoint appends a row"
+    );
+    assert!(!realm.cell(&id).lock().await.wants_full_image());
+
+    realm.cell(&id).lock().await.checkpoint_at_next_commit();
+    assert!(realm.cell(&id).lock().await.wants_full_image());
+    commit_one(&realm, &id, image(&[("kept", "one"), ("new", "three")]))
+        .await
+        .unwrap();
+    assert_eq!(
+        window(&host),
+        (2, 3),
+        "the image asked for started the rows over and dropped the earlier ones"
+    );
+    assert!(
+        !realm.cell(&id).lock().await.wants_full_image(),
+        "the request is spent"
+    );
+
+    commit_one(&realm, &id, image(&[("kept", "four"), ("new", "three")]))
+        .await
+        .unwrap();
+    assert_eq!(window(&host), (2, 4), "a further full image appends again");
+    let (_realm, reloaded) = reload(&host, realm).await;
+    assert_eq!(
+        reloaded
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_slice()))
+            .collect::<Vec<_>>(),
+        [("kept", "four".as_bytes()), ("new", "three".as_bytes())]
+    );
 }
 
 // Unrun until the candidate's validation.

@@ -38,6 +38,14 @@
 //! With nothing declared, and no manifest in the scope, a call's changes pass
 //! through untouched.
 //!
+//! A session that no turn saves again (an archived one, a retired or
+//! destroyed member's) keeps the form it has. For a host that withdrew the
+//! declaration, the runtime store saves every such document whole at once
+//! (`SpiRuntimeStore::save_session_documents_whole`): it finds the scopes
+//! that hold an entry of this layout ([`is_segment_entry`],
+//! [`SegmentedDocuments::held_in`]) and commits each one's full image as a
+//! checkpoint, through [`SegmentedDocuments::export_image`] like any other.
+//!
 //! # Limits
 //!
 //! - The segments are ordinary row entries: a superseded one stays in the
@@ -47,7 +55,9 @@
 //! - The manifest is written whole at every save of its document: 36 bytes
 //!   per segment, about one and a half thousandths of the document.
 //! - A release that does not know the segmented form refuses the runtime:
-//!   its importer names the entry group it does not know.
+//!   its importer names the entry group it does not know. That refusal
+//!   poisons the runtime's scope in such a release, or fails its open when
+//!   recovery must act on the runtime.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
@@ -369,6 +379,13 @@ fn segment_digest(key: &str) -> Result<[u8; 32], SpiError> {
         .and_then(codec::unhex32)
 }
 
+/// Whether `key` is an entry only the segmented layout writes: a manifest or
+/// a segment. A release without that layout refuses a scope that holds one.
+pub(super) fn is_segment_entry(key: &str) -> bool {
+    let group = key.split_once('/').map_or(key, |(group, _)| group);
+    group == SEGMENT_GROUP || group == SESSION_MANIFEST || group == CANDIDATE_MANIFEST
+}
+
 /// The two documents of a runtime, each with the key of its whole value and
 /// of its manifest.
 const DOCUMENTS: [(&str, &str); 2] = [
@@ -394,6 +411,12 @@ pub(super) struct SegmentedDocuments {
     /// Whether a save writes a document as segments.
     segmented: bool,
     stored: StdMutex<HashMap<String, Stored>>,
+    /// The runtimes whose scope was examined while their body was not in
+    /// memory and held no entry of the segmented layout
+    /// ([`Self::note_whole`]). A runtime leaves the set when its body loads.
+    /// Until then its scope does not change: every commit of a scope loads
+    /// the body first.
+    found_whole: StdMutex<HashSet<String>>,
     /// Test support: this layer does nothing at all
     /// ([`Self::absent_for_test`]).
     #[cfg(test)]
@@ -405,6 +428,7 @@ impl SegmentedDocuments {
         Self {
             segmented: matches!(layout, SessionDocumentLayout::Segmented),
             stored: StdMutex::new(HashMap::new()),
+            found_whole: StdMutex::new(HashSet::new()),
             #[cfg(test)]
             absent: false,
         }
@@ -419,8 +443,42 @@ impl SegmentedDocuments {
         Self {
             segmented: false,
             stored: StdMutex::new(HashMap::new()),
+            found_whole: StdMutex::new(HashSet::new()),
             absent: true,
         }
+    }
+
+    /// Whether the host declares the segmented layout.
+    pub(super) fn segmented(&self) -> bool {
+        self.segmented
+    }
+
+    /// Whether a scope whose body is in memory holds an entry of the
+    /// segmented layout: a manifest, or a segment (one that no manifest
+    /// names counts too, since a release without the layout refuses it).
+    pub(super) fn held_in(state: &ScopeState) -> bool {
+        [SESSION_MANIFEST, CANDIDATE_MANIFEST, SEGMENT_GROUP]
+            .iter()
+            .any(|group| !state.entry_keys_in_group(group).is_empty())
+    }
+
+    /// Remember that `runtime_id`'s scope, examined under its lock while its
+    /// body was not in memory, holds no entry of the segmented layout.
+    pub(super) fn note_whole(&self, runtime_id: &str) {
+        self.found_whole
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(runtime_id.to_string());
+    }
+
+    /// Whether `runtime_id`'s scope was found without an entry of the
+    /// segmented layout and its body has not loaded since
+    /// ([`Self::note_whole`]).
+    pub(super) fn found_whole(&self, runtime_id: &str) -> bool {
+        self.found_whole
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(runtime_id)
     }
 
     fn stored_of(&self, runtime_id: &str) -> Stored {
@@ -632,6 +690,12 @@ impl SegmentedDocuments {
         if self.absent {
             return Ok(body);
         }
+        // The body is on its way into memory: what an examination of the
+        // unloaded scope found no longer stands for it.
+        self.found_whole
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(runtime_id);
         let first = format!("{SEGMENT_GROUP}/");
         // The key after every key of the group: `/` is followed by `0`.
         let past = format!("{SEGMENT_GROUP}0");
@@ -855,6 +919,31 @@ mod tests {
             manifest.assemble(&shorter),
             Err(SpiError::Corrupt(_))
         ));
+    }
+
+    #[test]
+    fn only_manifests_and_segments_are_entries_of_the_segmented_layout() {
+        for key in [
+            SESSION_MANIFEST,
+            CANDIDATE_MANIFEST,
+            SEGMENT_GROUP,
+            "sg/00ff",
+        ] {
+            assert!(is_segment_entry(key), "{key}");
+        }
+        for key in [
+            SESSION_WHOLE,
+            CANDIDATE_WHOLE,
+            "wpt",
+            "sa",
+            "cat",
+            "is/sg",
+            "sgx/00ff",
+            "ssm2",
+            "s",
+        ] {
+            assert!(!is_segment_entry(key), "{key}");
+        }
     }
 
     #[test]

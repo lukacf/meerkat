@@ -457,6 +457,9 @@ pub struct ScopeState {
     /// Chunks referenced from rows of the window (spills), by row index.
     row_chunks: Vec<(u64, ChunkRef)>,
     body: Body,
+    /// The adapter asked for the scope's next commit that carries its full
+    /// image to be a checkpoint ([`Self::checkpoint_at_next_commit`]).
+    checkpoint_asked: bool,
     /// The scope's classification, cached from the writer fence.
     classification: Classification,
 }
@@ -474,6 +477,7 @@ impl ScopeState {
             since_checkpoint: 0,
             row_chunks: Vec::new(),
             body: Body::Loaded,
+            checkpoint_asked: false,
             classification: Classification::Usable,
         }
     }
@@ -508,6 +512,7 @@ impl ScopeState {
             } else {
                 Body::Unloaded
             },
+            checkpoint_asked: false,
             classification: Classification::Usable,
         })
     }
@@ -559,13 +564,23 @@ impl ScopeState {
     }
 
     /// Whether the next commit should carry the scope's full image, so the
-    /// journal writes a checkpoint (rows since the last checkpoint pass
-    /// `max(4 x live bytes, 256 KiB)`: [`CHECKPOINT_FACTOR`],
-    /// [`CHECKPOINT_MIN_BYTES`]).
+    /// journal writes a checkpoint: rows since the last checkpoint pass
+    /// `max(4 x live bytes, 256 KiB)` ([`CHECKPOINT_FACTOR`],
+    /// [`CHECKPOINT_MIN_BYTES`]), or the adapter asked for one
+    /// (`checkpoint_at_next_commit`).
     #[must_use]
     pub fn wants_full_image(&self) -> bool {
-        self.since_checkpoint
-            > (CHECKPOINT_FACTOR.saturating_mul(self.live_bytes)).max(CHECKPOINT_MIN_BYTES)
+        self.checkpoint_asked
+            || self.since_checkpoint
+                > (CHECKPOINT_FACTOR.saturating_mul(self.live_bytes)).max(CHECKPOINT_MIN_BYTES)
+    }
+
+    /// Ask for a checkpoint whatever the scope's rows amount to: the next
+    /// commit that carries the scope's full image starts its rows over with
+    /// that image and drops every earlier row in the same batch. For a
+    /// commit that must leave nothing of the earlier rows on the host.
+    pub(crate) fn checkpoint_at_next_commit(&mut self) {
+        self.checkpoint_asked = true;
     }
 
     /// The committed entry keys under `group` (the entry `group` itself and
@@ -1128,6 +1143,21 @@ type FoldedBody = (
     BTreeMap<String, Stamp>,
     Vec<(u64, ChunkRef)>,
 );
+
+/// The rows of an unloaded scope, folded and not installed
+/// ([`SpiRealm::fold_rows_of`]): which row entries the scope holds, known
+/// before the chunk of any entry is read. [`SpiRealm::load_folded`] turns it
+/// into the scope's body.
+pub(crate) struct FoldedRows {
+    folded: FoldedBody,
+}
+
+impl FoldedRows {
+    /// The keys of the row entries the scope holds.
+    pub(crate) fn entry_keys(&self) -> impl Iterator<Item = &str> {
+        self.folded.1.keys().map(String::as_str)
+    }
+}
 
 /// Clears the realm's re-acquire slot when the re-acquire task ends, however
 /// it ends.
@@ -2839,9 +2869,58 @@ impl SpiRealm {
         Ok(values)
     }
 
+    /// Fold a scope's rows without loading its body: the first half of
+    /// [`Self::load_body`]. The chunk of no entry is read, so a caller that
+    /// asks only which entries the scope holds reads the scope's rows (and
+    /// the chunks its rows spilled to) and nothing else. `state` stays as it
+    /// was, unloaded; [`Self::load_folded`] finishes the load.
+    ///
+    /// A poisoned or quarantined scope refuses first, and a read that
+    /// answers a typed conflict quarantines the scope, as in
+    /// [`Self::load_body`].
+    pub(crate) async fn fold_rows_of(
+        &self,
+        state: &mut ScopeState,
+    ) -> Result<FoldedRows, SpiError> {
+        self.check_scope(state)?;
+        match self.fold_rows(state).await {
+            Ok(folded) => Ok(FoldedRows { folded }),
+            Err(error) => Err(self.load_failed(state, error)),
+        }
+    }
+
+    /// Finish the load [`Self::fold_rows_of`] began for `state`, which the
+    /// caller kept locked since: read the entries kept as chunks and answer
+    /// the body as [`Self::load_body`] does. The scope counts as loaded only
+    /// once the adapter installed the values and called
+    /// [`ScopeState::mark_loaded`].
+    pub(crate) async fn load_folded(
+        &self,
+        state: &mut ScopeState,
+        rows: FoldedRows,
+    ) -> Result<BTreeMap<String, Arc<Vec<u8>>>, SpiError> {
+        let (values, stamps, row_chunks) = match self.read_entry_chunks(rows.folded).await {
+            Ok(folded) => folded,
+            Err(error) => return Err(self.load_failed(state, error)),
+        };
+        state.rows = stamps;
+        state.row_chunks = row_chunks;
+        self.collect_owned_garbage(state).await;
+        Ok(values)
+    }
+
     /// The body of a scope that has an incarnation, read and folded: its
     /// values, its stamps and the chunks its rows spill to.
     async fn fold_body(&self, state: &ScopeState) -> Result<FoldedBody, SpiError> {
+        let folded = self.fold_rows(state).await?;
+        self.read_entry_chunks(folded).await
+    }
+
+    /// The rows of a scope that has an incarnation, read and folded into its
+    /// row entries: the values kept inline, every entry's stamp, and the
+    /// chunks the rows spill to. An entry kept as a chunk has its stamp and
+    /// no value yet ([`Self::read_entry_chunks`]).
+    async fn fold_rows(&self, state: &ScopeState) -> Result<FoldedBody, SpiError> {
         let Some(name) = state.name.clone() else {
             return Ok((BTreeMap::new(), BTreeMap::new(), Vec::new()));
         };
@@ -2887,6 +2966,14 @@ impl SpiRealm {
                 index += 1;
             }
         }
+        Ok((values, stamps, row_chunks))
+    }
+
+    /// Read the value of every entry a fold left as a chunk: the second half
+    /// of a body's read. Only an entry that survived the whole window is
+    /// read.
+    async fn read_entry_chunks(&self, folded: FoldedBody) -> Result<FoldedBody, SpiError> {
+        let (mut values, mut stamps, row_chunks) = folded;
         for (key, stamp) in &mut stamps {
             if let Some(chunk) = &stamp.chunk {
                 let value = Arc::new(self.read_chunk(chunk).await?);
@@ -3792,6 +3879,7 @@ impl SpiRealm {
             state.rows.clear();
             state.row_chunks.clear();
             state.since_checkpoint = plan.rows.iter().map(|row| row.len() as u64).sum();
+            state.checkpoint_asked = false;
         } else {
             state.since_checkpoint += plan.rows.iter().map(|row| row.len() as u64).sum::<u64>();
         }

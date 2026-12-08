@@ -9,7 +9,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = unsafe { meerkat_sqlite::disable_memory_statistics_at_process_start() };
     // The worker count follows meerkat's `RKAT_WORKER_THREADS`, then
     // `TOKIO_WORKER_THREADS`, as for the gateways; unset, Tokio starts one
-    // worker per available CPU.
+    // worker per available CPU. Unlike the gateways' runtime, this one does
+    // not pass `meerkat_runtime::host_stack::mark_runtime_thread`: the
+    // process hosts no session (a host deploy runs `rkat` as a process of
+    // its own), so no wait for an operations registry's durable write is
+    // ever made on these workers.
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
     runtime.enable_all();
     if let Some(workers) = meerkat_runtime::host_stack::worker_threads_from_env()? {

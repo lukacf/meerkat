@@ -417,6 +417,14 @@ impl InMemoryHostStore {
         realm.landed.insert(batch.commit_id().clone(), print);
         Ok(())
     }
+
+    /// What remains now of the current holder's lease, zero when none is
+    /// live: what an acquire reads before it decides, read without
+    /// acquiring.
+    pub(crate) fn live_lease(&self) -> Duration {
+        let realm = self.realm();
+        realm.live_lease(self.now(&realm))
+    }
 }
 
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]

@@ -503,6 +503,292 @@ impl HostStore for StaleRelist {
     }
 }
 
+/// More yields than any row polls a call before it drops it: a handle that
+/// stops this often is still in its call when a row cuts it.
+const STOPS: usize = 16;
+
+/// Stops at `stops` yields, as a call that waits on a request does.
+async fn stop(stops: usize) {
+    for _ in 0..stops {
+        YieldOnce::default().await;
+    }
+}
+
+/// How a [`SteppedAcquire`] handle's acquire takes its steps.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AcquireSteps {
+    /// The reference store's acquire with stops around it: `before` yields
+    /// before the store decides it, `after` yields between its grant and the
+    /// handle's answer. No answer changes.
+    Stops { before: usize, after: usize },
+    /// The handle keeps the grant the store gave a call its caller dropped,
+    /// and answers it in the handle's next call without asking the store.
+    KeepsGrant,
+    /// The handle keeps that an acquire its caller dropped may go on (no
+    /// live holder stood in its way, or it was a takeover), and finishes it
+    /// in the handle's next call, whatever mode that call is in.
+    KeepsDecision,
+    /// The handle keeps the holder's remaining lease as an acquire its
+    /// caller dropped read it, and a later call's grant carries that
+    /// reading.
+    KeepsLease,
+}
+
+/// How many acquires of a [`SteppedAcquire`] realm were dropped in flight:
+/// before the store decided them, and after it granted them.
+#[derive(Default)]
+struct Cuts {
+    before: AtomicU64,
+    after: AtomicU64,
+}
+
+/// Counts a call dropped here, unless the call got past.
+struct Cut<'a> {
+    cuts: &'a AtomicU64,
+    counts: bool,
+}
+
+impl<'a> Cut<'a> {
+    fn here(cuts: &'a AtomicU64) -> Self {
+        Self { cuts, counts: true }
+    }
+
+    fn passed(mut self) {
+        self.counts = false;
+    }
+}
+
+impl Drop for Cut<'_> {
+    fn drop(&mut self) {
+        if self.counts {
+            self.cuts.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// A handle over the reference store whose acquire takes its steps one at a
+/// time, as a remote store's acquire does, so that a row can drop it part
+/// way. The reference store's own acquire never stops.
+struct SteppedAcquire {
+    inner: Arc<InMemoryHostStore>,
+    steps: AcquireSteps,
+    cuts: Arc<Cuts>,
+    /// The grant a dropped call was given.
+    grant: Mutex<Option<FenceGrant>>,
+    /// The holder's remaining lease as a dropped call read it.
+    lease: Mutex<Option<Duration>>,
+}
+
+impl SteppedAcquire {
+    fn kept_grant(&self) -> std::sync::MutexGuard<'_, Option<FenceGrant>> {
+        self.grant.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn kept_lease(&self) -> std::sync::MutexGuard<'_, Option<Duration>> {
+        self.lease.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Hands out a new [`SteppedAcquire`] handle per open, over one store: what
+/// a handle keeps of a dropped acquire is its own.
+struct SteppedAcquireFactory {
+    memory: Arc<InMemoryHostStore>,
+    steps: AcquireSteps,
+    cuts: Arc<Cuts>,
+}
+
+impl SteppedAcquireFactory {
+    fn new(steps: AcquireSteps) -> Self {
+        Self {
+            memory: Arc::new(InMemoryHostStore::new()),
+            steps,
+            cuts: Arc::new(Cuts::default()),
+        }
+    }
+}
+
+#[async_trait]
+impl HostStoreFactory for SteppedAcquireFactory {
+    async fn open(&self) -> Result<Arc<dyn HostStore>, ConformanceFailure> {
+        Ok(Arc::new(SteppedAcquire {
+            inner: Arc::clone(&self.memory),
+            steps: self.steps,
+            cuts: Arc::clone(&self.cuts),
+            grant: Mutex::new(None),
+            lease: Mutex::new(None),
+        }))
+    }
+
+    async fn lapse_fence_leases(&self) -> Result<(), ConformanceFailure> {
+        self.memory.lapse_fence_leases();
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl HostStore for SteppedAcquire {
+    async fn acquire_fence(&self, mode: AcquireMode) -> Result<FenceGrant, HostStoreError> {
+        match self.steps {
+            AcquireSteps::Stops { before, after } => {
+                let cut = Cut::here(&self.cuts.before);
+                stop(before).await;
+                cut.passed();
+                let answer = self.inner.acquire_fence(mode).await;
+                if answer.is_ok() {
+                    let cut = Cut::here(&self.cuts.after);
+                    stop(after).await;
+                    cut.passed();
+                }
+                answer
+            }
+            AcquireSteps::KeepsGrant => {
+                // A grant a dropped call of this handle was given is
+                // answered as it was, without asking the store.
+                let kept = self.kept_grant().take();
+                if let Some(grant) = kept {
+                    return Ok(grant);
+                }
+                let grant = self.inner.acquire_fence(mode).await?;
+                *self.kept_grant() = Some(grant);
+                // The answer is on its way: a caller that drops the call
+                // here never sees it.
+                stop(STOPS).await;
+                *self.kept_grant() = None;
+                Ok(grant)
+            }
+            AcquireSteps::KeepsDecision | AcquireSteps::KeepsLease => {
+                let kept = *self.kept_lease();
+                let live = self.inner.live_lease();
+                // A handle that keeps the decision goes on with it. Any
+                // other reads the fence in this call and applies the call's
+                // mode to it.
+                let goes_on = kept.is_some() && self.steps == AcquireSteps::KeepsDecision;
+                if !goes_on && mode == AcquireMode::Exclusive && !live.is_zero() {
+                    return self.inner.acquire_fence(AcquireMode::Exclusive).await;
+                }
+                let lease = kept.unwrap_or(live);
+                *self.kept_lease() = Some(lease);
+                // Decided, not granted yet: a caller that drops the call
+                // here leaves the decision and the lease reading behind.
+                stop(STOPS).await;
+                let grant = self.inner.acquire_fence(AcquireMode::Takeover).await?;
+                *self.kept_lease() = None;
+                Ok(FenceGrant {
+                    superseded_lease: lease,
+                    ..grant
+                })
+            }
+        }
+    }
+
+    async fn renew_fence(&self, token: FenceToken) -> Result<(), HostStoreError> {
+        self.inner.renew_fence(token).await
+    }
+
+    fn fence_timing(&self) -> FenceTiming {
+        self.inner.fence_timing()
+    }
+
+    async fn load_head(&self, scope: &ScopeRef) -> Result<Option<VersionedHead>, HostStoreError> {
+        self.inner.load_head(scope).await
+    }
+
+    async fn list_heads(
+        &self,
+        kind: ScopeKind,
+        after: Option<&ScopeName>,
+        limit: usize,
+    ) -> Result<HeadPage, HostStoreError> {
+        self.inner.list_heads(kind, after, limit).await
+    }
+
+    async fn read_rows(
+        &self,
+        scope: &ScopeRef,
+        from: RowIndex,
+        limit: usize,
+    ) -> Result<Vec<Row>, HostStoreError> {
+        self.inner.read_rows(scope, from, limit).await
+    }
+
+    async fn commit(&self, batch: &CommitBatch) -> Result<(), HostStoreError> {
+        self.inner.commit(batch).await
+    }
+}
+
+/// The chapter fails `steps` at the row that drops an acquire part way, and
+/// says `why`.
+async fn fails_the_dropped_acquire_row(steps: AcquireSteps, why: &str) {
+    let failure = chapters::host_store(&SteppedAcquireFactory::new(steps))
+        .await
+        .expect_err("a store whose handle answers a later acquire from what it kept of a dropped one must fail");
+    assert_eq!(failure.chapter(), "host_store");
+    assert_eq!(failure.step(), "an_acquire_dropped_part_way");
+    assert!(
+        failure.detail().contains(why),
+        "the row fails for another reason: {}",
+        failure.detail()
+    );
+}
+
+// The reference store's own acquire never stops, so nothing can be dropped
+// part way through it. Behind this handle it stops twice before the store
+// decides it: the chapter drops one acquire there, which leaves nothing, and
+// the store passes.
+#[tokio::test]
+async fn reference_host_store_passes_with_an_acquire_dropped_before_it_is_decided() {
+    let factory = SteppedAcquireFactory::new(AcquireSteps::Stops {
+        before: 2,
+        after: 0,
+    });
+    chapters::host_store(&factory)
+        .await
+        .expect("the reference host store must satisfy the chapter when its acquire is dropped before it is decided");
+    assert_eq!(
+        factory.cuts.before.load(Ordering::SeqCst),
+        1,
+        "the chapter drops one acquire before the store decided it"
+    );
+    assert_eq!(factory.cuts.after.load(Ordering::SeqCst), 0);
+}
+
+// Behind this handle the reference store's acquire stops twice between its
+// grant and the handle's answer: the chapter drops one acquire there, whose
+// grant holds the fence though its answer reached nobody (a store that
+// completes a request its caller dropped), and the store passes.
+#[tokio::test]
+async fn reference_host_store_passes_with_an_acquire_dropped_after_its_grant() {
+    let factory = SteppedAcquireFactory::new(AcquireSteps::Stops {
+        before: 0,
+        after: 2,
+    });
+    chapters::host_store(&factory)
+        .await
+        .expect("the reference host store must satisfy the chapter when its acquire is dropped after its grant");
+    assert_eq!(
+        factory.cuts.after.load(Ordering::SeqCst),
+        1,
+        "the chapter drops one acquire after the store granted it"
+    );
+    assert_eq!(factory.cuts.before.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn store_answering_a_kept_grant_in_a_later_call_fails_the_host_store_chapter() {
+    fails_the_dropped_acquire_row(AcquireSteps::KeepsGrant, "is not answered by a later call")
+        .await;
+}
+
+#[tokio::test]
+async fn store_finishing_a_kept_acquire_in_another_calls_mode_fails_the_host_store_chapter() {
+    fails_the_dropped_acquire_row(AcquireSteps::KeepsDecision, "applies its own mode").await;
+}
+
+#[tokio::test]
+async fn store_answering_a_kept_lease_reading_fails_the_host_store_chapter() {
+    fails_the_dropped_acquire_row(AcquireSteps::KeepsLease, "remaining lease").await;
+}
+
 #[tokio::test]
 async fn reference_host_store_passes_the_host_store_chapter() {
     chapters::host_store(&Shared::reference(InMemoryHostStore::new()))

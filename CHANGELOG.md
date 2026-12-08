@@ -35,6 +35,23 @@ them.
 
 ## [Unreleased]
 
+### Fixed
+
+- Replayed assistant transcript deltas for discarded realtime responses are
+  ignored as duplicates instead of returning an ambiguous-transition error.
+  **Store compatibility:** these accepted duplicate events are now persisted in
+  the realtime sidecar. A reader without this fix (0.9.21 and earlier) rejects
+  them during replay.
+  Once such an event is written, do not roll back to that reader or share the
+  store with mixed pre-fix and fixed readers.
+
+- Mob work-submission refusal guards no longer overlap when a request names
+  a stale session and the member is retiring or lacks a delivery route.
+  Callers keep the existing answers: `MemberNotFound` for retirement and
+  `NotExternallyAddressable` for missing external or peer-only internal
+  delivery, with `StaleSessionBinding` reserved for the remaining stale-session
+  cases.
+
 ### Security
 
 - `serde_json` is updated from 1.0.154 to 1.0.157 for RUSTSEC-2026-0649 and

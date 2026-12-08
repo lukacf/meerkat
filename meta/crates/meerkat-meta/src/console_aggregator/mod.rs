@@ -8529,6 +8529,8 @@ async fn settled_notice_attempts_of(
         .settled_notice_attempts(session_id, &open)
         .await;
     if !read.finalized.is_empty() && runtime_entry_is_current(inner, entry) {
+        #[cfg(test)]
+        finalized_attempt_keeps::reached(session_id);
         inner
             .finalized_notice_attempts
             .lock()
@@ -8539,6 +8541,81 @@ async fn settled_notice_attempts_of(
     }
     settled.extend(read.settled);
     settled
+}
+
+/// Test seam: how many attempts the passes of `runtime_key`'s registration
+/// keep as read finalized for `session_id`; none when they keep nothing for
+/// the session.
+#[cfg(test)]
+fn finalized_notice_attempts_kept(
+    inner: &AggregatorInner,
+    runtime_key: &str,
+    session_id: &str,
+) -> Option<usize> {
+    inner
+        .finalized_notice_attempts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(runtime_key.to_string(), session_id.to_string()))
+        .map(BTreeSet::len)
+}
+
+/// Test seam: what a row does at the moment a pass, having read its
+/// registration current, is about to keep what its read found finalized
+/// ([`settled_notice_attempts_of`]). The act runs once, on the thread of
+/// the pass.
+#[cfg(test)]
+mod finalized_attempt_keeps {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    type Act = Box<dyn FnOnce() + Send>;
+
+    static ACTS: LazyLock<Mutex<HashMap<String, Act>>> = LazyLock::new(Default::default);
+
+    /// Run `act` when a pass is next about to keep attempts of `session_id`.
+    pub(super) fn before_next_keep(session_id: &str, act: impl FnOnce() + Send + 'static) {
+        ACTS.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(session_id.to_string(), Box::new(act));
+    }
+
+    /// A pass is about to keep attempts of `session_id`.
+    pub(super) fn reached(session_id: &str) {
+        let act = ACTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(session_id);
+        if let Some(act) = act {
+            act();
+        }
+    }
+}
+
+/// Test seam: the sessions whose event passes keep their floor in a row.
+/// The passes of every other row's sessions run without one, so no row's
+/// timing follows how long its passes took.
+#[cfg(test)]
+mod session_pass_floors {
+    use std::collections::HashSet;
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    static KEPT: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+    /// Keep the floor between the event passes of `session_id`.
+    pub(super) fn keep_for(session_id: &str) {
+        KEPT.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(session_id.to_string());
+    }
+
+    /// Whether a row keeps the floor between the event passes of
+    /// `session_id`.
+    pub(super) fn kept_for(session_id: &str) -> bool {
+        KEPT.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(session_id)
+    }
 }
 
 async fn observe_runtime_notice_attempts(

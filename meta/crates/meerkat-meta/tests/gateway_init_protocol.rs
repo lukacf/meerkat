@@ -1511,6 +1511,145 @@ fn naming_the_agent_whose_record_cannot_be_read_builds_no_member() {
     lazy.stop();
 }
 
+/// The mob store under `state` between two launches, when no process holds
+/// it: the database file's bytes once its write-ahead log is folded into
+/// it, and every catalog object and row it holds.
+///
+/// A launch can leave committed pages in the write-ahead log, so the raw
+/// file is not comparable across launches. Folding the log moves pages and
+/// changes none: a launch that committed no write leaves the folded file
+/// byte for byte.
+struct SettledMobStore {
+    database: Vec<u8>,
+    content: Vec<String>,
+}
+
+fn settled_mob_store(state: &std::path::Path) -> SettledMobStore {
+    let path = mob_store_of(state);
+    {
+        let store = rusqlite::Connection::open(&path).expect("open the mob store");
+        let (busy, _log, _folded): (i64, i64, i64) = store
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .expect("fold the write-ahead log");
+        assert_eq!(busy, 0, "no process holds the store between launches");
+    }
+    let store =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("open the mob store read-only");
+    let mut content = Vec::new();
+    let mut tables = Vec::new();
+    {
+        let mut statement = store
+            .prepare("SELECT type, name, tbl_name, COALESCE(sql, '') FROM sqlite_master")
+            .expect("prepare the catalog read");
+        let mut rows = statement.query([]).expect("the catalog");
+        while let Some(row) = rows.next().expect("a catalog object") {
+            let kind: String = row.get(0).expect("type");
+            let name: String = row.get(1).expect("name");
+            let table: String = row.get(2).expect("table");
+            let sql: String = row.get(3).expect("sql");
+            if kind == "table" {
+                tables.push(name.clone());
+            }
+            content.push(format!("catalog|{kind}|{name}|{table}|{sql}"));
+        }
+    }
+    for table in tables {
+        let mut statement = store
+            .prepare(&format!("SELECT * FROM \"{table}\""))
+            .expect("prepare a table read");
+        let columns = statement.column_count();
+        let mut rows = statement.query([]).expect("the table's rows");
+        while let Some(row) = rows.next().expect("a row") {
+            let values = (0..columns)
+                .map(|column| {
+                    row.get::<_, rusqlite::types::Value>(column)
+                        .expect("a value")
+                })
+                .collect::<Vec<_>>();
+            content.push(format!("row|{table}|{values:?}"));
+        }
+    }
+    content.sort();
+    drop(store);
+    SettledMobStore {
+        database: std::fs::read(&path).expect("the mob store's bytes"),
+        content,
+    }
+}
+
+/// A candidate launch answers the same. Over the same state directory it
+/// names the agent the production launch names, in its ready report and in
+/// `meta/status`, and naming it writes nothing: the candidate leaves the mob
+/// store, with its write-ahead log folded, byte for byte what it was, the
+/// record that does not read included.
+#[test]
+fn a_candidate_launch_names_the_same_agent_and_leaves_the_mob_store_as_it_was() {
+    let home = ReadyReportHome::new();
+    let state = home.root.path().join("state");
+    home.boot("init-ur3-seat", 3, json!({}), false).stop();
+    write_an_identity_record_of_a_later_form(&state);
+    let before = settled_mob_store(&state);
+
+    let mut candidate = home.boot(
+        "init-ur3-candidate",
+        3,
+        json!({ "mob_composition": { "authority": "candidate" } }),
+        false,
+    );
+    let named = candidate.settled["unreadable_identities"].clone();
+    let status = candidate.call("status", "meta/status", json!({}));
+    let settled = candidate.settled.clone();
+    candidate.stop();
+
+    // What the candidate launch left of the mob store, read before the
+    // naming is judged so that a failure of either says both.
+    let after = settled_mob_store(&state);
+    let changed: Vec<&String> = after
+        .content
+        .iter()
+        .filter(|line| !before.content.contains(line))
+        .chain(
+            before
+                .content
+                .iter()
+                .filter(|line| !after.content.contains(line)),
+        )
+        .collect();
+    let same_bytes = after.database == before.database;
+
+    assert_eq!(
+        named.as_array().map(Vec::len),
+        Some(1),
+        "a candidate's ready report names the agent whose record this build cannot read \
+         (the candidate left the mob store's file byte for byte: {same_bytes}; objects and \
+         rows it changed: {changed:#?}): {settled}"
+    );
+    assert_eq!(named[0]["identity"], LATER_FORM_IDENTITY, "{named}");
+    assert_eq!(
+        status["result"]["unreadable_identities"], named,
+        "a candidate's meta/status names the same agent: {status}"
+    );
+    assert!(
+        changed.is_empty(),
+        "the candidate launch changed no object and no row of the mob store: {changed:#?}"
+    );
+    assert!(
+        same_bytes,
+        "the candidate launch left the mob store's file byte for byte"
+    );
+
+    let production = home.boot("init-ur3-production", 3, json!({}), false);
+    assert_eq!(
+        production.settled["unreadable_identities"], named,
+        "the production launch after it names the same agent: {}",
+        production.settled
+    );
+    production.stop();
+}
+
 #[test]
 fn refusal_before_the_first_durable_phase_settles_failed_with_no_durable_effects() {
     let mut gateway = Gateway::spawn();

@@ -75,7 +75,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     member. The plain-text answer stays `ok`.
   - Nothing else changes for the agent. Its record is kept as stored and
     reads again under a build that knows its form, and reading the list
-    builds no member and wakes none.
+    builds no member and wakes none. A candidate launch names the same
+    agents and writes nothing to do so.
+  - This holds for an agent's record. A journal row or a flow run record
+    that the running build cannot read still stops its whole mob, as
+    before: a hosted mob is kept quarantined with the cause, and when it
+    is the gateway's own mob the start fails with that cause.
   - `unreadable_identities_error` replaces the list when the read of the
     mob's identity entries is refused: whether the mob holds such an agent
     is then not known.

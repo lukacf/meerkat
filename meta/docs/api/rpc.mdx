@@ -9692,7 +9692,8 @@ names none. The `meta/init` result (the legacy response and the `ready`
 `meta/init_settled` notification) carries the same field under the same
 rule, for the moment the gateway became ready, and the gateway logs one
 warning at ready with the count and the names of up to 8 of them. Reading
-the list builds no member and wakes none. A start that read every record
+the list builds no member and wakes none, and a candidate launch names the
+same agents and writes nothing to do so. A start that read every record
 writes no `unreadable_identities`. `unreadable_identities_error` replaces
 the list when Meerkat refused the read of the mob's identity entries:
 whether the mob holds such an agent is then not known, and the field is

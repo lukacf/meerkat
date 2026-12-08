@@ -2209,8 +2209,23 @@ async fn the_wake_of_a_named_holder_says_what_its_name_and_the_member_are_both_g
             .expect("the item, moved into the audience");
         held.push((name, session, current.id, receipt));
     }
-    for (_, _, _, receipt) in &held {
-        fx.completed_occurrence_of(&timer_of(receipt)).await;
+    // The three deadlines are milliseconds apart: the run of one wait's
+    // timer can time the other waits out and deliver their wakes too, and
+    // their timers then never complete a run of their own. Each wake is
+    // waited for by its wait's record, not by its timer.
+    for (name, _, _, receipt) in &held {
+        let wait_id = wait_id_of(receipt);
+        for _ in 0..1500 {
+            if holders_wake(&fx, &realm, &wait_id).await == WorkWaitWakeState::Delivered {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            holders_wake(&fx, &realm, &wait_id).await,
+            WorkWaitWakeState::Delivered,
+            "the wake of the holder named {name} is recorded as delivered"
+        );
     }
     host.shutdown().await;
 
@@ -2221,12 +2236,7 @@ async fn the_wake_of_a_named_holder_says_what_its_name_and_the_member_are_both_g
         "each holder is woken once: {delivered:?}"
     );
     let mut told = Vec::new();
-    for (name, session, item_id, receipt) in &held {
-        assert_eq!(
-            holders_wake(&fx, &realm, &wait_id_of(receipt)).await,
-            WorkWaitWakeState::Delivered,
-            "the wake of the holder named {name} is recorded as delivered"
-        );
+    for (name, session, item_id, _) in &held {
         let wake = delivered
             .iter()
             .find(|delivery| delivery.session_id == *session)

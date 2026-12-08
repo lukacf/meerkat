@@ -220,12 +220,18 @@ a test module by it still do.
   module called `something_tests.rs`, or one placed in a `tests` directory.
   Rename or move it. Where the name must stay, list it in the manifest as
   `!/src/its_path.rs` after the patterns. Code outside a test module must
-  not `include_str!` a file the list leaves out. A test module file the
-  package must hold is stated, with its reason, in `packaged_test_files` of
-  `ci/meerkat-meta-unit-parts.json`.
+  not `include_str!` a file the list leaves out, and writes the path of an
+  include as one string: `check` stops there on a path built with `concat!`
+  or `env!`, since it cannot tell which file a build reads. The manifest
+  sets no `[package] include` (Cargo would then not read `exclude`), and an
+  entry of `exclude` begins and ends without white space. A test module file
+  the package must hold is stated, with its reason, in `packaged_test_files`
+  of `ci/meerkat-meta-unit-parts.json`.
 - A module that other test modules use for helpers either shares their part
-  or stays ungated. `apply` keeps a module in its part while that is
-  consistent, so adding one does not move the others.
+  or stays ungated. `apply` gates an ungated module to the part of the
+  modules that use it; one that modules of more than one part use stays
+  ungated, so that no module has to move. `apply` keeps a module in its part
+  while that is consistent, so adding one does not move the others.
 - The split features are for unit rows only. They are in no default set, the
   planner refuses them behind another feature or in a dependency, and no
   release workflow may name them.

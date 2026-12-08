@@ -612,6 +612,120 @@ def main():
     ):
         refused(f"an exclude entry in a form this tool does not read: {what}", LIB, f"holds {entry!r}: {forms}", excluded=[entry])
 
+    # What the tool cannot answer for, it does not pass. Cargo drops white
+    # space at the end of an entry: read with it, a name would match no
+    # file here and a source a build reads in the package Cargo makes.
+    review = {"extra": {"later_review.rs": "pub fn later() {}\n"}}
+    for entry, what in (("/src/**/*_review.rs ", "at its end"), (" /src/**/*_review.rs", "at its start")):
+        refused(
+            f"an exclude entry with white space {what}",
+            LIB + "\npub mod later_review;\n",
+            f"holds {entry!r}: an entry begins and ends without white space",
+            excluded=[*both, entry],
+            **review,
+        )
+    # With `include` set, Cargo does not read `exclude` at all.
+    refused(
+        "a manifest that sets `[package] include`",
+        LIB,
+        "sets `[package] include`: Cargo then does not read `exclude`",
+        cargo=manifest(both).replace("# What the package leaves out.\n", 'include = ["/src/"]\n# What the package leaves out.\n'),
+    )
+    # An include is read wherever it stands and however it is laid out, and
+    # one whose path is not written out stops check where a build reads it.
+    refused(
+        "an include laid out over several lines, with the comma that closes its path",
+        LIB + '\npub const ROWS: &str = include_str!(\n    "one_tests.rs",\n);\n',
+        f"lib.rs:{lines + 2} includes /src/one_tests.rs, a test module file, from code outside every test module",
+        excluded=both,
+    )
+    refused(
+        "an include in an attribute",
+        LIB + '\n#[doc = include_str!("one_tests.rs")]\npub fn documented() {}\n',
+        f"lib.rs:{lines + 2} includes /src/one_tests.rs, a test module file, from code outside every test module",
+        excluded=both,
+    )
+    built = 'pub const ROWS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/one_tests.rs"));\n'
+    refused(
+        "an include whose path is not one string written out, in code a build reads",
+        LIB + "\n" + built,
+        f"lib.rs:{lines + 2} includes a path that is not one string written out, from code outside every test module",
+        excluded=both,
+    )
+    accepted("an include whose path is not one string written out, in a test module", LIB, extra={"two_tests.rs": TESTS + built}, excluded=both)
+
+    # A bare `NAME::` names the module NAME of the scope it stands in. A file
+    # that declares its own `tests` and calls `tests::probe()` does not name
+    # the `tests` of the module above it, so it does not hold that one in
+    # every part.
+    area = LIB + "\npub mod area;\n"
+    gated_area = f"pub mod inner;\n\n#[cfg(test)]\n{GATE}\nmod tests;\n"
+    with_area = {"1": ["one_tests"], "2": ["area::tests", "two_tests"]}
+    probe = "    pub fn probe() {}\n\n    #[test]\n    fn runs() {}\n"
+    own = f"#[cfg(test)]\npub fn peek() {{\n    tests::probe();\n}}\n\n#[cfg(test)]\nmod tests {{\n{probe}}}\n"
+    accepted(
+        "a bare name in a file that declares its own module of that name does not name the one above",
+        area,
+        says=["part 2: 2 modules, 6 lines, 2 tests"],
+        extra={"area.rs": gated_area, "area/tests.rs": TESTS, "area/inner.rs": own},
+        modules=with_area,
+    )
+    wrapped = "mod wrap {\n" + "".join(f"    {line}\n" if line else "\n" for line in own.rstrip("\n").split("\n")) + "}\n"
+    accepted(
+        "a bare name in an inline module that declares its own module of that name does not name the one above",
+        area,
+        says=["part 2: 2 modules, 6 lines, 2 tests"],
+        extra={"area.rs": gated_area, "area/tests.rs": TESTS, "area/inner.rs": wrapped},
+        modules=with_area,
+    )
+    refused(
+        "a bare name in the file that declares the module names it",
+        area,
+        "area.rs:tests (part 2) is named at area.rs:9, outside every test module: it must stay ungated",
+        extra={"area.rs": gated_area + "\n#[cfg(test)]\npub fn peek() {\n    tests::probe();\n}\n", "area/tests.rs": "pub fn probe() {}\n\n" + TESTS, "area/inner.rs": "pub fn inner() {}\n"},
+        modules=with_area,
+    )
+    refused(
+        "a bare name in an inline module that declares no module of that name names the one above",
+        area,
+        "area.rs:tests (part 2) is named at area/inner.rs:4, outside every test module: it must stay ungated",
+        extra={
+            "area.rs": gated_area,
+            "area/tests.rs": TESTS,
+            "area/inner.rs": f"mod wrap {{\n    #[cfg(test)]\n    pub fn peek() {{\n        tests::probe();\n    }}\n}}\n\n#[cfg(test)]\nmod tests {{\n{probe}}}\n",
+        },
+        modules=with_area,
+    )
+    # A name inside the braces of a `use`, or on a later line of one, is no
+    # bare name: it continues the path before it, so it names the module
+    # that path leads to, whatever the file declares itself. Read as the
+    # file's own, a part build without that module would not compile.
+    calls_outer = f"#[cfg(test)]\npub fn peek() {{\n    outer_probe();\n}}\n\n#[cfg(test)]\nmod tests {{\n{probe}}}\n"
+    for form, use, line in (
+        ("on one line", "use super::{tests::probe as outer_probe};", 2),
+        ("over several lines", "use super::{\n    tests::probe as outer_probe,\n};", 3),
+        ("from the crate root", "use crate::area::{tests::probe as outer_probe};", 2),
+        ("without braces, on the line after the path begins", "use super::\n    tests::probe as outer_probe;", 3),
+    ):
+        refused(
+            f"a name that continues the path of a use, {form}, names the module the path leads to",
+            area,
+            f"area.rs:tests (part 2) is named at area/inner.rs:{line}, outside every test module: it must stay ungated",
+            extra={"area.rs": gated_area, "area/tests.rs": "pub fn probe() {}\n\n" + TESTS, "area/inner.rs": f"#[cfg(test)]\n{use}\n\n{calls_outer}"},
+            modules=with_area,
+        )
+    accepted(
+        "a use that begins with the bare name, in a file that declares its own module of that name, names that one",
+        area,
+        says=["part 2: 2 modules, 6 lines, 2 tests"],
+        extra={
+            "area.rs": gated_area,
+            "area/tests.rs": TESTS,
+            "area/inner.rs": f"#[cfg(test)]\nuse tests::probe as own_probe;\n\n#[cfg(test)]\npub fn peek() {{\n    own_probe();\n}}\n\n#[cfg(test)]\nmod tests {{\n{probe}}}\n",
+        },
+        modules=with_area,
+    )
+
     # apply: the missing lines in order, after what the tool does not judge;
     # a file a build of the package reads leaves the list.
     fixture = Crate(tool, LIB + "\n#[cfg(test)]\nmod three_tests;\n", excluded=["/tests/", "/src/plain.rs", "/src/two_tests.rs"], **third)
@@ -666,6 +780,57 @@ def main():
         "apply lists a stated test module file after the name that matches it",
         applied == 0 and rewritten and rechecked == 0 and "1 left out by `[package] exclude`, 1 held by a stated reason" in check_said,
         f"apply, exit {applied}: {said}\n{fixture.text('../Cargo.toml')}\ncheck, exit {rechecked}: {check_said}",
+    )
+    fixture.close()
+
+    # A module that both parts name stays in every part: to gate it, apply
+    # would have to pull the modules of both parts into one. A module that
+    # one part names joins that part.
+    shared = LIB + "\n#[cfg(test)]\nmod shared_tests;\n"
+    helper = "pub fn helper() {}\n\n#[test]\nfn runs() {}\n"
+    calls = "use super::shared_tests::helper;\n\n#[test]\nfn runs() {\n    helper();\n}\n"
+    fixture = Crate(tool, shared, extra={"shared_tests.rs": helper, "one_tests.rs": calls, "two_tests.rs": calls})
+    before = fixture.modules()
+    planned, plan_said = fixture.run("plan")
+    applied, said = fixture.run("apply")
+    rechecked, check_said = fixture.run("check")
+    hold(
+        "apply leaves a module that both parts name in every part and moves no module",
+        planned == 0 and "apply would rewrite 0 gate line(s); list unchanged" in plan_said and applied == 0 and fixture.text("lib.rs") == shared
+        and fixture.modules() == before and rechecked == 0 and "every part: 1 modules, 5 lines, 1 tests" in check_said,
+        f"plan, exit {planned}: {plan_said}\napply, exit {applied}: {said}\n{fixture.text('lib.rs')}\ncheck, exit {rechecked}: {check_said}",
+    )
+    fixture.close()
+    fixture = Crate(tool, shared, extra={"shared_tests.rs": helper, "one_tests.rs": calls})
+    applied, said = fixture.run("apply")
+    rechecked, check_said = fixture.run("check")
+    hold(
+        "apply gates a module that one part names to that part",
+        applied == 0 and fixture.modules() == {"1": ["one_tests", "shared_tests"], "2": ["two_tests"]} and rechecked == 0
+        and "part 1: 2 modules" in check_said,
+        f"apply, exit {applied}: {said}\n{fixture.text('lib.rs')}\ncheck, exit {rechecked}: {check_said}",
+    )
+    fixture.close()
+
+    # apply rests after one run. Where it has to move a module (a module of
+    # part 2 names a gated module of part 1), a module it would have left in
+    # every part because both parts named it is looked at again: after the
+    # move one part names it, so it joins that part in the same run.
+    both_call = "use super::given_tests::given;\nuse super::shared_tests::helper;\n\n#[test]\nfn runs() {\n    helper();\n    given();\n}\n"
+    fixture = Crate(
+        tool,
+        shared + "\n#[cfg(test)]\n" + GATE.replace("unit-part-2", "unit-part-1") + "\nmod given_tests;\n",
+        extra={"shared_tests.rs": helper, "given_tests.rs": "pub fn given() {}\n\n#[test]\nfn runs() {}\n", "one_tests.rs": both_call, "two_tests.rs": both_call},
+        modules={"1": ["given_tests", "one_tests"], "2": ["two_tests"]},
+    )
+    applied, said = fixture.run("apply")
+    planned, plan_said = fixture.run("plan")
+    rechecked, check_said = fixture.run("check")
+    hold(
+        "apply rests after one run where it moves a module that named a module of every part",
+        applied == 0 and fixture.modules() == {"1": ["given_tests", "one_tests", "shared_tests", "two_tests"], "2": []}
+        and planned == 0 and "apply would rewrite 0 gate line(s); list unchanged" in plan_said and rechecked == 0,
+        f"apply, exit {applied}: {said}\n{fixture.modules()}\nplan, exit {planned}: {plan_said}\ncheck, exit {rechecked}: {check_said}",
     )
     fixture.close()
 

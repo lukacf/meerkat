@@ -123,7 +123,11 @@ ensure_swap
 free -g || true
 df -h / || true
 
-bash "${here}/sample-build-memory" run "${label}" "${samples}" 60 "${group}" &
+# PROBE ONLY: the job token goes to the sampler alone (it posts each reading
+# as a commit status) and is gone before COMMAND starts.
+probe_token="${PROBE_TOKEN:-}"
+unset PROBE_TOKEN
+GH_TOKEN="${probe_token}" bash "${here}/sample-build-memory" run "${label}" "${samples}" 60 "${group}" &
 sampler=$!
 finish() {
   kill "${sampler}" 2>/dev/null || true

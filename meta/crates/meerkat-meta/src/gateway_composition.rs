@@ -2082,6 +2082,7 @@ pub async fn spawn_gateway_schedule_host<B: SessionAgentBuilder + 'static>(
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod tests {
     use super::*;
+    use crate::test_store_dump::every_table_of;
 
     async fn console_drain_test_composition(
         directory: &tempfile::TempDir,
@@ -2114,6 +2115,54 @@ mod tests {
         workgraph: Option<meerkat::WorkGraphService>,
         metadata: Arc<dyn PersistentMetadataStore>,
     ) -> Result<GatewayComposition<BootstrappedGateway>, Box<dyn std::error::Error>> {
+        console_drain_test_composition_as(
+            directory,
+            profile,
+            workgraph,
+            metadata,
+            CompositionAuthority::Authoritative,
+        )
+        .await
+    }
+
+    /// [`console_drain_test_composition_over`], for a launch of the given
+    /// composition authority: one that speaks for its composition, as every
+    /// other fixture here is, or one that does not (a candidate).
+    async fn console_drain_test_composition_as(
+        directory: &tempfile::TempDir,
+        profile: GatewayCompatibilityProfile,
+        workgraph: Option<meerkat::WorkGraphService>,
+        metadata: Arc<dyn PersistentMetadataStore>,
+        authority: CompositionAuthority,
+    ) -> Result<GatewayComposition<BootstrappedGateway>, Box<dyn std::error::Error>> {
+        let (spec, config) = console_drain_test_launch(directory, workgraph, authority)?;
+        let plan = match profile {
+            GatewayCompatibilityProfile::ConsoleHttp => {
+                GatewayRuntimeBootstrapPlan::console_http(spec, config, Duration::from_secs(10))
+                    .with_persistent_metadata(metadata)
+            }
+            GatewayCompatibilityProfile::StdioRpc => GatewayRuntimeBootstrapPlan::stdio_rpc(
+                spec,
+                config,
+                Vec::new(),
+                Duration::from_secs(10),
+                RuntimeOptions::default(),
+                metadata,
+            ),
+        };
+        Ok(GatewayComposition::prepare(profile, plan)
+            .bootstrap()
+            .await?)
+    }
+
+    /// The mob and the module configuration of a launch of the given
+    /// composition authority, as [`console_drain_test_composition_as`]
+    /// launches them.
+    fn console_drain_test_launch(
+        directory: &tempfile::TempDir,
+        workgraph: Option<meerkat::WorkGraphService>,
+        authority: CompositionAuthority,
+    ) -> Result<(MobBootstrapSpec, MetaConfig), Box<dyn std::error::Error>> {
         let session_path = directory.path().join("sessions");
         std::fs::create_dir_all(&session_path)?;
         let service: Arc<dyn meerkat_mob::MobSessionService> =
@@ -2140,32 +2189,17 @@ mod tests {
                     meerkat_core::Provider::OpenAI,
                 ))),
             })
-            .with_workgraph_service(workgraph);
+            .with_workgraph_service(workgraph)
+            .with_composition_authority(authority);
         let config = MetaConfig {
             modules: Vec::new(),
             discovery: crate::types::DiscoverySpec {
-                namespace: mob_id.clone(),
+                namespace: mob_id,
                 modules: Vec::new(),
             },
             pre_spawn: Vec::new(),
         };
-        let plan = match profile {
-            GatewayCompatibilityProfile::ConsoleHttp => {
-                GatewayRuntimeBootstrapPlan::console_http(spec, config, Duration::from_secs(10))
-                    .with_persistent_metadata(metadata)
-            }
-            GatewayCompatibilityProfile::StdioRpc => GatewayRuntimeBootstrapPlan::stdio_rpc(
-                spec,
-                config,
-                Vec::new(),
-                Duration::from_secs(10),
-                RuntimeOptions::default(),
-                metadata,
-            ),
-        };
-        Ok(GatewayComposition::prepare(profile, plan)
-            .bootstrap()
-            .await?)
+        Ok((spec, config))
     }
 
     /// An R3 gating request that waits for approval.
@@ -2507,6 +2541,607 @@ mod tests {
             "the pending approval was written before any shutdown"
         );
         let _ = composition.runtime().shutdown().await;
+        Ok(())
+    }
+
+    /// What the gating owner's clock reads now: the time it judges a
+    /// deadline by.
+    fn gating_clock_ms() -> u64 {
+        let wall_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| {
+                u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+            });
+        crate::runtime::entry_time_ms(wall_ms)
+    }
+
+    /// Wait until the gating owner's clock is past `deadline_ms`.
+    async fn wait_past(deadline_ms: u64) {
+        while gating_clock_ms() <= deadline_ms {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The answer of the stdio RPC `method` with `params` on `runtime`.
+    async fn stdio_rpc(
+        runtime: &UnifiedRuntime,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        let request = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        });
+        let answer = crate::rpc::handle_unified_rpc_json(
+            runtime,
+            &request.to_string(),
+            Duration::from_secs(5),
+            None,
+            None,
+        )
+        .await;
+        Ok(serde_json::from_str(&answer)?)
+    }
+
+    /// Every read of the gating state a caller has: the pending approvals
+    /// and the audit, through the runtime and over the stdio RPC. On a
+    /// launch that speaks for its composition each of them applies the
+    /// deadlines that passed before it.
+    async fn read_the_gating_state(
+        runtime: &UnifiedRuntime,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let _ = runtime.list_gating_pending().await;
+        let _ = runtime.gating_audit_entries(512).await;
+        let _ = runtime.gating_audit_after(None).await;
+        for (method, params) in [
+            ("meta/gating/pending", serde_json::json!({})),
+            ("meta/gating/audit", serde_json::json!({ "limit": 500 })),
+        ] {
+            let answer = stdio_rpc(runtime, method, params).await?;
+            if answer.get("result").is_none_or(serde_json::Value::is_null) {
+                return Err(format!("{method} was not answered: {answer}").into());
+            }
+        }
+        Ok(())
+    }
+
+    /// The gating state a launch left in a metadata store, with two
+    /// approvals pending ([`stored_gating_state`]).
+    struct StoredGatingState {
+        metadata: Arc<dyn PersistentMetadataStore>,
+        /// The store's file.
+        path: std::path::PathBuf,
+        /// The approval whose deadline has passed.
+        overdue: String,
+        /// The approval whose deadline is still ahead.
+        due_later: String,
+        /// The deadline of `due_later`, by the gating owner's clock.
+        due_later_at_ms: u64,
+    }
+
+    impl StoredGatingState {
+        /// The gating state the store holds now.
+        async fn stored(
+            &self,
+        ) -> Result<crate::runtime::GatingStateSnapshot, Box<dyn std::error::Error>> {
+            let document = self
+                .metadata
+                .realm_document(crate::gating_persistence::GATING_STATE_DOCUMENT)
+                .await
+                .map_err(|error| format!("{error}"))?
+                .ok_or("the store holds a gating state")?;
+            Ok(serde_json::from_str(&document)?)
+        }
+    }
+
+    /// A metadata store in `directory` that holds the gating state a launch
+    /// which speaks for its composition left at its shutdown: two approvals
+    /// pending, one whose deadline has passed and one whose deadline is
+    /// `due_in` ahead.
+    ///
+    /// The launch raises both with a deadline far ahead, so neither passes
+    /// while it runs. The two deadlines are then set in the stored state
+    /// itself: the owner judges a deadline by the wall clock and takes no
+    /// timeout below a second, so a deadline the launch set itself could
+    /// pass while it still runs.
+    async fn stored_gating_state(
+        directory: &tempfile::TempDir,
+        profile: GatewayCompatibilityProfile,
+        due_in: Duration,
+    ) -> Result<StoredGatingState, Box<dyn std::error::Error>> {
+        let path = directory.path().join("meta_metadata.sqlite3");
+        let metadata: Arc<dyn PersistentMetadataStore> =
+            Arc::new(crate::runtime::SqliteMetadataStore::open(&path)?);
+        let first =
+            console_drain_test_composition_over(directory, profile, None, Arc::clone(&metadata))
+                .await?;
+        let overdue = first
+            .runtime()
+            .evaluate_gating_action(gated("deploy"))
+            .await
+            .pending_id
+            .ok_or("an R3 action waits for approval")?;
+        let due_later = first
+            .runtime()
+            .evaluate_gating_action(gated("rollback"))
+            .await
+            .pending_id
+            .ok_or("an R3 action waits for approval")?;
+        let _ = first.runtime().shutdown().await;
+        drop(first);
+
+        let mut state = StoredGatingState {
+            metadata,
+            path,
+            overdue,
+            due_later,
+            due_later_at_ms: 0,
+        };
+        let mut stored = state.stored().await?;
+        let now_ms = gating_clock_ms();
+        state.due_later_at_ms =
+            now_ms.saturating_add(u64::try_from(due_in.as_millis()).unwrap_or(u64::MAX));
+        for entry in &mut stored.pending {
+            entry.deadline_at_ms = if entry.pending_id == state.overdue {
+                now_ms.saturating_sub(1_000)
+            } else {
+                state.due_later_at_ms
+            };
+            entry.created_at_ms = entry.created_at_ms.min(entry.deadline_at_ms);
+        }
+        if stored.pending.len() != 2 {
+            return Err(format!("two approvals are pending: {:?}", stored.pending).into());
+        }
+        state
+            .metadata
+            .set_realm_document(
+                crate::gating_persistence::GATING_STATE_DOCUMENT,
+                Some(&serde_json::to_string(&stored)?),
+            )
+            .await
+            .map_err(|error| format!("{error}"))?;
+        Ok(state)
+    }
+
+    /// The `timeout_fallback` rows of the approval `pending_id` in `audit`.
+    fn timeouts_of<'a>(
+        audit: &'a [crate::runtime::GatingAuditEntry],
+        pending_id: &str,
+    ) -> Vec<&'a crate::runtime::GatingAuditEntry> {
+        audit
+            .iter()
+            .filter(|entry| {
+                entry.event_type == "timeout_fallback"
+                    && entry.pending_id.as_deref() == Some(pending_id)
+            })
+            .collect()
+    }
+
+    /// What `runtime`'s gating reads show: the approvals it holds pending
+    /// and every audit row it retains, each in the owner's order.
+    async fn shown_gating_state(
+        runtime: &UnifiedRuntime,
+    ) -> (
+        Vec<crate::runtime::GatingPendingEntry>,
+        Vec<crate::runtime::GatingAuditEntry>,
+    ) {
+        (
+            runtime.list_gating_pending().await,
+            runtime.gating_audit_after(None).await.entries,
+        )
+    }
+
+    /// A launch that does not speak for its composition (a candidate) reads
+    /// the stored gating state and changes none of it, in both profiles.
+    /// Over a state with one approval past its deadline and one whose
+    /// deadline passes while the candidate runs, its reads show what the
+    /// store holds, before that deadline and after it: both approvals
+    /// pending, and no timeout of either. And every table of the metadata
+    /// store holds after the candidate's shutdown, row for row, what it
+    /// held before the candidate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_candidate_launch_leaves_the_stored_gating_state_as_it_found_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for profile in [
+            GatewayCompatibilityProfile::StdioRpc,
+            GatewayCompatibilityProfile::ConsoleHttp,
+        ] {
+            let directory = tempfile::tempdir()?;
+            let state =
+                stored_gating_state(&directory, profile, Duration::from_millis(1_500)).await?;
+            let before = every_table_of(&state.path)?;
+            let stored = state.stored().await?;
+            let as_stored = (stored.pending, stored.audit);
+
+            let candidate = console_drain_test_composition_as(
+                &directory,
+                profile,
+                None,
+                Arc::clone(&state.metadata),
+                CompositionAuthority::NonAuthoritative,
+            )
+            .await?;
+            assert!(
+                !candidate.runtime().speaks_for_composition(),
+                "{profile:?}: the fixture's second launch is a candidate"
+            );
+            read_the_gating_state(candidate.runtime()).await?;
+            let shown_at_start = shown_gating_state(candidate.runtime()).await;
+            wait_past(state.due_later_at_ms).await;
+            read_the_gating_state(candidate.runtime()).await?;
+            let shown_after_the_deadline = shown_gating_state(candidate.runtime()).await;
+            let _ = candidate.runtime().shutdown().await;
+            drop(candidate);
+
+            assert_eq!(
+                (
+                    shown_at_start,
+                    shown_after_the_deadline,
+                    every_table_of(&state.path)?
+                ),
+                (as_stored.clone(), as_stored, before),
+                "{profile:?}: what a candidate's gating reads showed as it started and after \
+                 the second deadline, and the metadata store after it (left), against the \
+                 stored state and the store before it (right)"
+            );
+        }
+        Ok(())
+    }
+
+    /// A candidate launch refuses `meta/gating/evaluate` in every tier,
+    /// with or without an approval route, as `candidate_launch`: it records
+    /// no evaluation, so it gives none. Its reads show the stored state
+    /// after the refusals, and every table of the metadata store holds what
+    /// it held before the candidate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_candidate_launch_refuses_a_gating_evaluation_in_every_tier()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let profile = GatewayCompatibilityProfile::StdioRpc;
+        let directory = tempfile::tempdir()?;
+        let state = stored_gating_state(&directory, profile, Duration::from_secs(600)).await?;
+        let before = every_table_of(&state.path)?;
+        let stored = state.stored().await?;
+
+        let candidate = console_drain_test_composition_as(
+            &directory,
+            profile,
+            None,
+            Arc::clone(&state.metadata),
+            CompositionAuthority::NonAuthoritative,
+        )
+        .await?;
+        let mut answers = Vec::new();
+        for risk_tier in ["R0", "R1", "R2", "R3"] {
+            for routed in [false, true] {
+                let mut params = serde_json::json!({
+                    "action": "probe",
+                    "actor_id": "worker",
+                    "risk_tier": risk_tier,
+                });
+                if routed {
+                    params["approval_recipient"] = serde_json::json!("approver");
+                    params["approval_channel"] = serde_json::json!("operations");
+                }
+                let answer = stdio_rpc(candidate.runtime(), "meta/gating/evaluate", params).await?;
+                answers.push((
+                    risk_tier,
+                    routed,
+                    answer["error"]["code"].clone(),
+                    answer["error"]["data"]["kind"].clone(),
+                    answer["result"].clone(),
+                ));
+            }
+        }
+        let shown = shown_gating_state(candidate.runtime()).await;
+        let _ = candidate.runtime().shutdown().await;
+        drop(candidate);
+
+        let refused: Vec<_> = ["R0", "R1", "R2", "R3"]
+            .into_iter()
+            .flat_map(|risk_tier| {
+                [false, true].map(|routed| {
+                    (
+                        risk_tier,
+                        routed,
+                        serde_json::json!(-32047),
+                        serde_json::json!("candidate_launch"),
+                        serde_json::Value::Null,
+                    )
+                })
+            })
+            .collect();
+        assert_eq!(
+            (answers, shown, every_table_of(&state.path)?),
+            (refused, (stored.pending, stored.audit), before),
+            "the answer of each evaluation (tier, routed, error code, error kind, result), \
+             what the candidate's gating reads showed after them, and the metadata store \
+             after it (left), against a typed refusal of each, the stored state and the \
+             store before it (right)"
+        );
+        Ok(())
+    }
+
+    /// A candidate launch over a metadata store that holds no gating state
+    /// leaves it without one. An evaluation made in its own process, which
+    /// no RPC refusal stands before, answers a safe draft whose reason is
+    /// the candidate launch, and is recorded nowhere: the candidate's gating
+    /// owner mints no gate identity.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_candidate_launch_writes_no_first_gating_state()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let profile = GatewayCompatibilityProfile::StdioRpc;
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("meta_metadata.sqlite3");
+        let metadata: Arc<dyn PersistentMetadataStore> =
+            Arc::new(crate::runtime::SqliteMetadataStore::open(&path)?);
+        let before = every_table_of(&path)?;
+
+        let candidate = console_drain_test_composition_as(
+            &directory,
+            profile,
+            None,
+            Arc::clone(&metadata),
+            CompositionAuthority::NonAuthoritative,
+        )
+        .await?;
+        read_the_gating_state(candidate.runtime()).await?;
+        let evaluated = candidate
+            .runtime()
+            .evaluate_gating_action(gated("deploy"))
+            .await;
+        let shown = shown_gating_state(candidate.runtime()).await;
+        let _ = candidate.runtime().shutdown().await;
+        drop(candidate);
+
+        assert_eq!(
+            (
+                evaluated.outcome,
+                evaluated.pending_id,
+                evaluated.fallback_reason,
+                shown,
+                every_table_of(&path)?
+            ),
+            (
+                crate::runtime::GatingOutcome::SafeDraft,
+                None,
+                Some("candidate_launch".to_string()),
+                (Vec::new(), Vec::new()),
+                before
+            ),
+            "the answer of an evaluation in the candidate's process (outcome, pending id, \
+             fallback reason), what its gating reads showed after it, and the metadata \
+             store after it (left), against a safe draft that is recorded nowhere and the \
+             store before it (right)"
+        );
+        Ok(())
+    }
+
+    /// A runtime a host builds with the library builder to keep its gating
+    /// state (`keep_gating_state(true)`), launched as a candidate, reads the
+    /// stored state as a stock gateway's candidate does: its reads show
+    /// both approvals pending, the one past its deadline included, and the
+    /// metadata store holds after it what it held before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_candidate_built_to_keep_its_gating_state_reads_it_and_writes_none_of_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let state = stored_gating_state(
+            &directory,
+            GatewayCompatibilityProfile::StdioRpc,
+            Duration::from_secs(600),
+        )
+        .await?;
+        let before = every_table_of(&state.path)?;
+        let stored = state.stored().await?;
+
+        let (spec, config) =
+            console_drain_test_launch(&directory, None, CompositionAuthority::NonAuthoritative)?;
+        let candidate = Box::pin(
+            UnifiedRuntime::builder()
+                .mob_spec(spec)
+                .module_config(config)
+                .timeout(Duration::from_secs(10))
+                .persistent_metadata(Arc::clone(&state.metadata))
+                .keep_gating_state(true)
+                .build(),
+        )
+        .await?;
+        assert!(
+            !candidate.speaks_for_composition(),
+            "the built runtime is a candidate"
+        );
+        read_the_gating_state(&candidate).await?;
+        let shown = shown_gating_state(&candidate).await;
+        let _ = candidate.shutdown().await;
+        drop(candidate);
+
+        assert_eq!(
+            (shown, every_table_of(&state.path)?),
+            ((stored.pending, stored.audit), before),
+            "what the built candidate's gating reads showed, and the metadata store after \
+             it (left), against the stored state and the store before it (right)"
+        );
+        Ok(())
+    }
+
+    /// The launch that speaks for its composition applies, itself and once,
+    /// each timeout a candidate before it left alone: after it neither
+    /// approval is pending, the stored audit holds one `timeout_fallback`
+    /// row for each, and that row is the speaking launch's own (its id
+    /// carries that owner's epoch).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_launch_after_a_candidate_applies_each_timeout_itself_and_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let profile = GatewayCompatibilityProfile::StdioRpc;
+        let directory = tempfile::tempdir()?;
+        let state = stored_gating_state(&directory, profile, Duration::from_millis(500)).await?;
+
+        let candidate = console_drain_test_composition_as(
+            &directory,
+            profile,
+            None,
+            Arc::clone(&state.metadata),
+            CompositionAuthority::NonAuthoritative,
+        )
+        .await?;
+        wait_past(state.due_later_at_ms).await;
+        read_the_gating_state(candidate.runtime()).await?;
+        let _ = candidate.runtime().shutdown().await;
+        drop(candidate);
+
+        let next = console_drain_test_composition_over(
+            &directory,
+            profile,
+            None,
+            Arc::clone(&state.metadata),
+        )
+        .await?;
+        let pending = next.runtime().list_gating_pending().await;
+        assert!(
+            pending.is_empty(),
+            "both deadlines have passed: {pending:#?}"
+        );
+        let _ = next.runtime().shutdown().await;
+        drop(next);
+
+        let stored = state.stored().await?;
+        assert!(stored.pending.is_empty(), "{stored:#?}");
+        let owner_epoch = stored
+            .owner_epoch
+            .clone()
+            .ok_or("the speaking launch stored its own epoch")?;
+        for pending_id in [&state.overdue, &state.due_later] {
+            let timeouts = timeouts_of(&stored.audit, pending_id);
+            assert_eq!(
+                timeouts.len(),
+                1,
+                "one timeout of {pending_id}: {:#?}",
+                stored.audit
+            );
+            assert!(
+                timeouts
+                    .iter()
+                    .all(|entry| entry.audit_id.contains(&owner_epoch)),
+                "the timeout of {pending_id} was recorded by another launch than the one that \
+                 speaks: {timeouts:#?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A candidate launch says, in one `candidate launch census` warning,
+    /// how many stored approvals are past their deadline as it starts: the
+    /// ones whose timeout it leaves to the launch that speaks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_candidate_launch_counts_the_approvals_it_leaves_past_their_deadline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let profile = GatewayCompatibilityProfile::StdioRpc;
+        let directory = tempfile::tempdir()?;
+        let state = stored_gating_state(&directory, profile, Duration::from_secs(600)).await?;
+
+        let (candidate, log) =
+            crate::test_diagnostics::capture_warnings(console_drain_test_composition_as(
+                &directory,
+                profile,
+                None,
+                Arc::clone(&state.metadata),
+                CompositionAuthority::NonAuthoritative,
+            ))
+            .await;
+        let candidate = candidate?;
+        let census: Vec<&str> = log
+            .lines()
+            .filter(|line| {
+                line.contains("candidate launch census") && line.contains("stored gating state")
+            })
+            .collect();
+        assert_eq!(census.len(), 1, "{log}");
+        assert!(
+            census.iter().all(|line| line.contains("past_deadline=1")),
+            "{log}"
+        );
+        let _ = candidate.runtime().shutdown().await;
+        Ok(())
+    }
+
+    /// A candidate launch over a durable metadata store reports the
+    /// retention of the gating state it shows, which is the stored one:
+    /// `durable`, as the launch that speaks reports it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_candidate_launch_reports_the_retention_of_the_gating_state_it_reads()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let profile = GatewayCompatibilityProfile::StdioRpc;
+        let directory = tempfile::tempdir()?;
+        let state = stored_gating_state(&directory, profile, Duration::from_secs(600)).await?;
+        let candidate = console_drain_test_composition_as(
+            &directory,
+            profile,
+            None,
+            Arc::clone(&state.metadata),
+            CompositionAuthority::NonAuthoritative,
+        )
+        .await?;
+        assert_eq!(
+            gating_audit_retention(candidate.runtime()).await?,
+            serde_json::json!("durable")
+        );
+        let _ = candidate.runtime().shutdown().await;
+        Ok(())
+    }
+
+    /// Control: a launch that speaks for its composition, over the same
+    /// stored state, keeps writing it as before. It applies both timeouts
+    /// and the stored state shows them while the launch still runs: neither
+    /// approval is pending there, each has its one `timeout_fallback` row,
+    /// and the audit reads report `durable` retention.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_launch_that_speaks_writes_the_timeouts_of_the_stored_gating_state()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let profile = GatewayCompatibilityProfile::StdioRpc;
+        let directory = tempfile::tempdir()?;
+        let state = stored_gating_state(&directory, profile, Duration::from_millis(500)).await?;
+        let before = every_table_of(&state.path)?;
+
+        let next = console_drain_test_composition_over(
+            &directory,
+            profile,
+            None,
+            Arc::clone(&state.metadata),
+        )
+        .await?;
+        wait_past(state.due_later_at_ms).await;
+        read_the_gating_state(next.runtime()).await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut written = false;
+        while tokio::time::Instant::now() < deadline {
+            let stored = state.stored().await?;
+            if stored.pending.is_empty()
+                && [&state.overdue, &state.due_later]
+                    .iter()
+                    .all(|pending_id| timeouts_of(&stored.audit, pending_id).len() == 1)
+            {
+                written = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            written,
+            "both timeouts were written before any shutdown: {:#?}",
+            state.stored().await?
+        );
+        assert_ne!(
+            every_table_of(&state.path)?,
+            before,
+            "the metadata store holds the timeouts"
+        );
+        assert_eq!(
+            gating_audit_retention(next.runtime()).await?,
+            serde_json::json!("durable")
+        );
+        let _ = next.runtime().shutdown().await;
         Ok(())
     }
 

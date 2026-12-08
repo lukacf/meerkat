@@ -10124,40 +10124,6 @@ mod tests {
                 json!({ "operation": "stream_insert\t" }),
                 json!({ "operation": "stream_insert_rows_later" }),
             ),
-            (
-                "meta/gating/evaluate",
-                json!({
-                    "action": "deploy",
-                    "actor_id": "ops",
-                    "risk_tier": "r3",
-                    "approval_recipient": " lead@example.test ",
-                    "approval_channel": "email",
-                }),
-                json!({
-                    "action": "deploy",
-                    "actor_id": "ops",
-                    "risk_tier": "R3",
-                    "approval_recipient": "lead@example.test",
-                    "approval_channel": "  ",
-                }),
-            ),
-            (
-                "meta/gating/evaluate",
-                json!({
-                    "action": "deploy",
-                    "actor_id": "ops",
-                    "risk_tier": "R3",
-                    "approval_recipient": "lead@example.test",
-                    "approval_channel": "email",
-                }),
-                json!({
-                    "action": "deploy",
-                    "actor_id": "ops",
-                    "risk_tier": "R2",
-                    "approval_recipient": "lead@example.test",
-                    "approval_channel": "email",
-                }),
-            ),
         ] {
             assert_eq!(
                 (
@@ -10167,6 +10133,33 @@ mod tests {
                 (candidate_launch.clone(), None),
                 "{method}: refused with {refused}, served with {served}"
             );
+        }
+        // A gating evaluation is refused in every tier, with an approval
+        // route or without one, and before its params are read: a candidate
+        // records no evaluation, so it gives none.
+        for risk_tier in ["r0", "R1", "r2", "R3"] {
+            let unrouted = json!({ "action": "deploy", "actor_id": "ops", "risk_tier": risk_tier });
+            let mut routed = unrouted.clone();
+            routed["approval_recipient"] = json!("lead@example.test");
+            routed["approval_channel"] = json!("email");
+            for params in [&unrouted, &routed, &no_params] {
+                assert_eq!(
+                    refused_kind("meta/gating/evaluate", params),
+                    candidate_launch,
+                    "a candidate refuses an evaluation with {params}"
+                );
+                assert!(
+                    super::candidate_launch_refusal(
+                        true,
+                        None,
+                        "meta/gating/evaluate",
+                        params,
+                        json!(7)
+                    )
+                    .is_none(),
+                    "an authoritative launch serves an evaluation with {params}"
+                );
+            }
         }
         for method in [
             "meta/status",

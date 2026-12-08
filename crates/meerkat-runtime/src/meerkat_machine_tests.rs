@@ -62069,6 +62069,389 @@ fn runtime_parity_probe_inventory_closes_required_executable_probes() {
     );
 }
 
+/// A row on which everything agrees, for [`runtime_parity_verdict_fails_each_kind_of_row`]:
+/// the call took the one input of its command, the oracle fired its arm, no
+/// field differs and none changed. `PublishEvent` stands in no list of the
+/// audit.
+fn runtime_parity_agreeing_row() -> RuntimeParityObservation {
+    RuntimeParityObservation {
+        phase: RuntimeParityPhase::Idle,
+        pre_state_phase: Some("Idle".to_string()),
+        input: SchemaMeerkatMachineInputVariant::PublishEvent,
+        runtime: RuntimeParityOutcomeKind::Ok,
+        runtime_result: "unit".to_string(),
+        runtime_timed_out: false,
+        identity_churn: None,
+        kernel: RuntimeKernelOutcome::Transition {
+            transition: "PublishEventIdle".to_string(),
+            refusal_effect: None,
+        },
+        replayed: vec!["PublishEvent: PublishEventIdle".to_string()],
+        own_fired: true,
+        differing_keys: Vec::new(),
+        machine_read: true,
+        state_changed: false,
+        uncompared_changes: Vec::new(),
+        staged_stated: false,
+        staged_nothing: false,
+        fork: None,
+    }
+}
+
+/// The verdict of the parity audit fails each kind of row it is written to
+/// fail, and each kind of list entry. Every case is the agreeing row with
+/// one fact changed: the verdict must fail that row once and say why. The
+/// audit itself can only show the verdict passing, so this is where each of
+/// its rules is seen to fail.
+#[test]
+fn runtime_parity_verdict_fails_each_kind_of_row() {
+    let schema = runtime_parity_schema();
+    let agreeing = runtime_parity_agreeing_row;
+    // The verdict's lines about one row. The lists' entries describe the
+    // audit's real rows, which a lone row does not hold, so the verdict also
+    // reports every entry as stale: those lines are read further down.
+    let row_failures = |observation: RuntimeParityObservation| -> Vec<String> {
+        let prefix = format!(
+            "row {} {}:",
+            observation.phase.schema_name(),
+            observation.input.as_str()
+        );
+        runtime_parity_audit_failures(schema, &[observation])
+            .into_iter()
+            .filter(|failure| failure.starts_with(&prefix))
+            .collect()
+    };
+    let fork = |refused: Option<&str>, differs_in: &[&str]| {
+        Some(RuntimeParityForkReport {
+            steps: vec!["PublishEvent: fired Idle -> Idle".to_string()],
+            refused: refused.map(str::to_owned),
+            differs_in: differs_in
+                .iter()
+                .map(|field| (*field).to_string())
+                .collect(),
+        })
+    };
+    let blocked = || RuntimeKernelOutcome::ArmsBlocked {
+        input: "PublishEvent".to_string(),
+    };
+    let marked = |phase: RuntimeParityPhase, input: SchemaMeerkatMachineInputVariant| {
+        RUNTIME_PARITY_MARKED_ROWS
+            .iter()
+            .any(|mark| mark.phase == phase && mark.input == input)
+    };
+
+    assert_eq!(
+        row_failures(agreeing()),
+        Vec::<String>::new(),
+        "the agreeing row must pass"
+    );
+    // Arms the oracle finds blocked agree beside the authority's own refusal
+    // of that input, which the fork shows.
+    assert_eq!(
+        row_failures(RuntimeParityObservation {
+            runtime: RuntimeParityOutcomeKind::Err,
+            kernel: blocked(),
+            own_fired: false,
+            fork: fork(Some("PublishEvent"), &[]),
+            ..agreeing()
+        }),
+        Vec::<String>::new(),
+        "blocked arms beside the fork's refusal of that input must pass"
+    );
+
+    let mut cases = vec![
+        (
+            "a call that outlives its deadline",
+            RuntimeParityObservation {
+                runtime_timed_out: true,
+                ..agreeing()
+            },
+            "a hang is never a parity answer",
+        ),
+        (
+            "a changed identity",
+            RuntimeParityObservation {
+                identity_churn: Some("the session id changed".to_string()),
+                ..agreeing()
+            },
+            "which the compared fields cannot show",
+        ),
+        (
+            "a call that started from another phase",
+            RuntimeParityObservation {
+                pre_state_phase: Some("Attached".to_string()),
+                ..agreeing()
+            },
+            "not from the fixture's phase",
+        ),
+        (
+            "a State that was not read",
+            RuntimeParityObservation {
+                machine_read: false,
+                ..agreeing()
+            },
+            "could not be read on both sides of the call",
+        ),
+        (
+            "a changed field that is neither compared nor listed",
+            RuntimeParityObservation {
+                state_changed: true,
+                uncompared_changes: vec!["turn_phase".to_string()],
+                ..agreeing()
+            },
+            "neither compares nor lists",
+        ),
+        (
+            "a stated list without a typed form",
+            RuntimeParityObservation {
+                staged_stated: true,
+                ..agreeing()
+            },
+            "so the list is not proven",
+        ),
+        (
+            "a stated list the fork does not reproduce",
+            RuntimeParityObservation {
+                staged_stated: true,
+                fork: fork(None, &["drain_phase"]),
+                ..agreeing()
+            },
+            "leave a State that differs from the one the call left",
+        ),
+        (
+            "a compared field that differs",
+            RuntimeParityObservation {
+                differing_keys: vec!["current_run_id".to_string()],
+                ..agreeing()
+            },
+            "the authority's State and the oracle disagree",
+        ),
+        (
+            "blocked arms beside an unmoved State only",
+            RuntimeParityObservation {
+                runtime: RuntimeParityOutcomeKind::Err,
+                kernel: blocked(),
+                own_fired: false,
+                ..agreeing()
+            },
+            "does not show that the authority refused that input",
+        ),
+        (
+            "blocked arms the fork fires",
+            RuntimeParityObservation {
+                runtime: RuntimeParityOutcomeKind::Err,
+                kernel: blocked(),
+                own_fired: false,
+                fork: fork(None, &[]),
+                ..agreeing()
+            },
+            "answers the staged inputs otherwise than the oracle",
+        ),
+        (
+            "an arm the oracle fires and the fork refuses",
+            RuntimeParityObservation {
+                fork: fork(Some("PublishEvent"), &[]),
+                ..agreeing()
+            },
+            "answers the staged inputs otherwise than the oracle",
+        ),
+        (
+            "an oracle refusal",
+            RuntimeParityObservation {
+                kernel: RuntimeKernelOutcome::Refused {
+                    detail: "evaluation:PublishEvent:expected map, found None".to_string(),
+                },
+                own_fired: false,
+                ..agreeing()
+            },
+            "failed outside what the audit accepts",
+        ),
+        (
+            "an input the oracle was not asked",
+            RuntimeParityObservation {
+                kernel: RuntimeKernelOutcome::NotEvaluated {
+                    detail: "missing runtime pre-state".to_string(),
+                },
+                own_fired: false,
+                ..agreeing()
+            },
+            "failed outside what the audit accepts",
+        ),
+        (
+            "a shell refusal of a call whose arm fired",
+            RuntimeParityObservation {
+                runtime: RuntimeParityOutcomeKind::Err,
+                runtime_result: "driver:refused".to_string(),
+                ..agreeing()
+            },
+            "list the answer in RUNTIME_PARITY_SHELL_ANSWERS",
+        ),
+        (
+            "a shell acceptance of a call no arm takes",
+            RuntimeParityObservation {
+                kernel: RuntimeKernelOutcome::NoArm {
+                    input: "PublishEvent".to_string(),
+                },
+                own_fired: false,
+                ..agreeing()
+            },
+            "list the answer in RUNTIME_PARITY_SHELL_ANSWERS",
+        ),
+    ];
+    // A marked row that agrees again, and a listed shell answer that reads
+    // otherwise, on the first entry of each list (the first shell answer of
+    // an unmarked cell: a mark is read before the shell's answer is).
+    if let Some(mark) = RUNTIME_PARITY_MARKED_ROWS.first() {
+        cases.push((
+            "a marked row that agrees again",
+            RuntimeParityObservation {
+                phase: mark.phase,
+                pre_state_phase: Some(mark.phase.schema_name().to_string()),
+                input: mark.input,
+                state_changed: true,
+                ..agreeing()
+            },
+            "differs from its mark",
+        ));
+    }
+    if let Some(answer) = RUNTIME_PARITY_SHELL_ANSWERS
+        .iter()
+        .find(|answer| !marked(answer.phase, answer.input))
+    {
+        let took_call = answer.answer == RuntimeParityOutcomeKind::Err;
+        cases.push((
+            "a listed shell answer that reads otherwise",
+            RuntimeParityObservation {
+                phase: answer.phase,
+                pre_state_phase: Some(answer.phase.schema_name().to_string()),
+                input: answer.input,
+                runtime: answer.answer,
+                runtime_result: "another answer".to_string(),
+                kernel: if took_call {
+                    agreeing().kernel
+                } else {
+                    RuntimeKernelOutcome::NoArm {
+                        input: answer.input.as_str().to_string(),
+                    }
+                },
+                own_fired: took_call,
+                ..agreeing()
+            },
+            "differs from the one listed for the cell",
+        ));
+    }
+    for (name, observation, expected) in cases {
+        let failures = row_failures(observation);
+        assert!(
+            failures.len() == 1 && failures[0].contains(expected),
+            "{name}: the verdict must fail the row once and say `{expected}`; it said \
+             {failures:?}"
+        );
+    }
+
+    // The rules about the rows taken together, on the agreeing row alone:
+    // it fires its own arm, so its input is live; every list entry is stale,
+    // because its row is not there; and every other probed input dropped
+    // out.
+    let failures = runtime_parity_audit_failures(schema, &[agreeing()]);
+    let says = |text: &str| failures.iter().any(|failure| failure.contains(text));
+    assert!(
+        !says("no kernel row fires a PublishEvent transition"),
+        "an agreeing row whose own arm fired makes its input live: {failures:?}"
+    );
+    for mark in RUNTIME_PARITY_MARKED_ROWS {
+        let stale = format!(
+            "stale mark {} {}:",
+            mark.phase.schema_name(),
+            mark.input.as_str()
+        );
+        assert!(
+            says(&stale),
+            "a mark without its row is stale: {failures:?}"
+        );
+    }
+    for answer in RUNTIME_PARITY_SHELL_ANSWERS {
+        let stale = format!(
+            "stale shell answer {} {}:",
+            answer.phase.schema_name(),
+            answer.input.as_str()
+        );
+        assert!(
+            says(&stale),
+            "a shell answer without its row is stale: {failures:?}"
+        );
+    }
+    for (input, fields, _) in RUNTIME_PARITY_UNCOMPARED_CHANGES {
+        for field in *fields {
+            let stale = format!("stale uncompared change {} `{field}`:", input.as_str());
+            assert!(
+                says(&stale),
+                "an uncompared change no cell shows is stale: {failures:?}"
+            );
+        }
+    }
+    for (input, _) in RUNTIME_PARITY_KERNEL_LIVENESS_GAPS {
+        let stale = format!(
+            "stale liveness gap {}: no kernel row probes it",
+            input.as_str()
+        );
+        assert!(
+            says(&stale),
+            "a liveness gap without a row is stale: {failures:?}"
+        );
+    }
+    assert!(
+        says("Retire has a probe and a MeerkatMachine arm in an audited phase but no kernel row"),
+        "a probed input without a row dropped out: {failures:?}"
+    );
+
+    // An input none of whose rows fires its arm is not live, and a liveness
+    // gap for an input whose arm does fire is stale.
+    let failures = runtime_parity_audit_failures(
+        schema,
+        &[RuntimeParityObservation {
+            runtime: RuntimeParityOutcomeKind::Err,
+            kernel: RuntimeKernelOutcome::NoArm {
+                input: "PublishEvent".to_string(),
+            },
+            own_fired: false,
+            ..agreeing()
+        }],
+    );
+    assert!(
+        failures
+            .iter()
+            .any(|failure| failure.contains("no kernel row fires a PublishEvent transition")),
+        "an input whose rows fire no arm of it is not live: {failures:?}"
+    );
+    // A gap entry for an input one of whose unmarked rows fires its arm.
+    for (input, _) in RUNTIME_PARITY_KERNEL_LIVENESS_GAPS {
+        let Some(phase) = RUNTIME_PARITY_PHASES
+            .into_iter()
+            .find(|phase| !marked(*phase, *input))
+        else {
+            continue;
+        };
+        let failures = runtime_parity_audit_failures(
+            schema,
+            &[RuntimeParityObservation {
+                phase,
+                pre_state_phase: Some(phase.schema_name().to_string()),
+                input: *input,
+                ..agreeing()
+            }],
+        );
+        let stale = format!(
+            "stale liveness gap {}: a kernel row fires one of its transitions",
+            input.as_str()
+        );
+        assert!(
+            failures.iter().any(|failure| failure.contains(&stale)),
+            "a liveness gap whose input fires its arm is stale: {failures:?}"
+        );
+    }
+}
+
 /// The full kernel parity audit of MeerkatMachine.
 ///
 /// What it covers. Every command input of the machine (39: the inputs the

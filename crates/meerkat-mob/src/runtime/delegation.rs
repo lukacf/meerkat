@@ -1906,6 +1906,10 @@ impl DelegationExecutionService {
             tokio::select! {
                 biased;
                 terminal = &mut wait => {
+                    #[cfg(any(test, feature = "test-support"))]
+                    if matches!(terminal.terminal(), DelegationTurnTerminal::Completed(_)) {
+                        hold_run_if_requested(&identity, RunHoldPoint::TurnCompleted).await;
+                    }
                     let settled = self.settle_terminal(terminal).await;
                     self.answer(caller.take(), &identity, seat, settled);
                     return;
@@ -1929,6 +1933,8 @@ impl DelegationExecutionService {
         {
             // The turn had completed before the cancel landed: its result
             // is committed and is the delegation's answer.
+            #[cfg(any(test, feature = "test-support"))]
+            hold_run_if_requested(&identity, RunHoldPoint::TurnCompleted).await;
             let settled = self.settle_terminal(terminal).await;
             self.answer(caller.take(), &identity, seat, settled);
             return;
@@ -2392,6 +2398,9 @@ enum RunHoldPoint {
     Seated,
     /// Once the run limit has elapsed, before the helper is cancelled.
     LimitElapsed,
+    /// Once the helper's turn has completed and the run has its terminal,
+    /// before the helper's retirement.
+    TurnCompleted,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -2446,6 +2455,19 @@ pub fn hold_delegation_limit_for_test(identity: AgentIdentity) -> DelegationRunH
 #[doc(hidden)]
 pub fn hold_delegation_start_for_test(identity: AgentIdentity) -> DelegationRunHoldEnds {
     hold_run_for_test(identity, RunHoldPoint::Seated)
+}
+
+/// Hold the next bounded delegation of the helper `identity` once the
+/// helper's turn has completed and the run has its terminal, before the run
+/// retires the helper: what a retirement that does not end while the caller
+/// waits looks like to the call. The ends are those of
+/// [`hold_delegation_limit_for_test`]. Exposed only by test builds, for the
+/// rows of a completed turn whose helper's retirement outlasts the caller's
+/// wait.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn hold_delegation_retirement_for_test(identity: AgentIdentity) -> DelegationRunHoldEnds {
+    hold_run_for_test(identity, RunHoldPoint::TurnCompleted)
 }
 
 /// Make the task of the next bounded delegation of the helper `identity`

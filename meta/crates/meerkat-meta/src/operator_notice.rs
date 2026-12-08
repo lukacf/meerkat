@@ -105,6 +105,7 @@ pub(crate) fn fingerprint_with(
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod tests {
     use super::*;
     use serde_json::json;

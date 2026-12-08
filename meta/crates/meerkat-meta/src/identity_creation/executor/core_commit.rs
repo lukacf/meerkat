@@ -624,6 +624,7 @@ pub(super) async fn entry_change(
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tool_overrides_row_tests {
     //! The agent's row and its tool overrides: what a create lowers to.

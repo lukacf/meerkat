@@ -23,7 +23,8 @@ echo "doc" > "$repo/docs/guide.md"
 # library with modules under each kind of declaration, and the harness.
 put() { mkdir -p "$(dirname "$repo/$1")"; printf '%s\n' "${@:2}" > "$repo/$1"; }
 runtime=crates/meerkat-runtime
-put "$runtime/Cargo.toml" '[package]' 'name = "meerkat-runtime"'
+put "$runtime/Cargo.toml" '[package]' 'name = "meerkat-runtime"' 'build = "src/build/child_rows.rs"' \
+  '[[bin]]' 'name = "probe"' 'path = "src/probe/stored_rows.rs"'
 put "$runtime/src/lib.rs" \
   'mod machine;' \
   'mod channel;' \
@@ -46,7 +47,9 @@ put "$runtime/src/lib.rs" \
   '}' \
   'mod plain {' \
   '    mod plain_rows;' \
-  '}'
+  '}' \
+  '#[cfg(test)]' \
+  'mod suite;'
 put "$runtime/src/machine/mod.rs" \
   'pub fn machine() {}' \
   '#[cfg(test)]' \
@@ -59,6 +62,13 @@ put "$runtime/src/machine_tests.rs" 'mod child_rows;' 'fn machine_row() {}'
 for module in child_rows rows stored_rows test_support twice mounted_tests included_rows becoming_rows \
   unmounted_tests tests/inline_rows plain/plain_rows; do
   put "$runtime/src/${module}.rs" 'fn row() {}'
+done
+put "$runtime/src/suite/mod.rs" 'fn row() {}'
+# The roots of a binary Cargo finds by its place, of one the manifest names
+# and of the build script. Each carries the name of a module that the
+# library declares for its tests only.
+for root in bin/rows probe/stored_rows build/child_rows; do
+  put "$runtime/src/${root}.rs" 'fn main() {}'
 done
 put "$runtime/src/channel.rs" 'pub fn live_channel_count() -> usize { 0 }'
 put "$runtime/tests/rows.rs" 'fn row() {}'
@@ -243,6 +253,7 @@ $runtime/src/stored_rows.rs
 $runtime/src/child_rows.rs
 $runtime/src/tests/inline_rows.rs
 $runtime/tests/rows.rs
+$runtime/src/suite/mod.rs
 LINES
 expect_line 1 "a change removing a line from a file that only tests compile classified live" \
   test-only-removed "$runtime/src/rows.rs" 'fn live_channel_rows() {}' removed
@@ -269,6 +280,19 @@ $runtime/src/machine/mod.rs
 $runtime/tests/shared.rs
 tests/integration/src/unit_rows.rs
 tests/integration/tests/other.rs
+LINES
+# The root of a binary or of a build script is compiled, whatever else in its
+# package carries its name: nothing mounts a root, so the test module that
+# the library declares under the same name says nothing about it.
+rows=0
+while IFS= read -r path; do
+  rows=$((rows + 1))
+  expect_line 0 "a change to the root of a binary or build script classified not live (${path})" \
+    "target-root-${rows}" "$path" 'fn live_channel_rows(channel: LiveChannelId) {}'
+done <<LINES
+$runtime/src/bin/rows.rs
+$runtime/src/probe/stored_rows.rs
+$runtime/src/build/child_rows.rs
 LINES
 # The path rule is not narrowed: a test file of the live stack is live.
 expect_line 0 "a test file under a live-stack path classified not live" \
@@ -300,6 +324,37 @@ rewrite_lib '$0 == "mod channel;" { print "#[cfg(test)]"; print "mod channel_row
 g commit -qam moved-into-tests
 [[ "$(classify "$(g rev-parse HEAD)")" == 0 ]] \
   || fail "live state renamed out of a compiled file into a test file classified not live"
+
+# A tree that mounts a file in a way the reading of `mod` items and path
+# strings does not show gets no answer, and every file is then read under the
+# content rule again: a path attribute that names a directory (here the
+# package's tests directory, mounted into the library), one that names a
+# mod.rs without its directory, a macro that declares a module from a
+# variable, and a source that is a symbolic link. In each tree the changed
+# test file is compiled into the library by that way.
+# unreadable <branch> <changed test file> <what the tree holds>
+unreadable() {
+  local name="$1" changed="$2" what="$3"
+  echo 'fn live_channel_rows() {}' >> "$repo/$changed"
+  g add -A
+  g commit -qm "$name"
+  [[ "$(classify "$(g rev-parse HEAD)")" == 0 ]] \
+    || fail "a change to a test file classified not live in a tree where ${what}"
+}
+g checkout -q "$base" && g checkout -qb mounts-tests-directory
+printf '%s\n' '#[path = "../tests"]' 'mod from_tests {' '    mod rows;' '}' >> "$lib"
+unreadable mounts-tests-directory "$runtime/tests/rows.rs" "a path attribute names a directory"
+g checkout -q "$base" && g checkout -qb mounts-bare-mod
+printf '%s\n' '#[path = "suite/host.rs"]' 'mod suite_host;' >> "$lib"
+put "$runtime/src/suite/host.rs" '#[path = "mod.rs"]' 'mod suite_again;'
+unreadable mounts-bare-mod "$runtime/src/suite/mod.rs" "a path attribute names a mod.rs without its directory"
+g checkout -q "$base" && g checkout -qb macro-module
+printf '%s\n' 'macro_rules! declare {' '    ($name:ident) => {' '        mod $name;' '    };' '}' 'declare!(rows);' >> "$lib"
+unreadable macro-module "$runtime/src/rows.rs" "a macro declares a module from a variable"
+g checkout -q "$base" && g checkout -qb linked-source
+ln -s rows.rs "$repo/$runtime/src/linked.rs"
+echo 'mod linked;' >> "$lib"
+unreadable linked-source "$runtime/src/rows.rs" "a Rust source is a symbolic link"
 
 # The same question asked of this checkout: the file whose names started
 # those runs is in no scenario binary; the module that declares it and the

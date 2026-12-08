@@ -146,10 +146,95 @@ fn owner_tests_are_registered_only_for_remaining_canonical_surfaces() {
     let mob = owner_test_specs_for_machine("mob_machine");
     assert_eq!(mob.len(), 1);
     assert!(mob.iter().all(|spec| spec.package == "meerkat-mob"));
-    // meerkat-mob's test features: its lib test stops on the test-feature
-    // canary without them, and meerkat-integration-tests declares none.
-    assert!(mob.iter().all(|spec| spec.features == ["test-support"]));
-    assert!(meerkat.iter().all(|spec| spec.features.is_empty()));
+}
+
+/// The test features of the package whose manifest is at `manifest` (a path
+/// from the repository root), as scripts/ci-products.mjs testFeaturesOf
+/// defines them: the features its
+/// `[package.metadata.meerkat.standalone-tests]` lists, then
+/// `workspace-tests` when the package declares that feature.
+fn manifest_test_features(package: &str, manifest: &str) -> Vec<String> {
+    let path = repo_root().expect("repo root").join(manifest);
+    let text = fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    let manifest: toml::Value =
+        toml::from_str(&text).unwrap_or_else(|error| panic!("parse {}: {error}", path.display()));
+    assert_eq!(
+        manifest
+            .get("package")
+            .and_then(|table| table.get("name"))
+            .and_then(toml::Value::as_str),
+        Some(package),
+        "{} is not the manifest of {package}",
+        path.display()
+    );
+    let mut features: Vec<String> = manifest
+        .get("package")
+        .and_then(|table| table.get("metadata"))
+        .and_then(|metadata| metadata.get("meerkat"))
+        .and_then(|meerkat| meerkat.get("standalone-tests"))
+        .and_then(|tests| tests.get("features"))
+        .and_then(toml::Value::as_array)
+        .map(|listed| {
+            listed
+                .iter()
+                .map(|feature| {
+                    feature
+                        .as_str()
+                        .unwrap_or_else(|| panic!("{}: a feature is no string", path.display()))
+                        .to_string()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if manifest
+        .get("features")
+        .and_then(|declared| declared.get("workspace-tests"))
+        .is_some()
+    {
+        features.push("workspace-tests".to_string());
+    }
+    features
+}
+
+/// The Cargo-backed steps of `machine-verify` name a package's test features
+/// by hand. A library test of such a package stops on its test-feature canary
+/// unless the command passes every one of them, so a feature added to a
+/// package's list has to reach the step that builds that package's tests.
+/// This row holds the hand-written lists to the manifests.
+#[test]
+fn cargo_backed_steps_pass_each_packages_test_features() {
+    const MANIFESTS: &[(&str, &str)] = &[
+        ("meerkat-integration-tests", "tests/integration/Cargo.toml"),
+        ("meerkat-mob", "crates/meerkat-mob/Cargo.toml"),
+    ];
+    for slug in ["meerkat_machine", "mob_machine"] {
+        for spec in owner_test_specs_for_machine(slug) {
+            let manifest = MANIFESTS
+                .iter()
+                .find_map(|(package, manifest)| (*package == spec.package).then_some(*manifest))
+                .unwrap_or_else(|| panic!("no manifest is listed here for {}", spec.package));
+            assert_eq!(
+                spec.features,
+                manifest_test_features(spec.package, manifest),
+                "the owner test {}::{}/{} must pass the test features of {}",
+                spec.package,
+                spec.target,
+                spec.filter,
+                spec.package
+            );
+        }
+    }
+    // The generated kernel tests are a step of machines.rs alone.
+    #[cfg(feature = "machine-authority")]
+    assert_eq!(
+        KERNEL_TEST_FEATURES,
+        manifest_test_features(
+            "meerkat-machine-kernels",
+            "crates/meerkat-machine-kernels/Cargo.toml"
+        ),
+        "the generated kernel tests must pass the test features of meerkat-machine-kernels"
+    );
 }
 
 /// A repository root whose `scripts/repo-cargo` is a stand-in that prints
@@ -1921,7 +2006,7 @@ fn exclusivity_census_rejects_missing_duplicate_unknown_and_stale_evidence() {
 fn exclusivity_empty_domain_ratchet_refuses_increases_on_every_machine() {
     for schema in canonical_machine_schemas() {
         let ceiling = match schema.machine.as_str() {
-            "MeerkatMachine" => 143,
+            "MeerkatMachine" => 114,
             "MobMachine" => 63,
             _ => 0,
         };
@@ -2314,7 +2399,8 @@ fn work_declared_release_tlc_controls() {
 
 /// A completed TLC search with either payload sample removed must fail the
 /// domain ratchet. Kickoff uses identity alone, so only that mutation must also
-/// fail the named-action gate and action ratchet.
+/// fail the named-action gate. This isolates the ordinary CI profile; the
+/// complete Mob sweep applies its tighter aggregate ratchet after supplements.
 #[cfg(feature = "machine-authority")]
 #[test]
 fn mob_kickoff_exclusivity_tlc_controls() {
@@ -2372,11 +2458,13 @@ fn mob_kickoff_exclusivity_tlc_controls() {
         if missing.is_none() {
             actions.expect("both kickoff actions generate successors");
             assert_eq!(domains.empty, 63);
-            assert_eq!(census.neither, 76);
             assert_eq!(census.both, 1);
             check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &domains)
                 .expect("domain gate");
-            check_exclusivity_action_ratchet(&schema, &census).expect("action gate");
+            assert_eq!(
+                census.neither, 64,
+                "ordinary CI profile, without supplements"
+            );
         } else {
             assert!(
                 check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &domains).is_err(),
@@ -2388,16 +2476,14 @@ fn mob_kickoff_exclusivity_tlc_controls() {
                     format!("{error:#}")
                         .contains("Mob kickoff did not generate a checked successor")
                 );
-                assert!(
-                    check_exclusivity_action_ratchet(&schema, &census).is_err(),
-                    "missing identity: {census:?}"
+                assert_eq!(
+                    census.neither, 65,
+                    "missing identity loses the kickoff pair"
                 );
             } else {
                 actions.expect("kickoff uses identity, not runtime identity");
-                assert_eq!(census.neither, 76);
                 assert_eq!(census.both, 1);
-                check_exclusivity_action_ratchet(&schema, &census)
-                    .expect("identity still reaches kickoff");
+                assert_eq!(census.neither, 64, "identity still reaches kickoff");
             }
         }
     }
@@ -2569,11 +2655,9 @@ fn meerkat_rotation_witness_tlc_controls() {
         .expect("counters");
     credit_machine_exclusivity_coverage(&schema, &mut coverage).expect("checked coverage");
     let census = exclusivity_action_census(&schema, &baseline, &coverage);
+    // Pin this witness's coverage, not the unrelated baseline pairs that
+    // shrink as other guards are proved exclusive. Report those below.
     assert_eq!(census.both, 78);
-    assert_eq!(
-        census.neither, 103,
-        "canonical sweep supplies two additional pairs"
-    );
     eprintln!("Meerkat rotation positive: {census:?}");
 
     let (witness, witness_config) =
@@ -2677,4 +2761,28 @@ fn meerkat_rotation_witness_tlc_controls() {
     eprintln!(
         "Meerkat rotation excluded ambiguous sibling: NoAmbiguousTransition violated as required"
     );
+}
+
+#[cfg(feature = "machine-authority")]
+#[test]
+fn exclusivity_action_ratchet_checks_each_machine_boundary() {
+    for schema in canonical_machine_schemas() {
+        let ceiling = match schema.machine.as_str() {
+            "MeerkatMachine" => 21,
+            "MobMachine" => 7,
+            _ => 0,
+        };
+        let at_limit = ExclusivityActionCensus {
+            total: ceiling,
+            both: 0,
+            neither: ceiling,
+        };
+        assert!(check_exclusivity_action_ratchet(&schema, &at_limit).is_ok());
+        let above = ExclusivityActionCensus {
+            total: ceiling + 1,
+            both: 0,
+            neither: ceiling + 1,
+        };
+        assert!(check_exclusivity_action_ratchet(&schema, &above).is_err());
+    }
 }

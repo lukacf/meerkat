@@ -35,6 +35,7 @@ from .test_agent_events_real_gateway import _CONNECT_SECONDS, _RUN_SECONDS, _run
 from .test_wire_cross_mob_real_gateways import (
     _GATEWAY_BIN,
     _MODEL,
+    _NO_GATEWAY,
     _FakeModel,
     _config_toml,
     _mob_toml,
@@ -42,7 +43,7 @@ from .test_wire_cross_mob_real_gateways import (
 
 pytestmark = pytest.mark.skipif(
     not (_GATEWAY_BIN and os.path.isfile(_GATEWAY_BIN)),
-    reason="META_GATEWAY_BIN not set to a built rpc_gateway",
+    reason=_NO_GATEWAY,
 )
 
 _PROBE = re.compile(r"USAGE-PROBE ([a-z0-9-]+)")

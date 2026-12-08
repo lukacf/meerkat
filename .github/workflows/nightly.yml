@@ -864,7 +864,7 @@ jobs:
       matrix:
         include:
           - group: meerkat
-            timeout_minutes: 70
+            timeout_minutes: 80
             machines:
               - meerkat_machine
           - group: mob
@@ -940,10 +940,14 @@ jobs:
       # witness and its real reachability/invariant controls.
       # The remaining group reserves another 10 local seconds for the
       # DetachedJob delivery witness (initially 1.27 s) and controls (5.14 s).
+      # Another 15 local seconds cover the four declared-rows release cases.
       # Its rounded 135-minute limit still exceeds 1.3x the slow projection.
       # Meerkat reserves 400 more local seconds for its six-phase rotation
       # witness and six controls, within the 70-minute group budget.
       # Another 100 local seconds cover recovery cancellation and its six cases.
+      # Image classification adds a 23-second witness and 136-second controls
+      # (including the profile contract). Reserve 175 additional local seconds;
+      # the slow-runner projection plus setup/margin needs an 80-minute group.
       # These remain projections until the grouped jobs run hosted.
       # A job timeout is cancellation, never a pass; a TLC cap is INCOMPLETE.
       TLC_RUN_CAP_SECS: "3300"

@@ -84,8 +84,11 @@ their lanes: a pull request or push that changes the version stamp
 (`artifacts/schemas/version.json`, moved by the release hook) or
 `ci/release-candidate` (edited to declare a head the candidate). Every other
 change is carried by local validation: its push starts no run, and its pull
-request starts only the root CI's jobs that run on every event, so that the
-required `CI gate` reports; no lane runs for it. The root CI
+request starts only the root CI's jobs that run on every event, so that
+`CI gate` reports; no lane runs for it. The one status check the rulesets on
+`main` require of a pull request is `Builder check`
+(`.github/workflows/builder-check.yml`), which checks formatting on a pull
+request and compiles each product on the push to `main`. The root CI
 (`.github/workflows/ci.yml`, planned by `scripts/ci-cargo-lanes.mjs`) runs
 Meta's Rust rows: rustfmt with the root's fmt check, Clippy on every pull
 request that changes Meta's crates, and on the push to main (or a release
@@ -200,6 +203,26 @@ a test module by it still do.
   shares its line with other code. Such a module would compile in every
   part and be counted nowhere. Declare a test module with a plain `mod`
   under a test attribute on a line of its own.
+- The package leaves every test module file out: only a test build reads
+  one, and the registry limits the size of a crate file. `[package] exclude`
+  in the crate's `Cargo.toml` names them by pattern: a file called
+  `tests.rs`, `*_tests.rs` or `test_*.rs`, and everything in a directory
+  called `tests` or `*_tests`, at any depth under `src/`. Name a new test
+  module file that way and the manifest stays as it is. `check` fails on a
+  test module file that nothing in the list covers (its own file or one
+  declared inside it, whatever its test attribute says beside `test`).
+  `apply` then writes a line for it, and because that rewrites the
+  manifest, run `make buildbuddy-lock-update` and commit `MODULE.bazel.lock`
+  with it: the Bazel module lock records every manifest by its digest, and
+  a push with the old lock is refused.
+- `check` also fails on a source that a build reads and that the list
+  leaves out, since a build of the package would not find it: a product
+  module called `something_tests.rs`, or one placed in a `tests` directory.
+  Rename or move it. Where the name must stay, list it in the manifest as
+  `!/src/its_path.rs` after the patterns. Code outside a test module must
+  not `include_str!` a file the list leaves out. A test module file the
+  package must hold is stated, with its reason, in `packaged_test_files` of
+  `ci/meerkat-meta-unit-parts.json`.
 - A module that other test modules use for helpers either shares their part
   or stays ungated. `apply` keeps a module in its part while that is
   consistent, so adding one does not move the others.
@@ -261,7 +284,7 @@ not hold Meta back; the root's `scripts/ci-product-evidence.mjs`, as the
 release commit's first parent has it, judges it, and refuses a commit that
 changes what decides that evidence). So does a run that concluded cancelled,
 when it has that attestation (a row that reached its time cap leaves such a
-run); a run cancelled before its gate wrote none and never counts.
+run); an attempt cancelled before its gate wrote none and never counts.
 Collection, promotion, recovery and the
 published-release check re-check the bound CI run the same way, on the attempt
 the candidate bound: re-running that run (as Connect's release needs a green

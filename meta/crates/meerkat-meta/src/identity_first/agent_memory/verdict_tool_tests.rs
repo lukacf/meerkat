@@ -785,13 +785,13 @@ impl crate::memory::taint::LlmWriteGate for HoldsWhatAnAgentWrites {
     }
 }
 
-/// A keep is no record write, and the rule that holds a write of a session
-/// that read untrusted content does not cover it. Such a member's `update`
-/// is held for review and settles nothing; its `keep` is applied at once.
-/// The keep changes no record: its reason is stored with the verdict, which
-/// no agent is shown.
+/// A keep is the keeper's judgment of its own record, and the rule that
+/// holds what a session writes after it read untrusted content covers it.
+/// Such a member's `update` is held for review and settles nothing, and its
+/// `keep` is not applied: the verdict stays open, on the list a person
+/// reads, the member is told that and why, and no record is written.
 #[tokio::test]
-async fn a_keep_from_a_session_that_read_untrusted_content_is_applied_at_once()
+async fn a_keep_from_a_session_that_read_untrusted_content_is_not_applied()
 -> Result<(), Box<dyn Error>> {
     use crate::memory::capabilities::TaintableStore as _;
     use crate::memory::records::RecordStatus;
@@ -818,7 +818,7 @@ async fn a_keep_from_a_session_that_read_untrusted_content_is_applied_at_once()
     assert_eq!(stored(&store, &beds[0]).await?.status, RecordStatus::Active);
     assert_eq!(resolution_of(&store, &beds[0])?, (None, None));
 
-    // Its keep is applied at once, with its reason and its name.
+    // Its keep is not applied, and it is told so and why.
     let (text, is_error) = call(
         &gardener,
         serde_json::json!({
@@ -827,18 +827,18 @@ async fn a_keep_from_a_session_that_read_untrusted_content_is_applied_at_once()
     )
     .await?;
     assert!(!is_error, "{text}");
-    assert!(!text.contains("QUARANTINED"), "{text}");
-    let (resolution, resolved_at_ms) = resolution_of(&store, &beds[1])?;
-    assert_eq!(
-        resolution,
-        Some(ReadResolution::Typed(VerdictResolution::Kept {
-            reason: "the bed is still sown each spring".to_string(),
-            resolved_by: agent(GARDENER),
-        }))
+    assert!(text.contains("NOT APPLIED"), "{text}");
+    assert!(
+        text.contains("session tainted by an untrusted page"),
+        "the member is told why: {text}"
     );
-    assert!(resolved_at_ms.is_some());
+    assert_eq!(
+        resolution_of(&store, &beds[1])?,
+        (None, None),
+        "the verdict stays open"
+    );
 
-    // The record the keep is about is what it was: its content, its trust
+    // The record the keep was about is what it was: its content, its trust
     // and its status. No record was written for the keep.
     let after = stored(&store, &beds[1]).await?;
     assert_eq!(after.status, RecordStatus::Active);
@@ -846,6 +846,13 @@ async fn a_keep_from_a_session_that_read_untrusted_content_is_applied_at_once()
     assert_eq!(after.body, before.body);
     assert_eq!(after.trust, before.trust);
     assert_eq!(after.updated_at_ms, before.updated_at_ms);
+
+    // The member still reads both records under their open verdicts.
+    let (text, is_error) = call(&gardener, serde_json::json!({ "action": "verdicts" })).await?;
+    assert!(!is_error, "{text}");
+    for bed in &beds {
+        assert!(text.contains(bed.as_str()), "{bed} is still listed: {text}");
+    }
     Ok(())
 }
 

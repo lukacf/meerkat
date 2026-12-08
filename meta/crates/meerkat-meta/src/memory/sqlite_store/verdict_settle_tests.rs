@@ -11,6 +11,7 @@ use std::error::Error;
 
 use super::*;
 
+mod launches;
 mod review;
 mod settled;
 

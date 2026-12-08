@@ -621,3 +621,122 @@ async fn a_purge_blanks_the_reason_of_a_keep() -> Result<(), Box<dyn Error>> {
     }
     Ok(())
 }
+
+/// A keep is the keeper's judgment of its own record, and a store that
+/// holds what a keeper writes for review does not apply its keep: no
+/// verdict is settled, the record stays on the list of open verdicts that a
+/// person reads, and its revision is not a kept one. The application's
+/// keep, which the store does not hold, is applied.
+#[tokio::test]
+async fn a_keep_by_a_keeper_whose_writes_are_held_for_review_is_not_applied()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let store = SqliteAgentMemoryStore::open(dir.path())?;
+    let scope = gardener_scope();
+    let beds = written(&store, &gardener()?, "Bed", 1).await?;
+    let bed = &beds[0];
+    judged_dead_weight(&store, "dream-1", &[bed.as_str()]).await?;
+    store.set_llm_write_gate(Arc::new(HoldsAgentWrites));
+    let before = store.verdict_rows_in_tests(TEAM)?;
+
+    let receipt = store
+        .keep_record(
+            &scope,
+            bed,
+            "the bed is still sown each spring",
+            gardener_author(),
+        )
+        .await?
+        .ok_or("the record is the gardener's")?;
+
+    assert_eq!(receipt.settled, 0, "the keep settled no verdict");
+    assert_eq!(
+        store.verdict_rows_in_tests(TEAM)?,
+        before,
+        "no verdict was changed"
+    );
+    assert_eq!(
+        open_verdicts(&store).await?,
+        vec![verdict("dream-1", bed)],
+        "the verdict stays on the list a person reads"
+    );
+    assert!(
+        store
+            .kept_revisions(TEAM, std::slice::from_ref(bed))
+            .await?
+            .is_empty(),
+        "the revision is not a kept one"
+    );
+
+    let receipt = store
+        .keep_record(
+            &scope,
+            bed,
+            "the bed is still sown each spring",
+            MemoryAuthor::Application,
+        )
+        .await?
+        .ok_or("the record is the gardener's")?;
+    assert_eq!(receipt.settled, 1, "the application's keep is applied");
+    assert!(open_verdicts(&store).await?.is_empty());
+    Ok(())
+}
+
+/// A second save of a run's verdict on a revision leaves what settled the
+/// first as it is: a kept verdict stays kept, by its keeper, for its reason
+/// and at its time, and is not listed open again. What the verdict says is
+/// the second save's.
+#[tokio::test]
+async fn a_second_save_of_a_runs_verdict_leaves_a_keep_in_place() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let store = SqliteAgentMemoryStore::open(dir.path())?;
+    let beds = written(&store, &gardener()?, "Bed", 1).await?;
+    let bed = &beds[0];
+    judged_dead_weight(&store, "dream-1", &[bed.as_str()]).await?;
+    store
+        .keep_record(
+            &gardener_scope(),
+            bed,
+            "the bed is still sown each spring",
+            gardener_author(),
+        )
+        .await?
+        .ok_or("the record is the gardener's")?;
+    let kept = row_of(&store, "dream-1", bed)?;
+    assert!(kept.resolved_at_ms.is_some());
+
+    store
+        .save_dream_audit_verdicts(
+            TEAM,
+            "dream-1",
+            vec![(
+                bed.clone(),
+                "dead_weight".to_string(),
+                "said a second time".to_string(),
+            )],
+        )
+        .await?;
+
+    let after = row_of(&store, "dream-1", bed)?;
+    assert_eq!(
+        after.resolved_at_ms, kept.resolved_at_ms,
+        "the keep's time stands"
+    );
+    assert_eq!(
+        after.resolution, kept.resolution,
+        "the keep stands, by its keeper and for its reason"
+    );
+    assert_eq!(after.rationale, "said a second time");
+    assert!(
+        open_verdicts(&store).await?.is_empty(),
+        "the kept verdict is not open again"
+    );
+    assert_eq!(
+        store
+            .kept_revisions(TEAM, std::slice::from_ref(bed))
+            .await?,
+        BTreeSet::from([bed.clone()]),
+        "the revision is still a kept one"
+    );
+    Ok(())
+}

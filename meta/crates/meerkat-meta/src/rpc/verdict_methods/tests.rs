@@ -449,3 +449,81 @@ fn a_candidate_launch_refuses_the_keep_and_answers_the_read() {
         None
     ));
 }
+
+/// Holds for review what an agent writes, as the write of a session that
+/// read untrusted content is held.
+struct HoldsWhatAnAgentWrites;
+
+impl crate::memory::taint::LlmWriteGate for HoldsWhatAnAgentWrites {
+    fn quarantine_reason(
+        &self,
+        author: &crate::memory::records::MemoryAuthor,
+        _kind: crate::memory::staged::StagedBatchKind,
+        _evidence: &[crate::memory::records::EvidenceRef],
+    ) -> Option<String> {
+        matches!(author, crate::memory::records::MemoryAuthor::Agent { .. })
+            .then(|| "session tainted by an untrusted page".to_string())
+    }
+}
+
+/// A host's keep that is recorded as the member's follows the member's
+/// rule: where the store holds what that member writes for review, the keep
+/// is not applied, the verdict stays open and the answer says so and why.
+/// The application's keep, the default, is applied.
+#[tokio::test]
+async fn a_hosts_keep_as_the_member_is_not_applied_where_the_members_writes_are_held()
+-> Result<(), Box<dyn Error>> {
+    use crate::memory::capabilities::TaintableStore as _;
+
+    let host = Host::new().await?;
+    let beds = host.written(GARDENER, "Bed", 1).await?;
+    host.judged("dream-1", &beds).await?;
+    host.store
+        .set_llm_write_gate(Arc::new(HoldsWhatAnAgentWrites));
+
+    let answer = answered(
+        host.keep(json!({
+            "identity": GARDENER,
+            "record_id": beds[0],
+            "reason": "still sown each spring",
+            "resolver": "member",
+        }))
+        .await,
+    )?;
+    assert_eq!(answer["kept"], json!(false), "{answer}");
+    assert_eq!(answer["settled"], json!(0), "{answer}");
+    assert_eq!(
+        answer["not_applied"],
+        json!({
+            "kind": "writes_held",
+            "reason": "session tainted by an untrusted page",
+        }),
+        "{answer}"
+    );
+    assert_eq!(answer["record_id"], json!(beds[0]), "{answer}");
+    assert_eq!(
+        host.verdict_on(&beds[0])?.resolved_at_ms,
+        None,
+        "the verdict stays open"
+    );
+
+    let answer = answered(
+        host.keep(json!({
+            "identity": GARDENER,
+            "record_id": beds[0],
+            "reason": "still sown each spring",
+        }))
+        .await,
+    )?;
+    assert_eq!(answer["kept"], json!(true), "{answer}");
+    assert_eq!(answer["settled"], json!(1), "{answer}");
+    assert!(answer.get("not_applied").is_none(), "{answer}");
+    assert_eq!(
+        ReadResolution::of_verdict(&host.verdict_on(&beds[0])?),
+        Some(ReadResolution::Typed(VerdictResolution::Kept {
+            reason: "still sown each spring".to_string(),
+            resolved_by: crate::memory::records::MemoryAuthor::Application,
+        }))
+    );
+    Ok(())
+}

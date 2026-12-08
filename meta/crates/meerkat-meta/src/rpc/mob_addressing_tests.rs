@@ -6561,6 +6561,143 @@ async fn the_verdict_calls_are_listed_where_the_provider_keeps_verdicts_and_the_
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The Console's list of usage-audit verdicts answers the kept ones beside
+/// the open ones: for a record that is still active, who kept it, when and
+/// for what reason, with what the audit said. A kept verdict of a record
+/// that was rewritten since, and the verdict of a forgotten record, are in
+/// neither list.
+#[tokio::test]
+async fn the_consoles_list_of_audit_verdicts_answers_the_kept_ones_beside_the_open_ones() {
+    use crate::identity_first::AgentMemoryProvider as _;
+    use crate::memory::capabilities::StewardStore as _;
+    use crate::memory::records::{MemoryAuthor, MemoryRecordEdit, MemoryScope};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = crate::memory::SqliteAgentMemoryStore::open(dir.path().join("agent-memory"))
+        .expect("agent memory store");
+    let desk = crate::identity_first::AgentIdentity::parse("desk").expect("identity");
+    let scope = MemoryScope::Identity {
+        realm: "default".to_string(),
+        identity: "desk".to_string(),
+    };
+    let mut written = Vec::new();
+    for what in ["open", "kept", "rewritten", "forgotten"] {
+        written.push(
+            store
+                .remember(
+                    "default",
+                    &desk,
+                    crate::identity_first::NewAgentMemory {
+                        title: format!("The {what} note"),
+                        body: format!("The {what} note says where the keys hang."),
+                        tags: Vec::new(),
+                    },
+                )
+                .await
+                .expect("a record of the desk")
+                .memory_id,
+        );
+    }
+    let [open, kept, rewritten, forgotten] = written.as_slice() else {
+        panic!("four records were written: {written:?}");
+    };
+    store
+        .save_dream_audit_verdicts(
+            "default",
+            "dream-1",
+            written
+                .iter()
+                .map(|revision| {
+                    (
+                        revision.clone(),
+                        "dead_weight".to_string(),
+                        "no reply depended on it".to_string(),
+                    )
+                })
+                .collect(),
+        )
+        .await
+        .expect("the run's verdicts");
+    let keeper = MemoryAuthor::Agent {
+        identity: "desk".to_string(),
+    };
+    for revision in [kept, rewritten] {
+        store
+            .keep_record(
+                &scope,
+                revision,
+                "the keys still hang there",
+                keeper.clone(),
+            )
+            .await
+            .expect("the keep")
+            .expect("the record is the desk's");
+    }
+    store
+        .edit_authored(
+            &scope,
+            rewritten,
+            MemoryRecordEdit {
+                body: Some("The keys hang by the back door now.".to_string()),
+                ..MemoryRecordEdit::default()
+            },
+            keeper,
+        )
+        .await
+        .expect("the rewrite");
+    assert!(
+        store
+            .forget("default", &desk, forgotten)
+            .await
+            .expect("the forget")
+            .deleted
+    );
+
+    let host = runtime().await;
+    host.set_memory_panel_store(Arc::new(store.clone()));
+    let app = open_app(&host);
+    let answer = console(&app, "meta/memory/panel/audit_verdicts", json!({}))
+        .await
+        .expect("the console answers");
+    let listed = |list: &str| -> Vec<String> {
+        answer["result"][list]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row["record_id"].as_str().map(str::to_string))
+            .collect()
+    };
+    assert_eq!(listed("verdicts"), vec![open.clone()], "{answer}");
+    assert_eq!(listed("kept"), vec![kept.clone()], "{answer}");
+    let row = &answer["result"]["kept"][0];
+    assert_eq!(row["realm"], json!("default"), "{answer}");
+    assert_eq!(row["run_id"], json!("dream-1"), "{answer}");
+    assert_eq!(row["verdict"], json!("dead_weight"), "{answer}");
+    assert_eq!(
+        row["rationale"],
+        json!("no reply depended on it"),
+        "{answer}"
+    );
+    assert_eq!(
+        row["kept_by"],
+        json!({ "author": "agent", "identity": "desk" }),
+        "{answer}"
+    );
+    assert_eq!(
+        row["reason"],
+        json!("the keys still hang there"),
+        "{answer}"
+    );
+    assert!(
+        row["kept_at_ms"]
+            .as_u64()
+            .is_some_and(|at| at >= row["created_at_ms"].as_u64().unwrap_or(u64::MAX)),
+        "{answer}"
+    );
+    drop(app);
+    host.shutdown().await;
+}
+
 /// `meta/agent_memory/update` without a `realm` is for the memory realm of
 /// the mob it names. For the second mob's `desk` it rewrites that agent's
 /// memory, and with the id of the launch mob's memory it rewrites nothing:

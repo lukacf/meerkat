@@ -1068,6 +1068,7 @@ pub(in crate::identity_creation) fn set_row_tool_overrides(
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests {
     use std::collections::BTreeSet;

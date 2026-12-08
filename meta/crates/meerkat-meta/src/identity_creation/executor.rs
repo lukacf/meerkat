@@ -1940,6 +1940,7 @@ pub(super) fn core_name(
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod gate_for_write_rows {
     use meerkat_mob::{

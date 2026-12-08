@@ -572,7 +572,12 @@ candidate launch refuses several of these methods (`meta/send`,
 The agent memory methods (`meta/agent_memory/remember`, `forget`, `recall`,
 `update` and `manifest`) work with the identity runtime too. Without an
 identity context they answer `-32601` with the message
-`agent memory is not configured`.
+`agent memory is not configured`. They also need agent memory, which is an
+option of `rpc_gateway`'s launch (`runtime_options.agent_memory`);
+`meta_gateway` has no such option and mounts none. On a launch with an
+identity runtime and no agent memory, `meta/capabilities` lists none of
+them, and a call that names a registered agent answers `-32602` with a
+message that ends `agent memory is not configured`.
 
 Two families are served with the identity runtime as well and are not among
 the methods above: the scoped tool grant methods (`meta/tool_grants/grant`,
@@ -3812,7 +3817,7 @@ The reason tokens are a closed set of ten. The read gives them as the
 
 | Token | What it means | Where it appears | What a caller can do |
 |-------|---------------|------------------|----------------------|
-| `tool_choices_not_taken_by_this_build` | The launch takes no tool choice at all: a host that embeds these methods with their default options. The stock gateways take tool choices | `add` and `hand_back` of every entry, a unit's `switchable.reason`, and a save's refusal | Nothing: it is the host's launch |
+| `tool_choices_not_taken_by_this_build` | The launch takes no tool choice at all. Of the stock gateways, `rpc_gateway` takes tool choices where its launch gives an enabled identity policy (`runtime_options.identity_creation`) and answers this token where it gives none, or one with `enabled: false`; `meta_gateway` has no option for an identity policy and always answers it. A host that embeds these methods with their default options answers it too | `add` and `hand_back` of every entry, a unit's `switchable.reason`, and a save's refusal. A launch without an enabled identity policy refuses the save `change_denied` before that | Nothing: it is the host's launch |
 | `access_denied` | The caller may not change this agent's tools in this call, for a reason of the whole caller that has no token of its own. Either the surface refuses the caller (no `agent.tool_grants.manage` on the agent as it stands or as the change would leave it, a read-only Console, access rules not enforced for a caller who is no administrator, a decision this caller cannot ask for, or a family asked by a person an access rule gives rights to); or the host's identity policy has no rule for a change of tools that admits the caller; or the agent is one its host configures | `add` and `hand_back` of every entry; a save is refused with the kind `access_denied` where the surface refuses it | Read which case it is from the page's `change_refusal.kind`, not from the token: ask an administrator where the surface refuses; `change_denied` is the host's policy; `owner_read_only` is changed where the host configures the agent |
 | `no_access_configuration` | The Console lists no administrator, so nobody can add a tool or hand one back there. The read says `access_configured: false` | `add` and `hand_back` of every entry | The host lists an administrator in its access configuration |
 | `tool_grant_required` | The caller may change this agent's tools (it holds `agent.tool_grants.manage` on the agent), and no rule that applies to the caller and the agent names this tool as `agent.tools.assign:<tool name>`. Where `access_denied` says "no right on this agent", this says "this tool is not granted" | `add` only: a hand-back needs no entry for the tool. A save is refused at the place of the first such tool | An administrator adds the tool's entry to a rule, or adds the tool |
@@ -7360,10 +7365,18 @@ id or step. The key stays recorded; nothing is written again.
     },
     "order_version": 1,
     "state": "offered",
-    "at": "2026-11-29T10:15:02.418Z"
+    "at": "2026-11-29T10:15:02.074680140Z"
   }
 }
 ```
+
+`at` is an RFC 3339 time in UTC, as are the `created_at`, `updated_at` and
+`terminal_at` of a read and the `at` of each decision. The gateway writes
+such a time with the fractional digits its instant has, in groups of three
+up to nine: a time read from the clock has nine almost always, as here, and
+can have six, three or none. A reader must accept any number of fractional
+digits. A time a caller stated, such as `offer_expires_at`, is written by
+the same rule: three digits or none, since it is whole milliseconds.
 
 A receipt also carries `item` (`{item_id, revision_before?, revision_after}`)
 when its commit changed the subject item, which an offer does not, and
@@ -7503,7 +7516,7 @@ A committed accept's receipt has `step` `decision`, `input` `accept`,
       "revision_before": 2,
       "revision_after": 3
     },
-    "at": "2026-11-29T11:02:40.007Z"
+    "at": "2026-11-29T11:02:40.132865328Z"
   }
 }
 ```
@@ -7729,11 +7742,11 @@ The result is Core's `WorkOrderRead`, flat (no wrapping member):
         "request_digest": "v1:sha256:..."
       },
       "order_version": 1,
-      "at": "2026-11-29T10:15:02.418Z"
+      "at": "2026-11-29T10:15:02.074680140Z"
     }
   ],
-  "created_at": "2026-11-29T10:15:02.418Z",
-  "updated_at": "2026-11-29T10:15:02.418Z",
+  "created_at": "2026-11-29T10:15:02.074680140Z",
+  "updated_at": "2026-11-29T10:15:02.074680140Z",
   "standing": "current"
 }
 ```

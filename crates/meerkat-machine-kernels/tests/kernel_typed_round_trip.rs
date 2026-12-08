@@ -2013,3 +2013,252 @@ fn meerkat_agreeing_handoff_replays_preserve_claimed_and_realized_records() {
         }
     }
 }
+
+/// Keep the old dispatch priority while requiring one enabled arm. TLC
+/// independently reaches each phase through real lifecycle transitions.
+#[test]
+fn image_terminal_classification_is_exclusive_and_preserves_dispatch_priority() {
+    use meerkat_machine_schema::catalog::dsl::meerkat_machine::{
+        AgentRuntimeId, FenceToken, Generation, MeerkatMachineAuthority as Authority,
+        MeerkatMachineEffect as Effect, MeerkatMachineInput as Input,
+        MeerkatMachineMutator as Mutator, MeerkatMachineSignal as Signal,
+        RoutingImagePlanDenialReason as Denial, RoutingImageProviderErrorCode as Code,
+        RoutingImageTerminal as Terminal, RoutingImageTerminalObservation as Observation,
+        RoutingProviderTextDisposition as Text, RunId, SessionId, SessionResidencyOwner,
+    };
+
+    fn seeded(phase_name: &str, recorded: bool) -> Authority {
+        let mut authority = Authority::new();
+        authority
+            .apply_signal(Signal::Initialize)
+            .expect("initialize");
+        if phase_name != "Idle" {
+            authority
+                .apply(Input::RegisterSession {
+                    session_id: SessionId("session".into()),
+                    runtime_epoch_id: None,
+                    initial_run_start_holds: Default::default(),
+                })
+                .expect("register");
+            authority
+                .apply(Input::PrepareBindings {
+                    agent_runtime_id: AgentRuntimeId("runtime".into()),
+                    fence_token: FenceToken(1),
+                    generation: Some(Generation(1)),
+                    runtime_epoch_id: None,
+                    session_id: SessionId("session".into()),
+                    residency_owner: SessionResidencyOwner::Session,
+                })
+                .expect("attach");
+        }
+        if phase_name == "Running" {
+            authority
+                .apply(Input::Prepare {
+                    session_id: SessionId("session".into()),
+                    run_id: RunId("run".into()),
+                })
+                .expect("prepare run");
+        }
+        if recorded {
+            authority
+                .apply(Input::DenyImageOperationPlan {
+                    operation_id: "image".into(),
+                    reason: Denial::UnsupportedTarget,
+                    terminal_payload: "payload".into(),
+                })
+                .expect("record an operation");
+        }
+        authority
+    }
+
+    // This is the pre-fix first-match order. In particular, HTTP 499 plus a
+    // deadline remains Timeout; HTTP 408 plus a safety/refusal code remains
+    // Timeout; other HTTP 499 responses remain Cancelled. Include raw DSL
+    // native-error/status combinations even though the runtime supplies no
+    // HTTP status for a native error, so the guard repair changes no outcome.
+    fn previous_outcome(
+        observation: Observation,
+        status: Option<u64>,
+        code: Code,
+    ) -> Option<(&'static str, Terminal)> {
+        match observation {
+            Observation::Generated => Some(("Generated", Terminal::Generated)),
+            Observation::EmptyResult => Some(("Empty", Terminal::EmptyResult)),
+            Observation::ExecutionFailed | Observation::BlobCommitFailed => {
+                Some(("MechanicalFailure", Terminal::Failed))
+            }
+            Observation::ProviderHttpError | Observation::ProviderNativeError => {
+                if matches!(status, Some(408 | 504)) || code == Code::GeminiDeadlineExceeded {
+                    Some(("Timeout", Terminal::Timeout))
+                } else if observation == Observation::ProviderHttpError && status == Some(499) {
+                    Some(("Cancelled", Terminal::Cancelled))
+                } else if matches!(code, Code::OpenAiContentFilter | Code::GeminiSafety) {
+                    Some(("SafetyFiltered", Terminal::SafetyFiltered))
+                } else if matches!(code, Code::OpenAiModelRefusal | Code::GeminiModelRefusal) {
+                    Some(("Refused", Terminal::RefusedByProvider))
+                } else if status != Some(499) {
+                    Some(("ProviderFailed", Terminal::Failed))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    let kernel = GeneratedMachineKernel::new(meerkat_machine());
+    let mut checked = 0;
+    for phase_name in ["Idle", "Attached", "Running"] {
+        for recorded in [false, true] {
+            let mut state = kernel.initial_state().expect("initial state");
+            state.phase = phase(phase_name);
+            if recorded {
+                state.fields.insert(
+                    field("model_routing_image_operation_phases"),
+                    KernelValue::Map(BTreeMap::from([(
+                        KernelValue::String("image".into()),
+                        named_variant("RoutingImageOperationPhase", "Terminal"),
+                    )])),
+                );
+            }
+            for observation in [
+                Observation::Generated,
+                Observation::EmptyResult,
+                Observation::ExecutionFailed,
+                Observation::BlobCommitFailed,
+                Observation::ProviderHttpError,
+                Observation::ProviderNativeError,
+            ] {
+                for status in [
+                    None,
+                    Some(0),
+                    Some(200),
+                    Some(408),
+                    Some(499),
+                    Some(504),
+                    Some(u64::MAX),
+                ] {
+                    for code in [
+                        Code::Unknown,
+                        Code::OpenAiContentFilter,
+                        Code::GeminiSafety,
+                        Code::OpenAiModelRefusal,
+                        Code::GeminiModelRefusal,
+                        Code::GeminiDeadlineExceeded,
+                    ] {
+                        for text in [Text::NotEmitted, Text::Captured, Text::EmittedButNotStored] {
+                            checked += 1;
+                            let expected = recorded
+                                .then(|| previous_outcome(observation, status, code))
+                                .flatten();
+                            let result = kernel.transition(
+                                &state,
+                                &KernelInput {
+                                    variant: input("ClassifyImageOperationTerminal"),
+                                    fields: BTreeMap::from([
+                                        (
+                                            field("operation_id"),
+                                            KernelValue::String("image".into()),
+                                        ),
+                                        (
+                                            field("observation"),
+                                            named_variant(
+                                                "RoutingImageTerminalObservation",
+                                                &format!("{observation:?}"),
+                                            ),
+                                        ),
+                                        (
+                                            field("http_status_code"),
+                                            status.map_or(KernelValue::None, |s| {
+                                                option_some(KernelValue::U64(s))
+                                            }),
+                                        ),
+                                        (
+                                            field("error_code"),
+                                            named_variant(
+                                                "RoutingImageProviderErrorCode",
+                                                &format!("{code:?}"),
+                                            ),
+                                        ),
+                                        (
+                                            field("provider_text"),
+                                            named_variant(
+                                                "RoutingProviderTextDisposition",
+                                                &format!("{text:?}"),
+                                            ),
+                                        ),
+                                    ]),
+                                },
+                            );
+                            let mut authority = seeded(phase_name, recorded);
+                            let before = authority.state().clone();
+                            let native = authority.apply(Input::ClassifyImageOperationTerminal {
+                                operation_id: "image".into(),
+                                observation,
+                                http_status_code: status,
+                                error_code: code,
+                                provider_text: text,
+                            });
+                            if let Some((family, terminal)) = expected {
+                                let result =
+                                    result.expect("the classifier enables exactly one arm");
+                                assert_eq!(
+                                    result.transition,
+                                    transition(&format!(
+                                        "ClassifyImageOperationTerminal{family}{phase_name}"
+                                    ))
+                                );
+                                assert_eq!(
+                                    result.effects,
+                                    vec![KernelEffect {
+                                        variant: effect("ImageOperationTerminalClassified"),
+                                        fields: BTreeMap::from([
+                                            (
+                                                field("operation_id"),
+                                                KernelValue::String("image".into())
+                                            ),
+                                            (
+                                                field("terminal"),
+                                                named_variant(
+                                                    "RoutingImageTerminal",
+                                                    &format!("{terminal:?}")
+                                                )
+                                            ),
+                                            (
+                                                field("provider_text"),
+                                                named_variant(
+                                                    "RoutingProviderTextDisposition",
+                                                    &format!("{text:?}")
+                                                )
+                                            ),
+                                        ]),
+                                    }]
+                                );
+                                let native =
+                                    native.expect("native classifier keeps the prior outcome");
+                                assert!(
+                                    matches!(native.effects(), [Effect::ImageOperationTerminalClassified {
+                                    operation_id, terminal: actual, provider_text,
+                                }] if operation_id == "image" && *actual == terminal && *provider_text == text)
+                                );
+                            } else {
+                                assert!(
+                                    matches!(
+                                        result,
+                                        Err(TransitionRefusal::NoMatchingTransition { .. })
+                                    ),
+                                    "{result:?}"
+                                );
+                                assert!(
+                                    native.is_err(),
+                                    "previously refused input became accepted"
+                                );
+                                assert_eq!(authority.state(), &before);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 4536);
+}

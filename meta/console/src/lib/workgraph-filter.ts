@@ -1,0 +1,315 @@
+import type { AgentDirectory } from "../../../packages/console-components/src/panel-kit/agents";
+import { joinMeta, plural } from "../../../packages/console-components/src/panel-kit/format";
+import { isWorkGraphTerminal, workGraphItemOwner } from "./workgraph-layout";
+import type { WorkGraphModel, WorkGraphModelItem } from "./workgraph-layout";
+
+/// What the WorkGraph panel shows of the ledger it read: the default (open
+/// work; finished items hidden and counted) and the person's filters, as
+/// pure functions over the model both views draw from. A filter only narrows
+/// the model: nothing here can show an item the read did not return.
+
+/// The statuses a chip narrows to. "ready" is an open item that can start now.
+export type WorkGraphStatusChip = "in_progress" | "blocked" | "ready" | "completed" | "cancelled" | "failed";
+
+/// The chips of unfinished work, always offered.
+export const WORKGRAPH_OPEN_CHIPS: readonly WorkGraphStatusChip[] = ["in_progress", "blocked", "ready"];
+/// The chips of finished work, offered once finished items are shown.
+export const WORKGRAPH_FINISHED_CHIPS: readonly WorkGraphStatusChip[] = ["completed", "cancelled", "failed"];
+
+/// The holder id of an item nobody holds.
+export const WORKGRAPH_NOBODY = "";
+
+export interface WorkGraphFilter {
+  /// Completed, cancelled and failed items are shown. Off by default.
+  showFinished: boolean;
+  /// Narrow to these statuses; none narrows nothing.
+  statuses: readonly WorkGraphStatusChip[];
+  /// Narrow to these holders (WORKGRAPH_NOBODY for unassigned items).
+  holders: readonly string[];
+  /// Narrow to items with any of these labels.
+  labels: readonly string[];
+  /// Narrow to items whose words hold this text.
+  text: string;
+  /// Goals whose finished items are shown while the rest stay hidden.
+  openedGoals: readonly string[];
+}
+
+export const WORKGRAPH_DEFAULT_FILTER: WorkGraphFilter = Object.freeze({
+  showFinished: false,
+  statuses: Object.freeze([]) as readonly WorkGraphStatusChip[],
+  holders: Object.freeze([]) as readonly string[],
+  labels: Object.freeze([]) as readonly string[],
+  text: "",
+  openedGoals: Object.freeze([]) as readonly string[],
+});
+
+/// Whether nothing narrows the default: no status, holder, label or text.
+/// Showing finished items and opening a goal widen it; they are not filters.
+export function workGraphFilterNarrows(filter: WorkGraphFilter): boolean {
+  return filter.statuses.length > 0 || filter.holders.length > 0 || filter.labels.length > 0 || filter.text.trim() !== "";
+}
+
+/// Whether the filter is the one the panel opens with.
+export function workGraphFilterIsDefault(filter: WorkGraphFilter): boolean {
+  return !filter.showFinished && filter.openedGoals.length === 0 && !workGraphFilterNarrows(filter);
+}
+
+/// The filter with finished items shown or hidden. Hiding them drops the
+/// finished statuses from the status filter: they would select nothing.
+export function workGraphFilterShowFinished(filter: WorkGraphFilter, show: boolean): WorkGraphFilter {
+  return {
+    ...filter,
+    showFinished: show,
+    statuses: show ? filter.statuses : filter.statuses.filter((chip) => !WORKGRAPH_FINISHED_CHIPS.includes(chip)),
+  };
+}
+
+/// The filter with one value of a list added or taken out.
+export function workGraphFilterToggle<Key extends "statuses" | "holders" | "labels" | "openedGoals">(
+  filter: WorkGraphFilter,
+  key: Key,
+  value: WorkGraphFilter[Key][number],
+  on: boolean,
+): WorkGraphFilter {
+  const current = filter[key] as readonly string[];
+  const without = current.filter((entry) => entry !== value);
+  return { ...filter, [key]: on ? [...without, value] : without };
+}
+
+/// The filter without its narrowing: status, holder, label and text cleared.
+/// Whether finished items are shown stays as the person set it.
+export function workGraphFilterCleared(filter: WorkGraphFilter): WorkGraphFilter {
+  return { ...filter, statuses: [], holders: [], labels: [], text: "" };
+}
+
+/// Who holds an item: the owner's or claimant's name, with the key as the
+/// id; WORKGRAPH_NOBODY and "Unassigned" when nobody does.
+export function workGraphHolderOf(entry: WorkGraphModelItem, directory?: AgentDirectory): { id: string; name: string } {
+  const owner = workGraphItemOwner(entry.item, directory);
+  if (!owner) return { id: WORKGRAPH_NOBODY, name: "Unassigned" };
+  return { id: owner.key || `name:${owner.name}`, name: owner.name };
+}
+
+export interface WorkGraphFacet<Id extends string = string> {
+  id: Id;
+  label: string;
+  count: number;
+}
+
+export interface WorkGraphFilterView {
+  /// The items the filters select.
+  matched: ReadonlySet<string>;
+  /// The selected items and the ancestors that place them in the tree.
+  shown: ReadonlySet<string>;
+  /// Shown items that are not selected: ancestors, and items kept in view.
+  context: ReadonlySet<string>;
+  /// Finished items left out because finished items are hidden.
+  hidden: { completed: number; cancelled: number; failed: number; total: number };
+  /// Finished items in the ledger as read, shown or not.
+  finished: number;
+  /// Items before status, holder, label and text narrow them: the
+  /// unfinished ones, with the finished ones when those are shown.
+  inScope: number;
+  /// The status chips with their counts under the other filters.
+  statuses: WorkGraphFacet<WorkGraphStatusChip>[];
+  /// The holders to choose from, most items first.
+  holders: WorkGraphFacet[];
+  /// The labels to choose from, most items first.
+  labels: WorkGraphFacet[];
+}
+
+const CHIP_WORDS: Record<WorkGraphStatusChip, string> = {
+  in_progress: "In progress",
+  blocked: "Blocked",
+  ready: "Ready",
+  completed: "Completed",
+  cancelled: "Cancelled",
+  failed: "Failed",
+};
+
+/// A status chip in words.
+export function workGraphChipWord(chip: WorkGraphStatusChip): string {
+  return CHIP_WORDS[chip];
+}
+
+function chipMatches(chip: WorkGraphStatusChip, entry: WorkGraphModelItem): boolean {
+  if (chip === "ready") return entry.status === "open" && entry.ready;
+  return entry.status === chip;
+}
+
+/// Reads the model through a filter. `keep` names items that stay in view
+/// whatever the filter says (the selected one), as context.
+export function applyWorkGraphFilter(
+  model: WorkGraphModel,
+  filter: WorkGraphFilter,
+  options: { directory?: AgentDirectory; keep?: readonly string[] } = {},
+): WorkGraphFilterView {
+  const text = filter.text.trim().toLowerCase();
+  const holderFilter = new Set(filter.holders);
+  const labelFilter = new Set(filter.labels);
+  const opened = new Set(filter.openedGoals);
+  const offered = filter.showFinished ? [...WORKGRAPH_OPEN_CHIPS, ...WORKGRAPH_FINISHED_CHIPS] : WORKGRAPH_OPEN_CHIPS;
+  const statusFilter = filter.statuses.filter((chip) => offered.includes(chip));
+  const narrowsStatus = filter.statuses.length > 0;
+
+  const underOpenedGoal = (entry: WorkGraphModelItem): boolean => {
+    if (opened.size === 0) return false;
+    for (let current: string | null = entry.id; current; current = model.items.get(current)?.parentId ?? null) {
+      if (opened.has(current)) return true;
+    }
+    return false;
+  };
+
+  const matched = new Set<string>();
+  const hidden = { completed: 0, cancelled: 0, failed: 0, total: 0 };
+  let finished = 0;
+  let inScope = 0;
+  const statusCounts = new Map<WorkGraphStatusChip, number>(offered.map((chip) => [chip, 0]));
+  const holderCounts = new Map<string, { name: string; count: number }>();
+  const labelCounts = new Map<string, number>();
+
+  for (const id of model.order) {
+    const entry = model.items.get(id)!;
+    const terminal = isWorkGraphTerminal(entry.status);
+    if (terminal) finished += 1;
+    // The default: unfinished work, and finished work once it is shown (all
+    // of it, or one goal's).
+    if (terminal && !filter.showFinished && !underOpenedGoal(entry)) {
+      hidden.total += 1;
+      if (entry.status === "completed") hidden.completed += 1;
+      else if (entry.status === "cancelled") hidden.cancelled += 1;
+      else hidden.failed += 1;
+      continue;
+    }
+    inScope += 1;
+    const holder = workGraphHolderOf(entry, options.directory);
+    const labels = entry.item.labels ?? [];
+    const passesStatus = !narrowsStatus || statusFilter.some((chip) => chipMatches(chip, entry));
+    const passesHolder = holderFilter.size === 0 || holderFilter.has(holder.id);
+    const passesLabel = labelFilter.size === 0 || labels.some((label) => labelFilter.has(label));
+    const passesText = text === "" || [entry.title, entry.item.description ?? "", holder.name, entry.id, ...labels]
+      .some((value) => value.toLowerCase().includes(text));
+    // Each facet's counts stand under the other filters, never under itself.
+    if (passesHolder && passesLabel && passesText) {
+      for (const chip of offered) {
+        if (chipMatches(chip, entry)) statusCounts.set(chip, (statusCounts.get(chip) ?? 0) + 1);
+      }
+    }
+    if (passesStatus && passesLabel && passesText) {
+      const known = holderCounts.get(holder.id);
+      if (known) known.count += 1;
+      else holderCounts.set(holder.id, { name: holder.name, count: 1 });
+    }
+    if (passesStatus && passesHolder && passesText) {
+      for (const label of new Set(labels)) labelCounts.set(label, (labelCounts.get(label) ?? 0) + 1);
+    }
+    if (passesStatus && passesHolder && passesLabel && passesText) matched.add(id);
+  }
+
+  // The tree stays a tree: every ancestor of a selected item is shown.
+  const shown = new Set<string>(matched);
+  const context = new Set<string>();
+  const hold = (id: string) => {
+    for (let current = model.items.get(id)?.parentId ?? null; current && !shown.has(current); current = model.items.get(current)?.parentId ?? null) {
+      shown.add(current);
+      context.add(current);
+    }
+  };
+  for (const id of matched) hold(id);
+  for (const id of options.keep ?? []) {
+    if (!model.items.has(id) || shown.has(id)) continue;
+    shown.add(id);
+    context.add(id);
+    hold(id);
+  }
+
+  const byCountThenLabel = <Id extends string>(a: WorkGraphFacet<Id>, b: WorkGraphFacet<Id>) =>
+    b.count - a.count || (a.label < b.label ? -1 : a.label > b.label ? 1 : 0);
+  return {
+    matched,
+    shown,
+    context,
+    hidden,
+    finished,
+    inScope,
+    statuses: offered.map((chip) => ({ id: chip, label: CHIP_WORDS[chip], count: statusCounts.get(chip) ?? 0 })),
+    holders: [...holderCounts.entries()].map(([id, value]) => ({ id, label: value.name, count: value.count })).sort(byCountThenLabel),
+    labels: [...labelCounts.entries()].map(([label, count]) => ({ id: label, label, count })).sort(byCountThenLabel),
+  };
+}
+
+/// The line under the filters: how many items are shown, of how many, and
+/// how many finished ones are hidden, by status.
+export function workGraphScopeText(view: WorkGraphFilterView, filter: WorkGraphFilter): string {
+  const noun = filter.showFinished ? "item" : "open item";
+  const count = workGraphFilterNarrows(filter)
+    ? `Showing ${view.matched.size} of ${plural(view.inScope, noun)}`
+    : plural(view.inScope, noun);
+  const shown = filter.showFinished ? `${count}, finished ones included` : count;
+  if (view.hidden.total === 0) return shown;
+  const parts = [
+    view.hidden.completed ? `${view.hidden.completed} completed` : "",
+    view.hidden.cancelled ? `${view.hidden.cancelled} cancelled` : "",
+    view.hidden.failed ? `${view.hidden.failed} failed` : "",
+  ].filter(Boolean).join(", ");
+  return joinMeta(shown, `${plural(view.hidden.total, "finished item")} hidden (${parts})`);
+}
+
+// ── The outline's order ──────────────────────────────────────────────────
+
+export interface WorkGraphOutlineRow {
+  id: string;
+  depth: number;
+  /// Shown to place its descendants, not selected itself.
+  context: boolean;
+}
+
+/// Work in progress first, then what is blocked, what can start, what is
+/// open, and finished work last.
+function statusRank(entry: WorkGraphModelItem): number {
+  switch (entry.status) {
+    case "in_progress": return 0;
+    case "blocked": return 1;
+    case "open": return entry.ready ? 2 : 3;
+    case "failed": return 5;
+    case "completed": return 6;
+    case "cancelled": return 7;
+    default: return 4;
+  }
+}
+
+/// The shown items as the Outline lists them: goals in the order the model
+/// ranks them (in progress, blocked, open, finished), then the items under
+/// no goal; under each parent its items by status, then oldest first.
+export function workGraphOutlineRows(model: WorkGraphModel, view: WorkGraphFilterView): WorkGraphOutlineRow[] {
+  const position = new Map(model.order.map((id, index) => [id, index]));
+  const byStatusThenAge = (a: string, b: string) =>
+    statusRank(model.items.get(a)!) - statusRank(model.items.get(b)!) || (position.get(a) ?? 0) - (position.get(b) ?? 0);
+  const goalRank = new Map<string, number>();
+  model.frames.forEach((frame, index) => {
+    if (frame.goalId && frame.depth === 1) goalRank.set(frame.goalId, index);
+  });
+  const roots: string[] = [];
+  for (const id of model.order) {
+    if (!view.shown.has(id)) continue;
+    const parent = model.items.get(id)!.parentId;
+    if (!parent || !view.shown.has(parent)) roots.push(id);
+  }
+  roots.sort((a, b) => {
+    const aGoal = goalRank.get(a);
+    const bGoal = goalRank.get(b);
+    if (aGoal !== undefined && bGoal !== undefined) return aGoal - bGoal;
+    if (aGoal !== undefined || bGoal !== undefined) return aGoal !== undefined ? -1 : 1;
+    return byStatusThenAge(a, b);
+  });
+  const rows: WorkGraphOutlineRow[] = [];
+  // Iterative, so a deep chain cannot overflow the stack.
+  const stack: Array<[string, number]> = roots.map((id): [string, number] => [id, 0]).reverse();
+  while (stack.length > 0) {
+    const [id, depth] = stack.pop()!;
+    rows.push({ id, depth, context: view.context.has(id) });
+    const children = model.items.get(id)!.childIds.filter((child) => view.shown.has(child)).sort(byStatusThenAge);
+    for (let index = children.length - 1; index >= 0; index -= 1) stack.push([children[index], depth + 1]);
+  }
+  return rows;
+}

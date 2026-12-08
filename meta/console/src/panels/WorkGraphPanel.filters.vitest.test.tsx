@@ -282,7 +282,8 @@ describe("WorkGraph panel list", () => {
       expect(row("sign").querySelector(".cc-row__sub")?.textContent).toBe("Blocked by Build the binaries");
       expect(row("sign").querySelector(".workgraph-row__status")?.textContent).toBe("Blocked");
       expect(row("sign").querySelector(".workgraph-row__owner")?.textContent).toBe("Unassigned");
-      expect(row("build").querySelector(".workgraph-row__owner")?.textContent).toBe("Builder");
+      // The holder by name (its avatar carries the initial beside it).
+      expect(row("build").querySelector(".workgraph-row__owner .cc-agent__name")?.textContent).toBe("Builder");
       // Created two days ago.
       expect(row("build").querySelector(".workgraph-row__age")?.textContent).toBe("2d");
       // Ids are never the row's text.

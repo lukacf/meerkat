@@ -136,21 +136,23 @@ describe("layered layout, wrapped", () => {
 });
 
 describe("layered layout, links", () => {
-  it("keeps the row of a link that skips a layer clear of the card between", () => {
+  it("keeps the row of a link that skips a layer clear of the card between, when asked to", () => {
     // a blocks b, b blocks c, and a blocks c directly: the direct link must
     // not run through b.
     const nodes = [card("a"), card("b"), card("c")];
     const edges = [blocks("a", "b"), blocks("b", "c"), blocks("a", "c")];
-    const layout = computeGraphLayout({ nodes, edges, layout: "layered", width: 1200, wrapLoose: true });
+    const layout = computeGraphLayout({ nodes, edges, layout: "layered", width: 1200, wrapLoose: true, clearSkippedRows: true });
     const a = layout.nodes.get("a")!;
     const b = layout.nodes.get("b")!;
     const c = layout.nodes.get("c")!;
     expect(a.x < b.x && b.x < c.x).toBe(true);
-    // The straight line from a's right edge to c's left edge, at b's column.
-    const t = (b.x - (a.x + a.w / 2)) / ((c.x - c.w / 2) - (a.x + a.w / 2));
-    const lineY = a.y + (c.y - a.y) * t;
-    expect(Math.abs(lineY - b.y) >= b.h / 2).toBe(true);
+    // The direct link runs straight along a's row; b sits off it.
+    expect(c.y).toBe(a.y);
+    expect(Math.abs(b.y - a.y) >= (a.h + b.h) / 2).toBe(true);
     expect(overlapping(layout.nodes, ["a", "b", "c"])).toEqual([]);
+    // Unasked, the three share a row, as every layered picture did.
+    const plain = computeGraphLayout({ nodes, edges, layout: "layered", width: 1200 });
+    expect(new Set(["a", "b", "c"].map((id) => plain.nodes.get(id)!.y)).size).toBe(1);
   });
 
   it("places every card once with no overlap in a layer, across frames, nested frames, chains and loose cards", () => {
@@ -169,7 +171,7 @@ describe("layered layout, links", () => {
     }
     // A link between frames: its ends are placed by their own frames.
     edges.push(blocks("g1-0", "g2-0"));
-    const layout = computeGraphLayout({ nodes, edges, layout: "layered", width: 1100, wrapLoose: true });
+    const layout = computeGraphLayout({ nodes, edges, layout: "layered", width: 1100, wrapLoose: true, clearSkippedRows: true });
     for (const id of ids) expect(layout.nodes.has(id)).toBe(true);
     expect(overlapping(layout.nodes, ids)).toEqual([]);
     for (const edge of edges) {
@@ -185,7 +187,7 @@ describe("layered layout, links", () => {
     const build = () => {
       const nodes = [goal("g"), ...range(20, "i-").map((id) => card(id, "g"))];
       const edges = [blocks("i-00", "i-05"), blocks("i-05", "i-09"), blocks("i-02", "i-09"), related("i-11", "i-12")];
-      return computeGraphLayout({ nodes, edges, layout: "layered", width: 1000, wrapLoose: true });
+      return computeGraphLayout({ nodes, edges, layout: "layered", width: 1000, wrapLoose: true, clearSkippedRows: true });
     };
     const first = build();
     const second = build();
@@ -207,7 +209,7 @@ describe("layered layout, links", () => {
       }
     }
     const started = performance.now();
-    const layout = computeGraphLayout({ nodes, edges, layout: "layered", width: 1200, wrapLoose: true });
+    const layout = computeGraphLayout({ nodes, edges, layout: "layered", width: 1200, wrapLoose: true, clearSkippedRows: true });
     const elapsed = performance.now() - started;
     expect(layout.nodes.size).toBe(2100);
     const size = itemCardSize("comfortable");

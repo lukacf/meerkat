@@ -147,6 +147,7 @@ import {
   workGraphMayRelease,
   workGraphConflictRefreshRequest,
 } from "./lib/workgraph-actions";
+import { readWorkGraphLedger, type WorkGraphLedgerRead } from "./lib/workgraph-read";
 import { createConsoleId } from "./lib/id";
 import {
   createConsoleTopologyMutationRequest,
@@ -299,7 +300,6 @@ import {
   createWorkGraphRefreshSequencer,
   workGraphEventsNewestFirst,
   workGraphEventsParams,
-  workGraphSnapshotCut,
   type WorkGraphPanelData,
 } from "./panels/WorkGraphPanel";
 import { RoutingPanel, deliverySummaries } from "./panels/RoutingPanel";
@@ -4744,21 +4744,25 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     const workGraphTarget = controlWorkbenchTarget("workgraph");
     const isCurrent = workGraphRefreshSequencerRef.current.begin();
     try {
-      let snapshot: WorkGraphSnapshotResult | null = null;
+      let ledger: WorkGraphLedgerRead | null = null;
       let denied = false;
       try {
         // The panel is the operator inspection surface: completed/cancelled/
-        // failed items must stay visible (outline rows, graph status
-        // classes), so opt into terminal rows - the default snapshot is the
-        // live working set and would drop them on the first refresh. Ask for
-        // the server's maximum: the default of 100 cuts a larger graph
-        // sooner. A cut keeps the most recently updated items, and the
-        // server reports it (total_items, truncated).
-        snapshot = (await executeHeadlessCommand(
-          CONSOLE_COMMAND_NAMES.workgraphSnapshot,
-          workGraphTarget,
-          { include_terminal: true, limit: WORKGRAPH_SNAPSHOT_LIMIT },
-        )) as WorkGraphSnapshotResult | null;
+        // failed items are part of what it can show, so the read opts into
+        // terminal rows - the default snapshot is the live working set. It
+        // asks for the server's maximum: the default of 100 cuts a larger
+        // graph sooner. A cut keeps the most recently updated items, which
+        // drops the open ones nobody touched in favour of recently finished
+        // ones: the ledger read then reads the working set on its own and
+        // joins it in, so the panel always holds every open item.
+        ledger = await readWorkGraphLedger(
+          async (params) => (await executeHeadlessCommand(
+            CONSOLE_COMMAND_NAMES.workgraphSnapshot,
+            workGraphTarget,
+            params,
+          )) as WorkGraphSnapshotResult | null,
+          WORKGRAPH_SNAPSHOT_LIMIT,
+        );
       } catch (err) {
         // Access denied renders as "no access", never an empty graph.
         if (jsonRpcErrorCode(err) !== -32030) throw err;
@@ -4773,7 +4777,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           const eventsResult = (await executeHeadlessCommand(
             CONSOLE_COMMAND_NAMES.workgraphEvents,
             workGraphTarget,
-            workGraphEventsParams(snapshot?.event_high_water_mark, WORKGRAPH_EVENTS_LIMIT),
+            workGraphEventsParams(ledger?.eventHighWaterMark, WORKGRAPH_EVENTS_LIMIT),
           )) as WorkGraphEventsResult | null;
           events = workGraphEventsNewestFirst(eventsResult?.events || []);
         } catch (err) {
@@ -4783,22 +4787,22 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }
       if (!isCurrent() || panelRuntimeKeyRef.current !== panelRuntimeKey) return;
       setWorkGraphDataRuntimeKey(panelRuntimeKey);
-      const items = snapshot?.items || [];
-      const cut = workGraphSnapshotCut(snapshot, items.length);
       setWorkGraphData({
-        items,
-        edges: snapshot?.edges || [],
-        attention: snapshot?.attention || [],
+        items: ledger?.items ?? [],
+        edges: ledger?.edges ?? [],
+        attention: ledger?.attention ?? [],
         events,
-        capturedAt: snapshot?.captured_at || null,
+        capturedAt: ledger?.capturedAt ?? null,
         // The server's readiness (open, unblocked, children done, time
         // window open); absent on older runtimes, where the panel derives it.
-        readyItemIds: Array.isArray(snapshot?.ready_item_ids) ? snapshot.ready_item_ids : null,
+        readyItemIds: ledger?.readyItemIds ?? null,
         // The server says whether it cut the page and how many items match;
         // only a runtime that predates those fields leaves the console to
-        // guess from a full page.
-        truncated: cut.truncated,
-        total: cut.total,
+        // guess from a full page. When it cut, the open items were read on
+        // their own, and the ledger says whether that read held them all.
+        truncated: ledger?.truncated ?? false,
+        total: ledger?.total ?? null,
+        liveComplete: ledger?.liveComplete ?? true,
         unavailable: false,
         denied,
         error: null,

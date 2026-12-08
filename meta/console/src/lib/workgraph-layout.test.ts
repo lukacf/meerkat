@@ -300,7 +300,7 @@ test("graph edges carry their kind and words; done goals fold and cancelled item
   fixture.items.push(item("dropped", at(14), { status: "cancelled" }));
   fixture.edges.push(parent("dropped", "vendor"));
   const model = buildWorkGraphModel({ ...fixture, now: NOW });
-  const graph = buildWorkGraphGraph(model, { now: NOW });
+  const graph = buildWorkGraphGraph(model, { now: NOW, crossFrameLinks: "all" });
   assert.deepEqual(graph.edges.map((edge) => [edge.id, edge.label, edge.attributes?.["data-kind"]]), [
     ["blocks:freeze:regression", "blocks", "blocks"],
     ["blocks:regression:publish", "blocks", "blocks"],
@@ -309,6 +309,34 @@ test("graph edges carry their kind and words; done goals fold and cancelled item
     ["parent:announce:vendor", "also under", "parent"],
   ]);
   assert.equal(graph.edgeLabels, "always");
+  assert.equal(graph.crossFrameHidden, 0);
+  // A link between two frames is left out until one of its ends is selected,
+  // and counted on both cards until then.
+  const quiet = buildWorkGraphGraph(model, { now: NOW });
+  assert.deepEqual(quiet.edges.map((edge) => edge.id), [
+    "blocks:freeze:regression",
+    "blocks:regression:publish",
+    "blocks:publish:announce",
+  ]);
+  assert.equal(quiet.crossFrameHidden, 2);
+  assert.equal(quiet.nodes.find((node) => node.id === "announce")!.data?.crossLinks, 1);
+  assert.equal(quiet.nodes.find((node) => node.id === "announce")!.ariaLabel, "announce, Open, 1 link to other goals");
+  assert.deepEqual(
+    buildWorkGraphGraph(model, { now: NOW, selectedId: "loose" }).edges.map((edge) => edge.id).filter((id) => id.includes("loose")),
+    ["supersedes:docs-api:loose"],
+  );
+  // The critical path is no exception: its cards carry the accent, its link
+  // between two frames is drawn with the others, and the focus draws it whole.
+  const chain = buildWorkGraphModel({
+    items: [item("g1", at(0)), item("a", at(1)), item("g2", at(2)), item("b", at(3))],
+    edges: [parent("a", "g1"), parent("b", "g2"), blocks("a", "b")],
+    now: NOW,
+  });
+  const accented = buildWorkGraphGraph(chain, { now: NOW, highlightCriticalPath: true });
+  assert.deepEqual(accented.edges, []);
+  assert.deepEqual(accented.accentPath, { nodes: ["a", "b"], edges: [] });
+  const focused = buildWorkGraphGraph(chain, { now: NOW, highlightCriticalPath: true, focusId: "a" });
+  assert.deepEqual(focused.accentPath, { nodes: ["a", "b"], edges: ["blocks:a:b"] });
   const oldGoal = graph.frames.find((frame) => frame.id === "old-goal")!;
   assert.equal(oldGoal.collapsed, true);
   assert.equal(oldGoal.meta, "2 of 2 done · collapsed");

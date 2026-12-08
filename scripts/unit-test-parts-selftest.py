@@ -498,6 +498,14 @@ def main():
         and planned == 0 and "package exclude unchanged" in plan_said,
         f"apply, exit {applied}: {said}\n{fixture.text('../Cargo.toml')}\ncheck, exit {rechecked}: {check_said}\nplan, exit {planned}: {plan_said}",
     )
+    # A rewritten manifest is a changed input of the Bazel module lock, which
+    # records every workspace manifest by its digest: apply says so, and says
+    # nothing of it while the manifest rests.
+    hold(
+        "apply says that a rewritten manifest needs the module lock refreshed, and nothing of it at rest",
+        "make buildbuddy-lock-update" in said and "MODULE.bazel.lock" in said and "MODULE.bazel.lock" not in plan_said,
+        f"apply, exit {applied}: {said}\nplan, exit {planned}: {plan_said}",
+    )
     fixture.close()
 
     for failure in failures:

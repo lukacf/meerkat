@@ -1558,6 +1558,19 @@ where
     }
 }
 
+/// The console log in a SQLite database. The store holds one connection for
+/// its lifetime, and its operations take turns on it.
+///
+/// A page read ([`ConsoleLogStore::query_frames`],
+/// [`ConsoleLogStore::query_windowed_frames`],
+/// [`ConsoleLogStore::query_windowed_frames_of_mob`]) that is called on a
+/// tokio runtime is handed to a blocking thread, and the caller awaits it:
+/// a caller that reads page after page holds no worker of the runtime while
+/// a page is read. With no runtime in the context of the call the page is
+/// read on the caller's thread. A caller that is dropped while its page is
+/// read does not stop the read, which ends after that one page and changes
+/// nothing. A panic inside the read is the caller's. Every other operation
+/// runs on the caller's thread.
 pub struct SqliteConsoleLogStore {
     conn: Arc<Mutex<Connection>>,
     watermarks: Arc<Mutex<HashMap<(String, String), String>>>,
@@ -1895,21 +1908,40 @@ fn mob_keyed(conn: &Connection) -> bool {
 mod mob_check_probe {
     use std::cell::RefCell;
 
-    type Probe = Box<dyn FnOnce()>;
+    type Probe = Box<dyn FnOnce() + Send>;
 
     thread_local! {
         static ARMED: RefCell<Option<(usize, Probe)>> = const { RefCell::new(None) };
     }
 
-    /// Run `probe` once, on this thread, after the check that follows
-    /// `skip` further checks.
-    pub(super) fn arm(skip: usize, probe: impl FnOnce() + 'static) {
+    /// Run `probe` once, after the check that follows `skip` further checks
+    /// of the operations this thread starts: on this thread, or on the
+    /// blocking thread that reads a page for it.
+    pub(super) fn arm(skip: usize, probe: impl FnOnce() + Send + 'static) {
         ARMED.with(|armed| *armed.borrow_mut() = Some((skip, Box::new(probe))));
     }
 
     /// Take the probe back; whether it had not run.
     pub(super) fn disarm() -> bool {
         ARMED.with(|armed| armed.borrow_mut().take().is_some())
+    }
+
+    /// What is armed on a thread, taken off it for another thread: a page
+    /// read runs on a blocking thread, and what its caller's thread armed
+    /// goes there with it and comes back with what is left
+    /// ([`super::carried_by_the_rows`]).
+    pub(super) struct Carried(Option<(usize, Probe)>);
+
+    /// Take off this thread what is armed on it.
+    pub(super) fn take() -> Carried {
+        Carried(ARMED.with(|armed| armed.borrow_mut().take()))
+    }
+
+    impl Carried {
+        /// Arm this thread with it, in the place of what the thread held.
+        pub(super) fn arm(self) {
+            ARMED.with(|armed| *armed.borrow_mut() = self.0);
+        }
     }
 
     pub(super) fn fire() {
@@ -1926,6 +1958,35 @@ mod mob_check_probe {
         });
         if let Some(probe) = due {
             probe();
+        }
+    }
+}
+
+/// What the store's own rows arm on the thread that starts an operation
+/// (`mob_check_probe`), taken to the blocking thread that reads a page for
+/// it, and what is left of it back to the thread that awaited the page.
+/// Outside those rows nothing is armed and nothing is carried.
+mod carried_by_the_rows {
+    pub(super) struct Armed {
+        #[cfg(test)]
+        probe: super::mob_check_probe::Carried,
+    }
+
+    /// Take off this thread what a row armed on it. A blocking thread is
+    /// used again: a page read that begins on it arms it anew, and what
+    /// the read leaves armed is taken off it with the read's answer.
+    pub(super) fn take() -> Armed {
+        Armed {
+            #[cfg(test)]
+            probe: super::mob_check_probe::take(),
+        }
+    }
+
+    impl Armed {
+        /// Arm this thread with it.
+        pub(super) fn arm(self) {
+            #[cfg(test)]
+            self.probe.arm();
         }
     }
 }
@@ -2042,7 +2103,13 @@ impl SqliteConsoleLogStore {
     /// the store's lifetime, so the fence cannot ride the open — every
     /// database-touching operation takes its own shared guard.
     fn operation_fence(&self) -> ConsoleLogResult<meerkat_sqlite::OperationGuard> {
-        meerkat_sqlite::OperationGuard::for_database(&self.db_path).map_err(into_boxed)
+        Self::fence_of(&self.db_path)
+    }
+
+    /// [`Self::operation_fence`] of the log at `db_path`, for an operation
+    /// that runs away from the store's handle ([`Self::read_window_page`]).
+    fn fence_of(db_path: &Path) -> ConsoleLogResult<meerkat_sqlite::OperationGuard> {
+        meerkat_sqlite::OperationGuard::for_database(db_path).map_err(into_boxed)
     }
 }
 
@@ -2093,25 +2160,90 @@ impl SqliteConsoleLogStore {
     /// page is of the one mob the query names, the default mob when it
     /// names none, whoever the member; with an identity it is that
     /// member's page.
-    fn windowed_frames(
+    ///
+    /// The page is read on a blocking thread ([`Self::read_window_page`]).
+    /// The read waits for the log's one connection and then reads and
+    /// decodes up to a thousand rows, which is not work for a thread a
+    /// runtime needs for its other tasks; and a caller that reads page after
+    /// page, as a session history pass reads a member's frames, is suspended
+    /// at every page. What follows for a caller:
+    ///
+    /// - With no tokio runtime in the context of the call, the page is read
+    ///   on the caller's thread. Nothing in the store needs a runtime.
+    /// - A caller that is dropped while its page is read (a deadline, an
+    ///   aborted task) does not stop the read: it runs to its end, holding
+    ///   the connection until then, and its answer is dropped. It reads one
+    ///   page and changes nothing.
+    /// - A panic inside the read is the caller's, as it was when the read
+    ///   ran inside the caller's poll, and it poisons the connection's lock
+    ///   as it did.
+    /// - A runtime that shuts down before a blocking thread takes the read
+    ///   answers the call an error. Nothing was read.
+    ///
+    /// Blocking in place is not used: tokio refuses it, with a panic, on a
+    /// current-thread runtime and in a local task whose set is driven from
+    /// outside the workers. Only the page reads are handed over: the
+    /// store's other operations run on the caller's thread.
+    async fn windowed_frames(
         &self,
         query: ConsoleTimelineWindowQuery,
+    ) -> ConsoleLogResult<ConsoleTimelineWindowPage> {
+        // Every page is one mob's: the mob the query names, the default mob
+        // when it names none, as this store keeps it (none for the default
+        // mob, also when the query names it by the id the store was told).
+        // With an identity it is the member's page. A store is told its
+        // default mob once, before it serves, so the mob is read where the
+        // call is made.
+        let mob = mob_column(self.default_mob.stored(query.mob_id.as_ref())).to_string();
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return Self::read_window_page(&self.conn, &self.db_path, &mob, &query);
+        };
+        let conn = Arc::clone(&self.conn);
+        let db_path = self.db_path.clone();
+        let armed = carried_by_the_rows::take();
+        let read = runtime.spawn_blocking(move || {
+            armed.arm();
+            let page = Self::read_window_page(&conn, &db_path, &mob, &query);
+            (page, carried_by_the_rows::take())
+        });
+        match read.await {
+            Ok((page, left)) => {
+                left.arm();
+                page
+            }
+            Err(ended) => match ended.try_into_panic() {
+                // The read panicked: the panic is the caller's, as it was
+                // when the read ran inside the caller's poll.
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(_) => Err(boxed_error(
+                    "the console log's page was not read: the runtime stopped before a \
+                     blocking thread took the read",
+                )),
+            },
+        }
+    }
+
+    /// One page of the log behind `conn`, whose file is `db_path`: the
+    /// frames `query` names among those of the mob whose `mob_id` column is
+    /// `mob` (empty: the default mob), and the newest cursor among them.
+    /// The whole read runs on the thread that calls this: the fence, the
+    /// wait for the connection, the look at the log's version, the page's
+    /// statement and the newest matching cursor.
+    fn read_window_page(
+        conn: &Mutex<Connection>,
+        db_path: &Path,
+        mob: &str,
+        query: &ConsoleTimelineWindowQuery,
     ) -> ConsoleLogResult<ConsoleTimelineWindowPage> {
         let after_seq = query.after.as_ref().map(cursor_seq_i64).transpose()?;
         let before_seq = query.before.as_ref().map(cursor_seq_i64).transpose()?;
         let limit = normalize_limit(query.limit);
         let scan_limit = limit.saturating_add(1);
-        let _fence = self.operation_fence()?;
-        let conn = self
-            .conn
+        let _fence = Self::fence_of(db_path)?;
+        let conn = conn
             .lock()
             .map_err(|_| boxed_error("console log lock poisoned"))?;
         refuse_a_later_version(&conn)?;
-        // Every page is one mob's: the mob the query names, the default mob
-        // when it names none, as this store keeps it (none for the default
-        // mob, also when the query names it by the id the store was told).
-        // With an identity it is the member's page.
-        let mob = mob_column(self.default_mob.stored(query.mob_id.as_ref()));
         let sql = timeline_page_sql(
             query.identity.is_some(),
             true,
@@ -2504,14 +2636,14 @@ impl ConsoleLogStore for SqliteConsoleLogStore {
         &self,
         query: ConsoleTimelineWindowQuery,
     ) -> ConsoleLogResult<ConsoleTimelineWindowPage> {
-        self.windowed_frames(query)
+        self.windowed_frames(query).await
     }
 
     async fn query_windowed_frames_of_mob(
         &self,
         query: ConsoleTimelineWindowQuery,
     ) -> ConsoleLogResult<ConsoleTimelineWindowPage> {
-        self.windowed_frames(query)
+        self.windowed_frames(query).await
     }
 
     fn reads_one_mob(&self) -> bool {

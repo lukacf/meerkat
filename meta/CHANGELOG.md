@@ -190,6 +190,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     this way.
   - No stored record changes, and tags are stored as before. See
     [Reading agent memory](docs/concepts/memory.mdx#reading-agent-memory).
+- Console: a page read of the SQLite Console log (a timeline read, and each
+  page of a session history pass's or a provenance search's read of a
+  member's stored frames) no longer holds a worker of the gateway's runtime
+  while it waits for the log's connection and reads its rows: the page is
+  read on a blocking thread, so a pass over a member with tens of thousands
+  of frames, which held one worker from its first page to its last, now
+  leaves the workers to tool rounds and other work at every page.
 - The documentation of `meta/mob_status` said more than the read does. It
   said that the mob records a member's work in flight and health class
   when the member's status is read (`meta/member_status`). The mob records

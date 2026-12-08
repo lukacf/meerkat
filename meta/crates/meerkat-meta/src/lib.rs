@@ -292,7 +292,7 @@ pub use identity_first::{
     AgentMemoryOperatorScope, AgentMemoryPerTurnInjection, AgentMemoryProvider,
     AgentMemoryRecallFailurePolicy, AgentMemoryRecallRequest, AgentMemoryRecord,
     AgentMemoryRuntimeInjector, AgentMemorySelection, AuthoredWriteReceipt, MEMORY_TOOL_NAME,
-    NewAgentMemory,
+    NewAgentMemory, RecordReviewBy, ReviewByOutcome,
 };
 pub use live_contracts::{
     ActiveLiveChannelHandle, ExperimentalLiveChannelStatus, FeatureCapability,

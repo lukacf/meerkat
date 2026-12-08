@@ -368,6 +368,45 @@ pub struct AuthoredWriteReceipt {
     pub status: crate::memory::records::RecordStatus,
 }
 
+/// What became of a call that sets, moves or clears a record's review-by
+/// time ([`AgentMemoryProvider::set_review_by`]).
+///
+/// A review-by time is the time after which a record is due for a second
+/// look. A record whose time has passed is still recalled, listed and
+/// injected; it is placed after the records whose time has not passed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReviewByOutcome {
+    /// The record `record_id` holds `review_by_ms` now; `None` is no time.
+    Set {
+        record_id: MemoryId,
+        review_by_ms: Option<u64>,
+    },
+    /// Nothing was set, moved or cleared: the store's write gate holds what
+    /// this author writes for review, and a time has no held form. `reason`
+    /// is the gate's own reason. The answer says nothing of the record the
+    /// call named, whether or not there is one.
+    Held { reason: String },
+}
+
+/// The review-by time one record holds
+/// ([`AgentMemoryProvider::review_by_of`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RecordReviewBy {
+    /// The record's id, which no edit changes.
+    pub record_id: MemoryId,
+    /// The record's active revision: the id a recall and a manifest name
+    /// the record by.
+    pub revision_id: MemoryId,
+    /// The time, in milliseconds since the Unix epoch.
+    pub review_by_ms: u64,
+    /// When the time was last set or moved.
+    pub set_at_ms: u64,
+    /// Who set or moved it last.
+    pub set_by: crate::memory::records::MemoryAuthor,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentMemoryRecallRequest {
     pub identity: AgentIdentity,
@@ -778,6 +817,43 @@ pub trait AgentMemoryProvider: Send + Sync {
 
     fn supports_purge(&self) -> bool {
         false
+    }
+
+    // ---- review-by times ----
+    //
+    // Provided, like the surfaces above: a provider that keeps no times
+    // stays a valid implementation. It refuses a call that sets one and
+    // answers that no record holds one, so its recalls and manifests keep
+    // the order they have.
+
+    /// Set, move or clear (`None`) the review-by time of the record
+    /// `memory_id` names in `scope`, on behalf of `author`. Any revision's
+    /// id names its record.
+    ///
+    /// A provider that applies a write gate to what a model writes answers
+    /// [`ReviewByOutcome::Held`] where that gate would hold a record
+    /// `author` wrote now, and changes nothing. A call that names no record
+    /// of `scope` is refused in one form, whether another scope holds the
+    /// id or none does.
+    async fn set_review_by(
+        &self,
+        _scope: &MemoryScope,
+        _memory_id: &str,
+        _review_by_ms: Option<u64>,
+        _author: crate::memory::records::MemoryAuthor,
+    ) -> Result<ReviewByOutcome, AgentMemoryError> {
+        Err(AgentMemoryError::Unsupported(
+            "provider does not keep review-by times".to_string(),
+        ))
+    }
+
+    /// The review-by time of each record of `scope` that holds one and has
+    /// an active revision. The default answers that none does.
+    async fn review_by_of(
+        &self,
+        _scope: &MemoryScope,
+    ) -> Result<Vec<RecordReviewBy>, AgentMemoryError> {
+        Ok(Vec::new())
     }
 
     // ------------------------------------------------------------------

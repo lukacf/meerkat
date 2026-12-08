@@ -6267,6 +6267,7 @@ mod tests {
     use std::error::Error;
 
     mod forget_log;
+    mod review_by;
 
     fn identity() -> Result<AgentIdentity, Box<dyn Error>> {
         AgentIdentity::parse("identity:luka").map_err(|err| {

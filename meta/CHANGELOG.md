@@ -176,12 +176,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `a member's operator instruction record failed; the member stays owed and
   the mob goes on trying` with `failure=SESSION_NOT_FOUND`, and asked the
   conversation again at doubling intervals up to 30 seconds until the wake.
-  It now asks once. The record waits for the member's wake, which records
-  it before the member's next run, as it always did; the log has one INFO
-  line for the wait and one when the record has landed, and
-  `meta/instruction_status` shows the member `owed` with a `last_failure`
-  that says what the record waits for. When an instruction takes effect is
-  unchanged. Core's changelog has the detail.
+  It now asks once. The record waits for the member's wake, where it is
+  tried again as before; the wake only tries the write, and what it orders
+  before a run is unchanged (see
+  [Changing an agent's instructions](docs/concepts/roster.mdx#changing-an-agent%E2%80%99s-instructions)).
+  The log has one INFO line for the wait and one when the record has
+  landed, and `meta/instruction_status` shows the member `owed` with a
+  `last_failure` that says what the record waits for. What is promised
+  about when an instruction takes effect is unchanged. Core's changelog has
+  the detail.
 - **Memory stage prompts are made in one pass, and a distill call sends its
   evidence once.** Two defects in how the distiller, the memory steward and
   the hygienist made a prompt from their prompt bundle are fixed.

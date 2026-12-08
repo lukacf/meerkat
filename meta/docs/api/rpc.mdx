@@ -9330,10 +9330,14 @@ stays archived until the member's first wake. Where the mob holds an
 instruction record, the member reads `dormant` and `owed` until then, with
 a `last_failure` that says the record waits for the member's wake: an
 archived conversation takes no record, and the gateway does not wake a
-member to deliver one. The wake records the snapshot before the member's
-next run, and the member reads `current` after it. Nothing is lost in
-between and nothing is tried on a timer; the gateway's log has one INFO
-line for the wait and one when the record has landed.
+member to deliver one. The record is tried again at the member's wake, and
+the member reads `current` once the write has landed. The wake only tries
+the write: see "An agent seated again on its conversation" under
+[Changing an agent's instructions](/concepts/roster#changing-an-agent%E2%80%99s-instructions)
+for what it orders before a run and for its limits. The member stays owed
+until the write lands, and nothing is tried on a timer while it sleeps; the
+gateway's log has one INFO line for the wait and one when the record has
+landed.
 
 Dispositions, refusal codes and the state kinds are closed. The advisory
 values (a pending or blocked `reason`, `residency`) may grow: keep a value

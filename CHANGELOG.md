@@ -187,14 +187,23 @@ them.
   up to 30 seconds, for as long as the member slept: each attempt read the
   member's whole committed session, and the first one logged a warning
   that the record had failed. Now the mob asks once and the record waits
-  for the member's wake, which records it before the member's next run, as
-  it always did. The mob asks again when the member is live, when it is
-  bound to another session and when it is owed a later generation. A live
+  for the member's wake, where it is tried again as it was before: by the
+  wake's own step when a delivery causes the wake, and at once when the
+  member is live. The wake only tries the write and does not guarantee it
+  before a run; the limits are in
+  [Operator instructions](docs/guides/mobs.mdx#operator-instructions) and
+  are unchanged. The mob also asks again when the member is bound to
+  another session and when it is owed a later generation. A live
   member whose session answers that way is still retried on the back-off,
   with the warning. The log has one INFO line that the record waits for
   the member's wake and one when it has landed; `mob/instruction_status`
   shows the member `owed` with a `last_failure` that says what the record
-  waits for. When an instruction takes effect is unchanged.
+  waits for. What the mob promises about when an instruction takes effect
+  is unchanged; an attempt that the timer happened to make between the
+  load of a member's conversation and the member going live is no longer
+  made. A session whose stored row is gone answers "session not found"
+  too, and the mob cannot tell the two apart: for such a member the line
+  is the INFO one until the member is woken.
 
 - A failed hosted mob create now cleans up a written creation or, if that
   cleanup fails, quarantines the retained store for this process. Through the

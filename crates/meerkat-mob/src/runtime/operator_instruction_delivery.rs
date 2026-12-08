@@ -20,8 +20,10 @@
 //!   (`runtime::placed_member_instruction`), in a third lane. A member that
 //!   is not loaded and whose session is not there to take the record (one
 //!   seated on a conversation that stays archived until its wake) is asked
-//!   once: only its wake changes that answer, and the wake records what the
-//!   member is owed, so the record waits for the wake and not for a timer;
+//!   once: only its wake changes that answer, and the record is tried again
+//!   at the wake (by the wake's own step where a delivery causes the wake,
+//!   and by this owner at once when the member is Live), so it waits for the
+//!   wake and not for a timer;
 //! - the status read.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -387,8 +389,8 @@ impl RetryFailure {
 enum FailureStanding {
     /// The mob tries the record again on its back-off.
     Retried,
-    /// The record waits for the member's wake, which records it: nothing is
-    /// tried while the member is not loaded.
+    /// The record waits for the member's wake, which tries it again: nothing
+    /// is tried while the member is not loaded.
     WaitsForWake,
 }
 
@@ -441,8 +443,11 @@ impl OperatorInstructionDeliveryShared {
 
     /// Keep `failure` as the last failure of a member whose record waits
     /// for its wake: the member is not loaded and its session is not there
-    /// to take the record, which is no fault and which only the wake
-    /// changes. Logged once, at INFO, by the rule of
+    /// to take the record. For a conversation that stays archived until the
+    /// wake that is no fault, and only the wake changes it. A session whose
+    /// stored row is gone answers the same way, and nothing here tells the
+    /// two apart: for that one the line says less than is wrong, until the
+    /// member is woken. Logged once, at INFO, by the rule of
     /// [`Self::record_failure`]. Answers the line it logged, if it logged
     /// one.
     fn record_wait_for_wake(
@@ -489,8 +494,8 @@ impl OperatorInstructionDeliveryShared {
                 agent_identity = %warning.agent_identity,
                 reason = %warning.class,
                 "a member's operator instruction record waits for the member's wake: its \
-                 session takes no record while the member is not loaded, and the wake records \
-                 it before the member's next run"
+                 session takes no record while the member is not loaded, and the record is \
+                 tried again when the member wakes"
             ),
         }
         Some(warning)
@@ -531,8 +536,8 @@ impl OperatorInstructionDeliveryShared {
             .map(|(failure, standing)| match standing {
                 FailureStanding::Retried => failure.text.clone(),
                 FailureStanding::WaitsForWake => format!(
-                    "the record waits for the member's wake, which records it: the member's \
-                     session takes no record while the member is not loaded ({})",
+                    "the record waits for the member's wake, which tries it again: the \
+                     member's session takes no record while the member is not loaded ({})",
                     failure.text
                 ),
             })
@@ -1913,8 +1918,8 @@ impl OperatorInstructionDeliveryReconciler {
                     // A member that is not loaded and whose session, the one
                     // it is still bound to, is not there to take the record:
                     // only the member's wake changes that answer, and the
-                    // wake records what the member is owed. Its record waits
-                    // for the wake; no clock asks its session again.
+                    // record is tried again at the wake. It waits for the
+                    // wake; no clock asks the member's session again.
                     let waits_on = failure
                         .absent_session
                         .as_ref()
@@ -1981,10 +1986,13 @@ fn back_off(
 /// A member still owed whose record waits for its wake: the member is not
 /// Live and `session`, the one it is bound to, answered that it is not there
 /// to take the record. Only the member's wake changes that answer, and the
-/// wake records what the member is owed before the member is Live, so
-/// nothing is due on a clock: the retry stands until the member is Live,
-/// is bound to another session or is owed another generation
-/// ([`retry_stands`]), and is tried at once then. A member no longer owed is
+/// record is tried again at the wake: by the wake's own step where a
+/// delivery causes the wake, within that step's bounds, and by this owner
+/// at once when the member is Live. So nothing is due on a clock: the retry
+/// stands until the member is Live, is bound to another session or is owed
+/// another generation ([`retry_stands`]), and is tried at once then. The
+/// wait changes nothing in what a wake orders before a run (the mobs guide,
+/// "Operator instructions", has those limits). A member no longer owed is
 /// forgotten.
 fn wait_for_wake(
     retry: &mut BTreeMap<AgentIdentity, RetryState>,

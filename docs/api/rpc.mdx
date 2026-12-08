@@ -1633,8 +1633,11 @@ and whose session is not there to take a record (one seated on a
 conversation that stays archived until the member's wake) reads `owed`,
 with a `last_failure` that says the record waits for the member's wake.
 The mob asks such a session once, and again when the member is live, is
-bound to another session or is owed a later generation; the member's wake
-records the snapshot before the member's next run. Writes
+bound to another session or is owed a later generation. The record is tried
+again at the member's wake; the wake only tries the write and does not
+guarantee it before a run (see
+[Operator instructions](/guides/mobs#operator-instructions) for what a wake
+tries and its limits). Writes
 need the `AdminHost` scope, the read `ReadHistory`.
 
 A refused write answers `INVALID_PARAMS` (a malformed instruction history

@@ -505,12 +505,14 @@ is answered as any acquire is, with a grant or with `Held` naming a granted
 token whose lease is live, never with `Unavailable` because that acquire is
 unfinished.
 
-A grant that no call returned, because its call was dropped or answered an
-error after the grant was written, is held by nobody. Your store may let it
-stand until its lease lapses, or void it. Where the call answered an error,
-void it: an error answer means the acquire holds no token, and Core takes a
-holder it does not know for another writer unless an acquire of its own
-timed out. A void takes back that one grant and nothing else:
+A grant that no call returned is held by nobody: its call was dropped, or
+answered an error after the grant was written, or voided the grant itself
+and went on to a higher token (a takeover that meets a higher claim may
+write two numbers in one call). Your store may let such a grant stand until
+its lease lapses, or void it. Where the call answered an error, void it: an
+error answer means the acquire holds no token, and Core takes a holder it
+does not know for another writer unless an acquire of its own timed out. A
+void takes back that one grant and nothing else:
 
 - the voided token is never granted again and is named in no later answer,
   and every later grant is above it;
@@ -518,8 +520,9 @@ timed out. A void takes back that one grant and nothing else:
 - a lower token that was answered `FencedOut` stays refused: `Unavailable`
   at a commit and at a renew while no token above it is granted,
   `FencedOut` again once one is. A lower token that was never answered
-  `FencedOut` may be served again or stay refused the same way; its holder
-  acquires again in either case;
+  `FencedOut` may be served again or stay refused the same way. A holder
+  whose renew did not succeed acquires again, which is Core's rule, whether
+  or not your store would have served its token later;
 - the lease recorded for a lower token counts to its own end, in a `Held`
   answer and in the `superseded_lease` of a takeover.
 

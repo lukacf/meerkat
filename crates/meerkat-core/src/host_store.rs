@@ -1029,9 +1029,11 @@ pub trait HostStore: Send + Sync {
     /// is live, never with [`HostStoreError::Unavailable`] because that
     /// acquire is unfinished.
     ///
-    /// A grant that no call returned, because its call was dropped or
-    /// answered an error after the grant was written, is held by nobody.
-    /// The store may let it stand until its lease lapses, or void it. Where
+    /// A grant that no call returned is held by nobody: its call was
+    /// dropped, or answered an error after the grant was written, or voided
+    /// the grant itself and went on to a higher token (a takeover that
+    /// meets a higher claim may write two numbers in one call). The store
+    /// may let such a grant stand until its lease lapses, or void it. Where
     /// the call answered an error the store voids it: an error answer means
     /// the acquire holds no token, and Core takes a holder it does not know
     /// for another writer unless an acquire of its own timed out. A void
@@ -1044,8 +1046,9 @@ pub trait HostStore: Send + Sync {
     ///   stays refused: [`HostStoreError::Unavailable`] at a commit and at a
     ///   renew while no token above it is granted, `FencedOut` again once
     ///   one is. A lower token that was never answered `FencedOut` may be
-    ///   served again or stay refused the same way; its holder acquires
-    ///   again in either case;
+    ///   served again or stay refused the same way. A holder whose renew
+    ///   did not succeed acquires again, which is Core's rule, whether or
+    ///   not the store would have served its token later;
     /// - the lease recorded for a lower token counts to its own end, in a
     ///   [`HostStoreError::Held`] answer and in the
     ///   [`FenceGrant::superseded_lease`] of a takeover.

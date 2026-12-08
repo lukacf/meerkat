@@ -117,7 +117,8 @@ them.
   own acquires returned must pass, and so must handles that void the
   grant of an acquire their caller dropped, whenever they void it. Whether
   a store may void such a grant is for the contract to say, not for the
-  row. Where the handle's acquire waits before its read, as an acquire
+  row: it may, as the host store entry under Changed in this section
+  says. Where the handle's acquire waits before its read, as an acquire
   behind a network does, those handles pass at the first wait and fail at a
   further drop point, and a drop after a time reaches the `Unavailable`
   branch.
@@ -159,8 +160,9 @@ them.
   `HostStoreError::FencedOut`, `HostStoreError::Held` and
   `FenceGrant::superseded_lease`, and in the host store reference.
   - A grant that no call returned (its call was dropped, or answered an
-    error after the grant was written) is held by nobody, and a store may
-    void it. A void takes back that one grant: its token is never granted
+    error after the grant was written, or voided the grant itself and went
+    on to a higher token, as a takeover that meets a higher claim may) is
+    held by nobody, and a store may void it. A void takes back that one grant: its token is never granted
     again and is named in no later answer, every later grant is above it,
     no batch is applied and no lease recorded under it, a lower token that
     was answered `FencedOut` stays refused (`Unavailable` while no token

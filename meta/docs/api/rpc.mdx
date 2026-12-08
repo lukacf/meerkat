@@ -9192,6 +9192,28 @@ Errors keep Meerkat's classes distinct in `data.class`:
 Nothing retries inside the gateway. An identity with no member session is
 refused as `admission` / `target_not_materialized`, with nothing appended.
 
+**An `activation_id` names one request for good.** In a member's
+conversation, and for one `namespace` and `key`, the first request that
+carries an `activation_id` binds it: its `revision`, its `supersedes` and
+its `body`. The gateway and the SDKs pass the request on as the host wrote
+it and derive none of these. The same id with any of them changed answers
+`activation_identity_conflict`. The identical request sent again answers
+`duplicate` while that activation is the effective one, and
+`recorded_but_not_effective` once a later one has replaced it: a replay
+never makes an earlier activation effective again.
+
+To put an earlier text back, activate it as a new activation. Read
+`key_state` with `meta/member_instruction_activations` for the `namespace`
+and `key`, then send an `activation_id` the conversation has not held for
+that key, the earlier text as `body` with its `content_sha256` (the
+`revision_id` it had may be named again as long as body and digest are the
+same), `expectation` as `key_state.next_expectation` and `supersedes` as
+`key_state.next_supersedes` (leave it out when the read gives none). The
+row is appended after the current one; nothing is erased or restored. So
+do not derive an `activation_id` from a counter or a version the host keeps
+apart from the conversation: after a step back to an earlier host version,
+such an id can be one the conversation already holds for other content.
+
 A fork of the member copies its activations only as history: the gateway's
 `runtime_options.fork_instruction_policy` decides whether the child gets its
 own activation of each key, or whether the fork is refused. See

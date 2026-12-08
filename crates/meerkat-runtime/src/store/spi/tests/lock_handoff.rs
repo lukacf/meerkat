@@ -251,70 +251,266 @@ fn custody_row(wait: Wait) -> Vec<bool> {
         let custody = RuntimeStore::try_controller_mutation_custody(store.as_ref(), &claim)
             .expect("the controller custody");
 
-        let started = Arc::new(AtomicUsize::new(0));
-        let mut answers = Vec::with_capacity(WAITING_CALLS);
-        for call in 0..WAITING_CALLS {
-            let (answer_tx, answer_rx) = std::sync::mpsc::channel::<()>();
-            answers.push(answer_rx);
-            tokio::spawn({
-                let store = Arc::clone(&store);
-                let started = Arc::clone(&started);
-                async move {
-                    started.fetch_add(1, Ordering::AcqRel);
-                    let runtime_id = LogicalRuntimeId::new(format!("waiting-{call}"));
-                    if RuntimeStore::load_input_states(store.as_ref(), &runtime_id)
-                        .await
-                        .is_ok()
-                    {
-                        let _ = answer_tx.send(());
-                    }
-                }
-            });
-        }
-        while started.load(Ordering::Acquire) < WAITING_CALLS {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        tokio::time::sleep(SETTLE).await;
+        let (started, answers) = reads_by_tasks(
+            &store,
+            (0..WAITING_CALLS)
+                .map(|call| LogicalRuntimeId::new(format!("waiting-{call}")))
+                .collect(),
+        );
+        queued(&started, WAITING_CALLS).await;
 
         // The custody ends, and this task goes on to its wait without
         // yielding in between.
         drop(custody);
-        let deadline = std::time::Instant::now() + BOUND;
-        let mut served = Vec::with_capacity(WAITING_CALLS);
-        for answer in answers {
-            served.push(match wait {
-                Wait::InPlace => answer
-                    .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-                    .is_ok(),
-                Wait::Yielding => loop {
-                    match answer.try_recv() {
-                        Ok(()) => break true,
-                        Err(std::sync::mpsc::TryRecvError::Empty)
-                            if std::time::Instant::now() < deadline =>
-                        {
-                            tokio::time::sleep(Duration::from_millis(1)).await;
-                        }
-                        Err(_) => break false,
-                    }
-                },
-            });
-        }
-        let _ = done_tx.send(served);
+        let _ = done_tx.send(answers_within_bound(answers, wait).await);
     });
     let served = done_rx.recv_timeout(BOUND * 4);
     runtime.shutdown_background();
     served.expect("the row's task reports")
 }
 
-fn assert_all_served(served: &[bool]) {
+/// Reads of `runtime_ids`, each made by a task of the current runtime: how
+/// many of them have started, and for each a channel that is told when it
+/// answered.
+fn reads_by_tasks<S: RuntimeStore + 'static>(
+    store: &Arc<S>,
+    runtime_ids: Vec<LogicalRuntimeId>,
+) -> (Arc<AtomicUsize>, Vec<std::sync::mpsc::Receiver<()>>) {
+    let started = Arc::new(AtomicUsize::new(0));
+    let mut answers = Vec::with_capacity(runtime_ids.len());
+    for runtime_id in runtime_ids {
+        let (answer_tx, answer_rx) = std::sync::mpsc::channel::<()>();
+        answers.push(answer_rx);
+        tokio::spawn({
+            let store = Arc::clone(store);
+            let started = Arc::clone(&started);
+            async move {
+                started.fetch_add(1, Ordering::AcqRel);
+                if RuntimeStore::load_input_states(store.as_ref(), &runtime_id)
+                    .await
+                    .is_ok()
+                {
+                    let _ = answer_tx.send(());
+                }
+            }
+        });
+    }
+    (started, answers)
+}
+
+/// Wait until `count` calls have started, and give them the time to reach
+/// the lock they queue for.
+async fn queued(started: &AtomicUsize, count: usize) {
+    while started.load(Ordering::Acquire) < count {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    tokio::time::sleep(SETTLE).await;
+}
+
+/// For each read, whether it answered within [`BOUND`] from now, waited for
+/// as `wait` says.
+async fn answers_within_bound(
+    answers: Vec<std::sync::mpsc::Receiver<()>>,
+    wait: Wait,
+) -> Vec<bool> {
+    let deadline = std::time::Instant::now() + BOUND;
+    let mut served = Vec::with_capacity(answers.len());
+    for answer in answers {
+        served.push(match wait {
+            Wait::InPlace => answer
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .is_ok(),
+            Wait::Yielding => loop {
+                match answer.try_recv() {
+                    Ok(()) => break true,
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                        if std::time::Instant::now() < deadline =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    Err(_) => break false,
+                }
+            },
+        });
+    }
+    served
+}
+
+fn assert_all_served(served: &[bool], waited_for: &str, let_go: &str) {
     let answered = served.iter().filter(|answered| **answered).count();
     assert_eq!(
         answered,
         served.len(),
-        "{answered} of {} calls that waited for the custody were served within {BOUND:?} while \
-         the worker whose task ended the custody waited",
+        "{answered} of {} calls that waited for {waited_for} were served within {BOUND:?} while \
+         the worker whose task {let_go} waited",
         served.len()
     );
+}
+
+/// The store's gate, held shared by a call of one runtime. A listing, which
+/// takes the gate whole, queues behind that share from a task of the row's
+/// runtime. The row's task lets its call end and waits for a read of ANOTHER
+/// runtime made on another thread.
+fn gate_share_row(wait: Wait) -> Outside {
+    let runtime = two_workers();
+    let row_runtime = runtime.handle().clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<Outside>();
+    runtime.spawn(async move {
+        let host = Arc::new(TestHost::new());
+        let (_realm, store) = open(&host).await;
+        let store = Arc::new(store);
+        let own_runtime = ScopeId::new(RUNTIME_FAMILY, "holds-a-share");
+        let other_runtime = LogicalRuntimeId::new("another-runtime");
+        let (go, report) = outside_read(row_runtime, Arc::clone(&store), other_runtime);
+        tokio::task::yield_now().await;
+
+        // This task's own store call, about to end.
+        let own_call = store
+            .locked_for_test(std::slice::from_ref(&own_runtime))
+            .await
+            .expect("the own call's locks");
+        let started = Arc::new(AtomicUsize::new(0));
+        let _listing = tokio::spawn({
+            let store = Arc::clone(&store);
+            let started = Arc::clone(&started);
+            async move {
+                started.fetch_add(1, Ordering::AcqRel);
+                RuntimeStore::list_runtime_delivery_authorities_or_unavailable(store.as_ref())
+                    .await
+                    .map(|_| ())
+            }
+        });
+        queued(&started, 1).await;
+
+        // The own call ends, and this task goes on to its wait without
+        // yielding in between.
+        drop(own_call);
+        let _ = go.send(());
+        let _ = done_tx.send(report_of(report, wait).await);
+    });
+    let outside = done_rx.recv_timeout(BOUND * 4);
+    runtime.shutdown_background();
+    outside.expect("the row's task reports")
+}
+
+/// The store's gate, held whole as a cross-scope read holds it. Reads made
+/// by tasks of the row's runtime queue for it, and the row's task lets the
+/// gate go and waits for their answers.
+fn whole_gate_row(wait: Wait) -> Vec<bool> {
+    let runtime = two_workers();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<Vec<bool>>();
+    runtime.spawn(async move {
+        let host = Arc::new(TestHost::new());
+        let (_realm, store) = open(&host).await;
+        let store = Arc::new(store);
+        tokio::task::yield_now().await;
+
+        let whole = store.hold_whole_gate_for_test().await;
+        let (started, answers) = reads_by_tasks(
+            &store,
+            (0..WAITING_CALLS)
+                .map(|call| LogicalRuntimeId::new(format!("queued-{call}")))
+                .collect(),
+        );
+        queued(&started, WAITING_CALLS).await;
+
+        // The gate is let go, and this task goes on to its wait without
+        // yielding in between.
+        drop(whole);
+        let _ = done_tx.send(answers_within_bound(answers, wait).await);
+    });
+    let served = done_rx.recv_timeout(BOUND * 4);
+    runtime.shutdown_background();
+    served.expect("the row's task reports")
+}
+
+/// A read that is given up while it waits for a scope. The row's task holds
+/// the scope of one runtime, polls a read of that runtime once, so that it
+/// queues, and another task's read of the runtime queues behind it. The
+/// scope's holder lets go, so the scope is the first read's; the row's task
+/// drops that read unpolled and waits for a read of the runtime made on
+/// another thread.
+fn abandoned_read_row(wait: Wait) -> Outside {
+    let runtime = two_workers();
+    let row_runtime = runtime.handle().clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<Outside>();
+    runtime.spawn(async move {
+        let host = Arc::new(TestHost::new());
+        let (realm, store) = open(&host).await;
+        let store = Arc::new(store);
+        let runtime_id = LogicalRuntimeId::new("abandoned-in-its-queue");
+        let (go, report) = outside_read(row_runtime, Arc::clone(&store), runtime_id.clone());
+        tokio::task::yield_now().await;
+
+        let scope = ScopeId::new(RUNTIME_FAMILY, runtime_id.0.clone());
+        let holder = ArmedScopes::new(
+            Arc::clone(&realm),
+            realm.lock_scopes(std::slice::from_ref(&scope)).await,
+        );
+        let mut abandoned = Box::pin(RuntimeStore::load_input_states(store.as_ref(), &runtime_id));
+        assert!(
+            futures::poll!(abandoned.as_mut()).is_pending(),
+            "the read queues for the held scope"
+        );
+        let (started, _behind) = reads_by_tasks(&store, vec![runtime_id.clone()]);
+        queued(&started, 1).await;
+        drop(holder);
+        tokio::time::sleep(SETTLE).await;
+
+        // The read is given up, and this task goes on to its wait without
+        // yielding in between.
+        drop(abandoned);
+        let _ = go.send(());
+        let _ = done_tx.send(report_of(report, wait).await);
+    });
+    let outside = done_rx.recv_timeout(BOUND * 4);
+    runtime.shutdown_background();
+    outside.expect("the row's task reports")
+}
+
+/// A listing that is given up while it waits for the gate. A call of one
+/// runtime holds the gate shared, the row's task polls a listing once, so
+/// that it queues for the whole gate, and reads made by other tasks queue
+/// behind the listing. The row's task drops the listing and waits for the
+/// reads' answers; the share is held throughout.
+fn abandoned_listing_row(wait: Wait) -> Vec<bool> {
+    let runtime = two_workers();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<Vec<bool>>();
+    runtime.spawn(async move {
+        let host = Arc::new(TestHost::new());
+        let (_realm, store) = open(&host).await;
+        let store = Arc::new(store);
+        tokio::task::yield_now().await;
+
+        let share = store
+            .locked_for_test(&[ScopeId::new(RUNTIME_FAMILY, "holds-a-share")])
+            .await
+            .expect("a call's locks");
+        let mut abandoned = Box::pin(
+            RuntimeStore::list_runtime_delivery_authorities_or_unavailable(store.as_ref()),
+        );
+        assert!(
+            futures::poll!(abandoned.as_mut()).is_pending(),
+            "the listing queues for the gate"
+        );
+        let (started, answers) = reads_by_tasks(
+            &store,
+            (0..WAITING_CALLS)
+                .map(|call| LogicalRuntimeId::new(format!("behind-the-listing-{call}")))
+                .collect(),
+        );
+        queued(&started, WAITING_CALLS).await;
+
+        // The listing is given up, and this task goes on to its wait
+        // without yielding in between.
+        drop(abandoned);
+        let served = answers_within_bound(answers, wait).await;
+        drop(share);
+        let _ = done_tx.send(served);
+    });
+    let served = done_rx.recv_timeout(BOUND * 4);
+    runtime.shutdown_background();
+    served.expect("the row's task reports")
 }
 
 #[test]
@@ -343,11 +539,89 @@ fn the_image_let_go_by_a_task_that_then_yields_is_served_to_a_read_of_another_ru
 // end hands the image to none of them.
 #[test]
 fn a_custody_ended_by_a_task_that_then_waits_leaves_every_waiting_call_to_another_worker() {
-    assert_all_served(&custody_row(Wait::InPlace));
+    assert_all_served(
+        &custody_row(Wait::InPlace),
+        "the custody",
+        "ended the custody",
+    );
 }
 
 // The control: the same, and the task gives its worker up while it waits.
 #[test]
 fn a_custody_ended_by_a_task_that_then_yields_serves_every_waiting_call() {
-    assert_all_served(&custody_row(Wait::Yielding));
+    assert_all_served(
+        &custody_row(Wait::Yielding),
+        "the custody",
+        "ended the custody",
+    );
+}
+
+// The listing gets the gate whole when the last share is let go. It must run
+// to give the gate back, or no call of any runtime passes.
+#[test]
+fn a_gate_share_let_go_by_a_task_that_then_waits_leaves_the_gate_to_a_queued_listing() {
+    assert_served(&gate_share_row(Wait::InPlace), "its share of the gate");
+}
+
+// The control: the same, and the task gives its worker up while it waits.
+#[test]
+fn a_gate_share_let_go_by_a_task_that_then_yields_leaves_the_gate_to_a_queued_listing() {
+    assert_served(&gate_share_row(Wait::Yielding), "its share of the gate");
+}
+
+#[test]
+fn the_whole_gate_let_go_by_a_task_that_then_waits_serves_every_queued_read() {
+    assert_all_served(
+        &whole_gate_row(Wait::InPlace),
+        "the gate",
+        "let the whole gate go",
+    );
+}
+
+// The control: the same, and the task gives its worker up while it waits.
+#[test]
+fn the_whole_gate_let_go_by_a_task_that_then_yields_serves_every_queued_read() {
+    assert_all_served(
+        &whole_gate_row(Wait::Yielding),
+        "the gate",
+        "let the whole gate go",
+    );
+}
+
+// A wait that is given up may already own the lock it waited for: giving it
+// up hands the lock on, as a release does.
+#[test]
+fn a_read_given_up_in_a_scopes_queue_by_a_task_that_then_waits_leaves_the_scope_to_the_next() {
+    assert_served(
+        &abandoned_read_row(Wait::InPlace),
+        "a read that waited for the scope",
+    );
+}
+
+// The control: the same, and the task gives its worker up while it waits.
+#[test]
+fn a_read_given_up_in_a_scopes_queue_by_a_task_that_then_yields_leaves_the_scope_to_the_next() {
+    assert_served(
+        &abandoned_read_row(Wait::Yielding),
+        "a read that waited for the scope",
+    );
+}
+
+#[test]
+fn a_listing_given_up_in_the_gates_queue_by_a_task_that_then_waits_serves_every_queued_read() {
+    assert_all_served(
+        &abandoned_listing_row(Wait::InPlace),
+        "the gate behind a listing",
+        "gave the listing up",
+    );
+}
+
+// The control: the same, and the task gives its worker up while it waits.
+#[test]
+fn a_listing_given_up_in_the_gates_queue_by_a_task_that_then_yields_serves_every_queued_read() {
+    assert_all_served(
+        &abandoned_listing_row(Wait::Yielding),
+        "the gate behind a listing",
+        "gave the listing up",
+    );
 }

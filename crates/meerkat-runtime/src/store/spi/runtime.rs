@@ -1328,6 +1328,20 @@ impl SpiRuntimeStore {
     pub(crate) async fn hold_image_lock_for_test(&self) -> impl Drop + '_ {
         self.memory.hold_state_lock_for_test().await
     }
+
+    /// Lock `ids` as a reading call does, the gate shared and the scopes,
+    /// until the answer is dropped.
+    pub(crate) async fn locked_for_test(
+        &self,
+        ids: &[ScopeId],
+    ) -> Result<ArmedScopes, RuntimeStoreError> {
+        self.locked(ids, false, false).await
+    }
+
+    /// Hold the gate whole, as a cross-scope read does while it runs.
+    pub(crate) async fn hold_whole_gate_for_test(&self) -> impl Drop + Send + '_ {
+        self.exclusive_gate().await
+    }
 }
 
 /// The controller custody of an [`SpiRuntimeStore`]: the in-memory custody

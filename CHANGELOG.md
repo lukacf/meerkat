@@ -37,6 +37,15 @@ them.
 
 ### Added
 
+- Transition-exclusivity checks now justify twelve live-context deferral/replay
+  pairs using the existing channel-binding invariant, with controls that remove
+  each necessary assumption. The TLC witness reaches close and recovery
+  deferrals and delivered replay in all three phases, checks eighteen required
+  actions, and rejects missing coverage, a broken binding invariant and a
+  reachable close/replay overlap. These are conditional proofs and bounded
+  reachable paths; the structural baseline remains 218 pairs. The measured
+  Meerkat action-coverage limit tightens from 36 to 27 pairs with neither arm
+  executed; the original CI profile's 117 empty-domain pairs stay visible.
 - `meerkat-store-conformance`: the host store chapter's
   `an_acquire_dropped_part_way` row, after
   `reacquire_lists_another_writers_commits`. Once every lease lapsed, the

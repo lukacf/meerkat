@@ -3,8 +3,9 @@
 Two Cargo wrappers build this tree, each into a target root of its own:
 Meta's (``meta/scripts/repo-cargo``, what ``make -C meta`` runs) and the
 repository's (``scripts/repo-cargo`` at the checkout's root). The real-gateway
-rows resolve their binary once, at import, through
-``test_wire_cross_mob_real_gateways._resolve_gateway_bin``.
+rows resolve their binary once, at import, through ``gateway_lookup``;
+``test_wire_cross_mob_real_gateways._resolve_gateway_bin`` is that lookup as
+most of the files share it.
 
 These rows run that lookup with both wrappers' cache root under a temporary
 home, so each wrapper's lane is an empty place of the row's own: a gateway is
@@ -20,6 +21,7 @@ from pathlib import Path
 
 import pytest
 
+from . import gateway_lookup
 from . import test_wire_cross_mob_real_gateways as real_gateways
 
 _SDK = Path(__file__).resolve().parents[1]
@@ -128,3 +130,38 @@ def test_a_run_that_finds_no_gateway_says_where_it_looked_and_how_to_build_one(t
         for lane in lanes:
             assert str(lane) in line, line
         assert _BUILD_COMMAND in line, line
+
+
+def test_a_quiet_run_ends_by_saying_where_it_looked(temporary_home: Path) -> None:
+    lanes = [_lane_gateway(_METAS_WRAPPER), _lane_gateway(_ROOT_WRAPPER)]
+    # Without -rs a skipped row prints no reason: the run's own last lines do.
+    run = subprocess.run(
+        [sys.executable, "-m", "pytest", "tests/test_wire_cross_mob_real_gateways.py",
+         "-q", "-p", "no:cacheprovider"],
+        cwd=_SDK, capture_output=True, text=True, check=False,
+    )
+    assert run.returncode == 0, run.stdout + run.stderr
+    said = [line for line in run.stdout.splitlines() if line.startswith("rpc_gateway of the real-gateway rows: ")]
+    assert len(said) == 1, run.stdout
+    for lane in lanes:
+        assert str(lane) in said[0], said[0]
+    assert _BUILD_COMMAND in said[0], said[0]
+
+
+def test_the_last_line_names_the_gateway_and_the_wrapper_that_built_it(temporary_home: Path) -> None:
+    built = _built(_lane_gateway(_ROOT_WRAPPER))
+    assert gateway_lookup.find_gateway().report_line() == (
+        f"rpc_gateway of the real-gateway rows: {built} (built with the repository's wrapper)"
+    )
+
+
+def test_some_files_take_a_named_path_as_written_and_an_empty_variable_as_unset(
+    temporary_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    built = _built(_lane_gateway(_ROOT_WRAPPER))
+    monkeypatch.setenv("META_GATEWAY_BIN", "  ")
+    assert gateway_lookup.find_gateway_as_written().path == str(built)
+    monkeypatch.setenv("META_GATEWAY_BIN", "elsewhere/rpc_gateway")
+    named = gateway_lookup.find_gateway_as_written()
+    assert (named.path, named.found) == ("elsewhere/rpc_gateway", False)
+    assert named.missing_reason() == "META_GATEWAY_BIN names no rpc_gateway file: elsewhere/rpc_gateway"

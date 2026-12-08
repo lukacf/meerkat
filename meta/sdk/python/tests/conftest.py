@@ -83,6 +83,16 @@ def pytest_configure(config):
         config.pluginmanager.register(_GatewayCaseReceipt(config.rootpath))
 
 
+def pytest_terminal_summary(terminalreporter):
+    # A run that collected real-gateway rows ends by naming the gateway they
+    # ran against, or where it looked for one: a row skipped for want of a
+    # gateway is otherwise skipped without a word unless -rs is passed.
+    from . import gateway_lookup
+
+    for lookup in gateway_lookup.reported():
+        terminalreporter.write_line(lookup.report_line())
+
+
 class _GatewayCaseReceipt:
     def __init__(self, root: Path):
         tests = Path(__file__).resolve().parent

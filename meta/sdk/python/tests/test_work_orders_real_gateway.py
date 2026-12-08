@@ -49,8 +49,9 @@ TypeScript SDK's rows read ``META_RPC_GATEWAY_BIN``; neither SDK reads the
 other's variable). When ``META_GATEWAY_BIN`` is set, the rows run against
 the file it names, and a value that names no executable file FAILS them: a
 path that was supplied and is wrong is not a reason to skip. When it is not
-set, the rows look for the tree's own built ``rpc_gateway`` (the build root
-``scripts/repo-cargo`` names, ``debug/rpc_gateway``) and run against it where
+set, the rows look for the tree's own built ``rpc_gateway``
+(``debug/rpc_gateway`` under the build root of either Cargo wrapper: Meta's
+``scripts/repo-cargo``, then the repository's) and run against it where
 there is one; they are skipped only where there is none, and the printed
 reason says what was looked for.
 
@@ -75,12 +76,12 @@ import pytest
 
 from meerkat_meta import Meta, WorkOrderOffer, WorkOrderRefusedError
 
-from .test_wire_cross_mob_real_gateways import _GATEWAY_BIN, _MODEL, _FakeModel, _config_toml
+from .test_wire_cross_mob_real_gateways import _GATEWAY_BIN, _MODEL, _NO_GATEWAY, _FakeModel, _config_toml
 
 # What META_GATEWAY_BIN names, when it is set. ``_GATEWAY_BIN`` is what the
 # rows of this tree's real-gateway files resolve: that value when it is set,
-# and otherwise the tree's own built rpc_gateway (a path that may hold no
-# file), or nothing where the tree's build root could not be read.
+# and otherwise the tree's own built rpc_gateway, or nothing where neither
+# Cargo wrapper's build root holds one.
 _NAMED_BIN = os.environ.get("META_GATEWAY_BIN")
 
 
@@ -88,25 +89,14 @@ def _is_executable_file(path: str) -> bool:
     return bool(path) and os.path.isfile(path) and os.access(path, os.X_OK)
 
 
-def _nothing_to_run_against() -> str:
-    """Why the rows are skipped: what was looked for and not found."""
-    if _GATEWAY_BIN:
-        return (
-            "META_GATEWAY_BIN is not set, and the tree's own build holds no executable "
-            f"rpc_gateway at {_GATEWAY_BIN}"
-        )
-    return (
-        "META_GATEWAY_BIN is not set, and the tree's own build root could not be read "
-        "(scripts/repo-cargo --print-env)"
-    )
-
-
 pytestmark = [
     # Skipped only where no gateway was named and the tree holds no built
-    # one. A named path that is wrong is not skipped: it fails, below.
+    # one. A named path that is wrong is not skipped: it fails, below. The
+    # reason says what was looked for and not found: each wrapper's
+    # ``debug/rpc_gateway``, and the command that builds one.
     pytest.mark.skipif(
         _NAMED_BIN is None and not _is_executable_file(_GATEWAY_BIN),
-        reason=_nothing_to_run_against(),
+        reason=_NO_GATEWAY,
     ),
     pytest.mark.asyncio,
     pytest.mark.timeout(300),

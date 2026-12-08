@@ -3441,9 +3441,45 @@ impl LlmClient for HeldModel {
     }
 }
 
+/// Wait until the mob has recorded an observation of `member`, as the caller
+/// `bearer` (none: a caller with no token), who may view it.
+///
+/// The mob records a member's work in flight and health from a status read
+/// (`meta/member_status`) that finds the member free to answer. A read that
+/// meets the member in a turn is answered all the same and records nothing,
+/// so a status read that answered does not show that the mob holds the
+/// member's facts. This asks `meta/mob_status` for them, and reads the
+/// member's status again for as long as they are not observed.
+async fn member_status_recorded(app: &axum::Router, bearer: Option<&str>, member: &str) {
+    let ask = |method: &'static str, params: Value| async move {
+        match bearer {
+            Some(bearer) => rpc_as(app, bearer, method, params).await,
+            None => rpc(app, method, params).await,
+        }
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let recorded = ask("meta/mob_status", json!({ "members": [member] })).await;
+        assert_eq!(recorded["error"], Value::Null, "{recorded:#}");
+        if mob_status_row_carries_observed_facts(&mob_status_rows(&recorded)[member]) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the mob records {member}'s facts within 30 seconds of status reads: {recorded:#}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let status = ask("meta/member_status", json!({ "member_id": member })).await;
+        assert_eq!(status["error"], Value::Null, "{status:#}");
+    }
+}
+
 /// One read answers, for each member its caller may view, the work in flight,
 /// the deliveries parked behind the member's admission and its health, beside
-/// the limit that bounds the parked deliveries. A member the access rules
+/// the limit that bounds the parked deliveries. The work in flight and the
+/// health are the mob's record of the member: they read `not_observed`, and
+/// never as a zero, until a status read has found the member free to answer,
+/// and are observed from then on. A member the access rules
 /// refuse the caller reads `hidden` when the request names it: the row holds
 /// its name and that word and nothing else, so no fact of it reads as a zero,
 /// and a name no member holds reads the same for that caller. An
@@ -3469,9 +3505,9 @@ async fn the_mob_status_read_answers_facts_per_member_and_hidden_for_a_refused_o
     const ABSENT: &str = "nobody-holds-this-name";
     let named = json!({ "members": ["router", "delivery", ABSENT] });
 
-    // The mob classifies a member's health when its status is read: read
-    // each member's once, as a caller who may, so the facts below are
-    // observations.
+    // The mob records a member's work in flight and health from a status
+    // read that finds the member free to answer. Each of these two reads
+    // meets its member in a turn: it is answered, and records nothing.
     let status = rpc(&app, "meta/member_status", json!({ "member_id": "router" })).await;
     assert_eq!(status["error"], Value::Null, "{status:#}");
     let status = rpc_as(
@@ -3482,7 +3518,31 @@ async fn the_mob_status_read_answers_facts_per_member_and_hidden_for_a_refused_o
     )
     .await;
     assert_eq!(status["error"], Value::Null, "{status:#}");
+    // So neither fact of either member is observed yet, and neither is read
+    // as a zero.
+    let unobserved = rpc_as(
+        &app,
+        &root,
+        "meta/mob_status",
+        json!({ "members": ["router", "delivery"] }),
+    )
+    .await;
+    assert_eq!(unobserved["error"], Value::Null, "{unobserved:#}");
+    let rows = mob_status_rows(&unobserved);
+    for member in ["router", "delivery"] {
+        for fact in ["in_flight_work", "health"] {
+            assert_eq!(
+                rows[member][fact],
+                json!({ "state": "not_observed", "cause": "never_observed" }),
+                "{member}'s {fact} is not observed while no status read has found it free: {unobserved:#}"
+            );
+        }
+    }
+    // The turns end, and each member's status is read, as a caller who may,
+    // until the mob has recorded it: the facts below are observations.
     model.release();
+    member_status_recorded(&app, None, "router").await;
+    member_status_recorded(&app, Some(&root), "delivery").await;
 
     // With no member named, the read lists the members the caller may view.
     let listed = rpc(&app, "meta/mob_status", json!({})).await;

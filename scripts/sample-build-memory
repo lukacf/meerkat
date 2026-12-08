@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
-# Memory readings for a build step. A hosted runner that runs out of memory
-# is lost, not failed, and a lost runner leaves no log, so what the build
-# held has to be on record while it runs.
+# Memory readings for a build step: how close the build comes to the
+# machine's memory, and which processes hold it. The readings are lines of
+# the step's log and a table in its summary. They are there for a build that
+# ends, passed or failed, and for one whose runner is stopped with a signal.
+# A hosted runner lost in mid-step ("lost communication") leaves no log, and
+# so none of these lines.
 #
 #   sample-build-memory run LABEL SAMPLES_FILE [INTERVAL_SECONDS [CGROUP_DIR]]
 #       Until terminated: every INTERVAL seconds (60 when not given) prints
@@ -16,11 +19,13 @@
 #       group's processes hold in memory and in swap, the share of the last
 #       minute they stalled, and how many of them the kernel killed. The
 #       group may be created after the sampler starts.
-#       Each of nine pressure levels is reported once, as a warning
+#       Each of eight pressure levels is reported once, as a warning
 #       annotation titled "LABEL memory" with the sample that reached it:
-#       4, 6, 8 and 10 GiB of swap in use; 10, 25 and 50 percent of a minute
-#       stalled; under 2 and under 1 GiB left of available memory plus free
-#       swap. A build that stays clear of them raises none.
+#       half, three quarters and nine tenths of the swap in use; 10, 25 and
+#       50 percent of a minute stalled; under 2 and under 1 GiB left of
+#       available memory plus free swap. A build that stays clear of them
+#       raises none. GitHub stores a step's annotations when the step ends,
+#       so they show after the build, not during it.
 #   sample-build-memory summary LABEL SAMPLES_FILE
 #       Prints, as Markdown, the samples with the least memory available,
 #       the most swap in use, the longest stall and the most held by the
@@ -62,16 +67,24 @@ describe_process() {
   printf '%s' "${command}"
 }
 
+# The three processes that hold the most, resident memory and swap together,
+# among the eight with the most resident memory.
 largest_processes() {
-  local out="" pid parent rss command swapped
-  while read -r pid parent rss command; do
+  local out="" pid parent rss command swapped total
+  while read -r total pid parent rss swapped command; do
     [[ -n "${pid}" ]] || continue
     out+="${out:+ | }$(describe_process "${pid}" "${parent}" "${command}") $(kib_as_gib "${rss}") GiB"
-    swapped="$(awk '/^VmSwap:/ { print $2 }' "/proc/${pid}/status" 2>/dev/null)"
-    if [[ "${swapped:-0}" =~ ^[0-9]+$ ]] && ((swapped >= 104858)); then
+    if ((swapped >= 104858)); then
       out+=" and $(kib_as_gib "${swapped}") in swap"
     fi
-  done < <(ps -eo pid=,ppid=,rss=,comm= --sort=-rss 2>/dev/null | head -n 3)
+  done < <(
+    ps -eo pid=,ppid=,rss=,comm= --sort=-rss 2>/dev/null | head -n 8 |
+      while read -r pid parent rss command; do
+        swapped="$(awk '/^VmSwap:/ { print $2 }' "/proc/${pid}/status" 2>/dev/null)"
+        [[ "${swapped:-0}" =~ ^[0-9]+$ ]] || swapped=0
+        echo "$((rss + swapped)) ${pid} ${parent} ${rss} ${swapped} ${command}"
+      done | sort -k1,1 -n -r | head -n 3
+  )
   printf '%s' "${out:-none read}"
 }
 
@@ -99,7 +112,7 @@ warn() {
 
 run_sampler() {
   local label="$1" samples="$2" interval="${3:-60}" group="${4:-}"
-  local swap_rungs=(4 6 8 10) stall_rungs=(10 25 50) headroom_rungs=(2 1)
+  local swap_rungs=(50 75 90) stall_rungs=(10 25 50) headroom_rungs=(2 1)
   local next_swap=0 next_stall=0 next_headroom=0
   local oom_start sleeper=""
   oom_start="$(awk '$1 == "oom_kill" { print $2 }' /proc/vmstat 2>/dev/null)"
@@ -155,8 +168,9 @@ run_sampler() {
       "${group_anon}" "${group_swap}" "${group_full}" "${group_kills}" >>"${samples}" 2>/dev/null || true
 
     reason=""
-    while ((next_swap < ${#swap_rungs[@]})) && ((swap_used >= swap_rungs[next_swap] * 1048576)); do
-      reason="${swap_rungs[next_swap]} GiB of swap in use"
+    while ((next_swap < ${#swap_rungs[@]})) && ((swap_total > 0)) &&
+      ((swap_used * 100 >= swap_rungs[next_swap] * swap_total)); do
+      reason="${swap_rungs[next_swap]} percent of the swap in use"
       next_swap=$((next_swap + 1))
     done
     if [[ -n "${reason}" ]]; then warn "${label}" "${reason}" "${line}"; fi

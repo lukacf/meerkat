@@ -86,26 +86,43 @@ runs:
         path: ${{ runner.temp }}/xwin-cache
         key: xwin-sdk-${{ runner.os }}-cargo-xwin-${{ inputs.cargo-xwin-version }}
 
-    # At four parallel jobs the largest generated crates peaked above 13 GB of
-    # resident rustc memory (measured 2026-09-18), and on 2026-12-07 the 16 GB
-    # hosted runner was lost twice in the build step below, 41 and 65 minutes
-    # in. That step now runs two jobs on such a runner (see its comment).
-    # Linux overcommits, but a 16 GB hosted runner still needs somewhere to
-    # page; swap turns an OOM kill into a slower tail.
+    # This build is larger than a 16 GB hosted runner (15.6 GiB reported,
+    # 14.3 to 14.7 of it available before the build). Readings of 2026-12-08
+    # on such runners, resident memory plus what was in swap: rustc for the
+    # machine catalog (meerkat-machine-schema) holds 10.7 GiB while it
+    # analyses the crate, and during code generation more the more threads it
+    # gets (15.7 GiB at four jobs, about 8 GiB at two); rustc for
+    # meerkat-runtime 10.6 GiB and for meerkat-mob 12.9 GiB. Cargo starts a
+    # dependent crate as soon as its dependency's metadata exists, so they
+    # overlap: the catalog and runtime side by side held 23 to 24 GiB at
+    # four jobs, with 0.7 GiB of memory left available and 9.9 of 11 GiB of
+    # swap in use. So the build pages, and swap is what it pages to.
     - name: Ensure swap
       shell: bash
       run: |
         set -euo pipefail
-        # Hosted runners already mount a /swapfile; top up only when the total
-        # is under 8 GB, with a separate file so the live one is never touched.
-        swap_kb="$(awk '/SwapTotal/ { print $2 }' /proc/meminfo)"
-        if (( swap_kb < 8 * 1024 * 1024 )); then
-          sudo fallocate -l 8G /xwin-swapfile
-          sudo chmod 600 /xwin-swapfile
-          sudo mkswap /xwin-swapfile
-          sudo swapon /xwin-swapfile
+        # A hosted runner image mounts a 3 GiB /swapfile or none (both seen
+        # on 2026-12-08). The total goes up to 16 GiB with a separate file,
+        # so the live one is never touched and every image has the same
+        # room. A machine with 32 GiB of memory or more gets none, and so
+        # does one that would be left with under 40 GiB of disk.
+        want_kib=$(( 16 * 1024 * 1024 ))
+        mem_kib="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)"
+        swap_kib="$(awk '/^SwapTotal:/ { print $2 }' /proc/meminfo)"
+        if (( mem_kib < 32 * 1024 * 1024 && swap_kib < want_kib )); then
+          add_mib=$(( (want_kib - swap_kib + 1023) / 1024 ))
+          free_kib="$(df --output=avail -k / | tail -n 1 | tr -d ' ')"
+          if (( free_kib < (add_mib + 40 * 1024) * 1024 )); then
+            echo "::warning title=Windows cross-build swap::a ${add_mib} MiB swap file would leave under 40 GiB free on /: none added"
+          else
+            sudo fallocate -l "${add_mib}M" /xwin-swapfile
+            sudo chmod 600 /xwin-swapfile
+            sudo mkswap /xwin-swapfile
+            sudo swapon /xwin-swapfile
+          fi
         fi
         free -g
+        df -h /
 
     - name: Cross-compile surface binaries
       shell: bash
@@ -122,6 +139,13 @@ runs:
         # CPU and at least one: two on the 4-vCPU, 16 GB hosted runner
         # (15.6 GiB reported), where Cargo's default is four. A machine with
         # 7 GiB or more per CPU keeps one job per CPU.
+        # Four jobs are not faster on the hosted runner: the catalog and
+        # meerkat-runtime then overlap in full and the machine pages (see
+        # the swap step), where two jobs put 2 GiB into swap at that point.
+        # Two jobs do not make the build fit either: of the first builds at
+        # two jobs, two lost their runner about 71 minutes in, one of them a
+        # build of the rkat binary alone. What keeps the runner is the
+        # control group below.
         mem_kib="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)"
         cpus="$(nproc)"
         jobs=$(( mem_kib / (7 * 1024 * 1024) ))
@@ -150,26 +174,45 @@ runs:
           bash "${MEMORY_SAMPLER}" summary "Windows cross-build" "${MEMORY_SAMPLES}" | tee -a "${GITHUB_STEP_SUMMARY}" || true
         }
         trap stop_memory_sampler EXIT
-        # The build runs in a control group of its own that may hold all of
-        # the machine's memory but 2 GiB, and is slowed down from 3 GiB
-        # under it. What it needs beyond that goes to swap, and if swap runs
-        # out one of its processes is killed and the step fails with its
-        # log. Without the limit the build takes the machine's last memory
-        # with it, the runner's own process stops answering, and GitHub ends
-        # the job as lost, with no log at all.
+        # The build runs in a control group of its own whose hard limit
+        # (memory.max) is the machine's memory less 2 GiB. A hosted runner
+        # keeps the runner's processes and the job's in one group
+        # (hosted-compute-agent.service, oom_score_adj 0), so a build that
+        # takes the machine's memory takes the runner's with it. Measured on
+        # 2026-12-08 with four processes that hold and keep rewriting memory
+        # on such runners (run 47963387826 and 47964136043):
+        # - 22 GiB, more than the memory and less than memory plus swap, no
+        #   limit: the machine stopped answering within a minute. It sent no
+        #   further reading, and its step, due after ten minutes, did not
+        #   end: the state in which GitHub gives a runner up as lost.
+        # - 32 GiB, more than memory plus swap, no limit: within three minutes
+        #   "The runner has received a shutdown signal", the ending of the
+        #   release build that died 41 minutes in on 2026-12-07.
+        # - The same loads inside this group, with 11 GiB of swap: about
+        #   1.2 GiB of memory stayed available and the machine answered every
+        #   30 seconds throughout. When the swap was full the kernel killed
+        #   one of the four processes, and the other three ran their ten
+        #   minutes.
+        # So a build that outgrows the runner pages inside its group, slowly,
+        # and one that outgrows memory and swap loses a process and fails
+        # with its log. A machine where the group cannot be made builds
+        # without it, with a warning.
         confine_build() {
-          local high max
+          local max
           [[ -f /sys/fs/cgroup/cgroup.controllers ]] || return 1
           grep -qw memory /sys/fs/cgroup/cgroup.subtree_control || return 1
           sudo -n true 2>/dev/null || return 1
-          high=$(( (mem_kib - 3 * 1024 * 1024) * 1024 ))
           max=$(( (mem_kib - 2 * 1024 * 1024) * 1024 ))
-          (( high >= 4 * 1024 * 1024 * 1024 )) || return 1
-          sudo mkdir -p "${build_group}" || return 1
-          echo "${high}" | sudo tee "${build_group}/memory.high" >/dev/null || return 1
+          (( max >= 4 * 1024 * 1024 * 1024 )) || return 1
+          # A group an earlier job on this machine left behind is empty by
+          # now; a new one starts its counters at zero.
+          if [[ -d "${build_group}" ]]; then
+            sudo rmdir "${build_group}" || return 1
+          fi
+          sudo mkdir "${build_group}" || return 1
           echo "${max}" | sudo tee "${build_group}/memory.max" >/dev/null || return 1
           echo "$$" | sudo tee "${build_group}/cgroup.procs" >/dev/null || return 1
-          echo "Windows cross-build: runs in ${build_group} (memory.high ${high}, memory.max ${max} bytes)"
+          echo "Windows cross-build: runs in ${build_group} (memory.max ${max} bytes)"
         }
         if ! confine_build; then
           echo "::warning title=Windows cross-build memory::the build could not be moved into a control group of its own and runs without a memory limit"
@@ -182,10 +225,11 @@ runs:
             --jobs "${jobs}" \
             -p rkat -p meerkat-rpc -p meerkat-rest -p meerkat-mcp-server "$@"
         }
-        # The libraries, then each binary on its own: a binary is one rustc
-        # process and its linker over the whole dependency graph, and the
-        # plain command starts as many of them side by side, and beside the
-        # last libraries, as it has jobs.
+        # The libraries, then each binary on its own, rkat last. A binary is
+        # one rustc process and its linker over the whole dependency graph.
+        # The plain command starts the binaries beside each other and beside
+        # the libraries that are still compiling, as many as it has jobs; in
+        # stages, a binary has the memory to itself.
         echo "::group::Libraries"
         build --lib
         echo "::endgroup::"

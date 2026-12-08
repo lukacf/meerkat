@@ -4723,6 +4723,31 @@ pub trait SessionService: Send + Sync {
     /// Read the current state of a session.
     async fn read(&self, id: &SessionId) -> Result<SessionView, SessionError>;
 
+    /// The mob member a session was built as: the typed
+    /// [`crate::MobMemberBinding`] its build stated
+    /// ([`SessionBuildOptions::mob_member_binding`]), which a mob runtime
+    /// sets for a member's session and which no label, comms name or other
+    /// text of a caller sets. `Ok(None)` for a session built as no member.
+    ///
+    /// This is the read for a caller that must know whose session a session
+    /// is. A session's labels do not answer that: the standard mob member
+    /// labels are stamped from this binding on a member's build, and on any
+    /// other session they are only what its creator wrote.
+    ///
+    /// Answered for a session this service holds, live or stored, and
+    /// `NotFound` for any other. The default answers that the read is
+    /// unavailable, so a wrapper that does not forward it fails where the
+    /// answer is needed and never answers that a member's session was built
+    /// as no member.
+    async fn read_mob_member_binding(
+        &self,
+        _id: &SessionId,
+    ) -> Result<Option<crate::MobMemberBinding>, SessionError> {
+        Err(SessionError::Unsupported(
+            "read_mob_member_binding".to_string(),
+        ))
+    }
+
     /// List sessions matching the query.
     async fn list(&self, query: SessionQuery) -> Result<Vec<SessionSummary>, SessionError>;
 
@@ -6269,6 +6294,21 @@ mod tests {
             .await
             .expect_err("default implementation should fail loudly");
         assert!(matches!(err, SessionError::Unsupported(name) if name == "has_live_session"));
+    }
+
+    /// A service that does not answer which member a session was built as
+    /// says so: the default never answers that a session was built as no
+    /// member.
+    #[tokio::test]
+    async fn read_mob_member_binding_defaults_to_unsupported() {
+        let service = UnsupportedSessionService;
+        let err = service
+            .read_mob_member_binding(&SessionId::new())
+            .await
+            .expect_err("default implementation should fail loudly");
+        assert!(
+            matches!(err, SessionError::Unsupported(name) if name == "read_mob_member_binding")
+        );
     }
 
     #[tokio::test]

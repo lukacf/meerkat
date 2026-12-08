@@ -1477,18 +1477,50 @@ async fn attention_binding_resolves_to_session(
     });
     // A session not yet visible in the listing is mid-creation: it is
     // definitionally the newest session carrying these labels, so the
-    // attention overlay may bind to it. Otherwise the newest listed live
-    // session wins, so overlapping respawn generations resolve
-    // deterministically instead of both receiving the attention overlay.
+    // attention overlay may bind to it.
     if !summaries
         .iter()
         .any(|summary| summary.session_id == *session_id)
     {
         return Ok(true);
     }
-    Ok(summaries
-        .first()
-        .is_none_or(|summary| summary.session_id == *session_id))
+    // Otherwise the newest listed session of the member wins, so overlapping
+    // respawn generations resolve deterministically instead of both
+    // receiving the attention overlay. A listed session is the member's by
+    // what it was built as, the typed member binding its service reads for
+    // it, never by the labels that listed it: a session that only carries
+    // the labels neither receives the overlay nor takes it from the member.
+    // The listing is walked from the newest down to this session, so in the
+    // ordinary case of one session per member this session's binding is the
+    // one read.
+    for summary in &summaries {
+        let built_as = match session_service
+            .read_mob_member_binding(&summary.session_id)
+            .await
+        {
+            Ok(built_as) => built_as,
+            // Gone since the listing: no session of the member any more.
+            Err(meerkat_core::SessionError::NotFound { .. }) => None,
+            // A service that cannot say what a session was built as (one
+            // that does not answer the read included) fails the preparation:
+            // nothing here falls back to the labels.
+            Err(source) => {
+                return Err(WorkGraphAttentionTurnOverlayError::SessionRead {
+                    session_id: summary.session_id.clone(),
+                    source,
+                });
+            }
+        };
+        let is_the_members = built_as
+            .is_some_and(|built_as| built_as.mob_id == mob_id && built_as.member == agent_identity);
+        if summary.session_id == *session_id {
+            return Ok(is_the_members);
+        }
+        if is_the_members {
+            return Ok(false);
+        }
+    }
+    Ok(false)
 }
 
 fn attention_target_matches_session(
@@ -3460,7 +3492,9 @@ mod tests {
     /// Minimal SessionService fake for owner-key attention arbitration: `read`
     /// serves the configured labels for any known session and `list` applies
     /// the label filter over the configured summaries, mirroring the real
-    /// live-session listing the arbitration guard consults.
+    /// live-session listing the arbitration guard consults. Every session it
+    /// lists was built as the member its two labels name, and a listed
+    /// session whose labels name none as no member.
     struct RespawnOverlapSessionService {
         summaries: Vec<meerkat_core::service::SessionSummary>,
         labels: BTreeMap<String, String>,
@@ -3468,6 +3502,33 @@ mod tests {
 
     #[async_trait::async_trait]
     impl meerkat_core::SessionService for RespawnOverlapSessionService {
+        async fn read_mob_member_binding(
+            &self,
+            id: &meerkat_core::SessionId,
+        ) -> Result<Option<meerkat_core::MobMemberBinding>, meerkat_core::service::SessionError>
+        {
+            let Some(summary) = self
+                .summaries
+                .iter()
+                .find(|summary| summary.session_id == *id)
+            else {
+                return Err(meerkat_core::service::SessionError::NotFound { id: id.clone() });
+            };
+            Ok(
+                match (
+                    summary.labels.get("mob_id"),
+                    summary.labels.get("agent_identity"),
+                ) {
+                    (Some(mob_id), Some(member)) => Some(meerkat_core::MobMemberBinding {
+                        mob_id: mob_id.clone(),
+                        role: "member".to_string(),
+                        member: member.clone(),
+                    }),
+                    _ => None,
+                },
+            )
+        }
+
         async fn create_session(
             &self,
             _req: meerkat_core::service::CreateSessionRequest,
@@ -4537,6 +4598,21 @@ mod tests {
 
     #[async_trait::async_trait]
     impl meerkat_core::SessionService for SessionsBuiltAs {
+        async fn read_mob_member_binding(
+            &self,
+            id: &meerkat_core::SessionId,
+        ) -> Result<Option<meerkat_core::MobMemberBinding>, meerkat_core::service::SessionError>
+        {
+            match &self.built_as {
+                BuiltAs::NoMember(sessions) if sessions.contains(id) => Ok(None),
+                BuiltAs::NoMember(_) => self.inner.read_mob_member_binding(id).await,
+                // What a service that does not answer the read says.
+                BuiltAs::CannotSay => Err(meerkat_core::service::SessionError::Unsupported(
+                    "read_mob_member_binding".to_string(),
+                )),
+            }
+        }
+
         async fn create_session(
             &self,
             req: meerkat_core::service::CreateSessionRequest,

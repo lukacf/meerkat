@@ -1259,6 +1259,13 @@ impl SessionService for RpcMobSessionService {
         self.service.read_no_action_record(id).await
     }
 
+    async fn read_mob_member_binding(
+        &self,
+        id: &meerkat_core::SessionId,
+    ) -> Result<Option<meerkat_core::MobMemberBinding>, meerkat_core::service::SessionError> {
+        self.service.read_mob_member_binding(id).await
+    }
+
     async fn read_tool_application_observations(
         &self,
         id: &meerkat_core::SessionId,

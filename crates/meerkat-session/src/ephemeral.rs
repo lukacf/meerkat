@@ -2956,6 +2956,25 @@ impl InstalledToolRestrictions {
     }
 }
 
+/// The mob member the built session names itself: its typed member binding,
+/// `None` for a session built as no member, or the reason when the session
+/// the build answered is not this one or its metadata does not decode.
+fn built_as_member(
+    id: &SessionId,
+    snapshot: &Result<meerkat_core::Session, AgentError>,
+) -> Result<Option<meerkat_core::MobMemberBinding>, String> {
+    match snapshot {
+        Ok(session) if session.id() == id => session
+            .try_session_metadata()
+            .map(|metadata| metadata.and_then(|metadata| metadata.mob_member_binding))
+            .map_err(|error| error.to_string()),
+        Ok(_) => Err(format!(
+            "the member binding for {id} came from a different session"
+        )),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 /// Handle stored in the sessions map.
 struct SessionHandle {
     /// Exact incarnation identity for this registry entry.  Logical-session
@@ -2993,6 +3012,11 @@ struct SessionHandle {
     created_at: SystemTime,
     /// Key-value labels attached at session creation.
     labels: BTreeMap<String, String>,
+    /// The mob member the session's build made it: the typed member binding
+    /// of the built agent's own session, read before the agent moved into
+    /// its task, or why it could not be read. It stands for the actor's
+    /// life: the store-only writers of a binding refuse a live session.
+    built_as_member: Result<Option<meerkat_core::MobMemberBinding>, String>,
     /// Public event injector for pushing external events.
     /// Extracted from the agent before it moves into its task.
     event_injector: Option<Arc<dyn meerkat_core::EventInjector>>,
@@ -9726,6 +9750,7 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
         let session_id = agent.session_id();
         let snapshot = agent.session_clone();
         let allocation_at_insert = origin.for_registration(&session_id, &snapshot);
+        let built_as_member = built_as_member(&session_id, &snapshot);
         let tool_restrictions = Arc::new(InstalledToolRestrictions::capture(&session_id, snapshot));
         let llm_identity = agent
             .durable_llm_identity()
@@ -9914,6 +9939,7 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
             turn_admission: Arc::clone(&turn_admission),
             created_at,
             labels,
+            built_as_member,
             event_injector,
             interaction_event_injector,
             comms_runtime,
@@ -10484,6 +10510,24 @@ impl<B: SessionAgentBuilder + 'static> SessionService for EphemeralSessionServic
                 .map(|archived| archived.view.clone())
                 .ok_or_else(|| SessionError::NotFound { id: id.clone() }),
         }
+    }
+
+    async fn read_mob_member_binding(
+        &self,
+        id: &SessionId,
+    ) -> Result<Option<meerkat_core::MobMemberBinding>, SessionError> {
+        // Answered from what the session's build left on its handle, so the
+        // read never waits behind a running turn. Only a live session has
+        // one: an archived session is no longer listed, and is not found.
+        self.sessions
+            .with_handle(id, |handle| handle.built_as_member.clone())
+            .await
+            .ok_or_else(|| SessionError::NotFound { id: id.clone() })?
+            .map_err(|reason| {
+                SessionError::Agent(AgentError::InternalError(format!(
+                    "the member binding of session {id} could not be read from its build: {reason}"
+                )))
+            })
     }
 
     async fn list(&self, query: SessionQuery) -> Result<Vec<SessionSummary>, SessionError> {
@@ -14545,6 +14589,101 @@ mod runtime_turn_metadata_tests {
                 .await
                 .expect("discard the test actor");
         });
+    }
+
+    /// The service answers which mob member a session it runs was built as
+    /// from the session its build produced: the typed member binding of a
+    /// session built as a member, none for a session built as no member
+    /// whatever its labels say, and not found for a session it does not run,
+    /// an archived one included.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_live_session_answers_the_mob_member_it_was_built_as() {
+        let service = EphemeralSessionService::new(MetadataProbeBuilder::default(), 2);
+        let member = meerkat_core::MobMemberBinding {
+            mob_id: "alpha".to_owned(),
+            role: "reviewers".to_owned(),
+            member: "reviewer".to_owned(),
+        };
+        // Both sessions carry the two labels that name the member.
+        let request = |built_as: Option<&meerkat_core::MobMemberBinding>| {
+            let mut build = SessionBuildOptions::default();
+            let id = build.mint_fresh_session();
+            let mut metadata = serde_json::json!({
+                "schema_version": meerkat_core::session::session_metadata_schema_version(),
+                "model": "gpt-5.5", "provider": meerkat_core::Provider::OpenAI,
+                "max_tokens": 1024, "tooling": {}
+            });
+            if let Some(built_as) = built_as {
+                metadata["mob_member_binding"] =
+                    serde_json::to_value(built_as).expect("the binding serializes");
+            }
+            build
+                .resume_session
+                .as_mut()
+                .expect("fresh seed")
+                .set_session_metadata(serde_json::from_value(metadata).expect("session metadata"))
+                .expect("install metadata on the fresh session");
+            let request = CreateSessionRequest {
+                injected_context: Vec::new(),
+                model: "gpt-5.5".to_owned(),
+                prompt: "".into(),
+                system_prompt: meerkat_core::SystemPromptOverride::Inherit,
+                max_tokens: None,
+                event_tx: None,
+                initial_turn: InitialTurnPolicy::Defer,
+                deferred_prompt_policy: DeferredPromptPolicy::Discard,
+                build: Some(build),
+                labels: Some(BTreeMap::from([
+                    ("mob_id".to_owned(), "alpha".to_owned()),
+                    ("agent_identity".to_owned(), "reviewer".to_owned()),
+                ])),
+            };
+            (id, request)
+        };
+
+        let (members, members_request) = request(Some(&member));
+        service
+            .create_session(members_request)
+            .await
+            .expect("create the session built as the member");
+        let (labelled, labelled_request) = request(None);
+        service
+            .create_session(labelled_request)
+            .await
+            .expect("create the session built as no member");
+
+        assert_eq!(
+            service
+                .read_mob_member_binding(&members)
+                .await
+                .expect("the member's session answers"),
+            Some(member),
+            "a session built as a member answers its typed binding"
+        );
+        assert_eq!(
+            service
+                .read_mob_member_binding(&labelled)
+                .await
+                .expect("the labelled session answers"),
+            None,
+            "a session built as no member answers none, whatever its labels say"
+        );
+        assert!(
+            matches!(
+                service.read_mob_member_binding(&SessionId::new()).await,
+                Err(SessionError::NotFound { .. })
+            ),
+            "a session the service does not run is not found"
+        );
+        service.archive(&members).await.expect("archive the member");
+        assert!(
+            matches!(
+                service.read_mob_member_binding(&members).await,
+                Err(SessionError::NotFound { .. })
+            ),
+            "an archived session is no longer run, and is not found"
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]

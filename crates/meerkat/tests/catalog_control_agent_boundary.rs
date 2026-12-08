@@ -677,8 +677,8 @@ impl AgentLlmClient for SearchThenLoadClient {
 /// session's filter denies one, and a model that searches with two words and
 /// loads what the search answered first.
 ///
-/// - No request before the load carries a deferrable tool's definition: the
-///   two control tools are all the model is sent.
+/// - Every request carries the two control tools, and no request before the
+///   load carries a deferrable tool's definition.
 /// - The search, whose two words stand apart in the tools' names and
 ///   descriptions, answers the permitted tool that holds both, then the
 ///   permitted tool that holds one. The denied tool holds both words and is
@@ -771,26 +771,40 @@ async fn a_search_of_several_words_finds_a_permitted_tool_and_its_load_sends_the
     assert_eq!(result.text, "done", "the model loaded what it found");
 
     let seen = client.seen_definitions.lock().unwrap().clone();
-    let names = |request: &[ToolDef]| {
+    // The names among `wanted` that one request's definitions carry, sorted.
+    // A request also carries the build's own tools that never wait (which
+    // ones depends on the build's features), so the rows below name the
+    // deferrable tools and the control tools, not the whole request.
+    let sent = |request: &[ToolDef], wanted: &[&str]| {
         let mut names = request
             .iter()
             .map(|tool| tool.name.to_string())
+            .filter(|name| wanted.contains(&name.as_str()))
             .collect::<Vec<_>>();
         names.sort_unstable();
         names
     };
+    let deferrable = ["calendar_list", DENIED_TOOL, FOUND_TOOL, "mail_send"];
+    let control = [LOAD_TOOL_NAME, SEARCH_TOOL_NAME];
     assert_eq!(seen.len(), 3, "search, load, final answer: {seen:?}");
-    for (request, sent) in seen.iter().take(2).enumerate() {
+    for (request, definitions) in seen.iter().enumerate() {
         assert_eq!(
-            names(sent),
-            vec![LOAD_TOOL_NAME, SEARCH_TOOL_NAME],
-            "request {request}, before the load, carries the two control tools alone"
+            sent(definitions, &control),
+            control,
+            "request {request} carries the two control tools"
+        );
+    }
+    for (request, definitions) in seen.iter().take(2).enumerate() {
+        assert_eq!(
+            sent(definitions, &deferrable),
+            Vec::<String>::new(),
+            "request {request}, before the load, carries no deferrable tool's definition"
         );
     }
     assert_eq!(
-        names(&seen[2]),
-        vec![FOUND_TOOL, LOAD_TOOL_NAME, SEARCH_TOOL_NAME],
-        "the request after the load adds the loaded tool and no other"
+        sent(&seen[2], &deferrable),
+        vec![FOUND_TOOL],
+        "the request after the load carries the loaded tool and no other deferrable tool"
     );
     let loaded = seen[2]
         .iter()

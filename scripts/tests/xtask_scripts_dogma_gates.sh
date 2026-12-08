@@ -16,10 +16,10 @@
 #            exactly-once rows, the runners' own refusals and the watchdog
 #            rows (the lane three times over).
 # Without the option, or with `all`, both groups run. Every other row runs
-# whatever the option says. `make path-classifier-selftest` runs the two
-# groups as two runs of this script, at once (the second is
-# `make tlc-lane-selftest`): one run of the lane uses one CPU, and the two
-# groups together use every CPU of a hosted runner.
+# whatever the option says. CI runs the groups as two jobs
+# (`make path-classifier-selftest` and `make tlc-lane-selftest`): the two
+# together are more than one hosted runner works off in the time a job that
+# runs on every pull request should take.
 # Within a group the lane's runs are independent processes and run at once.
 
 set -euo pipefail
@@ -297,10 +297,10 @@ fi
 # The lane rows' two groups are both run.
 # --lane-rows selects one group of the rows that run the TLC lane, and a
 # group no target ran would drop its rows with every check green. The
-# Makefile runs `witness` in path-classifier-selftest-gates and `parts` in
-# tlc-lane-selftest; path-classifier-selftest runs both of those targets;
-# `make ci` and `make ci-smoke` run path-classifier-selftest; and CI runs it
-# in a job.
+# Makefile runs `witness` in path-classifier-selftest (its gates group) and
+# `parts` in tlc-lane-selftest; `make ci` and `make ci-smoke` run both
+# targets; and CI runs each target in a job of its own (that the CI gate
+# requires both jobs is held by the gate's own self-tests).
 echo "lane row groups are both run:"
 # make_recipe <target>: the recipe lines of that Makefile target.
 make_recipe() {
@@ -309,13 +309,15 @@ make_recipe() {
 if make_recipe path-classifier-selftest-gates | pipe_has -F 'scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows witness' \
   && make_recipe tlc-lane-selftest | pipe_has -F 'scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows parts' \
   && make_recipe path-classifier-selftest | pipe_has -E '(^| )path-classifier-selftest-gates( |$)' \
-  && make_recipe path-classifier-selftest | pipe_has -E '(^| )tlc-lane-selftest( |$)' \
   && grep -E '^ci:' Makefile | pipe_has -E ' path-classifier-selftest( |$)' \
+  && grep -E '^ci:' Makefile | pipe_has -E ' tlc-lane-selftest( |$)' \
   && grep -E '^ci-smoke:' Makefile | pipe_has -E ' path-classifier-selftest( |$)' \
-  && grep -Fxq '        run: make path-classifier-selftest' .github/workflows/ci.yml; then
-  ok "the witness and parts groups of the lane rows each have a Make target, path-classifier-selftest runs both, and make ci, make ci-smoke and CI run it"
+  && grep -E '^ci-smoke:' Makefile | pipe_has -E ' tlc-lane-selftest( |$)' \
+  && grep -Fxq '        run: make path-classifier-selftest' .github/workflows/ci.yml \
+  && grep -Fxq '        run: make tlc-lane-selftest' .github/workflows/ci.yml; then
+  ok "the witness and parts groups of the lane rows each have a Make target, make ci and ci-smoke run both, and CI runs each in a job"
 else
-  bad "a group of the lane rows has no Make target, is left out of path-classifier-selftest, or that target is left out of make ci, make ci-smoke or CI"
+  bad "a group of the lane rows has no Make target, is left out of make ci or ci-smoke, or runs in no CI job"
 fi
 
 # ── #221: TLC lane fails closed when tlc is absent ───────────────────────────
@@ -3042,6 +3044,39 @@ else
   bad "created identity audit accepted a coverage block without a wrapper its alias table names (runs:${alias_failures})"
 fi
 rm -rf "$alias_tlc_tmp"
+
+# The steer runner holds its premise that the audit module names
+# input_is_prompt in comments only by reading the module's text (the rows
+# above run it over the module as it is, which names the flag in a comment,
+# and it makes its runs). A copy of the runner beside a copy of the module
+# that names the flag in a definition near its start must stop on exactly
+# that finding and start no TLC run, and the module's length after the
+# definition must not change that: the copy is longer there than a pipe
+# holds. A reader that leaves at its first match ends the command that is
+# still writing such a module to it, and under pipefail the runner then
+# takes the module for one that does not name the flag.
+steer_flag_tmp="$(mktemp -d)"
+mkdir "$steer_flag_tmp/spec" "$steer_flag_tmp/bin"
+cp "$durable_steer_runner" "$steer_flag_tmp/spec/"
+for steer_flag_input in ci.cfg model.tla tlc_run_cap.sh; do
+  ln -s "$ROOT/specs/machines/meerkat_machine/$steer_flag_input" "$steer_flag_tmp/spec/$steer_flag_input"
+done
+awk 'NR == 2 { print "FlagNamedOutsideAComment == input_is_prompt"; for (i = 0; i < 12000; i++) print "FillerDefinition" i " == TRUE" } { print }' \
+  specs/machines/meerkat_machine/durable_in_turn_steer_audit.tla > "$steer_flag_tmp/spec/durable_in_turn_steer_audit.tla"
+printf '#!/bin/sh\n: > "%s/tlc-ran"\nexit 1\n' "$steer_flag_tmp" > "$steer_flag_tmp/bin/tlc"
+chmod +x "$steer_flag_tmp/bin/tlc"
+steer_flag_rc=0
+steer_flag_out="$(PATH="$steer_flag_tmp/bin:$PATH" TMPDIR="$steer_flag_tmp" TLC_WORKERS=1 \
+  bash "$steer_flag_tmp/spec/durable_in_turn_steer_audit.sh" 9 2>&1)" || steer_flag_rc=$?
+if [ "$steer_flag_rc" = 1 ] && [ ! -e "$steer_flag_tmp/tlc-ran" ] \
+  && printf '%s\n' "$steer_flag_out" \
+    | pipe_has -F "error: the audit module now names input_is_prompt outside a comment"; then
+  ok "durable in-turn steer audit refuses an audit module that names input_is_prompt outside a comment before any TLC run, however much of the module follows the naming"
+else
+  bad "durable in-turn steer audit took an audit module that names input_is_prompt outside a comment, with more of the module after the naming than a pipe holds, for one that does not name it (rc=$steer_flag_rc, $([ -e "$steer_flag_tmp/tlc-ran" ] && echo "a TLC run was started" || echo "no TLC run was started"))"
+  show_tail steer-flag-guard "$steer_flag_out"
+fi
+rm -rf "$steer_flag_tmp"
 
 # tlc_run_cap.sh: the per-run watchdog must never outlive a run that ended
 # first, or hold a caller's `$(...)` capture open. A sleep orphaned between

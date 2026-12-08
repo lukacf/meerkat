@@ -1,0 +1,14 @@
+# Workflow lint fixture: a condition reads a configuration variable that
+# .github/actionlint.yaml does not list. On GitHub a name no variable has
+# evaluates to an empty string, so the condition is false without an error.
+# Expected finding: undefined configuration variable.
+name: Unlisted configuration variable
+on:
+  workflow_dispatch: {}
+jobs:
+  build:
+    if: ${{ vars.MEERKAT_NO_SUCH_VARIABLE == 'true' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Build
+        run: echo build

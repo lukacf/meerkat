@@ -2353,7 +2353,9 @@ agent reads it with the `mob_member_input_cause` tool; see
 
 How loaded a member is can be read without entering the mob's work loop:
 `MobHandle::member_recorded_progress` (the member's work in flight and its
-health class, as the mob recorded them at the member's last status read),
+health class, as the mob recorded them at the last status read that
+observed the member; a status read that meets the member in a turn can be
+answered without observing it, and then records nothing),
 `MobHandle::member_admission_backlog` (the deliveries parked behind each
 member's admission) and `MobHandle::member_admission_limits` (the bound on
 one member's parked deliveries). They are a host's reads: the host decides
@@ -2547,6 +2549,34 @@ mob's incarnation and whether it is stopped from the same open. A mob
 whose idle unload is admitted and not answered yet is answered from its
 record as well: its store is not opened and the read does not wait for the
 unload.
+
+**If a hosted mob create fails.** On main after 0.9.21, check the error
+before retrying. In 0.9.21, a hosted create could leave a mob in storage
+if it failed after writing the creation record.
+
+- **Name occupied:** `MobError::ParticipantNameOccupied` means the supervisor
+  name is already held. The refused create writes nothing. Retry the create
+  after the holder ends.
+- **Creation written, cleanup succeeded:** If a later step fails (for example,
+  the activation hook refuses), the hosted mob set destroys the new mob and
+  removes its store file. The caller gets the original create error. Retry
+  with create, not restore. On a failed create, the set also removes an empty
+  store file at that id, even if the file predates the attempt.
+- **Cleanup failed:** `MobError::MobQuarantined` with class `resume_refused`
+  reports the cleanup failure. Look up the mob id in the builder and hosted
+  mob set logs for the original create error. The store remains and the id is
+  not free. In this process an explicit `mob/restore_retry`
+  (`MobMcpState::mob_restore_retry` in Rust) can restore the mob; destroy it
+  after restore if it is not wanted. **Quarantine does not survive a host
+  restart.** The configured restore policy then applies: under the default
+  policy the retained mob can start without an explicit retry.
+
+If the process ended before answering, do not assume cleanup ran: restart
+can restore the mob, and a new create can return `MobAlreadyExists`.
+For a Rust host that calls `MobBuilder` directly, `create` still leaves a
+written creation in storage after a later failure; retry with `resume`.
+`create_or_destroy` instead attempts cleanup and reports a cleanup failure
+in `MobCreateFailure::creation_kept`.
 
 A mob an operator stopped stays stopped while it is not loaded.
 `MobInventory::dormant_stopped` names the dormant mobs that are stopped

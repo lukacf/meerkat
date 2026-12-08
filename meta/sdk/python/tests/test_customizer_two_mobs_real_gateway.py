@@ -42,12 +42,12 @@ from meerkat_meta import AgentSpec, IdentityDone, Meta
 from meerkat_meta.identity_first_models import DurableAgentSpec
 
 from .test_identity_family_real_gateway import _HOST_MAY_CHANGE_AGENTS
-from .test_wire_cross_mob_real_gateways import _GATEWAY_BIN, _MODEL, _FakeModel, _config_toml
+from .test_wire_cross_mob_real_gateways import _GATEWAY_BIN, _MODEL, _NO_GATEWAY, _FakeModel, _config_toml
 
 pytestmark = [
     pytest.mark.skipif(
         not (_GATEWAY_BIN and os.path.isfile(_GATEWAY_BIN)),
-        reason="META_GATEWAY_BIN not set to a built rpc_gateway",
+        reason=_NO_GATEWAY,
     ),
     pytest.mark.asyncio,
     pytest.mark.timeout(240),

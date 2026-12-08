@@ -12,40 +12,19 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import subprocess
 
 import pytest
 
 from meerkat_meta.errors import RpcError
 from meerkat_meta.identity_first_models import DurableAgentSpec
 
+from .gateway_lookup import find_gateway_as_written, report
 from .test_wire_cross_mob_real_gateways import _LOCAL_MODEL_FIELDS
 
-
-def _resolve_gateway_bin() -> str:
-    override = os.environ.get("META_GATEWAY_BIN", "").strip()
-    if override:
-        return override
-    repo_root = Path(__file__).resolve().parents[3]
-    try:
-        result = subprocess.run(
-            [str(repo_root / "scripts" / "repo-cargo"), "--print-env", "CARGO_TARGET_DIR"],
-            cwd=repo_root,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-    except (OSError, subprocess.CalledProcessError):
-        return ""
-    for line in result.stdout.splitlines():
-        if line.startswith("CARGO_TARGET_DIR="):
-            target_dir = line.split("=", 1)[1].strip()
-            if target_dir:
-                return str(Path(target_dir) / "debug" / "rpc_gateway")
-    return ""
-
-
-_GATEWAY_BIN = _resolve_gateway_bin()
+# The path META_GATEWAY_BIN names, as written, or else the gateway this tree
+# built with either Cargo wrapper.
+_GATEWAY = report(find_gateway_as_written())
+_GATEWAY_BIN = _GATEWAY.path
 _BROAD_BUILTIN_TOOLS = {
     "apply_patch",
     "browse_skills",
@@ -55,10 +34,7 @@ _BROAD_BUILTIN_TOOLS = {
 
 _skip_no_binary = pytest.mark.skipif(
     not _GATEWAY_BIN or not os.path.isfile(_GATEWAY_BIN),
-    reason=(
-        f"Gateway binary not found at {_GATEWAY_BIN} - run: "
-        "./scripts/repo-cargo build -p meerkat-meta --bin rpc_gateway"
-    ),
+    reason=_GATEWAY.missing_reason(),
 )
 
 

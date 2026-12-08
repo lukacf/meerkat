@@ -115,5 +115,13 @@ mode. `npm --prefix examples run test:sdk` runs it against a local
 synthetic mob (`examples/tests/rpc_fixture.py`): it checks the order of the
 requests, that the stop names the run the long job opened, that the cancel
 finds two inputs waiting, and that a refused `mob/create` ends the program
-nonzero with no runtime left behind. It makes no provider calls and does not
-replace a run against a provider.
+nonzero without retrying or leaving the fixture subprocess running. This
+checks client cleanup, not the contents of a persistent mob store.
+
+On `main` after [#3212](https://github.com/lukacf/meerkat/pull/3212), if a
+hosted create fails and the host cannot undo it, the host returns
+`MobQuarantined` (`resume_refused`): the store is retained and the ID is
+not free. Do not retry the create in that case. See the
+[hosted mob recovery guide](../../docs/guides/mobs.mdx) before restoring or
+restarting the host. The synthetic test does not exercise that failure or
+call a provider.

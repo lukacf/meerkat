@@ -866,6 +866,27 @@ impl SurfaceScheduleMobHost for RpcScheduleMobHost {
             Err(_) => meerkat::surface::MobIdentityHolding::CannotSay,
         }
     }
+
+    /// Which member of a mob a name names is the current mob state's to
+    /// say. A live runtime that holds no mob state now (the state is being
+    /// composed, or the runtime is shutting down) cannot read any mob's
+    /// membership now, and that is no statement about the name: the answer
+    /// of a host that has no mobs, that no member is named, would let a
+    /// wake end that a member is still owed. A gone runtime cannot say.
+    async fn member_named(&self, mob_id: &str, name: &str) -> meerkat::surface::MobMemberNamed {
+        use meerkat::surface::MobMemberNamed;
+        let Some(runtime) = self.runtime.upgrade() else {
+            return MobMemberNamed::CannotSay;
+        };
+        match runtime.mob_state() {
+            Some(state) => {
+                MobMcpScheduleHost::new(state)
+                    .member_named(mob_id, name)
+                    .await
+            }
+            None => MobMemberNamed::NotNow,
+        }
+    }
 }
 
 /// The schedule error of a redelivery whose mob host is gone.

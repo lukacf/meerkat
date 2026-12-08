@@ -43,7 +43,9 @@ pub enum WorkWaitWakeTargetKind {
     /// A mob member, named by its [`WorkOwnerKey::mob_agent`] key.
     MobAgentOwner,
     /// Any other owner key: a principal, a label, a mob, or an agent key
-    /// that is not a mob member's.
+    /// that is not in a mob member's form (one that holds a name alone). A
+    /// host may still wake such an owner where it can say who the key
+    /// names; the kind is read from the key's form and says nothing of it.
     OtherOwner,
 }
 
@@ -85,8 +87,10 @@ impl WorkWaitWakeTargetKind {
 pub enum WorkWaitWakeDelivery {
     /// This host delivers the wake when it is owed.
     Delivered,
-    /// This host cannot reach the recipient: the wake is recorded as owed
-    /// and stays owed until a host that can reach the recipient delivers it.
+    /// This host cannot reach a recipient of this form: the wake is recorded
+    /// as owed, and a host that can reach the recipient may deliver it.
+    /// Where none does, a host ends it as undeliverable once the wait's
+    /// deadline plus [`crate::WORK_WAIT_OWNER_NOT_FOUND_AGE`] has passed.
     OwedOnly,
 }
 
@@ -114,8 +118,11 @@ pub struct WorkWaitTimerArmed {
     pub timer_schedule_id: String,
     /// Whether this host can deliver the waiter's wake.
     pub waiter_wake: WorkWaitWakeDelivery,
-    /// The kinds of recipient this host delivers wakes to. A wake for any
-    /// other kind stays owed.
+    /// The kinds of recipient this host delivers wakes to by the form of
+    /// their key. A wake for a recipient of any other kind is delivered only
+    /// where the host can say who its key names, and otherwise ends as
+    /// undeliverable at the wait's deadline plus
+    /// [`crate::WORK_WAIT_OWNER_NOT_FOUND_AGE`].
     pub delivered_recipient_kinds: Vec<WorkWaitWakeTargetKind>,
 }
 
@@ -713,12 +720,15 @@ impl WorkWaitHost {
             .map_or(WorkWaitWakeDeliveryOutcome::NotOwed, |(_, outcome)| outcome))
     }
 
-    /// Report, at `observed_at`, that this host holds the recipient of the
-    /// wake a wait owes to `recipient` and will never deliver the wake to
-    /// it: a typed fact this host holds about its own record. Another host
-    /// that serves the same store may still deliver the wake, so it stays
-    /// owed until the wait's deadline plus
-    /// [`crate::WORK_WAIT_OWNER_NOT_FOUND_AGE`] has passed at `observed_at`
+    /// Report, at `observed_at`, that this host will never deliver the wake
+    /// a wait owes to `recipient`. Either it holds the recipient and states
+    /// so by a typed fact about its own record; or the recipient is one it
+    /// delivers no wake to at all: an owner key of a kind it wakes nobody
+    /// for, or a holder's name under which the mob of the wait's realm
+    /// holds no one member. Another host that serves the same store may
+    /// still deliver the wake, so it stays owed until the wait's deadline
+    /// plus [`crate::WORK_WAIT_OWNER_NOT_FOUND_AGE`] has passed at
+    /// `observed_at`
     /// ([`WorkWaitWakeDeliveryOutcome::NeverDeliveredHereTooEarly`]); from
     /// then on the report ends it as undeliverable
     /// ([`WorkWaitWakeDeliveryOutcome::EndedUndeliverable`]). A recipient

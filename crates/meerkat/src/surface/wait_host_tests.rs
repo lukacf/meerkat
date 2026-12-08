@@ -338,14 +338,19 @@ struct RecordingMobHost {
     /// is answered deferred, as a lane that keeps such a delivery for later
     /// answers it; otherwise it is answered as not this host's identity.
     unheld_lane_defers: AtomicBool,
+    /// While set, this host cannot read the membership of a mob it holds:
+    /// asked which member a name names, it answers that it cannot say now.
+    membership_unread: AtomicBool,
     /// What this host was asked about members' identities, in order:
-    /// whether it holds the mob ([`ASKED_HOLDING`]) and to deliver
-    /// ([`ASKED_DELIVERY`]).
+    /// whether it holds the mob ([`ASKED_HOLDING`]), which member a name
+    /// names ([`ASKED_NAMING`]) and to deliver ([`ASKED_DELIVERY`]).
     asked: Mutex<Vec<&'static str>>,
 }
 
 /// A mob host was asked whether it holds a member's mob.
 const ASKED_HOLDING: &str = "holding";
+/// A mob host was asked which member of a mob a name names.
+const ASKED_NAMING: &str = "naming";
 /// A mob host was asked to deliver to a member's identity.
 const ASKED_DELIVERY: &str = "delivery";
 
@@ -546,6 +551,35 @@ impl SurfaceScheduleMobHost for RecordingMobHost {
             MobIdentityHolding::HeldHere
         } else {
             MobIdentityHolding::NotHeldHere
+        }
+    }
+
+    /// Which member of a mob this host holds a name names: the member
+    /// enrolled under exactly that name. The stand-in reads a name in one
+    /// way; how a real mob reads one is the mob host's own crate's to test.
+    /// A mob it does not hold is not its to speak of, and while its
+    /// membership cannot be read it says so.
+    async fn member_named(&self, mob_id: &str, name: &str) -> MobMemberNamed {
+        self.asked.lock().expect("asked").push(ASKED_NAMING);
+        if !self
+            .mobs
+            .lock()
+            .expect("mobs")
+            .iter()
+            .any(|mob| mob == mob_id)
+        {
+            return MobMemberNamed::CannotSay;
+        }
+        if self.membership_unread.load(Ordering::SeqCst) {
+            return MobMemberNamed::NotNow;
+        }
+        let key = (mob_id.to_string(), name.to_string());
+        if self.members.lock().expect("members").contains_key(&key) {
+            MobMemberNamed::Member {
+                member_id: name.to_string(),
+            }
+        } else {
+            MobMemberNamed::NoMember
         }
     }
 }
@@ -1344,7 +1378,9 @@ async fn a_wait_whose_timer_was_paused_is_timed_out_by_the_next_start_up_pass() 
 /// A waiter this host cannot deliver to (an owner key that is neither a
 /// session's nor a mob member's): the receipt says so when the wait is
 /// opened, the wake stays owed after a pass, the pass reports it typed, and
-/// nothing is recorded as delivered.
+/// nothing is recorded as delivered. The wake stays owed until the wait's
+/// deadline plus the fixed age has passed, and ends then as undeliverable
+/// (the rows of a holder no host wakes read that end).
 #[tokio::test]
 async fn a_wake_for_a_recipient_this_host_does_not_deliver_stays_owed_and_is_reported() {
     let fx = fixture();
@@ -2617,10 +2653,11 @@ fn the_redrive_pause_doubles_and_stops_at_fifteen_minutes() {
 
 /// The session form of the same end: a session the session host has no
 /// record of, with no fact that it ended, ends its wake once the wait's
-/// deadline plus the age has passed. An owner a host holds never ends so,
-/// however old the wait: a session that cannot be woken right now, a member
-/// of a mob this host holds that is stopped, and an owner this host delivers
-/// no wake to all stay owed.
+/// deadline plus the age has passed. An owner this host delivers no wake to
+/// (a label) ends at the same age, as undeliverable: nothing says that no
+/// host finds it. An owner a host holds never ends so, however old the
+/// wait: a session that cannot be woken right now and a member of a mob
+/// this host holds that is stopped stay owed.
 #[tokio::test]
 async fn a_session_no_host_finds_ends_after_the_age_and_an_owner_a_host_holds_never_does() {
     let fx = fixture();
@@ -2707,12 +2744,14 @@ async fn a_session_no_host_finds_ends_after_the_age_and_an_owner_a_host_holds_ne
     assert_eq!(
         pass.ended_owner_not_found,
         vec![key(unfound_wait)],
-        "only the wake of the session no host finds ends: {pass:?}"
+        "only the wake of the session no host finds ends as owner not found: {pass:?}"
     );
-    assert!(
-        pass.ended_undeliverable.is_empty() && pass.delivered.is_empty(),
-        "{pass:?}"
+    assert_eq!(
+        pass.ended_undeliverable,
+        vec![key(label_wait)],
+        "the wake of the owner this host delivers no wake to ends as undeliverable: {pass:?}"
     );
+    assert!(pass.delivered.is_empty(), "{pass:?}");
     let mut owed: Vec<(String, WorkWaitWakeOwedReason)> = pass
         .still_owed
         .iter()
@@ -2721,10 +2760,6 @@ async fn a_session_no_host_finds_ends_after_the_age_and_an_owner_a_host_holds_ne
     owed.sort_by(|left, right| left.0.cmp(&right.0));
     let mut expected = vec![
         (key(busy_wait), WorkWaitWakeOwedReason::NotWakeableNow),
-        (
-            key(label_wait),
-            WorkWaitWakeOwedReason::NotDeliveredByThisHost,
-        ),
         (key(member_wait), WorkWaitWakeOwedReason::NotWakeableNow),
     ];
     expected.sort_by(|left, right| left.0.cmp(&right.0));
@@ -2735,13 +2770,19 @@ async fn a_session_no_host_finds_ends_after_the_age_and_an_owner_a_host_holds_ne
             .wake_state(WorkWaitWakeRecipientKind::Waiter),
         WorkWaitWakeState::OwnerNotFound
     );
-    for wait_id in [busy_wait, label_wait, member_wait] {
+    assert_eq!(
+        fx.stored(label_wait)
+            .await
+            .wake_state(WorkWaitWakeRecipientKind::Waiter),
+        WorkWaitWakeState::Undeliverable
+    );
+    for wait_id in [busy_wait, member_wait] {
         assert_eq!(
             fx.stored(wait_id)
                 .await
                 .wake_state(WorkWaitWakeRecipientKind::Waiter),
             WorkWaitWakeState::Owed,
-            "an owner a host holds, or one this host delivers no wake to, is never aged out"
+            "an owner a host holds is never aged out"
         );
     }
     assert!(

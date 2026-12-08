@@ -690,6 +690,44 @@ A waiter that also holds the item at the deadline is owed both. The owner is
 the owner of the item the wait is on: the timeout of a wait on a checklist
 wakes no owner of an entry.
 
+A wake that is owed is delivered where a host wakes its recipient, and has
+an end where no host does.
+
+### Who a host wakes
+
+A wake's recipient is the wait's waiter, or the owner that held the item
+when the deadline passed. A host wakes three kinds of recipient:
+
+- **A session**: a session target, or an owner key of kind `session`.
+- **A mob member named by its member owner key**: kind `agent`, id
+  `mob/<mob_id>/agent/<agent_identity>`, where `<agent_identity>` is the
+  member's id as its mob's roster holds it. The waiter of a member's own
+  wait is recorded in this form.
+- **A mob member named by an agent key that holds a name alone**
+  (`{"kind": "agent", "id": "<name>"}`): what a member writes as `owner`
+  when it claims an item as itself. Such a key names no mob. The members of
+  a mob write to the WorkGraph realm of their mob (`mob.<mob_id>`) and to no
+  other, so the realm the wait is in names the mob. The host asks that mob's
+  host which member the name names, inside the fired occurrence that
+  delivers the wake. A name names the member whose id it is, and the member
+  whose id is the name written as a member id: a member named `team:alice`
+  is seated as `mk--team_calice`, and either spelling names it. Where
+  exactly one member is named, it is woken as a member named by its member
+  owner key is. A member of another mob that has the same name is never
+  woken.
+
+The key decides who is woken, and who wrote it does not: a claim one member
+makes under the name of another makes that other member the holder, and it
+is the member the claim names that is woken, not the member that made the
+call.
+
+Every other recipient is one the host delivers no wake to: an owner key of
+kind `principal`, `label` or `mob`; an agent key that holds a name alone in
+a realm that is no mob's; and a name that names no member of the mob of the
+wait's realm, or two. Nobody is woken for it, and its wake ends as
+undeliverable at the wait's deadline plus seven days, as
+[How a wake ends](#how-a-wake-ends) says.
+
 ### What a woken turn receives
 
 A wake is a prompt: `Your wait on work item <id> ended: the item closed.`,
@@ -739,7 +777,7 @@ A wake that is owed ends in one of three ways, each recorded in the wait's
 | End | When |
 |-----|------|
 | Delivered | A host admitted the wake to its recipient and recorded it |
-| Undeliverable | One of two ways. A host positively states that the recipient is gone: an archived session, a retired member, a mob the host's own record says was destroyed. Ends once, at once; nobody is woken. Or the session host that holds a session states that it will never deliver a wake to it: the wake then waits, owed, for another host that serves the store, and ends at the stating host's first pass at or after the wait's deadline plus seven days |
+| Undeliverable | One of three ways. A host positively states that the recipient is gone: an archived session, a retired member, a mob the host's own record says was destroyed. Ends once, at once; nobody is woken. Or the session host that holds a session states that it will never deliver a wake to it. Or the recipient is one the host delivers no wake to ([Who a host wakes](#who-a-host-wakes)). In the second and third way the wake waits, owed, for another host that serves the store, and ends at the stating host's first pass at or after the wait's deadline plus seven days |
 | Owner not found | No host could find the owner at all (a session the session host has no record of; a member of a mob no mob host of the surface holds). Ends at the first pass, at or after the wait's deadline plus seven days, in which a host still does not find the owner. Nothing says the owner ended, so this is not undeliverable |
 
 Otherwise the wake stays owed and the host delivers it again, under the same
@@ -747,9 +785,10 @@ key, after a pause that starts at one second and doubles up to fifteen
 minutes. A stopped mob, a member that is retiring or broken, and a member
 between the retirement and the spawn of a respawn are owners a host holds:
 their wakes stay owed, however old, and are delivered when the owner can
-take them. A wake for a recipient of a kind the host delivers no wake to (an
-owner key that is neither a session's nor a mob member's) stays owed too;
-the receipt of `workgraph_wait` says so with `waiter_wake: "owed_only"`.
+take them. A wake for a recipient the host delivers no wake to does not stay
+owed for ever: it takes the third way into the undeliverable end. For a
+waiter of a kind the host delivers no wake to, the receipt of
+`workgraph_wait` says so with `waiter_wake: "owed_only"`.
 
 The second way into the undeliverable end is a statement about one host. A
 session host can state, before any delivery is asked, that a session is
@@ -795,6 +834,43 @@ differs: the host asks the delivery again by itself, after a pause that
 doubles from one second up to fifteen minutes, until the delivery admits the
 wake or the wake ends, so a host that can deliver after all (the session's
 other owner let go of it) delivers the wake before it ends.
+
+The third way is the host's statement that it delivers no wake to the
+recipient, and it is treated as the second is: the wake stays owed, the wait
+is told with the time a pass observes, the wait's carrier is armed for the
+wait's deadline plus seven days, and the first pass at or after that time
+that states it again ends the wake as undeliverable. Who states it differs:
+
+- **The owner key and the wait's realm say it**: an owner of kind
+  `principal`, `label` or `mob`, and an agent key that holds a name alone in
+  a realm that is no mob's. Every pass states it, and no mob host is asked.
+- **The mob host says it**: an agent key that holds a name alone, in the
+  realm of a mob, names a possible member. Outside a fired occurrence such a
+  wake waits for the wait's carrier, as a member's wake does, and the wait
+  is told nothing. Inside a fired occurrence the mob host of the wait's
+  realm is asked which member the name names. One member: it is woken. No
+  member, or two: the wait is told, and from then on a pass outside an
+  occurrence only keeps the carrier armed for the time the wake may end at;
+  the carrier's occurrence asks the mob host again and ends the wake. Until
+  then the name is asked for again only by an occurrence of the wait's own
+  timer or carrier (a host that starts arms the carrier once), not by the
+  occurrences of other waits: answering can load a mob that is stored and
+  not loaded, and a mob is not loaded again and again for a name it does not
+  hold. A member seated under the name before the wake ends is woken by the
+  next of those occurrences.
+
+A mob host that holds the mob and cannot read its membership now (the mob
+is stopped, or could not be read) is asked again after the host's pause, as
+a member that cannot be woken now is: such a wake stays owed, however old,
+and is delivered when the mob runs again. A mob that is stored and not
+loaded is loaded for the question, as a delivery to one of its members
+loads it. One that states no fact about the name (a host
+that wraps another and does not pass the question on) is asked whether it
+holds the mob, as for a member's delivery: where it states that it does not,
+the wake ages and ends as owner not found; where it cannot say, the wake
+stays owed and does not age. A host with no mob host at all answers that the
+name names no member. A host whose schedule mandate gate refuses the wake
+tells the wait nothing, and there the wake stays owed for the refusal.
 
 Every host answers a wake's delivery by one rule. A cause that no later pass
 of that host mends is answered as above: the wait is told and the wake ends
@@ -925,7 +1001,8 @@ it when every wake of the wait has ended. The host also arms the carrier, in
 place, for a wake that waits out the seven days of an owner no host finds:
 it is due when that wake may end, and its occurrence asks for the owner once
 more and ends the wake then. It arms the carrier the same way for a
-session's wake whose host states it will never deliver it. No carrier is
+session's wake whose host states it will never deliver it, and for a wake to
+a recipient the host delivers no wake to. No carrier is
 armed for a wake the host's schedule mandate gate refuses. A carrier is the
 host's object, not the caller's, as the timer is: a caller's schedule tools
 show neither.
@@ -997,6 +1074,24 @@ schedule on it or retarget one to it`.
   does not pass the question on), such a wake does not age: it stays owed
   until a host that can answer serves the store. A mob that is stored and
   not loaded is held.
+- **A holder named by a name alone is looked for in one mob.** An agent key
+  that holds a name and no mob is resolved in the mob whose realm the wait
+  is in, and in no other. A member's own claim is there, because a member's
+  tools write to the realm of its mob. An item of any other realm that is
+  held under such a key wakes nobody, also where a mob of the host has a
+  member of that name; its wake ends as undeliverable at the wait's
+  deadline plus seven days.
+- **The name decides who is woken and nothing else.** What a wake tells its
+  recipient is judged by the audiences the host gives the recipient's key,
+  as for every wake, and a key that holds a name alone is judged as that
+  key: the member the name names lends it nothing. Where the host gives such
+  a key no audience, the wake for an item that has one says that a wait on
+  the item ended, without the cause.
+- **A mob host that does not say which member a name names.** A host that
+  wraps a mob host and does not pass that question on states no fact about
+  the name. Such a wake does not age: it stays owed until a host that
+  answers serves the store, as a member's wake does where the host cannot
+  say whether it holds the mob. The stock hosts answer.
 - **A host's statement that it will never deliver a wake is about that host
   alone.** A help session that is live in another process on the same store
   is stated as never delivered by a host where it is not live, and the wake
@@ -1086,8 +1181,11 @@ Each door answers the same rows (`WorkWaitStatusRow`), one per wait:
 
 A wake word is `not_owed` (the wait owes no such wake), `owed` (the wait ended
 and no host has delivered the wake yet), `delivered`, `undeliverable` (the
-recipient is durably gone, so the wake ended) or `owner_not_found` (no host
-found the owner for the whole age a wake is kept). A row holds nothing else:
+wake ended with nobody woken: its recipient is durably gone, or no host
+delivers a wake to it and the wait's deadline plus seven days has passed) or
+`owner_not_found` (no host found the owner for the whole age a wake is
+kept). `owed` is not a promise of a delivery: the wake of a recipient no
+host wakes reads `owed` until its end. A row holds nothing else:
 no waiter, no owner, no realm and no text of the item.
 
 `until`, `on`, `state`, `ended_by` and the two wake words are status words

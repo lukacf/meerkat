@@ -166,9 +166,9 @@ async fn a_wait_that_timed_out_on(
     (waiter, wait_id, fired)
 }
 
-/// The reported case. A member claims an item under its plain name, in the
-/// realm of its mob, and another session waits on the item. When the wait's
-/// deadline passes, the holder is woken once, in its member's current
+/// A member that claims as itself. It claims an item under its plain name,
+/// in the realm of its mob, and another session waits on the item. When the
+/// wait's deadline passes, the holder is woken once, in its member's current
 /// session, with the words and the facts of a holder's wake, and the waiter
 /// is woken as before. A further pass delivers nothing.
 #[tokio::test]
@@ -740,4 +740,505 @@ async fn a_holder_that_is_a_session_is_woken_once_at_the_deadline_in_a_mobs_real
         WorkWaitWakeState::Delivered
     );
     assert!(fx.mobs.asked().is_empty(), "no mob host is asked");
+}
+
+/// A mob host that holds the mob and cannot read its membership now is asked
+/// again, as a member that cannot be woken now is: the wait's carrier is
+/// armed again after the host's pause, and its occurrence asks once more.
+/// When the mob host can read its membership the holder is woken once, and
+/// one carrier carried every ask.
+#[tokio::test]
+async fn a_mob_host_that_cannot_read_its_membership_now_is_asked_again_until_it_names_the_holder() {
+    let realm = realm_of("crew");
+    let fx = fixture_in(&realm);
+    let adapter = fx.adapter();
+    let scout = SessionId::new();
+    fx.mobs.enroll("crew", "scout", &scout);
+    fx.mobs.membership_unread.store(true, Ordering::SeqCst);
+    let host = fx.start(&adapter);
+    let waiter = SessionId::new();
+    let item = fx
+        .item_claimed_by("report its holder runs late on", agent_named("scout"))
+        .await;
+    let receipt = open_wait(&fx.tools_of_session(&waiter), &item, soon(400)).await;
+    let wait_id = wait_id_of(&receipt);
+
+    until("the mob host is asked again, by the host itself", || {
+        fx.mobs.asked_for(ASKED_NAMING) >= 3
+    })
+    .await;
+    assert_eq!(
+        holders_wake(&fx, &realm, &wait_id).await,
+        WorkWaitWakeState::Owed,
+        "the wake stays owed while the membership cannot be read"
+    );
+    assert!(fx.mobs.delivered().is_empty(), "nobody is woken meanwhile");
+    assert_eq!(
+        fx.mobs.asked_for(ASKED_DELIVERY),
+        0,
+        "no delivery is asked for a name no member is named for yet"
+    );
+
+    fx.mobs.membership_unread.store(false, Ordering::SeqCst);
+    until("the holder is woken", || !fx.mobs.delivered().is_empty()).await;
+    for _ in 0..1500 {
+        if holders_wake(&fx, &realm, &wait_id).await == WorkWaitWakeState::Delivered {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        holders_wake(&fx, &realm, &wait_id).await,
+        WorkWaitWakeState::Delivered
+    );
+    fx.until_no_carrier_is_live().await;
+    let delivered = fx.mobs.delivered();
+    assert_eq!(
+        delivered.len(),
+        1,
+        "the holder is woken once: {delivered:?}"
+    );
+    assert_eq!(delivered[0].session_id, scout);
+    assert_eq!(delivered[0].key, holders_key(&wait_id));
+    assert_eq!(
+        fx.carriers_ever().await.len(),
+        1,
+        "one carrier carried every ask"
+    );
+    host.shutdown().await;
+}
+
+/// A member seated under the holder's name after the mob host answered that
+/// the name names no member is woken by the next occurrence that asks: the
+/// wait was told, and nothing ended before the age.
+#[tokio::test]
+async fn a_member_seated_under_the_name_later_is_woken_by_the_next_occurrence_that_asks() {
+    let realm = realm_of("crew");
+    let fx = fixture_in(&realm);
+    let clock = SetClock::at(Utc::now());
+    let adapter = fx.adapter_observing_at(&clock);
+    let host = fx.start(&adapter);
+    fx.mobs.enroll("crew", "scout", &SessionId::new());
+    let waiter = SessionId::new();
+    let item = fx
+        .item_claimed_by("report its holder runs late on", agent_named("ranger"))
+        .await;
+    let far = Utc::now() + chrono::Duration::hours(1);
+    let wait_id = wait_id_of(&open_wait(&fx.tools_of_session(&waiter), &item, far).await);
+    host.shutdown().await;
+    let key = holders_key(&wait_id);
+
+    let early = may_end_at(&stored_in(&fx, &realm, &wait_id).await) - chrono::Duration::hours(1);
+    clock.set(early);
+    let armed = adapter
+        .observe_and_deliver_workgraph_wakes(early)
+        .await
+        .expect("the adapter serves waits");
+    assert_eq!(armed.carriers_armed.len(), 1, "{armed:?}");
+    let carried = an_occurrence_of_the_one_carrier(&fx).await;
+
+    let pass = adapter
+        .deliver_owed_workgraph_wakes_within(&carried)
+        .await
+        .expect("the adapter serves waits");
+    assert_eq!(
+        owed_under(&pass, &key).reason,
+        WorkWaitWakeOwedReason::NotDeliveredByThisHost,
+        "no member is named: {pass:?}"
+    );
+    assert!(pass.ended_undeliverable.is_empty(), "{pass:?}");
+    assert!(
+        !pass.owes_a_redrive(),
+        "a name that names no member is not asked for again after a pause: {pass:?}"
+    );
+    assert!(fx.mobs.delivered().is_empty(), "nobody is woken");
+
+    let ranger = SessionId::new();
+    fx.mobs.enroll("crew", "ranger", &ranger);
+    let pass = adapter
+        .deliver_owed_workgraph_wakes_within(&carried)
+        .await
+        .expect("the adapter serves waits");
+    assert_eq!(pass.delivered, vec![key.clone()], "{pass:?}");
+    let delivered = fx.mobs.delivered();
+    assert_eq!(delivered.len(), 1, "{delivered:?}");
+    assert_eq!(delivered[0].session_id, ranger);
+    assert_eq!(
+        holders_wake(&fx, &realm, &wait_id).await,
+        WorkWaitWakeState::Delivered
+    );
+}
+
+/// A wait in the realm of a mob no host holds: the mob host states no fact
+/// about the name and, asked, that it does not hold the mob. The wake ages
+/// as a member's wake of such a mob does and ends as owner not found, never
+/// as undeliverable; no delivery is asked.
+#[tokio::test]
+async fn a_plain_named_holder_in_the_realm_of_a_mob_no_host_holds_ends_as_owner_not_found_at_the_age()
+ {
+    let realm = realm_of("elsewhere");
+    let fx = fixture_in(&realm);
+    let clock = SetClock::at(Utc::now());
+    let adapter = fx.adapter_observing_at(&clock);
+    let host = fx.start(&adapter);
+    fx.mobs.enroll("crew", "scout", &SessionId::new());
+    let waiter = SessionId::new();
+    let item = fx
+        .item_claimed_by("report its holder runs late on", agent_named("scout"))
+        .await;
+    let far = Utc::now() + chrono::Duration::hours(1);
+    let wait_id = wait_id_of(&open_wait(&fx.tools_of_session(&waiter), &item, far).await);
+    host.shutdown().await;
+    let key = holders_key(&wait_id);
+    let ends_at = may_end_at(&stored_in(&fx, &realm, &wait_id).await);
+
+    let early = ends_at - chrono::Duration::hours(1);
+    clock.set(early);
+    let armed = adapter
+        .observe_and_deliver_workgraph_wakes(early)
+        .await
+        .expect("the adapter serves waits");
+    assert_eq!(armed.carriers_armed.len(), 1, "{armed:?}");
+    let carried = an_occurrence_of_the_one_carrier(&fx).await;
+    let pass = adapter
+        .deliver_owed_workgraph_wakes_within(&carried)
+        .await
+        .expect("the adapter serves waits");
+    assert_eq!(
+        owed_under(&pass, &key).reason,
+        WorkWaitWakeOwedReason::RecipientMobUnknown,
+        "{pass:?}"
+    );
+    assert!(
+        pass.ended_owner_not_found.is_empty() && pass.ended_undeliverable.is_empty(),
+        "too early: {pass:?}"
+    );
+
+    clock.set(ends_at);
+    let pass = adapter
+        .deliver_owed_workgraph_wakes_within(&carried)
+        .await
+        .expect("the adapter serves waits");
+    assert_eq!(pass.ended_owner_not_found, vec![key], "{pass:?}");
+    assert!(pass.ended_undeliverable.is_empty(), "{pass:?}");
+    assert_eq!(
+        holders_wake(&fx, &realm, &wait_id).await,
+        WorkWaitWakeState::OwnerNotFound
+    );
+    assert_eq!(
+        (
+            fx.mobs.asked_for(ASKED_NAMING),
+            fx.mobs.asked_for(ASKED_HOLDING),
+            fx.mobs.asked_for(ASKED_DELIVERY),
+        ),
+        (2, 2, 0),
+        "each occurrence asks which member is named, then whether the mob is held, and \
+         never a delivery: {:?}",
+        fx.mobs.asked()
+    );
+    assert!(fx.mobs.delivered().is_empty(), "nobody was woken");
+}
+
+/// A mob host that wraps another and passes on neither the question which
+/// member a name names nor whether it holds a mob states no fact. The wake
+/// of a holder named by its name stays owed with a reason that never ages
+/// out: ten ages past the wait's deadline, inside a fired occurrence,
+/// nothing ends it, no carrier is armed for an age and no redrive is owed.
+/// The host under the wrapper is asked nothing, and nobody is woken.
+#[tokio::test]
+async fn a_mob_host_that_does_not_say_which_member_is_named_keeps_the_wake_owed_however_old() {
+    let realm = realm_of("crew");
+    let fx = fixture_in(&realm);
+    let clock = SetClock::at(Utc::now());
+    let session_host: Arc<dyn SurfaceScheduleSessionHost> = fx.sessions.clone();
+    let mob_host: Arc<dyn SurfaceScheduleMobHost> = Arc::new(ForwardingMobHost {
+        inner: fx.mobs.clone(),
+    });
+    let adapter = Arc::new(
+        SharedScheduleTargetAdapter::new(fx.schedules.clone(), session_host, mob_host)
+            .with_workgraph_waits_observed_by(Arc::clone(&fx.wg_store), clock.source()),
+    );
+    let host = fx.start(&adapter);
+    fx.mobs.enroll("crew", "scout", &SessionId::new());
+    let waiter = SessionId::new();
+    let item = fx
+        .item_claimed_by("report its holder runs late on", agent_named("scout"))
+        .await;
+    let far = Utc::now() + chrono::Duration::hours(1);
+    let wait_id = wait_id_of(&open_wait(&fx.tools_of_session(&waiter), &item, far).await);
+    host.shutdown().await;
+    let key = holders_key(&wait_id);
+    let deadline = stored_in(&fx, &realm, &wait_id).await.deadline_at;
+
+    let late = deadline + owner_not_found_age() * 10;
+    clock.set(late);
+    let armed = adapter
+        .observe_and_deliver_workgraph_wakes(late)
+        .await
+        .expect("the adapter serves waits");
+    assert_eq!(armed.carriers_armed.len(), 1, "{armed:?}");
+    let carried = an_occurrence_of_the_one_carrier(&fx).await;
+    for pass_name in ["the first occurrence", "a later occurrence"] {
+        let pass = adapter
+            .deliver_owed_workgraph_wakes_within(&carried)
+            .await
+            .expect("the adapter serves waits");
+        assert!(
+            pass.ended_owner_not_found.is_empty()
+                && pass.ended_undeliverable.is_empty()
+                && pass.delivered.is_empty(),
+            "{pass_name} ends nothing: {pass:?}"
+        );
+        assert_eq!(
+            owed_under(&pass, &key).reason,
+            WorkWaitWakeOwedReason::RecipientMobUnanswered,
+            "{pass_name}: {pass:?}"
+        );
+        assert!(!pass.owes_a_redrive(), "{pass_name}: {pass:?}");
+    }
+    let outside = adapter
+        .deliver_owed_workgraph_wakes()
+        .await
+        .expect("the adapter serves waits");
+    assert!(
+        outside.ended_undeliverable.is_empty()
+            && outside.ended_owner_not_found.is_empty()
+            && outside.carriers_armed.is_empty(),
+        "a pass outside an occurrence ends nothing and arms nothing for an age: {outside:?}"
+    );
+    assert_eq!(
+        owed_under(&outside, &key).reason,
+        WorkWaitWakeOwedReason::RecipientMobUnanswered
+    );
+    assert_eq!(
+        holders_wake(&fx, &realm, &wait_id).await,
+        WorkWaitWakeState::Owed
+    );
+    assert!(
+        fx.mobs.asked().is_empty(),
+        "the wrapper passes no question on: {:?}",
+        fx.mobs.asked()
+    );
+    assert!(fx.mobs.delivered().is_empty(), "nobody was woken");
+}
+
+/// What a mob host answers about a holder's name reaches no log line beside
+/// the mob's name or the holder's. The pass inside a fired occurrence that
+/// leaves the wake owed, for a name that names no member and for a mob host
+/// that states no fact about the name, reports the wake under its own key
+/// with its reason. The holder's name is in no line of the pass's log, and
+/// the mob's name is in no line that names the wake.
+#[tokio::test]
+async fn the_log_of_a_plain_named_holders_wake_left_owed_names_neither_the_mob_nor_the_name() {
+    const MOB: &str = "mob-zebra-417";
+    const NAME: &str = "member-quokka-938";
+    for (host_says, held, reason) in [
+        (
+            "the name names no member",
+            true,
+            WorkWaitWakeOwedReason::NotDeliveredByThisHost,
+        ),
+        (
+            "it does not hold the mob",
+            false,
+            WorkWaitWakeOwedReason::RecipientMobUnknown,
+        ),
+    ] {
+        let realm = realm_of(MOB);
+        let fx = fixture_in(&realm);
+        let clock = SetClock::at(Utc::now());
+        let adapter = fx.adapter_observing_at(&clock);
+        let host = fx.start(&adapter);
+        if held {
+            fx.mobs.enroll(MOB, "another-member", &SessionId::new());
+        }
+        let waiter = SessionId::new();
+        let item = fx
+            .item_claimed_by("report its holder runs late on", agent_named(NAME))
+            .await;
+        let far = Utc::now() + chrono::Duration::hours(1);
+        let wait_id = wait_id_of(&open_wait(&fx.tools_of_session(&waiter), &item, far).await);
+        host.shutdown().await;
+        let key = holders_key(&wait_id);
+        let early =
+            may_end_at(&stored_in(&fx, &realm, &wait_id).await) - chrono::Duration::hours(1);
+        clock.set(early);
+        adapter
+            .observe_and_deliver_workgraph_wakes(early)
+            .await
+            .expect("the adapter serves waits");
+        let carried = an_occurrence_of_the_one_carrier(&fx).await;
+
+        let (pass, log) =
+            super::mob_holding_rows::log_of(adapter.deliver_owed_workgraph_wakes_within(&carried))
+                .await;
+        let pass = pass.expect("the adapter serves waits");
+        assert_eq!(
+            owed_under(&pass, &key).reason,
+            reason,
+            "{host_says}: {pass:?}"
+        );
+        assert!(
+            pass.reported.contains(&key),
+            "{host_says}: the wake is reported: {pass:?}"
+        );
+        let about_the_wake: Vec<&str> = log.lines().filter(|line| line.contains(&key)).collect();
+        assert!(
+            !about_the_wake.is_empty(),
+            "{host_says}: the log names the wake: {log}"
+        );
+        assert!(
+            !log.contains(NAME),
+            "{host_says}: no line of the log holds the holder's name: {log}"
+        );
+        assert!(
+            about_the_wake.iter().all(|line| !line.contains(MOB)),
+            "{host_says}: no line about the wake names the mob: {about_the_wake:?}"
+        );
+    }
+}
+
+/// The mob host is asked again for a name it answered names no member only
+/// by an occurrence of the wait's own schedules. Two waits are owed in one
+/// store: one on an item held under a name no member has, and one whose
+/// timer fires later. The first wait's carrier asks the mob host once. A
+/// fired occurrence of the other wait's timer leaves the first wait's wake as
+/// it was found and asks nothing: a mob that is stored and not loaded is not
+/// loaded again for a name it does not hold. The first wait's own carrier
+/// asks again.
+#[tokio::test]
+async fn an_occurrence_of_another_waits_schedule_does_not_ask_again_for_a_name_that_names_no_member()
+ {
+    let realm = realm_of("crew");
+    let fx = fixture_in(&realm);
+    let clock = SetClock::at(Utc::now());
+    let adapter = fx.adapter_observing_at(&clock);
+    let host = fx.start(&adapter);
+    fx.mobs.enroll("crew", "scout", &SessionId::new());
+    let waiter = SessionId::new();
+    let item = fx
+        .item_claimed_by("report its holder runs late on", agent_named("ranger"))
+        .await;
+    let far = Utc::now() + chrono::Duration::hours(1);
+    let wait_id = wait_id_of(&open_wait(&fx.tools_of_session(&waiter), &item, far).await);
+    // Another wait of the same store, which stays waiting: its timer is the
+    // other schedule.
+    let other_item = fx.open_item("report somebody else waits for").await;
+    let later = Utc::now() + chrono::Duration::days(30);
+    let other = open_wait(&fx.tools_of_session(&SessionId::new()), &other_item, later).await;
+    host.shutdown().await;
+    let key = holders_key(&wait_id);
+
+    let early = may_end_at(&stored_in(&fx, &realm, &wait_id).await) - chrono::Duration::hours(1);
+    clock.set(early);
+    let armed = adapter
+        .observe_and_deliver_workgraph_wakes(early)
+        .await
+        .expect("the adapter serves waits");
+    assert_eq!(armed.carriers_armed.len(), 1, "{armed:?}");
+    let own = an_occurrence_of_the_one_carrier(&fx).await;
+    let others = Occurrence::planned_from_schedule(
+        &fx.schedules
+            .get(&meerkat_schedule::ScheduleId::parse(&timer_of(&other)).expect("timer id"))
+            .await
+            .expect("the other wait's timer is stored"),
+        meerkat_schedule::OccurrenceOrdinal(0),
+        Utc::now(),
+    )
+    .expect("an occurrence of the other wait's timer");
+
+    let mut asked = Vec::new();
+    for (occurrence, whose) in [
+        (&own, "the wait's own carrier"),
+        (&others, "another wait's timer"),
+        (&others, "another wait's timer, again"),
+        (&own, "the wait's own carrier, again"),
+    ] {
+        let pass = adapter
+            .deliver_owed_workgraph_wakes_within(occurrence)
+            .await
+            .expect("the adapter serves waits");
+        assert_eq!(
+            owed_under(&pass, &key).reason,
+            WorkWaitWakeOwedReason::NotDeliveredByThisHost,
+            "{whose}: {pass:?}"
+        );
+        assert!(
+            pass.ended_undeliverable.is_empty() && !pass.owes_a_redrive(),
+            "{whose}: nothing ends before the age and nothing is redriven: {pass:?}"
+        );
+        asked.push(fx.mobs.asked_for(ASKED_NAMING));
+    }
+    assert_eq!(
+        asked,
+        [1, 1, 1, 2],
+        "how often the mob host was asked which member the name names, after each occurrence"
+    );
+    assert!(fx.mobs.delivered().is_empty(), "nobody was woken");
+    assert_eq!(
+        holders_wake(&fx, &realm, &wait_id).await,
+        WorkWaitWakeState::Owed
+    );
+}
+
+/// The same for a waiter. A raw call names the waiter by an agent key that
+/// holds a name alone, in the realm of a mob. The receipt speaks of the
+/// key's form, which this host delivers no wake to. When the item closes,
+/// the member of that mob the name names is woken once, through the wait's
+/// carrier, with the words of a waiter's wake.
+#[tokio::test]
+async fn a_waiter_named_by_its_plain_name_in_its_mobs_realm_is_woken_once_when_the_item_closes() {
+    let realm = realm_of("crew");
+    let fx = fixture_in(&realm);
+    let adapter = fx.adapter();
+    let host = fx.start(&adapter);
+    let scout = SessionId::new();
+    fx.mobs.enroll("crew", "scout", &scout);
+    let item = fx.open_item("report a member waits for").await;
+    let tools =
+        fx.tools_of_owner(serde_json::from_value(agent_named("scout")).expect("an agent key"));
+    let far = Utc::now() + chrono::Duration::hours(1);
+    let receipt = open_wait(&tools, &item, far).await;
+    let wait_id = wait_id_of(&receipt);
+    assert_eq!(
+        receipt["waiter_wake"],
+        json!("owed_only"),
+        "the receipt speaks of the form of the waiter's key: {receipt}"
+    );
+
+    fx.close(&item).await;
+    until("the waiter is woken", || !fx.mobs.delivered().is_empty()).await;
+    for _ in 0..1500 {
+        let wait = stored_in(&fx, &realm, &wait_id).await;
+        if wait.wake_state(WorkWaitWakeRecipientKind::Waiter) == WorkWaitWakeState::Delivered {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        stored_in(&fx, &realm, &wait_id)
+            .await
+            .wake_state(WorkWaitWakeRecipientKind::Waiter),
+        WorkWaitWakeState::Delivered
+    );
+    fx.until_no_carrier_is_live().await;
+    host.shutdown().await;
+    let delivered = fx.mobs.delivered();
+    assert_eq!(
+        delivered.len(),
+        1,
+        "the waiter is woken once: {delivered:?}"
+    );
+    assert_eq!(delivered[0].session_id, scout);
+    assert_eq!(delivered[0].key, format!("workgraph-wait:{wait_id}:waiter"));
+    assert!(
+        delivered[0].prompt.starts_with("Your wait on work item "),
+        "the words of a waiter's wake: {:?}",
+        delivered[0].prompt
+    );
+    assert_eq!(
+        fx.carriers_ever().await.len(),
+        1,
+        "one carrier carried the wake"
+    );
 }

@@ -345,8 +345,9 @@ async fn a_holder_claimed_as_is_woken_once(mob_name: &str, seated_as: &str, type
     fx.host.shutdown().await;
 }
 
-/// The reported case: a member whose name has a character no member id can
-/// spell is seated under the name's encoding and claims under its name.
+/// A member that claims as itself: a member whose name has a character no
+/// member id can spell is seated under the name's encoding and claims under
+/// its name.
 #[tokio::test]
 async fn a_holder_claimed_under_a_name_the_encoding_changes_is_woken_once_at_the_deadline() {
     let seated_as = meerkat_mob::ids::member_id_for_name("team:alice").into_owned();
@@ -503,5 +504,166 @@ async fn a_stopped_mobs_member_claimed_under_its_name_keeps_its_wake_owed_until_
         .await
         .expect("the wake started a turn");
     assert_eq!(woken, session, "the holder's current session is woken");
+    fx.host.shutdown().await;
+}
+
+/// What the real mob host over the fixture's state answers for `name` in
+/// the mob `mob`.
+async fn named(fx: &HolderFixture, mob: &str, name: &str) -> meerkat::surface::MobMemberNamed {
+    use meerkat::surface::SurfaceScheduleMobHost as _;
+    MobMcpScheduleHost::new(fx.state.clone())
+        .member_named(mob, name)
+        .await
+}
+
+/// The rule by which a name names a member, on the real mob host and its
+/// roster: the member whose id the name is, and the member whose id is the
+/// name's encoding. Another spelling of a member's name, a name that only
+/// resembles an encoding, and a name the mob holds nothing for name no
+/// member. A mob this host does not hold is not its to speak of.
+#[tokio::test]
+async fn the_mob_host_names_a_member_by_its_id_and_by_the_name_its_id_encodes() {
+    use meerkat::surface::MobMemberNamed::{CannotSay, Member, NoMember};
+
+    let seated_as = meerkat_mob::ids::member_id_for_name("team:alice").into_owned();
+    let fx = holder_fixture("naming-rule", &seated_as).await;
+    fx.seat("scout").await;
+    let mob = fx.mob_id.as_str();
+    let alice = || Member {
+        member_id: seated_as.clone(),
+    };
+    for (name, names) in [
+        ("team:alice", alice()),
+        (seated_as.as_str(), alice()),
+        (
+            "scout",
+            Member {
+                member_id: "scout".to_string(),
+            },
+        ),
+        ("team:bob", NoMember),
+        ("alice", NoMember),
+        ("team_calice", NoMember),
+        ("Scout", NoMember),
+        (" scout", NoMember),
+        ("", NoMember),
+    ] {
+        assert_eq!(named(&fx, mob, name).await, names, "the name {name:?}");
+    }
+    assert_eq!(
+        named(&fx, "a-mob-this-host-does-not-hold", "scout").await,
+        CannotSay,
+        "a mob this host does not hold"
+    );
+    fx.host.shutdown().await;
+}
+
+/// A name that names two members names none. One member is seated under an
+/// id that begins with the encoding's marker, and another under the encoding
+/// of that id read as a name: the id, typed as a name, is the first member's
+/// id and encodes to the second's. Nobody is named by it. The second
+/// member's own id names it alone.
+#[tokio::test]
+async fn a_name_that_names_two_members_names_none() {
+    use meerkat::surface::MobMemberNamed::{Member, NoMember};
+
+    const FIRST: &str = "mk--ops";
+    let second = meerkat_mob::ids::member_id_for_name(FIRST).into_owned();
+    assert_ne!(
+        second, FIRST,
+        "a name that begins with the marker is encoded"
+    );
+    let fx = holder_fixture("naming-two", FIRST).await;
+    assert_eq!(
+        named(&fx, fx.mob_id.as_str(), FIRST).await,
+        Member {
+            member_id: FIRST.to_string()
+        },
+        "while it is the one member the name names"
+    );
+    fx.seat(&second).await;
+    let mob = fx.mob_id.as_str();
+
+    assert_eq!(
+        named(&fx, mob, FIRST).await,
+        NoMember,
+        "the name is one member's id and another's name"
+    );
+    assert_eq!(
+        named(&fx, mob, &second).await,
+        Member {
+            member_id: second.clone()
+        },
+        "the second member's id names it alone"
+    );
+    fx.host.shutdown().await;
+}
+
+/// A member whose life ended is named by nothing: a retired member's name
+/// names no member, where it named the member while it was seated.
+#[tokio::test]
+async fn a_retired_members_name_names_no_member() {
+    use meerkat::surface::MobMemberNamed::{Member, NoMember};
+
+    let fx = holder_fixture("naming-retired", "scout").await;
+    fx.seat("guide").await;
+    let mob = fx.mob_id.as_str();
+    assert_eq!(
+        named(&fx, mob, "guide").await,
+        Member {
+            member_id: "guide".to_string()
+        }
+    );
+    fx.state
+        .mob_retire(&fx.mob_id, AgentIdentity::from("guide"))
+        .await
+        .expect("retire the member");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while named(&fx, mob, "guide").await != NoMember {
+        assert!(
+            Instant::now() < deadline,
+            "a retired member's name still names a member: {:?}",
+            named(&fx, mob, "guide").await
+        );
+        sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        named(&fx, mob, "scout").await,
+        Member {
+            member_id: "scout".to_string()
+        },
+        "the other member is named as before"
+    );
+    fx.host.shutdown().await;
+}
+
+/// A stopped mob's membership cannot be read now, which is no statement
+/// about a name: the mob host answers so for a member's name and for a name
+/// nobody has alike, and names the member again once the mob runs.
+#[tokio::test]
+async fn a_stopped_mob_states_nothing_about_a_name() {
+    use meerkat::surface::MobMemberNamed::{Member, NoMember, NotNow};
+
+    let fx = holder_fixture("naming-stopped", "scout").await;
+    let mob = fx.mob_id.as_str();
+    fx.state.mob_stop(&fx.mob_id).await.expect("stop the mob");
+    for name in ["scout", "nobody"] {
+        assert_eq!(
+            named(&fx, mob, name).await,
+            NotNow,
+            "the name {name} while the mob is stopped"
+        );
+    }
+    fx.state
+        .mob_resume(&fx.mob_id)
+        .await
+        .expect("resume the mob");
+    assert_eq!(
+        named(&fx, mob, "scout").await,
+        Member {
+            member_id: "scout".to_string()
+        }
+    );
+    assert_eq!(named(&fx, mob, "nobody").await, NoMember);
     fx.host.shutdown().await;
 }

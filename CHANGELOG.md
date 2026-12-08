@@ -43,6 +43,42 @@ them.
   `NotExternallyAddressable` for missing external or peer-only internal
   delivery, with `StaleSessionBinding` reserved for the remaining stale-session
   cases.
+- A wait's deadline now wakes the holder of the item when the holder's claim
+  names it by its name alone. A member that claims an item as itself writes
+  an agent owner key that holds its name and no mob
+  (`{"kind": "agent", "id": "<its name>"}`), and the wake a timed-out wait
+  owes such a holder stayed owed with no end: nobody was woken, a restart
+  changed nothing, and the waiter was not told. The members of a mob write
+  to the WorkGraph realm of their mob and to no other, so the host now
+  resolves such a key in the mob whose realm the wait is in. That mob's host
+  says which member the name names: the member whose id it is, or whose id
+  is the name written as a member id, so a member named `team:alice`, seated
+  as `mk--team_calice`, is named by either spelling. Where exactly one
+  member is named it is woken once, inside the fired occurrence that carries
+  the wake, exactly as a member named by its member owner key
+  (`mob/<mob_id>/agent/<agent_identity>`) is; a namesake in another mob is
+  not woken. The member the claim names is woken, not the member that made
+  the call. A holder the host delivers no wake to is still not woken, and
+  its wake now has an end: a name that names no member of that mob, or two;
+  an agent name in a realm that is no mob's; an owner of kind `principal`,
+  `label` or `mob`. The wait is told, and the wake ends as undeliverable at
+  the wait's deadline plus seven days: `workgraph_wait_status` and
+  `workgraph/waits` read it as `owed` until then and as `undeliverable` from
+  then on. The same holds for a waiter that a raw call names by such a key.
+  A wake that is already owed to such a holder when a host starts with this
+  change is treated the same way: a member the name names is woken once,
+  however old the wake is, and any other wake ends at its age, at once
+  where the seven days have passed. A member of a mob that is stopped keeps
+  its wake owed and gets it when the mob runs again, as a member named by
+  its member owner key does. A session holder and a holder named by its
+  member owner key are woken as before. `SurfaceScheduleMobHost` has a new
+  provided method, `member_named`, answered with the new `MobMemberNamed`:
+  a mob host that wraps another forwards it, or a holder named by its name
+  stays owed on that host, as it did. `meerkat-mob-mcp` exports
+  `member_named_in`, the stock answer over one mob's handle, for a host that
+  serves a mob through a lane of its own. The description of the
+  `workgraph_wait` tool, the `workgraph-workflow` skill and the WorkGraph
+  guide and reference now say which holders are woken.
 
 ### Security
 

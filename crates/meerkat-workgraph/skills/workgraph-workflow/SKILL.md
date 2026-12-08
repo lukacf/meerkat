@@ -102,9 +102,18 @@ scratch space and not semantic memory.
   never blocks the turn. You are the waiter; the tool takes none. When the
   item closes first you are woken once; when the deadline passes first you are
   woken once. If somebody holds the item at the deadline, WorkGraph also
-  owes that owner one wake. The stock host routes owner wakes to a session
-  or to an agent owner identified by both mob and agent. With only a bare
-  agent name, the wake stays owed rather than being delivered. The tool is
+  owes that holder one wake. The host wakes a holder that is a session or a
+  mob member. A member is woken whether the claim names it by its member
+  owner key (`mob/<mob_id>/agent/<agent_identity>`) or by its name alone
+  (`{"kind": "agent", "id": "<name>"}`), which is how `workgraph_claim`
+  records you when you claim an item as yourself: the item is in the realm
+  of your mob, and the member of that mob the name names is woken. The claim
+  decides who that is: the member the claim names, not the member that made
+  the call. Any other holder (a name no member of the mob has, a principal,
+  a label) is not woken; `workgraph_wait_status` shows its `owner_wake` as
+  `owed` and, seven days after the deadline, as `undeliverable`. So when
+  your deadline wake comes and the work still matters, read the wait, and
+  ask the holder yourself unless its `owner_wake` is `delivered`. The tool is
   listed only while a schedule host serves the waits of your WorkGraph store;
   where it is absent no wait can be opened.
 - `workgraph_wait` also waits for evidence: `until: "evidence"` wakes you

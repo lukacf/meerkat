@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- A member that holds a work item under its own name is now woken when a
+  wait on the item ends at its deadline. A member that claims an item as
+  itself writes an agent owner key that holds its name and no mob, and a
+  gateway delivered no wake to such a holder: the wake stayed owed with no
+  end, across restarts, and the waiter was not told. The gateway's schedule
+  mob hosts now answer which member of a mob a name names, from that mob's
+  roster: the launch mob's lane for the launch mob, the lane of a mob the
+  gateway serves beside it for that mob, and the host they wrap for any
+  other. The member is then woken through its mob's own lane, as a member
+  named by its member owner key is, also where its mob is stored and not
+  loaded when the deadline passes: the mob is loaded as a fire for one of
+  its members loads it. The member the claim names is woken, not the member
+  that made the call. A member whose name has a character no member id can
+  spell (a colon, for one) is named by its name and by its member id alike.
+  A holder that no member's name names takes no turn, and its wake ends as
+  undeliverable seven days after the deadline; Core's changelog has the
+  rule, and what becomes of a wake that is already owed when the gateway
+  starts with this change.
+
 ### Security
 
 - `serde_json` is updated from 1.0.154 to 1.0.157 for RUSTSEC-2026-0649 and

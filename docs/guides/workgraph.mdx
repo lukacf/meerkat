@@ -303,10 +303,19 @@ What you receive when the wait ends:
 - **The deadline passed first.** You get one turn that starts with `Your
   wait on work item work_prepare_visit_reminder ended: its deadline passed
   and the item is still open.` If somebody holds a claim on the item at
-  that moment, WorkGraph also owes that owner one wake. The stock host can
-  route it to a session owner or to a mob member whose agent owner ID is
-  `mob/<mob_id>/agent/<agent_identity>`. A bare agent name does not tell
-  the host which member to wake.
+  that moment, WorkGraph also owes that holder one wake, and the host wakes
+  a holder that is a session or a mob member. A member is woken whether
+  the claim names it by its member owner key
+  (`mob/<mob_id>/agent/<agent_identity>`) or by its name alone
+  (`{"kind": "agent", "id": "<its name>"}`), which is what a member writes
+  when it claims an item as itself: the item is in the realm of its mob, and
+  the host wakes the member of that mob the name names. The claim decides
+  who the holder is: the member the claim names is woken, not the member
+  that made the call. Any other holder (a name no member of that mob has, a
+  principal, a label) is not woken: its wake ends as `undeliverable` seven
+  days after the deadline. If the work still matters when your deadline wake
+  comes, read the wait with `workgraph_wait_status`, and ask the holder
+  yourself unless its `owner_wake` is `delivered`.
 
 You can also wait for evidence, and wait on a checklist:
 
@@ -401,9 +410,10 @@ ended, and two wake
 words: `waiter_wake` for your own wake and `owner_wake` for the wake of the
 owner the item had when the wait timed out. A wake word is `not_owed`, `owed`,
 `delivered`, `undeliverable` or `owner_not_found`. `owed` means the wait ended
-and no host has delivered that wake yet. It does not mean the current host
-can route it: for example, `waiter_wake` can be `delivered` while
-`owner_wake` is `owed` for a bare agent name, even after a restart.
+and no host has delivered that wake yet. It is not a promise that one will:
+the wake of a holder the host cannot wake (a name no member of the wait's
+mob has, a principal, a label) reads `owed` for seven days after the
+deadline and `undeliverable` from then on, and nobody is woken for it.
 A wait for evidence, and a wait on a checklist, also carry what they wait
 for (`on`, `evidence_count_at_open`)
 and, once ended, what ended them: `ended_by` is `condition_met`,

@@ -9960,6 +9960,7 @@ meerkat_BeginImageOperationApprovalUnavailableIdle(arg_operation_id, arg_target_
        /\ packet.payload.requires_scoped_override = arg_requires_scoped_override
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Idle"
+       /\ (meerkat_model_routing_operation_override_id = None)
        /\ (packet.payload.requires_approval /\ ~(packet.payload.approval_available))
        /\ meerkat_phase' = "Idle"
        /\ meerkat_model_routing_image_operation_phases' = MapSet(meerkat_model_routing_image_operation_phases, packet.payload.operation_id, "Terminal")
@@ -9991,6 +9992,7 @@ meerkat_BeginImageOperationApprovalUnavailableAttached(arg_operation_id, arg_tar
        /\ packet.payload.requires_scoped_override = arg_requires_scoped_override
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Attached"
+       /\ (meerkat_model_routing_operation_override_id = None)
        /\ (packet.payload.requires_approval /\ ~(packet.payload.approval_available))
        /\ meerkat_phase' = "Attached"
        /\ meerkat_model_routing_image_operation_phases' = MapSet(meerkat_model_routing_image_operation_phases, packet.payload.operation_id, "Terminal")
@@ -10022,6 +10024,7 @@ meerkat_BeginImageOperationApprovalUnavailableRunning(arg_operation_id, arg_targ
        /\ packet.payload.requires_scoped_override = arg_requires_scoped_override
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Running"
+       /\ (meerkat_model_routing_operation_override_id = None)
        /\ (packet.payload.requires_approval /\ ~(packet.payload.approval_available))
        /\ meerkat_phase' = "Running"
        /\ meerkat_model_routing_image_operation_phases' = MapSet(meerkat_model_routing_image_operation_phases, packet.payload.operation_id, "Terminal")
@@ -10053,6 +10056,7 @@ meerkat_BeginImageOperationApprovalDeniedIdle(arg_operation_id, arg_target_model
        /\ packet.payload.requires_scoped_override = arg_requires_scoped_override
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Idle"
+       /\ (meerkat_model_routing_operation_override_id = None)
        /\ (packet.payload.requires_approval /\ packet.payload.approval_available /\ packet.payload.approval_denied)
        /\ (packet.payload.approval_reason # None)
        /\ meerkat_phase' = "Idle"
@@ -10088,6 +10092,7 @@ meerkat_BeginImageOperationApprovalDeniedAttached(arg_operation_id, arg_target_m
        /\ packet.payload.requires_scoped_override = arg_requires_scoped_override
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Attached"
+       /\ (meerkat_model_routing_operation_override_id = None)
        /\ (packet.payload.requires_approval /\ packet.payload.approval_available /\ packet.payload.approval_denied)
        /\ (packet.payload.approval_reason # None)
        /\ meerkat_phase' = "Attached"
@@ -10123,6 +10128,7 @@ meerkat_BeginImageOperationApprovalDeniedRunning(arg_operation_id, arg_target_mo
        /\ packet.payload.requires_scoped_override = arg_requires_scoped_override
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Running"
+       /\ (meerkat_model_routing_operation_override_id = None)
        /\ (packet.payload.requires_approval /\ packet.payload.approval_available /\ packet.payload.approval_denied)
        /\ (packet.payload.approval_reason # None)
        /\ meerkat_phase' = "Running"
@@ -155003,12 +155009,12 @@ EntryPacketAdmissible_meerkat(packet) ==
     \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Idle") /\ ((meerkat_model_routing_operation_override_id # None))
     \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Attached") /\ ((meerkat_model_routing_operation_override_id # None))
     \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Running") /\ ((meerkat_model_routing_operation_override_id # None))
-    \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Idle") /\ ((packet.payload.requires_approval /\ ~(packet.payload.approval_available)))
-    \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Attached") /\ ((packet.payload.requires_approval /\ ~(packet.payload.approval_available)))
-    \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Running") /\ ((packet.payload.requires_approval /\ ~(packet.payload.approval_available)))
-    \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Idle") /\ ((packet.payload.requires_approval /\ packet.payload.approval_available /\ packet.payload.approval_denied)) /\ ((packet.payload.approval_reason # None))
-    \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Attached") /\ ((packet.payload.requires_approval /\ packet.payload.approval_available /\ packet.payload.approval_denied)) /\ ((packet.payload.approval_reason # None))
-    \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Running") /\ ((packet.payload.requires_approval /\ packet.payload.approval_available /\ packet.payload.approval_denied)) /\ ((packet.payload.approval_reason # None))
+    \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Idle") /\ ((meerkat_model_routing_operation_override_id = None)) /\ ((packet.payload.requires_approval /\ ~(packet.payload.approval_available)))
+    \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Attached") /\ ((meerkat_model_routing_operation_override_id = None)) /\ ((packet.payload.requires_approval /\ ~(packet.payload.approval_available)))
+    \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Running") /\ ((meerkat_model_routing_operation_override_id = None)) /\ ((packet.payload.requires_approval /\ ~(packet.payload.approval_available)))
+    \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Idle") /\ ((meerkat_model_routing_operation_override_id = None)) /\ ((packet.payload.requires_approval /\ packet.payload.approval_available /\ packet.payload.approval_denied)) /\ ((packet.payload.approval_reason # None))
+    \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Attached") /\ ((meerkat_model_routing_operation_override_id = None)) /\ ((packet.payload.requires_approval /\ packet.payload.approval_available /\ packet.payload.approval_denied)) /\ ((packet.payload.approval_reason # None))
+    \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Running") /\ ((meerkat_model_routing_operation_override_id = None)) /\ ((packet.payload.requires_approval /\ packet.payload.approval_available /\ packet.payload.approval_denied)) /\ ((packet.payload.approval_reason # None))
     \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Idle") /\ ((meerkat_model_routing_baseline_model # None)) /\ ((meerkat_model_routing_operation_override_id = None)) /\ ((IF ~(packet.payload.requires_approval) THEN TRUE ELSE (packet.payload.approval_available /\ ~(packet.payload.approval_denied))))
     \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Attached") /\ ((meerkat_model_routing_baseline_model # None)) /\ ((meerkat_model_routing_operation_override_id = None)) /\ ((IF ~(packet.payload.requires_approval) THEN TRUE ELSE (packet.payload.approval_available /\ ~(packet.payload.approval_denied))))
     \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Running") /\ ((meerkat_model_routing_baseline_model # None)) /\ ((meerkat_model_routing_operation_override_id = None)) /\ ((IF ~(packet.payload.requires_approval) THEN TRUE ELSE (packet.payload.approval_available /\ ~(packet.payload.approval_denied))))

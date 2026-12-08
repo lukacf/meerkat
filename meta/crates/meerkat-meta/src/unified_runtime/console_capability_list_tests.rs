@@ -605,8 +605,10 @@ async fn a_rule_that_lists_a_mob_lists_its_holder_the_reads_of_one_agent() {
 /// And the rule adds nothing else to a list: beyond what a caller no rule
 /// names is listed, that caller is listed exactly the methods that act on
 /// one agent and the methods that make a member. (The topology family is
-/// left out of the comparison: it lists its reads by a rule of its own,
-/// which this caller's rule passes with or without this one.)
+/// left out of the comparison: it lists its three reads by a rule of its
+/// own, which this caller's rule passes with or without this one, and the
+/// door serves them to that caller, each cut to the ends the caller's rules
+/// give it.)
 #[tokio::test]
 async fn a_method_the_door_serves_a_caller_for_an_agent_is_listed_to_that_caller() {
     let temp = tempfile::tempdir().expect("tempdir");

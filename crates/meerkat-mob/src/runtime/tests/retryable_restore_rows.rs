@@ -1227,3 +1227,73 @@ async fn a_wake_whose_durable_provision_is_served_elsewhere_still_breaks_the_mem
         first.error
     );
 }
+
+/// Only a session whose durable authority moved while it was resumed is
+/// read again. A session that is archived while its runtime is not at rest
+/// cannot be revived yet, and its owner refuses the resume with a verdict
+/// it also issues as one that may change. That is not a write of the
+/// session during its resume: the restore takes that one verdict and records
+/// its refusal, as before, and the member is broken with the refusal's own
+/// text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wake_whose_session_is_archived_and_not_revivable_still_breaks_the_member_at_its_first_verdict()
+ {
+    let (resumed, service, member, session) = restarted_with_a_dormant_worker().await;
+    let verdicts_before = service.resume_prepare_calls.load(Ordering::Relaxed);
+    service.answer_resume_verdicts_as_archived_not_revivable(&session);
+
+    let first = wake_and_read(&resumed, &service, &member).await;
+    let verdicts = service.resume_prepare_calls.load(Ordering::Relaxed) - verdicts_before;
+
+    assert!(
+        matches!(
+            &first.answer,
+            Err(MobError::MemberRestoreFailed { reason, .. })
+                if reason.contains("archived and not revivable")
+        ),
+        "an archived session that cannot be revived fails the member's restore with its own \
+         refusal: {:?}",
+        first.answer
+    );
+    assert_eq!(
+        first.status,
+        crate::runtime::handle::MobMemberStatus::Broken,
+        "the member is broken: {:?}",
+        first.error
+    );
+    assert_eq!(
+        verdicts, 1,
+        "a refusal that is not a changed authority is recorded at its first verdict"
+    );
+}
+
+/// `restore_error_is_retryable` names a resume the session's owner refused
+/// because the session's durable authority moved while it was read, and no
+/// other resume refusal: an archived session that cannot be revived yet
+/// fails its member's restore, although its owner issues that refusal as one
+/// that may change. The lift of a stopped mob, a declared apply and a
+/// successor search classify a member's failed restore by it.
+#[test]
+fn only_a_changed_authority_resume_refusal_is_a_retryable_restore_error() {
+    use crate::runtime::builder::restore_error_is_retryable;
+    use crate::runtime::session_service::SessionResumeVerdict;
+
+    let session = SessionId::new();
+    let SessionResumeVerdict::Rejected(changed) =
+        SessionResumeVerdict::authority_changed_during_materialization(
+            &session,
+            SessionResumeAuthority::default(),
+        )
+    else {
+        panic!("a changed authority is a rejection");
+    };
+    let changed = changed.into_mob_error();
+    assert!(restore_error_is_retryable(&changed), "{changed}");
+    let shared = MobError::SharedLifecycleFailure(Arc::new(changed));
+    assert!(restore_error_is_retryable(&shared), "{shared}");
+
+    let archived =
+        archived_not_revivable_while_running(&session, SessionResumeAuthority::default())
+            .into_mob_error();
+    assert!(!restore_error_is_retryable(&archived), "{archived}");
+}

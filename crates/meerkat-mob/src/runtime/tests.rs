@@ -1999,6 +1999,33 @@ fn test_resume_authority_from_atomic_snapshot(
     })
 }
 
+/// The rejection a persistent owner issues for a session that is archived
+/// while its runtime is running: archived and not revivable yet, a refusal
+/// the owner issues as one that may change once the runtime rests. It is not
+/// a changed durable authority.
+fn archived_not_revivable_while_running(
+    session_id: &SessionId,
+    authority: SessionResumeAuthority,
+) -> super::session_service::SessionResumeRejection {
+    let runtime_state = Some(meerkat_runtime::RuntimeState::Running);
+    super::session_service::SessionResumeRejection {
+        session_id: session_id.clone(),
+        lifecycle: super::session_service::SessionResumeLifecycle::Archived {
+            revivable: false,
+            runtime_state,
+            head_revision: authority.head_revision(),
+        },
+        authority: Box::new(authority),
+        kind: super::session_service::ResumeRejectionKind::ArchivedNotRevivable,
+        detail: format!(
+            "durable session '{session_id}' is archived and not revivable from runtime state \
+             running; the transcript is intact and preserved"
+        ),
+        runtime_state,
+        terminality: super::session_service::ResumeVerdictTerminality::TransientRetryable,
+    }
+}
+
 struct AtomicInFlightGuard<'a>(&'a AtomicU64);
 
 impl Drop for AtomicInFlightGuard<'_> {
@@ -2259,6 +2286,10 @@ struct MockSessionService {
     /// How many more resume verdicts of each session a store-only write
     /// commits right after ([`Self::write_after_next_resume_verdicts_of`]).
     resume_verdict_writes_remaining: std::sync::Mutex<HashMap<SessionId, u64>>,
+    /// Sessions whose resume verdict is answered as archived and not
+    /// revivable yet
+    /// ([`Self::answer_resume_verdicts_as_archived_not_revivable`]).
+    resume_verdicts_archived_not_revivable: std::sync::Mutex<HashSet<SessionId>>,
     keep_alive_notifiers: RwLock<HashMap<SessionId, Arc<tokio::sync::Notify>>>,
     /// Sessions whose keep-alive turn has entered its wait: the runtime has
     /// the turn's run current (see [`Self::wait_keep_alive_turn_entered`]).
@@ -2775,6 +2806,7 @@ impl MockSessionService {
             resume_prepare_calls: AtomicU64::new(0),
             resume_load_writes_remaining: std::sync::Mutex::new(HashMap::new()),
             resume_verdict_writes_remaining: std::sync::Mutex::new(HashMap::new()),
+            resume_verdicts_archived_not_revivable: std::sync::Mutex::new(HashSet::new()),
             keep_alive_notifiers: RwLock::new(HashMap::new()),
             keep_alive_turns_entered: tokio::sync::watch::Sender::new(HashSet::new()),
             session_comms_names: RwLock::new(HashMap::new()),
@@ -4069,6 +4101,16 @@ impl MockSessionService {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(session_id.clone(), count);
+    }
+
+    /// Answer every resume verdict of `session_id` as a persistent owner
+    /// answers a session that is archived while its runtime is not at rest
+    /// ([`archived_not_revivable_while_running`]).
+    fn answer_resume_verdicts_as_archived_not_revivable(&self, session_id: &SessionId) {
+        self.resume_verdicts_archived_not_revivable
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id.clone());
     }
 
     /// Take one of the store-only writes `remaining` still owes `session_id`
@@ -6788,6 +6830,17 @@ impl MobSessionService for MockSessionService {
                 .await
                 .insert(session_id.clone(), prepared);
             self.issue_persisted_session_revision(session_id).await;
+        }
+        let archived_not_revivable = self
+            .resume_verdicts_archived_not_revivable
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(session_id);
+        if archived_not_revivable {
+            let authority = self.observe_session_resume_authority(session_id).await?;
+            return Ok(super::session_service::SessionResumeVerdict::Rejected(
+                archived_not_revivable_while_running(session_id, authority),
+            ));
         }
         let verdict =
             super::session_service::materialize_nonpersistent_session_resume_verdict_unchecked(

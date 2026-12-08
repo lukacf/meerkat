@@ -1127,6 +1127,132 @@ async fn a_warm_of_a_member_in_a_run_answers_its_tool_record_at_once() {
     runtime.shutdown().await;
 }
 
+/// A warm of a member inside a run whose session has no tool record is not
+/// answered the record of another session and does not wait for the run.
+///
+/// Core writes a build's record once the member's session has answered the
+/// report's read, so a run that reaches the session first leaves the store
+/// with the record of the session before for as long as the run lasts. The
+/// row puts the store in that state: the member's run is open, and its record
+/// names another session. The warm reads the member's session for the bound
+/// of that read (ten seconds), is refused typed and retryable with the cause
+/// in its text, and writes and builds nothing. Once the run has ended, the
+/// next warm reads the member's live tools and writes its record.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_warm_of_a_member_in_a_run_with_no_record_of_its_session_is_refused_until_the_run_ends() {
+    const MOB_ID: &str = "customizer-tools-restart-warm-unrecorded";
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let state = temp.path().join("state");
+    let model = WorkerModel::holding();
+    let customizer = Arc::new(ToolCustomizer::default());
+    let runtime = boot_spawning(MOB_ID, &state, model.clone(), customizer.clone(), &[MEMBER]).await;
+    send_member(&runtime, &worker_turn(MEMBER))
+        .await
+        .expect("send the member its work");
+    wait_for_round(&model, MEMBER).await;
+    let session_id = member_status(&runtime)
+        .await
+        .session_id
+        .expect("member has a session");
+
+    let store = Arc::clone(runtime.persistent_metadata());
+    let mob_id = runtime.mob_id();
+    let recorded = store
+        .identity_tool_record(&mob_id, MEMBER)
+        .await
+        .expect("the store reads")
+        .expect("the member's build is recorded");
+    assert_eq!(
+        recorded.session_id, session_id,
+        "the build's record is the one of the member's session"
+    );
+    let of_another_session = meerkat_meta::IdentityToolRecord {
+        session_id: meerkat_core::types::SessionId::new(),
+        ..recorded
+    };
+    store
+        .set_identity_tool_record(&of_another_session)
+        .await
+        .expect("the record of another session is written");
+
+    let builds = customizer.calls.load(Ordering::SeqCst);
+    let asked = Instant::now();
+    let refused = warm_reply(&runtime)
+        .await
+        .expect("a warm of a member whose run is open answers within the bound of its read");
+    let waited = asked.elapsed();
+    assert_eq!(refused["error"]["code"], -32052, "{refused}");
+    let data = &refused["error"]["data"];
+    assert_eq!(data["kind"], "identity_wake_retryable", "{refused}");
+    assert_eq!(data["retryable"], true, "{refused}");
+    assert_eq!(
+        data["session_id"],
+        serde_json::json!(session_id.to_string()),
+        "the refusal names the member's session: {refused}"
+    );
+    let cause = refused["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        cause.contains("inside a run that outlasted")
+            && cause.contains("no tool record of its session"),
+        "the refusal says that the member is in a run and has no record of its session: {refused}"
+    );
+    assert!(
+        waited >= Duration::from_secs(9),
+        "the warm read the member's session for the bound of that read first: {waited:?}"
+    );
+    assert_eq!(
+        store
+            .identity_tool_record(&mob_id, MEMBER)
+            .await
+            .expect("the store reads"),
+        Some(of_another_session.clone()),
+        "a refused warm writes nothing: the record of another session stays, unanswered"
+    );
+    assert_eq!(
+        customizer.calls.load(Ordering::SeqCst),
+        builds,
+        "a refused warm builds nothing"
+    );
+    assert_eq!(
+        model.after_round(MEMBER),
+        1,
+        "the member's run is still open, waiting on its model: {:?}",
+        model.requests()
+    );
+
+    // The run ends. A warm that still meets it is refused as before and
+    // writes nothing; the first one that finds the member idle answers.
+    model.release();
+    let run_ended_by = Instant::now() + Duration::from_mins(1);
+    let warmed = loop {
+        let reply = warm_reply(&runtime)
+            .await
+            .expect("a warm of the member answers within the bound of its read");
+        if reply["error"].is_null() {
+            break reply;
+        }
+        assert!(
+            Instant::now() < run_ended_by,
+            "the member's run did not end, or a warm of the idle member is still refused: {reply}"
+        );
+    };
+    assert_eq!(
+        warmed["result"]["session_id"],
+        serde_json::json!(session_id.to_string()),
+        "the warm wrote the record of the member's session: {warmed}"
+    );
+    assert!(
+        answered_tools(&warmed["result"]).contains(&TOOL.to_string()),
+        "the record lists the customizer's tool: {warmed}"
+    );
+    assert_eq!(
+        warmed["result"]["record_revision"],
+        serde_json::json!(of_another_session.record_revision + 1),
+        "that warm wrote the record, once: {warmed}"
+    );
+    runtime.shutdown().await;
+}
+
 /// R121, R109, R73: a first boot seats the roster identity Dormant. The seat
 /// records the host's build of the member's draft (one `customize_build`,
 /// with the runtime's real context) and builds no member. Until a build is
@@ -1765,11 +1891,13 @@ fn worker_turn(worker: &str) -> String {
 /// The model of the rows whose runs a kill or a shutdown leaves open. A run
 /// whose work carries [`WORKER_TURN`] first asks for a tool no catalog has
 /// (refused per call), so its round commits; with `hold`, the call after
-/// that round never answers, so the run stays open.
+/// that round does not answer until [`WorkerModel::release`], so the run
+/// stays open.
 #[derive(Clone, Default)]
 struct WorkerModel {
     requests: Arc<std::sync::Mutex<Vec<String>>>,
     hold: bool,
+    release: Arc<tokio::sync::Notify>,
 }
 
 impl WorkerModel {
@@ -1778,6 +1906,11 @@ impl WorkerModel {
             hold: true,
             ..Self::default()
         }
+    }
+
+    /// Let the call a holding model keeps open answer, so its run ends.
+    fn release(&self) {
+        self.release.notify_one();
     }
 
     fn requests(&self) -> Vec<String> {
@@ -1830,9 +1963,10 @@ impl meerkat_client::LlmClient for WorkerModel {
                 StopReason::EndTurn
             },
         );
+        let release = Arc::clone(&self.release);
         Box::pin(async_stream::stream! {
             if held {
-                std::future::pending::<()>().await;
+                release.notified().await;
             }
             if call_tool {
                 yield Ok(LlmEvent::ToolCallComplete {

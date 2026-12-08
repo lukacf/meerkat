@@ -20,6 +20,7 @@
 //! - `==` against `!=`, and order complements (`a < b` against `b <= a`);
 //! - bounded case splits through `||` and Boolean if/else, retaining context;
 //! - equality chains and incompatible numeric literal bounds;
+//! - a value cannot equal its successor when a conjunct bounds it below u64::MAX;
 //! - congruence of pure record/map projections and set membership, with
 //!   strict/tolerant map-read agreement only at a known-present key;
 //! - helper calls inlined with capture-avoiding substitution;
@@ -142,6 +143,9 @@
 //! session equals that present session, and a delivered replay has no queued
 //! session. They remain in the baseline with that conditional justification;
 //! no proof assumes that u64 cursor addition cannot overflow.
+//! A separate bounded-successor rule removes three playback checker gaps: both
+//! arms explicitly bound the previous segment below u64::MAX. This leaves 215
+//! baseline entries, without changing any runtime guard or invariant.
 //!
 //! Follow-up (0.9.22): triage the remaining `unproven-1811` entries (a checker
 //! gap, an undeclared invariant, or an overlap outside the explored bounds),
@@ -739,6 +743,37 @@ fn equality_facts_conflict(facts: &[Expr]) -> bool {
             if root(&mut parents, a) == root(&mut parents, b) {
                 return true;
             }
+        }
+    }
+    // Arithmetic is otherwise opaque. Only x + 1 is separated from x,
+    // after an unconditional conjunct bounds that same equality class
+    // below MAX. This keeps unchecked native overflow out of the proof and
+    // does not infer a bound from an unevaluated branch or quantifier body.
+    for (sum_index, sum) in terms.iter().enumerate() {
+        let Expr::Add(base, increment) = sum else {
+            continue;
+        };
+        if **increment != Expr::U64(1) {
+            continue;
+        }
+        let Some(base_index) = terms.iter().position(|term| **term == **base) else {
+            continue;
+        };
+        if root(&mut parents, sum_index) != root(&mut parents, base_index) {
+            continue;
+        }
+        if facts.iter().any(|fact| {
+            let subject = match relation(fact) {
+                Some(("lt", subject, Expr::U64Max)) => Some(subject),
+                _ => literal_bounds(fact).and_then(|(subject, _, high)| {
+                    (high < i128::from(u64::MAX)).then_some(subject)
+                }),
+            };
+            subject
+                .and_then(|subject| terms.iter().position(|term| **term == *subject))
+                .is_some_and(|index| root(&mut parents, index) == root(&mut parents, base_index))
+        }) {
+            return true;
         }
     }
     terms.iter().enumerate().any(|(i, a)| {
@@ -1983,7 +2018,6 @@ DetachedJobMachine WorkerLost input:MarkDeliveryApplied ApplyWorkerLostNotificat
 DetachedJobMachine WorkerLost input:MarkDeliveryApplied ObserveWorkerLostDeliveryAlreadyApplied ObserveWorkerLostNotificationDeliveryAlreadyApplied invariant:terminal_delivery_follows_every_notification
 MeerkatMachine Attached input:AdmitModelRoutingAssistantTurn AdmitPendingFiniteSwitchTurnAttached DecrementFiniteSwitchTurnAttached unproven-1811
 MeerkatMachine Attached input:AdmitModelRoutingAssistantTurn AdmitPendingFiniteSwitchTurnAttached RestoreConsumedFiniteSwitchTurnAttached unproven-1811
-MeerkatMachine Attached input:AdvanceLiveAssistantPlaybackSegment AdvanceLiveAssistantPlaybackSegmentAttached ReplayLiveAssistantPlaybackSegmentAttached unproven-1811
 MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByCloseAttached AuthorizeLiveContextAppendDeliveredReplayAttached invariant:live_execution_binding_is_complete_and_channel_scoped
 MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationAttached AuthorizeLiveContextAppendDeferredByTurnAttached invariant:live_provider_turn_requires_started_conversation
 MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationAttached AuthorizeLiveContextAppendDeliveredReplayAttached invariant:live_execution_binding_is_complete_and_channel_scoped
@@ -2024,7 +2058,6 @@ MeerkatMachine Destroyed input:SubmitSupervisorRotation SubmitSupervisorRotation
 MeerkatMachine Destroyed input:SubmitSupervisorRotation SubmitSupervisorRotationExistingRejectedDestroyed SubmitSupervisorRotationUnavailableDestroyed unproven-1811
 MeerkatMachine Idle input:AdmitModelRoutingAssistantTurn AdmitPendingFiniteSwitchTurnIdle DecrementFiniteSwitchTurnIdle unproven-1811
 MeerkatMachine Idle input:AdmitModelRoutingAssistantTurn AdmitPendingFiniteSwitchTurnIdle RestoreConsumedFiniteSwitchTurnIdle unproven-1811
-MeerkatMachine Idle input:AdvanceLiveAssistantPlaybackSegment AdvanceLiveAssistantPlaybackSegmentIdle ReplayLiveAssistantPlaybackSegmentIdle unproven-1811
 MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByCloseIdle AuthorizeLiveContextAppendDeliveredReplayIdle invariant:live_execution_binding_is_complete_and_channel_scoped
 MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationIdle AuthorizeLiveContextAppendDeferredByTurnIdle invariant:live_provider_turn_requires_started_conversation
 MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationIdle AuthorizeLiveContextAppendDeliveredReplayIdle invariant:live_execution_binding_is_complete_and_channel_scoped
@@ -2065,7 +2098,6 @@ MeerkatMachine Retired input:SubmitSupervisorRotation SubmitSupervisorRotationEx
 MeerkatMachine Retired input:SubmitSupervisorRotation SubmitSupervisorRotationExistingRejectedRetired SubmitSupervisorRotationUnavailableRetired unproven-1811
 MeerkatMachine Running input:AdmitModelRoutingAssistantTurn AdmitPendingFiniteSwitchTurnRunning DecrementFiniteSwitchTurnRunning unproven-1811
 MeerkatMachine Running input:AdmitModelRoutingAssistantTurn AdmitPendingFiniteSwitchTurnRunning RestoreConsumedFiniteSwitchTurnRunning unproven-1811
-MeerkatMachine Running input:AdvanceLiveAssistantPlaybackSegment AdvanceLiveAssistantPlaybackSegmentRunning ReplayLiveAssistantPlaybackSegmentRunning unproven-1811
 MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByCloseRunning AuthorizeLiveContextAppendDeliveredReplayRunning invariant:live_execution_binding_is_complete_and_channel_scoped
 MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationRunning AuthorizeLiveContextAppendDeferredByTurnRunning invariant:live_provider_turn_requires_started_conversation
 MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationRunning AuthorizeLiveContextAppendDeliveredReplayRunning invariant:live_execution_binding_is_complete_and_channel_scoped
@@ -3454,3 +3486,6 @@ mod map_congruence_controls;
 
 #[path = "transition_arm_exclusivity/live_context_invariant_controls.rs"]
 mod live_context_invariant_controls;
+
+#[path = "transition_arm_exclusivity/bounded_successor_controls.rs"]
+mod bounded_successor_controls;

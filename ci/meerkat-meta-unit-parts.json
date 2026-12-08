@@ -264,6 +264,7 @@
       "schedule_wiring::tests",
       "shutdown_signal::tests",
       "sqlite_lock_profile_tests",
+      "storage_doctor::registered_artifact_finding_tests",
       "storage_layout::tests",
       "storage_migrate::tests",
       "storage_migrate_native::identity::tests",

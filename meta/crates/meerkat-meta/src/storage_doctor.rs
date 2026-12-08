@@ -5854,3 +5854,125 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod registered_artifact_finding_tests {
+    use super::*;
+
+    const DAY: std::time::Duration = std::time::Duration::from_secs(86_400);
+
+    /// A file of `bytes` bytes at `path`, last modified `days` days ago.
+    fn artifact(path: &Path, bytes: usize, days: u32) {
+        std::fs::create_dir_all(path.parent().expect("a parent directory")).unwrap();
+        std::fs::write(path, vec![0_u8; bytes]).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - DAY * days)
+            .unwrap();
+    }
+
+    /// The message of the one finding `code` at `path`.
+    fn message_at(diagnosis: &StorageDiagnosis, code: &str, path: &Path) -> String {
+        let found: Vec<&StorageFinding> = diagnosis
+            .findings
+            .iter()
+            .filter(|finding| finding.code == code && finding.path.as_deref() == Some(path))
+            .collect();
+        assert_eq!(
+            found.len(),
+            1,
+            "{code} at {}: {:?}",
+            path.display(),
+            diagnosis.findings
+        );
+        found[0].message.clone()
+    }
+
+    /// A registered backup or quarantined file takes space until somebody
+    /// removes it, so its finding says how large and how old it is (the two
+    /// numbers `meta_gateway storage-prune` prints for it) and names that
+    /// verb with the state directory to give it: at the directory's root
+    /// and beside the realm files of a memory root alike.
+    #[tokio::test]
+    async fn a_registered_artifact_finding_names_its_size_its_age_and_the_prune_verb() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path();
+        let backup = state.join("runtime.sqlite.pre-0.9.4-1700000000.native-migration");
+        artifact(&backup, 4096, 45);
+        let quarantine = state.join("continuity.sqlite3.corrupt-1700000001");
+        artifact(&quarantine, 512, 3);
+        let memory_quarantine = state.join("agent-memory").join("alpha.sqlite3.corrupt-42");
+        artifact(&memory_quarantine, 7, 0);
+
+        let diagnosis = diagnose_state_dir(&DiagnoseScope::new(vec![state.to_path_buf()])).await;
+
+        let verb = format!(
+            "`meta_gateway storage-prune --state-dir {}` removes registered artifacts by age (a \
+             dry run unless `--apply`)",
+            state.display()
+        );
+        assert_eq!(
+            message_at(&diagnosis, FINDING_BACKUP_ARTIFACT, &backup),
+            format!(
+                "migration backup artifact (`*.pre-<version>-<timestamp>`): 4096 bytes, 45 \
+                 day(s) old; {verb}"
+            )
+        );
+        assert_eq!(
+            message_at(&diagnosis, FINDING_QUARANTINE_ARTIFACT, &quarantine),
+            format!(
+                "quarantined corrupt file (kept for inspection): 512 bytes, 3 day(s) old; {verb}"
+            )
+        );
+        assert_eq!(
+            message_at(&diagnosis, FINDING_QUARANTINE_ARTIFACT, &memory_quarantine),
+            format!(
+                "quarantined corrupt file (kept for inspection): 7 bytes, 0 day(s) old; {verb}"
+            )
+        );
+        // The numbers are the verb's own.
+        let listed = crate::storage_migrate::enumerate_state_dir_artifacts(state);
+        for (path, bytes, age_days) in [
+            (&backup, 4096, 45),
+            (&quarantine, 512, 3),
+            (&memory_quarantine, 7, 0),
+        ] {
+            let entry = listed
+                .iter()
+                .find(|entry| &entry.path == path)
+                .expect("the verb lists the artifact");
+            assert_eq!((entry.bytes, entry.age_days), (bytes, age_days));
+        }
+    }
+
+    /// The verb does not list the directory that holds the stores of the
+    /// mobs a launch hosts, so the finding of a registered artifact there
+    /// gives its size and age and says that the verb does not list it.
+    #[tokio::test]
+    async fn an_artifact_the_prune_verb_does_not_list_is_not_sent_to_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path();
+        let backup = crate::child_mob_storage::child_mob_root(state)
+            .join("mob-a.sqlite3.pre-0.9.4-1700000000");
+        artifact(&backup, 1024, 12);
+        assert_ne!(backup.parent(), Some(state), "a directory of its own");
+
+        let diagnosis = diagnose_state_dir(&DiagnoseScope::new(vec![state.to_path_buf()])).await;
+
+        assert_eq!(
+            message_at(&diagnosis, FINDING_BACKUP_ARTIFACT, &backup),
+            "migration backup artifact (`*.pre-<version>-<timestamp>`): 1024 bytes, 12 day(s) \
+             old; `meta_gateway storage-prune` does not list this directory"
+        );
+        assert!(
+            crate::storage_migrate::enumerate_state_dir_artifacts(state)
+                .iter()
+                .all(|entry| entry.path != backup),
+            "the verb's listing holds no file of that directory"
+        );
+    }
+}

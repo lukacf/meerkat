@@ -654,6 +654,130 @@ mod tests {
         }
     }
 
+    /// The copy leaves out the stores the census never opens: the Console
+    /// log, the metadata, schedule, WorkGraph and council stores, the mob
+    /// announcement and extension stores and the WorkGraph admission
+    /// sidecar, each with the log and the journal SQLite keeps beside it. A
+    /// Console log can be many times the size of everything the census
+    /// reads. What the census and the layout scan read is copied as before:
+    /// the runtime, continuity and sessions databases under every spelling,
+    /// the mob store and the manifest that names one, the first-boot
+    /// manifest, the migration journal and every file under a name no
+    /// layout knows.
+    #[test]
+    fn the_copy_leaves_out_the_stores_the_census_never_opens() {
+        use crate::storage_layout::{
+            CANONICAL_CONSOLE_DB_FILE_NAME, CANONICAL_METADATA_DB_FILE_NAME,
+            EVENT_LOG_DB_FILE_NAME, EXTENSION_STATE_DB_FILE_NAME, MOB_ANNOUNCEMENTS_DB_FILE_NAME,
+        };
+        let never_opened = [
+            CANONICAL_CONSOLE_DB_FILE_NAME,
+            CANONICAL_METADATA_DB_FILE_NAME,
+            crate::schedule_wiring::SCHEDULE_STORE_FILE,
+            crate::workgraph_wiring::WORKGRAPH_STORE_FILE,
+            crate::council_wiring::COUNCIL_STORE_FILE,
+            MOB_ANNOUNCEMENTS_DB_FILE_NAME,
+            EXTENSION_STATE_DB_FILE_NAME,
+            crate::workgraph_admission::WORKGRAPH_ADMISSION_SIDECAR_FILE,
+        ];
+        let opened = [
+            RUNTIME_DB_FILE_NAME,
+            EVENT_LOG_DB_FILE_NAME,
+            CANONICAL_CONTINUITY_DB_FILE_NAME,
+            "continuity.db",
+            "identity_continuity.sqlite",
+            "sessions.sqlite3",
+            "sessions.db",
+            "sessions.sqlite",
+        ];
+        let read_whole = [
+            crate::identity_first::FIRST_BOOT_MANIFEST_FILE,
+            super::super::layout_status::NATIVE_MIGRATION_JOURNAL_FILE_NAME,
+            "mob.sqlite3",
+            "mob.sqlite3.composition.json",
+            "stray.sqlite",
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str| std::fs::write(dir.path().join(name), name).unwrap();
+        let mut expected = BTreeSet::new();
+        for name in never_opened {
+            for suffix in ["", "-wal", "-journal"] {
+                write(&format!("{name}{suffix}"));
+            }
+        }
+        for name in opened {
+            for suffix in ["", "-wal", "-journal"] {
+                write(&format!("{name}{suffix}"));
+                expected.insert(format!("{name}{suffix}"));
+            }
+        }
+        for name in read_whole {
+            write(name);
+            expected.insert(name.to_owned());
+        }
+
+        let scratch = tempfile::tempdir().unwrap();
+        copy_top_level_files(dir.path(), scratch.path()).unwrap();
+
+        let copied: BTreeSet<String> = std::fs::read_dir(scratch.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(copied, expected);
+    }
+
+    /// The census never opens the Console log, so it does not copy it. Its
+    /// answer over a directory is the same, byte for byte, when a Console
+    /// log lies there that no copy could even read, and the scratch
+    /// directory is empty again when it returns. (A user every file is
+    /// readable to cannot make such a log: the answers are then equal for
+    /// another reason.)
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_census_answers_the_same_beside_a_console_log_no_copy_could_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let session = SessionId::parse("0192f0a0-0000-7000-8000-000000000002").expect("session id");
+        let identity =
+            |name: &str| crate::identity_first::AgentIdentity::parse(name).expect("identity");
+        let dir = tempfile::tempdir().unwrap();
+        crate::identity_first::FirstBootManifest::write_new(
+            dir.path(),
+            vec![
+                FirstBootRow::Fresh {
+                    identity: identity("agent-a"),
+                    retired_session: session.clone(),
+                },
+                FirstBootRow::Resume {
+                    identity: identity("agent-b"),
+                    session,
+                },
+            ],
+        )
+        .expect("write manifest");
+        let scratch = tempfile::tempdir().unwrap();
+        let answer = |report: &IdentityCensusReport| {
+            serde_json::to_string_pretty(report).expect("the report as JSON")
+        };
+
+        let without = identity_census_offline(dir.path(), Some(scratch.path())).await;
+        assert!(without.refusal.is_none(), "{}", answer(&without));
+        assert_eq!(without.identities.len(), 2, "{}", answer(&without));
+
+        for name in ["meta_console.sqlite3", "meta_console.sqlite3-wal"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, vec![0_u8; 1 << 20]).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let with = identity_census_offline(dir.path(), Some(scratch.path())).await;
+
+        assert_eq!(answer(&with), answer(&without));
+        assert!(
+            std::fs::read_dir(scratch.path()).unwrap().next().is_none(),
+            "the scratch directory is empty again"
+        );
+    }
+
     /// A pending row is spelled exactly as the manifest spells it.
     #[test]
     fn a_pending_first_boot_row_is_the_manifest_row() {

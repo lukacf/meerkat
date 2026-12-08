@@ -43,7 +43,7 @@ const HELD_END_WITHIN: Duration = Duration::from_secs(5);
 
 /// A hang guard for a step that must happen: it only turns a hang into a
 /// failure.
-const STEP: Duration = Duration::from_secs(60);
+const STEP: Duration = Duration::from_mins(1);
 
 /// A session's implicit delegation mob, as the `delegate` tool creates it.
 async fn delegation_mob(label: &str) -> (MobHandle, Arc<MockSessionService>) {

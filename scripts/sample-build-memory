@@ -32,8 +32,11 @@
 #       and another follows in that command, bash 5.2.21 runs the handler
 #       inside its parse of the next one, where the handler's own text does
 #       not parse ("trap: line 2: unexpected EOF while looking for matching
-#       `)'") and is lost. A reading is made of such commands: the sampler
-#       ran on, and the script that waited for it never ended.
+#       `)'") and is lost. A reading is made of such commands. Mostly the
+#       command the signal had interrupted then failed to parse as well, and
+#       the sampler ended there with that error and its reading unwritten.
+#       Now and then it ran on, and the script that waited for it never
+#       ended.
 #   sample-build-memory once LABEL SAMPLES_FILE [CGROUP_DIR]
 #       One more reading in the same form, printed and appended to
 #       SAMPLES_FILE, for the caller that has stopped `run` because the build
@@ -49,9 +52,14 @@
 # and cannot fail its caller: a reading it cannot take prints as 0 or "?".
 set -u
 
-# The kernel's counters, named in this one place: the contract test of the
-# script that runs this one gives its copy another file in this line alone.
+# The machine's own files, each named in this one place: the contract test
+# of the script that runs this one gives its copy scratch files in these
+# three lines alone, so that a row decides what a reading is made from. What
+# else is read here is the control group the caller names, and the files of
+# a process that ps has listed.
 vmstat=/proc/vmstat
+meminfo=/proc/meminfo
+pressure=/proc/pressure/memory
 
 kib_as_gib() {
   awk -v kib="${1:-0}" 'BEGIN { printf "%.1f", kib / 1048576 }'
@@ -145,7 +153,10 @@ run_sampler() {
     next_stall=${#stall_rungs[@]}
     next_headroom=${#headroom_rungs[@]}
   else
-    : >"${samples}" 2>/dev/null || true
+    # 2>/dev/null stands first, here and where a sample is appended: bash
+    # takes redirections in their order, and one that follows the file's
+    # would leave the message of a file that cannot be written in the log.
+    : 2>/dev/null >"${samples}" || true
   fi
   while true; do
     local now clock total available swap_total swap_free swap_used
@@ -159,7 +170,7 @@ run_sampler() {
       /^SwapTotal:/ { swap_total = $2 }
       /^SwapFree:/ { swap_free = $2 }
       END { print total + 0, available + 0, swap_total + 0, swap_free + 0 }
-    ' /proc/meminfo 2>/dev/null)
+    ' "${meminfo}" 2>/dev/null)
     total="${total:-0}"
     available="${available:-0}"
     swap_total="${swap_total:-0}"
@@ -171,7 +182,7 @@ run_sampler() {
     read -r some full < <(awk '
       { for (i = 2; i <= NF; i++) if ($i ~ /^avg60=/) { sub(/^avg60=/, "", $i); value[$1] = $i } }
       END { print value["some"] + 0, value["full"] + 0 }
-    ' /proc/pressure/memory 2>/dev/null)
+    ' "${pressure}" 2>/dev/null)
     some="${some:-0}"
     full="${full:-0}"
     oom_kernel="$(awk '$1 == "oom_kill" { print $2 }' "${vmstat}" 2>/dev/null)"
@@ -196,7 +207,7 @@ run_sampler() {
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
       "${now}" "${clock}" "${total}" "${available}" "${swap_total}" "${swap_used}" \
       "${some}" "${full}" "${oom}" "${disk}" "${largest}" \
-      "${group_anon}" "${group_swap}" "${group_full}" "${group_kills}" "${oom_kernel}" >>"${samples}" 2>/dev/null || true
+      "${group_anon}" "${group_swap}" "${group_full}" "${group_kills}" "${oom_kernel}" 2>/dev/null >>"${samples}" || true
 
     reason=""
     while ((next_swap < ${#swap_rungs[@]})) && ((swap_total > 0)) &&

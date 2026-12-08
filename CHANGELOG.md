@@ -82,6 +82,22 @@ them.
   behaviour is unchanged: an agent that loads the skill is told one more
   sentence.
 
+- A compaction no longer keeps a session idle after its run. With a memory
+  store, finalizing a compaction built the session's whole semantic memory
+  index again from the database: every row the session had ever compacted was
+  embedded and inserted once more, between the run's commit and its
+  settlement, where the session starts nothing further. The wait followed the
+  session's age, not the compaction. Measured with the default ranking
+  policy it was about 3 seconds at 1,000 memory rows, 95 seconds at 10,000
+  and 12 minutes at 50,000, and `compaction_completed` arrived that long
+  after the run had ended. A finalization now adds only its own compaction's
+  rows to an index that is loaded and holds the session's rows (about 12 ms
+  a row at 10,000 rows in the same measurement), and does no index work for
+  a session whose index is not loaded: that session's first memory search
+  loads it, as before. An index that another process's writes have left
+  behind is still built again. Search results and the stored format are
+  unchanged.
+
 ### Security
 
 - `serde_json` is updated from 1.0.154 to 1.0.157 for RUSTSEC-2026-0649 and

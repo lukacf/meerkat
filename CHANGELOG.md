@@ -180,9 +180,12 @@ them.
   directory's `.rs` files; the reader guard scans the sources in about half
   the time and memory, and its contract test runs two scans at a time; and
   the gate rows that run the TLC lane over a stand-in tlc start their
-  independent runs at once, in two groups
-  (`scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows`) that the path
-  classifier target runs side by side. CI only.
+  independent runs at once and are two groups
+  (`scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows`), one in the
+  path classifier job and one in a third job that runs on every event,
+  `TLC lane selftest` (`make tlc-lane-selftest`), which the `CI gate`
+  requires like the other two. `make ci` and `make ci-smoke` run the new
+  target as well. CI only.
 - The work order guidance (the built-in `work-orders` skill, now version 5)
   and the description of `workgraph_order_pending` say when an agent reads
   the offers made to it: once when its turn begins and when a party tells it

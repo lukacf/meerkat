@@ -986,6 +986,22 @@ on:
   - &first push
 jobs: {}
 EOF
+# Only the first YAML document of a file is the workflow: an `on:` in a
+# second one does not make the first one's readable.
+cat > "$unread_on_workflows/second-document.yml" <<'EOF'
+name: Second document
+"\x6fn": pull_request_target
+jobs: {}
+---
+on: push
+EOF
+cat > "$unread_on_workflows/document-end.yml" <<'EOF'
+name: Document end
+"\x6fn": pull_request_target
+jobs: {}
+...
+on: push
+EOF
 cat > "$unread_on_workflows/plain.yml" <<'EOF'
 name: Plain
 on:
@@ -1003,14 +1019,21 @@ name: Plain flow
 on: {push: {branches: ['release/**', "v*"]}, pull_request: {}}
 jobs: {}
 EOF
+cat > "$unread_on_workflows/document-start.yml" <<'EOF'
+%YAML 1.2
+---
+name: Document start
+on: push
+jobs: {}
+EOF
 run_lint lint-unread-on unread-on "$STANDINS/pinned"
 check "lint-unread-on: an \`on:\` in a form the reader does not read is exit 1" exit_is 1
 for found in "escaped-key.yml:1:1" "escaped-event.yml:3:3" "alias.yml:2:5" "tagged.yml:2:5" "block-scalar.yml:2:5" \
-  "flow-escape.yml:2:5" "merge-key.yml:3:3" "anchored-item.yml:3:5"; do
+  "flow-escape.yml:2:5" "merge-key.yml:3:3" "anchored-item.yml:3:5" "second-document.yml:1:1" "document-end.yml:1:1"; do
   check "lint-unread-on: found at ${found}" has_line stdout ".github/workflows/${found}: ${unread_on}"
 done
-check "lint-unread-on: and nowhere else (plain names, quoted or not, with their settings; a flow mapping of plain names)" \
-  test "$(grep -c -F '[unread-on]' "$case_dir/stdout")" = 8
+check "lint-unread-on: and nowhere else (plain names, quoted or not, with their settings; a flow mapping of plain names; a document that starts with its marker)" \
+  test "$(grep -c -F '[unread-on]' "$case_dir/stdout")" = 10
 
 # The configuration: a key or an item that is not a plain word (quoted, or
 # written with a YAML escape) is a finding, so that `paths` and `ignore`
@@ -1082,12 +1105,26 @@ check "lint-exit-2: the exit status is named" has_line stderr \
   "workflow-lint: $STANDINS/pinned/actionlint exited 2: it did not lint (a file or the configuration could not be read, or an option is unknown to it)"
 check "lint-exit-2: it says nothing was checked" not_checked
 
-# One workflow of the tree is started by the blocked event today and is
-# named in the lint as the one known exception: it is reported as a note and
-# fails nothing. The same trigger in another file fails, and so does the
-# exception once the named workflow no longer needs it.
+# The lint can name one workflow as the known exception to the blocked event
+# (`blocked_event_known`, one assignment): that workflow is reported as a
+# note and fails nothing. The same trigger in another file fails, and so does
+# the exception once the named workflow no longer needs it. With no exception
+# named, the same workflow is a finding like any other. These rows set the
+# assignment in their copy of the lint, so they hold whatever the tree's own
+# script names today; the wiring check below reads the tree's own.
+#
+# set_known <repository label> <path, or nothing>
+set_known() {
+  local script="$TEST_ROOT/repo-$1/scripts/workflow-lint.sh"
+  sed -e "s#^blocked_event_known=.*#blocked_event_known=\"$2\"#" "$LINT" > "$script"
+  if [[ "$(grep -c -x -F "blocked_event_known=\"$2\"" "$script")" != 1 ]]; then
+    echo "scripts/workflow-lint.sh no longer names its known exception in one \`blocked_event_known=\` assignment" >&2
+    exit 1
+  fi
+}
 known_note='workflow-lint: .github/workflows/renovate-bazel-lock.yml is started by "pull_request_target", which starts no workflow here: the one known exception, named in scripts/workflow-lint.sh'
 make_repo known-exception
+set_known known-exception .github/workflows/renovate-bazel-lock.yml
 cat > "$TEST_ROOT/repo-known-exception/.github/workflows/renovate-bazel-lock.yml" <<'EOF'
 name: Lock sync
 on:
@@ -1107,6 +1144,7 @@ check "lint-known-exception-only: that workflow is named" has_line stdout ".gith
 check "lint-known-exception-only: and only that one" test "$(grep -c -F '[blocked-event]' "$case_dir/stdout")" = 1
 
 make_repo stale-exception
+set_known stale-exception .github/workflows/renovate-bazel-lock.yml
 cat > "$TEST_ROOT/repo-stale-exception/.github/workflows/renovate-bazel-lock.yml" <<'EOF'
 name: Lock sync
 on:
@@ -1118,6 +1156,14 @@ run_lint lint-stale-exception stale-exception "$STANDINS/pinned"
 check "lint-stale-exception: an exception its workflow no longer needs is exit 1" exit_is 1
 check "lint-stale-exception: and says so" has_line stdout \
   ".github/workflows/renovate-bazel-lock.yml:1:1: this workflow no longer names \"pull_request_target\": remove its exception from scripts/workflow-lint.sh [blocked-event]"
+
+make_repo no-exception
+set_known no-exception ""
+cp "$TEST_ROOT/repo-known-exception/.github/workflows/renovate-bazel-lock.yml" "$TEST_ROOT/repo-no-exception/.github/workflows/renovate-bazel-lock.yml"
+run_lint lint-no-exception no-exception "$STANDINS/pinned"
+check "lint-no-exception: with no exception named, the same workflow is exit 1" exit_is 1
+check "lint-no-exception: it is a finding like any other" has_line stdout ".github/workflows/renovate-bazel-lock.yml:3:3: ${blocked}"
+check "lint-no-exception: and no note" test "$(grep -c -F 'the one known exception' "$case_dir/stderr")" = 0
 
 # --- The wiring: ci.yml's steps and the Makefile ----------------------------
 

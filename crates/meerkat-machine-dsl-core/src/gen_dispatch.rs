@@ -797,7 +797,7 @@ fn gen_strict_transition_chain(
                         .unwrap_or_else(|| "map".to_string());
                     quote! {
                         if #defined {
-                            #combined
+                            (#combined)
                         } else {
                             if __absent_field.is_none() {
                                 __absent_field = ::core::option::Option::Some(#field);
@@ -906,7 +906,7 @@ fn gen_transition_chain_inner(
                             #[cfg(debug_assertions)]
                             { #arm }
                             #[cfg(not(debug_assertions))]
-                            { #combined }
+                            { (#combined) }
                         }
                     }
                 } else {

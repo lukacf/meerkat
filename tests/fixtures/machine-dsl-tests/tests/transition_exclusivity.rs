@@ -33,6 +33,8 @@ machine! {
         input ProbeInput {
             Overlap { value: u64 },
             Exclusive { value: u64 },
+            BlockGuards { value: u64, flag: bool },
+            StrictBlockGuards { key: String, value: u64, flag: bool },
             Seed { key: String, on_left: bool },
             Strict { key: String },
             Fallback { enabled: bool },
@@ -73,6 +75,36 @@ machine! {
             per_phase [Open]
             on input Exclusive { value }
             guard { value == 1 }
+            update { self.chosen = 2; }
+            to Open
+        }
+        transition BlockGuardsFirst {
+            on input BlockGuards { value, flag }
+            guard { if value == 0 { true } else { false } }
+            guard { flag }
+            update { self.chosen = 1; }
+            to Open
+        }
+        transition BlockGuardsSecond {
+            on input BlockGuards { value, flag }
+            guard { value == 1 }
+            guard { flag }
+            update { self.chosen = 2; }
+            to Open
+        }
+        transition StrictBlockGuardsFirst {
+            on input StrictBlockGuards { key, value, flag }
+            guard { if value == 0 { true } else { false } }
+            guard { flag }
+            guard { self.left.get_copied(key).get("value") == 1 }
+            update { self.chosen = 1; }
+            to Open
+        }
+        transition StrictBlockGuardsSecond {
+            on input StrictBlockGuards { key, value, flag }
+            guard { value == 1 }
+            guard { flag }
+            guard { self.left.get_copied(key).get("value") == 1 }
             update { self.chosen = 2; }
             to Open
         }
@@ -260,6 +292,56 @@ fn exclusive_and_unmatched_guards_keep_their_dispatch_result() {
     apply(&mut a, ProbeInput::Close);
     assert!(matches!(
         ExclusivityProbeMutator::apply(&mut a, ProbeInput::Overlap { value: 1 }),
+        Err(ExclusivityProbeTransitionError::GuardRejected { .. })
+    ));
+    assert_eq!(a.state().chosen, 0);
+}
+
+#[test]
+fn leading_block_guard_combines_with_following_guards() {
+    for (value, chosen) in [(0, 1), (1, 2)] {
+        let mut a = ExclusivityProbeAuthority::new();
+        apply(&mut a, ProbeInput::BlockGuards { value, flag: true });
+        assert_eq!(a.state().chosen, chosen);
+    }
+    for (value, flag) in [(0, false), (1, false), (2, true)] {
+        let mut a = ExclusivityProbeAuthority::new();
+        assert!(matches!(
+            ExclusivityProbeMutator::apply(&mut a, ProbeInput::BlockGuards { value, flag }),
+            Err(ExclusivityProbeTransitionError::GuardRejected { .. })
+        ));
+        assert_eq!(a.state().chosen, 0);
+    }
+}
+
+#[test]
+fn leading_block_guard_preserves_strict_read_refusal() {
+    for (value, chosen) in [(0, 1), (1, 2)] {
+        let input = || ProbeInput::StrictBlockGuards {
+            key: "k".into(),
+            value,
+            flag: true,
+        };
+        let mut a = seeded(true, false);
+        apply(&mut a, input());
+        assert_eq!(a.state().chosen, chosen);
+        let mut absent = seeded(false, false);
+        assert!(matches!(
+            ExclusivityProbeMutator::apply(&mut absent, input()),
+            Err(ExclusivityProbeTransitionError::AbsentMapKey { field: "left", .. })
+        ));
+        assert_eq!(absent.state().chosen, 0);
+    }
+    let mut a = seeded(false, false);
+    assert!(matches!(
+        ExclusivityProbeMutator::apply(
+            &mut a,
+            ProbeInput::StrictBlockGuards {
+                key: "k".into(),
+                value: 0,
+                flag: false
+            }
+        ),
         Err(ExclusivityProbeTransitionError::GuardRejected { .. })
     ));
     assert_eq!(a.state().chosen, 0);

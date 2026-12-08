@@ -37,50 +37,105 @@ them.
 
 ### Breaking
 
-- Behaviour-only (not measured by the gate): `tool_catalog_search` answers permitted tools only. A tool the session's tool filters do not allow, or that a closed tool grant gate holds back, has no row in a search and is not counted in `total_matches`. Such a tool used to be returned with its name, its description and the status `blocked_by_filter`; that status is no longer produced, and neither the name nor the description of such a tool is in a search result (for a gated tool, the description could be read there before a grant and no longer can). The deferred-catalog notice and its typed delta do not offer a tool the filters do not allow: it is not announced as available, a tool that was never offered is never named, and a tool that was announced, is still deferred and is later disallowed is reported once as no longer available, as a tool its source dropped is. A search whose tool scope cannot be read names no entry: it returns no result and `temporarily_unavailable` as its `empty_result_status`, where it returned one row per deferrable entry. Tool load and call behaviour is unchanged: a load of such a tool is refused (`not_filterable`) and a call of it is refused by the session's tool policy, as before. The filters are the session's standing ones (the tools its model can use, an inherited ceiling, the launch tool policy, a staged filter); a single turn's overlay is not consulted. A reader of search results that looked for a `blocked_by_filter` row to learn that a tool is denied finds no row now; read a denial from the host's own tool policy.
+- **Readers of `tool_catalog_search` results (behavior change, not measured by the gate):** `tool_catalog_search` answers permitted tools only. A tool the session's tool filters do not allow, or that a closed tool grant gate holds back, has no row in a search and is not counted in `total_matches`. Such a tool used to be returned with its name, its description and the status `blocked_by_filter`; that status is no longer produced, and neither the name nor the description of such a tool is in a search result (for a gated tool, the description could be read there before a grant and no longer can). The deferred-catalog notice and its typed delta do not offer a tool the filters do not allow: it is not announced as available, a tool that was never offered is never named, and a tool that was announced, is still deferred and is later disallowed is reported once as no longer available, as a tool its source dropped is. A search whose tool scope cannot be read names no entry: it returns no result and `temporarily_unavailable` as its `empty_result_status`, where it returned one row per deferrable entry. Tool load and call behaviour is unchanged: a load of such a tool is refused (`not_filterable`) and a call of it is refused by the session's tool policy, as before. The filters are the session's standing ones (the tools its model can use, an inherited ceiling, the launch tool policy, a staged filter); a single turn's overlay is not consulted. A reader of search results that looked for a `blocked_by_filter` row to learn that a tool is denied finds no row now; read a denial from the host's own tool policy.
 
 ### Added
 
-- `tool_catalog_search` reads a query of several words. The query is split at whitespace and read without regard to case, and a deferred tool that holds at least one of the words in its name or description is found. A tool that holds the whole query as one phrase is listed first, then the tools that hold more of its words; tools that match alike keep catalog order. The limit is applied after that order, and `total_matches` counts every match. Until now the whole query was matched as one substring, so a query such as `calendar event` found a tool only where those two words stood next to each other. A query of one word answers what it answered before, in the same order. A query of several words separated by single spaces still lists first, in catalog order, the tools that hold it as one phrase, which are the rows it answered before; the tools that hold only some of its words follow. A query of whitespace alone lists every deferred tool, as an empty or absent query does; it used to match nothing. The search tool's description and the description of its `query` argument tell the model so. A session that mounts the mob tools (a mob member whose profile sets `mob = true`) has no deferred catalog and so nothing to search: it is sent every tool definition in every request, as before.
-
+- Transition-exclusivity checks now justify twelve live-context deferral/replay
+  pairs using the existing channel-binding invariant, with controls that remove
+  each necessary assumption. The TLC witness reaches close and recovery
+  deferrals and delivered replay in all three phases, checks eighteen required
+  actions, and rejects missing coverage, a broken binding invariant and a
+  reachable close/replay overlap. These are conditional proofs and bounded
+  reachable paths; the structural baseline remains 218 pairs. The measured
+  Meerkat action-coverage limit tightens from 36 to 27 pairs with neither arm
+  executed; the original CI profile's 117 empty-domain pairs stay visible.
 - `meerkat-store-conformance`: the host store chapter's
   `an_acquire_dropped_part_way` row, after
   `reacquire_lists_another_writers_commits`. Once every lease lapsed, the
-  holder's exclusive acquire on its own handle is polled once and dropped,
-  as Core drops an acquire of its re-acquire at its timeout, and the holder
-  acquires again on that handle. The store says what the dropped call left
-  by how it answers a commit and a renew of the holder's own token: it
-  serves them, or answers `Unavailable` (an unfinished acquire stands above
-  the token, no higher token is granted, nothing of the batch was applied
-  and the renew gave its caller no lease), or answers `FencedOut` naming
-  the token it granted the dropped call, which must renew as the current
-  token does. After `Unavailable` a new process acquires exclusively, and
-  the unfinished acquire must not stand in its way: it must be granted, or
-  be held by a higher token the store granted meanwhile, so a lease is live
-  in every case; where the refused renew left a lease that other processes
-  count, it is first held by the holder's own token, and acquires again
-  once every lease lapsed again. The handle's next exclusive acquire must
-  then answer `Held` naming the live holder or a later one, never a grant,
-  and the takeover after it a token above every token the store named, with
-  the holder's remaining lease. A commit acknowledged while no higher token
-  was granted must stay visible to the end, and a refused one must show
-  nowhere. An acquire that answers at its first poll is not dropped, and the
-  row checks nothing more. A pass is necessary, not proof: Core's timeout
-  can drop an acquire at any of its waits, and the row drops it at the
-  first, so it sees what a handle keeps only as far as the acquire got by
-  then. The row can fail a store that passed the chapter before (see
-  Upgrade notes), and it calls `HostStoreFactory::lapse_fence_leases` once
-  more, four times in the chapter, and a fifth time for a store whose
-  refused renew left a lease, so a factory that waits leases out runs one
-  lease longer, or two. The crate's tests run the reference store behind a
-  handle whose acquire stops part way. Five shapes must pass: one for each
-  answer to the holder's own token, one that records the renew it refuses,
-  and one whose store grants the dropped call before the next process
-  acquires. The handles that must fail the row answer a later acquire from
-  what they kept of the dropped one (the grant it was given, the decision
-  that it may go on, the lease it read), or name a token nobody was
-  granted: in `FencedOut` to the holder's token, or as the holder in
-  `Held`.
+  holder's exclusive acquire on its own handle is dropped part way, as Core
+  drops an acquire of its re-acquire at its timeout, and the holder acquires
+  again on that handle. The row does this once at the acquire's first wait,
+  and once more at each further point the factory names:
+  `HostStoreFactory::further_acquire_drops`, a provided method that names
+  none by default, answers `AcquireDrop::AfterWakes(n)` (at the wait after
+  `n` wakes of the acquire) or `AcquireDrop::After(duration)` (after a time,
+  as Core's timeout drops it; native targets only). In each pass the store
+  says what the dropped call left by how it answers a commit and a renew of
+  the holder's own token: it serves them, or answers `Unavailable`
+  (nothing of the batch was applied and the renew gave its caller no
+  lease), or answers `FencedOut` naming a token above the holder's. A
+  token that was answered `FencedOut` must never be accepted again: a
+  renew after a commit that answered it must not succeed, and the same
+  commit sent again must not land. The row was not returned the token
+  such an answer names, so it never presents that token for a renew and
+  rests no step on it, and the commit and the renew may name different
+  tokens. After a renew that did not succeed a new process acquires
+  exclusively, and the unfinished acquire must not stand in its way: it
+  must be granted, or be
+  held by a token above the holder's, the dropped call's grant, and it
+  then takes the fence over, so the lease of a token a call was returned
+  is live in every case; where the refused renew left a lease that other
+  processes count, the new process is first held by the holder's own
+  token, and acquires again once every lease lapsed again. The handle's
+  next exclusive acquire must then answer `Held` naming that live holder
+  or a later one, never a grant, and the takeover after it a token above
+  every token the store named or returned, with the live holder's
+  remaining lease. A commit that carries a token the store named and no
+  call was returned must not land after that takeover. A commit
+  acknowledged while no higher token was granted must stay visible to the
+  end, and a refused one must show nowhere. An acquire that answers before
+  its drop point is not dropped, and that pass checks nothing more. The
+  leases a pass lets lapse may let through an acquire that an earlier pass
+  dropped: the pass's acquire is then held by that grant before its drop
+  point, the holder takes the fence over, every lease lapses again, and
+  the pass starts again at the same point. The row takes that answer for a
+  late grant only once it has dropped an acquire, and at most four times
+  in one pass, a bound of its own. Before it has dropped one, no call of
+  the row is unanswered, and an acquire held by a higher token fails, as it
+  does wherever the chapter acquires once every lease lapsed. The row does
+  not count the tokens a store names. A pass is necessary, not proof: Core's timeout can
+  drop an acquire at any of its waits, and each pass sees what a handle
+  keeps only as far as the acquire got by its drop point. Dropped at its
+  first wait, an acquire that first waits before it has read or written
+  anything shows nothing of it: a factory names the points where its
+  store's acquire stands between its store calls. The row tells the factory
+  each answer it took, one line each: `HostStoreFactory::row_note`, a
+  provided method that prints the line to standard error. The row can fail
+  a store that passed the chapter before (see Upgrade notes). Each pass
+  calls `HostStoreFactory::lapse_fence_leases` once, once more for a store
+  whose refused renew left a lease, and once more for each start after a
+  late grant: with no further drop point that
+  is four times in the chapter, or five, so a factory that waits leases out
+  runs one lease longer, or two. The crate's tests run the reference store
+  behind a handle whose acquire stops part way. Five shapes must pass: one
+  for each answer to the holder's own token, one that records the renew it
+  refuses, and one whose store grants the dropped call before the next
+  process acquires. The handles that must fail the row answer a later
+  acquire from what they kept of the dropped one (the grant it was given,
+  the decision that it may go on, the lease it read), name a token nobody
+  was granted (in `FencedOut` to the holder's token, or as the holder in
+  `Held`), accept a token again that was answered `FencedOut`, land a
+  commit that was refused or one under a token no call was returned, or
+  grant a token while no acquire of the row is unanswered. Handles that serve only the tokens their
+  own acquires returned must pass, and so must handles that void the
+  grant of an acquire their caller dropped, whenever they void it. Whether
+  a store may void such a grant is for the contract to say, not for the
+  row. Where the handle's acquire waits before its read, as an acquire
+  behind a network does, those handles pass at the first wait and fail at a
+  further drop point, and a drop after a time reaches the `Unavailable`
+  branch.
+
+- `tool_catalog_search` reads a query of several words. The query is split at whitespace and read without regard to case, and a deferred tool that holds at least one of the words in its name or description is found. A tool that holds the whole query as one phrase is listed first, then the tools that hold more of its words; tools that match alike keep catalog order. The limit is applied after that order, and `total_matches` counts every match. Until now the whole query was matched as one substring, so a query such as `calendar event` found a tool only where those two words stood next to each other. A query of one word answers what it answered before, in the same order. A query of several words separated by single spaces still lists first, in catalog order, the tools that hold it as one phrase, which are the rows it answered before; the tools that hold only some of its words follow. A query of whitespace alone lists every deferred tool, as an empty or absent query does; it used to match nothing. The search tool's description and the description of its `query` argument tell the model so. A session that mounts the mob tools (a mob member whose profile sets `mob = true`) has no deferred catalog and so nothing to search: it is sent every tool definition in every request, as before.
+- `MobBuilder::create_or_destroy` (`meerkat-mob`): a create that destroys
+  the mob it created when it fails after it wrote the mob's creation. The
+  mob is resumed only to be torn down, with its destroy admitted before
+  anything of it starts, and the host's activation hook is not asked. The
+  failure is a `MobCreateFailure`: the create's own error, and
+  `creation_kept`, which is set when that destroy could not complete and the
+  storage still holds the mob. `MobBuilder::create` is unchanged for such a
+  failure: it leaves the mob created and not started, and a retry is
+  `MobBuilder::resume`.
 
 - `meerkat-core`: the documentation of `HostStore::acquire_fence` and the
   host store reference say that a store whose acquire takes several store
@@ -103,6 +158,13 @@ them.
 
 ### Changed
 
+- Transition-exclusivity checking now connects strict and tolerant map reads
+  at known keys and carries equality through pure map reads and set membership.
+  This closes twelve Mob work-rejection proof gaps without changing runtime
+  guards or invariants. The maintained Mob TLC supplement requires checked
+  successors from all nine Running refusal classifications and exercises
+  missing-action and reachable-overlap controls.
+
 - **The self-tests that run on every CI event fit a pull request's budget
   again.** The two jobs that run the planner's self-tests on every event
   (`make ci-lanes-selftest`, `make path-classifier-selftest`) had grown to
@@ -119,8 +181,30 @@ them.
   independent runs at once, in two groups
   (`scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows`) that the path
   classifier target runs side by side. CI only.
+- The work order guidance (the built-in `work-orders` skill, now version 5)
+  and the description of `workgraph_order_pending` say when an agent reads
+  the offers made to it: once when its turn begins and when a party tells it
+  of an order, never in a loop and not between tool calls. The guidance said
+  "when you start work" with no bound, which a model could read as every
+  round. A session that holds the earlier text is given the new one once, as
+  a skill-context block at its next fresh run start, and keeps the earlier
+  text beside it; a session on a governed runtime, or one built without a
+  skill engine, is not given it and keeps the earlier text. The tools answer
+  as before.
 
 ### Fixed
+
+- WebRTC and WebSocket token-admission guards now require a known token before
+  selecting the consumed-token arm. This removes twenty guard overlaps while
+  preserving the released 0.9.21 error priority, including for recovered states
+  with a consumed token but no token-map entry. No new recovery invariant, input
+  or effect is introduced; unknown tokens keep their binding/not-found errors.
+
+- Image-admission guards no longer overlap when a scoped image operation is
+  already active and a new request also lacks approval or has been denied.
+  The 0.9.21 dispatch priority is preserved: scoped conflict precedes both
+  approval refusals, so no caller is answered differently. The fix removes
+  six overlapping transition pairs across Idle, Attached and Running.
 
 - Image terminal classification guards now select exactly one outcome when
   provider HTTP status and error code imply different failures. Existing
@@ -134,6 +218,48 @@ them.
   still marks the member retiring and advances the epoch once. This corrects
   a latent behavior of the public machine API; the runtime currently has no
   caller of this signal.
+
+- A failed hosted mob create now cleans up a written creation or, if that
+  cleanup fails, quarantines the retained store for this process. Through the
+  hosted mob set (the mob tools, `mob/create`, mobpack creates, a
+  session's delegation mob, temporary councils), a create that failed after
+  it wrote the mob's creation record left that mob in its store: the next
+  create under the id answered that the mob exists, or the quarantine of
+  its store, and a restart restored and ran a mob that no create had
+  answered for. Two causes were common: the supervisor's participant name
+  was still held by a live mob under the same id
+  (`ParticipantNameOccupied`), and the host's activation hook refused. Now:
+  - The supervisor's participant name is claimed before the create writes
+    anything, also for a direct `MobBuilder::create`. A create refused at
+    the name writes nothing, and the same create succeeds once the holder
+    has ended, as the refusal's text says.
+  - A create that fails later destroys the mob it created before it
+    answers, and the store file it made is removed. The caller is answered
+    the create's own failure, and a retry is a create.
+  - When that destroy cannot complete, the create answers
+    `MobError::MobQuarantined` (`resume_refused`), whose cause is why the
+    mob could not be destroyed. The create's own failure is not in that
+    answer: it is in two log lines that carry the mob's id (an error from
+    the builder, a warning from the hosted mob set). The store is kept as
+    found and the id is not free. Until the host is started again, nothing
+    starts the mob without an explicit retry of its restore. The
+    quarantine is not kept across a restart: the next start restores the
+    kept store like any other stored mob, so with the default restore
+    policy the mob is then managed and running without a retry, although
+    its create answered an error. A destroy clears it.
+  - A create that fails before it wrote a creation no longer leaves an
+    empty store file under the persistent root. A store file at the mob's
+    place that holds no mob is removed when the create fails, whether or
+    not that create made the file, as the restore sweeps an empty store.
+
+  For a Rust host that drives `MobBuilder` itself: `create` is unchanged
+  for a failure after the mob's creation was written (the mob stays in the
+  storage, and a retry is `resume`). The new `create_or_destroy` is what
+  destroys that mob again, and the hosted mob set, which calls it, is what
+  removes a refused create's store file.
+
+  A create whose process ends before it answered may still have created
+  the mob: the next start restores it, and a retry answers that it exists.
 
 - Replayed assistant transcript deltas for discarded realtime responses are
   ignored as duplicates instead of returning an ambiguous-transition error.
@@ -155,6 +281,32 @@ them.
   delivery, with `StaleSessionBinding` reserved for the remaining stale-session
   cases.
 
+- The mobs guide, the built-in tools reference and the documentation of
+  `MobHandle::member_recorded_progress` said more than the mob does. They
+  said that the mob records a member's work in flight and health class when
+  the member's status is read. The mob records them when a status read
+  (`MobHandle::member_status`, `mob_check_member`) observes the member: the
+  member's session answers the read within the short time the read waits
+  for it. A member in a turn answers only when the turn ends, so a status
+  read that meets it in a turn longer than that wait is answered with the
+  run state the runtime reports and health `unknown`, and records nothing.
+  `member_recorded_progress` and the `mob_member_load` tool then answer the
+  facts of the last status read that observed the member, and no observed
+  fact for a member none has observed, however often its status was read.
+  The three places now say so. Behaviour is unchanged.
+
+- The upgrade guide says what work orders add to the tools of a mob member
+  on a Meerkat Meta gateway. A member that has the WorkGraph tools is
+  offered the nine `workgraph_order_*` tools as well, and no note said so,
+  what they cost or how to leave them out. The guide now names the nine,
+  says that their definitions (about 19 KB as compact JSON) are part of
+  every model request of such a member and that the `work-orders` text is
+  provided according to the session and host, shows the `tools.deny` list that keeps them
+  from a profile's members (a denied tool is not sent to the model and its
+  calls are refused), and says that an earlier release refuses to build a
+  member whose deny list holds these names. The tools and their behaviour
+  are unchanged.
+
 - The WorkGraph reference and the stock `workgraph-workflow` skill say how a
   `blocked` item ends. It holds no claim and cannot take one, so it is closed
   directly with `workgraph_close`, with no claim first, by any caller that has
@@ -166,6 +318,18 @@ them.
   completion policy decides a close as `completed` only. WorkGraph's
   behaviour is unchanged: an agent that loads the skill is told one more
   sentence.
+
+- A work order list that names a party (`workgraph_order_pending`,
+  `workgraph_order_list`, and the same reads of the order service) no longer
+  reads the orders of other parties in a SQLite WorkGraph store. The party is
+  now part of the store's query, as a first cut on the stored record, and the
+  comparison of the decoded parties still decides which orders are listed.
+  Before, every order of the realm and namespace in the asked states was
+  decoded and then compared: an order of another party that this build could
+  not decode failed every party's list, and a party that was offered nothing
+  paid for a decode of every undecided offer of the realm. A party whose own
+  order cannot be decoded is still told so, and so is a read that names no
+  party. Nothing stored changes.
 
 ### Security
 
@@ -206,20 +370,24 @@ them.
   had got at that wait: the grant the dropped call was given, a decision
   made on what it read, or the lease it read. It fails a store whose handle
   cannot acquire again after a dropped acquire. It fails a store that
-  answers a commit or a renew of a lower token `FencedOut` naming a token
-  it has not granted: while its acquire above that token is unfinished,
-  such a store serves the call or answers `Unavailable`, and answers
-  `FencedOut` only once the higher token is granted. It fails a store whose
-  unfinished acquire stands in another process's way: once no lease is live
-  after such a renew answered `Unavailable`, that process's exclusive
-  acquire must be granted, or be held by a higher token the store granted
-  meanwhile, and an `Unavailable` there fails. And it fails a store that
+  accepts a token again after it answered that token `FencedOut`: the
+  renew after a commit that answered `FencedOut` must not succeed, and the
+  same commit sent again must not land. While its acquire above a token is
+  unfinished, a store serves that token or answers `Unavailable`, and
+  answers `FencedOut` only once a higher token is granted. It fails a store
+  whose grant is not above every token it named or returned before. It
+  fails a store whose unfinished acquire stands in
+  another process's way: once no lease is live after the holder's token
+  was refused, that process's exclusive acquire must be granted, or be
+  held by a token above the holder's, and an `Unavailable` there fails. And it fails a store that
   answers `Unavailable` or `FencedOut` to a commit it applied. A pass is
   necessary, not proof: Core's timeout can drop an acquire at any of its
-  waits, the row drops it at the first, and an acquire that first waits
-  before it has read or written anything is dropped with nothing kept. A
-  store whose acquire answers at its first poll is not dropped and is not
-  affected. Run the chapter against your store before you upgrade.
+  waits, the row drops it at the first unless your factory names further
+  points (`HostStoreFactory::further_acquire_drops`), and an acquire that
+  first waits before it has read or written anything is dropped there with
+  nothing kept. A store whose acquire answers at its first poll is not
+  dropped and is not affected. Run the chapter against your store before
+  you upgrade.
 
 ## [0.9.21] - 2026-12-07
 

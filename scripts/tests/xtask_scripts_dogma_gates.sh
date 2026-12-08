@@ -49,6 +49,14 @@ fail=0
 ok()  { printf '  OK:   %s\n' "$*"; pass=$((pass + 1)); }
 bad() { printf '  FAIL: %s\n' "$*"; fail=$((fail + 1)); }
 
+# pipe_has ARGS...: `grep -q ARGS` for the end of a pipe. It reads its input
+# to the end. A `grep -q` there leaves at the first match while the command
+# before it may still be writing; that command then dies of SIGPIPE, and
+# under `set -o pipefail` the pipeline fails although grep matched, or
+# passes behind a `!`. A grep that reads a file or a here-string has no such
+# writer and stays `grep -q`.
+pipe_has() { grep -c "$@" >/dev/null; }
+
 # ── #285: schema freshness gate must not mutate artifacts while validating ───
 # The emitter receives an explicit temp output directory and the
 # committed-vs-fresh diff happens against that directory, so the workspace
@@ -182,19 +190,19 @@ else
   ok "an action without TLC (.github/actions/setup-rust-ci/action.yml) stays out of the machine lanes"
 fi
 edge_out=$(printf 'crates/xtask/src/rmat_policy.rs\n' | scripts/buildbuddy-edge-changes --paths-from-stdin)
-if printf '%s' "$edge_out" | grep -Fq 'changed=true'; then
+if printf '%s' "$edge_out" | pipe_has -F 'changed=true'; then
   ok "buildbuddy-edge-changes marks rmat_policy.rs as changed"
 else
   bad "buildbuddy-edge-changes ignored rmat_policy.rs"
 fi
 edge_dogma=$(printf 'docs/architecture/meerkat-dogma.md\n' | scripts/buildbuddy-edge-changes --paths-from-stdin)
-if printf '%s' "$edge_dogma" | grep -Fq 'wasm_changed=true'; then
+if printf '%s' "$edge_dogma" | pipe_has -F 'wasm_changed=true'; then
   ok "buildbuddy-edge-changes mark_all triggers on a dogma doc"
 else
   bad "buildbuddy-edge-changes did not mark_all on a dogma doc"
 fi
 edge_internal_dogma=$(printf 'docs/internal/dogma-audits/PR759-final-ledger.md\n' | scripts/buildbuddy-edge-changes --paths-from-stdin)
-if printf '%s' "$edge_internal_dogma" | grep -Fq 'wasm_changed=true'; then
+if printf '%s' "$edge_internal_dogma" | pipe_has -F 'wasm_changed=true'; then
   ok "buildbuddy-edge-changes mark_all triggers on internal dogma audit docs"
 else
   bad "buildbuddy-edge-changes did not mark_all on internal dogma audit docs"
@@ -206,7 +214,7 @@ else
   bad "machine-authority-changed did not flag finite ownership ledger"
 fi
 edge_finite_ledger=$(printf '%s\n' "$finite_ledger" | scripts/buildbuddy-edge-changes --paths-from-stdin)
-if printf '%s' "$edge_finite_ledger" | grep -Fq 'changed=true'; then
+if printf '%s' "$edge_finite_ledger" | pipe_has -F 'changed=true'; then
   ok "buildbuddy-edge-changes marks finite ownership ledger as changed"
 else
   bad "buildbuddy-edge-changes ignored finite ownership ledger"
@@ -220,7 +228,7 @@ for baseline in crates/xtask/rmat-baseline.toml crates/xtask/ownership-baseline.
     bad "machine-authority-changed did not flag $baseline"
   fi
   edge_baseline=$(printf '%s\n' "$baseline" | scripts/buildbuddy-edge-changes --paths-from-stdin)
-  if printf '%s' "$edge_baseline" | grep -Fq 'changed=true'; then
+  if printf '%s' "$edge_baseline" | pipe_has -F 'changed=true'; then
     ok "buildbuddy-edge-changes marks $baseline as changed"
   else
     bad "buildbuddy-edge-changes ignored $baseline"
@@ -238,15 +246,15 @@ fi
 # Behavioral: a governance-only change is not reported as "no changes" and is
 # routed to the governance gate (dry-run avoids invoking cargo/make work).
 docs_gate_out=$(scripts/buildbuddy-agent-gate --dry-run -- docs/reference/machine-authority.mdx 2>&1 || true)
-if printf '%s' "$docs_gate_out" | grep -Fq 'machine-check-drift machine-authority-docs-gate runtime-authority-bypass seam-inventory rmat-audit' \
-  && ! printf '%s' "$docs_gate_out" | grep -Fq 'no build-relevant changes detected.'; then
+if printf '%s' "$docs_gate_out" | pipe_has -F 'machine-check-drift machine-authority-docs-gate runtime-authority-bypass seam-inventory rmat-audit' \
+  && ! printf '%s' "$docs_gate_out" | pipe_has -F 'no build-relevant changes detected.'; then
   ok "buildbuddy-agent-gate dry-run routes machine-authority docs to governance gate"
 else
   bad "buildbuddy-agent-gate dry-run did not route machine-authority docs"
 fi
 generated_buildbuddy_gate_out=$(scripts/buildbuddy-agent-gate --dry-run -- crates/meerkat-core/src/generated/protocol_runtime.rs 2>&1 || true)
-if printf '%s' "$generated_buildbuddy_gate_out" | grep -Fq 'machine-check-drift machine-authority-docs-gate seam-inventory rmat-audit' \
-  && ! printf '%s' "$generated_buildbuddy_gate_out" | grep -Fq 'no build-relevant changes detected.'; then
+if printf '%s' "$generated_buildbuddy_gate_out" | pipe_has -F 'machine-check-drift machine-authority-docs-gate seam-inventory rmat-audit' \
+  && ! printf '%s' "$generated_buildbuddy_gate_out" | pipe_has -F 'no build-relevant changes detected.'; then
   ok "buildbuddy-agent-gate dry-run routes generated protocol changes to governance gate"
 else
   bad "buildbuddy-agent-gate dry-run did not route generated protocol changes"
@@ -258,15 +266,15 @@ else
   bad "BuildBuddy machine-authority lanes omit machine-authority docs alignment"
 fi
 sdk_gate_out=$(scripts/buildbuddy-agent-gate --dry-run -- sdks/typescript/src/generated/types.ts sdks/python/meerkat/generated/types.py 2>&1 || true)
-if printf '%s' "$sdk_gate_out" | grep -Fq 'verify-schema-freshness verify-sdk-codegen-freshness verify-sdk-event-inventory verify-rpc-surface-alignment verify-rest-surface-alignment' \
-  && ! printf '%s' "$sdk_gate_out" | grep -Fq 'no build-relevant changes detected.'; then
+if printf '%s' "$sdk_gate_out" | pipe_has -F 'verify-schema-freshness verify-sdk-codegen-freshness verify-sdk-event-inventory verify-rpc-surface-alignment verify-rest-surface-alignment' \
+  && ! printf '%s' "$sdk_gate_out" | pipe_has -F 'no build-relevant changes detected.'; then
   ok "buildbuddy-agent-gate dry-run routes SDK generated artifacts to generated contract ratchets"
 else
   bad "buildbuddy-agent-gate dry-run did not route SDK generated artifacts"
 fi
 rest_gate_out=$(scripts/buildbuddy-agent-gate --dry-run -- crates/meerkat-rest/src/lib.rs crates/meerkat-rpc/src/session_runtime.rs 2>&1 || true)
-if printf '%s' "$rest_gate_out" | grep -Fq 'verify-schema-freshness verify-sdk-codegen-freshness verify-sdk-event-inventory verify-rpc-surface-alignment verify-rest-surface-alignment' \
-  && ! printf '%s' "$rest_gate_out" | grep -Fq 'no build-relevant changes detected.'; then
+if printf '%s' "$rest_gate_out" | pipe_has -F 'verify-schema-freshness verify-sdk-codegen-freshness verify-sdk-event-inventory verify-rpc-surface-alignment verify-rest-surface-alignment' \
+  && ! printf '%s' "$rest_gate_out" | pipe_has -F 'no build-relevant changes detected.'; then
   ok "buildbuddy-agent-gate dry-run routes RPC/REST surface changes to generated contract ratchets"
 else
   bad "buildbuddy-agent-gate dry-run did not route RPC/REST surface changes"
@@ -274,8 +282,8 @@ fi
 
 # ── #266: dogma doctrine mirror is a CI gate ─────────────────────────────────
 echo "#266 dogma skill doctrine mirror is gated in CI:"
-if grep -E '^ci:' Makefile | grep -Fq 'sync-meerkat-dogma-skill-docs' \
-  && grep -E '^ci-smoke:' Makefile | grep -Fq 'sync-meerkat-dogma-skill-docs'; then
+if grep -E '^ci:' Makefile | pipe_has -F 'sync-meerkat-dogma-skill-docs' \
+  && grep -E '^ci-smoke:' Makefile | pipe_has -F 'sync-meerkat-dogma-skill-docs'; then
   ok "ci and ci-smoke both depend on sync-meerkat-dogma-skill-docs"
 else
   bad "ci/ci-smoke do not both depend on sync-meerkat-dogma-skill-docs"
@@ -298,12 +306,12 @@ echo "lane row groups are both run:"
 make_recipe() {
   awk -v target="$1:" '$0 == target || index($0, target " ") == 1 { on = 1; next } on && /^\t/ { print; next } on { exit }' Makefile
 }
-if make_recipe path-classifier-selftest-gates | grep -Fq 'scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows witness' \
-  && make_recipe tlc-lane-selftest | grep -Fq 'scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows parts' \
-  && make_recipe path-classifier-selftest | grep -Eq '(^| )path-classifier-selftest-gates( |$)' \
-  && make_recipe path-classifier-selftest | grep -Eq '(^| )tlc-lane-selftest( |$)' \
-  && grep -E '^ci:' Makefile | grep -Eq ' path-classifier-selftest( |$)' \
-  && grep -E '^ci-smoke:' Makefile | grep -Eq ' path-classifier-selftest( |$)' \
+if make_recipe path-classifier-selftest-gates | pipe_has -F 'scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows witness' \
+  && make_recipe tlc-lane-selftest | pipe_has -F 'scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows parts' \
+  && make_recipe path-classifier-selftest | pipe_has -E '(^| )path-classifier-selftest-gates( |$)' \
+  && make_recipe path-classifier-selftest | pipe_has -E '(^| )tlc-lane-selftest( |$)' \
+  && grep -E '^ci:' Makefile | pipe_has -E ' path-classifier-selftest( |$)' \
+  && grep -E '^ci-smoke:' Makefile | pipe_has -E ' path-classifier-selftest( |$)' \
   && grep -Fxq '        run: make path-classifier-selftest' .github/workflows/ci.yml; then
   ok "the witness and parts groups of the lane rows each have a Make target, path-classifier-selftest runs both, and make ci, make ci-smoke and CI run it"
 else
@@ -2265,8 +2273,8 @@ done
 lane_part_run machine-verify || failed_parts+=" machine-verify"
 mv_out="$(cat "$shard_outputs/machine-verify")"
 if [ -z "$failed_parts" ] && [ ! -s "$census_tmp/main/findings" ] \
-  && printf '%s\n' "$mv_out" | grep -Fq 'running bounded adaptive_mob_bundle layer_terminal_feedback TLC witness' \
-  && ! (for shard in $audit_shards; do cat "$shard_outputs/$shard"; done) | grep -Fq 'running bounded adaptive_mob_bundle'; then
+  && printf '%s\n' "$mv_out" | pipe_has -F 'running bounded adaptive_mob_bundle layer_terminal_feedback TLC witness' \
+  && ! (for shard in $audit_shards; do cat "$shard_outputs/$shard"; done) | pipe_has -F 'running bounded adaptive_mob_bundle'; then
   ok "TLC lane parts: each hand audit runs in exactly one shard, every shard runs one, machine-verify runs none, and the shards cover the whole lane ($(cat "$census_tmp/main/counts"))"
 else
   bad "TLC lane parts drop, duplicate, or misplace a hand audit, leave a shard without one, or the machine-verify part runs one${failed_parts:+ (failed parts over the stand-in tlc:${failed_parts})}"
@@ -2449,8 +2457,8 @@ PATH="$tlc_env_tmp:$PATH" \
   || decision_unknown_part_rc=$?
 if [ "$decision_whole_rc" = 0 ] \
   && [ "$(printf '%s\n' "$decision_whole_runs" | grep -cx 'safety')" -eq 1 ] \
-  && printf '%s\n' "$decision_whole_runs" | grep -q '^witness ' \
-  && printf '%s\n' "$decision_whole_runs" | grep -q '^mutant ' \
+  && printf '%s\n' "$decision_whole_runs" | pipe_has '^witness ' \
+  && printf '%s\n' "$decision_whole_runs" | pipe_has '^mutant ' \
   && [ -z "$(printf '%s\n' "$decision_shard_runs" | uniq -d)" ] \
   && [ "$decision_shard_runs" = "$decision_whole_runs" ] \
   && [ "$decision_unknown_part_rc" = 2 ]; then
@@ -2862,7 +2870,7 @@ split_case() {
     return 0
   fi
   found="$(lane_split_findings "$split_tmp/runs-$name")"
-  if ! printf '%s\n' "$found" | grep -F -- "$expected" | grep -qF -- "$run"; then
+  if ! printf '%s\n' "$found" | grep -F -- "$expected" | pipe_has -F -- "$run"; then
     split_case_failures+=" $name"
     printf '%s\n' "$found" | cut -c1-600 | sed "s/^/    split-case-$name| /"
   fi
@@ -2980,7 +2988,7 @@ absent_out="$(PATH="$absent_tlc_tmp:$PATH" \
   TLC_WORKERS=1 bash specs/machines/mob_machine/member_residency_audit.sh 2>&1)" || absent_rc=$?
 if [ "$absent_rc" != 0 ] \
   && printf '%s\n' "$absent_out" \
-    | grep -Fq "wake run: ResolveMemberRevivalBoundStaleRunning never fired (coverage 'absent')"; then
+    | pipe_has -F "wake run: ResolveMemberRevivalBoundStaleRunning never fired (coverage 'absent')"; then
   ok "member residency audit refuses a covered arm absent from TLC's coverage block"
 else
   bad "member residency audit accepted a coverage block without one of its covered arms (rc=$absent_rc)"
@@ -3023,7 +3031,7 @@ for alias_case in "scan:C1RecoverInBootOrder:RecoverRosterMemberRunning" \
     TLC_WORKERS=1 bash specs/machines/mob_machine/created_identity_audit.sh --part "$alias_run" 2>&1)" || alias_rc=$?
   if [ "$alias_rc" = 0 ] \
     || ! printf '%s\n' "$alias_out" \
-      | grep -Fq "${alias_run} run: ${alias_arm} never fired (coverage of ${alias_wrapper}: 'absent')"; then
+      | pipe_has -F "${alias_run} run: ${alias_arm} never fired (coverage of ${alias_wrapper}: 'absent')"; then
     alias_failures+=" ${alias_run}"
     show_tail "created-identity-alias-${alias_run}" "$alias_out"
   fi
@@ -3034,6 +3042,39 @@ else
   bad "created identity audit accepted a coverage block without a wrapper its alias table names (runs:${alias_failures})"
 fi
 rm -rf "$alias_tlc_tmp"
+
+# The steer runner holds its premise that the audit module names
+# input_is_prompt in comments only by reading the module's text (the rows
+# above run it over the module as it is, which names the flag in a comment,
+# and it makes its runs). A copy of the runner beside a copy of the module
+# that names the flag in a definition near its start must stop on exactly
+# that finding and start no TLC run, and the module's length after the
+# definition must not change that: the copy is longer there than a pipe
+# holds. A reader that leaves at its first match ends the command that is
+# still writing such a module to it, and under pipefail the runner then
+# takes the module for one that does not name the flag.
+steer_flag_tmp="$(mktemp -d)"
+mkdir "$steer_flag_tmp/spec" "$steer_flag_tmp/bin"
+cp "$durable_steer_runner" "$steer_flag_tmp/spec/"
+for steer_flag_input in ci.cfg model.tla tlc_run_cap.sh; do
+  ln -s "$ROOT/specs/machines/meerkat_machine/$steer_flag_input" "$steer_flag_tmp/spec/$steer_flag_input"
+done
+awk 'NR == 2 { print "FlagNamedOutsideAComment == input_is_prompt"; for (i = 0; i < 12000; i++) print "FillerDefinition" i " == TRUE" } { print }' \
+  specs/machines/meerkat_machine/durable_in_turn_steer_audit.tla > "$steer_flag_tmp/spec/durable_in_turn_steer_audit.tla"
+printf '#!/bin/sh\n: > "%s/tlc-ran"\nexit 1\n' "$steer_flag_tmp" > "$steer_flag_tmp/bin/tlc"
+chmod +x "$steer_flag_tmp/bin/tlc"
+steer_flag_rc=0
+steer_flag_out="$(PATH="$steer_flag_tmp/bin:$PATH" TMPDIR="$steer_flag_tmp" TLC_WORKERS=1 \
+  bash "$steer_flag_tmp/spec/durable_in_turn_steer_audit.sh" 9 2>&1)" || steer_flag_rc=$?
+if [ "$steer_flag_rc" = 1 ] && [ ! -e "$steer_flag_tmp/tlc-ran" ] \
+  && printf '%s\n' "$steer_flag_out" \
+    | pipe_has -F "error: the audit module now names input_is_prompt outside a comment"; then
+  ok "durable in-turn steer audit refuses an audit module that names input_is_prompt outside a comment before any TLC run, however much of the module follows the naming"
+else
+  bad "durable in-turn steer audit took an audit module that names input_is_prompt outside a comment, with more of the module after the naming than a pipe holds, for one that does not name it (rc=$steer_flag_rc, $([ -e "$steer_flag_tmp/tlc-ran" ] && echo "a TLC run was started" || echo "no TLC run was started"))"
+  show_tail steer-flag-guard "$steer_flag_out"
+fi
+rm -rf "$steer_flag_tmp"
 
 # tlc_run_cap.sh: the per-run watchdog must never outlive a run that ended
 # first, or hold a caller's `$(...)` capture open. A sleep orphaned between
@@ -3259,7 +3300,7 @@ shard_list_disagreement() {
   if [ "$named" != "$(printf '%s\n' "$ends" | sort -u)" ]; then
     echo "${place} names the shards $(printf '%s\n' "${named:-none}" | on_one_line), the lane's runs end at $(printf '%s\n' "$ends" | on_one_line);"
   fi
-  if [ "$counted" = yes ] && ! printf '%s\n' "$text" | grep -Fq "the ${word} hand-written TLC"; then
+  if [ "$counted" = yes ] && ! printf '%s\n' "$text" | pipe_has -F "the ${word} hand-written TLC"; then
     echo "${place} does not say \"the ${word} hand-written TLC\" audit shards, the lane has ${count};"
   fi
 }

@@ -113,6 +113,21 @@ impl MemberOpsKey {
 struct MemberBindings {
     active: HashMap<MemberOpsKey, MemberOpsBinding>,
     awaiting_owner: HashMap<SessionId, AwaitingOwnerRegistration>,
+    /// The sessions an explicit-resume repoint is moving a binding to: each
+    /// from the hold that found it without a binding until the repoint has
+    /// bound it or given up ([`RepointSuccessorHold`]). Such a session has
+    /// no binding yet, and every reader of the bindings sees none. A call
+    /// that would bind it is refused ([`Self::refuse_a_repoints_successor`]),
+    /// so that the operation the repoint registers for it meanwhile is
+    /// never left behind a binding another caller made elsewhere.
+    ///
+    /// The value is the registration of its owner that a held session was
+    /// kept from, where it waited for one: the publication of an owner's
+    /// registration binds no held session ([`Self::restore_reporters`]),
+    /// and nothing publishes that registration again, so a repoint that
+    /// gives up makes up for it
+    /// ([`Self::give_up_a_repoints_successor`]).
+    repoint_successors: HashMap<SessionId, Option<Arc<dyn OpsLifecycleRegistry>>>,
 }
 
 #[cfg(feature = "runtime-adapter")]
@@ -130,24 +145,78 @@ impl MemberBindings {
         self.active.insert(key, binding);
     }
 
+    /// Refuse to bind `child` while an explicit-resume repoint holds its key.
+    /// Every call that binds a session asks this first; the restore of an
+    /// owner's reporters leaves such a session waiting instead.
+    fn refuse_a_repoints_successor(&self, child: &SessionId) -> Result<(), MobError> {
+        if self.repoint_successors.contains_key(child) {
+            return Err(MobError::Internal(format!(
+                "session '{child}' is the successor of an explicit-resume repoint in flight, which binds it when it completes"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The binding of a reporter whose owner's registration is published.
+    /// Its old operation ended at unregister. The next dispatch finds or
+    /// registers the child's operation in the published registry.
+    fn published_reporter(
+        child: &SessionId,
+        owner: &SessionId,
+        registry: &Arc<dyn OpsLifecycleRegistry>,
+    ) -> MemberOpsBinding {
+        let mut binding = MobOpsAdapter::new_generic_session_binding(
+            child.clone(),
+            owner.clone(),
+            Arc::clone(registry),
+        );
+        binding.unpublished_attempt = false;
+        binding
+    }
+
     fn restore_reporters(&mut self, owner: &SessionId, registry: &Arc<dyn OpsLifecycleRegistry>) {
         let successor = Arc::downgrade(registry);
-        self.awaiting_owner.retain(|child, waiting| {
+        let Self {
+            active,
+            awaiting_owner,
+            repoint_successors,
+        } = self;
+        awaiting_owner.retain(|child, waiting| {
             if &waiting.owner != owner || waiting.predecessor.ptr_eq(&successor) {
                 return true;
             }
-            // Its old operation ended at unregister. The next dispatch finds
-            // or registers the child's operation in the successor registry.
-            let mut binding = MobOpsAdapter::new_generic_session_binding(
-                child.clone(),
-                owner.clone(),
-                Arc::clone(registry),
+            if let Some(kept_from) = repoint_successors.get_mut(child) {
+                // A repoint holds this session's key: it goes on waiting.
+                // The repoint binds it, or makes up for this publication
+                // when it gives up.
+                *kept_from = Some(Arc::clone(registry));
+                return true;
+            }
+            active.insert(
+                MemberOpsKey::Session(child.clone()),
+                Self::published_reporter(child, owner, registry),
             );
-            binding.unpublished_attempt = false;
-            self.active
-                .insert(MemberOpsKey::Session(child.clone()), binding);
             false
         });
+    }
+
+    /// A repoint lets `child`'s key go without having bound it. A session
+    /// that waited for its owner's registration, and was kept from that
+    /// registration's publication while the key was held, is bound now as
+    /// the publication would have bound it: nothing publishes the
+    /// registration again, and the session would go on waiting for one
+    /// that is there.
+    fn give_up_a_repoints_successor(&mut self, child: &SessionId) {
+        let Some(Some(registry)) = self.repoint_successors.remove(child) else {
+            return;
+        };
+        let Some(waiting) = self.awaiting_owner.remove(child) else {
+            return;
+        };
+        self.active.insert(
+            MemberOpsKey::Session(child.clone()),
+            Self::published_reporter(child, &waiting.owner, &registry),
+        );
     }
 }
 
@@ -391,18 +460,57 @@ enum ParentOwnerContextState {
     },
 }
 
-/// What a repoint found in the bindings once the coordinator's registry
-/// held the successor's operation.
+/// What a repoint found in the bindings before it registered anything for
+/// the successor.
 #[cfg(feature = "runtime-adapter")]
-enum RepointMove {
-    /// The superseded binding was as copied and the successor unbound: the
-    /// binding was moved.
-    ToTheSuccessor,
-    /// The successor was bound meanwhile: its binding is kept, and the
-    /// superseded one dropped.
-    SuccessorBoundMeanwhile,
+enum RepointSuccessorKey {
+    /// The superseded binding was as copied and the successor unbound: this
+    /// repoint holds the successor's key ([`RepointSuccessorHold`]).
+    Held,
+    /// The successor has a binding. It keeps it, and nothing is registered
+    /// for it.
+    Bound,
     /// The superseded binding was replaced, changed or removed meanwhile.
     SupersededChanged,
+}
+
+/// A repoint's hold on its successor's key
+/// ([`MemberBindings::repoint_successors`]): from the hold that found the
+/// successor without a binding until the repoint has bound it or given up.
+/// A repoint that binds its successor lets the key go in the hold that
+/// binds it and says so ([`Self::bound`]). Dropping the hold on any other
+/// way out of the repoint lets the key go
+/// ([`MemberBindings::give_up_a_repoints_successor`]).
+#[cfg(feature = "runtime-adapter")]
+struct RepointSuccessorHold<'a> {
+    member_bindings: &'a Mutex<MemberBindings>,
+    successor: &'a SessionId,
+    /// Whether the key is still this repoint's to let go. Once the repoint
+    /// has bound its successor the key is gone, and one that is held for
+    /// the same session afterwards is another repoint's.
+    held: bool,
+}
+
+#[cfg(feature = "runtime-adapter")]
+impl RepointSuccessorHold<'_> {
+    /// The repoint bound its successor and let the key go, both under the
+    /// bindings' lock.
+    fn bound(&mut self) {
+        self.held = false;
+    }
+}
+
+#[cfg(feature = "runtime-adapter")]
+impl Drop for RepointSuccessorHold<'_> {
+    fn drop(&mut self) {
+        if !self.held {
+            return;
+        }
+        self.member_bindings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .give_up_a_repoints_successor(self.successor);
+    }
 }
 
 #[cfg(feature = "runtime-adapter")]
@@ -750,7 +858,19 @@ impl MobOpsAdapter {
         let MemberBindings {
             active,
             awaiting_owner,
+            repoint_successors,
         } = &mut *bindings;
+        // A held session has no active binding to set aside. One that was
+        // kept from the publication of this registration is not owed it
+        // any more: it waits for the registration that replaces this one.
+        for kept_from in repoint_successors.values_mut() {
+            if kept_from
+                .as_ref()
+                .is_some_and(|published| Arc::ptr_eq(published, predecessor))
+            {
+                *kept_from = None;
+            }
+        }
         active.retain(|key, binding| {
             let MemberOpsKey::Session(child) = key else {
                 return true;
@@ -820,6 +940,7 @@ impl MobOpsAdapter {
             .member_bindings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        bindings.refuse_a_repoints_successor(&child_session_id)?;
         if let Some(existing) = bindings.active.get(&member_key) {
             let exact_retry = existing.owner_bridge_session_id == owner_bridge_session_id
                 && Arc::ptr_eq(&existing.registry, &registry)
@@ -898,6 +1019,7 @@ impl MobOpsAdapter {
             .member_bindings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        bindings.refuse_a_repoints_successor(&child_session_id)?;
         let restored = match bindings.active.get(&member_key) {
             None => {
                 if let Some(waiting) = bindings.awaiting_owner.get(&child_session_id) {
@@ -1425,8 +1547,9 @@ impl MobOpsAdapter {
     ///   operation is retired, the superseded binding is dropped, and the
     ///   successor is bound (published) under the same owner, so the
     ///   successor's rebuild continues the coordinator's operation. A
-    ///   successor that already has a binding keeps it; the old operation is
-    ///   still retired and the superseded binding dropped;
+    ///   successor that already has a binding keeps it and nothing is
+    ///   registered for it; the old operation is still retired and the
+    ///   superseded binding dropped;
     /// - ended: the superseded binding is dropped (an operation left
     ///   mid-retirement is terminalized first) and the successor is left to
     ///   its generated self-owned bind;
@@ -1434,16 +1557,37 @@ impl MobOpsAdapter {
     ///   untouched.
     ///
     /// The bindings are not held while the coordinator's registry is read
-    /// and changed. The superseded binding is validated and copied, and
-    /// whether the successor is bound is noted; the bindings are let go;
-    /// then the registry is classified and changed; and the bindings are
-    /// changed under the lock again only if the superseded binding is still
-    /// as copied. One that went meanwhile leaves nothing to drop. One that
-    /// was replaced or changed meanwhile is left alone and this fails
-    /// closed. A successor that was bound meanwhile keeps its binding, as
-    /// one that was bound before: the operation registered for it here is
-    /// retired again. Every operation this call registered and cannot bind
-    /// is retired before it answers.
+    /// and changed. The superseded binding is validated and copied, and the
+    /// bindings are let go while the registry is classified. Then, in one
+    /// hold and before anything is registered for the successor, the
+    /// superseded binding must still be as copied and the successor's key
+    /// is held ([`MemberBindings::repoint_successors`]). A held key is not
+    /// a binding: every reader of the bindings goes on seeing the
+    /// successor without one, and a call that would bind it is refused. So
+    /// the successor is bound by this call or by none while the registry
+    /// is changed, and the operation registered for it is never left
+    /// behind a binding another caller made in a registry of its own. A
+    /// successor that has a binding at that hold keeps it. With the key
+    /// held the registry is changed, and in a last hold the superseded
+    /// binding, if it is still as copied, is dropped and the successor
+    /// bound (published).
+    ///
+    /// A superseded binding that went meanwhile leaves nothing to drop
+    /// where no binding is moved (an ended owner context, a successor with
+    /// a binding of its own). Where its binding was to be moved it took
+    /// that with it, and this fails closed. One that was replaced or
+    /// changed meanwhile is left alone, and this fails closed.
+    ///
+    /// A refusal leaves the bindings as this call found them, and lets the
+    /// successor's key go. A successor that waited for its owner's rebuilt
+    /// registration, and was kept from that registration's publication
+    /// while its key was held, is bound then as the publication would have
+    /// bound it, unless that registration is being replaced in its turn.
+    /// After the key was held, the operation registered for the successor
+    /// is ended; when the registry refuses that end as well, the error
+    /// says so and names the operation, which no binding names then. What
+    /// the registry took before the refusal stands: the old operation can
+    /// be retired by then.
     pub(crate) fn repoint_parent_owned_session_binding(
         &self,
         superseded_session_id: &SessionId,
@@ -1456,7 +1600,7 @@ impl MobOpsAdapter {
         }
         let superseded_key = MemberOpsKey::Session(superseded_session_id.clone());
         let successor_key = MemberOpsKey::Session(successor_session_id.clone());
-        let (copied, successor_bound) = {
+        let copied = {
             let bindings = self
                 .member_bindings
                 .lock()
@@ -1477,10 +1621,7 @@ impl MobOpsAdapter {
             if !parent_owned_generic {
                 return Ok(SessionRepointOpsBinding::NotParentOwned);
             }
-            (
-                current.clone(),
-                bindings.active.contains_key(&successor_key),
-            )
+            current.clone()
         };
         let owner_bridge_session_id = copied.owner_bridge_session_id.clone();
         let registry = Arc::clone(&copied.registry);
@@ -1505,14 +1646,6 @@ impl MobOpsAdapter {
             }
             ParentOwnerContextState::Live(operation_id) => operation_id,
         };
-        if successor_bound {
-            Self::complete_parent_operation_retirement(&registry, &retired_operation_id)?;
-            self.remove_binding_as_copied(&superseded_key, &copied, superseded_changed)?;
-            return Ok(SessionRepointOpsBinding::SuccessorAlreadyBound {
-                owner_bridge_session_id,
-                retired_operation_id,
-            });
-        }
         let superseded = registry
             .snapshot(&retired_operation_id)
             .map_err(|error| MobError::Internal(error.to_string()))?
@@ -1521,6 +1654,65 @@ impl MobOpsAdapter {
                     "parent-owned operation '{retired_operation_id}' for superseded session '{superseded_session_id}' disappeared during explicit-resume repoint"
                 ))
             })?;
+        // The successor's key is held before anything is registered for the
+        // successor, in the hold that finds the superseded binding still as
+        // copied. An operation registered for a successor that another
+        // caller binds meanwhile, in a registry of its own, would be named
+        // by no binding, and no later call would end it. The held key is
+        // not a binding: readers go on seeing the successor without one,
+        // and only a call that would bind it is refused.
+        let successor_key_state = {
+            let mut bindings = self
+                .member_bindings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let superseded_as_copied = bindings
+                .active
+                .get(&superseded_key)
+                .map(|current| current.is_as_copied(&copied));
+            if superseded_as_copied == Some(false) {
+                RepointSuccessorKey::SupersededChanged
+            } else if bindings.active.contains_key(&successor_key) {
+                RepointSuccessorKey::Bound
+            } else if superseded_as_copied == Some(true) {
+                if bindings
+                    .repoint_successors
+                    .contains_key(successor_session_id)
+                {
+                    return Err(MobError::Internal(format!(
+                        "successor session '{successor_session_id}' is the successor of another explicit-resume repoint in flight"
+                    )));
+                }
+                bindings
+                    .repoint_successors
+                    .insert(successor_session_id.clone(), None);
+                RepointSuccessorKey::Held
+            } else {
+                // The superseded binding went meanwhile, and with it what
+                // this repoint was moving.
+                RepointSuccessorKey::SupersededChanged
+            }
+        };
+        match successor_key_state {
+            RepointSuccessorKey::Held => {}
+            RepointSuccessorKey::Bound => {
+                Self::complete_parent_operation_retirement(&registry, &retired_operation_id)?;
+                self.remove_binding_as_copied(&superseded_key, &copied, superseded_changed)?;
+                return Ok(SessionRepointOpsBinding::SuccessorAlreadyBound {
+                    owner_bridge_session_id,
+                    retired_operation_id,
+                });
+            }
+            RepointSuccessorKey::SupersededChanged => {
+                return Err(MobError::Internal(superseded_changed()));
+            }
+        }
+        // Let go on every way out of this call, after the bindings' lock.
+        let mut successor_hold = RepointSuccessorHold {
+            member_bindings: &self.member_bindings,
+            successor: successor_session_id,
+            held: true,
+        };
         // Register and start the successor operation before retiring the old
         // one: a refused registration leaves everything untouched, and a later
         // failure compensates only the operation this repoint created.
@@ -1559,7 +1751,7 @@ impl MobOpsAdapter {
         }
         // The registry holds the result. The bindings follow it, if nothing
         // changed them while they were let go.
-        let moved = {
+        let changed = {
             let mut bindings = self
                 .member_bindings
                 .lock()
@@ -1567,14 +1759,24 @@ impl MobOpsAdapter {
             let superseded_as_copied = bindings
                 .active
                 .get(&superseded_key)
-                .map(|current| current.is_as_copied(&copied));
-            if superseded_as_copied == Some(false) {
-                RepointMove::SupersededChanged
+                .is_some_and(|current| current.is_as_copied(&copied));
+            if !superseded_as_copied {
+                // Replaced, changed or removed meanwhile.
+                Some(superseded_changed())
             } else if bindings.active.contains_key(&successor_key) {
+                // No call that asks for the held key binds the successor
+                // meanwhile; a binding that is there all the same is not
+                // this call's to replace.
+                Some(format!(
+                    "operation-registry binding for successor session '{successor_session_id}' appeared during explicit-resume repoint"
+                ))
+            } else {
                 bindings.active.remove(&superseded_key);
-                RepointMove::SuccessorBoundMeanwhile
-            } else if superseded_as_copied == Some(true) {
-                bindings.active.remove(&superseded_key);
+                // The key is let go in the hold that binds it, and the hold
+                // on it is told: from here on a key held for this session
+                // is another repoint's.
+                bindings.repoint_successors.remove(successor_session_id);
+                successor_hold.bound();
                 bindings.install(
                     successor_key,
                     MemberOpsBinding {
@@ -1592,34 +1794,21 @@ impl MobOpsAdapter {
                         exact_operation_id: None,
                     },
                 );
-                RepointMove::ToTheSuccessor
-            } else {
-                // The superseded binding went meanwhile, and with it what
-                // this repoint was moving.
-                RepointMove::SupersededChanged
+                None
             }
         };
-        match moved {
-            RepointMove::ToTheSuccessor => Ok(SessionRepointOpsBinding::TransferredParentOwner {
+        match changed {
+            None => Ok(SessionRepointOpsBinding::TransferredParentOwner {
                 owner_bridge_session_id,
                 retired_operation_id,
                 successor_operation_id,
             }),
-            RepointMove::SuccessorBoundMeanwhile => {
-                Self::complete_parent_operation_retirement(&registry, &successor_operation_id)?;
-                Ok(SessionRepointOpsBinding::SuccessorAlreadyBound {
-                    owner_bridge_session_id,
-                    retired_operation_id,
-                })
-            }
-            RepointMove::SupersededChanged => {
-                Err(Self::repoint_failure_after_successor_registration(
-                    &registry,
-                    &successor_operation_id,
-                    OperationStatus::Running,
-                    MobError::Internal(superseded_changed()),
-                ))
-            }
+            Some(changed) => Err(Self::repoint_failure_after_successor_registration(
+                &registry,
+                &successor_operation_id,
+                OperationStatus::Running,
+                MobError::Internal(changed),
+            )),
         }
     }
 
@@ -1743,6 +1932,7 @@ impl MobOpsAdapter {
                 .member_bindings
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            bindings.refuse_a_repoints_successor(&child_session_id)?;
             let Some(current) = bindings.active.get(&member_key) else {
                 generated(&mut bindings, member_key);
                 return Ok(RevivedSessionOpsBinding::Generated);
@@ -1779,6 +1969,7 @@ impl MobOpsAdapter {
             .member_bindings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        bindings.refuse_a_repoints_successor(&child_session_id)?;
         match bindings
             .active
             .get(&member_key)
@@ -1970,6 +2161,9 @@ impl MobOpsAdapter {
                     "member peer '{incoming_peer_id}' has duplicate live endpoint bindings"
                 )));
             }
+        }
+        if let MemberOpsKey::Session(child) = &member_key {
+            bindings.refuse_a_repoints_successor(child)?;
         }
         bindings.install(
             member_key,

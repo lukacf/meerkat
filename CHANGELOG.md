@@ -245,6 +245,19 @@ them.
   below the worker count (`RKAT_WORKER_THREADS` raises it) and restart a
   host whose saves stop completing.
 
+- With the same change, an explicit-resume repoint no longer keeps the
+  mob's binding table for its whole length. It reserves the successor
+  session before it registers anything for it, and lets it go when it has
+  bound the session or given up. Two things a caller can meet that it
+  could not before: a call that binds that session while the repoint is in
+  progress is refused at once with an error that names the repoint ("is
+  the successor of an explicit-resume repoint in flight"), where it used
+  to wait for the repoint and then find the session bound; and a repoint
+  whose superseded binding another call changed before the repoint had
+  done anything fails with "changed during explicit-resume repoint" and
+  has changed nothing, where the other call used to wait behind the
+  repoint.
+
 - A failed hosted mob create now cleans up a written creation or, if that
   cleanup fails, quarantines the retained store for this process. Through the
   hosted mob set (the mob tools, `mob/create`, mobpack creates, a

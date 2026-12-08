@@ -535,18 +535,6 @@ filter = 'package(meerkat-meta) & (binary(routing_delivery) + binary(list_runs) 
 test-group = 'meta-heavy-runtime'
 retries = 2
 
-# One Meta library row sets up its own fault on wall-clock time: a schedule
-# with a two-second interval must still be stored when the row reads it after
-# its private member ended, and a fire of that schedule ends it (as it
-# should) when the read comes later than the next fire. On a loaded lane the
-# read came late once in the row's nine runs of 2026-12-07 (main push of
-# 8c87bc53bc, job 146915007739: "the row's fault holds ... it is
-# Some(Deleted)", the second occurrence superseded). Retried until the row
-# keeps its schedule's fires out of that window.
-[[profile.default.overrides]]
-filter = 'package(meerkat-meta) & test(a_schedule_a_private_member_changes_under_a_name_reaches_no_later_holder_of_it)'
-retries = 2
-
 # Meta's idle CPU gate measures real 30-second windows, so nothing runs beside
 # it. Hosted CI runners are no valid measurement environment for its budget:
 # the CI plan leaves its binary out (HOSTED_RUNNER_EXCLUDED_BINARIES in

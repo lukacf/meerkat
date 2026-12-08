@@ -198,6 +198,7 @@
       "http_console::console_experience_binding_tests",
       "http_console::console_gating_request_time_tests",
       "http_console::console_human_currentness_tests",
+      "http_console::console_member_making_tests",
       "http_console::console_question_set_tests",
       "http_console::console_recorded_field_refusal_tests",
       "http_console::console_request_name_tests",

@@ -345,6 +345,10 @@ pub const KERNEL_UNIMPLEMENTED_NATIVE_HELPERS: &[(&str, &str)] = &[
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum KernelValue {
+    // Some is represented by a one-entry Map. Derived ordering must put
+    // None below it to match Rust Option, including nested collection values.
+    // The separately tagged KernelValueRepr owns the serialization format.
+    None,
     Bool(bool),
     U64(u64),
     String(String),
@@ -359,7 +363,6 @@ pub enum KernelValue {
     Seq(Vec<KernelValue>),
     Set(BTreeSet<KernelValue>),
     Map(BTreeMap<KernelValue, KernelValue>),
-    None,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -6263,5 +6266,117 @@ mod map_literal_tests {
                 .eval_expr(&state, &BTreeMap::new(), &read, &transition)
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod option_order_tests {
+    #![allow(clippy::expect_used)]
+
+    use super::*;
+
+    /// Drive the interpreter's comparison expressions, using Rust's typed
+    /// ordering as the oracle rather than the KernelValue representation.
+    fn assert_order<T: Ord + std::fmt::Debug>(values: &[T], encode: impl Fn(&T) -> KernelValue) {
+        let kernel = GeneratedMachineKernel::new(
+            meerkat_machine_schema::catalog::dsl::dsl_runtime_delivery_machine(),
+        );
+        let state = kernel.initial_state().expect("initial state");
+        let transition = TransitionId::parse("OptionOrderProbe").expect("transition id");
+        for left in values {
+            for right in values {
+                let bindings = BTreeMap::from([
+                    ("left".into(), encode(left)),
+                    ("right".into(), encode(right)),
+                ]);
+                let a = Box::new(Expr::Binding("left".into()));
+                let b = Box::new(Expr::Binding("right".into()));
+                for (expr, expected) in [
+                    (Expr::Lt(a.clone(), b.clone()), left < right),
+                    (Expr::Lte(a.clone(), b.clone()), left <= right),
+                    (Expr::Gt(a.clone(), b.clone()), left > right),
+                    (Expr::Gte(a.clone(), b.clone()), left >= right),
+                    (Expr::Eq(a.clone(), b.clone()), left == right),
+                    (Expr::Neq(a, b), left != right),
+                ] {
+                    assert_eq!(
+                        kernel
+                            .eval_expr(&state, &bindings, &expr, &transition)
+                            .expect("comparison evaluates"),
+                        KernelValue::Bool(expected),
+                        "{expr:?}: {left:?} versus {right:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn optional_u64(value: &Option<u64>) -> KernelValue {
+        value.map_or(KernelValue::None, |v| option_some(KernelValue::U64(v)))
+    }
+
+    #[test]
+    fn option_comparisons_follow_rust_order_including_nested_options() {
+        assert_order(&[None, Some(0), Some(1), Some(u64::MAX)], optional_u64);
+        assert_order(&[None, Some(false), Some(true)], |v| {
+            v.map_or(KernelValue::None, |v| option_some(KernelValue::Bool(v)))
+        });
+        assert_order(&[None, Some(""), Some("a"), Some("b")], |v| {
+            v.map_or(KernelValue::None, |v| {
+                option_some(KernelValue::String(v.into()))
+            })
+        });
+        assert_order(&[None, Some(None), Some(Some(0)), Some(Some(1))], |v| {
+            v.as_ref()
+                .map_or(KernelValue::None, |v| option_some(optional_u64(v)))
+        });
+    }
+
+    #[test]
+    fn old_none_last_collection_json_keeps_its_values_when_read() {
+        // The old derived order wrote Some(0) before None. Keep literal
+        // old-order input: serializing with today's code would miss this.
+        let some_zero = serde_json::json!({"type": "map", "entries": [[
+            {"type": "string", "value": "value"},
+            {"type": "u64", "value": 0}
+        ]]});
+        let none = serde_json::json!({"type": "none"});
+        for (old_json, expected) in [
+            (
+                serde_json::json!({"type": "set", "items": [some_zero, none]}),
+                KernelValue::Set(BTreeSet::from([
+                    option_some(KernelValue::U64(0)),
+                    KernelValue::None,
+                ])),
+            ),
+            (
+                serde_json::json!({"type": "map", "entries": [
+                    [some_zero, {"type": "string", "value": "present"}],
+                    [none, {"type": "string", "value": "absent"}]
+                ]}),
+                KernelValue::Map(BTreeMap::from([
+                    (
+                        option_some(KernelValue::U64(0)),
+                        KernelValue::String("present".into()),
+                    ),
+                    (KernelValue::None, KernelValue::String("absent".into())),
+                ])),
+            ),
+        ] {
+            let decoded: KernelValue = serde_json::from_value(old_json.clone()).expect("old JSON");
+            assert_eq!(
+                decoded, expected,
+                "membership and key/value associations survive"
+            );
+            let rewritten = serde_json::to_value(&decoded).expect("encode reordered collection");
+            assert_ne!(
+                rewritten, old_json,
+                "iteration order intentionally changes bytes"
+            );
+            assert_eq!(
+                serde_json::from_value::<KernelValue>(rewritten).expect("new JSON"),
+                expected
+            );
+        }
     }
 }

@@ -273,7 +273,7 @@ them.
   them during replay.
   Once such an event is written, do not roll back to that reader or share the
   store with mixed pre-fix and fixed readers.
-- A compaction no longer keeps a session idle after its run. With a memory
+- Finalizing compaction usually avoids rebuilding the whole session memory index. With a memory
   store, a compaction's close took time that grew with the rows the
   session's conversation had put into memory: finalizing the compaction
   built the session's whole semantic memory index again from the database,

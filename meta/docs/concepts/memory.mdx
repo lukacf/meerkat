@@ -321,10 +321,11 @@ The Console's Memory panel does not show the time.
 
 **Two writes.** The record is written first and its time second. Where the
 time cannot be stored, the record write stands and the answer says so:
-`review_by_not_stored` carries the reason in place of `review_by_ms`, and
-the agent's tool says in its answer that the time was not stored and why. A
-custom provider that keeps no times answers this way for every time; the
-bundled SQLite store keeps them.
+`review_by_not_stored` carries the reason in place of `review_by_ms`, with
+`review_by_not_stored_kind` as its token, and the agent's tool says in its
+answer that the time was not stored and why. A custom provider that keeps
+no times answers this way for every time; the bundled SQLite store keeps
+them.
 
 **The time is the record's.** It stays with the record across updates,
 whoever makes them, and a version that an update replaced holds none of its
@@ -358,6 +359,23 @@ no time, its edits leave a record's time with the record, and a record it
 forgets keeps a stored time that no read answers. `meta/storage/doctor` of
 this release lists the new storage among a realm database's schema domains
 and has no finding about it, whether the database holds it or not.
+
+**After a step back from a later release.** A later release may change the
+storage of the times. A realm's database it has changed holds storage of a
+later version than this release knows, and stepping back to this release
+leaves memory working: it does with such a database what a release before
+review-by times does. It reads no time from it, so a recall, the manifest
+and the memory index have the order they had before review-by times, and
+no answer carries a time. It writes no time either: a set, a move and a
+clear are refused with both versions named and nothing of the record, the
+agent's call that names only a time with a typed tool error (`data.kind` is
+`review_by_storage_later`, with `stored_version` and `known_version`), a
+host's with `review_by_not_stored_kind` `storage_of_a_later_version`; a
+record write beside the time stands. A forget and a purge leave the stored
+times alone. The gateway logs one warning for each realm database it opens
+in that state, and `meta/storage/doctor` has a warning finding on the
+database (`memory-review-by-later-version`). The times come back, as they
+were stored, with a release that knows that version.
 
 ### Operator memory
 

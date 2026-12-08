@@ -1056,7 +1056,8 @@ keeps it. `reviewByMs` on a recalled record and a manifest row is the time
 the record holds, and on an update's result the time it holds after an
 update that named one (`null` once cleared). Where a time the call named
 could not be stored, the record write stands and the result's
-`reviewByNotStored` says why.
+`reviewByNotStored` says why, with `reviewByNotStoredKind` as its token (the
+[RPC reference](/api/rpc#review-by-times) lists the tokens).
 
 A record of a shared scope is retired with `handle.forgetAgentMemoryInScope({ kind: "mob", key: mobId }, memoryId, { realm })` (or `{ kind: "realm" }`), and the content of a retired record is blanked for good with `handle.purgeAgentMemory({ kind: "identity", key: identity }, memoryId, { realm })`, which answers `{ memoryId, purged, purgedIds }`. The memory steward's write limit is `agentMemory({ steward: { writeScopes: "all" | "identity" | "own_identity" } })`. See [Removing and purging records](/concepts/memory#removing-and-purging-records) and [Where the memory steward writes](/concepts/memory#where-the-memory-steward-writes).
 

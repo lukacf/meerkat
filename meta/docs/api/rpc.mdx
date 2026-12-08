@@ -5685,7 +5685,8 @@ Write an identity-scoped agent memory record for later per-turn and build-contex
 The result is the record as written: `memory_id`, `title`, `body`, `tags`,
 `created_at_ms`, `updated_at_ms` and, with the bundled store, `record_id`
 (see [Record ids](#record-ids)). The result of a request that names
-`review_by_ms` also carries `review_by_ms` or `review_by_not_stored` (see
+`review_by_ms` also carries `review_by_ms`, or `review_by_not_stored` with
+`review_by_not_stored_kind` (see
 [Review-by times](#review-by-times)).
 
 #### Record ids
@@ -5736,10 +5737,20 @@ is under [Review-by times](/concepts/memory#review-by-times).
 - The record is written first and its time second. The result of a request
   that names `review_by_ms` carries `review_by_ms`: the time the record
   holds now, or `null` once it holds none. Where the time could not be
-  stored (a provider that keeps no times, a store error), the record write
-  stands, and the result carries `review_by_not_stored`, a string that says
-  why, in place of `review_by_ms`. The result of a request that names no
-  `review_by_ms` carries neither member.
+  stored, the record write stands, and in place of `review_by_ms` the
+  result carries `review_by_not_stored`, a string that says why, and
+  `review_by_not_stored_kind`, the same reason as a token:
+
+  | `review_by_not_stored_kind` | The time was not stored because |
+  |---|---|
+  | `storage_of_a_later_version` | the realm's storage of the times is of a later version than this gateway knows (see below) |
+  | `not_supported` | the memory provider keeps no review-by times |
+  | `held` | the write gate holds what the request's author writes for review |
+  | `refused` | the store refused the time: the record takes none as it stands, or the time is one the store does not keep |
+  | `failed` | the store could not be read or written |
+
+  The result of a request that names no `review_by_ms` carries none of the
+  three members.
 - A row of `manifest` and a record of `recall` carry `review_by_ms` where
   the record holds a time, and no such member where it holds none.
 - A host's request is not subject to the write gate that holds what a
@@ -5748,6 +5759,13 @@ is under [Review-by times](/concepts/memory#review-by-times).
 - A candidate launch refuses `remember` and `update` (`-32047`,
   `candidate_launch`) whether or not they name `review_by_ms`, before
   anything is read or written.
+- After a step back from a later release, a realm's storage of the times
+  can be of a later version than this gateway knows. Its memory goes on
+  working without times, as on a release before review-by times: `recall`
+  and `manifest` answer no `review_by_ms` and the order they had before
+  review-by times, and `remember` and `update` write their record and
+  answer `storage_of_a_later_version` for the time. The reason names both
+  versions. Nothing of that storage is read or written.
 
 ### `meta/agent_memory/recall`
 
@@ -5836,6 +5854,7 @@ active version (see [Record ids](#record-ids)).
 | `record_id` | `string` | With the bundled store, the record's id, which the update leaves as it was |
 | `review_by_ms` | `integer \| null` | For a request that names `review_by_ms`: the time the record holds now, or `null` once it holds none |
 | `review_by_not_stored` | `string` | For a request that names `review_by_ms` whose time could not be stored: why. The update stands, and the result carries no `review_by_ms` |
+| `review_by_not_stored_kind` | `string` | Beside `review_by_not_stored`: the same reason as a token (see [Review-by times](#review-by-times)) |
 </Accordion>
 
 ### `meta/agent_memory/forget`
@@ -9925,6 +9944,17 @@ A store with identity rows gets a finding of its own. The directory total
 gives both the number of rows with choices and how many stores hold them.
 An empty store counts toward the number of stores examined, not the number
 with choices. If a store could not be counted, the total is marked partial.
+
+A realm's memory database lists two schema domains in the inventory:
+`meta-memory`, and `meta-memory-review-by`, which holds the
+[review-by times](/concepts/memory#review-by-times) and has no version
+where no time was ever set in that realm. A database whose
+`meta-memory-review-by` is of a later version than this release knows, as a
+step back from a later release leaves it, gets the finding
+`memory-review-by-later-version` (Warning, the database as its `path`): its
+message names both versions and says that this release reads no time from
+that storage and writes none to it. It is not an error of the diagnosis,
+and the realm's memory works without times.
 
 Available on the module-only, unified, and console (`POST /console/rpc`,
 read method, `runtime.admin` grant) surfaces. Additive method — no

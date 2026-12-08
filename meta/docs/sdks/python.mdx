@@ -1648,7 +1648,8 @@ moves it, `clear_review_by=True` clears it, and an update that names neither
 keeps it. `review_by_ms` on a recalled record, a manifest row and the two
 results is the time the record holds. Where a time the call named could not
 be stored, the record write stands and the result's `review_by_not_stored`
-says why.
+says why, with `review_by_not_stored_kind` as its token (the
+[RPC reference](/api/rpc#review-by-times) lists the tokens).
 
 **Storage durability declarations.** The gateway is fail-closed about
 durable storage: a store that cannot open is a startup error, never a

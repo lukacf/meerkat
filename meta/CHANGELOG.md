@@ -72,8 +72,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     `clear_review_by`; TypeScript: `reviewByMs`.
   - The record is written first and its time second. Where the time cannot
     be stored, the record write stands and the answer says so:
-    `review_by_not_stored` with the reason, and the tool says it in its
-    answer.
+    `review_by_not_stored` with the reason and `review_by_not_stored_kind`
+    with its token, and the tool says it in its answer.
   - A session whose memory writes are held for review (it has read
     untrusted content, or `llm_writes` is `"quarantined"`) sets, moves and
     clears no time: a time changes which records a reader is shown first,
@@ -92,6 +92,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     `meta/storage/doctor` lists the new storage among a realm database's
     schema domains and has no finding about it, and `meta_gateway
     storage-migrate` reports it without changing it.
+  - A step back to this release from a later one that changed the storage
+    of the times leaves memory working without times: this release reads
+    no time from storage of a later version, orders records as before
+    review-by times, refuses to set, move or clear a time there (typed,
+    with both versions named), logs one warning for each such realm
+    database it opens, and reports it in `meta/storage/doctor`
+    (`memory-review-by-later-version`). The stored times are not touched.
   - For an embedder: `AgentMemoryProvider` has two new provided methods,
     `set_review_by` (refused as unsupported by default) and `review_by_of`
     (no times by default), so an existing provider compiles unchanged and

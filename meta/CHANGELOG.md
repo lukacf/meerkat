@@ -50,6 +50,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Console: `meta/capabilities` on `/console/rpc` now lists a method that
+  acts on one agent to a caller whose access rule gives its action through
+  a resource selector (`agents`, `roles`, `match_labels` or `mobs`). The
+  methods are the changes and reads of one long-term agent
+  (`meta/identity/update`, `archive`, `unarchive`, `adopt`, `remove`, `get`,
+  `tools` and `plan`) and the methods that make a member under a name the
+  request gives it (`meta/ensure_member`, `meta/spawn_helper`,
+  `meta/attach_existing_session`, `meta/fork_member` and
+  `meta/fork_helper`). They were listed to an administrator, and to any
+  other caller only by a rule with no selector, though the gateway served
+  the call of a caller whose rule selects the agent. The stock Console
+  sends a command only when its method is listed, so for such a person a
+  change of an agent the rule selects ended in the browser with nothing
+  sent; a client that called the method without reading the list was
+  served. A mob other than the default one was affected for every person
+  who is no administrator: a rule reaches such a mob only by listing it in
+  `mobs`, which is a selector, so the list followed only what a rule with
+  no selector gave that person in the default mob. Such a method is now
+  listed to a caller an allow rule gives its action, whatever the rule
+  selects, and `meta/identity/plan` also to a caller who is listed a create
+  or a change it could plan. A caller a `deny` rule with no selector takes
+  the action from is not listed the method, since that rule refuses the
+  action on every agent; a `deny` rule with a selector is not read for the
+  list, so a caller it refuses on every agent an allow selects is listed
+  the method and refused at the call. Every call is judged on the agent it
+  names, as before, and no method is taken from a list. A Console whose
+  access rules are not enforced, or that has no access configuration,
+  lists what it listed. `meta/identity/list`, `directory`, `operation` and
+  `withdraw` name no agent and are still listed only to a caller who views
+  agents by a rule with no selector; the stock Console's edit form and its
+  read of a change that waits for a decision use them.
+
 - Agent memory: a contextual recall reads words with letters outside
   ASCII as whole words, which changes the records it selects for such
   text. Until now every character outside ASCII ended a word. A query made

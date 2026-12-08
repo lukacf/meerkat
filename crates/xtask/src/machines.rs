@@ -15,9 +15,12 @@ use meerkat_machine_codegen::{
     render_composition_ci_cfg, render_composition_contract_markdown, render_composition_driver,
     render_composition_mapping_coverage, render_composition_semantic_model,
     render_composition_witness_cfg, render_generated_kernel_mod, render_machine_ci_cfg,
-    render_machine_contract_markdown, render_machine_exclusivity_cfg,
-    render_machine_exclusivity_model, render_machine_kernel_module,
-    render_machine_mapping_coverage, render_machine_semantic_model,
+    render_machine_contract_markdown, render_machine_kernel_module,
+    render_machine_mapping_coverage, render_machine_verification_artifacts,
+};
+#[cfg(test)]
+use meerkat_machine_codegen::{
+    render_machine_exclusivity_cfg, render_machine_exclusivity_model, render_machine_semantic_model,
 };
 use meerkat_machine_schema::{
     CompositionCoverageManifest, CompositionSchema, CompositionWitness, CoverageValidationMode,
@@ -331,9 +334,14 @@ pub fn machine_codegen_at_root(root: &Path, selection: &Selection) -> Result<()>
 
     for machine in &selection.machines {
         remove_legacy_authority_path(&machine_authority_path(root, &machine.slug))?;
-        let machine_model = render_machine_semantic_model(&machine.schema)
-            .with_context(|| format!("render machine semantic model for `{}`", machine.slug))?;
-        write_generated(&machine_model_path(root, &machine.slug), &machine_model)?;
+        let artifacts =
+            render_machine_verification_artifacts(&machine.schema).with_context(|| {
+                format!(
+                    "render machine verification artifacts for `{}`",
+                    machine.slug
+                )
+            })?;
+        write_generated(&machine_model_path(root, &machine.slug), &artifacts.model)?;
         write_generated(
             &machine_ci_path(root, &machine.slug),
             &render_machine_ci_cfg(&machine.schema, false)?,
@@ -343,18 +351,12 @@ pub fn machine_codegen_at_root(root: &Path, selection: &Selection) -> Result<()>
             &render_machine_ci_cfg(&machine.schema, true)?,
         )?;
         let dir = machine_dir(root, &machine.slug);
-        write_generated(
-            &dir.join("exclusivity.tla"),
-            &render_machine_exclusivity_model(&machine.schema)?,
-        )?;
-        for (deep, name) in [
-            (false, "exclusivity-ci.cfg"),
-            (true, "exclusivity-deep.cfg"),
+        write_generated(&dir.join("exclusivity.tla"), &artifacts.exclusivity_model)?;
+        for (config, name) in [
+            (&artifacts.exclusivity_ci_cfg, "exclusivity-ci.cfg"),
+            (&artifacts.exclusivity_deep_cfg, "exclusivity-deep.cfg"),
         ] {
-            write_generated(
-                &dir.join(name),
-                &render_machine_exclusivity_cfg(&machine.schema, deep)?,
-            )?;
+            write_generated(&dir.join(name), config)?;
         }
         write_generated(
             &machine_contract_path(root, &machine.slug),
@@ -1662,11 +1664,16 @@ pub fn collect_drift_mismatches(root: &Path, selection: &Selection) -> Result<Ve
             &machine_authority_path(root, &machine.slug),
             &mut mismatches,
         );
-        let machine_model = render_machine_semantic_model(&machine.schema)
-            .with_context(|| format!("render machine semantic model for `{}`", machine.slug))?;
+        let artifacts =
+            render_machine_verification_artifacts(&machine.schema).with_context(|| {
+                format!(
+                    "render machine verification artifacts for `{}`",
+                    machine.slug
+                )
+            })?;
         compare_generated(
             &machine_model_path(root, &machine.slug),
-            &machine_model,
+            &artifacts.model,
             &mut mismatches,
         )?;
         compare_generated(
@@ -1682,18 +1689,14 @@ pub fn collect_drift_mismatches(root: &Path, selection: &Selection) -> Result<Ve
         let dir = machine_dir(root, &machine.slug);
         compare_generated(
             &dir.join("exclusivity.tla"),
-            &render_machine_exclusivity_model(&machine.schema)?,
+            &artifacts.exclusivity_model,
             &mut mismatches,
         )?;
-        for (deep, name) in [
-            (false, "exclusivity-ci.cfg"),
-            (true, "exclusivity-deep.cfg"),
+        for (config, name) in [
+            (&artifacts.exclusivity_ci_cfg, "exclusivity-ci.cfg"),
+            (&artifacts.exclusivity_deep_cfg, "exclusivity-deep.cfg"),
         ] {
-            compare_generated(
-                &dir.join(name),
-                &render_machine_exclusivity_cfg(&machine.schema, deep)?,
-                &mut mismatches,
-            )?;
+            compare_generated(&dir.join(name), config, &mut mismatches)?;
         }
         compare_generated(
             &machine_contract_path(root, &machine.slug),

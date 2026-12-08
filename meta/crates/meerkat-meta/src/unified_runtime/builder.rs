@@ -848,6 +848,17 @@ impl UnifiedRuntimeBuilder {
         self
     }
 
+    /// Whether this launch declared a memory steward
+    /// ([`Self::persistent_agent_memory_stack`] with its steward enabled).
+    /// Only a steward's usage audit queues a verdict on a record, so only
+    /// then is an agent's `memory` tool given the two actions over those
+    /// verdicts.
+    fn declares_a_memory_steward(&self) -> bool {
+        self.agent_memory_engines
+            .as_ref()
+            .is_some_and(|engines| engines.steward.enabled)
+    }
+
     fn composed_agent_customizer(
         &self,
         memory_provider: Option<Arc<dyn AgentMemoryProvider>>,
@@ -857,14 +868,17 @@ impl UnifiedRuntimeBuilder {
             // The one constructor of the customizer that builds a mob's
             // agents with that mob's memory. This launch mob's agents are
             // listed no shared memory, as before.
-            Some(provider) => Some(Arc::new(crate::gateway_wiring::mob_memory_customizer(
-                self.agent_customizer.clone(),
-                provider,
-                self.agent_memory_config.clone().unwrap_or_default(),
-                self.agent_memory_profile_policy.clone(),
-                None,
-                own_memory_only,
-            ))),
+            Some(provider) => Some(Arc::new(
+                crate::gateway_wiring::mob_memory_customizer(
+                    self.agent_customizer.clone(),
+                    provider,
+                    self.agent_memory_config.clone().unwrap_or_default(),
+                    self.agent_memory_profile_policy.clone(),
+                    None,
+                    own_memory_only,
+                )
+                .with_verdict_review(self.declares_a_memory_steward()),
+            )),
             None => self.agent_customizer.clone(),
         }
     }
@@ -2201,6 +2215,25 @@ impl UnifiedRuntimeBuilder {
             } else {
                 None
             };
+        // Each bundled store this launch serves is told which launch it is:
+        // the store the build opened or a storage provider's agent memory
+        // is, and a store its host opened and handed to `agent_memory()`.
+        // Only the store of the launch that speaks for the composition
+        // settles, at a realm's open, the usage-audit verdicts left open on
+        // records retired before; a candidate launch certifies and changes
+        // nothing, and leaves them to that launch. Said here, before the
+        // runtime is built and a realm is opened through the launch. A
+        // provider of the host's own type that holds such a store inside
+        // does not answer `as_bundled_store` and is told nothing: its store
+        // settles none.
+        let speaks_for_composition = mob_spec.composition_authority.speaks_for_composition();
+        if let Some(store) = self
+            .agent_memory_provider
+            .as_ref()
+            .and_then(|provider| provider.as_bundled_store())
+        {
+            store.serve_a_launch(speaks_for_composition);
+        }
         // The release of a hosted mob's memory is the bundled store's: the
         // one directory of that mob below the store's root. It is bound on
         // the launch's spec here, where the store is known and BEFORE the
@@ -2210,6 +2243,7 @@ impl UnifiedRuntimeBuilder {
         // be composed over the memory an earlier mob of that id left. What
         // an earlier start's releases left unfinished is finished with it.
         if let Some(store) = bundled_memory_store.as_ref() {
+            store.serve_a_launch(speaks_for_composition);
             mob_spec.mob_memory_release.bind(Arc::new(store.clone()));
         }
         let agent_memory_provider = self
@@ -2299,7 +2333,8 @@ impl UnifiedRuntimeBuilder {
                             provider.clone(),
                             self.agent_memory_config.clone().unwrap_or_default(),
                         )
-                        .with_private_owners(private_owners),
+                        .with_private_owners(private_owners)
+                        .with_verdict_review(self.declares_a_memory_steward()),
                     ),
                 ));
         }

@@ -102,10 +102,11 @@
 //! observation does not read (`owned_mob_members_unread`); a member of this
 //! mob with no standing operation, where the session shows no operation in
 //! flight either, is `member_operation_missing`. The adapter's bindings are
-//! taken by a try of their lock: holders of that lock call the operations
-//! registry under it, which can wait behind a store write. A miss leaves the
-//! match unmade for the attempt, the attempt is repeated like an unstable
-//! one, and a miss the repeats do not cure answers `member_work_unvalidated`.
+//! taken by a try of their lock: a holder of that lock can read an
+//! operations registry under it, and the scan does not wait for another
+//! caller's read. A miss leaves the match unmade for the attempt, the
+//! attempt is repeated like an unstable one, and a miss the repeats do not
+//! cure answers `member_work_unvalidated`.
 //!
 //! A member's GENERATION is what only moves forward: the four counters of
 //! its inbox (entries ever enqueued, entries handed off, claims acquired,
@@ -127,8 +128,9 @@
 //! [`UNREGISTERED_MEMBER_WORK_READ_BOUND`], one deadline for the whole
 //! observation, repeats included. A member's quiescence read waits for one
 //! lock only, the session's operations registry, by an async sleep and for
-//! no longer than the runtime's stated bound for it (a terminal transition
-//! holds that lock across its persist; past the bound the read says so);
+//! no longer than the runtime's stated bound for it (a writer holds that
+//! lock while it applies or commits a transition, not while the store
+//! writes; past the bound the read says so);
 //! the reads made for the marks do not wait at all, and the
 //! operations adapter's bindings are tried, never waited for. Three awaits
 //! have NO bound in this file: the roster read (the roster's lock), the
@@ -1457,9 +1459,9 @@ async fn idle_scan_member(
         }
         Err(_) => sample.inbox_unread = true,
     }
-    // The waiting form: a session's operations registry that is held
-    // across the persist of an operation's end is waited out within the
-    // runtime's bound, by an async sleep; every other answer is at once.
+    // The waiting form: a session's operations registry that a writer
+    // holds while it applies or commits a transition is waited out within
+    // the runtime's bound, by an async sleep; every other answer is at once.
     match runtime.session_quiescence_waiting(session_id, comms).await {
         SessionQuiescenceRead::Registered(quiescence) => {
             // `is_quiet` is the runtime's own conjunction of every fact it

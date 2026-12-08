@@ -263,7 +263,7 @@ async fn a_host_that_cannot_say_keeps_a_members_wake_owed_however_old() {
 
 /// What a pass writes to the log, captured on this thread while `pass`
 /// runs.
-async fn log_of<T>(pass: impl std::future::Future<Output = T>) -> (T, String) {
+pub(super) async fn log_of<T>(pass: impl std::future::Future<Output = T>) -> (T, String) {
     #[derive(Clone)]
     struct Captured(Arc<Mutex<Vec<u8>>>);
 

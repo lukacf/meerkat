@@ -185,6 +185,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+The example starts its runtime with `#[tokio::main]` to stay short. A host
+that keeps a durable store builds its runtime as
+[Worker Threads](/guides/deploying#worker-threads) describes.
+
 <Warning>
 `build_persistent_service()` returns only the persistent service half. Its
 direct `start_turn`, `interrupt`, and `archive` methods intentionally return

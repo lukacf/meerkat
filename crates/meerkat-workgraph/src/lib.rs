@@ -174,6 +174,8 @@ pub use machine::{
 };
 #[cfg(test)]
 mod admission_tests;
+#[cfg(test)]
+mod blocked_close_rows;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod feed_actor_tests;
 #[cfg(test)]
@@ -653,6 +655,25 @@ mod workgraph_workflow_skill_tests {
                 "Nothing starts that turn for you: it starts when another input reaches you."
             ),
             "skill must not promise that a later turn starts by itself"
+        );
+    }
+
+    #[test]
+    fn skill_states_that_a_blocked_item_is_closed_directly_without_a_claim() {
+        // The skill tells a member to claim before shared work and that a
+        // blocked item cannot be claimed. Without this sentence a member
+        // concludes that nobody can end a parked item.
+        let text = skill_text();
+        let blocked = wire_name(WorkStatus::Blocked);
+        assert!(
+            text.contains(&format!(
+                "A `{blocked}` item holds no claim and cannot be claimed, so do not try to claim it first"
+            )),
+            "skill must say that a blocked item is not claimed before it is closed"
+        );
+        assert!(
+            text.contains("close it directly with `workgraph_close` and an explicit `status`"),
+            "skill must say how a blocked item is closed"
         );
     }
 }

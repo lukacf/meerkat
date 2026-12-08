@@ -20,6 +20,7 @@ use crate::live_wiring::{
 #[cfg(feature = "openai-live")]
 mod auth;
 #[cfg(all(test, feature = "openai-live"))]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 pub(crate) mod body_read_counting_store;
 #[cfg(feature = "openai-live")]
 pub(crate) mod capabilities;

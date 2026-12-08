@@ -217,6 +217,7 @@ where
 }
 
 #[cfg(all(test, not(any(target_os = "linux", target_os = "macos"))))]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use std::io;

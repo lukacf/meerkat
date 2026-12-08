@@ -11,7 +11,8 @@
 //! names is woken, whoever made the call. A name no member of the mob has
 //! wakes nobody, and its wake ends as undeliverable once the wait's deadline
 //! plus the fixed age has passed. A member of a mob that is stopped keeps
-//! its wake owed, however old, and gets it once when the mob runs again.
+//! its wake owed until that time, and gets it once if the mob runs again
+//! before it; past that time a holder named by a name alone is not woken.
 
 use super::*;
 
@@ -400,13 +401,21 @@ async fn a_claim_under_the_name_of_one_of_two_members_wakes_the_member_it_names(
     fx.host.shutdown().await;
 }
 
+/// How far ahead of the system clock a wait host's clock stands so that a
+/// wait whose deadline passes now is `short` of the time a wake nobody is
+/// woken for ends at.
+fn short_of_the_age_by(short: chrono::Duration) -> chrono::Duration {
+    chrono::Duration::from_std(meerkat::WORK_WAIT_OWNER_NOT_FOUND_AGE).expect("the fixed age")
+        - short
+}
+
 /// A name no member of the mob has: a shortened form of a member's name,
-/// and a name nobody has. The time the wait host observes the waits at is
-/// thirty days ahead, so each wait is past its deadline plus the age a wake
-/// nobody is woken for ends at. The real mob host answers, inside the
-/// timer's occurrence, that the name names no member: nobody is woken, the
-/// wake ends as undeliverable, and the waiter reads that end in the status
-/// of its wait.
+/// and a name nobody has. When the wait's deadline passes, the wait host's
+/// clock stands four seconds short of the time a wake nobody is woken for
+/// ends at. The real mob host answers, inside the timer's occurrence, that
+/// the name names no member: nobody is woken and the wake stays owed. The
+/// wait's carrier fires at that time: the wake ends as undeliverable, and
+/// the waiter reads that end in the status of its wait.
 #[tokio::test]
 async fn a_holder_claimed_under_a_name_no_member_has_is_not_woken_and_its_wake_ends_as_undeliverable()
  {
@@ -418,7 +427,7 @@ async fn a_holder_claimed_under_a_name_no_member_has_is_not_woken_and_its_wake_e
         let fx = holder_fixture_observing_at(
             mob_name,
             &seated_as,
-            Arc::new(|| chrono::Utc::now() + chrono::Duration::days(30)),
+            Arc::new(|| chrono::Utc::now() + short_of_the_age_by(chrono::Duration::seconds(4))),
         )
         .await;
         let before = fx.svc.start_turn_call_count();
@@ -446,21 +455,24 @@ async fn a_holder_claimed_under_a_name_no_member_has_is_not_woken_and_its_wake_e
     }
 }
 
-/// A member of a stopped mob that holds an item under its name is not aged:
-/// the mob host cannot read the mob's members now, which is no statement
-/// that the name names nobody. The time the wait host observes the waits at
-/// is thirty days ahead, so a wake the wait was told nobody is woken for
-/// would have ended. It stays owed, as the wake of a member named by its
-/// canonical key does, and the member is woken once when its mob runs
-/// again.
-#[tokio::test]
-async fn a_stopped_mobs_member_claimed_under_its_name_keeps_its_wake_owed_until_the_mob_runs_again()
-{
+/// A member of a stopped mob holds an item under its name, and the wait on
+/// the item times out while the mob is stopped. `ahead` is how far ahead of
+/// the system clock the wait host's clock stands. Answers how the holder's
+/// wake stands, and how its waiter reads it, once the host has had its
+/// passes and its carriers while the mob is stopped, and then how many
+/// turns the holder took after the mob ran again and how the wake stands.
+async fn a_stopped_mobs_member_claimed_under_its_name(
+    mob_name: &str,
+    ahead: chrono::Duration,
+) -> (
+    ((bool, bool, bool), serde_json::Value),
+    (u64, (bool, bool, bool)),
+) {
     let seated_as = meerkat_mob::ids::member_id_for_name("team:alice").into_owned();
     let fx = holder_fixture_observing_at(
-        "holder-in-a-stopped-mob",
+        mob_name,
         &seated_as,
-        Arc::new(|| chrono::Utc::now() + chrono::Duration::days(30)),
+        Arc::new(move || chrono::Utc::now() + ahead),
     )
     .await;
     let session = fx.holders_session().await;
@@ -469,42 +481,97 @@ async fn a_stopped_mobs_member_claimed_under_its_name_keeps_its_wake_owed_until_
     let (wait_id, timer) = fx.a_wait_on_an_item_claimed_as("team:alice").await;
 
     fx.until_the_timer_completed(&timer).await;
-    // The host has had its passes and its carriers: the wake is still owed.
+    // The host has had its passes and its carriers.
     sleep(Duration::from_millis(2500)).await;
-    assert_eq!(
+    let while_stopped = (
         fx.how_the_holders_wake_ended(&wait_id).await,
-        (false, false, false),
-        "the holder's wake is still owed while its mob is stopped: {}",
-        fx.stored(&wait_id).await
+        fx.holders_wake_as_the_waiter_reads_it(&wait_id).await,
     );
     assert_eq!(
-        fx.holders_wake_as_the_waiter_reads_it(&wait_id).await,
-        json!("owed")
+        fx.svc.start_turn_call_count(),
+        before,
+        "nobody is woken while the mob is stopped"
     );
-    assert_eq!(fx.svc.start_turn_call_count(), before, "nobody was woken");
 
     fx.state
         .mob_resume(&fx.mob_id)
         .await
         .expect("resume the mob");
-    fx.until_the_holders_wake(
-        &wait_id,
-        "delivered after its mob ran again",
-        (true, false, false),
-    )
-    .await;
-    assert_eq!(
-        fx.turns_started_after(before).await,
-        1,
-        "the holder is woken once"
+    // A wake that is still owed is delivered once the mob runs; one that
+    // ended is not, and the host is given the time to show it.
+    if while_stopped.0 == (false, false, false) {
+        fx.until_the_holders_wake(
+            &wait_id,
+            "delivered after its mob ran again",
+            (true, false, false),
+        )
+        .await;
+        assert_eq!(
+            fx.turns_started_after(before).await,
+            1,
+            "the holder is woken once"
+        );
+        let (woken, _prompt) = fx
+            .svc
+            .last_start_turn()
+            .await
+            .expect("the wake started a turn");
+        assert_eq!(woken, session, "the holder's current session is woken");
+    } else {
+        sleep(Duration::from_millis(2500)).await;
+    }
+    let after_the_mob_ran_again = (
+        fx.svc.start_turn_call_count() - before,
+        fx.how_the_holders_wake_ended(&wait_id).await,
     );
-    let (woken, _prompt) = fx
-        .svc
-        .last_start_turn()
-        .await
-        .expect("the wake started a turn");
-    assert_eq!(woken, session, "the holder's current session is woken");
     fx.host.shutdown().await;
+    (while_stopped, after_the_mob_ran_again)
+}
+
+/// A member of a stopped mob that holds an item under its name is not told
+/// to its wait as a holder nobody is woken for: the mob host cannot read
+/// the mob's members now, which is no statement that the name names nobody.
+/// The wait host's clock stands three days ahead, inside the age. The wake
+/// stays owed while the mob is stopped, and the member is woken once when
+/// its mob runs again.
+#[tokio::test]
+async fn a_stopped_mobs_member_claimed_under_its_name_is_woken_once_when_the_mob_runs_again_inside_the_age()
+ {
+    assert_eq!(
+        a_stopped_mobs_member_claimed_under_its_name(
+            "holder-in-a-stopped-mob",
+            chrono::Duration::days(3)
+        )
+        .await,
+        (
+            ((false, false, false), json!("owed")),
+            (1, (true, false, false))
+        ),
+        "while the mob is stopped: the holder's wake (delivered, undeliverable, owner not \
+         found) and the waiter's read; after the mob ran again: the holder's turns and its wake"
+    );
+}
+
+/// The same with the wait host's clock thirty days ahead: the wait's
+/// deadline plus the age has passed, so the holder named by a name alone is
+/// woken by no host. The wake ends as undeliverable while the mob is still
+/// stopped, the waiter reads that, and the member is not woken when its mob
+/// runs again. A member named by its member owner key has no such limit.
+#[tokio::test]
+async fn a_stopped_mobs_member_claimed_under_its_name_is_not_woken_once_the_age_has_passed() {
+    assert_eq!(
+        a_stopped_mobs_member_claimed_under_its_name(
+            "holder-in-a-mob-stopped-past-the-age",
+            chrono::Duration::days(30)
+        )
+        .await,
+        (
+            ((false, true, false), json!("undeliverable")),
+            (0, (false, true, false))
+        ),
+        "while the mob is stopped: the holder's wake (delivered, undeliverable, owner not \
+         found) and the waiter's read; after the mob ran again: the holder's turns and its wake"
+    );
 }
 
 /// What the real mob host over the fixture's state answers for `name` in

@@ -1921,8 +1921,8 @@ fn exclusivity_census_rejects_missing_duplicate_unknown_and_stale_evidence() {
 fn exclusivity_empty_domain_ratchet_refuses_increases_on_every_machine() {
     for schema in canonical_machine_schemas() {
         let ceiling = match schema.machine.as_str() {
-            "MeerkatMachine" => 168,
-            "MobMachine" => 64,
+            "MeerkatMachine" => 153,
+            "MobMachine" => 63,
             _ => 0,
         };
         let permitted = ExclusivityDomainCensus {
@@ -2371,8 +2371,8 @@ fn mob_kickoff_exclusivity_tlc_controls() {
         eprintln!("Mob sample control missing={missing:?}: {domains:?}; {census:?}");
         if missing.is_none() {
             actions.expect("both kickoff actions generate successors");
-            assert_eq!(domains.empty, 64);
-            assert_eq!(census.neither, 77);
+            assert_eq!(domains.empty, 63);
+            assert_eq!(census.neither, 76);
             assert_eq!(census.both, 1);
             check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &domains)
                 .expect("domain gate");
@@ -2394,7 +2394,7 @@ fn mob_kickoff_exclusivity_tlc_controls() {
                 );
             } else {
                 actions.expect("kickoff uses identity, not runtime identity");
-                assert_eq!(census.neither, 77);
+                assert_eq!(census.neither, 76);
                 assert_eq!(census.both, 1);
                 check_exclusivity_action_ratchet(&schema, &census)
                     .expect("identity still reaches kickoff");

@@ -36,12 +36,22 @@
 //! wake never ages out. A wake left owed is reported when its reason
 //! changes, not at every pass.
 //!
-//! A recipient this host delivers no wake to has an end too. An owner key
-//! of a kind no host wakes (a principal, a label, a mob), and an agent key
-//! that holds a name alone in a realm that is no mob's, is such a recipient
-//! by its key and the wait's realm: every pass tells the wait, as it tells
-//! it of a session its host never delivers to, and the wake ends as
-//! undeliverable once the wait's deadline plus the fixed age has passed.
+//! An owner key of a kind this host delivers no wake to (a principal, a
+//! label, a mob) is left as it is: its wake stays owed, and listed as owed,
+//! and its wait is told nothing.
+//!
+//! An agent key that holds a name alone in a realm that is no mob's names
+//! no member this host can wake, by its key and the wait's realm: every pass
+//! tells the wait, as it tells it of a session its host never delivers to,
+//! and the wake ends as undeliverable once the wait's deadline plus the
+//! fixed age has passed.
+//!
+//! The holder of an item that is named by a member owner key is woken only
+//! where the wait's realm is the realm of that member's own mob. In the
+//! realm of another mob, and in a realm that is no mob's, this host
+//! delivers the holder's wake to nobody: the key and the realm decide, no
+//! mob host is asked, and the wake ends as undeliverable at its age. A
+//! waiter named by such a key is not judged by the realm.
 //!
 //! An agent key that holds a name alone in the realm of a mob names a
 //! possible member of that mob: the members of a mob write to the WorkGraph
@@ -59,7 +69,12 @@
 //! its carrier, which is armed when a host starts and for the time the wake
 //! may end at): an occurrence of another wait's schedule leaves the wake as
 //! it was found, so a mob is not loaded again and again for a name it does
-//! not hold.
+//! not hold. A name is resolved only while the wait's deadline plus the
+//! fixed age has not passed: from then on no host is asked whom it names,
+//! in any pass, and the wake ends as undeliverable, whatever a mob host
+//! answered before. So a wake that is already old when a host starts, or
+//! when a mob that could not be read runs again, wakes nobody. A member
+//! named by its member owner key has no such limit.
 //!
 //! A session's wake is admitted by the session host, in any pass. A mob
 //! member's wake is delivered as a scheduled prompt for the member's
@@ -215,9 +230,12 @@ const CARRIER_NAME_PREFIX: &str = "workgraph wait wake";
 const CARRIER_LABEL: &str = "meerkat.workgraph.wait_wake_carrier";
 
 /// The kinds of recipient this host delivers a wake to by the form of their
-/// key alone. Among the owner keys of any other form it wakes one more: an
-/// agent key that holds the name of a member of the mob whose realm the
-/// wait is in, which only the mob's host can say at delivery.
+/// key alone: what a wait's receipt says of its waiter. Among the owner
+/// keys of any other form it wakes one more: an agent key that holds the
+/// name of a member of the mob whose realm the wait is in, which only the
+/// mob's host can say at delivery. The holder of an item is judged by the
+/// wait's realm besides: one named by a member owner key is woken only in
+/// the realm of its own mob.
 fn delivered_recipient_kinds() -> Vec<WorkWaitWakeTargetKind> {
     vec![
         WorkWaitWakeTargetKind::Session,
@@ -552,19 +570,23 @@ pub(crate) struct WorkWaitWakeStillOwed {
 /// Why a pass left a wake owed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WorkWaitWakeOwedReason {
-    /// This host delivers no wake to the recipient. Its owner key is of a
-    /// kind no host wakes (a principal, a label, a mob); or it is an agent
-    /// key that holds a name alone, in a realm that is no mob's, or in the
-    /// realm of a mob whose host answers that the name names no member, or
-    /// two. The wait is told in every pass in which that is stated, and
-    /// ends the wake as undeliverable once its deadline plus the fixed age
-    /// has passed. A host whose schedule mandate gate refuses the wake
-    /// leaves it owed for that refusal instead, and tells the wait nothing.
+    /// The recipient is of a kind this host delivers no wake to: an owner
+    /// key of kind principal, label or mob, or a form this build does not
+    /// know. No host is asked for it, the wait is told nothing and the wake
+    /// does not age: it stays owed, and listed as owed.
     NotDeliveredByThisHost,
-    /// The recipient is of a form this build does not know. No host is
-    /// asked for it, the wait is told nothing and the wake does not age:
-    /// what this build cannot read it does not class.
-    RecipientFormUnknown,
+    /// This host wakes no member for the recipient. It is an agent key that
+    /// holds a name alone, in a realm that is no mob's, or in the realm of
+    /// a mob whose host answers that the name names no member, or two, or
+    /// past the wait's deadline plus the fixed age, when no host is asked
+    /// whom the name names; or it is the holder of the item, named by a
+    /// member owner key, and the wait's realm is not the realm of that
+    /// member's mob. The wait is told in every pass in which that is
+    /// stated, and ends the wake as undeliverable once its deadline plus
+    /// the fixed age has passed. A host whose schedule mandate gate refuses
+    /// the wake leaves it owed for that refusal instead, and tells the wait
+    /// nothing.
+    NoMemberWokenHere,
     /// The recipient is a mob member and the pass ran outside a fired
     /// occurrence: a member's wake is delivered only inside one, so the wake
     /// waits for the carrier the host arms.
@@ -643,12 +665,12 @@ impl WorkWaitWakeOwedReason {
     /// all: a member whose mob every mob host asked states it does not
     /// hold, or a session this host has no record of. Such a wake ends once
     /// its wait's deadline plus the fixed age has passed, with a reason of
-    /// its own. A wake this host delivers to nobody, and one it never
+    /// its own. A wake this host wakes no member for, and one it never
     /// delivers to its session, end at the same age as undeliverable, each
     /// by its own report ([`Self::route`]). No other reason ends a wake: an
     /// owner a host holds and cannot wake now, an owner that refused, a
-    /// member no host answered for and a recipient of a form this build
-    /// does not know all stay owed.
+    /// member no host answered for and an owner of a kind this host
+    /// delivers no wake to all stay owed.
     pub(crate) fn owner_is_not_found(self) -> bool {
         matches!(self, Self::RecipientNotFound | Self::RecipientMobUnknown)
     }
@@ -659,7 +681,7 @@ impl WorkWaitWakeOwedReason {
     /// holder's name names no member. A pass outside an occurrence arms the
     /// wait's carrier for that time, and for nothing sooner.
     fn ends_at_the_age(self) -> bool {
-        self.owner_is_not_found() || self == Self::NotDeliveredByThisHost
+        self.owner_is_not_found() || self == Self::NoMemberWokenHere
     }
 
     /// What a pass does with a wake it leaves owed for this reason.
@@ -672,14 +694,14 @@ impl WorkWaitWakeOwedReason {
             // The session host's statement, or the answer of the delivery
             // this pass asked.
             Self::NeverDeliveredHere => OwedWakeRoute::TellNeverDeliveredHere,
-            Self::NotDeliveredByThisHost if answered_now => OwedWakeRoute::TellNeverDeliveredHere,
+            Self::NoMemberWokenHere if answered_now => OwedWakeRoute::TellNeverDeliveredHere,
             Self::RecipientNotFound | Self::RecipientMobUnknown if answered_now => {
                 OwedWakeRoute::TellOwnerNotFound
             }
             Self::NotDeliveredByThisHost
+            | Self::NoMemberWokenHere
             | Self::RecipientNotFound
             | Self::RecipientMobUnknown
-            | Self::RecipientFormUnknown
             | Self::AwaitsCarrier
             | Self::CarrierPaused
             | Self::ScheduleMandateRefused
@@ -2450,10 +2472,10 @@ impl WorkGraphWaitHost {
     /// session the session host states has ended is not judged: that is a
     /// fact about the session, and its wake ends on any host.
     ///
-    /// A wake this host delivers to nobody by its recipient's key and the
-    /// wait's realm is judged the same way, before the wait is told: a
-    /// refused wake is not aged by a host that would not have delivered it
-    /// to anybody.
+    /// A wake this host wakes no member for, by its recipient's key, the
+    /// wait's realm and the time, is judged the same way, before the wait
+    /// is told: a refused wake is not aged by a host that would not have
+    /// delivered it to anybody.
     ///
     /// A member's wake outside a fired occurrence waits for a carrier this
     /// host would arm, so it is judged as a schedule of this host's own
@@ -2477,7 +2499,7 @@ impl WorkGraphWaitHost {
                 | RecipientResolution::Owed {
                     reason:
                         WorkWaitWakeOwedReason::NeverDeliveredHere
-                        | WorkWaitWakeOwedReason::NotDeliveredByThisHost
+                        | WorkWaitWakeOwedReason::NoMemberWokenHere
                         | WorkWaitWakeOwedReason::RecipientNotFound
                         | WorkWaitWakeOwedReason::NotWakeableNow,
                     ..
@@ -2517,7 +2539,7 @@ impl WorkGraphWaitHost {
             idempotency_key: wake.wake_key.clone(),
             correlation_id: wake_correlation_id(&wake.wake_key),
         };
-        let resolution = self.resolve_recipient(owed).await;
+        let resolution = self.resolve_recipient(owed, observed_at).await;
         // The schedule mandate gate is asked before anything is delivered,
         // readied or armed for the wake, and before the wait is told what
         // the session host states about this host. The session host was
@@ -2542,11 +2564,11 @@ impl WorkGraphWaitHost {
             }
             RecipientResolution::Member { mob_id, member } => match carrier {
                 PassCarrier::Fired(occurrence) => {
-                    match self.named_holder_left_as_found(&member, owed, occurrence, observed_at) {
+                    match self.named_holder_left_as_found(&member, owed, occurrence) {
                         // The mob host answered an earlier occurrence that
-                        // the holder's name names no member, the wake may
-                        // not end yet, and this occurrence is of another
-                        // wait's schedule: the mob is not asked again.
+                        // the holder's name names no member, and this
+                        // occurrence is of another wait's schedule: the mob
+                        // is not asked again.
                         Some(aside) => {
                             answered_now = false;
                             WakeOutcome::Owed {
@@ -2696,10 +2718,10 @@ impl WorkGraphWaitHost {
             WakeOutcome::Owed { reason, detail } => match reason.route(answered_now) {
                 // This host never delivers the wake. The session host
                 // states so, or the delivery this pass asked answered so;
-                // or this host delivers no wake to the recipient at all:
-                // its owner key and the wait's realm say so, or the mob
-                // host this pass asked answered that the holder's name
-                // names no member. The wait is told, with the time of this
+                // or this host wakes no member for the recipient: its key,
+                // the wait's realm and the time say so, or the mob host
+                // this pass asked answered that the holder's name names no
+                // member. The wait is told, with the time of this
                 // pass, and decides whether the wake has been owed long
                 // enough to end. Where a delivery answered it and the wake
                 // is still owed, the pass asks for a redrive: the delivery
@@ -2840,10 +2862,10 @@ impl WorkGraphWaitHost {
     /// Tell the wait that this host does not deliver an owed wake, at the
     /// time the pass observes. It is the one path of every way the host
     /// learns so: the session host stated it of the wake's session before a
-    /// delivery was asked, or the delivery answered it; or this host
-    /// delivers no wake to the recipient at all, by its owner key and the
-    /// wait's realm, or by the mob host's answer that a holder's name names
-    /// no member. `reason` is which of them, and stays the wake's reason
+    /// delivery was asked, or the delivery answered it; or this host wakes
+    /// no member for the recipient, by its key, the wait's realm and the
+    /// time, or by the mob host's answer that a holder's name names no
+    /// member. `reason` is which of them, and stays the wake's reason
     /// while it is owed. The wait's machine decides: before the wait's
     /// deadline plus the fixed age the wake stays owed, and the wait's
     /// carrier is armed for that time; from then on it ends as
@@ -2989,18 +3011,28 @@ impl WorkGraphWaitHost {
         owed: &WorkWaitOwedWake,
         identity: &ScheduleDeliveryIdentity,
     ) -> WakeOutcome {
-        let member = format!("member {mob_id}/{agent_identity}");
-        self.deliver_to_member_called(&member, carrier, mob_id, agent_identity, owed, identity)
-            .await
+        self.deliver_to_member_called(
+            MemberWords::OfItsKey {
+                mob_id,
+                agent_identity,
+            },
+            carrier,
+            mob_id,
+            agent_identity,
+            owed,
+            identity,
+        )
+        .await
     }
 
     /// [`Self::deliver_to_member`] with the words the details of its answer
-    /// name the member by: what the owner key itself says of a member named
-    /// by its canonical key, and nothing a host answered of one named by
-    /// its name.
+    /// name the member by ([`MemberWords`]): what the owner key itself says
+    /// of a member named by its member owner key, with the mob host's words
+    /// beside it, and for a member a name names fixed words alone, with
+    /// nothing a host answered.
     async fn deliver_to_member_called(
         &self,
-        member: &str,
+        words: MemberWords<'_>,
         carrier: &Occurrence,
         mob_id: &str,
         agent_identity: &str,
@@ -3023,7 +3055,7 @@ impl WorkGraphWaitHost {
         let not_now = |error: &ScheduleDomainError| {
             WakeOutcome::owed(
                 WorkWaitWakeOwedReason::NotWakeableNow,
-                format!("{member} could not be woken: {error}"),
+                words.with_the_mob_hosts(format!("{} could not be woken", words.member()), error),
             )
         };
         let dispatch = match self
@@ -3051,7 +3083,7 @@ impl WorkGraphWaitHost {
         // The lane's effect and its answer are the dispatch's completion: an
         // accepted receipt alone says neither.
         match dispatch.completion.await {
-            Ok(terminal) => member_wake_outcome(member, terminal),
+            Ok(terminal) => member_wake_outcome(words, terminal),
             Err(error) => not_now(&error),
         }
     }
@@ -3065,7 +3097,12 @@ impl WorkGraphWaitHost {
     /// One member: its wake is delivered by its id, exactly as the wake of
     /// a member named by its canonical owner key is
     /// ([`Self::deliver_to_member`]): the same binding, the same lane, the
-    /// same key. No member, or two: this host delivers the wake to nobody;
+    /// same key. What the wake says was judged for the key the claim wrote,
+    /// as every wake's words are, and is judged here once more for the
+    /// member's own member owner key
+    /// ([`WorkWaitHost::owed_wake_as_also_given_to`]): the member is told
+    /// what both are given. No member, or two: this host delivers the wake
+    /// to nobody;
     /// the wait is told, and ends the wake at its age. A mob host that
     /// cannot read the mob's membership now leaves the wake to be asked for
     /// again, as a member that cannot be woken now is. One that states no
@@ -3089,18 +3126,33 @@ impl WorkGraphWaitHost {
     ) -> WakeOutcome {
         match self.mob_host.member_named(mob_id, name).await {
             MobMemberNamed::Member { member_id } => {
+                // The wake was judged for the key the claim wrote. It is
+                // judged once more as the member that key names, by its
+                // member owner key, as that member's own tool calls are
+                // bound: the wake tells the member what both are given, so
+                // nothing its own reads would not show it.
+                let Ok(member_key) = WorkOwnerKey::mob_agent(mob_id, &member_id) else {
+                    return WakeOutcome::owed(
+                        WorkWaitWakeOwedReason::RecipientMobUnanswered,
+                        "the mob host named a member that no member owner key names",
+                    );
+                };
+                let owed = self
+                    .waits
+                    .owed_wake_as_also_given_to(owed, &member_key)
+                    .await;
                 self.deliver_to_member_called(
-                    "the member the holder's name names",
+                    MemberWords::OfTheHoldersName,
                     carrier,
                     mob_id,
                     &member_id,
-                    owed,
+                    &owed,
                     identity,
                 )
                 .await
             }
             MobMemberNamed::NoMember => WakeOutcome::owed(
-                WorkWaitWakeOwedReason::NotDeliveredByThisHost,
+                WorkWaitWakeOwedReason::NoMemberWokenHere,
                 "the mob of the wait's realm holds no one member under the holder's name",
             ),
             MobMemberNamed::NotNow => WakeOutcome::owed(
@@ -3132,8 +3184,10 @@ impl WorkGraphWaitHost {
 
     /// What an earlier occurrence found for the wake of a holder named by
     /// its name, where this occurrence leaves it at that: the mob host
-    /// answered that the name names no member, the wake may not end yet,
-    /// and `occurrence` is no run of the wait's own timer or carrier.
+    /// answered that the name names no member, and `occurrence` is no run
+    /// of the wait's own timer or carrier. A name is a member's only while
+    /// the wake may not end yet ([`Self::resolve_recipient`]), so this is
+    /// asked only before that time.
     ///
     /// Answering which member a name names can load a mob that is stored
     /// and not loaded. A name the mob does not hold is therefore asked for
@@ -3146,14 +3200,12 @@ impl WorkGraphWaitHost {
         member: &MemberRef,
         owed: &WorkWaitOwedWake,
         occurrence: &Occurrence,
-        observed_at: DateTime<Utc>,
     ) -> Option<SetAsideWake> {
         let MemberRef::Name(_) = member else {
             return None;
         };
         let aside = self.set_aside(&owed.wake.wake_key)?;
-        (aside.reason == WorkWaitWakeOwedReason::NotDeliveredByThisHost
-            && !past_the_owner_not_found_age(owed, observed_at)
+        (aside.reason == WorkWaitWakeOwedReason::NoMemberWokenHere
             && wait_of_its_own_run(occurrence).as_ref() != Some(&CarriedWait::of(owed)))
         .then_some(aside)
     }
@@ -3199,23 +3251,44 @@ impl WorkGraphWaitHost {
             .and_then(|set_aside| set_aside.get(wake_key).cloned())
     }
 
-    /// Where a wake goes, from the wake's typed recipient and the realm the
-    /// wait is in. No host is asked here which member a name names: that is
-    /// asked at delivery, inside a fired occurrence.
-    async fn resolve_recipient(&self, owed: &WorkWaitOwedWake) -> RecipientResolution {
-        let owner_key: &WorkOwnerKey = match &owed.wake.recipient {
+    /// Where a wake goes, from the wake's typed recipient, the realm the
+    /// wait is in and the time the pass observes at. No host is asked here
+    /// which member a name names: that is asked at delivery, inside a fired
+    /// occurrence.
+    ///
+    /// Two rules are decided here from the key's form, the realm and the
+    /// time alone, with no roster read, so what can be read of the wake is
+    /// the same for a member a mob holds and for a name nobody holds:
+    ///
+    /// - The holder's wake of a member named by its member owner key is
+    ///   delivered only where the wait's realm is the realm of that member's
+    ///   own mob. In the realm of another mob, and in a realm that is no
+    ///   mob's, this host delivers it to nobody. A waiter named by such a
+    ///   key is not judged by the realm.
+    /// - A recipient named by an agent key that holds a name alone is a
+    ///   possible member of the mob whose realm the wait is in, and of no
+    ///   other, and only while the wait's deadline plus the fixed age has
+    ///   not passed. From then on no host is asked whom the name names:
+    ///   this host delivers the wake to nobody, as it does in a realm that
+    ///   is no mob's.
+    async fn resolve_recipient(
+        &self,
+        owed: &WorkWaitOwedWake,
+        observed_at: DateTime<Utc>,
+    ) -> RecipientResolution {
+        let (owner_key, holds_the_item): (&WorkOwnerKey, bool) = match &owed.wake.recipient {
             WorkWaitWakeRecipient::Waiter {
                 target: GoalAttentionTarget::Session { session_id },
             } => return self.resolve_session(session_id.clone(), owed).await,
             WorkWaitWakeRecipient::Waiter {
                 target: GoalAttentionTarget::Owner { owner_key },
-            }
-            | WorkWaitWakeRecipient::Owner { owner_key } => owner_key,
-            // A form this build does not know is not classed as a recipient
-            // no host wakes: the wait is told nothing of it.
+            } => (owner_key, false),
+            WorkWaitWakeRecipient::Owner { owner_key } => (owner_key, true),
+            // A form this build does not know is one this host delivers no
+            // wake to, as before: the wait is told nothing of it.
             _ => {
                 return RecipientResolution::owed(
-                    WorkWaitWakeOwedReason::RecipientFormUnknown,
+                    WorkWaitWakeOwedReason::NotDeliveredByThisHost,
                     "this host does not know this form of recipient",
                 );
             }
@@ -3230,6 +3303,17 @@ impl WorkGraphWaitHost {
             };
         }
         if let Some(member) = owner_key.as_mob_agent() {
+            // The rule attention targets follow: a member's realm is the
+            // realm of its mob. The key and the realm decide; no host is
+            // asked whether the mob holds the member.
+            if holds_the_item
+                && meerkat_core::mob_id_of_realm(&owed.realm_id) != Some(member.mob_id)
+            {
+                return RecipientResolution::owed(
+                    WorkWaitWakeOwedReason::NoMemberWokenHere,
+                    "this host delivers the wake of a holder named by a member owner key only in the realm of that member's mob",
+                );
+            }
             return RecipientResolution::Member {
                 mob_id: member.mob_id.to_string(),
                 member: MemberRef::Id(member.agent_identity.to_string()),
@@ -3241,17 +3325,25 @@ impl WorkGraphWaitHost {
             // and to no other, so in such a realm the key names a possible
             // member of that mob, and in any other realm it names nobody
             // this host can wake.
-            return match mob_of_realm(&owed.realm_id) {
+            return match meerkat_core::mob_id_of_realm(&owed.realm_id) {
+                Some(_) if past_the_owner_not_found_age(owed, observed_at) => {
+                    RecipientResolution::owed(
+                        WorkWaitWakeOwedReason::NoMemberWokenHere,
+                        "this host names nobody by a name alone once the wait's deadline plus the fixed age has passed",
+                    )
+                }
                 Some(mob_id) => RecipientResolution::Member {
                     mob_id: mob_id.to_string(),
                     member: MemberRef::Name(owner_key.id.clone()),
                 },
                 None => RecipientResolution::owed(
-                    WorkWaitWakeOwedReason::NotDeliveredByThisHost,
+                    WorkWaitWakeOwedReason::NoMemberWokenHere,
                     "this host delivers no wake to an agent named by a name alone in a realm that is no mob's",
                 ),
             };
         }
+        // An owner of kind principal, label or mob: this host delivers no
+        // wake to it, as before. Its wake stays owed, and listed as owed.
         RecipientResolution::owed(
             WorkWaitWakeOwedReason::NotDeliveredByThisHost,
             format!(
@@ -3313,21 +3405,6 @@ impl WorkGraphWaitHost {
             ),
         }
     }
-}
-
-/// The mob whose members write to the WorkGraph realm `realm_id`, where
-/// the realm is a mob's (`mob.<mob_id>`). The id is taken only where the
-/// realm is exactly the realm [`meerkat_core::mob_realm_id`] gives the mob it
-/// names, the one owner of that form: a realm that merely resembles one
-/// names no mob, and neither does one that names a mob with no id.
-fn mob_of_realm(realm_id: &str) -> Option<&str> {
-    let mob_id = realm_id
-        .strip_prefix("mob.")
-        .filter(|mob_id| !mob_id.is_empty())?;
-    meerkat_core::mob_realm_id(mob_id)
-        .ok()
-        .filter(|realm| realm.as_str() == realm_id)
-        .map(|_| mob_id)
 }
 
 /// A wake whose turn could not be written stays owed and is not delivered
@@ -3475,31 +3552,76 @@ fn member_wake_binding(
 /// lane gives for a target that is not there any more
 /// ([`DeliveryFailureReason::TargetMissing`]) ends the wake. Every other
 /// failure, and a terminal this host cannot classify, leaves it owed to be
-/// delivered again under the same key.
-fn member_wake_outcome(member: &str, terminal: DeliveryTerminal) -> WakeOutcome {
+/// delivered again under the same key. The lane's own words are written
+/// only for a member named by its member owner key ([`MemberWords`]).
+fn member_wake_outcome(words: MemberWords<'_>, terminal: DeliveryTerminal) -> WakeOutcome {
+    let member = words.member();
     if terminal.runtime_completion_outcome.is_some() {
-        return WakeOutcome::Delivered {
-            to: member.to_string(),
-        };
+        return WakeOutcome::Delivered { to: member };
     }
     let detail = terminal.detail.unwrap_or_default();
     match (terminal.phase, terminal.delivery_failure_reason) {
-        (OccurrencePhase::Completed, _) => WakeOutcome::Delivered {
-            to: member.to_string(),
-        },
+        (OccurrencePhase::Completed, _) => WakeOutcome::Delivered { to: member },
         (OccurrencePhase::DeliveryFailed, Some(DeliveryFailureReason::TargetMissing)) => {
             WakeOutcome::Gone {
-                detail: format!("the identity delivery of {member} found no target: {detail}"),
+                detail: words.with_the_mob_hosts(
+                    format!("the identity delivery of {member} found no target"),
+                    detail,
+                ),
             }
         }
         (OccurrencePhase::DeliveryFailed, reason) => WakeOutcome::owed(
             WorkWaitWakeOwedReason::NotWakeableNow,
-            format!("the identity delivery of {member} failed ({reason:?}): {detail}"),
+            words.with_the_mob_hosts(
+                format!("the identity delivery of {member} failed ({reason:?})"),
+                detail,
+            ),
         ),
         (phase, _) => WakeOutcome::owed(
             WorkWaitWakeOwedReason::NotWakeableNow,
-            format!("the identity delivery of {member} ended as {phase:?}: {detail}"),
+            words.with_the_mob_hosts(
+                format!("the identity delivery of {member} ended as {phase:?}"),
+                detail,
+            ),
         ),
+    }
+}
+
+/// How the details of a member's delivery name the member, and whether they
+/// carry what the mob host answered.
+#[derive(Clone, Copy)]
+enum MemberWords<'a> {
+    /// A member named by its member owner key: the key's own mob and
+    /// member, with the mob host's words beside them.
+    OfItsKey {
+        mob_id: &'a str,
+        agent_identity: &'a str,
+    },
+    /// The member a holder's name names: fixed words alone. What a mob host
+    /// answers about that member stands beside neither the mob nor a name
+    /// in any detail or log line, so nothing a host answered is written.
+    OfTheHoldersName,
+}
+
+impl MemberWords<'_> {
+    /// Whom the delivery is for.
+    fn member(self) -> String {
+        match self {
+            Self::OfItsKey {
+                mob_id,
+                agent_identity,
+            } => format!("member {mob_id}/{agent_identity}"),
+            Self::OfTheHoldersName => "the member the holder's name names".to_string(),
+        }
+    }
+
+    /// `said`, followed by what the mob host answered where the member is
+    /// named by its member owner key.
+    fn with_the_mob_hosts(self, said: String, answered: impl std::fmt::Display) -> String {
+        match self {
+            Self::OfItsKey { .. } => format!("{said}: {answered}"),
+            Self::OfTheHoldersName => said,
+        }
     }
 }
 
@@ -3692,19 +3814,20 @@ impl RunningWorkGraphWaits {
 }
 
 /// What a pass does with a wake it leaves owed, for every reason one is
-/// left owed for, and which realm names a mob.
+/// left owed for.
 #[cfg(test)]
 mod owed_wake_routing_rows {
     use super::OwedWakeRoute::{Leave, TellNeverDeliveredHere, TellOwnerNotFound};
-    use super::{OwedWakeRoute, WorkWaitWakeOwedReason as Reason, mob_of_realm};
+    use super::{OwedWakeRoute, WorkWaitWakeOwedReason as Reason};
 
     /// Every reason a wake is left owed for, with what a pass does with the
     /// wake where a host answered for its recipient in that pass, what it
     /// does where the wake is left as an earlier occurrence found it, and
     /// whether a member's wake set aside for the reason ends at the age.
     const ROUTES: [(Reason, OwedWakeRoute, OwedWakeRoute, bool); 12] = [
+        (Reason::NotDeliveredByThisHost, Leave, Leave, false),
         (
-            Reason::NotDeliveredByThisHost,
+            Reason::NoMemberWokenHere,
             TellNeverDeliveredHere,
             Leave,
             true,
@@ -3717,7 +3840,6 @@ mod owed_wake_routing_rows {
         ),
         (Reason::RecipientNotFound, TellOwnerNotFound, Leave, true),
         (Reason::RecipientMobUnknown, TellOwnerNotFound, Leave, true),
-        (Reason::RecipientFormUnknown, Leave, Leave, false),
         (Reason::RecipientMobUnanswered, Leave, Leave, false),
         (Reason::RecipientRefused, Leave, Leave, false),
         (Reason::AwaitsCarrier, Leave, Leave, false),
@@ -3743,16 +3865,18 @@ mod owed_wake_routing_rows {
         }
     }
 
-    /// A recipient of a form this build does not know is not classed: its
-    /// wake is told to no wait, in no pass, so it never ends; it is not
-    /// asked for again after a pause, and no carrier is armed for an age.
+    /// A recipient of a kind this host delivers no wake to (an owner of
+    /// kind principal, label or mob, and a form this build does not know)
+    /// is left as it is: its wake is told to no wait, in no pass, so it
+    /// never ends and stays listed as owed; it is not asked for again after
+    /// a pause, and no carrier is armed for an age.
     #[test]
-    fn a_recipient_of_a_form_this_build_does_not_know_is_neither_told_nor_ended() {
-        let unknown = Reason::RecipientFormUnknown;
-        assert_eq!(unknown.route(true), Leave);
-        assert_eq!(unknown.route(false), Leave);
-        assert!(!unknown.ends_at_the_age() && !unknown.owner_is_not_found());
-        assert!(!unknown.is_transient());
+    fn a_recipient_of_a_kind_this_host_delivers_no_wake_to_is_neither_told_nor_ended() {
+        let no_wake = Reason::NotDeliveredByThisHost;
+        assert_eq!(no_wake.route(true), Leave);
+        assert_eq!(no_wake.route(false), Leave);
+        assert!(!no_wake.ends_at_the_age() && !no_wake.owner_is_not_found());
+        assert!(!no_wake.is_transient());
     }
 
     /// A stopped mob, and a mob whose membership cannot be read, is no
@@ -3764,29 +3888,6 @@ mod owed_wake_routing_rows {
         assert!(not_now.is_transient());
         assert_eq!(not_now.route(true), Leave);
         assert!(!not_now.ends_at_the_age());
-    }
-
-    /// Only the realm a mob's members write to names the mob.
-    #[test]
-    fn only_the_realm_of_a_mob_names_the_mob() {
-        for mob in ["crew", "holder-wake", "a_b-c"] {
-            let realm = meerkat_core::mob_realm_id(mob).map(|realm| realm.as_str().to_string());
-            assert_eq!(
-                realm.as_deref().ok().and_then(mob_of_realm),
-                Some(mob),
-                "the realm of the mob {mob}: {realm:?}"
-            );
-        }
-        for realm in [
-            "realm-a",
-            "default",
-            "mob",
-            "mob.",
-            "mobs.crew",
-            "amob.crew",
-        ] {
-            assert_eq!(mob_of_realm(realm), None, "the realm {realm}");
-        }
     }
 }
 

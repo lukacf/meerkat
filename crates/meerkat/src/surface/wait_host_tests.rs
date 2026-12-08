@@ -1384,9 +1384,7 @@ async fn a_wait_whose_timer_was_paused_is_timed_out_by_the_next_start_up_pass() 
 /// A waiter this host cannot deliver to (an owner key that is neither a
 /// session's nor a mob member's): the receipt says so when the wait is
 /// opened, the wake stays owed after a pass, the pass reports it typed, and
-/// nothing is recorded as delivered. The wake stays owed until the wait's
-/// deadline plus the fixed age has passed, and ends then as undeliverable
-/// (the rows of a holder no host wakes read that end).
+/// nothing is recorded as delivered.
 #[tokio::test]
 async fn a_wake_for_a_recipient_this_host_does_not_deliver_stays_owed_and_is_reported() {
     let fx = fixture();
@@ -2659,11 +2657,10 @@ fn the_redrive_pause_doubles_and_stops_at_fifteen_minutes() {
 
 /// The session form of the same end: a session the session host has no
 /// record of, with no fact that it ended, ends its wake once the wait's
-/// deadline plus the age has passed. An owner this host delivers no wake to
-/// (a label) ends at the same age, as undeliverable: nothing says that no
-/// host finds it. An owner a host holds never ends so, however old the
-/// wait: a session that cannot be woken right now and a member of a mob
-/// this host holds that is stopped stay owed.
+/// deadline plus the age has passed. An owner a host holds never ends so,
+/// however old the wait: a session that cannot be woken right now, a member
+/// of a mob this host holds that is stopped, and an owner this host delivers
+/// no wake to all stay owed.
 #[tokio::test]
 async fn a_session_no_host_finds_ends_after_the_age_and_an_owner_a_host_holds_never_does() {
     let fx = fixture();
@@ -2750,14 +2747,12 @@ async fn a_session_no_host_finds_ends_after_the_age_and_an_owner_a_host_holds_ne
     assert_eq!(
         pass.ended_owner_not_found,
         vec![key(unfound_wait)],
-        "only the wake of the session no host finds ends as owner not found: {pass:?}"
+        "only the wake of the session no host finds ends: {pass:?}"
     );
-    assert_eq!(
-        pass.ended_undeliverable,
-        vec![key(label_wait)],
-        "the wake of the owner this host delivers no wake to ends as undeliverable: {pass:?}"
+    assert!(
+        pass.ended_undeliverable.is_empty() && pass.delivered.is_empty(),
+        "{pass:?}"
     );
-    assert!(pass.delivered.is_empty(), "{pass:?}");
     let mut owed: Vec<(String, WorkWaitWakeOwedReason)> = pass
         .still_owed
         .iter()
@@ -2766,6 +2761,10 @@ async fn a_session_no_host_finds_ends_after_the_age_and_an_owner_a_host_holds_ne
     owed.sort_by(|left, right| left.0.cmp(&right.0));
     let mut expected = vec![
         (key(busy_wait), WorkWaitWakeOwedReason::NotWakeableNow),
+        (
+            key(label_wait),
+            WorkWaitWakeOwedReason::NotDeliveredByThisHost,
+        ),
         (key(member_wait), WorkWaitWakeOwedReason::NotWakeableNow),
     ];
     expected.sort_by(|left, right| left.0.cmp(&right.0));
@@ -2776,19 +2775,13 @@ async fn a_session_no_host_finds_ends_after_the_age_and_an_owner_a_host_holds_ne
             .wake_state(WorkWaitWakeRecipientKind::Waiter),
         WorkWaitWakeState::OwnerNotFound
     );
-    assert_eq!(
-        fx.stored(label_wait)
-            .await
-            .wake_state(WorkWaitWakeRecipientKind::Waiter),
-        WorkWaitWakeState::Undeliverable
-    );
-    for wait_id in [busy_wait, member_wait] {
+    for wait_id in [busy_wait, label_wait, member_wait] {
         assert_eq!(
             fx.stored(wait_id)
                 .await
                 .wake_state(WorkWaitWakeRecipientKind::Waiter),
             WorkWaitWakeState::Owed,
-            "an owner a host holds is never aged out"
+            "an owner a host holds, or one this host delivers no wake to, is never aged out"
         );
     }
     assert!(

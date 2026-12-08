@@ -314,11 +314,13 @@ What you receive when the wait ends:
   (`mob/<mob_id>/agent/<agent_identity>`) or by its name alone
   (`{"kind": "agent", "id": "<its name>"}`), which is what a member writes
   when it claims an item as itself: the item is in the realm of its mob, and
-  the host wakes the member of that mob the name names. The claim decides
-  who the holder is: the member the claim names is woken, not the member
-  that made the call. Any other holder (a name no member of that mob has, a
-  principal, a label) is not woken: its wake ends as `undeliverable` seven
-  days after the deadline. If the work still matters when your deadline wake
+  the host wakes the member of that mob the name names, if it can name it
+  within seven days after the deadline. The claim decides who the holder
+  is: the member the claim names is woken, not the member that made the
+  call. A name no member of that mob has, and a member of another mob, are
+  not woken: such a wake ends as `undeliverable` seven days after the
+  deadline. A holder that is a principal or a label is not woken either, and
+  its wake stays `owed`. If the work still matters when your deadline wake
   comes, read the wait with `workgraph_wait_status`, and ask the holder
   yourself unless its `owner_wake` is `delivered`.
 
@@ -416,9 +418,10 @@ words: `waiter_wake` for your own wake and `owner_wake` for the wake of the
 owner the item had when the wait timed out. A wake word is `not_owed`, `owed`,
 `delivered`, `undeliverable` or `owner_not_found`. `owed` means the wait ended
 and no host has delivered that wake yet. It is not a promise that one will:
-the wake of a holder the host cannot wake (a name no member of the wait's
-mob has, a principal, a label) reads `owed` for seven days after the
-deadline and `undeliverable` from then on, and nobody is woken for it.
+the wake of a holder the host cannot wake reads `owed` and nobody is woken
+for it. Where that holder is named as a member (a name no member of the
+wait's mob has, a member of another mob) it reads `undeliverable` from seven
+days after the deadline on; for a principal or a label it stays `owed`.
 A wait for evidence, and a wait on a checklist, also carry what they wait
 for (`on`, `evidence_count_at_open`)
 and, once ended, what ended them: `ended_by` is `condition_met`,

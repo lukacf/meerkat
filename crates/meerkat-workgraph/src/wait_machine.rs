@@ -342,8 +342,8 @@ impl WorkWaitMachine {
 
     /// Report, at `observed_at`, that a host will never deliver the wake
     /// owed to `recipient`: it holds the recipient and states so by a typed
-    /// fact about its own record, or the recipient is one it delivers no
-    /// wake to at all. It says nothing of another
+    /// fact about its own record, or the recipient is named as a mob member
+    /// and the host wakes no member for it. It says nothing of another
     /// host, so the wake ages as one whose owner no host finds does: it ends
     /// only when the machine finds `observed_at` at or after the wait's
     /// deadline plus [`crate::WORK_WAIT_OWNER_NOT_FOUND_AGE`], and it ends

@@ -110,11 +110,13 @@ scratch space and not semantic memory.
   owner key (`mob/<mob_id>/agent/<agent_identity>`) or by its name alone
   (`{"kind": "agent", "id": "<name>"}`), which is how `workgraph_claim`
   records you when you claim an item as yourself: the item is in the realm
-  of your mob, and the member of that mob the name names is woken. The claim
-  decides who that is: the member the claim names, not the member that made
-  the call. Any other holder (a name no member of the mob has, a principal,
-  a label) is not woken; `workgraph_wait_status` shows its `owner_wake` as
-  `owed` and, seven days after the deadline, as `undeliverable`. So when
+  of your mob, and the member of that mob the name names is woken, if the
+  host can name it within seven days after the deadline. The claim decides
+  who that is: the member the claim names, not the member that made the
+  call. Any other holder is not woken, and `workgraph_wait_status` shows its
+  `owner_wake` as `owed`: for a name no member of the mob has, and for a
+  member of another mob, as `undeliverable` from seven days after the
+  deadline on; for a principal or a label it stays `owed`. So when
   your deadline wake comes and the work still matters, read the wait, and
   ask the holder yourself unless its `owner_wake` is `delivered`. The tool is
   listed only while a schedule host serves the waits of your WorkGraph store;

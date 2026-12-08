@@ -10,11 +10,14 @@
 //! namesake in another mob is not woken. The claim names the holder: a
 //! member that claims under the name of another member makes that member
 //! the holder, and that member is woken, not the one that made the call. A
-//! name that names no member of that mob, a plain agent name in a realm that
-//! is no mob's, and an owner of a kind no host wakes (a principal, a label,
-//! a mob) wake nobody: the wait is told, the wake ends as undeliverable once
-//! the wait's deadline plus the fixed age has passed, and the waiter reads
-//! that end in the status of its wait.
+//! name that names no member of that mob, and a plain agent name in a realm
+//! that is no mob's, wake nobody: the wait is told, the wake ends as
+//! undeliverable once the wait's deadline plus the fixed age has passed, and
+//! the waiter reads that end in the status of its wait. A name is resolved
+//! only until that time. A holder named by its member owner key is woken
+//! only in the realm of its own mob. An owner of a kind no host wakes (a
+//! principal, a label, a mob) is left as before: its wake stays owed and
+//! listed.
 
 use super::*;
 
@@ -29,7 +32,12 @@ fn realm_of(mob: &str) -> String {
 
 /// The stores of one host whose WorkGraph tools write to `realm`.
 fn fixture_in(realm: &str) -> Fixture {
-    let wg_store: Arc<dyn WorkGraphStore> = Arc::new(MemoryWorkGraphStore::new());
+    fixture_over_in(Arc::new(MemoryWorkGraphStore::new()), realm)
+}
+
+/// The stores of one host over the WorkGraph store `wg_store`, whose
+/// WorkGraph tools write to `realm`.
+fn fixture_over_in(wg_store: Arc<dyn WorkGraphStore>, realm: &str) -> Fixture {
     let schedule_store = Arc::new(MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
     Fixture {
         wg: WorkGraphService::with_scope(
@@ -453,7 +461,7 @@ async fn a_host_without_mobs_ends_the_wake_of_a_plain_named_holder_as_undelivera
     .await;
 }
 
-/// A holder this host wakes nobody for, by its owner key and the wait's
+/// A holder this host wakes no member for, by its owner key and the wait's
 /// realm alone: no mob host is asked. A session opens the wait an hour ahead
 /// and the host stops. A pass four seconds before the time the wake may end
 /// at times the wait out, wakes the waiter, leaves the holder's wake owed
@@ -498,7 +506,7 @@ async fn a_holder_no_host_wakes_ends_as_undeliverable_at_the_age(
     assert_eq!(owed.recipient, WorkWaitWakeTargetKind::OtherOwner);
     assert_eq!(
         owed.reason,
-        WorkWaitWakeOwedReason::NotDeliveredByThisHost,
+        WorkWaitWakeOwedReason::NoMemberWokenHere,
         "{pass:?}"
     );
     assert!(
@@ -586,23 +594,66 @@ async fn a_plain_agent_name_in_a_realm_that_is_no_mobs_wakes_nobody_and_ends_as_
     assert!(fx.mobs.delivered().is_empty(), "the namesake is not woken");
 }
 
-/// An owner of a kind no host wakes: a principal, a label, a mob. In the
-/// realm of a mob as in any other: the mob holds a member under the owner's
-/// id, and a key of another kind does not name it.
+/// Not changed: an owner of a kind this host delivers no wake to (a
+/// principal, a label, a mob) is not woken, and its wake stays owed and
+/// listed, however old. In the realm of a mob as in any other, where the
+/// mob holds a member under the owner's id: a key of another kind does not
+/// name it. A pass a day past the wait's deadline plus the age tells the
+/// wait nothing: nothing ends, no carrier is armed, no mob host is asked,
+/// and the waiter still reads the holder's wake as owed.
 #[tokio::test]
-async fn a_holder_of_a_kind_no_host_wakes_ends_as_undeliverable_at_the_age() {
+async fn a_holder_of_a_kind_no_host_wakes_stays_owed_and_listed_however_old() {
     for realm in [REALM.to_string(), realm_of("crew")] {
         for kind in ["principal", "label", "mob"] {
             let fx = fixture_in(&realm);
             fx.mobs.enroll("crew", "scout", &SessionId::new());
-            a_holder_no_host_wakes_ends_as_undeliverable_at_the_age(
-                &fx,
-                &realm,
-                json!({ "kind": kind, "id": "scout" }),
-            )
-            .await;
+            let clock = SetClock::at(Utc::now());
+            let adapter = fx.adapter_observing_at(&clock);
+            let host = fx.start(&adapter);
+            let waiter = SessionId::new();
+            let item = fx
+                .item_claimed_by(
+                    "report its holder runs late on",
+                    json!({ "kind": kind, "id": "scout" }),
+                )
+                .await;
+            let far = Utc::now() + chrono::Duration::hours(1);
+            let wait_id = wait_id_of(&open_wait(&fx.tools_of_session(&waiter), &item, far).await);
+            host.shutdown().await;
+            let key = holders_key(&wait_id);
+            let late =
+                may_end_at(&stored_in(&fx, &realm, &wait_id).await) + chrono::Duration::days(1);
+            clock.set(late);
+            for pass_name in ["the pass that times the wait out", "a later pass"] {
+                let pass = adapter
+                    .observe_and_deliver_workgraph_wakes(late)
+                    .await
+                    .expect("the adapter serves waits");
+                assert_eq!(
+                    owed_under(&pass, &key).reason,
+                    WorkWaitWakeOwedReason::NotDeliveredByThisHost,
+                    "a {kind} key in realm {realm}, {pass_name}: {pass:?}"
+                );
+                assert!(
+                    pass.ended_undeliverable.is_empty()
+                        && pass.ended_owner_not_found.is_empty()
+                        && pass.carriers_armed.is_empty()
+                        && !pass.owes_a_redrive(),
+                    "a {kind} key in realm {realm}, {pass_name}: nothing ends, nothing is armed \
+                     and nothing is asked for again: {pass:?}"
+                );
+            }
+            assert_eq!(
+                holders_wake(&fx, &realm, &wait_id).await,
+                WorkWaitWakeState::Owed
+            );
+            assert_eq!(
+                holders_wake_as_the_waiter_reads_it(&fx, &waiter, &wait_id).await,
+                json!("owed"),
+                "the waiter still reads the wake of a {kind} holder as owed, in realm {realm}"
+            );
             assert!(
-                fx.mobs.delivered().is_empty(),
+                fx.mobs.asked().is_empty() && fx.mobs.delivered().is_empty(),
                 "a {kind} key names no member, in realm {realm}"
             );
         }
@@ -839,7 +890,7 @@ async fn a_holder_named_by_its_member_key_is_not_woken_outside_the_realm_of_its_
             (found.left_owed.0, found.left_owed.1),
             (
                 WorkWaitWakeTargetKind::MobAgentOwner,
-                WorkWaitWakeOwedReason::NotDeliveredByThisHost
+                WorkWaitWakeOwedReason::NoMemberWokenHere
             ),
             "in realm {realm}, before the age the wake is left owed as one this host delivers \
              to nobody: {found:?}"
@@ -882,7 +933,7 @@ async fn outside_the_realm_of_its_mob_a_member_key_reads_the_same_for_a_member_a
         );
         assert_eq!(
             seated.left_owed.1,
-            WorkWaitWakeOwedReason::NotDeliveredByThisHost,
+            WorkWaitWakeOwedReason::NoMemberWokenHere,
             "in realm {realm}: {seated:?}"
         );
         words.push(seated.left_owed.2);
@@ -890,6 +941,157 @@ async fn outside_the_realm_of_its_mob_a_member_key_reads_the_same_for_a_member_a
     assert_eq!(
         words[0], words[1],
         "one text for the realm of another mob and for a realm that is no mob's"
+    );
+}
+
+/// What the host of the order row answers about the members of its mob:
+/// each is seated in the one seat, and an offer to one applies.
+struct SeatedMembers {
+    seat: crate::WorkMemberSeat,
+    members: Vec<WorkOwnerKey>,
+}
+
+#[async_trait]
+impl crate::WorkOrderHostFacts for SeatedMembers {
+    async fn member_seat(&self, key: &WorkOwnerKey) -> crate::WorkMemberSeatFact {
+        self.members.contains(key).then_some(self.seat).into()
+    }
+
+    async fn offer_apply(&self, key: &WorkOwnerKey) -> crate::WorkOfferApplyFact {
+        if self.members.contains(key) {
+            crate::WorkOfferApplyFact::NotDeclared
+        } else {
+            crate::WorkOfferApplyFact::NotApplied
+        }
+    }
+
+    async fn exchange_generation(
+        &self,
+        _exchange: &crate::WorkExchangeId,
+        _usage: crate::WorkExchangeUse<'_>,
+    ) -> crate::WorkExchangeAnswer {
+        crate::WorkExchangeAnswer::NotDeclared
+    }
+
+    async fn seat_end(
+        &self,
+        key: &WorkOwnerKey,
+        seat: crate::WorkMemberSeat,
+    ) -> crate::WorkSeatEndFact {
+        if self.members.contains(key) && seat == self.seat {
+            crate::WorkSeatEndFact::Stands
+        } else {
+            crate::WorkSeatEndFact::CannotTell
+        }
+    }
+
+    fn commit_while_current(
+        &self,
+        _answers: &[crate::WorkOrderHostAnswer],
+        commit: &mut dyn FnMut(),
+    ) -> crate::WorkOrderHoldAnswer {
+        commit();
+        true.into()
+    }
+}
+
+/// The holder of an item that an accepted work order assigned is woken as
+/// before. A member of a mob accepts an order another member of its mob
+/// offered it: the accept creates the item in the graph it is made in, the
+/// realm of their mob, and claims it for the acceptor under its member owner
+/// key. A session waits on that item and the wait's deadline passes: the
+/// acceptor is woken once, as the holder of an item of its own mob's realm.
+#[tokio::test]
+async fn the_holder_of_an_item_an_accepted_order_assigned_is_woken_once_at_the_deadline() {
+    let realm = realm_of("crew");
+    let fx = fixture_in(&realm);
+    let adapter = fx.adapter();
+    let scouts_session = SessionId::new();
+    fx.mobs.enroll("crew", "scout", &scouts_session);
+    let guide = WorkOwnerKey::mob_agent("crew", "guide").expect("member key");
+    let scout = WorkOwnerKey::mob_agent("crew", "scout").expect("member key");
+    let seat = crate::WorkMemberSeat::new(
+        "0190a7c8-1111-4222-8333-444455556666"
+            .parse()
+            .expect("a mob incarnation"),
+        1,
+    );
+    let facts: Arc<dyn crate::WorkOrderHostFacts> = Arc::new(SeatedMembers {
+        seat,
+        members: vec![guide.clone(), scout.clone()],
+    });
+    let service_of = |member: &WorkOwnerKey| {
+        fx.wg
+            .clone()
+            .bound_to(crate::WorkActor::mob_member(member.clone(), seat).expect("a member actor"))
+            .with_order_host_facts(Arc::clone(&facts))
+    };
+    let input_key = |text: &str| crate::WorkAdmissionKey::new(text).expect("an input key");
+    let committed =
+        |step: &str, outcome: Result<crate::WorkOrderOutcome, crate::WorkOrderError>| match outcome
+        {
+            Ok(crate::WorkOrderOutcome::Committed { receipt, .. }) => receipt,
+            other => panic!("{step}: expected a committed step, got {other:?}"),
+        };
+
+    let offered = committed(
+        "the guide's offer to the scout",
+        service_of(&guide)
+            .offer_order(
+                crate::OfferWorkOrderRequest::assign(
+                    crate::WorkOrderDesignation::local(scout.clone()),
+                    crate::ProposedWorkItem::new("report the order assigns"),
+                ),
+                input_key("offer-1"),
+            )
+            .await,
+    );
+    let accepted = committed(
+        "the scout's accept",
+        service_of(&scout)
+            .order_input(
+                crate::WorkOrderInputRequest::new(
+                    offered.order_id.clone(),
+                    offered.order_version,
+                    crate::WorkOrderInput::accept(),
+                ),
+                input_key("accept-1"),
+            )
+            .await,
+    );
+    let item_id = accepted
+        .item
+        .as_ref()
+        .expect("the accept made the ordered item")
+        .item_id
+        .clone();
+    let ordered = serde_json::to_value(
+        fx.wg
+            .get(None, None, item_id)
+            .await
+            .expect("the ordered item is read"),
+    )
+    .expect("the ordered item as JSON");
+    assert_eq!(
+        (&ordered["realm_id"], &ordered["owner"]["key"]),
+        (&json!(realm), &json!({ "kind": "agent", "id": scout.id })),
+        "the accept made the item in the realm of the acceptor's mob and claimed it under the \
+         acceptor's member owner key: {ordered}"
+    );
+
+    let (_waiter, wait_id, _fired) =
+        a_wait_that_timed_out_on(&fx, &adapter, &realm, &ordered).await;
+    let delivered = fx.mobs.delivered();
+    assert_eq!(
+        delivered.len(),
+        1,
+        "the holder of the ordered item is woken once: {delivered:?}"
+    );
+    assert_eq!(delivered[0].session_id, scouts_session);
+    assert_eq!(delivered[0].key, holders_key(&wait_id));
+    assert_eq!(
+        holders_wake(&fx, &realm, &wait_id).await,
+        WorkWaitWakeState::Delivered
     );
 }
 
@@ -1022,7 +1224,7 @@ async fn a_member_seated_under_the_name_later_is_woken_by_the_next_occurrence_th
         .expect("the adapter serves waits");
     assert_eq!(
         owed_under(&pass, &key).reason,
-        WorkWaitWakeOwedReason::NotDeliveredByThisHost,
+        WorkWaitWakeOwedReason::NoMemberWokenHere,
         "no member is named: {pass:?}"
     );
     assert!(pass.ended_undeliverable.is_empty(), "{pass:?}");
@@ -1234,7 +1436,7 @@ async fn the_log_of_a_plain_named_holders_wake_left_owed_names_neither_the_mob_n
         (
             "the name names no member",
             true,
-            WorkWaitWakeOwedReason::NotDeliveredByThisHost,
+            WorkWaitWakeOwedReason::NoMemberWokenHere,
         ),
         (
             "it does not hold the mob",
@@ -1453,7 +1655,7 @@ async fn an_occurrence_of_another_waits_schedule_does_not_ask_again_for_a_name_t
             .expect("the adapter serves waits");
         assert_eq!(
             owed_under(&pass, &key).reason,
-            WorkWaitWakeOwedReason::NotDeliveredByThisHost,
+            WorkWaitWakeOwedReason::NoMemberWokenHere,
             "{whose}: {pass:?}"
         );
         assert!(
@@ -1902,5 +2104,156 @@ async fn a_waiter_named_by_its_plain_name_in_its_mobs_realm_is_woken_once_when_t
         fx.carriers_ever().await.len(),
         1,
         "one carrier carried the wake"
+    );
+}
+
+/// The name decides who is woken, and nothing of what the wake says. What a
+/// wake says is judged by the audiences the host gives the key the claim
+/// wrote, as for every wake, and for a member a name names once more by
+/// those the host gives that member under its member owner key, as the
+/// member's own tool calls are bound: the member is told what both are
+/// given.
+///
+/// Three members each hold an item under their names, and each item is then
+/// made confidential to an audience. The host gives that audience to the
+/// name of the first and not to the member, to the second member and not to
+/// its name, and to the third member and its name. Each is woken once. The
+/// first two are told that a wait on the item ended and nothing of the
+/// item: no cause in the words, the reason `item_not_readable` and no time
+/// of the wait's end in the facts. The third is told the cause.
+#[tokio::test]
+async fn the_wake_of_a_named_holder_says_what_its_name_and_the_member_are_both_given() {
+    use meerkat_workgraph::{
+        WorkAudience, WorkGraphAudienceGrant, WorkGraphAudienceMembership, WorkGraphError,
+        WorkItemId,
+    };
+
+    /// The host's membership source: the owner keys it gives the audience.
+    struct GivenTheAudience {
+        audience: WorkAudience,
+        to: Vec<WorkOwnerKey>,
+    }
+
+    #[async_trait]
+    impl WorkGraphAudienceMembership for GivenTheAudience {
+        async fn grant_for(
+            &self,
+            caller: &WorkOwnerKey,
+        ) -> Result<WorkGraphAudienceGrant, WorkGraphError> {
+            Ok(if self.to.contains(caller) {
+                WorkGraphAudienceGrant::member_of([self.audience.clone()])
+            } else {
+                WorkGraphAudienceGrant::outside_every_audience()
+            })
+        }
+    }
+
+    let realm = realm_of("crew");
+    let store = MemoryWorkGraphStore::new();
+    store
+        .opt_into_named_audiences()
+        .await
+        .expect("the host's opt-in");
+    let fx = fixture_over_in(Arc::new(store), &realm);
+    let finance = WorkAudience::new("finance").expect("an audience name");
+    let name_of = |name: &str| WorkOwnerKey::agent(name).expect("an agent key");
+    let member = |name: &str| WorkOwnerKey::mob_agent("crew", name).expect("a member owner key");
+    let judging = fx
+        .wg
+        .clone()
+        .with_audience_membership(Arc::new(GivenTheAudience {
+            audience: finance.clone(),
+            to: vec![
+                name_of("scout"),
+                member("guide"),
+                name_of("clerk"),
+                member("clerk"),
+            ],
+        }));
+    let session_host: Arc<dyn SurfaceScheduleSessionHost> = fx.sessions.clone();
+    let mob_host: Arc<dyn SurfaceScheduleMobHost> = fx.mobs.clone();
+    let adapter = Arc::new(
+        SharedScheduleTargetAdapter::new(fx.schedules.clone(), session_host, mob_host)
+            .with_workgraph_waits_judged_by(&judging),
+    );
+    let writer = fx
+        .wg
+        .clone()
+        .with_audience_grant(WorkGraphAudienceGrant::host().assigning([finance.clone()]));
+
+    let host = fx.start(&adapter);
+    let waiter = SessionId::new();
+    let mut held = Vec::new();
+    for name in ["scout", "guide", "clerk"] {
+        let session = SessionId::new();
+        fx.mobs.enroll("crew", name, &session);
+        let item = fx
+            .item_claimed_by(&format!("report {name} runs late on"), agent_named(name))
+            .await;
+        let receipt = open_wait(&fx.tools_of_session(&waiter), &item, soon(1500)).await;
+        // The item becomes confidential after the wait is open and before
+        // its deadline: the wait's wakes are judged as the item stands then.
+        let id: WorkItemId = serde_json::from_value(item["id"].clone()).expect("an item id");
+        let current = writer.get(None, None, id).await.expect("read the item");
+        writer
+            .set_audience(
+                None,
+                None,
+                current.id.clone(),
+                current.revision,
+                Some(finance.clone()),
+            )
+            .await
+            .expect("the item, moved into the audience");
+        held.push((name, session, current.id, receipt));
+    }
+    for (_, _, _, receipt) in &held {
+        fx.completed_occurrence_of(&timer_of(receipt)).await;
+    }
+    host.shutdown().await;
+
+    let delivered = fx.mobs.delivered();
+    assert_eq!(
+        delivered.len(),
+        3,
+        "each holder is woken once: {delivered:?}"
+    );
+    let mut told = Vec::new();
+    for (name, session, item_id, receipt) in &held {
+        assert_eq!(
+            holders_wake(&fx, &realm, &wait_id_of(receipt)).await,
+            WorkWaitWakeState::Delivered,
+            "the wake of the holder named {name} is recorded as delivered"
+        );
+        let wake = delivered
+            .iter()
+            .find(|delivery| delivery.session_id == *session)
+            .unwrap_or_else(|| panic!("the member named {name} is woken: {delivered:?}"));
+        let facts = member_wake_facts(wake);
+        let (words, _facts_line) = wake
+            .prompt
+            .rsplit_once('\n')
+            .expect("words, then the facts line");
+        let only_that_it_ended = words == format!("A wait on work item {item_id} ended.");
+        let the_cause = words.contains(", ended: its deadline passed and the item ");
+        told.push((
+            *name,
+            only_that_it_ended,
+            the_cause,
+            facts["reason"].clone(),
+            facts.get("ended_at").is_some(),
+        ));
+    }
+    assert_eq!(
+        told,
+        [
+            ("scout", true, false, json!("item_not_readable"), false),
+            ("guide", true, false, json!("item_not_readable"), false),
+            ("clerk", false, true, json!("deadline_passed"), true),
+        ],
+        "per holder: told only that the wait ended, told the cause, the reason and whether the \
+         facts hold the time the wait ended at; the host gives the audience to the name of the \
+         first and not to the member, to the second member and not to its name, and to the \
+         third member and its name"
     );
 }

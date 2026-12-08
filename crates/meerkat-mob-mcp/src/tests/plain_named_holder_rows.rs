@@ -158,11 +158,17 @@ impl HolderFixture {
     }
 
     /// An item claimed under the agent owner key that holds `typed` and no
-    /// mob, and a wait on it whose deadline passes in a moment. The waiter
-    /// is a label, which no host wakes: a turn the mock session service
-    /// starts after this is the holder's. Answers the wait's id and the id
-    /// of its timer's schedule.
+    /// mob, and a wait on it whose deadline passes in a moment
+    /// ([`Self::an_item_claimed_as`], [`Self::a_wait_on`]). Answers the
+    /// wait's id and the id of its timer's schedule.
     async fn a_wait_on_an_item_claimed_as(&self, typed: &str) -> (String, String) {
+        let item = self.an_item_claimed_as(typed).await;
+        self.a_wait_on(&item).await
+    }
+
+    /// An item claimed under the agent owner key that holds `typed` and no
+    /// mob, as the create answered it.
+    async fn an_item_claimed_as(&self, typed: &str) -> serde_json::Value {
         let item = self
             .workgraph_tool(
                 "workgraph_create",
@@ -179,6 +185,14 @@ impl HolderFixture {
             }),
         )
         .await;
+        item
+    }
+
+    /// A wait on `item` whose deadline passes in a moment. The waiter is a
+    /// label, which no host wakes: a turn the mock session service starts
+    /// after this is the holder's. Answers the wait's id and the id of its
+    /// timer's schedule.
+    async fn a_wait_on(&self, item: &serde_json::Value) -> (String, String) {
         let receipt = self
             .workgraph_tool(
                 "workgraph_wait",
@@ -398,6 +412,47 @@ async fn a_claim_under_the_name_of_one_of_two_members_wakes_the_member_it_names(
         .await
         .expect("the wake started a turn");
     assert_eq!(woken, guide, "the member the claim names");
+    fx.host.shutdown().await;
+}
+
+/// A claim records a name, not a member, and the name is read on the mob's
+/// membership as it stands when the wake is delivered. An item is claimed
+/// under a name no member of the mob has. A member then joins the mob under
+/// that name, and after that a wait on the item opens and times out. The
+/// member that holds the name at the deadline is woken once, in its own
+/// session, and the member that was there all along is not.
+#[tokio::test]
+async fn a_member_that_joined_under_the_name_after_the_claim_is_woken_once_at_the_deadline() {
+    let fx = holder_fixture("holder-that-joined-later", "scout").await;
+    let scout = fx.holders_session().await;
+    let item = fx.an_item_claimed_as("guide").await;
+    assert_eq!(
+        named(&fx, fx.mob_id.as_str(), "guide").await,
+        meerkat::surface::MobMemberNamed::NoMember,
+        "no member holds the name when the claim is written"
+    );
+    let guide = fx.seat("guide").await;
+    assert_ne!(scout, guide, "two members, two sessions");
+    let before = fx.svc.start_turn_call_count();
+    let (wait_id, timer) = fx.a_wait_on(&item).await;
+
+    fx.until_the_timer_completed(&timer).await;
+    fx.until_the_holders_wake(&wait_id, "delivered", (true, false, false))
+        .await;
+    assert_eq!(
+        fx.turns_started_after(before).await,
+        1,
+        "one member is woken, once"
+    );
+    let (woken, _prompt) = fx
+        .svc
+        .last_start_turn()
+        .await
+        .expect("the wake started a turn");
+    assert_eq!(
+        woken, guide,
+        "the member that holds the name when the wake is delivered"
+    );
     fx.host.shutdown().await;
 }
 

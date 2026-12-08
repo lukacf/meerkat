@@ -503,20 +503,21 @@ async fn a_members_wake_of_another_agents_wait_is_not_delivered_inside_an_occurr
     );
 }
 
-/// The gate comes before a host's own statement that it delivers no wake to
-/// a recipient. Two labels wait under a host that binds the agent its
-/// service commissions for. The timer of the first wait is then redefined
-/// under another agent's mandate, so the host's gate refuses that wait's
-/// wake; the second wait's timer stands, so the gate passes its wake.
+/// The gate comes before a host's own statement that it wakes no member for
+/// a recipient. Two waiters named by a name alone wait, in a realm that is
+/// no mob's, under a host that binds the agent its service commissions for.
+/// The timer of the first wait is then redefined under another agent's
+/// mandate, so the host's gate refuses that wait's wake; the second wait's
+/// timer stands, so the gate passes its wake.
 ///
 /// The refused wake stays owed with the mandate's reason: no carrier is
 /// armed for it, and past the wait's deadline plus the age it is still owed,
 /// so the wait was told nothing. The passed wake is left owed as one this
-/// host delivers to nobody, its wait's carrier is armed for the age, and it
+/// host wakes no member for, its wait's carrier is armed for the age, and it
 /// ends as undeliverable at the age. No pass asks for a redrive.
 #[tokio::test]
-async fn a_wake_the_mandate_gate_refuses_is_not_aged_by_a_host_that_wakes_nobody_for_its_recipient()
-{
+async fn a_wake_the_mandate_gate_refuses_is_not_aged_by_a_host_that_wakes_no_member_for_its_recipient()
+ {
     let fx = fixture();
     let agent = mandate_agent("agent-a");
     let schedules = fx.commissioning_for(&agent);
@@ -525,12 +526,14 @@ async fn a_wake_the_mandate_gate_refuses_is_not_aged_by_a_host_that_wakes_nobody
     let host = spawn_schedule_host(schedules.clone(), Arc::clone(&bound), "wait-host-tests");
     let far = Utc::now() + chrono::Duration::hours(1);
     let mut waits = Vec::new();
-    for (title, label) in [
-        ("report whose timer another agent redefined", "first-label"),
-        ("report whose timer stands", "second-label"),
+    for (title, name) in [
+        ("report whose timer another agent redefined", "first-name"),
+        ("report whose timer stands", "second-name"),
     ] {
         let item = fx.open_item(title).await;
-        let tools = fx.tools_of_owner(WorkOwnerKey::label(label).expect("label key"));
+        let tools = fx.tools_of_owner(
+            serde_json::from_value(json!({ "kind": "agent", "id": name })).expect("an agent key"),
+        );
         let receipt = open_wait(&tools, &item, far).await;
         let timer = meerkat_schedule::ScheduleId::parse(&timer_of(&receipt)).expect("timer id");
         waits.push((wait_id_of(&receipt), timer));
@@ -583,7 +586,7 @@ async fn a_wake_the_mandate_gate_refuses_is_not_aged_by_a_host_that_wakes_nobody
         (
             (
                 mandate,
-                Some(WorkWaitWakeOwedReason::NotDeliveredByThisHost),
+                Some(WorkWaitWakeOwedReason::NoMemberWokenHere),
                 1,
                 1,
                 false,

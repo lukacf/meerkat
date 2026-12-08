@@ -8638,6 +8638,19 @@ comms = true
                 format!("{gate}.requested_approver must be a non-empty string"),
             ),
             (
+                json!({ "requested_approver": "archivist " }),
+                format!("{gate}.requested_approver must be a non-empty string"),
+            ),
+            // Blank: the gating owner would read it as "no approver".
+            (
+                json!({ "requested_approver": "   " }),
+                format!("{gate}.requested_approver must be a non-empty string"),
+            ),
+            (
+                json!({ "requested_approver": "\t" }),
+                format!("{gate}.requested_approver must be a non-empty string"),
+            ),
+            (
                 json!({ "requested_approver": 7 }),
                 format!("{gate}.requested_approver must be a non-empty string"),
             ),
@@ -33314,26 +33327,32 @@ mod steward_promotion_gate_tests {
             Self { dir, metadata }
         }
 
-        /// The gating state the gateway that is down left stored.
-        async fn gating_state(&self) -> GatingStateSnapshot {
-            let stored = self
-                .metadata
+        /// The document the gateway that is down left its gating state in.
+        async fn gating_document(&self) -> String {
+            self.metadata
                 .realm_document(crate::gating_persistence::GATING_STATE_DOCUMENT)
                 .await
                 .expect("the metadata store answers")
-                .expect("the gateway stored its gating state");
-            serde_json::from_str(&stored).expect("a gating state")
+                .expect("the gateway stored its gating state")
+        }
+
+        /// The gating state the gateway that is down left stored.
+        async fn gating_state(&self) -> GatingStateSnapshot {
+            serde_json::from_str(&self.gating_document().await).expect("a gating state")
         }
 
         /// Replace the stored gating state; `None` removes it.
         async fn store_gating_state(&self, state: Option<&GatingStateSnapshot>) {
             let document =
                 state.map(|state| serde_json::to_string(state).expect("a gating state encodes"));
+            self.store_gating_document(document.as_deref()).await;
+        }
+
+        /// Replace the document the gating state is stored in, whatever it
+        /// holds; `None` removes it.
+        async fn store_gating_document(&self, document: Option<&str>) {
             self.metadata
-                .set_realm_document(
-                    crate::gating_persistence::GATING_STATE_DOCUMENT,
-                    document.as_deref(),
-                )
+                .set_realm_document(crate::gating_persistence::GATING_STATE_DOCUMENT, document)
                 .await
                 .expect("the metadata store takes the gating state");
         }
@@ -33346,6 +33365,10 @@ mod steward_promotion_gate_tests {
     enum Steward {
         Listening,
         NotListening,
+        /// The steward listens in a candidate launch: one that does not
+        /// speak for the mob's composition and stands beside the launch
+        /// that does.
+        ListeningInACandidate,
     }
 
     /// A launch whose steward can ask a promotion and whose host can read
@@ -33468,6 +33491,14 @@ mod steward_promotion_gate_tests {
                     default_llm_client: Some(Arc::new(meerkat_client::TestClient::for_provider(
                         meerkat_core::Provider::OpenAI,
                     ))),
+                })
+                .with_composition_authority(match wired {
+                    Steward::Listening | Steward::NotListening => {
+                        crate::mob_composition_manifest::CompositionAuthority::Authoritative
+                    }
+                    Steward::ListeningInACandidate => {
+                        crate::mob_composition_manifest::CompositionAuthority::NonAuthoritative
+                    }
                 });
             let plan = crate::gateway_composition::GatewayRuntimeBootstrapPlan::stdio_rpc(
                 spec,
@@ -33560,7 +33591,9 @@ mod steward_promotion_gate_tests {
             };
 
             let settled_at_start = match wired {
-                Steward::Listening => serve_steward_promotion_gates(&runtime, &steward).await,
+                Steward::Listening | Steward::ListeningInACandidate => {
+                    serve_steward_promotion_gates(&runtime, &steward).await
+                }
                 Steward::NotListening => 0,
             };
             Self {
@@ -33628,6 +33661,18 @@ mod steward_promotion_gate_tests {
                 )
                 .await
                 .expect("the agent's proposal")
+        }
+
+        /// The ids of the proposals that are open: the ones a dream still
+        /// judges.
+        async fn open_proposals(&self) -> Vec<String> {
+            self.store
+                .pending_proposals(REALM, 32)
+                .await
+                .expect("the proposals")
+                .into_iter()
+                .map(|proposal| proposal.proposal_id)
+                .collect()
         }
 
         /// Commit the staged batch of the promotion that waits on
@@ -34293,6 +34338,112 @@ mod steward_promotion_gate_tests {
         let _ = launch.shut_down().await;
     }
 
+    /// A gateway that cannot read its stored gating state (a document that
+    /// is no gating state, or one a later release wrote) keeps gating in
+    /// memory for that process, with an owner that holds nothing, and
+    /// leaves the stored state as it is. Its start settles nothing: the
+    /// gates the stored state holds may still be alive, and an owner that
+    /// read nothing cannot tell a gate that ended from one it does not
+    /// know. Once the stored state is read again, the gate waits as before
+    /// and its approval commits the promotion.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_that_cannot_read_the_stored_gating_state_settles_nothing() {
+        let launch = Launch::with_gate(json!({ "approval_timeout_ms": HALF_AN_HOUR_MS })).await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        let mut state = launch.shut_down().await;
+        let kept = state.gating_document().await;
+        let mut of_a_later_release: Value = serde_json::from_str(&kept).expect("a gating state");
+        of_a_later_release["version"] = json!(4096);
+        for unreadable in [
+            "no gating state".to_string(),
+            of_a_later_release.to_string(),
+        ] {
+            state.store_gating_document(Some(unreadable.as_str())).await;
+            let launch = Launch::start(state, json!({}), Steward::Listening).await;
+            assert_eq!(launch.settled_at_start, 0, "{unreadable}");
+            assert!(
+                launch.pending().await.is_empty(),
+                "the owner of this process holds no request: {unreadable}"
+            );
+            launch.nothing_applied(&pending_id, &note).await;
+            state = launch.shut_down().await;
+            assert_eq!(
+                state.gating_document().await,
+                unreadable,
+                "the stored state is left as it is"
+            );
+        }
+
+        state.store_gating_document(Some(kept.as_str())).await;
+        let launch = Launch::start(state, json!({}), Steward::Listening).await;
+        assert_eq!(launch.settled_at_start, 0);
+        assert_eq!(
+            launch.pending().await,
+            vec![gate],
+            "the gate waits as before"
+        );
+        launch.nothing_applied(&pending_id, &note).await;
+        let decided = launch.decide(&pending_id, OTHER, "approve").await;
+        assert!(decided["error"].is_null(), "{decided}");
+        launch.settled(&pending_id, "committed").await;
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+        let _ = launch.shut_down().await;
+    }
+
+    /// A promotion under a pre-epoch sequential pending id is left as it is
+    /// at a start, as the notice of a decision under one is: every restart
+    /// of an owner that kept no state issued those ids again, so one does
+    /// not say which decision it was about. The gating owner holds nothing
+    /// under it, and the start expires nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_promotion_under_a_legacy_pending_id_is_left_as_it_is_at_the_next_start() {
+        let launch = Launch::first().await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let legacy = "gate-pending-7";
+        let rekeyed = launch
+            .store
+            .rekey_pending_promotion(REALM, &id_of(&gate), legacy)
+            .await
+            .expect("the promotion takes the legacy id");
+        assert!(rekeyed);
+        let state = launch.shut_down().await;
+        state.store_gating_state(None).await;
+
+        let launch = Launch::start(state, json!({}), Steward::Listening).await;
+        assert_eq!(launch.settled_at_start, 0);
+        launch.nothing_applied(legacy, &note).await;
+        let _ = launch.shut_down().await;
+    }
+
+    /// A candidate launch stands beside the launch that speaks for the mob
+    /// and settles nothing at its start, also a promotion whose gate ended
+    /// while no steward listened. The launch that speaks for the mob
+    /// settles it at its own start.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_candidate_launch_settles_nothing_at_its_start() {
+        let launch = Launch::first().await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        let state = launch.shut_down().await;
+        let mut stored = state.gating_state().await;
+        for request in &mut stored.pending {
+            request.deadline_at_ms = request.created_at_ms;
+        }
+        state.store_gating_state(Some(&stored)).await;
+
+        let candidate = Launch::start(state, json!({}), Steward::ListeningInACandidate).await;
+        assert!(!candidate.runtime.speaks_for_composition());
+        assert_eq!(candidate.settled_at_start, 0);
+        candidate.nothing_applied(&pending_id, &note).await;
+        let state = candidate.shut_down().await;
+
+        let launch = Launch::start(state, json!({}), Steward::Listening).await;
+        assert_eq!(launch.promotion(&pending_id), "expired");
+        assert_eq!(launch.settled_at_start, 1);
+        let _ = launch.shut_down().await;
+    }
+
     /// A gateway that ended between an approval and its settlement: a
     /// launch whose steward does not listen raises a gate, the host
     /// approves it as `approver`, and the gateway stops. What it kept, the
@@ -34449,11 +34600,16 @@ mod steward_promotion_gate_tests {
     }
 
     /// The same window for a promotion made from a proposal. The record its
-    /// batch creates names no source, so nothing the steward reads tells
-    /// that the batch was applied: the next start publishes nothing twice,
-    /// and settles that promotion expired.
+    /// batch creates names no source, and the proposal is resolved only
+    /// once the batch is committed: a proposal left open would be asked
+    /// again by a later dream, and a second approval would publish its
+    /// record twice. The next start finds the record the batch created (the
+    /// proposal's content in the mob's shared memory, written by the
+    /// steward after the promotion was staged), settles the promotion
+    /// committed and resolves the proposal: a later dream that is asked the
+    /// proposal's promotion again raises no gate.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_proposal_published_before_its_promotion_was_settled_is_settled_expired_at_the_next_start()
+    async fn a_proposal_published_before_its_promotion_was_settled_is_settled_committed_at_the_next_start()
      {
         let launch = Launch::start(State::new(), json!({}), Steward::NotListening).await;
         let proposal = launch.propose(TITLE, BODY).await;
@@ -34466,10 +34622,73 @@ mod steward_promotion_gate_tests {
         launch.commit_staged_batch_of(&pending_id).await;
         assert_eq!(launch.promotion(&pending_id), "pending");
         assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+        assert_eq!(
+            launch.open_proposals().await,
+            vec![proposal.clone()],
+            "the proposal is still open"
+        );
+
+        let launch = launch.restart().await;
+        assert_eq!(
+            launch.promotion(&pending_id),
+            "committed",
+            "the start settles the promotion as what its batch did"
+        );
+        assert_eq!(launch.settled_at_start, 1);
+        assert!(
+            launch.open_proposals().await.is_empty(),
+            "the start resolves the proposal its batch published"
+        );
+
+        launch.model.promote_proposal(&proposal);
+        let run = launch.dream().await;
+        assert_eq!(run.verdicts.proposals_gated, 0, "{:?}", run.skips);
+        assert!(launch.pending().await.is_empty(), "no second gate");
+        assert_eq!(
+            launch.shared_titles().await,
+            vec![TITLE.to_string()],
+            "nothing is published twice"
+        );
+        let _ = launch.shut_down().await;
+    }
+
+    /// After a commit the steward resolves the proposal first and settles
+    /// the promotion after that. A gateway that ended between the two left
+    /// a published record, a resolved proposal and a promotion that still
+    /// waits. The next start publishes nothing twice. Nothing tells it any
+    /// more what the batch created (a resolved proposal is not listed), so
+    /// it settles this promotion expired although its record was
+    /// published. The proposal stays resolved: no later dream asks it
+    /// again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_proposal_resolved_before_its_promotion_was_settled_is_settled_expired_at_the_next_start()
+     {
+        let launch = Launch::start(State::new(), json!({}), Steward::NotListening).await;
+        let proposal = launch.propose(TITLE, BODY).await;
+        launch.model.promote_proposal(&proposal);
+        let run = launch.dream().await;
+        assert_eq!(run.verdicts.proposals_gated, 1, "{:?}", run.skips);
+        let pending_id = id_of(&launch.gate_of(&proposal).await);
+        let decided = launch.decide(&pending_id, OTHER, "approve").await;
+        assert!(decided["error"].is_null(), "{decided}");
+        launch.commit_staged_batch_of(&pending_id).await;
+        launch
+            .store
+            .set_proposal_status(REALM, &proposal, "accepted")
+            .await
+            .expect("the proposal is resolved");
+        assert_eq!(launch.promotion(&pending_id), "pending");
+        assert!(launch.open_proposals().await.is_empty());
 
         let launch = launch.restart().await;
         assert_eq!(launch.promotion(&pending_id), "expired");
         assert_eq!(launch.settled_at_start, 1);
+        assert!(launch.open_proposals().await.is_empty());
+
+        launch.model.promote_proposal(&proposal);
+        let run = launch.dream().await;
+        assert_eq!(run.verdicts.proposals_gated, 0, "{:?}", run.skips);
+        assert!(launch.pending().await.is_empty(), "no second gate");
         assert_eq!(
             launch.shared_titles().await,
             vec![TITLE.to_string()],

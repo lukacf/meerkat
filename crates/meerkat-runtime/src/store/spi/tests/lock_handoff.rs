@@ -9,9 +9,11 @@
 //! The rows make that wait a plain one, for a store read made on another
 //! thread: nothing in them is a registry or a session. They ask that such a
 //! read is served. Each has a control in which the task yields its worker
-//! instead of holding it.
+//! instead of holding it. The custody rows ask the same for every call that
+//! waited for a controller custody of the image, made by tasks of the row's
+//! own runtime.
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use super::*;
 use crate::store::spi::RUNTIME_FAMILY;
@@ -229,6 +231,92 @@ fn image_row(wait: Wait) -> Outside {
     outside.expect("the row's task reports")
 }
 
+/// How many calls the custody rows make wait for the custody.
+const WAITING_CALLS: usize = 3;
+
+/// The in-memory image under a controller custody, which keeps every call
+/// out until it ends. Calls made by tasks of the row's runtime wait for it,
+/// and the row's task ends the custody and waits, as `wait` says, for their
+/// answers: for each call, whether it answered within [`BOUND`].
+fn custody_row(wait: Wait) -> Vec<bool> {
+    let runtime = two_workers();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<Vec<bool>>();
+    runtime.spawn(async move {
+        let store = Arc::new(crate::store::InMemoryRuntimeStore::new());
+        let claim = RuntimeStore::execution_custody(store.as_ref())
+            .expect("the store's execution custody")
+            .try_acquire_governed()
+            .expect("the governed claim");
+        tokio::task::yield_now().await;
+        let custody = RuntimeStore::try_controller_mutation_custody(store.as_ref(), &claim)
+            .expect("the controller custody");
+
+        let started = Arc::new(AtomicUsize::new(0));
+        let mut answers = Vec::with_capacity(WAITING_CALLS);
+        for call in 0..WAITING_CALLS {
+            let (answer_tx, answer_rx) = std::sync::mpsc::channel::<()>();
+            answers.push(answer_rx);
+            tokio::spawn({
+                let store = Arc::clone(&store);
+                let started = Arc::clone(&started);
+                async move {
+                    started.fetch_add(1, Ordering::AcqRel);
+                    let runtime_id = LogicalRuntimeId::new(format!("waiting-{call}"));
+                    if RuntimeStore::load_input_states(store.as_ref(), &runtime_id)
+                        .await
+                        .is_ok()
+                    {
+                        let _ = answer_tx.send(());
+                    }
+                }
+            });
+        }
+        while started.load(Ordering::Acquire) < WAITING_CALLS {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        tokio::time::sleep(SETTLE).await;
+
+        // The custody ends, and this task goes on to its wait without
+        // yielding in between.
+        drop(custody);
+        let deadline = std::time::Instant::now() + BOUND;
+        let mut served = Vec::with_capacity(WAITING_CALLS);
+        for answer in answers {
+            served.push(match wait {
+                Wait::InPlace => answer
+                    .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                    .is_ok(),
+                Wait::Yielding => loop {
+                    match answer.try_recv() {
+                        Ok(()) => break true,
+                        Err(std::sync::mpsc::TryRecvError::Empty)
+                            if std::time::Instant::now() < deadline =>
+                        {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                        Err(_) => break false,
+                    }
+                },
+            });
+        }
+        let _ = done_tx.send(served);
+    });
+    let served = done_rx.recv_timeout(BOUND * 4);
+    runtime.shutdown_background();
+    served.expect("the row's task reports")
+}
+
+fn assert_all_served(served: &[bool]) {
+    let answered = served.iter().filter(|answered| **answered).count();
+    assert_eq!(
+        answered,
+        served.len(),
+        "{answered} of {} calls that waited for the custody were served within {BOUND:?} while \
+         the worker whose task ended the custody waited",
+        served.len()
+    );
+}
+
 #[test]
 fn a_scope_let_go_by_a_task_that_then_waits_is_served_to_a_read_on_another_thread() {
     assert_served(&scope_row(Wait::InPlace), "the scope");
@@ -249,4 +337,17 @@ fn the_image_let_go_by_a_task_that_then_waits_is_served_to_a_read_of_another_run
 #[test]
 fn the_image_let_go_by_a_task_that_then_yields_is_served_to_a_read_of_another_runtime() {
     assert_served(&image_row(Wait::Yielding), "the image");
+}
+
+// Every call that waited for the custody, not only the first: a custody's
+// end hands the image to none of them.
+#[test]
+fn a_custody_ended_by_a_task_that_then_waits_leaves_every_waiting_call_to_another_worker() {
+    assert_all_served(&custody_row(Wait::InPlace));
+}
+
+// The control: the same, and the task gives its worker up while it waits.
+#[test]
+fn a_custody_ended_by_a_task_that_then_yields_serves_every_waiting_call() {
+    assert_all_served(&custody_row(Wait::Yielding));
 }

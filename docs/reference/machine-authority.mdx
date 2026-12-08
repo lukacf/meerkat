@@ -908,7 +908,7 @@ are 45, 40, 100, 80 and 135 minutes respectively. These are projections: scale
 the measured group and control time by the slow hosted factor 2.13, add 30
 minutes for setup, then allow at least 1.3 times that whole figure. Every later
 coverage addition must recalculate its group's budget. The coverage
-trees need space for long-lived objects; an untuned 8–10 GiB heap exhausts
+trees need space for long-lived objects; an untuned 8 to 10 GiB heap exhausts
 memory on MeerkatMachine. Local parallel runs need capacity for each JVM.
 The workflow contract pins both heap and young-generation settings. A separate
 real-TLC control exhausts a tiny isolated heap and requires a failed run with
@@ -953,9 +953,9 @@ several phases does not establish which shared phase was exercised. The seven
 machines requiring all-transition coverage retain that separate successor
 gate.
 
-The CI profile currently leaves 189 unresolved MeerkatMachine pairs and 95
+The CI profile currently leaves 168 unresolved MeerkatMachine pairs and 78
 MobMachine pairs blocked by empty domains. Every other machine has a zero
-allowance. The Mob count includes 47 pairs whose record domains alias empty
+allowance. The Mob count includes pairs whose record domains alias empty
 operators, not just literal empty sets in the configuration. A per-machine
 ratchet rejects increases; lower its ceiling when coverage improves.
 
@@ -970,21 +970,34 @@ only after these requirements pass, while its domain census remains separate
 from the baseline census. The supplement has a 900-second cap, further bounded
 by the caller's per-run cap, and uses the same worker and heap settings.
 
-This removes the four WorkGraph pairs for which neither action fired. The
-action-firing ratchet now allows 200 such pairs for MeerkatMachine and 95 for
-MobMachine, and zero for every other machine: 295 of 366 in total. This is a
-different measurement from the 284 pairs blocked by empty domains. The nightly
-lane does not claim that all 366 pairs have been exercised, or that one
-representative owner establishes coverage of every claim.
+The structural checker now proves another 76 pairs exclusive, leaving 290
+unresolved pairs. This shrinks the baseline, without adding reachable-state
+coverage: the model inputs and bounds have not changed. The action-firing
+ratchet allows 179 unresolved pairs with neither action firing for
+MeerkatMachine and 78 for MobMachine, and zero for every other machine: 257 of
+290 in total. This is a different measurement from the 246 pairs blocked by
+empty domains. The nightly lane does not claim that all 290 pairs have been
+exercised, or that one representative owner covers every claim.
+
+Boolean-literal folding is scoped to the guards the typed DSL can produce.
+A catalog fence rejects bare lenient reads compared with Boolean literals,
+including reads hidden in helper calls. A typed `Option<bool>` input payload
+projection is allowed only with its matching presence conjunct. New nullable
+Boolean shapes must change the proof rule before they can enter the catalog;
+this is not a soundness claim for arbitrary hand-built IR.
+
+All 28 previously unresolved WorkGraph pairs are among the new structural
+proofs. Its supplemental claim profile still runs and must reach all six
+required actions, even with no unresolved pairs left. A guard proof does not
+replace evidence that TLC can reach `InProgress` and check its actions.
 
 The nightly also runs real TLC controls for the claim profile. Removing its
 owner sample or preventing exploration of `InProgress` leaves TLC green but
 must fail the action-coverage gate. These controls distinguish the absence of
 an invariant violation from evidence that the required guards were reached.
 
-Including the context-deferral and delivery witnesses, the observed joined
-census is 83 pairs with at least one arm firing, including 72 with both. The claim controls run
-only in the WorkGraph group (or an ungrouped local run), with `--no-tests=fail`. Its 100-minute budget includes
+The claim controls run only in the WorkGraph group (or an ungrouped local
+run), with `--no-tests=fail`. Its 100-minute budget includes
 300 additional local seconds for the witness and controls under the existing
 slow-runner projection and setup margin.
 
@@ -1030,10 +1043,10 @@ singleton payloads. The model and
 guards are unchanged; the supplemental next relation selects the witness
 paths. This checks these paths, not all live-channel states or input values.
 The original CI-profile run remains separate.
-With the witness, MeerkatMachine has 14 pairs with at least one arm firing,
-4 with both and 188 with neither, among its 202 unresolved pairs. This reaches
-an arm in 12 previously unfired pairs. The shared Deep-profile allowance stays
-at 200; the nine required witness actions have their own fail-closed gate.
+The witness reaches conversation and turn deferral in each selected phase.
+The lane reports the action-firing census against the current structural
+baseline. Its nine required witness actions have their own fail-closed gate,
+independent of how many pairs remain unresolved.
 
 All nine phase-specific deferral/provider-start actions must generate checked
 successors. The controls demonstrate that removing the Running branch passes

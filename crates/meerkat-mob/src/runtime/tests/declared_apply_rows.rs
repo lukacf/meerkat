@@ -6291,3 +6291,36 @@ async fn a_roster_preview_names_the_session_an_owed_seat_resumes() {
     );
     assert_eq!(notice, None, "{applied:?}");
 }
+
+/// A host awaits a roster preview from a task it spawned: the read is a
+/// `Send` future, as a surface that serves it from a spawned request needs.
+/// The roster holds more identities than one chunk, so the read waits for
+/// more than one answer of the mob's actor.
+///
+/// RED: keep the preview's declarations as a lazy iterator over the roster
+/// across the actor's answers (form each chunk's declarations while the
+/// previous chunk is awaited): the read is no `Send` future and this row
+/// does not compile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_roster_preview_is_awaited_from_a_spawned_task() {
+    let mob = ApplyMob::new("preview-spawned").await;
+    crate::runtime::declared_apply::set_declared_apply_chunk_for_test(mob.handle.mob_id(), 2);
+    let names = ["first", "second", "third", "fourth", "fifth"];
+    let roster = DeclaredRoster::complete(names.map(declared));
+    let handle = mob.handle.clone();
+    let preview = tokio::time::timeout(
+        STEP,
+        tokio::spawn(async move { handle.preview_declared_roster(roster).await }),
+    )
+    .await
+    .expect("the preview answers")
+    .expect("the task ends")
+    .expect("the preview reads");
+    for name in names {
+        assert_eq!(
+            previewed_verdict(&preview, name),
+            Some(DeclaredEntryVerdict::SeatOwed),
+            "{name}: {preview:?}"
+        );
+    }
+}

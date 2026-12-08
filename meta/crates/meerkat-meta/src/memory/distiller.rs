@@ -370,7 +370,8 @@ impl DistillerProfile {
             TOMBSTONES_PLACEHOLDER,
             TRANSCRIPT_PLACEHOLDER,
         ] {
-            if !self.prompt_template.contains(placeholder) {
+            // Where the bundle is sent: its maintainer comment is not.
+            if !crate::memory::prompt_render::bundle_holds(&self.prompt_template, placeholder) {
                 return Err(DistillerError::Profile(format!(
                     "prompt bundle '{}' is missing placeholder `{placeholder}`",
                     self.prompt_bundle
@@ -1037,6 +1038,10 @@ impl DistillerClientHandle for FactoryDistillerHandle {
 // Prompt rendering + the extraction call
 // ---------------------------------------------------------------------------
 
+/// The extraction prompt: the profile's bundle without its maintainer
+/// comment, with each of its three placeholders replaced where it stands,
+/// in one pass. What the manifest, the tombstone list or the transcript
+/// holds is never read as a placeholder.
 pub fn render_prompt(
     profile: &DistillerProfile,
     manifest: &[RecordMeta],
@@ -1069,11 +1074,14 @@ pub fn render_prompt(
             .collect::<Vec<_>>()
             .join("\n")
     };
-    profile
-        .prompt_template
-        .replace(MANIFEST_PLACEHOLDER, &manifest_text)
-        .replace(TOMBSTONES_PLACEHOLDER, &tombstones_text)
-        .replace(TRANSCRIPT_PLACEHOLDER, transcript_text)
+    crate::memory::prompt_render::render_bundle(
+        &profile.prompt_template,
+        &[
+            (MANIFEST_PLACEHOLDER, manifest_text.as_str()),
+            (TOMBSTONES_PLACEHOLDER, tombstones_text.as_str()),
+            (TRANSCRIPT_PLACEHOLDER, transcript_text),
+        ],
+    )
 }
 
 /// Render the evidence window with `[N]` indices, bounded by the total
@@ -2495,6 +2503,8 @@ mod tests {
     use crate::memory::records::RecordStatus;
     use futures::stream;
     use std::sync::Mutex as StdMutex;
+
+    mod render_once;
 
     /// Memory recalled into a turn is not evidence. An injected-context row
     /// (what memory delivers with a turn, a person's operator memory among

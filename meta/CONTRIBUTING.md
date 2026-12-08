@@ -206,7 +206,10 @@ a test module by it still do.
   module (its own file or one declared inside it, whatever its test
   attribute says beside `test`) or names a source that a build reads, and
   `apply` writes the list. A new test module file therefore needs `apply`
-  once. Code outside a test module must not `include_str!` a test module
+  once, and with the manifest it rewrites, `make buildbuddy-lock-update`:
+  the Bazel module lock records every manifest by its digest, and a push
+  with the old lock is refused. Commit `MODULE.bazel.lock` with the
+  manifest. Code outside a test module must not `include_str!` a test module
   file. A test module file the package must hold is stated, with its
   reason, in `packaged_test_files` of `ci/meerkat-meta-unit-parts.json`.
 - A module that other test modules use for helpers either shares their part

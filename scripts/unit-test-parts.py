@@ -31,7 +31,8 @@ for the file of a `mod` that its cfg leaves out. So the crate's package
 leaves them out. With `package_manifest` in the list, this tool keeps the
 manifest's `[package] exclude` equal to the files of the library's test
 modules, but the ones `packaged_test_files` states with the reason the
-package needs them.
+package needs them. A manifest that `apply` rewrote is a changed input of
+the Bazel module lock (`make buildbuddy-lock-update`).
 
     unit-test-parts.py check     the tree is consistent and matches the list
     unit-test-parts.py apply     assign what is unassigned, write gates + list
@@ -1037,6 +1038,11 @@ def main(argv):
         said = f"unit-test-parts: rewrote {changed} gate line(s) in {len(touched)} file(s); list {'rewritten' if list_changed else 'unchanged'}"
         if tree.package is not None:
             said += f"; package exclude {'rewritten' if exclude_changed else 'unchanged'}"
+        if exclude_changed:
+            # The Bazel module lock records every workspace manifest by its
+            # digest: a push with the rewritten manifest and the old lock is
+            # refused.
+            said += "\nunit-test-parts: the manifest changed: run `make buildbuddy-lock-update` and commit MODULE.bazel.lock with it"
     else:
         said = f"unit-test-parts: apply would rewrite {changed} gate line(s); list {'would change' if list_changed else 'unchanged'}"
         if tree.package is not None:

@@ -66,7 +66,9 @@ for crate in alpha beta gamma; do
     echo "missing staged verified archive: $archive" >&2
     exit 1
   }
-  tar -tzf "$archive" | grep -qx "$crate-0.0.0/Cargo.toml" || {
+  # grep counts to the end of the listing: one that left at its first match
+  # could end tar while it still lists, and pipefail would fail the check.
+  tar -tzf "$archive" | grep -cx "$crate-0.0.0/Cargo.toml" >/dev/null || {
     echo "staged archive does not hold its manifest: $archive" >&2
     exit 1
   }
@@ -962,7 +964,11 @@ expect_package_dirs_at_smoke "$own_state" absent "no CARGO_TARGET_DIR" "$own_log
 grep -Fqx "$removed_line" "$own_log" ||
   fail "the run did not say it removed its package build directories" "$(cat "$own_log")"
 own_removed_at="$(grep -Fnx "$removed_line" "$own_log" | cut -d : -f 1)"
-own_reading_at="$(grep -n '^space reading \[before the link smoke\]: ' "$own_log" | head -n 1 | cut -d : -f 1)"
+# grep stops at the first reading itself (-m 1); nothing after it ends it
+# early. A log without a reading leaves the value empty (`|| true`) for the
+# check below to refuse; without it the assignment would end this test with
+# no message.
+own_reading_at="$(grep -n -m 1 '^space reading \[before the link smoke\]: ' "$own_log" | cut -d : -f 1 || true)"
 if [[ ! "$own_reading_at" =~ ^[0-9]+$ || "$own_removed_at" -ge "$own_reading_at" ]]; then
   fail "the reading before the link smoke did not come after the removal" "$(cat "$own_log")"
 fi

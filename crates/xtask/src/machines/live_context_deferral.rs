@@ -1,5 +1,6 @@
-//! Reach conversation, turn, close and recovery deferrals and delivered replay
-//! using original lifecycle actions. The ordinary CI profile has no such channel.
+//! Reach conversation, turn, close and recovery deferrals, delivered replay,
+//! assistant playback and worker supersession using original lifecycle actions.
+//! The ordinary CI profile has no such channel.
 
 use super::{
     Context, Duration, MachineSchema, Path, Result, TlcCapture, TlcCoverageSummary, TlcRunBudget,
@@ -9,6 +10,7 @@ use super::{
 
 const INVARIANT: &str = "live_provider_turn_requires_started_conversation";
 const BINDING_INVARIANT: &str = "live_execution_binding_is_complete_and_channel_scoped";
+const TERMINAL_INVARIANT: &str = "live_delegation_terminal_is_worker_bound";
 const PHASES: &[&str] = &["Idle", "Attached", "Running"];
 const REQUIRED_FAMILIES: &[&str] = &[
     "AuthorizeLiveContextAppendDeferredByConversation",
@@ -17,6 +19,11 @@ const REQUIRED_FAMILIES: &[&str] = &[
     "AuthorizeLiveContextAppendDeferredByClose",
     "AuthorizeLiveContextAppendDeferredByRecovery",
     "AuthorizeLiveContextAppendDeliveredReplay",
+    "ObserveLiveAssistantTurnStarted",
+    "AdvanceLiveAssistantPlaybackSegment",
+    "ReplayLiveAssistantPlaybackSegment",
+    "SupersedeLiveInteractionWithDelegationCancellation",
+    "SupersedeLiveInteractionWithoutDelegationCancellation",
 ];
 const RUNNING_CHOICE: &str = r#" \/ Checked_PrepareAttached("sessionid_1", "run_1")"#;
 const PREFIX: &[&str] = &[
@@ -42,6 +49,7 @@ fn profile(model: &str, companion: &str, config: &str) -> Result<(String, String
         || config.matches("  CiStateConstraint\n").count() != 1
         || config.matches(&format!("  {INVARIANT}\n")).count() != 1
         || config.matches(&format!("  {BINDING_INVARIANT}\n")).count() != 1
+        || config.matches(&format!("  {TERMINAL_INVARIANT}\n")).count() != 1
         || companion.matches("\nExclusivityNext ==").count() != 1
     {
         bail!("context-deferral witness profile or invariant anchor changed");
@@ -70,6 +78,43 @@ fn profile(model: &str, companion: &str, config: &str) -> Result<(String, String
         r#"model_step_count = 8 /\ (Checked_Reset \/ Checked_ObserveLiveContextDeliveryReadinessAttached("sessionid_1", "channel_a"){RUNNING_CHOICE})"#
     ));
     for phase in PHASES {
+        // The existing original-action delegation path below reaches both
+        // StartAuthorized and Running, then a completed worker. Superseding
+        // the live worker cancels it; superseding the terminal worker does not.
+        for (step, family) in [
+            (12, "SupersedeLiveInteractionWithDelegationCancellation"),
+            (13, "SupersedeLiveInteractionWithDelegationCancellation"),
+            (14, "SupersedeLiveInteractionWithoutDelegationCancellation"),
+        ] {
+            branches.push(format!(
+                r#"model_step_count = {step} /\ Checked_{family}{phase}("sessionid_1", "channel_a", "runtime_1", 1, 1, "interaction_1", "interaction_2", "operation_1", "worker_1")"#
+            ));
+        }
+        // The same original channel binding also admits a provider-initiated
+        // assistant turn. Advance and replay two segments without manufacturing
+        // a playback map or weakening a guard in the model.
+        let playback = [
+            format!(
+                r#"ObserveLiveAssistantTurnStarted{phase}("channel_a", "runtime_1", 1, 1, "assistant_1", "interaction_1")"#
+            ),
+            format!(
+                r#"AdvanceLiveAssistantPlaybackSegment{phase}("channel_a", "runtime_1", 1, 1, "assistant_1", "interaction_1", 0)"#
+            ),
+            format!(
+                r#"ReplayLiveAssistantPlaybackSegment{phase}("channel_a", "runtime_1", 1, 1, "assistant_1", "interaction_1", 0)"#
+            ),
+            format!(
+                r#"AdvanceLiveAssistantPlaybackSegment{phase}("channel_a", "runtime_1", 1, 1, "assistant_1", "interaction_1", 1)"#
+            ),
+            format!(
+                r#"ReplayLiveAssistantPlaybackSegment{phase}("channel_a", "runtime_1", 1, 1, "assistant_1", "interaction_1", 1)"#
+            ),
+        ];
+        branches.extend(
+            playback.iter().enumerate().map(|(step, action)| {
+                format!("model_step_count = {} /\\ Checked_{action}", step + 9)
+            }),
+        );
         let actions = [
             format!(
                 r#"EnqueueLiveContextRow{phase}("channel_a", "runtime_1", 1, 1, "append_1", 1, "digest_1", "commit_1", "MirrorParentText", "Materializable", "TextChat", "User", None)"#
@@ -205,8 +250,10 @@ fn profile(model: &str, companion: &str, config: &str) -> Result<(String, String
     ))
 }
 
-fn ensure_coverage(schema: &MachineSchema, coverage: &TlcCoverageSummary) -> Result<()> {
-    let wrappers = machine_exclusivity_transition_names(schema)?;
+fn ensure_coverage(
+    wrappers: &std::collections::BTreeMap<String, String>,
+    coverage: &TlcCoverageSummary,
+) -> Result<()> {
     for phase in PHASES {
         for family in REQUIRED_FAMILIES {
             let action = format!("{family}{phase}");
@@ -269,9 +316,9 @@ pub(super) fn run(source: &Path, schema: &MachineSchema, budget: TlcRunBudget) -
         let coverage = checked
             .result?
             .context("context-deferral counters missing")?;
-        ensure_coverage(schema, &coverage)?;
+        ensure_coverage(&machine_exclusivity_transition_names(schema)?, &coverage)?;
         output.push_str(
-            "context-deferral witness: all 18 required actions generated checked successors\n",
+            "context-deferral/playback/supersession witness: all 33 required actions generated checked successors\n",
         );
         Ok(Some(coverage))
     })();
@@ -352,6 +399,14 @@ mod tests {
             profile(
                 &model,
                 &companion,
+                &config.replace(&format!("  {TERMINAL_INVARIANT}\n"), "")
+            )
+            .is_err()
+        );
+        assert!(
+            profile(
+                &model,
+                &companion,
                 &config.replace(&format!("  {BINDING_INVARIANT}\n"), "")
             )
             .is_err()
@@ -365,11 +420,40 @@ mod tests {
             .is_err()
         );
         assert!(profile(&model, &format!("{companion}{companion}"), &config).is_err());
-        let wrappers = machine_exclusivity_transition_names(&schema()).expect("wrappers");
+        let schema = schema();
+        let wrappers = machine_exclusivity_transition_names(&schema).expect("wrappers");
+        let mut complete = TlcCoverageSummary::default();
         for phase in PHASES {
             for family in REQUIRED_FAMILIES {
-                assert!(wrappers.contains_key(&format!("{family}{phase}")));
+                let wrapper = &wrappers[&format!("{family}{phase}")];
+                complete.counts_by_operator.insert(
+                    wrapper.clone(),
+                    super::super::TlcCoverageCounts {
+                        truth_hits: 0,
+                        evaluations: 1,
+                    },
+                );
             }
+        }
+        ensure_coverage(&wrappers, &complete).expect("every required successor");
+        for wrapper in complete.counts_by_operator.keys() {
+            let mut missing = complete.clone();
+            missing.counts_by_operator.remove(wrapper);
+            assert!(
+                ensure_coverage(&wrappers, &missing).is_err(),
+                "missing {wrapper}"
+            );
+            missing.counts_by_operator.insert(
+                wrapper.clone(),
+                super::super::TlcCoverageCounts {
+                    truth_hits: 99,
+                    evaluations: 0,
+                },
+            );
+            assert!(
+                ensure_coverage(&wrappers, &missing).is_err(),
+                "guard-only {wrapper}"
+            );
         }
     }
 
@@ -397,8 +481,11 @@ mod tests {
             .result
             .expect("the two remaining phases pass TLC")
             .expect("counters");
-        let error =
-            ensure_coverage(&schema(), &coverage).expect_err("must reject missing Running actions");
+        let error = ensure_coverage(
+            &machine_exclusivity_transition_names(&schema()).expect("wrappers"),
+            &coverage,
+        )
+        .expect_err("must reject missing Running actions");
         assert!(
             error
                 .to_string()
@@ -423,7 +510,11 @@ mod tests {
             .result
             .expect("remaining actions pass TLC")
             .expect("counters");
-        let error = ensure_coverage(&schema(), &coverage).expect_err("replay must be covered");
+        let error = ensure_coverage(
+            &machine_exclusivity_transition_names(&schema()).expect("wrappers"),
+            &coverage,
+        )
+        .expect_err("replay must be covered");
         assert!(
             error
                 .to_string()
@@ -444,6 +535,120 @@ mod tests {
             format!("{}{body}{}", &original[..start], &original[end..]),
         )
         .expect("write mutant");
+    }
+
+    #[test]
+    fn live_context_deferral_tlc_requires_playback_replay() {
+        if std::env::var("MEERKAT_EXCLUSIVITY_TLC").as_deref() != Ok("1") {
+            return;
+        }
+        let dir = tempdir().expect("missing playback directory");
+        prepare(&source(), dir.path()).expect("witness");
+        let path = dir.path().join("exclusivity.tla");
+        let original = fs::read_to_string(&path).expect("companion");
+        let mut changed = original;
+        for previous in [0, 1] {
+            let action = format!(
+                r#"Checked_ReplayLiveAssistantPlaybackSegmentRunning("channel_a", "runtime_1", 1, 1, "assistant_1", "interaction_1", {previous})"#
+            );
+            assert_eq!(changed.matches(&action).count(), 1);
+            changed = changed.replacen(&action, "FALSE", 1);
+        }
+        fs::write(path, changed).expect("remove Running playback replays");
+        let coverage = capture(dir.path(), budget())
+            .result
+            .expect("remaining branches still pass TLC")
+            .expect("counters");
+        let error = ensure_coverage(
+            &machine_exclusivity_transition_names(&schema()).expect("wrappers"),
+            &coverage,
+        )
+        .expect_err("playback replay is required");
+        assert!(
+            error
+                .to_string()
+                .contains("ReplayLiveAssistantPlaybackSegmentRunning")
+        );
+    }
+
+    #[test]
+    fn live_context_deferral_tlc_detects_playback_overlap() {
+        if std::env::var("MEERKAT_EXCLUSIVITY_TLC").as_deref() != Ok("1") {
+            return;
+        }
+        let dir = tempdir().expect("playback overlap directory");
+        prepare(&source(), dir.path()).expect("witness");
+        for (file, operator) in [
+            ("model.tla", "ReplayLiveAssistantPlaybackSegmentRunning"),
+            (
+                "exclusivity.tla",
+                "GuardEnabled_ReplayLiveAssistantPlaybackSegmentRunning",
+            ),
+        ] {
+            mutate_operator(&dir.path().join(file), operator, |body| {
+                let expected = "Some((previous_segment + 1))";
+                assert_eq!(body.matches(expected).count(), 1);
+                body.replacen(expected, "Some(previous_segment)", 1)
+            });
+        }
+        assert_invariant_failure(capture(dir.path(), budget()), "NoAmbiguousTransition");
+    }
+
+    #[test]
+    fn live_context_deferral_tlc_requires_terminal_supersession() {
+        if std::env::var("MEERKAT_EXCLUSIVITY_TLC").as_deref() != Ok("1") {
+            return;
+        }
+        let dir = tempdir().expect("missing supersession directory");
+        prepare(&source(), dir.path()).expect("witness");
+        let path = dir.path().join("exclusivity.tla");
+        let original = fs::read_to_string(&path).expect("companion");
+        let action = r#"Checked_SupersedeLiveInteractionWithoutDelegationCancellationRunning("sessionid_1", "channel_a", "runtime_1", 1, 1, "interaction_1", "interaction_2", "operation_1", "worker_1")"#;
+        assert_eq!(original.matches(action).count(), 1);
+        fs::write(path, original.replacen(action, "FALSE", 1)).expect("remove required successor");
+        let coverage = capture(dir.path(), budget())
+            .result
+            .expect("TLC invariants still pass")
+            .expect("counters");
+        let error = ensure_coverage(
+            &machine_exclusivity_transition_names(&schema()).expect("wrappers"),
+            &coverage,
+        )
+        .expect_err("terminal supersession required");
+        assert!(
+            error
+                .to_string()
+                .contains("SupersedeLiveInteractionWithoutDelegationCancellationRunning")
+        );
+    }
+
+    #[test]
+    fn live_context_deferral_tlc_detects_terminal_supersession_overlap() {
+        if std::env::var("MEERKAT_EXCLUSIVITY_TLC").as_deref() != Ok("1") {
+            return;
+        }
+        let dir = tempdir().expect("supersession overlap directory");
+        prepare(&source(), dir.path()).expect("witness");
+        for (file, operator) in [
+            (
+                "model.tla",
+                "SupersedeLiveInteractionWithDelegationCancellationRunning",
+            ),
+            (
+                "exclusivity.tla",
+                "GuardEnabled_SupersedeLiveInteractionWithDelegationCancellationRunning",
+            ),
+        ] {
+            mutate_operator(&dir.path().join(file), operator, |body| {
+                // A terminal worker is admitted by the wrong arm as well as
+                // the unchanged WithoutCancellation arm. Catch the actual
+                // overlap at the original terminal state, before any update.
+                let expected = "Some(\"StartAuthorized\")";
+                assert_eq!(body.matches(expected).count(), 1);
+                body.replacen(expected, "Some(\"Terminal\")", 1)
+            });
+        }
+        assert_invariant_failure(capture(dir.path(), budget()), "NoAmbiguousTransition");
     }
 
     fn assert_invariant_failure(found: TlcCapture, invariant: &str) {

@@ -49,41 +49,78 @@ them.
 - `meerkat-store-conformance`: the host store chapter's
   `an_acquire_dropped_part_way` row, after
   `reacquire_lists_another_writers_commits`. Once every lease lapsed, the
-  holder's exclusive acquire on its own handle is polled once and dropped,
-  as Core drops an acquire of its re-acquire at its timeout, and the holder
-  acquires again on that handle. The store says what the dropped call left
-  by how it answers a commit and a renew of the holder's own token: it
-  serves them, or answers `Unavailable` (an unfinished acquire stands above
-  the token, no higher token is granted, nothing of the batch was applied
-  and the renew gave its caller no lease), or answers `FencedOut` naming
-  the token it granted the dropped call, which must renew as the current
-  token does. After `Unavailable` a new process acquires exclusively, and
-  the unfinished acquire must not stand in its way: it must be granted, or
-  be held by a higher token the store granted meanwhile, so a lease is live
-  in every case; where the refused renew left a lease that other processes
-  count, it is first held by the holder's own token, and acquires again
-  once every lease lapsed again. The handle's next exclusive acquire must
-  then answer `Held` naming the live holder or a later one, never a grant,
-  and the takeover after it a token above every token the store named, with
-  the holder's remaining lease. A commit acknowledged while no higher token
-  was granted must stay visible to the end, and a refused one must show
-  nowhere. An acquire that answers at its first poll is not dropped, and the
-  row checks nothing more. A pass is necessary, not proof: Core's timeout
-  can drop an acquire at any of its waits, and the row drops it at the
-  first, so it sees what a handle keeps only as far as the acquire got by
-  then. The row can fail a store that passed the chapter before (see
-  Upgrade notes), and it calls `HostStoreFactory::lapse_fence_leases` once
-  more, four times in the chapter, and a fifth time for a store whose
-  refused renew left a lease, so a factory that waits leases out runs one
-  lease longer, or two. The crate's tests run the reference store behind a
-  handle whose acquire stops part way. Five shapes must pass: one for each
-  answer to the holder's own token, one that records the renew it refuses,
-  and one whose store grants the dropped call before the next process
-  acquires. The handles that must fail the row answer a later acquire from
-  what they kept of the dropped one (the grant it was given, the decision
-  that it may go on, the lease it read), or name a token nobody was
-  granted: in `FencedOut` to the holder's token, or as the holder in
-  `Held`.
+  holder's exclusive acquire on its own handle is dropped part way, as Core
+  drops an acquire of its re-acquire at its timeout, and the holder acquires
+  again on that handle. The row does this once at the acquire's first wait,
+  and once more at each further point the factory names:
+  `HostStoreFactory::further_acquire_drops`, a provided method that names
+  none by default, answers `AcquireDrop::AfterWakes(n)` (at the wait after
+  `n` wakes of the acquire) or `AcquireDrop::After(duration)` (after a time,
+  as Core's timeout drops it; native targets only). In each pass the store
+  says what the dropped call left by how it answers a commit and a renew of
+  the holder's own token: it serves them, or answers `Unavailable`
+  (nothing of the batch was applied and the renew gave its caller no
+  lease), or answers `FencedOut` naming a token above the holder's. A
+  token that was answered `FencedOut` must never be accepted again: a
+  renew after a commit that answered it must not succeed, and the same
+  commit sent again must not land. The row was not returned the token
+  such an answer names, so it never presents that token for a renew and
+  rests no step on it, and the commit and the renew may name different
+  tokens. After a renew that did not succeed a new process acquires
+  exclusively, and the unfinished acquire must not stand in its way: it
+  must be granted, or be
+  held by a token above the holder's, the dropped call's grant, and it
+  then takes the fence over, so the lease of a token a call was returned
+  is live in every case; where the refused renew left a lease that other
+  processes count, the new process is first held by the holder's own
+  token, and acquires again once every lease lapsed again. The handle's
+  next exclusive acquire must then answer `Held` naming that live holder
+  or a later one, never a grant, and the takeover after it a token above
+  every token the store named or returned, with the live holder's
+  remaining lease. A commit that carries a token the store named and no
+  call was returned must not land after that takeover. A commit
+  acknowledged while no higher token was granted must stay visible to the
+  end, and a refused one must show nowhere. An acquire that answers before
+  its drop point is not dropped, and that pass checks nothing more. The
+  leases a pass lets lapse may let through an acquire that an earlier pass
+  dropped: the pass's acquire is then held by that grant before its drop
+  point, the holder takes the fence over, every lease lapses again, and
+  the pass starts again at the same point. The row takes that answer for a
+  late grant only once it has dropped an acquire, and at most four times
+  in one pass, a bound of its own. Before it has dropped one, no call of
+  the row is unanswered, and an acquire held by a higher token fails, as it
+  does wherever the chapter acquires once every lease lapsed. The row does
+  not count the tokens a store names. A pass is necessary, not proof: Core's timeout can
+  drop an acquire at any of its waits, and each pass sees what a handle
+  keeps only as far as the acquire got by its drop point. Dropped at its
+  first wait, an acquire that first waits before it has read or written
+  anything shows nothing of it: a factory names the points where its
+  store's acquire stands between its store calls. The row tells the factory
+  each answer it took, one line each: `HostStoreFactory::row_note`, a
+  provided method that prints the line to standard error. The row can fail
+  a store that passed the chapter before (see Upgrade notes). Each pass
+  calls `HostStoreFactory::lapse_fence_leases` once, once more for a store
+  whose refused renew left a lease, and once more for each start after a
+  late grant: with no further drop point that
+  is four times in the chapter, or five, so a factory that waits leases out
+  runs one lease longer, or two. The crate's tests run the reference store
+  behind a handle whose acquire stops part way. Five shapes must pass: one
+  for each answer to the holder's own token, one that records the renew it
+  refuses, and one whose store grants the dropped call before the next
+  process acquires. The handles that must fail the row answer a later
+  acquire from what they kept of the dropped one (the grant it was given,
+  the decision that it may go on, the lease it read), name a token nobody
+  was granted (in `FencedOut` to the holder's token, or as the holder in
+  `Held`), accept a token again that was answered `FencedOut`, land a
+  commit that was refused or one under a token no call was returned, or
+  grant a token while no acquire of the row is unanswered. Handles that serve only the tokens their
+  own acquires returned must pass, and so must handles that void the
+  grant of an acquire their caller dropped, whenever they void it. Whether
+  a store may void such a grant is for the contract to say, not for the
+  row. Where the handle's acquire waits before its read, as an acquire
+  behind a network does, those handles pass at the first wait and fail at a
+  further drop point, and a drop after a time reaches the `Unavailable`
+  branch.
 
 - `MobBuilder::create_or_destroy` (`meerkat-mob`): a create that destroys
   the mob it created when it fails after it wrote the mob's creation. The
@@ -368,20 +405,24 @@ them.
   had got at that wait: the grant the dropped call was given, a decision
   made on what it read, or the lease it read. It fails a store whose handle
   cannot acquire again after a dropped acquire. It fails a store that
-  answers a commit or a renew of a lower token `FencedOut` naming a token
-  it has not granted: while its acquire above that token is unfinished,
-  such a store serves the call or answers `Unavailable`, and answers
-  `FencedOut` only once the higher token is granted. It fails a store whose
-  unfinished acquire stands in another process's way: once no lease is live
-  after such a renew answered `Unavailable`, that process's exclusive
-  acquire must be granted, or be held by a higher token the store granted
-  meanwhile, and an `Unavailable` there fails. And it fails a store that
+  accepts a token again after it answered that token `FencedOut`: the
+  renew after a commit that answered `FencedOut` must not succeed, and the
+  same commit sent again must not land. While its acquire above a token is
+  unfinished, a store serves that token or answers `Unavailable`, and
+  answers `FencedOut` only once a higher token is granted. It fails a store
+  whose grant is not above every token it named or returned before. It
+  fails a store whose unfinished acquire stands in
+  another process's way: once no lease is live after the holder's token
+  was refused, that process's exclusive acquire must be granted, or be
+  held by a token above the holder's, and an `Unavailable` there fails. And it fails a store that
   answers `Unavailable` or `FencedOut` to a commit it applied. A pass is
   necessary, not proof: Core's timeout can drop an acquire at any of its
-  waits, the row drops it at the first, and an acquire that first waits
-  before it has read or written anything is dropped with nothing kept. A
-  store whose acquire answers at its first poll is not dropped and is not
-  affected. Run the chapter against your store before you upgrade.
+  waits, the row drops it at the first unless your factory names further
+  points (`HostStoreFactory::further_acquire_drops`), and an acquire that
+  first waits before it has read or written anything is dropped there with
+  nothing kept. A store whose acquire answers at its first poll is not
+  dropped and is not affected. Run the chapter against your store before
+  you upgrade.
 
 ## [0.9.21] - 2026-12-07
 

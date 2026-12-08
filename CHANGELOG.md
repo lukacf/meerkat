@@ -84,9 +84,12 @@ them.
   leases a pass lets lapse may let through an acquire that an earlier pass
   dropped: the pass's acquire is then held by that grant before its drop
   point, the holder takes the fence over, every lease lapses again, and
-  the pass starts again at the same point. A store grants only what an
-  acquire asked for: the row fails a store that names more tokens that no
-  call was returned than the row has dropped acquires. A pass is necessary, not proof: Core's timeout can
+  the pass starts again at the same point. The row takes that answer for a
+  late grant only once it has dropped an acquire, and at most four times
+  in one pass, a bound of its own. Before it has dropped one, no call of
+  the row is unanswered, and an acquire held by a higher token fails, as it
+  does wherever the chapter acquires once every lease lapsed. The row does
+  not count the tokens a store names. A pass is necessary, not proof: Core's timeout can
   drop an acquire at any of its waits, and each pass sees what a handle
   keeps only as far as the acquire got by its drop point. Dropped at its
   first wait, an acquire that first waits before it has read or written
@@ -108,7 +111,7 @@ them.
   was granted (in `FencedOut` to the holder's token, or as the holder in
   `Held`), accept a token again that was answered `FencedOut`, land a
   commit that was refused or one under a token no call was returned, or
-  grant a token nobody asked for. Handles that serve only the tokens their
+  grant a token while no acquire of the row is unanswered. Handles that serve only the tokens their
   own acquires returned must pass, and so must handles that void the
   grant of an acquire their caller dropped, whenever they void it. Where the handle's acquire waits before its read, as an acquire
   behind a network does, those handles pass at the first wait and fail at a
@@ -363,9 +366,8 @@ them.
   same commit sent again must not land. While its acquire above a token is
   unfinished, a store serves that token or answers `Unavailable`, and
   answers `FencedOut` only once a higher token is granted. It fails a store
-  whose grant is not above every token it named or returned before, and a
-  store that names more tokens that no call was returned than acquires
-  were dropped. It fails a store whose unfinished acquire stands in
+  whose grant is not above every token it named or returned before. It
+  fails a store whose unfinished acquire stands in
   another process's way: once no lease is live after the holder's token
   was refused, that process's exclusive acquire must be granted, or be
   held by a token above the holder's, and an `Unavailable` there fails. And it fails a store that

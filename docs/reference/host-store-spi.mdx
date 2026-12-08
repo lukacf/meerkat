@@ -63,7 +63,7 @@ pub trait HostStore: Send + Sync {
 
 | Operation | What it does |
 |-----------|--------------|
-| `acquire_fence(mode)` | Answers a token higher than any acquired before in the realm, in either mode and to any caller (a takeover of the caller's own recorded lease included), durably, and records the new holder's lease. With `AcquireMode::Exclusive`, a live holder makes it answer `Held`. With `AcquireMode::Takeover`, it supersedes any holder and reports what remained of that holder's lease in `FenceGrant::superseded_lease` (zero when no holder was live) |
+| `acquire_fence(mode)` | Answers a token higher than any acquired before in the realm, in either mode and to any caller (a takeover of the caller's own recorded lease included), durably, and records the new holder's lease. With `AcquireMode::Exclusive`, a live holder makes it answer `Held`. With `AcquireMode::Takeover`, it supersedes any holder and reports what remained of that holder's lease in `FenceGrant::superseded_lease` (zero when no holder was live). An exclusive grant carries zero there, or what remains of a lease your store still counts for a lower token (a renew it wrote before it refused it); Core waits it out at an open |
 | `renew_fence(token)` | Confirms that no token higher than `token` was granted, and records a new lease for its holder from now, also when that holder's last lease has lapsed. Answers `FencedOut` when a higher token was granted |
 | `fence_timing()` | The renew interval and the lease this store records (see [Fence Leases](#fence-leases)). Defaults to `FenceTiming::default()` |
 | `load_head(scope)` | The scope's visible head as a `VersionedHead { version, commit_id, head }`, or `None` when the scope was never created or was deleted |

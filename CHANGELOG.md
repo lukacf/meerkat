@@ -153,11 +153,11 @@ them.
 
 ### Changed
 
-- `meerkat-core`, host store implementers: three statements about the fence
-  that the host store contract did not make before, in the documentation of
+- `meerkat-core`, host store implementers: statements about the fence that
+  the host store contract did not make before, in the documentation of
   `HostStore::acquire_fence`, `HostStore::renew_fence`,
-  `HostStoreError::FencedOut` and `HostStoreError::Held`, and in the host
-  store reference.
+  `HostStoreError::FencedOut`, `HostStoreError::Held` and
+  `FenceGrant::superseded_lease`, and in the host store reference.
   - A grant that no call returned (its call was dropped, or answered an
     error after the grant was written) is held by nobody, and a store may
     void it. A void takes back that one grant: its token is never granted
@@ -180,6 +180,9 @@ them.
     word about handles. Core presents a token only on the handle that was
     returned it. A superseded token still answers `FencedOut` naming the
     current one on every handle.
+  - `FenceGrant::superseded_lease` on an exclusive grant is zero, or what
+    remains of a lease the store still counts for a lower token (a renew
+    it wrote before it refused it). Core waits it out at an open.
 
 - Transition-exclusivity checking now connects strict and tolerant map reads
   at known keys and carries equality through pure map reads and set membership.

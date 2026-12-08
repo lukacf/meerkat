@@ -402,7 +402,10 @@ pub struct FenceGrant {
     /// What remained, at the acquire, of the lease of the holder this
     /// acquire superseded, as the store recorded that lease; zero when no
     /// holder was live. The new holder waits this long before it makes a
-    /// model call or dispatches anything.
+    /// model call or dispatches anything. An exclusive grant carries zero,
+    /// or what remains of a lease the store still counts for a lower token
+    /// (a renew it wrote before it refused it); Core waits it out at an
+    /// open.
     pub superseded_lease: Duration,
 }
 

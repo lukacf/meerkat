@@ -9381,6 +9381,9 @@ ResolveSubmitWorkRejectionStaleSessionBinding(agent_identity, agent_runtime_id, 
     /\ (expected_session_id # None)
     /\ ((IF (agent_identity \in DOMAIN member_session_bindings) THEN Some((IF agent_identity \in DOMAIN member_session_bindings THEN member_session_bindings[agent_identity] ELSE "None")) ELSE None) # expected_session_id)
     /\ (IF (origin # "External") THEN TRUE ELSE (((agent_identity \in DOMAIN identity_entry_origins) = FALSE) /\ ((agent_identity \in identity_entry_unreadable) = FALSE)))
+    /\ ((IF (agent_runtime_id \in DOMAIN member_state_markers) THEN Some((IF agent_runtime_id \in DOMAIN member_state_markers THEN member_state_markers[agent_runtime_id] ELSE "None")) ELSE None) # Some("Retiring"))
+    /\ (IF (origin # "External") THEN TRUE ELSE (agent_runtime_id \in externally_addressable_runtime_ids))
+    /\ (IF (origin # "Internal") THEN TRUE ELSE (IF ((IF (agent_identity \in DOMAIN member_session_bindings) THEN Some((IF agent_identity \in DOMAIN member_session_bindings THEN member_session_bindings[agent_identity] ELSE "None")) ELSE None) # None) THEN TRUE ELSE (agent_identity \in DOMAIN member_peer_ids)))
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_b2d494d460b91f37

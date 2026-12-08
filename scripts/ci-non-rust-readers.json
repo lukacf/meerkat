@@ -2822,7 +2822,10 @@
         "scope": "target",
         "tests": [
           "live_context_deferral_profile_preserves_model_and_invariants",
+          "live_context_deferral_tlc_detects_close_replay_overlap",
           "live_context_deferral_tlc_detects_missing_conversation_start",
+          "live_context_deferral_tlc_detects_unscoped_binding",
+          "live_context_deferral_tlc_requires_delivered_replay",
           "live_context_deferral_tlc_requires_every_phase",
           "image_terminal_profile_preserves_model_and_requires_all_classifications",
           "image_terminal_tlc_controls",
@@ -2867,7 +2870,10 @@
         "scope": "target",
         "tests": [
           "live_context_deferral_profile_preserves_model_and_invariants",
+          "live_context_deferral_tlc_detects_close_replay_overlap",
           "live_context_deferral_tlc_detects_missing_conversation_start",
+          "live_context_deferral_tlc_detects_unscoped_binding",
+          "live_context_deferral_tlc_requires_delivered_replay",
           "live_context_deferral_tlc_requires_every_phase",
           "image_terminal_profile_preserves_model_and_requires_all_classifications",
           "image_terminal_tlc_controls",
@@ -2899,7 +2905,10 @@
         "scope": "target",
         "tests": [
           "live_context_deferral_profile_preserves_model_and_invariants",
+          "live_context_deferral_tlc_detects_close_replay_overlap",
           "live_context_deferral_tlc_detects_missing_conversation_start",
+          "live_context_deferral_tlc_detects_unscoped_binding",
+          "live_context_deferral_tlc_requires_delivered_replay",
           "live_context_deferral_tlc_requires_every_phase",
           "image_terminal_profile_preserves_model_and_requires_all_classifications",
           "image_terminal_tlc_controls",
@@ -2942,7 +2951,10 @@
         "scope": "target",
         "tests": [
           "live_context_deferral_profile_preserves_model_and_invariants",
+          "live_context_deferral_tlc_detects_close_replay_overlap",
           "live_context_deferral_tlc_detects_missing_conversation_start",
+          "live_context_deferral_tlc_detects_unscoped_binding",
+          "live_context_deferral_tlc_requires_delivered_replay",
           "live_context_deferral_tlc_requires_every_phase",
           "output_paths_land_under_canonical_specs_dirs",
           "image_terminal_profile_preserves_model_and_requires_all_classifications",

@@ -5701,7 +5701,7 @@ fn check_exclusivity_action_ratchet(
     // Initial measured CI allowance. Lower this after improving coverage.
     // Deep runs use the same ceiling: they must not lose checked pairs.
     let ceiling = match schema.machine.as_str() {
-        "MeerkatMachine" => 36,
+        "MeerkatMachine" => 27,
         "MobMachine" => 64,
         _ => 0,
     };

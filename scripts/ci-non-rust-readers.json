@@ -2997,6 +2997,12 @@
         "tests": [
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
           "mob_member_removal_tlc_controls",
+          "mob_remote_turn_custody_profile_preserves_authority_and_requires_successors",
+          "mob_remote_turn_custody_tlc_covers_every_required_action",
+          "mob_remote_turn_custody_tlc_detects_pending_replay_overlap",
+          "mob_remote_turn_custody_tlc_replays_both_committed_and_resolved",
+          "mob_remote_turn_custody_tlc_requires_partition_preservation",
+          "mob_remote_turn_custody_tlc_requires_resolve_replay",
           "submit_rejection_profile_preserves_model_and_requires_all_classifications",
           "submit_rejection_tlc_controls"
         ],
@@ -3005,6 +3011,7 @@
         ],
         "sources": [
           "crates/xtask/src/machines/mob_member_removal.rs",
+          "crates/xtask/src/machines/mob_remote_turn_custody.rs",
           "crates/xtask/src/machines/submit_rejection.rs"
         ]
       }
@@ -3017,6 +3024,12 @@
         "tests": [
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
           "mob_member_removal_tlc_controls",
+          "mob_remote_turn_custody_profile_preserves_authority_and_requires_successors",
+          "mob_remote_turn_custody_tlc_covers_every_required_action",
+          "mob_remote_turn_custody_tlc_detects_pending_replay_overlap",
+          "mob_remote_turn_custody_tlc_replays_both_committed_and_resolved",
+          "mob_remote_turn_custody_tlc_requires_partition_preservation",
+          "mob_remote_turn_custody_tlc_requires_resolve_replay",
           "submit_rejection_profile_preserves_model_and_requires_all_classifications",
           "submit_rejection_tlc_controls"
         ],
@@ -3025,6 +3038,7 @@
         ],
         "sources": [
           "crates/xtask/src/machines/mob_member_removal.rs",
+          "crates/xtask/src/machines/mob_remote_turn_custody.rs",
           "crates/xtask/src/machines/submit_rejection.rs"
         ]
       }
@@ -3037,6 +3051,12 @@
         "tests": [
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
           "mob_member_removal_tlc_controls",
+          "mob_remote_turn_custody_profile_preserves_authority_and_requires_successors",
+          "mob_remote_turn_custody_tlc_covers_every_required_action",
+          "mob_remote_turn_custody_tlc_detects_pending_replay_overlap",
+          "mob_remote_turn_custody_tlc_replays_both_committed_and_resolved",
+          "mob_remote_turn_custody_tlc_requires_partition_preservation",
+          "mob_remote_turn_custody_tlc_requires_resolve_replay",
           "submit_rejection_profile_preserves_model_and_requires_all_classifications",
           "submit_rejection_tlc_controls"
         ],
@@ -3045,6 +3065,7 @@
         ],
         "sources": [
           "crates/xtask/src/machines/mob_member_removal.rs",
+          "crates/xtask/src/machines/mob_remote_turn_custody.rs",
           "crates/xtask/src/machines/submit_rejection.rs"
         ]
       }
@@ -3068,6 +3089,12 @@
         "tests": [
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
           "mob_member_removal_tlc_controls",
+          "mob_remote_turn_custody_profile_preserves_authority_and_requires_successors",
+          "mob_remote_turn_custody_tlc_covers_every_required_action",
+          "mob_remote_turn_custody_tlc_detects_pending_replay_overlap",
+          "mob_remote_turn_custody_tlc_replays_both_committed_and_resolved",
+          "mob_remote_turn_custody_tlc_requires_partition_preservation",
+          "mob_remote_turn_custody_tlc_requires_resolve_replay",
           "submit_rejection_profile_preserves_model_and_requires_all_classifications",
           "submit_rejection_tlc_controls"
         ],
@@ -3076,6 +3103,7 @@
         ],
         "sources": [
           "crates/xtask/src/machines/mob_member_removal.rs",
+          "crates/xtask/src/machines/mob_remote_turn_custody.rs",
           "crates/xtask/src/machines/submit_rejection.rs"
         ]
       }

@@ -2231,6 +2231,16 @@ mod gating_identity_tests {
             Some(GatingRecordedApproval::ApproverNotOnRecord),
             "of a request that named none"
         );
+        // An empty or blank approver id names nobody either. The host's
+        // Rust door takes one; the stdio door refuses it.
+        for blank in ["", "  "] {
+            owner.gating_audit[decided].detail["approver_id"] = serde_json::json!(blank);
+            assert_eq!(
+                approval_on_record(&owner),
+                Some(GatingRecordedApproval::ApproverNotOnRecord),
+                "an approver id of {blank:?}"
+            );
+        }
         owner.gating_audit.remove(created);
         assert_eq!(
             approval_on_record(&owner),

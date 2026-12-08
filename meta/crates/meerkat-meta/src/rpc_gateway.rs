@@ -35114,14 +35114,15 @@ mod steward_promotion_gate_tests {
         let _ = launch.shut_down().await;
     }
 
-    /// The start applies an approval only where the gating audit shows it
-    /// was made as the approver the gate named. The gating owner refuses
-    /// any other and records who made each decision, so its audit shows
-    /// none of these: the stored audit is changed by hand here. An approval
-    /// the audit shows as another approver's than the gate named, an
-    /// approval of a gate whose creation row the audit no longer holds, and
-    /// an approval whose row names no approver, also of a gate that named
-    /// none, commit nothing: the promotion is left as it is.
+    /// The start applies an approval only where the gating audit shows who
+    /// made it, and that it was made as the approver the gate named. The
+    /// gating owner refuses a decision made as another approver and records
+    /// the approver of each decision, so its audit shows none of these: the
+    /// stored audit is changed by hand here. An approval the audit shows as
+    /// another approver's than the gate named, an approval of a gate whose
+    /// creation row the audit no longer holds, and an approval whose row
+    /// names no approver, also of a gate that named none, commit nothing:
+    /// the promotion is left as it is.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_approval_the_audit_does_not_show_as_the_named_approvers_commits_nothing() {
         #[derive(Debug, Clone, Copy)]
@@ -35193,6 +35194,50 @@ mod steward_promotion_gate_tests {
             launch.nothing_applied(&pending_id, &note).await;
             let _ = launch.shut_down().await;
         }
+    }
+
+    /// The host's Rust door takes a decision under an empty approver id,
+    /// which the stdio door refuses, and the gating owner records the
+    /// approval under that id. An approver id that is empty says nobody:
+    /// where no steward applied such an approval, the next start applies
+    /// none, and the promotion is left as it is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_approval_made_under_an_empty_approver_id_is_not_applied_at_the_next_start() {
+        let launch = Launch::start(State::new(), json!({}), Steward::NotListening).await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        let refused = launch.decide(&pending_id, "", "approve").await;
+        assert_eq!(
+            refused["error"]["code"],
+            json!(-32602),
+            "the stdio door refuses an empty approver id: {refused}"
+        );
+        let decided = launch
+            .runtime
+            .decide_gating_action(GatingDecideRequest {
+                pending_id: pending_id.clone(),
+                approver_id: String::new(),
+                decision: GatingDecision::Approve,
+                reason: None,
+            })
+            .await
+            .expect("the Rust door takes a decision under an empty approver id");
+        assert_eq!(decided.approver_id, "");
+        launch.nothing_applied(&pending_id, &note).await;
+        let state = launch.shut_down().await;
+        let stored = state.gating_state().await;
+        let approved = stored_row(&stored, "approval_decided", &pending_id);
+        assert_eq!(
+            stored.audit[approved].detail["approver_id"],
+            json!(""),
+            "the owner recorded the approval under the empty id"
+        );
+
+        let launch = Launch::start(state, json!({}), Steward::Listening).await;
+        assert_eq!(launch.settled_at_start, 0);
+        assert!(launch.pending().await.is_empty());
+        launch.nothing_applied(&pending_id, &note).await;
+        let _ = launch.shut_down().await;
     }
 
     /// A request ends once, and its first end is its end. The gating owner

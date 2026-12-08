@@ -1671,15 +1671,21 @@ facts enters no actor queue, reads no session and wakes no member.
 - Each fact is `{"state": "observed", "value": ...}` or
   `{"state": "not_observed", "cause": ...}`. An observed `0` is a zero; a
   fact that was not read is never spelled as one. The one cause is
-  `never_observed`: the mob records a running member's work in flight and
-  health class when the member's status is read (`meta/member_status`), and
-  holds none for this member yet; both facts are then as fresh as that last
-  read. A member that is seated and not running needs no such read: it reads
-  `observed`, with no work in flight and `healthy`. `admission_parked` is
-  read as the request is answered. Each row is its own reading, taken after
-  the members are listed: a member retired between the listing and its row
-  still has a row, and in that narrow window its work in flight and health
-  read `not_observed` with `never_observed`.
+  `never_observed`: the mob holds no observation of this member yet. It
+  records a running member's work in flight and health class when a status
+  read (`meta/member_status`) observes the member, that is when the
+  member's session answers the read within the short time the read waits
+  for it. A member in a turn answers only when the turn ends: a status read
+  that meets it in a turn longer than that wait is answered with the run
+  state the runtime reports and `progress.health` `unknown`, and records
+  nothing. Both facts are therefore those of the last status read that
+  observed the member, and stay `never_observed` while none has, however
+  often its status was read. A member that is seated and not running needs
+  no such read: it reads `observed`, with no work in flight and `healthy`.
+  `admission_parked` is read as the request is answered. Each row is its
+  own reading, taken after the members are listed: a member retired between
+  the listing and its row still has a row, and in that narrow window its
+  work in flight and health read `not_observed` with `never_observed`.
 - `in_flight_work` is the count `meta/member_status` reports as
   `progress.in_flight_work`: the member's open run, its pending tool calls
   and its pending operations. `health` is `healthy`, `degraded`, `wedged` or
@@ -4028,6 +4034,21 @@ view is decided on the agent's own record, its profile as its role and its
 labels, so a rule about a role or a label holds for an agent no member is
 seated for as it holds for a seated one. A read-only Console refuses the
 changes.
+
+On main after Meta 0.9.21, the Console's `meta/capabilities` list accounts
+for scoped allow rules when it advertises `get`, `tools`, `update`,
+`archive`, `unarchive`, `remove` and `adopt`. In 0.9.21 the list could omit
+a method even when a direct call on the selected agent was allowed. The
+Console also lists `plan` when it lists a create or change the caller could
+plan. Listing a method does not mean any particular call will succeed:
+scoped deny rules can cover every agent selected by an allow rule. The list
+is one for the whole Console and not one for each mob: it says that the
+caller holds the action somewhere on this host, not in which mob, and a
+call for a mob in which no rule gives the caller the action is not served.
+A caller who holds a change on an agent it may not view (a caller who views
+no agent, for one) is listed the change, and each such call is answered as
+for a name no agent holds, as said above. See
+[What gets enforced](/concepts/access-control#what-gets-enforced).
 
 The caller is the requester the policy judges: a signed-in person
 (`{"kind": "human"}`), or the host on its `console` surface for a Console
@@ -9572,9 +9593,12 @@ Known limits:
 - **Edits from an older view.** An update is checked against the revision
   the gateway read for that call, so an edit made from an older view of a
   schedule still replaces a newer one.
-- **Names reused.** A schedule of an agent that is deleted stays until it is
-  deleted, and fires into a new agent declared later under the same name,
-  as its sender, while that sender may still send to it.
+- **Names reused.** A surviving Console schedule addresses a member by name,
+  but reusing the name does not guarantee delivery. If the schedule belonged
+  to a private member who has ended, the gateway does not send to the new
+  holder. If the gateway cannot establish who held the name, the occurrence
+  fails without sending, and the schedule is kept. See
+  [When a member name changes hands](/concepts/scheduling#when-a-member-name-changes-hands).
 
 ### Scheduling migration
 

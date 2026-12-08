@@ -9960,6 +9960,7 @@ meerkat_BeginImageOperationApprovalUnavailableIdle(arg_operation_id, arg_target_
        /\ packet.payload.requires_scoped_override = arg_requires_scoped_override
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Idle"
+       /\ (meerkat_model_routing_operation_override_id = None)
        /\ (packet.payload.requires_approval /\ ~(packet.payload.approval_available))
        /\ meerkat_phase' = "Idle"
        /\ meerkat_model_routing_image_operation_phases' = MapSet(meerkat_model_routing_image_operation_phases, packet.payload.operation_id, "Terminal")
@@ -9991,6 +9992,7 @@ meerkat_BeginImageOperationApprovalUnavailableAttached(arg_operation_id, arg_tar
        /\ packet.payload.requires_scoped_override = arg_requires_scoped_override
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Attached"
+       /\ (meerkat_model_routing_operation_override_id = None)
        /\ (packet.payload.requires_approval /\ ~(packet.payload.approval_available))
        /\ meerkat_phase' = "Attached"
        /\ meerkat_model_routing_image_operation_phases' = MapSet(meerkat_model_routing_image_operation_phases, packet.payload.operation_id, "Terminal")
@@ -10022,6 +10024,7 @@ meerkat_BeginImageOperationApprovalUnavailableRunning(arg_operation_id, arg_targ
        /\ packet.payload.requires_scoped_override = arg_requires_scoped_override
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Running"
+       /\ (meerkat_model_routing_operation_override_id = None)
        /\ (packet.payload.requires_approval /\ ~(packet.payload.approval_available))
        /\ meerkat_phase' = "Running"
        /\ meerkat_model_routing_image_operation_phases' = MapSet(meerkat_model_routing_image_operation_phases, packet.payload.operation_id, "Terminal")
@@ -10053,6 +10056,7 @@ meerkat_BeginImageOperationApprovalDeniedIdle(arg_operation_id, arg_target_model
        /\ packet.payload.requires_scoped_override = arg_requires_scoped_override
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Idle"
+       /\ (meerkat_model_routing_operation_override_id = None)
        /\ (packet.payload.requires_approval /\ packet.payload.approval_available /\ packet.payload.approval_denied)
        /\ (packet.payload.approval_reason # None)
        /\ meerkat_phase' = "Idle"
@@ -10088,6 +10092,7 @@ meerkat_BeginImageOperationApprovalDeniedAttached(arg_operation_id, arg_target_m
        /\ packet.payload.requires_scoped_override = arg_requires_scoped_override
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Attached"
+       /\ (meerkat_model_routing_operation_override_id = None)
        /\ (packet.payload.requires_approval /\ packet.payload.approval_available /\ packet.payload.approval_denied)
        /\ (packet.payload.approval_reason # None)
        /\ meerkat_phase' = "Attached"
@@ -10123,6 +10128,7 @@ meerkat_BeginImageOperationApprovalDeniedRunning(arg_operation_id, arg_target_mo
        /\ packet.payload.requires_scoped_override = arg_requires_scoped_override
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Running"
+       /\ (meerkat_model_routing_operation_override_id = None)
        /\ (packet.payload.requires_approval /\ packet.payload.approval_available /\ packet.payload.approval_denied)
        /\ (packet.payload.approval_reason # None)
        /\ meerkat_phase' = "Running"
@@ -10757,6 +10763,7 @@ meerkat_ClassifyImageOperationTerminalCancelledIdle(arg_operation_id, arg_observ
        /\ (packet.payload.operation_id \in DOMAIN meerkat_model_routing_image_operation_phases)
        /\ (packet.payload.observation = "ProviderHttpError")
        /\ (packet.payload.http_status_code = Some(499))
+       /\ ((packet.payload.http_status_code # Some(408)) /\ (packet.payload.http_status_code # Some(504)) /\ (packet.payload.error_code # "GeminiDeadlineExceeded"))
        /\ meerkat_phase' = "Idle"
        /\ meerkat_model_routing_image_classified_terminals' = MapSet(meerkat_model_routing_image_classified_terminals, packet.payload.operation_id, "Cancelled")
        /\ meerkat_model_routing_image_classified_provider_text' = MapSet(meerkat_model_routing_image_classified_provider_text, packet.payload.operation_id, packet.payload.provider_text)
@@ -10785,6 +10792,7 @@ meerkat_ClassifyImageOperationTerminalCancelledAttached(arg_operation_id, arg_ob
        /\ (packet.payload.operation_id \in DOMAIN meerkat_model_routing_image_operation_phases)
        /\ (packet.payload.observation = "ProviderHttpError")
        /\ (packet.payload.http_status_code = Some(499))
+       /\ ((packet.payload.http_status_code # Some(408)) /\ (packet.payload.http_status_code # Some(504)) /\ (packet.payload.error_code # "GeminiDeadlineExceeded"))
        /\ meerkat_phase' = "Attached"
        /\ meerkat_model_routing_image_classified_terminals' = MapSet(meerkat_model_routing_image_classified_terminals, packet.payload.operation_id, "Cancelled")
        /\ meerkat_model_routing_image_classified_provider_text' = MapSet(meerkat_model_routing_image_classified_provider_text, packet.payload.operation_id, packet.payload.provider_text)
@@ -10813,6 +10821,7 @@ meerkat_ClassifyImageOperationTerminalCancelledRunning(arg_operation_id, arg_obs
        /\ (packet.payload.operation_id \in DOMAIN meerkat_model_routing_image_operation_phases)
        /\ (packet.payload.observation = "ProviderHttpError")
        /\ (packet.payload.http_status_code = Some(499))
+       /\ ((packet.payload.http_status_code # Some(408)) /\ (packet.payload.http_status_code # Some(504)) /\ (packet.payload.error_code # "GeminiDeadlineExceeded"))
        /\ meerkat_phase' = "Running"
        /\ meerkat_model_routing_image_classified_terminals' = MapSet(meerkat_model_routing_image_classified_terminals, packet.payload.operation_id, "Cancelled")
        /\ meerkat_model_routing_image_classified_provider_text' = MapSet(meerkat_model_routing_image_classified_provider_text, packet.payload.operation_id, packet.payload.provider_text)
@@ -10841,6 +10850,8 @@ meerkat_ClassifyImageOperationTerminalSafetyFilteredIdle(arg_operation_id, arg_o
        /\ (packet.payload.operation_id \in DOMAIN meerkat_model_routing_image_operation_phases)
        /\ (IF (packet.payload.observation = "ProviderHttpError") THEN TRUE ELSE (packet.payload.observation = "ProviderNativeError"))
        /\ (IF (packet.payload.error_code = "OpenAiContentFilter") THEN TRUE ELSE (packet.payload.error_code = "GeminiSafety"))
+       /\ ((packet.payload.http_status_code # Some(408)) /\ (packet.payload.http_status_code # Some(504)) /\ (packet.payload.error_code # "GeminiDeadlineExceeded"))
+       /\ (IF (packet.payload.observation # "ProviderHttpError") THEN TRUE ELSE (packet.payload.http_status_code # Some(499)))
        /\ meerkat_phase' = "Idle"
        /\ meerkat_model_routing_image_classified_terminals' = MapSet(meerkat_model_routing_image_classified_terminals, packet.payload.operation_id, "SafetyFiltered")
        /\ meerkat_model_routing_image_classified_provider_text' = MapSet(meerkat_model_routing_image_classified_provider_text, packet.payload.operation_id, packet.payload.provider_text)
@@ -10869,6 +10880,8 @@ meerkat_ClassifyImageOperationTerminalSafetyFilteredAttached(arg_operation_id, a
        /\ (packet.payload.operation_id \in DOMAIN meerkat_model_routing_image_operation_phases)
        /\ (IF (packet.payload.observation = "ProviderHttpError") THEN TRUE ELSE (packet.payload.observation = "ProviderNativeError"))
        /\ (IF (packet.payload.error_code = "OpenAiContentFilter") THEN TRUE ELSE (packet.payload.error_code = "GeminiSafety"))
+       /\ ((packet.payload.http_status_code # Some(408)) /\ (packet.payload.http_status_code # Some(504)) /\ (packet.payload.error_code # "GeminiDeadlineExceeded"))
+       /\ (IF (packet.payload.observation # "ProviderHttpError") THEN TRUE ELSE (packet.payload.http_status_code # Some(499)))
        /\ meerkat_phase' = "Attached"
        /\ meerkat_model_routing_image_classified_terminals' = MapSet(meerkat_model_routing_image_classified_terminals, packet.payload.operation_id, "SafetyFiltered")
        /\ meerkat_model_routing_image_classified_provider_text' = MapSet(meerkat_model_routing_image_classified_provider_text, packet.payload.operation_id, packet.payload.provider_text)
@@ -10897,6 +10910,8 @@ meerkat_ClassifyImageOperationTerminalSafetyFilteredRunning(arg_operation_id, ar
        /\ (packet.payload.operation_id \in DOMAIN meerkat_model_routing_image_operation_phases)
        /\ (IF (packet.payload.observation = "ProviderHttpError") THEN TRUE ELSE (packet.payload.observation = "ProviderNativeError"))
        /\ (IF (packet.payload.error_code = "OpenAiContentFilter") THEN TRUE ELSE (packet.payload.error_code = "GeminiSafety"))
+       /\ ((packet.payload.http_status_code # Some(408)) /\ (packet.payload.http_status_code # Some(504)) /\ (packet.payload.error_code # "GeminiDeadlineExceeded"))
+       /\ (IF (packet.payload.observation # "ProviderHttpError") THEN TRUE ELSE (packet.payload.http_status_code # Some(499)))
        /\ meerkat_phase' = "Running"
        /\ meerkat_model_routing_image_classified_terminals' = MapSet(meerkat_model_routing_image_classified_terminals, packet.payload.operation_id, "SafetyFiltered")
        /\ meerkat_model_routing_image_classified_provider_text' = MapSet(meerkat_model_routing_image_classified_provider_text, packet.payload.operation_id, packet.payload.provider_text)
@@ -10925,6 +10940,8 @@ meerkat_ClassifyImageOperationTerminalRefusedIdle(arg_operation_id, arg_observat
        /\ (packet.payload.operation_id \in DOMAIN meerkat_model_routing_image_operation_phases)
        /\ (IF (packet.payload.observation = "ProviderHttpError") THEN TRUE ELSE (packet.payload.observation = "ProviderNativeError"))
        /\ (IF (packet.payload.error_code = "OpenAiModelRefusal") THEN TRUE ELSE (packet.payload.error_code = "GeminiModelRefusal"))
+       /\ ((packet.payload.http_status_code # Some(408)) /\ (packet.payload.http_status_code # Some(504)) /\ (packet.payload.error_code # "GeminiDeadlineExceeded"))
+       /\ (IF (packet.payload.observation # "ProviderHttpError") THEN TRUE ELSE (packet.payload.http_status_code # Some(499)))
        /\ meerkat_phase' = "Idle"
        /\ meerkat_model_routing_image_classified_terminals' = MapSet(meerkat_model_routing_image_classified_terminals, packet.payload.operation_id, "RefusedByProvider")
        /\ meerkat_model_routing_image_classified_provider_text' = MapSet(meerkat_model_routing_image_classified_provider_text, packet.payload.operation_id, packet.payload.provider_text)
@@ -10953,6 +10970,8 @@ meerkat_ClassifyImageOperationTerminalRefusedAttached(arg_operation_id, arg_obse
        /\ (packet.payload.operation_id \in DOMAIN meerkat_model_routing_image_operation_phases)
        /\ (IF (packet.payload.observation = "ProviderHttpError") THEN TRUE ELSE (packet.payload.observation = "ProviderNativeError"))
        /\ (IF (packet.payload.error_code = "OpenAiModelRefusal") THEN TRUE ELSE (packet.payload.error_code = "GeminiModelRefusal"))
+       /\ ((packet.payload.http_status_code # Some(408)) /\ (packet.payload.http_status_code # Some(504)) /\ (packet.payload.error_code # "GeminiDeadlineExceeded"))
+       /\ (IF (packet.payload.observation # "ProviderHttpError") THEN TRUE ELSE (packet.payload.http_status_code # Some(499)))
        /\ meerkat_phase' = "Attached"
        /\ meerkat_model_routing_image_classified_terminals' = MapSet(meerkat_model_routing_image_classified_terminals, packet.payload.operation_id, "RefusedByProvider")
        /\ meerkat_model_routing_image_classified_provider_text' = MapSet(meerkat_model_routing_image_classified_provider_text, packet.payload.operation_id, packet.payload.provider_text)
@@ -10981,6 +11000,8 @@ meerkat_ClassifyImageOperationTerminalRefusedRunning(arg_operation_id, arg_obser
        /\ (packet.payload.operation_id \in DOMAIN meerkat_model_routing_image_operation_phases)
        /\ (IF (packet.payload.observation = "ProviderHttpError") THEN TRUE ELSE (packet.payload.observation = "ProviderNativeError"))
        /\ (IF (packet.payload.error_code = "OpenAiModelRefusal") THEN TRUE ELSE (packet.payload.error_code = "GeminiModelRefusal"))
+       /\ ((packet.payload.http_status_code # Some(408)) /\ (packet.payload.http_status_code # Some(504)) /\ (packet.payload.error_code # "GeminiDeadlineExceeded"))
+       /\ (IF (packet.payload.observation # "ProviderHttpError") THEN TRUE ELSE (packet.payload.http_status_code # Some(499)))
        /\ meerkat_phase' = "Running"
        /\ meerkat_model_routing_image_classified_terminals' = MapSet(meerkat_model_routing_image_classified_terminals, packet.payload.operation_id, "RefusedByProvider")
        /\ meerkat_model_routing_image_classified_provider_text' = MapSet(meerkat_model_routing_image_classified_provider_text, packet.payload.operation_id, packet.payload.provider_text)
@@ -65030,6 +65051,7 @@ meerkat_ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedIdle(arg_session_id,
        /\ (packet.payload.channel_id # "")
        /\ (packet.payload.token # "")
        /\ (packet.payload.observed_at_ms > 0)
+       /\ (packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token)
        /\ (packet.payload.token \in meerkat_live_webrtc_consumed_tokens)
        /\ meerkat_phase' = "Idle"
        /\ meerkat_live_webrtc_answer_admission_sequence' = (meerkat_live_webrtc_answer_admission_sequence) + 1
@@ -65058,6 +65080,7 @@ meerkat_ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedAttached(arg_session
        /\ (packet.payload.channel_id # "")
        /\ (packet.payload.token # "")
        /\ (packet.payload.observed_at_ms > 0)
+       /\ (packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token)
        /\ (packet.payload.token \in meerkat_live_webrtc_consumed_tokens)
        /\ meerkat_phase' = "Attached"
        /\ meerkat_live_webrtc_answer_admission_sequence' = (meerkat_live_webrtc_answer_admission_sequence) + 1
@@ -65086,6 +65109,7 @@ meerkat_ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedRunning(arg_session_
        /\ (packet.payload.channel_id # "")
        /\ (packet.payload.token # "")
        /\ (packet.payload.observed_at_ms > 0)
+       /\ (packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token)
        /\ (packet.payload.token \in meerkat_live_webrtc_consumed_tokens)
        /\ meerkat_phase' = "Running"
        /\ meerkat_live_webrtc_answer_admission_sequence' = (meerkat_live_webrtc_answer_admission_sequence) + 1
@@ -65114,6 +65138,7 @@ meerkat_ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedRetired(arg_session_
        /\ (packet.payload.channel_id # "")
        /\ (packet.payload.token # "")
        /\ (packet.payload.observed_at_ms > 0)
+       /\ (packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token)
        /\ (packet.payload.token \in meerkat_live_webrtc_consumed_tokens)
        /\ meerkat_phase' = "Retired"
        /\ meerkat_live_webrtc_answer_admission_sequence' = (meerkat_live_webrtc_answer_admission_sequence) + 1
@@ -65142,6 +65167,7 @@ meerkat_ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedStopped(arg_session_
        /\ (packet.payload.channel_id # "")
        /\ (packet.payload.token # "")
        /\ (packet.payload.observed_at_ms > 0)
+       /\ (packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token)
        /\ (packet.payload.token \in meerkat_live_webrtc_consumed_tokens)
        /\ meerkat_phase' = "Stopped"
        /\ meerkat_live_webrtc_answer_admission_sequence' = (meerkat_live_webrtc_answer_admission_sequence) + 1
@@ -66408,6 +66434,7 @@ meerkat_ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedIdle(arg_session_i
        /\ (packet.payload.channel_id # "")
        /\ (packet.payload.token # "")
        /\ (packet.payload.observed_at_ms > 0)
+       /\ (packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token)
        /\ (packet.payload.token \in meerkat_live_websocket_consumed_tokens)
        /\ meerkat_phase' = "Idle"
        /\ meerkat_live_websocket_token_admission_sequence' = (meerkat_live_websocket_token_admission_sequence) + 1
@@ -66436,6 +66463,7 @@ meerkat_ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedAttached(arg_sessi
        /\ (packet.payload.channel_id # "")
        /\ (packet.payload.token # "")
        /\ (packet.payload.observed_at_ms > 0)
+       /\ (packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token)
        /\ (packet.payload.token \in meerkat_live_websocket_consumed_tokens)
        /\ meerkat_phase' = "Attached"
        /\ meerkat_live_websocket_token_admission_sequence' = (meerkat_live_websocket_token_admission_sequence) + 1
@@ -66464,6 +66492,7 @@ meerkat_ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedRunning(arg_sessio
        /\ (packet.payload.channel_id # "")
        /\ (packet.payload.token # "")
        /\ (packet.payload.observed_at_ms > 0)
+       /\ (packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token)
        /\ (packet.payload.token \in meerkat_live_websocket_consumed_tokens)
        /\ meerkat_phase' = "Running"
        /\ meerkat_live_websocket_token_admission_sequence' = (meerkat_live_websocket_token_admission_sequence) + 1
@@ -66492,6 +66521,7 @@ meerkat_ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedRetired(arg_sessio
        /\ (packet.payload.channel_id # "")
        /\ (packet.payload.token # "")
        /\ (packet.payload.observed_at_ms > 0)
+       /\ (packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token)
        /\ (packet.payload.token \in meerkat_live_websocket_consumed_tokens)
        /\ meerkat_phase' = "Retired"
        /\ meerkat_live_websocket_token_admission_sequence' = (meerkat_live_websocket_token_admission_sequence) + 1
@@ -66520,6 +66550,7 @@ meerkat_ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedStopped(arg_sessio
        /\ (packet.payload.channel_id # "")
        /\ (packet.payload.token # "")
        /\ (packet.payload.observed_at_ms > 0)
+       /\ (packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token)
        /\ (packet.payload.token \in meerkat_live_websocket_consumed_tokens)
        /\ meerkat_phase' = "Stopped"
        /\ meerkat_live_websocket_token_admission_sequence' = (meerkat_live_websocket_token_admission_sequence) + 1
@@ -154988,12 +155019,12 @@ EntryPacketAdmissible_meerkat(packet) ==
     \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Idle") /\ ((meerkat_model_routing_operation_override_id # None))
     \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Attached") /\ ((meerkat_model_routing_operation_override_id # None))
     \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Running") /\ ((meerkat_model_routing_operation_override_id # None))
-    \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Idle") /\ ((packet.payload.requires_approval /\ ~(packet.payload.approval_available)))
-    \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Attached") /\ ((packet.payload.requires_approval /\ ~(packet.payload.approval_available)))
-    \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Running") /\ ((packet.payload.requires_approval /\ ~(packet.payload.approval_available)))
-    \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Idle") /\ ((packet.payload.requires_approval /\ packet.payload.approval_available /\ packet.payload.approval_denied)) /\ ((packet.payload.approval_reason # None))
-    \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Attached") /\ ((packet.payload.requires_approval /\ packet.payload.approval_available /\ packet.payload.approval_denied)) /\ ((packet.payload.approval_reason # None))
-    \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Running") /\ ((packet.payload.requires_approval /\ packet.payload.approval_available /\ packet.payload.approval_denied)) /\ ((packet.payload.approval_reason # None))
+    \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Idle") /\ ((meerkat_model_routing_operation_override_id = None)) /\ ((packet.payload.requires_approval /\ ~(packet.payload.approval_available)))
+    \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Attached") /\ ((meerkat_model_routing_operation_override_id = None)) /\ ((packet.payload.requires_approval /\ ~(packet.payload.approval_available)))
+    \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Running") /\ ((meerkat_model_routing_operation_override_id = None)) /\ ((packet.payload.requires_approval /\ ~(packet.payload.approval_available)))
+    \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Idle") /\ ((meerkat_model_routing_operation_override_id = None)) /\ ((packet.payload.requires_approval /\ packet.payload.approval_available /\ packet.payload.approval_denied)) /\ ((packet.payload.approval_reason # None))
+    \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Attached") /\ ((meerkat_model_routing_operation_override_id = None)) /\ ((packet.payload.requires_approval /\ packet.payload.approval_available /\ packet.payload.approval_denied)) /\ ((packet.payload.approval_reason # None))
+    \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Running") /\ ((meerkat_model_routing_operation_override_id = None)) /\ ((packet.payload.requires_approval /\ packet.payload.approval_available /\ packet.payload.approval_denied)) /\ ((packet.payload.approval_reason # None))
     \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Idle") /\ ((meerkat_model_routing_baseline_model # None)) /\ ((meerkat_model_routing_operation_override_id = None)) /\ ((IF ~(packet.payload.requires_approval) THEN TRUE ELSE (packet.payload.approval_available /\ ~(packet.payload.approval_denied))))
     \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Attached") /\ ((meerkat_model_routing_baseline_model # None)) /\ ((meerkat_model_routing_operation_override_id = None)) /\ ((IF ~(packet.payload.requires_approval) THEN TRUE ELSE (packet.payload.approval_available /\ ~(packet.payload.approval_denied))))
     \/ /\ (packet.variant = "BeginImageOperation") /\ (meerkat_phase = "Running") /\ ((meerkat_model_routing_baseline_model # None)) /\ ((meerkat_model_routing_operation_override_id = None)) /\ ((IF ~(packet.payload.requires_approval) THEN TRUE ELSE (packet.payload.approval_available /\ ~(packet.payload.approval_denied))))
@@ -155015,15 +155046,15 @@ EntryPacketAdmissible_meerkat(packet) ==
     \/ /\ (packet.variant = "ClassifyImageOperationTerminal") /\ (meerkat_phase = "Idle") /\ ((packet.payload.operation_id \in DOMAIN meerkat_model_routing_image_operation_phases)) /\ ((IF (packet.payload.observation = "ProviderHttpError") THEN TRUE ELSE (packet.payload.observation = "ProviderNativeError"))) /\ ((IF (packet.payload.http_status_code = Some(408)) THEN TRUE ELSE (IF (packet.payload.http_status_code = Some(504)) THEN TRUE ELSE (packet.payload.error_code = "GeminiDeadlineExceeded"))))
     \/ /\ (packet.variant = "ClassifyImageOperationTerminal") /\ (meerkat_phase = "Attached") /\ ((packet.payload.operation_id \in DOMAIN meerkat_model_routing_image_operation_phases)) /\ ((IF (packet.payload.observation = "ProviderHttpError") THEN TRUE ELSE (packet.payload.observation = "ProviderNativeError"))) /\ ((IF (packet.payload.http_status_code = Some(408)) THEN TRUE ELSE (IF (packet.payload.http_status_code = Some(504)) THEN TRUE ELSE (packet.payload.error_code = "GeminiDeadlineExceeded"))))
     \/ /\ (packet.variant = "ClassifyImageOperationTerminal") /\ (meerkat_phase = "Running") /\ ((packet.payload.operation_id \in DOMAIN meerkat_model_routing_image_operation_phases)) /\ ((IF (packet.payload.observation = "ProviderHttpError") THEN TRUE ELSE (packet.payload.observation = "ProviderNativeError"))) /\ ((IF (packet.payload.http_status_code = Some(408)) THEN TRUE ELSE (IF (packet.payload.http_status_code = Some(504)) THEN TRUE ELSE (packet.payload.error_code = "GeminiDeadlineExceeded"))))
-    \/ /\ (packet.variant = "ClassifyImageOperationTerminal") /\ (meerkat_phase = "Idle") /\ ((packet.payload.operation_id \in DOMAIN meerkat_model_routing_image_operation_phases)) /\ ((packet.payload.observation = "ProviderHttpError")) /\ ((packet.payload.http_status_code = Some(499)))
-    \/ /\ (packet.variant = "ClassifyImageOperationTerminal") /\ (meerkat_phase = "Attached") /\ ((packet.payload.operation_id \in DOMAIN meerkat_model_routing_image_operation_phases)) /\ ((packet.payload.observation = "ProviderHttpError")) /\ ((packet.payload.http_status_code = Some(499)))
-    \/ /\ (packet.variant = "ClassifyImageOperationTerminal") /\ (meerkat_phase = "Running") /\ ((packet.payload.operation_id \in DOMAIN meerkat_model_routing_image_operation_phases)) /\ ((packet.payload.observation = "ProviderHttpError")) /\ ((packet.payload.http_status_code = Some(499)))
-    \/ /\ (packet.variant = "ClassifyImageOperationTerminal") /\ (meerkat_phase = "Idle") /\ ((packet.payload.operation_id \in DOMAIN meerkat_model_routing_image_operation_phases)) /\ ((IF (packet.payload.observation = "ProviderHttpError") THEN TRUE ELSE (packet.payload.observation = "ProviderNativeError"))) /\ ((IF (packet.payload.error_code = "OpenAiContentFilter") THEN TRUE ELSE (packet.payload.error_code = "GeminiSafety")))
-    \/ /\ (packet.variant = "ClassifyImageOperationTerminal") /\ (meerkat_phase = "Attached") /\ ((packet.payload.operation_id \in DOMAIN meerkat_model_routing_image_operation_phases)) /\ ((IF (packet.payload.observation = "ProviderHttpError") THEN TRUE ELSE (packet.payload.observation = "ProviderNativeError"))) /\ ((IF (packet.payload.error_code = "OpenAiContentFilter") THEN TRUE ELSE (packet.payload.error_code = "GeminiSafety")))
-    \/ /\ (packet.variant = "ClassifyImageOperationTerminal") /\ (meerkat_phase = "Running") /\ ((packet.payload.operation_id \in DOMAIN meerkat_model_routing_image_operation_phases)) /\ ((IF (packet.payload.observation = "ProviderHttpError") THEN TRUE ELSE (packet.payload.observation = "ProviderNativeError"))) /\ ((IF (packet.payload.error_code = "OpenAiContentFilter") THEN TRUE ELSE (packet.payload.error_code = "GeminiSafety")))
-    \/ /\ (packet.variant = "ClassifyImageOperationTerminal") /\ (meerkat_phase = "Idle") /\ ((packet.payload.operation_id \in DOMAIN meerkat_model_routing_image_operation_phases)) /\ ((IF (packet.payload.observation = "ProviderHttpError") THEN TRUE ELSE (packet.payload.observation = "ProviderNativeError"))) /\ ((IF (packet.payload.error_code = "OpenAiModelRefusal") THEN TRUE ELSE (packet.payload.error_code = "GeminiModelRefusal")))
-    \/ /\ (packet.variant = "ClassifyImageOperationTerminal") /\ (meerkat_phase = "Attached") /\ ((packet.payload.operation_id \in DOMAIN meerkat_model_routing_image_operation_phases)) /\ ((IF (packet.payload.observation = "ProviderHttpError") THEN TRUE ELSE (packet.payload.observation = "ProviderNativeError"))) /\ ((IF (packet.payload.error_code = "OpenAiModelRefusal") THEN TRUE ELSE (packet.payload.error_code = "GeminiModelRefusal")))
-    \/ /\ (packet.variant = "ClassifyImageOperationTerminal") /\ (meerkat_phase = "Running") /\ ((packet.payload.operation_id \in DOMAIN meerkat_model_routing_image_operation_phases)) /\ ((IF (packet.payload.observation = "ProviderHttpError") THEN TRUE ELSE (packet.payload.observation = "ProviderNativeError"))) /\ ((IF (packet.payload.error_code = "OpenAiModelRefusal") THEN TRUE ELSE (packet.payload.error_code = "GeminiModelRefusal")))
+    \/ /\ (packet.variant = "ClassifyImageOperationTerminal") /\ (meerkat_phase = "Idle") /\ ((packet.payload.operation_id \in DOMAIN meerkat_model_routing_image_operation_phases)) /\ ((packet.payload.observation = "ProviderHttpError")) /\ ((packet.payload.http_status_code = Some(499))) /\ (((packet.payload.http_status_code # Some(408)) /\ (packet.payload.http_status_code # Some(504)) /\ (packet.payload.error_code # "GeminiDeadlineExceeded")))
+    \/ /\ (packet.variant = "ClassifyImageOperationTerminal") /\ (meerkat_phase = "Attached") /\ ((packet.payload.operation_id \in DOMAIN meerkat_model_routing_image_operation_phases)) /\ ((packet.payload.observation = "ProviderHttpError")) /\ ((packet.payload.http_status_code = Some(499))) /\ (((packet.payload.http_status_code # Some(408)) /\ (packet.payload.http_status_code # Some(504)) /\ (packet.payload.error_code # "GeminiDeadlineExceeded")))
+    \/ /\ (packet.variant = "ClassifyImageOperationTerminal") /\ (meerkat_phase = "Running") /\ ((packet.payload.operation_id \in DOMAIN meerkat_model_routing_image_operation_phases)) /\ ((packet.payload.observation = "ProviderHttpError")) /\ ((packet.payload.http_status_code = Some(499))) /\ (((packet.payload.http_status_code # Some(408)) /\ (packet.payload.http_status_code # Some(504)) /\ (packet.payload.error_code # "GeminiDeadlineExceeded")))
+    \/ /\ (packet.variant = "ClassifyImageOperationTerminal") /\ (meerkat_phase = "Idle") /\ ((packet.payload.operation_id \in DOMAIN meerkat_model_routing_image_operation_phases)) /\ ((IF (packet.payload.observation = "ProviderHttpError") THEN TRUE ELSE (packet.payload.observation = "ProviderNativeError"))) /\ ((IF (packet.payload.error_code = "OpenAiContentFilter") THEN TRUE ELSE (packet.payload.error_code = "GeminiSafety"))) /\ (((packet.payload.http_status_code # Some(408)) /\ (packet.payload.http_status_code # Some(504)) /\ (packet.payload.error_code # "GeminiDeadlineExceeded"))) /\ ((IF (packet.payload.observation # "ProviderHttpError") THEN TRUE ELSE (packet.payload.http_status_code # Some(499))))
+    \/ /\ (packet.variant = "ClassifyImageOperationTerminal") /\ (meerkat_phase = "Attached") /\ ((packet.payload.operation_id \in DOMAIN meerkat_model_routing_image_operation_phases)) /\ ((IF (packet.payload.observation = "ProviderHttpError") THEN TRUE ELSE (packet.payload.observation = "ProviderNativeError"))) /\ ((IF (packet.payload.error_code = "OpenAiContentFilter") THEN TRUE ELSE (packet.payload.error_code = "GeminiSafety"))) /\ (((packet.payload.http_status_code # Some(408)) /\ (packet.payload.http_status_code # Some(504)) /\ (packet.payload.error_code # "GeminiDeadlineExceeded"))) /\ ((IF (packet.payload.observation # "ProviderHttpError") THEN TRUE ELSE (packet.payload.http_status_code # Some(499))))
+    \/ /\ (packet.variant = "ClassifyImageOperationTerminal") /\ (meerkat_phase = "Running") /\ ((packet.payload.operation_id \in DOMAIN meerkat_model_routing_image_operation_phases)) /\ ((IF (packet.payload.observation = "ProviderHttpError") THEN TRUE ELSE (packet.payload.observation = "ProviderNativeError"))) /\ ((IF (packet.payload.error_code = "OpenAiContentFilter") THEN TRUE ELSE (packet.payload.error_code = "GeminiSafety"))) /\ (((packet.payload.http_status_code # Some(408)) /\ (packet.payload.http_status_code # Some(504)) /\ (packet.payload.error_code # "GeminiDeadlineExceeded"))) /\ ((IF (packet.payload.observation # "ProviderHttpError") THEN TRUE ELSE (packet.payload.http_status_code # Some(499))))
+    \/ /\ (packet.variant = "ClassifyImageOperationTerminal") /\ (meerkat_phase = "Idle") /\ ((packet.payload.operation_id \in DOMAIN meerkat_model_routing_image_operation_phases)) /\ ((IF (packet.payload.observation = "ProviderHttpError") THEN TRUE ELSE (packet.payload.observation = "ProviderNativeError"))) /\ ((IF (packet.payload.error_code = "OpenAiModelRefusal") THEN TRUE ELSE (packet.payload.error_code = "GeminiModelRefusal"))) /\ (((packet.payload.http_status_code # Some(408)) /\ (packet.payload.http_status_code # Some(504)) /\ (packet.payload.error_code # "GeminiDeadlineExceeded"))) /\ ((IF (packet.payload.observation # "ProviderHttpError") THEN TRUE ELSE (packet.payload.http_status_code # Some(499))))
+    \/ /\ (packet.variant = "ClassifyImageOperationTerminal") /\ (meerkat_phase = "Attached") /\ ((packet.payload.operation_id \in DOMAIN meerkat_model_routing_image_operation_phases)) /\ ((IF (packet.payload.observation = "ProviderHttpError") THEN TRUE ELSE (packet.payload.observation = "ProviderNativeError"))) /\ ((IF (packet.payload.error_code = "OpenAiModelRefusal") THEN TRUE ELSE (packet.payload.error_code = "GeminiModelRefusal"))) /\ (((packet.payload.http_status_code # Some(408)) /\ (packet.payload.http_status_code # Some(504)) /\ (packet.payload.error_code # "GeminiDeadlineExceeded"))) /\ ((IF (packet.payload.observation # "ProviderHttpError") THEN TRUE ELSE (packet.payload.http_status_code # Some(499))))
+    \/ /\ (packet.variant = "ClassifyImageOperationTerminal") /\ (meerkat_phase = "Running") /\ ((packet.payload.operation_id \in DOMAIN meerkat_model_routing_image_operation_phases)) /\ ((IF (packet.payload.observation = "ProviderHttpError") THEN TRUE ELSE (packet.payload.observation = "ProviderNativeError"))) /\ ((IF (packet.payload.error_code = "OpenAiModelRefusal") THEN TRUE ELSE (packet.payload.error_code = "GeminiModelRefusal"))) /\ (((packet.payload.http_status_code # Some(408)) /\ (packet.payload.http_status_code # Some(504)) /\ (packet.payload.error_code # "GeminiDeadlineExceeded"))) /\ ((IF (packet.payload.observation # "ProviderHttpError") THEN TRUE ELSE (packet.payload.http_status_code # Some(499))))
     \/ /\ (packet.variant = "ClassifyImageOperationTerminal") /\ (meerkat_phase = "Idle") /\ ((packet.payload.operation_id \in DOMAIN meerkat_model_routing_image_operation_phases)) /\ ((IF (packet.payload.observation = "ProviderHttpError") THEN TRUE ELSE (packet.payload.observation = "ProviderNativeError"))) /\ (((packet.payload.http_status_code # Some(408)) /\ (packet.payload.http_status_code # Some(504)) /\ (packet.payload.error_code # "GeminiDeadlineExceeded"))) /\ ((packet.payload.http_status_code # Some(499))) /\ (((packet.payload.error_code # "OpenAiContentFilter") /\ (packet.payload.error_code # "GeminiSafety"))) /\ (((packet.payload.error_code # "OpenAiModelRefusal") /\ (packet.payload.error_code # "GeminiModelRefusal")))
     \/ /\ (packet.variant = "ClassifyImageOperationTerminal") /\ (meerkat_phase = "Attached") /\ ((packet.payload.operation_id \in DOMAIN meerkat_model_routing_image_operation_phases)) /\ ((IF (packet.payload.observation = "ProviderHttpError") THEN TRUE ELSE (packet.payload.observation = "ProviderNativeError"))) /\ (((packet.payload.http_status_code # Some(408)) /\ (packet.payload.http_status_code # Some(504)) /\ (packet.payload.error_code # "GeminiDeadlineExceeded"))) /\ ((packet.payload.http_status_code # Some(499))) /\ (((packet.payload.error_code # "OpenAiContentFilter") /\ (packet.payload.error_code # "GeminiSafety"))) /\ (((packet.payload.error_code # "OpenAiModelRefusal") /\ (packet.payload.error_code # "GeminiModelRefusal")))
     \/ /\ (packet.variant = "ClassifyImageOperationTerminal") /\ (meerkat_phase = "Running") /\ ((packet.payload.operation_id \in DOMAIN meerkat_model_routing_image_operation_phases)) /\ ((IF (packet.payload.observation = "ProviderHttpError") THEN TRUE ELSE (packet.payload.observation = "ProviderNativeError"))) /\ (((packet.payload.http_status_code # Some(408)) /\ (packet.payload.http_status_code # Some(504)) /\ (packet.payload.error_code # "GeminiDeadlineExceeded"))) /\ ((packet.payload.http_status_code # Some(499))) /\ (((packet.payload.error_code # "OpenAiContentFilter") /\ (packet.payload.error_code # "GeminiSafety"))) /\ (((packet.payload.error_code # "OpenAiModelRefusal") /\ (packet.payload.error_code # "GeminiModelRefusal")))
@@ -156881,11 +156912,11 @@ EntryPacketAdmissible_meerkat(packet) ==
     \/ /\ (packet.variant = "ResolveLiveWebrtcAnswerAdmission") /\ (meerkat_phase = "Running") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ (((IF (packet.payload.session_id \in DOMAIN meerkat_live_active_channel_by_session) THEN Some((IF packet.payload.session_id \in DOMAIN meerkat_live_active_channel_by_session THEN meerkat_live_active_channel_by_session[packet.payload.session_id] ELSE "None")) ELSE None) = Some(packet.payload.channel_id))) /\ (((IF (packet.payload.channel_id \in DOMAIN meerkat_live_channel_session_by_channel) THEN Some((IF packet.payload.channel_id \in DOMAIN meerkat_live_channel_session_by_channel THEN meerkat_live_channel_session_by_channel[packet.payload.channel_id] ELSE "None")) ELSE None) = Some(packet.payload.session_id))) /\ (~((packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token)))
     \/ /\ (packet.variant = "ResolveLiveWebrtcAnswerAdmission") /\ (meerkat_phase = "Retired") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ (((IF (packet.payload.session_id \in DOMAIN meerkat_live_active_channel_by_session) THEN Some((IF packet.payload.session_id \in DOMAIN meerkat_live_active_channel_by_session THEN meerkat_live_active_channel_by_session[packet.payload.session_id] ELSE "None")) ELSE None) = Some(packet.payload.channel_id))) /\ (((IF (packet.payload.channel_id \in DOMAIN meerkat_live_channel_session_by_channel) THEN Some((IF packet.payload.channel_id \in DOMAIN meerkat_live_channel_session_by_channel THEN meerkat_live_channel_session_by_channel[packet.payload.channel_id] ELSE "None")) ELSE None) = Some(packet.payload.session_id))) /\ (~((packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token)))
     \/ /\ (packet.variant = "ResolveLiveWebrtcAnswerAdmission") /\ (meerkat_phase = "Stopped") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ (((IF (packet.payload.session_id \in DOMAIN meerkat_live_active_channel_by_session) THEN Some((IF packet.payload.session_id \in DOMAIN meerkat_live_active_channel_by_session THEN meerkat_live_active_channel_by_session[packet.payload.session_id] ELSE "None")) ELSE None) = Some(packet.payload.channel_id))) /\ (((IF (packet.payload.channel_id \in DOMAIN meerkat_live_channel_session_by_channel) THEN Some((IF packet.payload.channel_id \in DOMAIN meerkat_live_channel_session_by_channel THEN meerkat_live_channel_session_by_channel[packet.payload.channel_id] ELSE "None")) ELSE None) = Some(packet.payload.session_id))) /\ (~((packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token)))
-    \/ /\ (packet.variant = "ResolveLiveWebrtcAnswerAdmission") /\ (meerkat_phase = "Idle") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in meerkat_live_webrtc_consumed_tokens))
-    \/ /\ (packet.variant = "ResolveLiveWebrtcAnswerAdmission") /\ (meerkat_phase = "Attached") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in meerkat_live_webrtc_consumed_tokens))
-    \/ /\ (packet.variant = "ResolveLiveWebrtcAnswerAdmission") /\ (meerkat_phase = "Running") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in meerkat_live_webrtc_consumed_tokens))
-    \/ /\ (packet.variant = "ResolveLiveWebrtcAnswerAdmission") /\ (meerkat_phase = "Retired") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in meerkat_live_webrtc_consumed_tokens))
-    \/ /\ (packet.variant = "ResolveLiveWebrtcAnswerAdmission") /\ (meerkat_phase = "Stopped") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in meerkat_live_webrtc_consumed_tokens))
+    \/ /\ (packet.variant = "ResolveLiveWebrtcAnswerAdmission") /\ (meerkat_phase = "Idle") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token)) /\ ((packet.payload.token \in meerkat_live_webrtc_consumed_tokens))
+    \/ /\ (packet.variant = "ResolveLiveWebrtcAnswerAdmission") /\ (meerkat_phase = "Attached") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token)) /\ ((packet.payload.token \in meerkat_live_webrtc_consumed_tokens))
+    \/ /\ (packet.variant = "ResolveLiveWebrtcAnswerAdmission") /\ (meerkat_phase = "Running") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token)) /\ ((packet.payload.token \in meerkat_live_webrtc_consumed_tokens))
+    \/ /\ (packet.variant = "ResolveLiveWebrtcAnswerAdmission") /\ (meerkat_phase = "Retired") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token)) /\ ((packet.payload.token \in meerkat_live_webrtc_consumed_tokens))
+    \/ /\ (packet.variant = "ResolveLiveWebrtcAnswerAdmission") /\ (meerkat_phase = "Stopped") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token)) /\ ((packet.payload.token \in meerkat_live_webrtc_consumed_tokens))
     \/ /\ (packet.variant = "ResolveLiveWebrtcAnswerAdmission") /\ (meerkat_phase = "Idle") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token)) /\ (~((packet.payload.token \in meerkat_live_webrtc_consumed_tokens))) /\ (((IF (packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token) THEN Some((IF packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token THEN meerkat_live_webrtc_token_channel_by_token[packet.payload.token] ELSE "None")) ELSE None) # Some(packet.payload.channel_id)))
     \/ /\ (packet.variant = "ResolveLiveWebrtcAnswerAdmission") /\ (meerkat_phase = "Attached") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token)) /\ (~((packet.payload.token \in meerkat_live_webrtc_consumed_tokens))) /\ (((IF (packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token) THEN Some((IF packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token THEN meerkat_live_webrtc_token_channel_by_token[packet.payload.token] ELSE "None")) ELSE None) # Some(packet.payload.channel_id)))
     \/ /\ (packet.variant = "ResolveLiveWebrtcAnswerAdmission") /\ (meerkat_phase = "Running") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token)) /\ (~((packet.payload.token \in meerkat_live_webrtc_consumed_tokens))) /\ (((IF (packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token) THEN Some((IF packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token THEN meerkat_live_webrtc_token_channel_by_token[packet.payload.token] ELSE "None")) ELSE None) # Some(packet.payload.channel_id)))
@@ -156924,11 +156955,11 @@ EntryPacketAdmissible_meerkat(packet) ==
     \/ /\ (packet.variant = "ResolveLiveWebsocketTokenAdmission") /\ (meerkat_phase = "Running") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ (((IF (packet.payload.session_id \in DOMAIN meerkat_live_active_channel_by_session) THEN Some((IF packet.payload.session_id \in DOMAIN meerkat_live_active_channel_by_session THEN meerkat_live_active_channel_by_session[packet.payload.session_id] ELSE "None")) ELSE None) = Some(packet.payload.channel_id))) /\ (((IF (packet.payload.channel_id \in DOMAIN meerkat_live_channel_session_by_channel) THEN Some((IF packet.payload.channel_id \in DOMAIN meerkat_live_channel_session_by_channel THEN meerkat_live_channel_session_by_channel[packet.payload.channel_id] ELSE "None")) ELSE None) = Some(packet.payload.session_id))) /\ (~((packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token)))
     \/ /\ (packet.variant = "ResolveLiveWebsocketTokenAdmission") /\ (meerkat_phase = "Retired") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ (((IF (packet.payload.session_id \in DOMAIN meerkat_live_active_channel_by_session) THEN Some((IF packet.payload.session_id \in DOMAIN meerkat_live_active_channel_by_session THEN meerkat_live_active_channel_by_session[packet.payload.session_id] ELSE "None")) ELSE None) = Some(packet.payload.channel_id))) /\ (((IF (packet.payload.channel_id \in DOMAIN meerkat_live_channel_session_by_channel) THEN Some((IF packet.payload.channel_id \in DOMAIN meerkat_live_channel_session_by_channel THEN meerkat_live_channel_session_by_channel[packet.payload.channel_id] ELSE "None")) ELSE None) = Some(packet.payload.session_id))) /\ (~((packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token)))
     \/ /\ (packet.variant = "ResolveLiveWebsocketTokenAdmission") /\ (meerkat_phase = "Stopped") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ (((IF (packet.payload.session_id \in DOMAIN meerkat_live_active_channel_by_session) THEN Some((IF packet.payload.session_id \in DOMAIN meerkat_live_active_channel_by_session THEN meerkat_live_active_channel_by_session[packet.payload.session_id] ELSE "None")) ELSE None) = Some(packet.payload.channel_id))) /\ (((IF (packet.payload.channel_id \in DOMAIN meerkat_live_channel_session_by_channel) THEN Some((IF packet.payload.channel_id \in DOMAIN meerkat_live_channel_session_by_channel THEN meerkat_live_channel_session_by_channel[packet.payload.channel_id] ELSE "None")) ELSE None) = Some(packet.payload.session_id))) /\ (~((packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token)))
-    \/ /\ (packet.variant = "ResolveLiveWebsocketTokenAdmission") /\ (meerkat_phase = "Idle") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in meerkat_live_websocket_consumed_tokens))
-    \/ /\ (packet.variant = "ResolveLiveWebsocketTokenAdmission") /\ (meerkat_phase = "Attached") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in meerkat_live_websocket_consumed_tokens))
-    \/ /\ (packet.variant = "ResolveLiveWebsocketTokenAdmission") /\ (meerkat_phase = "Running") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in meerkat_live_websocket_consumed_tokens))
-    \/ /\ (packet.variant = "ResolveLiveWebsocketTokenAdmission") /\ (meerkat_phase = "Retired") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in meerkat_live_websocket_consumed_tokens))
-    \/ /\ (packet.variant = "ResolveLiveWebsocketTokenAdmission") /\ (meerkat_phase = "Stopped") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in meerkat_live_websocket_consumed_tokens))
+    \/ /\ (packet.variant = "ResolveLiveWebsocketTokenAdmission") /\ (meerkat_phase = "Idle") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token)) /\ ((packet.payload.token \in meerkat_live_websocket_consumed_tokens))
+    \/ /\ (packet.variant = "ResolveLiveWebsocketTokenAdmission") /\ (meerkat_phase = "Attached") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token)) /\ ((packet.payload.token \in meerkat_live_websocket_consumed_tokens))
+    \/ /\ (packet.variant = "ResolveLiveWebsocketTokenAdmission") /\ (meerkat_phase = "Running") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token)) /\ ((packet.payload.token \in meerkat_live_websocket_consumed_tokens))
+    \/ /\ (packet.variant = "ResolveLiveWebsocketTokenAdmission") /\ (meerkat_phase = "Retired") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token)) /\ ((packet.payload.token \in meerkat_live_websocket_consumed_tokens))
+    \/ /\ (packet.variant = "ResolveLiveWebsocketTokenAdmission") /\ (meerkat_phase = "Stopped") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token)) /\ ((packet.payload.token \in meerkat_live_websocket_consumed_tokens))
     \/ /\ (packet.variant = "ResolveLiveWebsocketTokenAdmission") /\ (meerkat_phase = "Idle") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token)) /\ (~((packet.payload.token \in meerkat_live_websocket_consumed_tokens))) /\ (((IF (packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token) THEN Some((IF packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token THEN meerkat_live_websocket_token_channel_by_token[packet.payload.token] ELSE "None")) ELSE None) # Some(packet.payload.channel_id)))
     \/ /\ (packet.variant = "ResolveLiveWebsocketTokenAdmission") /\ (meerkat_phase = "Attached") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token)) /\ (~((packet.payload.token \in meerkat_live_websocket_consumed_tokens))) /\ (((IF (packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token) THEN Some((IF packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token THEN meerkat_live_websocket_token_channel_by_token[packet.payload.token] ELSE "None")) ELSE None) # Some(packet.payload.channel_id)))
     \/ /\ (packet.variant = "ResolveLiveWebsocketTokenAdmission") /\ (meerkat_phase = "Running") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token)) /\ (~((packet.payload.token \in meerkat_live_websocket_consumed_tokens))) /\ (((IF (packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token) THEN Some((IF packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token THEN meerkat_live_websocket_token_channel_by_token[packet.payload.token] ELSE "None")) ELSE None) # Some(packet.payload.channel_id)))

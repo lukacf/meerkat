@@ -6565,6 +6565,7 @@ impl crate::memory::events::MemoryEventSink for ConsoleMemoryEventSink {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use std::sync::atomic::Ordering;

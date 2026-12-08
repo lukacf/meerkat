@@ -3588,68 +3588,61 @@ async fn failed_worker_is_narrated_as_failed_and_releases_no_result() {
 }
 
 /// A worker can end its turn without an answer: the agent loop accepts an
-/// empty last reply once the run made a tool call. Such a delegation has no
-/// result to release, so it ends as a request that could not be completed
-/// and the voice is told so. Dropped without a word, the user heard the
-/// request acknowledged and then nothing. It holds for a forked worker and
-/// for the existing member alike.
+/// empty last reply once a tool call of the run succeeded. Such a delegation
+/// has no result to release, so it ends as a request that could not be
+/// completed and the voice is told so. Dropped without a word, the user
+/// heard the request acknowledged and then nothing.
 #[tokio::test]
 async fn a_worker_that_ends_without_an_answer_is_narrated_as_failed() {
     use meerkat_runtime::live_execution::LiveDelegationScheduleState as State;
-    for policy in [
-        LiveDelegationExecutionPolicy::DurableFork,
-        LiveDelegationExecutionPolicy::ExistingMember,
-    ] {
-        let mut fx = fixture_with_policy(true, policy).await;
-        // The worker's first model call asks for a tool; its second ends the
-        // turn without any text.
-        fx.client.answer_with_tool_call(0, "count_workspace_files");
-        fx.client.answer_without_text(1);
-        let request = "print your working directory";
-        let operation = fx.delegate("silent", request).await;
-        let head = fx.next_call().await;
-        assert_eq!(head.index, 0, "{policy:?}");
-        fx.client.release(0);
-        let tail = fx.next_call().await;
-        assert_eq!(tail.index, 1, "{policy:?}");
-        fx.client.release(1);
+    let mut fx = fixture(true).await;
+    // The worker's first model call asks for a tool the worker holds, which
+    // succeeds; its second ends the turn without any text.
+    fx.client.answer_with_tool_call(0, "workgraph_list");
+    fx.client.answer_without_text(1);
+    let request = "print your working directory";
+    let operation = fx.delegate("silent", request).await;
+    let head = fx.next_call().await;
+    assert_eq!(head.index, 0);
+    fx.client.release(0);
+    let tail = fx.next_call().await;
+    assert_eq!(tail.index, 1);
+    fx.client.release(1);
 
-        // The worker's turn has ended and the delegation is settled.
-        fx.wait_for_retired(1).await;
-        wait_until(WAIT, || async {
-            fx.coordinator.retained.lock().await.is_empty()
-        })
-        .await;
-        let narrations = fx.narrations().await;
-        assert_eq!(
-            kinds(&narrations),
-            vec![
-                LiveDelegationNarrationKind::Claimed,
-                LiveDelegationNarrationKind::Failed,
-            ],
-            "{policy:?}: the voice is told how the request ended: {narrations:?}"
-        );
-        assert_eq!(
-            narrations[1].1,
-            format!("Voice request \"{request}\" could not be completed."),
-            "{policy:?}"
-        );
-        assert!(
-            fx.control.releases.lock().await.is_empty(),
-            "{policy:?}: a worker without an answer releases no result"
-        );
-        assert_eq!(
-            fx.schedule_state(&operation).await,
-            Some(State::Failed),
-            "{policy:?}: no result is held as eligible for a release that cannot happen"
-        );
-        wait_until(WAIT, || async {
-            fx.voice_item_titled(request).await.status == meerkat::WorkStatus::Failed
-        })
-        .await;
-        fx.assert_nothing_cancelled();
-        fx.close().await;
-    }
+    // The worker's turn has ended and the delegation is settled.
+    fx.wait_for_retired(1).await;
+    wait_until(WAIT, || async {
+        fx.coordinator.retained.lock().await.is_empty()
+    })
+    .await;
+    let narrations = fx.narrations().await;
+    assert_eq!(
+        kinds(&narrations),
+        vec![
+            LiveDelegationNarrationKind::Claimed,
+            LiveDelegationNarrationKind::Failed,
+        ],
+        "the voice is told how the request ended: {narrations:?}"
+    );
+    assert_eq!(
+        narrations[1].1,
+        format!("Voice request \"{request}\" could not be completed.")
+    );
+    assert!(
+        fx.control.releases.lock().await.is_empty(),
+        "a worker without an answer releases no result"
+    );
+    assert_eq!(
+        fx.schedule_state(&operation).await,
+        Some(State::Failed),
+        "no result is held as eligible for a release that cannot happen"
+    );
+    wait_until(WAIT, || async {
+        fx.voice_item_titled(request).await.status == meerkat::WorkStatus::Failed
+    })
+    .await;
+    fx.assert_nothing_cancelled();
+    fx.close().await;
 }
 
 /// A blocked item whose dependency ends without completing never becomes

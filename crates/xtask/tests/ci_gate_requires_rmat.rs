@@ -1145,6 +1145,216 @@ fn nightly_holds_a_bounded_number_of_hosted_slots() {
 }
 
 #[test]
+fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
+    let doc = read_workflow(&workflow_yml_path("nightly.yml"));
+    let job = doc["jobs"]["machine-verify-exclusivity"]
+        .as_object()
+        .expect("dedicated transition-exclusivity job");
+    assert_eq!(
+        job["timeout-minutes"].as_str(),
+        Some("${{ matrix.timeout_minutes }}")
+    );
+    let strategy = &job["strategy"];
+    assert_eq!(strategy["fail-fast"].as_bool(), Some(false));
+    assert_eq!(strategy["max-parallel"].as_u64(), Some(2));
+    let groups = strategy["matrix"]["include"].as_array().expect("groups");
+    let expected = [
+        ("meerkat", 40, 1, 19.85),
+        ("mob", 40, 1, 19.25),
+        ("workgraph", 85, 1, 889.06),
+        ("session_document", 80, 1, 709.41 + 145.0),
+        ("remaining", 135, 25, 2012.59),
+    ];
+    assert_eq!(groups.len(), expected.len());
+    for (row, (name, minutes, machines, local_seconds)) in groups.iter().zip(expected) {
+        assert_eq!(row["group"].as_str(), Some(name));
+        assert_eq!(row["timeout_minutes"].as_u64(), Some(minutes));
+        assert_eq!(
+            row["machines"].as_array().expect("machines").len(),
+            machines
+        );
+        let slow_projection = local_seconds * 2.13 / 60.0 + 30.0;
+        assert!(
+            (minutes as f64) >= 1.3 * slow_projection,
+            "{name} needs at least 1.3x slow projection"
+        );
+    }
+    let gate = &doc["jobs"]["machine-verify-exclusivity-aggregate"];
+    assert_eq!(gate["needs"].as_str(), Some("machine-verify-exclusivity"));
+    assert_eq!(
+        gate["steps"][0]["env"]["GROUPS_RESULT"].as_str(),
+        Some("${{ needs.machine-verify-exclusivity.result }}")
+    );
+    assert_eq!(
+        gate["steps"][0]["run"].as_str(),
+        Some(r#"test "$GROUPS_RESULT" = success"#)
+    );
+    assert!(gate.get("continue-on-error").is_none());
+    assert!(job.get("continue-on-error").is_none());
+    let env = job["env"].as_object().expect("companion environment");
+    for (name, value) in [
+        ("TLC_RUN_CAP_SECS", "3300"),
+        ("TLC_WORKERS", "4"),
+        ("MEERKAT_EXCLUSIVITY_TLC", "1"),
+        ("MACHINE_EXCLUSIVITY_GROUP", "${{ matrix.group }}"),
+        (
+            "JAVA_TOOL_OPTIONS",
+            "-Xmx10g -Xmn512m -XX:ParallelGCThreads=4",
+        ),
+    ] {
+        assert_eq!(env[name].as_str(), Some(value), "companion setting {name}");
+    }
+    assert!(
+        job["steps"]
+            .as_array()
+            .expect("steps")
+            .iter()
+            .any(|step| { step["run"].as_str() == Some("make machine-verify-exclusivity") }),
+        "the nightly invokes the Make target that executes the real TLC controls"
+    );
+    let run_step = job["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .find(|step| step["run"].as_str() == Some("make machine-verify-exclusivity"))
+        .expect("the real TLC step");
+    assert_eq!(
+        run_step["env"]["JAVA_TOOL_OPTIONS"].as_str(),
+        Some("${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}"),
+        "runner context is only available to step env; retain the job's heap and GC options"
+    );
+    assert!(
+        job["steps"].as_array().expect("steps").iter().any(|step| {
+            step["uses"].as_str() == Some("./.github/actions/setup-cargo-tool-ci")
+                && step["with"]["tool"].as_str() == Some("nextest")
+        }),
+        "the real controls use nextest to reject an empty test selection"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn exclusivity_make_executes_controls_once_and_preserves_failures() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let makefile = std::fs::read_to_string(repository_path("Makefile")).expect("Makefile");
+    let recipe = makefile
+        .split("machine-verify-exclusivity: xtask-build\n")
+        .nth(1)
+        .expect("companion recipe")
+        .split("\n# Deep-profile TLC")
+        .next()
+        .expect("recipe end");
+    let fixture = tempfile::tempdir().expect("fixture");
+    let root = fixture.path();
+    std::fs::create_dir(root.join("scripts")).expect("scripts");
+    std::fs::write(root.join("Makefile"), format!(
+        "XTASK_BIN := ./xtask\n.PHONY: xtask-build\nxtask-build:;\nmachine-verify-exclusivity: xtask-build\n{recipe}"
+    )).expect("recipe fixture");
+    for (path, script) in [
+        (
+            "scripts/repo-cargo",
+            r#"#!/bin/sh
+printf 'cargo %s\n' "$*" >> "$CALLS"
+if [ -n "$FAIL_CONTROL" ]; then
+    case "$*" in *"$FAIL_CONTROL"*) exit 42 ;; esac
+fi
+"#,
+        ),
+        (
+            "xtask",
+            r#"#!/bin/sh
+printf 'xtask %s\n' "$*" >> "$CALLS"
+if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
+"#,
+        ),
+    ] {
+        let path = root.join(path);
+        std::fs::write(&path, script).expect("fake command");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("executable");
+    }
+    std::fs::write(
+        root.join("scripts/core-workspace-args.mjs"),
+        "process.stdout.write('-p ' + process.argv.at(-1));\n",
+    )
+    .expect("argument fixture");
+    let calls_path = root.join("calls");
+    let run = |group: &str, fail_control: &str, fail_tlc: bool| {
+        std::fs::write(&calls_path, "").expect("reset calls");
+        let output = Command::new("make")
+            .current_dir(root)
+            .args([
+                "machine-verify-exclusivity",
+                &format!("MACHINE_EXCLUSIVITY_GROUP={group}"),
+            ])
+            .env("CALLS", &calls_path)
+            .env("FAIL_CONTROL", fail_control)
+            .env("FAIL_TLC", if fail_tlc { "1" } else { "0" })
+            .output()
+            .expect("run recipe");
+        assert_eq!(
+            output.status.success(),
+            fail_control.is_empty() && !fail_tlc,
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        std::fs::read_to_string(&calls_path).expect("calls")
+    };
+    let workflow = read_workflow(&workflow_yml_path("nightly.yml"));
+    let groups = workflow["jobs"]["machine-verify-exclusivity"]["strategy"]["matrix"]["include"]
+        .as_array()
+        .expect("groups");
+    let mut semantic_calls = 0;
+    let mut oom_calls = 0;
+    for group in groups {
+        let name = group["group"].as_str().expect("group name");
+        let calls = run(name, "", false);
+        assert!(calls.contains(&format!("--exclusivity-group {name}")));
+        assert!(!calls.contains("--all"));
+        assert_eq!(
+            calls
+                .lines()
+                .filter(|line| line.starts_with("xtask "))
+                .count(),
+            1
+        );
+        let semantic = calls
+            .matches("--test artifacts_semantic_model exclusivity_")
+            .count();
+        let oom = calls
+            .matches("--lib exclusivity_tlc_oom_is_a_visible_failure")
+            .count();
+        assert_eq!(
+            (semantic, oom),
+            if name == "session_document" {
+                (1, 1)
+            } else {
+                (0, 0)
+            }
+        );
+        semantic_calls += semantic;
+        oom_calls += oom;
+        for line in calls.lines().filter(|line| line.contains("nextest run")) {
+            assert!(line.contains("--no-tests=fail --test-threads=1"));
+        }
+    }
+    assert_eq!((semantic_calls, oom_calls), (1, 1));
+    let all = run("", "", false);
+    assert!(all.contains("--all"));
+    assert_eq!(all.matches("nextest run").count(), 2);
+    let failed = run("session_document", "artifacts_semantic_model", false);
+    assert!(!failed.contains("exclusivity_tlc_oom_is_a_visible_failure"));
+    run(
+        "session_document",
+        "exclusivity_tlc_oom_is_a_visible_failure",
+        false,
+    );
+    assert!(!run("session_document", "", true).contains("nextest run"));
+}
+
+#[test]
 fn buildbuddy_workflow_is_called_only_by_nightly_and_release() {
     let ci_yml = workflow_yml_path("ci.yml");
     let cargo_yml = workflow_yml_path("cargo.yml");

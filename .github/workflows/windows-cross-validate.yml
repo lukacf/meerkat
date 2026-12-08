@@ -3,7 +3,7 @@ name: Validate Windows cross-build
 # PROBE BRANCH ONLY, never merged: the Windows cross-build of pull request
 # 3130 (control group, 16 GiB of swap, memory reading) behind a rustc wrapper
 # that keeps its largest crates from compiling side by side, each setting on
-# two hosted runners. Every reading is also posted as a commit status of
+# two hosted runners (third round). Every reading is also posted as a commit status of
 # this probe commit, and Cargo's timing report and the CPU model are
 # uploaded. It publishes nothing and attests nothing.
 on:
@@ -25,49 +25,39 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # The catalog alone; the other five may run beside each other.
-          - name: 6 jobs, catalog alone, runner a
-            slug: catalog-6-a
+          # Third round. Every listed crate compiles alone: the sixteen
+          # of the first round, or the ten on and beside the chain from
+          # the catalog to rkat.
+          - name: 6 jobs, each of 16 crates alone, runner a
+            slug: all-6-a
             jobs: "6"
-            exclusive: meerkat_machine_schema
-            shared: meerkat_runtime meerkat_mob meerkat_machine_kernels meerkat_core meerkat_contracts
-          - name: 6 jobs, catalog alone, runner b
-            slug: catalog-6-b
+            exclusive: meerkat_machine_schema meerkat_runtime meerkat_mob rkat meerkat_core meerkat_machine_kernels meerkat_contracts meerkat meerkat_tools meerkat_mob_mcp meerkat_rpc meerkat_rest meerkat_mcp_server rkat_rpc rkat_rest rkat_mcp
+            shared: ""
+          - name: 6 jobs, each of 16 crates alone, runner b
+            slug: all-6-b
             jobs: "6"
-            exclusive: meerkat_machine_schema
-            shared: meerkat_runtime meerkat_mob meerkat_machine_kernels meerkat_core meerkat_contracts
-          - name: 8 jobs, catalog alone, runner a
-            slug: catalog-8-a
+            exclusive: meerkat_machine_schema meerkat_runtime meerkat_mob rkat meerkat_core meerkat_machine_kernels meerkat_contracts meerkat meerkat_tools meerkat_mob_mcp meerkat_rpc meerkat_rest meerkat_mcp_server rkat_rpc rkat_rest rkat_mcp
+            shared: ""
+          - name: 8 jobs, each of 16 crates alone, runner a
+            slug: all-8-a
             jobs: "8"
-            exclusive: meerkat_machine_schema
-            shared: meerkat_runtime meerkat_mob meerkat_machine_kernels meerkat_core meerkat_contracts
-          - name: 8 jobs, catalog alone, runner b
-            slug: catalog-8-b
+            exclusive: meerkat_machine_schema meerkat_runtime meerkat_mob rkat meerkat_core meerkat_machine_kernels meerkat_contracts meerkat meerkat_tools meerkat_mob_mcp meerkat_rpc meerkat_rest meerkat_mcp_server rkat_rpc rkat_rest rkat_mcp
+            shared: ""
+          - name: 8 jobs, each of 16 crates alone, runner b
+            slug: all-8-b
             jobs: "8"
-            exclusive: meerkat_machine_schema
-            shared: meerkat_runtime meerkat_mob meerkat_machine_kernels meerkat_core meerkat_contracts
-          # The three large libraries each alone; the three middle ones may
-          # run beside each other, and beside none of the three.
-          - name: 6 jobs, three large alone, runner a
-            slug: three-6-a
-            jobs: "6"
-            exclusive: meerkat_machine_schema meerkat_runtime meerkat_mob
-            shared: meerkat_machine_kernels meerkat_core meerkat_contracts
-          - name: 6 jobs, three large alone, runner b
-            slug: three-6-b
-            jobs: "6"
-            exclusive: meerkat_machine_schema meerkat_runtime meerkat_mob
-            shared: meerkat_machine_kernels meerkat_core meerkat_contracts
-          - name: 8 jobs, three large alone, runner a
-            slug: three-8-a
+            exclusive: meerkat_machine_schema meerkat_runtime meerkat_mob rkat meerkat_core meerkat_machine_kernels meerkat_contracts meerkat meerkat_tools meerkat_mob_mcp meerkat_rpc meerkat_rest meerkat_mcp_server rkat_rpc rkat_rest rkat_mcp
+            shared: ""
+          - name: 8 jobs, each of 10 chain crates alone, runner a
+            slug: chain-8-a
             jobs: "8"
-            exclusive: meerkat_machine_schema meerkat_runtime meerkat_mob
-            shared: meerkat_machine_kernels meerkat_core meerkat_contracts
-          - name: 8 jobs, three large alone, runner b
-            slug: three-8-b
+            exclusive: meerkat_machine_schema meerkat_machine_kernels meerkat_core meerkat_contracts meerkat_runtime meerkat meerkat_mob meerkat_mob_mcp meerkat_rpc rkat
+            shared: ""
+          - name: 8 jobs, each of 10 chain crates alone, runner b
+            slug: chain-8-b
             jobs: "8"
-            exclusive: meerkat_machine_schema meerkat_runtime meerkat_mob
-            shared: meerkat_machine_kernels meerkat_core meerkat_contracts
+            exclusive: meerkat_machine_schema meerkat_machine_kernels meerkat_core meerkat_contracts meerkat_runtime meerkat meerkat_mob meerkat_mob_mcp meerkat_rpc rkat
+            shared: ""
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6

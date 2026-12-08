@@ -37,6 +37,12 @@ them.
 
 ### Fixed
 
+- Replaying the same `RecoverRosterMemberRetiring` signal now leaves the
+  complete member state and topology epoch unchanged. The first recovery
+  still marks the member retiring and advances the epoch once. This corrects
+  a latent behavior of the public machine API; the runtime currently has no
+  caller of this signal.
+
 - Replayed assistant transcript deltas for discarded realtime responses are
   ignored as duplicates instead of returning an ambiguous-transition error.
   **Store compatibility:** these accepted duplicate events are now persisted in

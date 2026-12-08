@@ -5610,9 +5610,10 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       # Which product each job of this attempt belongs to and how it
-      # concluded, with the lanes the lane check flagged and its plan-level
-      # errors. A failure to record it leaves the evidence out, which keeps
-      # every release on the whole-run requirement.
+      # concluded, and each row of the plan that the attempt's job listing
+      # lacks as a row that did not run, with the lanes the lane check flagged
+      # and its plan-level errors. A failure to record it leaves the evidence
+      # out, which keeps every release on the whole-run requirement.
       - name: Record each job's product
         if: ${{ !cancelled() && github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) }}
         id: product_evidence
@@ -5623,21 +5624,6 @@ jobs:
           ROW_PRODUCTS: ${{ needs.changes.outputs.row_products }}
           FAILED_LANES: ${{ steps.lanes.outputs.failed_lanes }}
           PLAN_ERRORS: ${{ steps.lanes.outputs.plan_errors }}
-          # The plan's row count per lane job: a lane wave it did not run is
-          # listed, skipped, under its job's unexpanded matrix name.
-          WAVE_COUNTS: >-
-            {"clippy": "${{ needs.changes.outputs.shard_first_count }}",
-            "clippy-rest": "${{ needs.changes.outputs.shard_rest_count }}",
-            "unit": "${{ needs.changes.outputs.unit_shard_count }}",
-            "main-unit": "${{ needs.changes.outputs.main_unit_first_count }}",
-            "main-unit-rest": "${{ needs.changes.outputs.main_unit_rest_count }}",
-            "main-unit-archive-build": "${{ needs.changes.outputs.main_archive_build_count }}",
-            "main-unit-archive-run": "${{ needs.changes.outputs.main_archive_run_count }}",
-            "integration": "${{ needs.changes.outputs.integration_count }}",
-            "closure-tests": "${{ needs.changes.outputs.closure_test_first_count }}",
-            "closure-tests-rest": "${{ needs.changes.outputs.closure_test_rest_count }}",
-            "feature-check": "${{ needs.changes.outputs.feature_check_first_count }}",
-            "feature-check-rest": "${{ needs.changes.outputs.feature_check_rest_count }}"}
           # As the budget step: a server error listing the jobs is retried.
           API_RETRY_DELAYS: 5 10 20
         run: |

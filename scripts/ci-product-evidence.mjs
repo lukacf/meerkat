@@ -21,6 +21,13 @@
 // that ran without a known product, a lane the gate flagged without a failed
 // job, or a failed job the product depends on.
 //
+// A row the plan names and the job listing lacks is in the record as a row
+// of its own that did not run (`not_run`), with its product: the plan's rows
+// are walked, not only the listing. So a wave whose rows GitHub never made
+// (its job skipped with a job it needs, or the attempt cancelled before the
+// rows existed) refuses the releases that depend on one of its rows and no
+// other, however GitHub lists the wave, and also when it lists nothing.
+//
 // A run of commit R is judged by R's first parent's copy of this file, as
 // reused CI evidence is (release.yml and meta-release.yml read it with `git
 // show`, and so does meta/scripts/release-candidate.py): R cannot certify its
@@ -40,8 +47,8 @@
 //
 // Usage:
 //   ci-product-evidence.mjs record --output FILE [--jobs FILE]
-//       env ROW_PRODUCTS, FAILED_LANES (JSON), PLAN_ERRORS, WAVE_COUNTS (the
-//       plan's row count per lane job); without --jobs it lists
+//       env ROW_PRODUCTS (the plan's rows of every lane, each with its
+//       product), FAILED_LANES (JSON), PLAN_ERRORS; without --jobs it lists
 //       GITHUB_RUN_ID's attempt GITHUB_RUN_ATTEMPT through `gh api`,
 //       retrying a server error after each of API_RETRY_DELAYS seconds.
 //   ci-product-evidence.mjs accepts --product core|meta|connect --changed-paths FILE ATTESTATION
@@ -55,9 +62,14 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { inflateRawSync } from "node:zlib";
 
-export const EVIDENCE_VERSION = 1;
+// Version 2: the record holds a row for every planned row the listing lacks
+// (version 1 held the listing's jobs alone and marked skipped waves the plan
+// had left out). A judge takes the records of its own version only.
+export const EVIDENCE_VERSION = 2;
 export const PRODUCTS = ["core", "meta", "connect"];
 export const GATE_JOB = "CI gate";
+// The conclusion of a row the plan names and no listed job stands for.
+export const NOT_RUN = "not_run";
 
 // What decides a run's product evidence: this file (the tables and the
 // rule), the planner and every module it imports (each row's product and
@@ -173,29 +185,28 @@ function singleJob(name) {
 }
 
 // A lane job's display name before GitHub fills in its matrix: the name it
-// lists a lane job under when the job was skipped without one.
+// lists a lane job under when the job's rows were never made. Such a job was
+// skipped by its `if:` (the plan gave it no row), skipped with a job it
+// needs, or cancelled before it started; it ran nothing and names no row.
 const UNEXPANDED_ROW = { name: "${{ matrix.name }}", features: "${{ matrix.features }}" };
+const WAVE_NAMES = new Set(Object.values(LANE_JOBS).map((lane) => lane.name(UNEXPANDED_ROW)));
 
-// How many lane waves the plan did not run are listed under `name`: GitHub
-// lists a matrix job its `if:` skipped once, under the unexpanded name, which
-// names no row, and the plan did not run a lane job whose count
-// (`waveCounts`, by ci.yml job key) is 0. Several jobs can render one name.
-function unplannedWaves(name, waveCounts) {
-  if (!String(name).includes("${{")) return 0;
-  return Object.values(LANE_JOBS)
-    .filter((lane) => lane.name(UNEXPANDED_ROW) === name)
-    .reduce((count, lane) => count + lane.jobs.filter((key) => waveCounts?.[key] === 0).length, 0);
+// Whether `name` is a planned lane's job listed without its rows. The rows
+// it stood for are in the record one by one (see recordEvidence), so the
+// entry itself is judged as no row at all, whatever its conclusion. Another
+// job's unexpanded name (a TLC audit part's, a published floor's) is not
+// one: the plan lists no rows for it, and it is judged as any other job.
+function namesNoRow(name) {
+  return WAVE_NAMES.has(name);
 }
 
-// The product_evidence of one run attempt: every job but the gate, with its
-// conclusion and its product (null when nothing names it); a skipped wave
-// the plan did not run is marked `unplanned`.
-// A wave the plan did run is listed the same way when a job it needs did not
-// succeed (the archived run wave after a failed archive build), and nothing
-// in the listing tells the two apart. So at most as many skipped jobs of a
-// name are marked as the plan left waves of that name out; any further one
-// stays unknown, which refuses the lane it belongs to.
-export function recordEvidence({ rowProducts, jobs, failedLanes, planErrors, waveCounts = {} }) {
+// The product_evidence of one run attempt: every listed job but the gate,
+// with its conclusion and its product (null when nothing names it), and
+// after them every planned row the listing lacks, as a row that did not run.
+// The plan's rows are counted by the job name they render: a name the plan
+// has twice and the listing once lacks one row. A name that rows of
+// different products render has no known product, listed or not.
+export function recordEvidence({ rowProducts, jobs, failedLanes, planErrors }) {
   const planned = new Map();
   for (const [lane, rows] of Object.entries(rowProducts ?? {})) {
     const spec = LANE_JOBS[lane];
@@ -207,31 +218,28 @@ export function recordEvidence({ rowProducts, jobs, failedLanes, planErrors, wav
       const earlier = planned.get(name);
       // Two rows rendering one job name cannot be told apart: unknown.
       const same = earlier && earlier.product === entry.product && earlier.downstream === entry.downstream;
-      planned.set(name, earlier && !same ? { product: null, downstream: false } : entry);
+      planned.set(name, { ...(earlier && !same ? { product: null, downstream: false } : entry), rows: (earlier?.rows ?? 0) + 1 });
     }
   }
-  const marked = new Map();
-  return {
-    version: EVIDENCE_VERSION,
-    plan_errors: planErrors,
-    failed_lanes: failedLanes,
-    jobs: jobs
-      .filter((job) => job.name !== GATE_JOB)
-      .map((job) => {
-        const known = planned.get(job.name) ?? singleJob(job.name);
-        const entry = {
-          name: job.name,
-          conclusion: job.conclusion ?? "pending",
-          product: known?.product ?? null,
-          downstream: known?.downstream ?? false,
-        };
-        if (known || entry.conclusion !== "skipped") return entry;
-        const before = marked.get(entry.name) ?? 0;
-        if (before >= unplannedWaves(entry.name, waveCounts)) return entry;
-        marked.set(entry.name, before + 1);
-        return { ...entry, unplanned: true };
-      }),
-  };
+  const listed = new Map();
+  const entries = jobs
+    .filter((job) => job.name !== GATE_JOB)
+    .map((job) => {
+      listed.set(job.name, (listed.get(job.name) ?? 0) + 1);
+      const known = planned.get(job.name) ?? singleJob(job.name);
+      return {
+        name: job.name,
+        conclusion: job.conclusion ?? "pending",
+        product: known?.product ?? null,
+        downstream: known?.downstream ?? false,
+      };
+    });
+  for (const [name, row] of planned) {
+    for (let lacking = row.rows - (listed.get(name) ?? 0); lacking > 0; lacking -= 1) {
+      entries.push({ name, conclusion: NOT_RUN, product: row.product, downstream: row.downstream });
+    }
+  }
+  return { version: EVIDENCE_VERSION, plan_errors: planErrors, failed_lanes: failedLanes, jobs: entries };
 }
 
 function laneJobs(lane, jobs) {
@@ -239,7 +247,7 @@ function laneJobs(lane, jobs) {
   if (!spec) return null;
   return jobs.filter(
     (job) =>
-      job.unplanned !== true &&
+      !namesNoRow(job.name) &&
       ((spec.exact ?? []).includes(job.name) || (spec.prefix ?? []).some((prefix) => job.name.startsWith(prefix))),
   );
 }
@@ -288,8 +296,13 @@ export function acceptance(attestation, product, { changedPaths } = {}) {
   if (jobs.length === 0) reasons.push("no jobs recorded");
   if (failedLanes === null || failedLanes.length === 0) reasons.push("no failed lane recorded");
   for (const job of jobs) {
+    if (namesNoRow(job.name)) continue;
     if (job.conclusion !== "skipped" && !PRODUCTS.includes(job.product)) {
-      reasons.push(`job ${job.name} ran (${job.conclusion}) with no known product`);
+      reasons.push(
+        job.conclusion === NOT_RUN
+          ? `planned row ${job.name} did not run and has no known product`
+          : `job ${job.name} ran (${job.conclusion}) with no known product`,
+      );
     } else if (PRODUCTS.includes(job.product) && requires(product, job) && !["success", "skipped"].includes(job.conclusion)) {
       reasons.push(`${product} depends on job ${job.name} (${job.conclusion})`);
     }
@@ -405,17 +418,6 @@ function runJobs() {
   });
 }
 
-// The plan's row count per lane job (ci.yml job key), from WAVE_COUNTS: an
-// object of decimal strings, the planner's outputs. A value that is not a
-// count reads as unknown, which marks no wave unplanned.
-function waveCountsFrom(text) {
-  const counts = {};
-  for (const [key, value] of Object.entries(JSON.parse(text || "{}"))) {
-    counts[key] = /^\d+$/.test(String(value)) ? Number(value) : Number.NaN;
-  }
-  return counts;
-}
-
 function main(args) {
   const [command] = args;
   if (command === "record") {
@@ -429,11 +431,13 @@ function main(args) {
       jobs,
       failedLanes: JSON.parse(process.env.FAILED_LANES || "null"),
       planErrors: Number.isInteger(planErrors) ? planErrors : null,
-      waveCounts: waveCountsFrom(process.env.WAVE_COUNTS),
     });
     writeFileSync(output, `${JSON.stringify(evidence, null, 2)}\n`);
-    const unknown = evidence.jobs.filter((job) => job.product === null && job.conclusion !== "skipped");
-    console.log(`recorded ${evidence.jobs.length} jobs; ${unknown.length} that ran have no known product`);
+    const unknown = evidence.jobs.filter((job) => job.product === null && job.conclusion !== "skipped" && !namesNoRow(job.name));
+    const lacking = evidence.jobs.filter((job) => job.conclusion === NOT_RUN);
+    console.log(
+      `recorded ${evidence.jobs.length - lacking.length} jobs and ${lacking.length} planned rows the listing lacks; ${unknown.length} that ran or were planned have no known product`,
+    );
     return 0;
   }
   if (command === "accepts") {

@@ -1381,7 +1381,7 @@ class CandidateProtocolTests(unittest.TestCase):
                   "repository": REPO, "commit_sha": SHA, "tree_sha": SOURCE_TREE, "workflow": "CI",
                   "workflow_run_id": str(CI), "workflow_run_attempt": "1", "event": "push",
                   "ref": "refs/heads/main", "plan": {"mode": "workspace"},
-                  "product_evidence": {"version": 1, "plan_errors": 0, "failed_lanes": ["Main unit tests"],
+                  "product_evidence": {"version": 2, "plan_errors": 0, "failed_lanes": ["Main unit tests"],
                                        "jobs": jobs},
                   **overrides}
         folder = self.fresh("ci-attestation")
@@ -1457,10 +1457,13 @@ class CandidateProtocolTests(unittest.TestCase):
         # A job Meta depends on that had not concluded when the gate listed
         # the jobs, and a wave that never ran because the row it needs did
         # not succeed: GitHub lists it once, skipped, under its unexpanded
-        # matrix name, which names no row and no product.
+        # matrix name, which names no row, and the record holds each row the
+        # plan gave the wave as one that did not run.
         pending = {"name": "Clippy (core)", "conclusion": "pending", "product": "core", "downstream": False}
-        wave = {"name": "Main unit tests (${{ matrix.name }})", "conclusion": "skipped", "product": None,
-                "downstream": False}
+        wave = ({"name": "Main unit tests (${{ matrix.name }})", "conclusion": "skipped", "product": None,
+                 "downstream": False},
+                {"name": "Main unit tests (core 1/2)", "conclusion": "not_run", "product": "core",
+                 "downstream": False})
         unbound = "CI attestation does not bind this run attempt, the source commit and its tree on main"
         for case, failed, setup, reason, attestation in (
                 ("a Meta row failed", {"Main unit tests (meta)": "meta"}, None,
@@ -1486,7 +1489,7 @@ class CandidateProtocolTests(unittest.TestCase):
                 ("a Core row had not concluded", connect, None, "meta depends on job Clippy (core) (pending)",
                  {"extra": (pending,)}),
                 ("a wave was skipped behind the row that did not succeed", connect, None,
-                 "meta depends on job Main unit tests (${{ matrix.name }}) (skipped)", {"extra": (wave,)})):
+                 "meta depends on job Main unit tests (core 1/2) (not_run)", {"extra": wave})):
             verdicts = []
             for run_conclusion in ("failure", "cancelled"):
                 with self.subTest(case=case, run=run_conclusion):

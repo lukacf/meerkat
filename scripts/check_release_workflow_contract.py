@@ -1458,7 +1458,7 @@ def _scoped_attestation(
         "plan": {"mode": mode},
     }
     if evidence:
-        record["product_evidence"] = {"version": 1, "plan_errors": 0, "failed_lanes": list(lanes), "jobs": jobs}
+        record["product_evidence"] = {"version": 2, "plan_errors": 0, "failed_lanes": list(lanes), "jobs": jobs}
     return record
 
 
@@ -1671,8 +1671,9 @@ def _lookup_scenarios() -> list[_LookupScenario]:
         # needs it: a job Core depends on that had not concluded when the gate
         # listed the jobs, a wave that never ran because the row it needs did
         # not succeed (GitHub lists such a wave once, skipped, under its
-        # unexpanded matrix name, which names no row and no product, and the
-        # gate flags its lane), and an attestation that is another attempt's.
+        # unexpanded matrix name, which names no row; the record holds each
+        # row the plan gave the wave as one that did not run, and the gate
+        # flags its lane), and an attestation that is another attempt's.
         _LookupScenario(
             "a failed push run on main whose attestation shows a Core row that had not concluded",
             ((_ci_run(47, "main", **failed),),),
@@ -1691,7 +1692,7 @@ def _lookup_scenarios() -> list[_LookupScenario]:
             ),
         ),
         _LookupScenario(
-            "a failed push run on main in which a wave was skipped behind the Connect row that failed",
+            "a failed push run on main in which a wave holding a Core row was skipped behind the Connect row that failed",
             ((_ci_run(48, "main", **failed),),),
             None,
             attestations=(
@@ -1707,10 +1708,47 @@ def _lookup_scenarios() -> list[_LookupScenario]:
                                 "product": None,
                                 "downstream": False,
                             },
+                            {
+                                "name": "Main unit tests (core 1/2)",
+                                "conclusion": "not_run",
+                                "product": "core",
+                                "downstream": False,
+                            },
                         ),
                     ),
                 ),
             ),
+        ),
+        _LookupScenario(
+            "a failed push run on main in which a wave holding Connect's rows alone was skipped behind the Connect "
+            "row that failed",
+            ((_ci_run(50, "main", **failed),),),
+            ("50", "1"),
+            warns=True,
+            attestations=(
+                (
+                    50,
+                    1,
+                    _scoped_attestation(
+                        connect_red,
+                        extra=(
+                            {
+                                "name": "Main unit tests (${{ matrix.name }})",
+                                "conclusion": "skipped",
+                                "product": None,
+                                "downstream": False,
+                            },
+                            {
+                                "name": "Main unit tests (connect[host])",
+                                "conclusion": "not_run",
+                                "product": "connect",
+                                "downstream": False,
+                            },
+                        ),
+                    ),
+                ),
+            ),
+            warning_says=names_the_rows,
         ),
         _LookupScenario(
             "a failed push run on main whose only attestation is another attempt's",

@@ -511,9 +511,7 @@ assert.match(
 // wave as cancelled. The record does not need to know. The entry names no
 // row and is judged as none, and what the wave held is in the plan.
 // Each attempt below is a plan's rows of the main unit lanes, a listing and
-// the lanes the gate's own lane check flags for it. `waveCounts` is the
-// plan's number of rows per lane job, which the record of version 1 read to
-// tell a wave without rows from one whose rows were missing.
+// the lanes the gate's own lane check flags for it.
 {
   const wave = "Main unit tests (${{ matrix.name }})";
   const builds = "Main unit build (${{ matrix.name }})";
@@ -547,7 +545,6 @@ assert.match(
       skipped(wave),
     ],
     failedLanes: ["Main unit tests"],
-    waveCounts: { "main-unit": 4, "main-unit-rest": 0, "main-unit-archive-build": 2, "main-unit-archive-run": 4 },
   });
   // Never created: no archived lanes (their two jobs listed skipped), the
   // first wave ran with Connect's row ending `conclusion`, and the rest wave,
@@ -557,7 +554,6 @@ assert.match(
     rowProducts: { main_unit: [...first, ...rows] },
     jobs: [...firstWave, connectRow(conclusion), skipped(builds), skipped(wave), ...(created === null ? [] : [{ name: wave, conclusion: created }])],
     failedLanes: bothLanes,
-    waveCounts: { "main-unit": 4, "main-unit-rest": rows.length, "main-unit-archive-build": 0, "main-unit-archive-run": 0 },
   });
   const attempts = {
     // A planned wave skipped with its build, or never created, beside a
@@ -579,13 +575,11 @@ assert.match(
         skipped(wave),
       ],
       failedLanes: bothLanes,
-      waveCounts: { "main-unit": 4, "main-unit-rest": 2, "main-unit-archive-build": 1, "main-unit-archive-run": 2 },
     },
     "skipped with Core's own archive build at its cap": {
       rowProducts: { main_unit: first, main_archive_build: mob.build, main_archive_run: mob.run },
       jobs: [...firstWave, connectRow("success"), { name: "Main unit build (mob)", conclusion: "cancelled" }, skipped(wave), skipped(wave)],
       failedLanes: ["Main unit tests"],
-      waveCounts: { "main-unit": 4, "main-unit-rest": 0, "main-unit-archive-build": 1, "main-unit-archive-run": 2 },
     },
     "skipped with a Meta archive build at its cap, every wave holding rows": {
       rowProducts: { main_unit: [...first, ...rest], main_archive_build: archived("meta").build, main_archive_run: archived("meta").run },
@@ -597,14 +591,12 @@ assert.match(
         skipped(wave),
       ],
       failedLanes: ["Main unit tests"],
-      waveCounts: { "main-unit": 4, "main-unit-rest": 2, "main-unit-archive-build": 2, "main-unit-archive-run": 4 },
     },
     // Nothing planned is missing.
     "a Connect row cancelled, the other waves all without rows": {
       rowProducts: { main_unit: first },
       jobs: [...firstWave, connectRow("cancelled"), skipped(builds), skipped(wave), skipped(wave)],
       failedLanes: bothLanes,
-      waveCounts: { "main-unit": 4, "main-unit-rest": 0, "main-unit-archive-build": 0, "main-unit-archive-run": 0 },
     },
     "a Connect row cancelled, every wave listed by its rows": {
       rowProducts: { main_unit: [...first, ...rest], main_archive_build: mob.build, main_archive_run: mob.run },
@@ -614,7 +606,6 @@ assert.match(
         ...green("Main unit tests (core+3)", "Main unit tests (core+4)", "Main unit build (mob)", "Main unit tests (mob 1/2)", "Main unit tests (mob 2/2)"),
       ],
       failedLanes: bothLanes,
-      waveCounts: { "main-unit": 4, "main-unit-rest": 2, "main-unit-archive-build": 1, "main-unit-archive-run": 2 },
     },
     // A wave whose rows are another product's alone refuses no release of
     // Core or Meta, however GitHub lists the wave, and when it lists nothing.
@@ -630,7 +621,6 @@ assert.match(
       rowProducts: { main_unit: first, main_archive_build: archive("meta").build, main_archive_run: archive("meta").run },
       jobs: [...firstWave, connectRow("success"), { name: "Main unit build (meta-archive)", conclusion: "cancelled" }, skipped(wave), skipped(wave)],
       failedLanes: ["Main unit tests"],
-      waveCounts: { "main-unit": 4, "main-unit-rest": 0, "main-unit-archive-build": 1, "main-unit-archive-run": 2 },
     },
     // A planned row that is not in the listing refuses the releases that
     // depend on it. The listing alone says nothing of it.
@@ -639,19 +629,16 @@ assert.match(
       rowProducts: { main_unit: [...first, ...rest] },
       jobs: [...firstWave, connectRow("cancelled"), ...green("Main unit tests (core+3)"), skipped(builds), skipped(wave)],
       failedLanes: bothLanes,
-      waveCounts: { "main-unit": 4, "main-unit-rest": 2, "main-unit-archive-build": 0, "main-unit-archive-run": 0 },
     },
     "a Meta row missing from a wave that is listed": {
       rowProducts: { main_unit: [...first, row("core+3", "core"), row("meta part 2 of 3", "meta")] },
       jobs: [...firstWave, connectRow("cancelled"), ...green("Main unit tests (core+3)"), skipped(builds), skipped(wave)],
       failedLanes: bothLanes,
-      waveCounts: { "main-unit": 4, "main-unit-rest": 2, "main-unit-archive-build": 0, "main-unit-archive-run": 0 },
     },
     "a name the plan has twice and the listing once": {
       rowProducts: { main_unit: [row("x", "core"), row("connect[console]", "connect")], main_archive_run: [row("x", "core")] },
       jobs: [...green("Change classification", "Main unit tests (x)"), connectRow("cancelled"), skipped(builds)],
       failedLanes: bothLanes,
-      waveCounts: { "main-unit": 2, "main-unit-rest": 0, "main-unit-archive-build": 0, "main-unit-archive-run": 1 },
     },
     "a downstream row the listing lacks": {
       rowProducts: {
@@ -660,7 +647,6 @@ assert.match(
       },
       jobs: [...green("Change classification", "Clippy (core)"), connectRow("failure")],
       failedLanes: ["Main unit tests"],
-      waveCounts: {},
     },
     // A job outside the planned lanes that is listed without its rows is no
     // such wave: the plan lists no rows for it, so nothing stands for what
@@ -669,7 +655,6 @@ assert.match(
       rowProducts: { main_unit: [row("connect[console]", "connect")] },
       jobs: [...green("Change classification"), connectRow("failure"), { name: "Bounded TLC audits (${{ matrix.part }})", conclusion: "cancelled" }],
       failedLanes: ["Main unit tests"],
-      waveCounts: {},
     },
   };
   const verdictsOf = (record) =>

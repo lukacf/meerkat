@@ -406,7 +406,7 @@ report_events() {
 # rewrite for the linter above, read that form only. The lines of a block
 # scalar are text.
 report_uses() {
-  local file="$1" line text body rest value path number=0 indent=0 column=0 scalar=-1
+  local file="$1" line text body rest value path number=0 indent=0 column=0 dash=-1 scalar=-1
   local scalar_pattern="^([^[:space:]].*:[[:space:]]+)?[|>][-+0-9]*\$"
   local plain_pattern="^uses:[[:space:]]+(.+)\$"
   local key_pattern="^[\"']?uses[\"']?[[:space:]]*:"
@@ -428,15 +428,27 @@ report_uses() {
     uncommented "${text}"
     body="${bare%"${bare##*[![:space:]]}"}"
     column="${indent}"
+    dash=-1
     # The key of a mapping that is an item of a sequence sits after the dash.
     while [[ "${body}" == "-" || "${body}" == -[[:space:]]* ]]; do
+      dash="${column}"
       rest="${body#-}"
       rest="${rest#"${rest%%[![:space:]]*}"}"
       column=$((column + ${#body} - ${#rest}))
       body="${rest}"
     done
     if [[ "${body}" =~ ${scalar_pattern} ]]; then
-      scalar="${column}"
+      # The text of a block scalar is indented beyond the key it is the
+      # value of. One that is itself an item of a sequence has its text
+      # beyond the dash, and one that stands alone on its line has it at
+      # that line's own indentation or beyond.
+      if [[ -n "${BASH_REMATCH[1]-}" ]]; then
+        scalar="${column}"
+      elif ((dash >= 0)); then
+        scalar="${dash}"
+      else
+        scalar=$((column - 1))
+      fi
     fi
     if [[ "${body}" =~ ${plain_pattern} ]]; then
       value="${BASH_REMATCH[1]}"

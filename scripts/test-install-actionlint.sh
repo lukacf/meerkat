@@ -931,6 +931,10 @@ jobs:
           ./.github/actions/used-more
   listed:
     runs-on: ubuntu-24.04
+    env:
+      SCRIPT:
+        |
+        - uses: ./not-a-step-under-an-indicator-on-its-own-line
     strategy:
       matrix:
         script:

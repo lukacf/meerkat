@@ -915,6 +915,30 @@ assert.ok(!gateBlock.includes("WAVE_COUNTS"), "the record reads no count of a wa
     const unlisted = record(run, ["--output", output]);
     assert.notEqual(unlisted.result.status, 0, "a listing that fails fails the command");
     assert.equal(unlisted.evidence, null, "and writes no record");
+
+    // A server error is retried once for each delay API_RETRY_DELAYS names,
+    // and not at all without the variable: the gate names three. The stand-in
+    // answers its first two calls with a server error and its third with the
+    // listing, and counts its calls.
+    const tally = join(scratch, "gh-calls");
+    writeFileSync(
+      gh,
+      `#!/bin/sh\ncount=$(cat "${tally}" 2>/dev/null || echo 0)\ncount=$((count + 1))\necho "$count" > "${tally}"\n` +
+        `if [ "$count" -le 2 ]; then\n  echo 'gh: HTTP 502: Bad Gateway' >&2\n  exit 1\nfi\ncat "${scratch}/gh-answer"\n`,
+    );
+    const called = () => Number(readFileSync(tally, "utf8"));
+    const unretried = record(run, ["--output", output]);
+    assert.notEqual(unretried.result.status, 0, "without API_RETRY_DELAYS a server error fails the command");
+    assert.deepEqual([unretried.evidence, called()], [null, 1], "at its first call, with no record");
+    rmSync(tally);
+    const short = record({ ...run, API_RETRY_DELAYS: "0" }, ["--output", output]);
+    assert.notEqual(short.result.status, 0, "one delay is one retry: the second server error fails the command");
+    assert.deepEqual([short.evidence, called()], [null, 2]);
+    rmSync(tally);
+    const retried = record({ ...run, API_RETRY_DELAYS: "0 0" }, ["--output", output]);
+    assert.equal(retried.result.status, 0, `the record command did not retry a server error twice: ${retried.result.stderr}`);
+    assert.equal(called(), 3, "two delays are two retries");
+    assert.deepEqual(retried.evidence, full.evidence, "and the listing of the third call is recorded");
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }

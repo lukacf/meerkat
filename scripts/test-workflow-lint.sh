@@ -27,8 +27,12 @@ CASES=(
   'reusable-workflow-unknown-input.yml|input "mod" is not defined in "./scripts/tests/fixtures/workflow-lint/support/reusable-workflow.yml" reusable workflow'
   'unlisted-configuration-variable.yml|undefined configuration variable "meerkat_no_such_variable"'
   'pull-request-target-event.yml|event "pull_request_target" starts no workflow here'
-  'local-action-missing.yml|is no local action or workflow of this tree'
+  'local-action-missing.yml|is no local action of this tree'
+  'local-action-missing-flow-style.yml|is no local action of this tree'
+  'local-action-missing-escaped-key.yml|is no local action of this tree'
   'tooling-checkout-unknown-input.yml|input "componet" is not defined in action "Fixture action"'
+  'tooling-checkout-flow-style.yml|through the tooling checkout in a form the lint does not rewrite'
+  'reusable-workflow-missing.yml|could not read reusable workflow file'
 )
 
 cd "${REPO_ROOT}"
@@ -108,9 +112,14 @@ while IFS= read -r path; do
 done < <(find "${FIXTURES}" -maxdepth 1 -type f \( -name '*.yml' -o -name '*.yaml' \) | LC_ALL=C sort)
 
 # The fixtures above are linted as named files. What the jobs run is the lint
-# over the tree, so that command is tried too: a copy of this tree's workflow
-# files with one defect fixture among them must fail and name that file.
-# (Whether the copy passes without it is the lint's own verdict on the tree,
+# over the tree, so that command is tried too, on a copy of this tree's
+# workflow files and local actions:
+# - with one defect fixture among the workflows it must fail and name that
+#   file;
+# - with a local action no workflow uses it must fail and name the action,
+#   although a workflow names that action in a line of a script: what counts
+#   as a use is what the linter read.
+# (Whether the copy passes without them is the lint's own verdict on the tree,
 # which `make workflow-lint` prints next.)
 TREE_COPY="$(mktemp -d "${TMPDIR:-/tmp}/workflow-lint-tree.XXXXXX")"
 trap 'rm -rf "${TREE_COPY}"' EXIT
@@ -118,14 +127,43 @@ mkdir -p "${TREE_COPY}/scripts"
 cp -R .github "${TREE_COPY}/.github"
 cp scripts/workflow-lint.sh scripts/install-actionlint.sh "${TREE_COPY}/scripts/"
 git -C "${TREE_COPY}" init --quiet
+lint_copy() {
+  status=0
+  output="$(cd / && bash "${TREE_COPY}/scripts/workflow-lint.sh" 2>&1)" || status=$?
+}
+
 cp "${FIXTURES}/runner-context-in-job-env.yml" "${TREE_COPY}/.github/workflows/planted-defect.yml"
-status=0
-output="$(cd / && bash "${TREE_COPY}/scripts/workflow-lint.sh" 2>&1)" || status=$?
+lint_copy
 planted="$(printf '%s\n' "${output}" | grep -E '^\.github/workflows/planted-defect\.yml:[0-9]+:[0-9]+: ' || true)"
 if [[ "${status}" -eq 1 && "${planted}" == *'context "runner" is not allowed here'* ]]; then
   pass "the lint over a tree fails on a defect among its workflows and names the file"
 else
   fail "the lint over a tree with a defect among its workflows must fail with exit 1 and name the file (exit ${status})" "${output}"
+fi
+rm "${TREE_COPY}/.github/workflows/planted-defect.yml"
+
+mkdir -p "${TREE_COPY}/.github/actions/planted-unused"
+cp "${FIXTURES}/support/one-input-action/action.yml" "${TREE_COPY}/.github/actions/planted-unused/action.yml"
+cat > "${TREE_COPY}/.github/workflows/planted-script.yml" <<'EOF'
+name: Planted script
+on:
+  workflow_dispatch: {}
+jobs:
+  print:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Print a step
+        run: |
+          cat <<'YAML'
+          - uses: ./.github/actions/planted-unused
+          YAML
+EOF
+lint_copy
+unused="$(printf '%s\n' "${output}" | grep -E '^\.github/actions/planted-unused/action\.yml:1:1: .*\[unused-local-action\]$' || true)"
+if [[ "${status}" -eq 1 && -n "${unused}" ]]; then
+  pass "the lint over a tree fails on a local action that only a line of a script names, and names the action"
+else
+  fail "the lint over a tree with a local action that only a line of a script names must fail with exit 1 and name the action (exit ${status})" "${output}"
 fi
 
 if ((failures > 0)); then

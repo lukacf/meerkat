@@ -58260,8 +58260,9 @@ fn runtime_parity_base_state_projection(
 /// authority's State itself: those of
 /// [`runtime_parity_base_state_projection`], and with them the drain and the
 /// ingress it serves, the tool visibility state (filters, deferred names,
-/// revisions, witnesses and the two authority catalogs), and four single
-/// facts a command's arm writes.
+/// revisions, witnesses and the two authority catalogs), the part of the
+/// input ledger an abandoned input's arm writes, and four single facts a
+/// command's arm writes.
 fn runtime_parity_state_projection(
     state: &mm_dsl::MeerkatMachineState,
 ) -> (String, BTreeMap<String, String>) {
@@ -58336,6 +58337,31 @@ fn runtime_parity_state_projection(
         "filter_visibility_authority_catalog",
         runtime_parity_witnesses_json(&state.filter_visibility_authority_catalog),
     );
+
+    // The part of the input ledger an abandoned input's arm writes: each
+    // input's phase, its terminal kind, its recovery lane, and why, from
+    // which phase and after how many attempts it was abandoned.
+    put(
+        "input_phases",
+        runtime_parity_variant_names(&state.input_phases),
+    );
+    put(
+        "input_terminal_kind",
+        runtime_parity_variant_names(&state.input_terminal_kind),
+    );
+    put(
+        "input_recovery_lanes",
+        runtime_parity_variant_names(&state.input_recovery_lanes),
+    );
+    put(
+        "input_abandon_reason",
+        runtime_parity_variant_names(&state.input_abandon_reason),
+    );
+    put(
+        "input_abandoned_from_phase",
+        runtime_parity_variant_names(&state.input_abandoned_from_phase),
+    );
+    plain!(input_abandon_attempt_count);
 
     // Single facts a command's arm writes.
     plain!(
@@ -59582,6 +59608,7 @@ enum RuntimeParityStagedInput {
     RuntimeLoopStoppedForUnregister,
     CommsDrainExitedForUnregister,
     CompletionWaitersResolvedForUnregister,
+    AbandonInput,
 }
 
 impl RuntimeParityStagedInput {
@@ -59589,6 +59616,7 @@ impl RuntimeParityStagedInput {
     fn input_variant(self, probe: RuntimeParityProbeInput) -> SchemaMeerkatMachineInputVariant {
         match self {
             Self::Own => runtime_parity_probe_input_variant(probe),
+            Self::AbandonInput => SchemaMeerkatMachineInputVariant::AbandonInput,
             Self::RegisterSession => SchemaMeerkatMachineInputVariant::RegisterSession,
             Self::StopRuntimeExecutor => SchemaMeerkatMachineInputVariant::StopRuntimeExecutor,
             Self::RuntimeExecutorExited => SchemaMeerkatMachineInputVariant::RuntimeExecutorExited,
@@ -59656,11 +59684,14 @@ fn runtime_parity_staged_inputs(
             Staged::RuntimeExecutorExited,
         ],
         (Probe::StopRuntimeExecutor, Phase::Stopped) => Vec::new(),
+        // A destroy of a running session first abandons the input its run
+        // holds.
+        (Probe::Destroy, Phase::Running) => vec![Staged::AbandonInput, Staged::Own],
         // An unregister opens the drain window, closes its three
         // obligations (the runtime loop's exit among them) and only then
         // unregisters. With an executor attached it stops the executor
         // first. From Running the run's commit comes in between: that cell
-        // keeps the one input and its uncompared changes are listed.
+        // is a recorded gap (`RUNTIME_PARITY_CELL_GAPS`).
         (Probe::UnregisterSession, Phase::Idle | Phase::Retired | Phase::Stopped) => vec![
             Staged::BeginUnregisterSession,
             Staged::RuntimeLoopStoppedForUnregister,
@@ -59695,9 +59726,10 @@ fn runtime_parity_staged_inputs_are_stated(
 
 /// The typed input of one staged step, built the way the shell builds it
 /// from the State the step meets. `state` is the fork's State before the
-/// step. `left` is the State the real call left, read for the two values
-/// the shell mints itself: the comms runtime id of the ingress and the mode
-/// of its drain. `None`: the audit has no typed form of the step.
+/// step. `left` is the State the real call left, read for the values the
+/// shell chooses or mints itself: the comms runtime id of the ingress, the
+/// mode of its drain, and which input a destroy abandons, why and after how
+/// many attempts. `None`: the audit has no typed form of the step.
 fn runtime_parity_typed_staged_input(
     step: RuntimeParityStagedInput,
     probe: RuntimeParityProbeInput,
@@ -59762,7 +59794,22 @@ fn runtime_parity_typed_staged_input(
         Staged::CompletionWaitersResolvedForUnregister => {
             Input::CompletionWaitersResolvedForUnregister { session_id }
         }
+        Staged::AbandonInput => {
+            // The input the State the call left holds as abandoned and the
+            // fork does not hold as abandoned yet, with the reason and the
+            // attempt count recorded for it.
+            let (input_id, reason) = left
+                .input_abandon_reason
+                .iter()
+                .find(|(input_id, _)| !state.input_abandon_reason.contains_key(*input_id))?;
+            Input::AbandonInput {
+                input_id: input_id.clone(),
+                reason: *reason,
+                attempt_count: left.input_abandon_attempt_count.get(input_id).copied()?,
+            }
+        }
         Staged::Own => match probe {
+            Probe::Destroy => Input::Destroy { session_id },
             Probe::PrepareBindings => Input::PrepareBindings {
                 // A standalone placement: the session's logical runtime at
                 // fence 0 and generation 0, under the registration's epoch.
@@ -60186,6 +60233,40 @@ fn runtime_parity_staged_oracle_input(
         }
         Staged::CompletionWaitersResolvedForUnregister => {
             BTreeMap::from([("session_id", observed("session_id"))])
+        }
+        Staged::AbandonInput => {
+            // Which input the shell abandons, why and after how many
+            // attempts are the shell's own: they are read off the State the
+            // call left. The input is the one that State holds as abandoned
+            // and the oracle's state does not hold as abandoned yet.
+            let left = |field: &str| {
+                runtime
+                    .machine
+                    .as_ref()
+                    .and_then(|machine| machine.after.formal_fields.get(field))
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                    .unwrap_or(serde_json::Value::Null)
+            };
+            let held = runtime_modeled_before_json(view, "input_abandon_reason");
+            let reasons = left("input_abandon_reason");
+            let Some((input_id, reason)) = reasons.as_object().and_then(|reasons| {
+                reasons
+                    .iter()
+                    .find(|(input_id, _)| held.get(input_id.as_str()).is_none())
+            }) else {
+                return Err(
+                    "the State the call left holds no input abandoned by the call".to_string(),
+                );
+            };
+            let attempt_count = left("input_abandon_attempt_count")
+                .get(input_id.as_str())
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            BTreeMap::from([
+                ("input_id", Json(json!(input_id))),
+                ("reason", Json(reason.clone())),
+                ("attempt_count", Json(attempt_count)),
+            ])
         }
     };
     runtime_modeled_kernel_input_from_pins(schema, step.input_variant(probe).as_str(), pins)
@@ -60767,9 +60848,9 @@ const RUNTIME_PARITY_SHELL_ANSWERS: &[RuntimeParityShellAnswer] = &[
 enum RuntimeParityMarkKind {
     /// A defect of the machine whose repair has not landed yet.
     KnownDefect,
-    /// The oracle cannot evaluate the input at all, so the row is one-sided:
-    /// the runtime side is shown and nothing is compared. The runtime must
-    /// take the call and move the State, or the mark fails.
+    /// The oracle cannot evaluate an input the call stages, so the row is
+    /// one-sided: the runtime side is shown and nothing is compared. The
+    /// runtime must take the call and move the State, or the mark fails.
     OracleGap,
 }
 
@@ -60799,6 +60880,15 @@ const RUNTIME_PARITY_RECONFIGURE_ORACLE_REASON: &str = "the machine binds the ca
      input's guards call helpers that read fields of those values; the oracle's payload check \
      accepts a string only, so the oracle cannot evaluate the arm through a transition. The \
      generated authority has no such split: the runtime row takes the call";
+const RUNTIME_PARITY_ABANDON_ORACLE_DETAIL: &str = "evaluation:AbandonInputRunning:expected map, \
+     found NamedVariant { enum_name: EnumTypeId(\"InputPhase\"), variant: \
+     EnumVariantId(\"Staged\") }";
+const RUNTIME_PARITY_ABANDON_ORACLE_REASON: &str = "a destroy of a running session first stages \
+     AbandonInput for the input its run holds, and the oracle cannot evaluate that arm: its \
+     update reads `self.input_phases.get(input_id).get(\"value\")`, a value projection of a map \
+     entry. The generated authority reads the entry's value, and a fork of it fires the arm; the \
+     oracle's map read returns the plain value and refuses the projection over it. The stated \
+     list is proven on the fork, and nothing of the row is compared with the oracle";
 
 const RUNTIME_PARITY_MARKED_ROWS: &[RuntimeParityMarkedRow] = &[
     RuntimeParityMarkedRow {
@@ -60843,7 +60933,35 @@ const RUNTIME_PARITY_MARKED_ROWS: &[RuntimeParityMarkedRow] = &[
         kernel_detail: RUNTIME_PARITY_RECONFIGURE_ORACLE_DETAIL,
         reason: RUNTIME_PARITY_RECONFIGURE_ORACLE_REASON,
     },
+    RuntimeParityMarkedRow {
+        phase: RuntimeParityPhase::Running,
+        input: SchemaMeerkatMachineInputVariant::Destroy,
+        kind: RuntimeParityMarkKind::OracleGap,
+        kernel_detail: RUNTIME_PARITY_ABANDON_ORACLE_DETAIL,
+        reason: RUNTIME_PARITY_ABANDON_ORACLE_REASON,
+    },
 ];
+
+/// The fields the admission of an accepted input writes.
+const RUNTIME_PARITY_ADMISSION_FIELDS: &[&str] = &[
+    "admission_authorized_lanes",
+    "admission_authorized_plans",
+    "input_admission_seq",
+    "input_attempt_counts",
+    "input_is_prompt",
+    "input_lane",
+    "input_phases",
+    "input_recovery_lanes",
+    "input_runtime_boundary",
+    "input_runtime_execution_kind",
+    "next_admission_seq",
+    "registration_live_input_seen",
+];
+const RUNTIME_PARITY_ADMISSION_REASON: &str = "the arm of the command's own input changes \
+     nothing; the shell stages four admission inputs with it (ResolveAdmissionIdempotency, \
+     ResolveAdmissionPlan, ResetStarterContinuationChain, QueueAccepted), which write these fields \
+     from the admission plan it derives for the accepted input; the audit has no typed form of \
+     that plan and does not replay them";
 
 /// State fields a probed call changes that the audit does not compare, by
 /// input, with the reason. Every field a call changes must be a compared
@@ -60851,7 +60969,27 @@ const RUNTIME_PARITY_MARKED_ROWS: &[RuntimeParityMarkedRow] = &[
 /// A field listed for an input is not compared on that input's rows, even
 /// where other rows compare it. A listed field that no cell of the input
 /// changes is stale.
-const RUNTIME_PARITY_UNCOMPARED_CHANGES: &[(SchemaMeerkatMachineInputVariant, &[&str], &str)] = &[];
+const RUNTIME_PARITY_UNCOMPARED_CHANGES: &[(SchemaMeerkatMachineInputVariant, &[&str], &str)] = &[
+    (
+        SchemaMeerkatMachineInputVariant::AcceptWithCompletion,
+        RUNTIME_PARITY_ADMISSION_FIELDS,
+        RUNTIME_PARITY_ADMISSION_REASON,
+    ),
+    (
+        SchemaMeerkatMachineInputVariant::AcceptWithoutWake,
+        RUNTIME_PARITY_ADMISSION_FIELDS,
+        RUNTIME_PARITY_ADMISSION_REASON,
+    ),
+    (
+        SchemaMeerkatMachineInputVariant::Ingest,
+        RUNTIME_PARITY_ADMISSION_FIELDS,
+        "the Ingest arm changes nothing and the call goes on to accept the work: it stages \
+         AcceptWithCompletion, whose arm changes nothing either, and the four admission inputs \
+         (ResolveAdmissionIdempotency, ResolveAdmissionPlan, ResetStarterContinuationChain, \
+         QueueAccepted), which write these fields from the admission plan the shell derives for \
+         the accepted input; the audit has no typed form of that plan and does not replay them",
+    ),
+];
 
 /// The fields [`RUNTIME_PARITY_UNCOMPARED_CHANGES`] lists for `input`.
 fn runtime_parity_uncompared_changes(
@@ -60924,6 +61062,14 @@ const RUNTIME_PARITY_CELL_GAPS: &[(RuntimeParityPhase, SchemaMeerkatMachineInput
         SchemaMeerkatMachineInputVariant::InterruptCurrentRun,
         "the public helper returns before the machine is asked when no run is current, so no caller \
      reaches the Attached arm through it",
+    ),
+    (
+        RuntimeParityPhase::Running,
+        SchemaMeerkatMachineInputVariant::UnregisterSession,
+        "an unregister of a running session ends the run first: the run's commit and the \
+         executor's exit are staged before the final input, which is applied from Stopped, the \
+         arm the Stopped row fires; the audit does not replay a run's commit, and the call does \
+         not reach the Running arm",
     ),
 ];
 
@@ -61957,23 +62103,26 @@ fn runtime_parity_probe_inventory_closes_required_executable_probes() {
 ///
 /// A row that does not agree fails, unless `RUNTIME_PARITY_MARKED_ROWS`
 /// marks it with the oracle's exact refusal and a reason: a known defect of
-/// the machine, or an input the oracle cannot evaluate. Every list entry
-/// that no longer describes its row fails the test. Every probed input must
-/// have a row on which the oracle fires its arm and the machine side
-/// agrees, or stand in `RUNTIME_PARITY_KERNEL_LIVENESS_GAPS` with the
-/// reason none does; no probed input may drop out of the rows; and a call
-/// that outlives its deadline is a failed row.
+/// the machine, or an input of the call that the oracle cannot evaluate.
+/// Every list entry that no longer describes its row fails the test. Every
+/// probed input must have a row on which the oracle fires an arm of it and
+/// the machine side agrees, or stand in `RUNTIME_PARITY_KERNEL_LIVENESS_GAPS`
+/// with the reason none does; no probed input may drop out of the rows; and
+/// a call that outlives its deadline is a failed row.
 ///
 /// What it does not cover. The runtime-internal inputs have no command, so
 /// no row here drives them, except the ones a stated list holds and
-/// `InterruptCurrentRun`, which has a probe through its public helper. For
-/// an arm that changes nothing, an agreeing row shows that the State is
-/// what the arm leaves; the State cannot show that the shell staged the
-/// input. The oracle starts from the machine's declared initial value for
-/// every state field that is not compared, so a guard that reads such a
-/// field is evaluated on that initial value. For those inputs and fields no
-/// test compares the generated authority's answers with the oracle's; what
-/// holds for them is that the runtime's machine is the catalog's definition
+/// `InterruptCurrentRun`, which has a probe through its public helper. A
+/// cell in `RUNTIME_PARITY_CELL_GAPS` is not probed. A field listed in
+/// `RUNTIME_PARITY_UNCOMPARED_CHANGES` is named and not compared: no row
+/// replays the admission of an accepted input. For an arm that changes
+/// nothing, an agreeing row shows that the State is what the arm leaves; the
+/// State cannot show that the shell staged the input. The oracle starts
+/// from the machine's declared initial value for every state field that is
+/// not compared, so a guard that reads such a field is evaluated on that
+/// initial value. For those inputs and fields no test compares the generated
+/// authority's answers with the oracle's; what holds for them is that the
+/// runtime's machine is the catalog's definition
 /// (`phase1_production_machine_schemas_match_catalog_shape` compares state,
 /// inputs and transitions) and that the definition is model-checked.
 #[tokio::test]

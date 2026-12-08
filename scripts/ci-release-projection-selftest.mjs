@@ -165,8 +165,8 @@ try {
   assert.ok(rowBinaries.includes("xtask::buildbuddy_static_lanes"), "the retired-surface-tokens test that reads CHANGELOG.md runs");
   assert.deepEqual(
     projectionPlan.integration_suites.map((suite) => suite.name),
-    ["transition-exclusivity-feature-off", "transition-exclusivity-debug-assertions-off", "xtask"],
-    "the changed CI workflow selects both no-op probes and the sdks/ paths select the xtask suite",
+    ["xtask"],
+    "the sdks/ paths select xtask; a re-stamped fixture BUILD.bazel must not select the no-op probes",
   );
   assert.deepEqual(projectionPlan.hook_coverage.missing, [], "the readers' hook binaries are all covered");
   // Their lib and bin unit tests too (the hook reuses the parent's evidence
@@ -218,7 +218,7 @@ try {
     "release_evidence_run_attempt=2",
     `closure_test_count=${projectionPlan.closure_test_rows.length}`,
     `unit_shard_count=${projectionPlan.unit_shards.length}`,
-    "integration_count=3",
+    "integration_count=1",
     "generated_contract=true",
     "bazel_graph=true",
     "example_web=false",

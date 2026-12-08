@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Compile the consumer in one deliberate no-op mode, then run its real tests.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/lib/require-bash.sh"
 
 case "${1:-}" in
   feature-off)

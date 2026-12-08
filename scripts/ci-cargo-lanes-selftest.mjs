@@ -5355,6 +5355,9 @@ for (const path of [
     assert.ok(github.stdout.includes(`"transition_exclusivity_mode":"${mode}"`), `GitHub matrix carries ${mode}`);
   }
   assert.ok(readFileSync(join(here, "../.github/workflows/ci.yml"), "utf8").includes('scripts/check-transition-exclusivity-mode "${TRANSITION_EXCLUSIVITY_MODE}"'), "workflow executes the isolated mode probe");
+  const fixture = planFor(["tests/fixtures/machine-dsl-tests/tests/transition_exclusivity.rs"], ["--event", "pull_request"]);
+  assert.equal(fixture.integration_suites.filter((suite) => suite.transition_exclusivity_mode).length, 2,
+    "the fixture package trigger retains both probes for ordinary source changes; release projections are covered separately");
 }
 
 console.log("ci-cargo-lanes fail-closed contracts hold");

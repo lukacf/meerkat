@@ -26,6 +26,10 @@
 //! file, and the start of a launch that speaks for its composition does so
 //! for the launch's memory realm
 //! ([`SqliteAgentMemoryStore::blank_rationale_left_on_purged_records`]).
+//!
+//! A verdict saved on a record after its purge, as a dream that read the
+//! record before the purge saves it, is stored without its rationale
+//! ([`RATIONALE_UNLESS_PURGED_SQL`]).
 
 use std::collections::HashSet;
 
@@ -352,6 +356,26 @@ const RATIONALE_OF_A_PURGED_RECORD_SQL: &str = "rationale <> '' AND EXISTS (\
      WHERE purged.memory_id = dream_audit_verdicts.record_id \
        AND purged.status_kind IN ('tombstoned', 'superseded') \
        AND purged.title = '' AND purged.body = '')";
+
+/// The rationale a usage-audit verdict is stored with, as an expression over
+/// two parameters of the statement that stores it: `?2`, the id of the
+/// record the verdict is on, and `?4`, the steward's words. It is those
+/// words, or no words when the record is purged ([`is_purged`]) at that
+/// moment.
+///
+/// A dream reads its records, asks its model and saves its verdicts
+/// afterwards, so a purge can fall between its read and its save. The words
+/// about a purged record are not stored again: the verdict's row is kept,
+/// with its run, verdict and time, and an empty rationale. The statement is
+/// one write, which reads the record and stores the row in the same
+/// transaction, so with a purge before it or after it no verdict on a
+/// purged record holds a rationale.
+pub(crate) const RATIONALE_UNLESS_PURGED_SQL: &str = "CASE WHEN EXISTS (\
+     SELECT 1 FROM records AS purged \
+     WHERE purged.memory_id = ?2 \
+       AND purged.status_kind IN ('tombstoned', 'superseded') \
+       AND purged.title = '' AND purged.body = '') \
+     THEN '' ELSE ?4 END";
 
 /// Blank the rationale of every usage-audit verdict on a purged record of
 /// this realm file ([`is_purged`]): the memory steward's words about a

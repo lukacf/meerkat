@@ -3934,9 +3934,18 @@ impl StewardStore for SqliteAgentMemoryStore {
         let now = now_ms();
         run_blocking(move || {
             store.with_realm_conn(&realm, |conn| {
+                // The words about a purged record are not stored again: a
+                // verdict on a record that is purged at this moment is stored
+                // without its rationale (`purge::RATIONALE_UNLESS_PURGED_SQL`).
+                let insert = format!(
+                    "INSERT OR REPLACE INTO dream_audit_verdicts \
+                     (run_id, record_id, verdict, rationale, created_at_ms) \
+                     VALUES (?1, ?2, ?3, {}, ?5)",
+                    purge::RATIONALE_UNLESS_PURGED_SQL
+                );
                 for (record_id, verdict, rationale) in &verdicts {
                     conn.execute(
-                        "INSERT OR REPLACE INTO dream_audit_verdicts                          (run_id, record_id, verdict, rationale, created_at_ms)                          VALUES (?1, ?2, ?3, ?4, ?5)",
+                        &insert,
                         rusqlite::params![run_id, record_id, verdict, rationale, now],
                     )
                     .map_err(sql_err)?;

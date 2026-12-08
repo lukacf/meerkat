@@ -71,13 +71,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Rationale that earlier purges left is blanked for the launch's memory
   realm at the next start of a launch that speaks for its composition (a
   candidate launch reads and writes nothing for it), and in any realm by
-  the next purge of a forgotten record made there. A dream that is under
-  way during a purge can still save a verdict on the purged record
-  afterwards, with a rationale written from what it read before the
-  purge: the list does not show that verdict, and its rationale stays in
-  the realm's memory database until one of the same two steps blanks it.
-  Nothing changes in the stored shape: a blanked rationale is an empty
-  text in the same column, and an earlier release reads it as such.
+  the next purge of a forgotten record made there. A verdict saved on a
+  record after its purge, as a dream that was under way during the purge
+  saves it, is stored without its rationale, and the list does not show
+  it. Nothing changes in the stored shape: a blanked rationale is an
+  empty text in the same column, and an earlier release reads it as such.
 
 ### Fixed
 

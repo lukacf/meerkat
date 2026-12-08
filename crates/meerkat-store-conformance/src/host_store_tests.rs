@@ -26,7 +26,7 @@ use crate::long_run::{
     LongRunPlan, OtherWriterOutcome, RestartReport, RestartedWorker, ResumeGate, ResumePointKind,
     ResumedRun, RoundSet, call_id, resumes, takes_first_commit,
 };
-use crate::{ConformanceFailure, HostStoreFactory, InMemoryHostStore, chapters};
+use crate::{AcquireDrop, ConformanceFailure, HostStoreFactory, InMemoryHostStore, chapters};
 
 /// A store that meets obligation 4 at load: the reference store refuses the
 /// second batch for one version at commit, and this store keeps it instead,
@@ -519,6 +519,10 @@ async fn stop(stops: usize) {
 enum Leaves {
     /// Nothing: the call stopped before the store decided anything.
     Nothing,
+    /// Nothing when the call is dropped. The store then grants the dropped
+    /// call once every lease has lapsed again, as a store does that completes
+    /// a request its caller dropped, however late.
+    NothingGrantedAtTheNextLapse,
     /// A mark above the current token and no grant: the handle has decided
     /// that its acquire goes on, and the store has granted nothing.
     Mark,
@@ -600,6 +604,18 @@ struct Shape {
     leaves: Leaves,
     keeps: Keeps,
     old_token: OldToken,
+    /// Whether the acquire waits once before it reads the fence, as an
+    /// acquire behind a network does: a drop at that wait finds that the
+    /// call has read nothing, left nothing and kept nothing.
+    waits_before_its_read: bool,
+    /// Whether the acquire's waits are seconds of the runtime's clock, not
+    /// yields: one second before its read, one before the store's grant and
+    /// one after it.
+    by_the_clock: bool,
+    /// Whether the handle answers an exclusive acquire `Held`, naming a
+    /// token nobody was granted, when it finds no live lease after the
+    /// chapter's fifth lapse (the one before the row's second pass).
+    invents_a_holder: bool,
 }
 
 impl Shape {
@@ -610,6 +626,9 @@ impl Shape {
             leaves,
             keeps: Keeps::Nothing,
             old_token: OldToken::AsTheStore,
+            waits_before_its_read: false,
+            by_the_clock: false,
+            invents_a_holder: false,
         }
     }
 
@@ -620,12 +639,37 @@ impl Shape {
     const fn answering(self, old_token: OldToken) -> Self {
         Self { old_token, ..self }
     }
+
+    const fn waiting_before_its_read(self) -> Self {
+        Self {
+            waits_before_its_read: true,
+            ..self
+        }
+    }
+
+    const fn by_the_clock(self) -> Self {
+        Self {
+            waits_before_its_read: true,
+            by_the_clock: true,
+            ..self
+        }
+    }
+
+    const fn inventing_a_holder_after_a_lapse(self) -> Self {
+        Self {
+            invents_a_holder: true,
+            ..self
+        }
+    }
 }
 
 /// What a [`SteppedAcquire`] realm saw.
 #[derive(Default)]
 struct Seen {
-    /// Acquires dropped in flight before the store granted them.
+    /// Acquires dropped in flight before they read the fence.
+    dropped_before_read: AtomicU64,
+    /// Acquires dropped in flight after their read and before the store
+    /// granted them.
     dropped_before_grant: AtomicU64,
     /// Acquires dropped in flight after the store granted them.
     dropped_after_grant: AtomicU64,
@@ -720,6 +764,26 @@ impl SteppedAcquire {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The acquire's one wait before it reads the fence: one wake, or one
+    /// second of the runtime's clock.
+    async fn wait_before_the_read(&self) {
+        if self.shape.by_the_clock {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        } else {
+            YieldOnce::default().await;
+        }
+    }
+
+    /// One of the acquire's waits after its read: more wakes than a row
+    /// polls a call for, or one second of the runtime's clock.
+    async fn wait(&self) {
+        if self.shape.by_the_clock {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        } else {
+            stop(STOPS).await;
+        }
+    }
+
     /// The handle's own answer to a commit or a renew of `token`, where its
     /// unfinished acquire stands above that token and its shape does not
     /// leave the answer to the store.
@@ -767,6 +831,14 @@ struct SteppedAcquireFactory {
     memory: Arc<InMemoryHostStore>,
     shape: Shape,
     seen: Arc<Seen>,
+    /// The further points at which the factory asks the chapter to drop an
+    /// acquire.
+    drops: Vec<AcquireDrop>,
+    /// The lapse, counted from the chapter's first, right after which the
+    /// store grants a token nobody asked for.
+    grants_at_lapse: Option<u64>,
+    /// What the dropped-acquire row said of the answers it took.
+    notes: Mutex<Vec<String>>,
 }
 
 impl SteppedAcquireFactory {
@@ -775,6 +847,51 @@ impl SteppedAcquireFactory {
             memory: Arc::new(InMemoryHostStore::new()),
             shape,
             seen: Arc::new(Seen::default()),
+            drops: Vec::new(),
+            grants_at_lapse: None,
+            notes: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The factory also names `drops` as further drop points.
+    fn dropping_at(self, drops: &[AcquireDrop]) -> Self {
+        Self {
+            drops: drops.to_vec(),
+            ..self
+        }
+    }
+
+    /// The store grants a token nobody asked for right after lapse `lapse`.
+    fn granting_at_lapse(self, lapse: u64) -> Self {
+        Self {
+            grants_at_lapse: Some(lapse),
+            ..self
+        }
+    }
+
+    /// The row's lines whose text starts with `prefix`, in order.
+    fn notes_of(&self, prefix: &str) -> Vec<String> {
+        self.notes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|line| line.starts_with(prefix))
+            .cloned()
+            .collect()
+    }
+
+    /// The store completes the request its caller dropped: the dropped
+    /// acquire is granted, and nobody holds its answer. Once per dropped
+    /// acquire, counted in `dropped`.
+    async fn grant_a_dropped_acquire(&self, dropped: u64) {
+        if self.seen.late_grants_tried.swap(dropped, Ordering::SeqCst) < dropped
+            && self
+                .memory
+                .acquire_fence(AcquireMode::Exclusive)
+                .await
+                .is_ok()
+        {
+            self.seen.granted_late.fetch_add(1, Ordering::SeqCst);
         }
     }
 }
@@ -782,18 +899,9 @@ impl SteppedAcquireFactory {
 #[async_trait]
 impl HostStoreFactory for SteppedAcquireFactory {
     async fn open(&self) -> Result<Arc<dyn HostStore>, ConformanceFailure> {
-        let dropped = self.seen.dropped_before_grant.load(Ordering::SeqCst);
-        if self.shape.leaves == Leaves::MarkGrantedLater
-            && self.seen.late_grants_tried.swap(dropped, Ordering::SeqCst) < dropped
-            && self
-                .memory
-                .acquire_fence(AcquireMode::Exclusive)
-                .await
-                .is_ok()
-        {
-            // The store completed the request its caller dropped: the
-            // dropped acquire is granted, and nobody holds its answer.
-            self.seen.granted_late.fetch_add(1, Ordering::SeqCst);
+        if self.shape.leaves == Leaves::MarkGrantedLater {
+            self.grant_a_dropped_acquire(self.seen.dropped_before_grant.load(Ordering::SeqCst))
+                .await;
         }
         Ok(Arc::new(SteppedAcquire {
             inner: Arc::clone(&self.memory),
@@ -804,9 +912,33 @@ impl HostStoreFactory for SteppedAcquireFactory {
     }
 
     async fn lapse_fence_leases(&self) -> Result<(), ConformanceFailure> {
-        self.seen.lapses.fetch_add(1, Ordering::SeqCst);
+        let lapse = self.seen.lapses.fetch_add(1, Ordering::SeqCst) + 1;
         self.memory.lapse_fence_leases();
+        if self.shape.leaves == Leaves::NothingGrantedAtTheNextLapse {
+            self.grant_a_dropped_acquire(self.seen.dropped_before_read.load(Ordering::SeqCst))
+                .await;
+        }
+        if self.grants_at_lapse == Some(lapse) {
+            // A token nobody asked for: no acquire of the chapter is in
+            // flight or was dropped.
+            self.memory
+                .acquire_fence(AcquireMode::Exclusive)
+                .await
+                .expect("the store grants while no lease is live");
+        }
         Ok(())
+    }
+
+    fn further_acquire_drops(&self) -> Vec<AcquireDrop> {
+        self.drops.clone()
+    }
+
+    fn row_note(&self, row: &'static str, line: &str) {
+        assert_eq!(row, "an_acquire_dropped_part_way");
+        self.notes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(line.to_string());
     }
 }
 
@@ -871,10 +1003,28 @@ impl HostStore for SteppedAcquire {
             }
         }
 
-        // A fresh call reads the fence and applies its mode to it.
+        // A fresh call. Behind a network it waits before it has read
+        // anything: a call dropped there left nothing and kept nothing.
+        if self.shape.waits_before_its_read {
+            let dropped = Dropped::here(&self.seen.dropped_before_read);
+            self.wait_before_the_read().await;
+            dropped.passed();
+        }
+        // It reads the fence and applies its mode to it.
         let (above, lease) = self.inner.fence();
         if mode == AcquireMode::Exclusive && !lease.is_zero() {
             return self.inner.acquire_fence(AcquireMode::Exclusive).await;
+        }
+        if self.shape.invents_a_holder
+            && mode == AcquireMode::Exclusive
+            && self.seen.lapses.load(Ordering::SeqCst) == 5
+        {
+            // No lease is live, and the handle names a holder all the same:
+            // the token above the highest, which nobody was granted.
+            return Err(HostStoreError::Held {
+                holder: FenceToken::new(above.get() + 1),
+                remaining: self.inner.fence_timing().lease(),
+            });
         }
         if self.shape.leaves.is_mark() || self.shape.keeps != Keeps::Nothing {
             *self.unfinished() = Some(Unfinished {
@@ -886,7 +1036,7 @@ impl HostStore for SteppedAcquire {
         if self.shape.leaves != Leaves::Grant {
             // The call stops before the store has granted it.
             let dropped = Dropped::here(&self.seen.dropped_before_grant);
-            stop(STOPS).await;
+            self.wait().await;
             dropped.passed();
         }
         let answer = self.inner.acquire_fence(mode).await;
@@ -899,7 +1049,7 @@ impl HostStore for SteppedAcquire {
             // The store granted the call, and the call stops before its
             // answer reaches the caller.
             let dropped = Dropped::here(&self.seen.dropped_after_grant);
-            stop(STOPS).await;
+            self.wait().await;
             dropped.passed();
         }
         *self.unfinished() = None;
@@ -1175,6 +1325,361 @@ async fn store_naming_an_ungranted_token_as_the_holder_fails_the_host_store_chap
         )
         .await;
     }
+}
+
+/// Whether the dropped-acquire row said, in its pass `pass`, a line that
+/// holds `fragment`.
+fn said(factory: &SteppedAcquireFactory, pass: usize, fragment: &str) -> bool {
+    factory
+        .notes_of(&format!("pass {pass}: "))
+        .iter()
+        .any(|line| line.contains(fragment))
+}
+
+/// Every handle that the dropped-acquire row fails when it drops the acquire
+/// right after the acquire's read: what the holder's own token is answered
+/// first, and what the row says.
+fn handles_the_row_fails() -> Vec<(Shape, &'static str, &'static str)> {
+    let kept_grant = Shape::leaving(Leaves::Grant).keeping(Keeps::Grant);
+    let unfinished = Shape::leaving(Leaves::Mark);
+    let mut handles = vec![
+        (kept_grant, "fenced out", "is not answered by a later call"),
+        (
+            kept_grant.answering(OldToken::UnavailableWhileKept),
+            "unavailable",
+            "is not answered by a later call",
+        ),
+        (
+            unfinished.answering(OldToken::NamesAnUngrantedToken),
+            "fenced out naming no grant",
+            "FencedOut names a token the store granted",
+        ),
+        (
+            unfinished.answering(OldToken::NamesAnUngrantedTokenAtCommit),
+            "fenced out naming no grant",
+            "so a higher token is granted, yet the renew",
+        ),
+        (
+            unfinished.answering(OldToken::NamesALowerTokenAtRenew),
+            "fenced out naming no grant",
+            "is below the token its commit was refused for",
+        ),
+    ];
+    for (keeps, why) in [
+        (Keeps::Decision, "applies its own mode"),
+        (Keeps::Lease, "remaining lease"),
+        (
+            Keeps::MarkAsHolder,
+            "above every token the store named before it",
+        ),
+    ] {
+        for (shape, old_token) in every_answer_to_the_holders_token() {
+            handles.push((shape.keeping(keeps), old_token, why));
+        }
+    }
+    handles
+}
+
+// What the row sees depends on where the acquire stands when it is dropped.
+// An acquire behind a network waits before it has read anything. Dropped at
+// that first wait, it left nothing and its handle kept nothing: every handle
+// the row fails when it drops the acquire after its read passes the chapter
+// here, in the one pass a factory gets that names no further drop point. A
+// pass is necessary, not proof.
+#[tokio::test]
+async fn a_drop_at_the_first_wait_sees_nothing_of_an_acquire_that_waits_before_its_read() {
+    for (shape, _, _) in handles_the_row_fails() {
+        let shape = shape.waiting_before_its_read();
+        let factory = SteppedAcquireFactory::new(shape);
+        chapters::host_store(&factory)
+            .await
+            .unwrap_or_else(|failure| panic!("{shape:?} passes at the first wait: {failure}"));
+        assert_eq!(
+            factory.seen.dropped_before_read.load(Ordering::SeqCst),
+            1,
+            "{shape:?}: the acquire is dropped before its read"
+        );
+        assert_eq!(
+            factory.seen.dropped_before_grant.load(Ordering::SeqCst)
+                + factory.seen.dropped_after_grant.load(Ordering::SeqCst),
+            0,
+            "{shape:?}: no acquire is dropped after its read"
+        );
+        assert!(
+            said(&factory, 1, "the acquire was dropped at its first wait"),
+            "{shape:?}: {:?}",
+            factory.notes_of("pass 1: ")
+        );
+        assert!(
+            said(&factory, 1, "landed") && said(&factory, 1, "succeeded"),
+            "{shape:?}: the holder's own token is served: {:?}",
+            factory.notes_of("pass 1: ")
+        );
+        assert_eq!(
+            factory.notes_of("pass 2: "),
+            Vec::<String>::new(),
+            "{shape:?}"
+        );
+        assert_eq!(factory.seen.lapses.load(Ordering::SeqCst), 4, "{shape:?}");
+    }
+}
+
+// The same handles behind a factory that names one further drop point, after
+// the acquire's first wake: the acquire has then read the fence, and stands
+// where each of these handles keeps what it answers from. The first pass
+// passes as above, and the second fails each handle for its own reason.
+#[tokio::test]
+async fn a_further_drop_point_reaches_what_a_handle_keeps() {
+    for (shape, old_token, why) in handles_the_row_fails() {
+        let shape = shape.waiting_before_its_read();
+        let factory = SteppedAcquireFactory::new(shape).dropping_at(&[AcquireDrop::AfterWakes(1)]);
+        let failure = chapters::host_store(&factory)
+            .await
+            .expect_err(&format!("{shape:?} must fail at the further drop point"));
+        assert_eq!(failure.step(), "an_acquire_dropped_part_way", "{shape:?}");
+        assert!(
+            failure.detail().contains(why),
+            "{shape:?} fails for another reason: {}",
+            failure.detail()
+        );
+        assert_eq!(factory.seen.old_token_answer(), old_token, "{shape:?}");
+        assert!(
+            said(&factory, 1, "the handle's takeover answered token"),
+            "{shape:?}: the first pass went through: {:?}",
+            factory.notes_of("pass 1: ")
+        );
+        assert!(
+            said(&factory, 2, "the acquire was dropped after 1 wake"),
+            "{shape:?}: {:?}",
+            factory.notes_of("pass 2: ")
+        );
+    }
+}
+
+// A store that keeps nothing passes at the further drop point too, and the
+// row says which way each pass went: the first pass serves the holder's own
+// token, and the second takes the branch the store's design gives. Every
+// pass lets the leases lapse once, and once more where a refused renew left
+// a lease.
+#[tokio::test]
+async fn a_store_that_keeps_nothing_passes_at_a_further_drop_point() {
+    let unavailable = Shape::leaving(Leaves::Mark).answering(OldToken::UnavailableUntilGranted);
+    for (shape, second_pass, lapses) in [
+        (
+            Shape::leaving(Leaves::Nothing),
+            vec!["landed", "succeeded", "the probe commit is visible"],
+            5,
+        ),
+        (
+            Shape::leaving(Leaves::Grant),
+            vec![
+                "a commit of the holder's token",
+                "answered FencedOut naming token",
+                "the probe commit shows nowhere",
+            ],
+            5,
+        ),
+        (
+            unavailable,
+            vec![
+                "answered Unavailable",
+                "a new process's exclusive acquire was granted token",
+                "the probe commit shows nowhere",
+            ],
+            5,
+        ),
+        (
+            Shape::leaving(Leaves::Mark).answering(OldToken::UnavailableAfterRecording),
+            vec![
+                "answered Unavailable",
+                "was held by the holder's own token",
+                "a new process's exclusive acquire was granted token",
+            ],
+            6,
+        ),
+        (
+            Shape::leaving(Leaves::MarkGrantedLater).answering(OldToken::UnavailableUntilGranted),
+            vec![
+                "answered Unavailable",
+                "a new process's exclusive acquire was held by token",
+            ],
+            5,
+        ),
+    ] {
+        let shape = shape.waiting_before_its_read();
+        let factory = SteppedAcquireFactory::new(shape).dropping_at(&[AcquireDrop::AfterWakes(1)]);
+        chapters::host_store(&factory)
+            .await
+            .unwrap_or_else(|failure| panic!("{shape:?} must satisfy the chapter: {failure}"));
+        assert!(
+            said(&factory, 1, "the acquire was dropped at its first wait")
+                && said(&factory, 1, "landed")
+                && said(&factory, 1, "succeeded"),
+            "{shape:?}: {:?}",
+            factory.notes_of("pass 1: ")
+        );
+        assert!(
+            said(&factory, 2, "the acquire was dropped after 1 wake"),
+            "{shape:?}: {:?}",
+            factory.notes_of("pass 2: ")
+        );
+        for fragment in second_pass {
+            assert!(
+                said(&factory, 2, fragment),
+                "{shape:?}: the second pass says {fragment:?}: {:?}",
+                factory.notes_of("pass 2: ")
+            );
+        }
+        assert_eq!(
+            factory.seen.lapses.load(Ordering::SeqCst),
+            lapses,
+            "{shape:?}: how often the chapter lets every lease lapse"
+        );
+    }
+}
+
+// The lines of one pass, in order, for a store whose dropped acquire left
+// nothing: where the acquire was dropped, what the holder's own token was
+// answered, who held the fence next, and what became of the probe commit.
+#[tokio::test]
+async fn the_row_says_which_answers_it_took() {
+    let factory = SteppedAcquireFactory::new(Shape::leaving(Leaves::Nothing));
+    chapters::host_store(&factory)
+        .await
+        .expect("the store passes");
+    let lines = factory.notes_of("pass 1: ");
+    let expected = [
+        "the acquire was dropped at its first wait",
+        "a commit of the holder's token",
+        "a renew of the holder's token",
+        "the handle's exclusive acquire was held by token",
+        "the handle's takeover answered token",
+        "the probe commit is visible",
+    ];
+    assert_eq!(lines.len(), expected.len(), "{lines:?}");
+    for (line, fragment) in lines.iter().zip(expected) {
+        assert!(line.contains(fragment), "{line:?} holds {fragment:?}");
+    }
+    assert!(lines[1].ends_with("landed") && lines[2].ends_with("succeeded"));
+}
+
+// A drop after a time, as Core's timeout makes it. The acquire of this store
+// takes a second before its read and a second before its grant. Dropped at
+// its first wait it left nothing. Dropped a second and a half in, it stands
+// after its mark with no grant: the holder's own token is answered
+// `Unavailable` and a new process is granted. Given two and a half seconds
+// it answers before its drop point, an ordinary grant.
+#[tokio::test(start_paused = true)]
+async fn a_drop_after_a_time_reaches_an_acquire_between_its_store_calls() {
+    let shape = Shape::leaving(Leaves::Mark)
+        .answering(OldToken::UnavailableUntilGranted)
+        .by_the_clock();
+    let factory = SteppedAcquireFactory::new(shape).dropping_at(&[
+        AcquireDrop::After(Duration::from_millis(1500)),
+        AcquireDrop::After(Duration::from_millis(2500)),
+    ]);
+    chapters::host_store(&factory)
+        .await
+        .expect("the store passes at every drop point");
+    assert!(
+        said(&factory, 1, "the acquire was dropped at its first wait")
+            && said(&factory, 1, "landed"),
+        "{:?}",
+        factory.notes_of("pass 1: ")
+    );
+    assert!(
+        said(&factory, 2, "the acquire was dropped after 1.5s")
+            && said(&factory, 2, "answered Unavailable")
+            && said(
+                &factory,
+                2,
+                "a new process's exclusive acquire was granted token"
+            ),
+        "{:?}",
+        factory.notes_of("pass 2: ")
+    );
+    assert!(
+        said(
+            &factory,
+            3,
+            "the acquire answered before its drop after 2.5s, with token"
+        ),
+        "{:?}",
+        factory.notes_of("pass 3: ")
+    );
+    assert_eq!(factory.seen.dropped_before_read.load(Ordering::SeqCst), 1);
+    assert_eq!(factory.seen.dropped_before_grant.load(Ordering::SeqCst), 1);
+    assert_eq!(factory.seen.lapses.load(Ordering::SeqCst), 6);
+}
+
+// A store may complete a request its caller dropped, however late. Here it
+// grants the acquire the first pass dropped once the second pass has let
+// every lease lapse: the second pass's own acquire is then held by that
+// grant before its drop point. The holder takes the fence over, and the
+// store passes.
+#[tokio::test]
+async fn an_acquire_granted_after_an_earlier_pass_dropped_it_passes_the_host_store_chapter() {
+    let shape = Shape::leaving(Leaves::NothingGrantedAtTheNextLapse).waiting_before_its_read();
+    let factory = SteppedAcquireFactory::new(shape).dropping_at(&[AcquireDrop::AfterWakes(1)]);
+    chapters::host_store(&factory)
+        .await
+        .unwrap_or_else(|failure| panic!("{shape:?} must satisfy the chapter: {failure}"));
+    assert_eq!(factory.seen.granted_late.load(Ordering::SeqCst), 1);
+    assert!(
+        said(
+            &factory,
+            2,
+            "an acquire dropped in an earlier pass was granted; a takeover answered token"
+        ),
+        "{:?}",
+        factory.notes_of("pass 2: ")
+    );
+    assert_eq!(factory.seen.lapses.load(Ordering::SeqCst), 5);
+}
+
+// In the first pass no acquire was dropped before, so an exclusive acquire
+// held by a higher token once every lease lapsed is a token nobody asked
+// for: the row fails it there.
+#[tokio::test]
+async fn store_granting_a_token_nobody_asked_for_fails_the_first_pass() {
+    let factory = SteppedAcquireFactory::new(Shape::leaving(Leaves::Nothing)).granting_at_lapse(4);
+    let failure = chapters::host_store(&factory)
+        .await
+        .expect_err("a holder nobody asked for fails the first pass");
+    assert_eq!(failure.step(), "an_acquire_dropped_part_way");
+    assert!(
+        failure.detail().contains("must answer a token above") && failure.detail().contains("Held"),
+        "{}",
+        failure.detail()
+    );
+    assert_eq!(factory.notes_of("pass 1: "), Vec::<String>::new());
+}
+
+// In a later pass the same answer is taken only from a store that granted
+// the token it names. A handle that answers `Held` there naming a token
+// nobody was granted fails: the token does not renew as the current one.
+#[tokio::test]
+async fn store_naming_an_ungranted_holder_before_a_later_drop_point_fails_the_host_store_chapter() {
+    let shape = Shape::leaving(Leaves::Nothing)
+        .waiting_before_its_read()
+        .inventing_a_holder_after_a_lapse();
+    let factory = SteppedAcquireFactory::new(shape).dropping_at(&[AcquireDrop::AfterWakes(1)]);
+    let failure = chapters::host_store(&factory)
+        .await
+        .expect_err("a holder nobody was granted fails the second pass");
+    assert_eq!(failure.step(), "an_acquire_dropped_part_way");
+    assert!(
+        failure
+            .detail()
+            .contains("Held names a token the store granted"),
+        "{}",
+        failure.detail()
+    );
+    assert!(
+        said(&factory, 1, "the handle's takeover answered token"),
+        "{:?}",
+        factory.notes_of("pass 1: ")
+    );
 }
 
 #[tokio::test]

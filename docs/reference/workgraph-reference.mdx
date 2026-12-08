@@ -3223,10 +3223,11 @@ does not substitute for it.
 
 On main after 0.9.21 the model must also be shown at least one of the nine
 order tools. A build whose own tool policy leaves it none of them is not
-given the text: a profile's `tools.deny` or a launch's deny list that names
-all nine, or an allow list that names none. The text tells an agent how to
-use tools, and such an agent has none of them. A build that shows any of
-the nine is given the text.
+matched, and its session is told nothing: a profile's `tools.deny` or a
+launch's deny list that names all nine, or an allow list that names none.
+The text tells an agent how to use tools, and such an agent has none of
+them. A build that shows any of the nine is matched as before, and its
+session is told as the rest of this section says.
 
 Version 5 of the skill (on main after 0.9.21) bounds repeated reads. An offerer reads its
 order again when it is told of it or asked about it. An acceptor reads the

@@ -162,7 +162,10 @@ runtime, an existing session receives it at its next fresh run; if compaction
 later removes that block, a subsequent fresh run can supply it again.
 A governed runtime does not add the block to an existing session, including
 after compaction. If the skill cannot be resolved, the run proceeds without
-it. Mounting the tools and receiving their guidance are separate. See
+it. On main after 0.9.21, a session whose own tool policy shows the model
+none of the nine (a profile that denies them all, for one) receives no text
+on any runtime. Mounting the tools and receiving their guidance are
+separate. See
 [What an agent is told about work orders](/reference/workgraph-reference#what-an-agent-is-told-about-work-orders).
 
 **Keeping them from a profile's members.** To keep the other WorkGraph tools
@@ -202,9 +205,9 @@ definition and is declared as one (see
   given the text.
 - In 0.9.21 the deny list hides the tools, not the `work-orders` text: that
   text follows the tools a build mounts, so a member whose profile denies
-  the nine is still given it once. On main after 0.9.21, a member that is
-  shown none of the nine is not given the text; one whose profile denies
-  only some of them is.
+  the nine can still receive it, as described above. On main after 0.9.21,
+  a member that is shown none of the nine receives no text; one whose
+  profile denies only some of them receives it as before.
 - A member without the tools cannot read, accept, decline or close an order.
   Keep them for every member that is offered work.
 - An earlier release does not know the nine names. It refuses to build a

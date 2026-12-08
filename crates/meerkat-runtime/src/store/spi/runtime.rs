@@ -75,6 +75,7 @@ use meerkat_core::lifecycle::{InputId, RunBoundaryReceipt, RunId};
 use tokio::sync::RwLock;
 
 use super::SpiError;
+use super::handoff::LockKey;
 use super::realm::{
     ArmedScopes, ScopeCell, ScopeDelta, ScopeFamily, ScopeGuard, ScopeId, ScopeState, SpiRealm,
 };
@@ -763,14 +764,16 @@ impl SpiRuntimeStore {
                 error.into_read()
             }
         };
-        let gate = Arc::clone(&self.gate).read_owned().await;
+        let gate = self.shared_gate().await;
+        // The share is with the scopes from here on: a call dropped while it
+        // waits below lets it go as a call that ends does.
+        let mut scopes = ArmedScopes::new(Arc::clone(&self.realm), Vec::new()).hold(gate);
         if mutate {
             self.realm.ensure_lease().await.map_err(refuse)?;
         } else {
             self.realm.check_realm().map_err(refuse)?;
         }
-        let guards = self.realm.lock_scopes(ids).await;
-        let mut scopes = ArmedScopes::new(Arc::clone(&self.realm), guards).hold(gate);
+        scopes.lock(ids).await;
         for guard in scopes.guards_mut() {
             self.realm.check_scope(guard).map_err(refuse)?;
             if bodies {
@@ -783,6 +786,25 @@ impl SpiRuntimeStore {
             self.realm.ensure_lease().await.map_err(refuse)?;
         }
         Ok(scopes)
+    }
+
+    /// Take the store's gate shared, as every call does: at once when no
+    /// cross-scope read holds it or waits for it, and otherwise counted in
+    /// the realm's hand-over record while this call is in the gate's queue
+    /// ([`super::handoff`]).
+    async fn shared_gate(&self) -> tokio::sync::OwnedRwLockReadGuard<()> {
+        let taken = self.realm.handoff().try_or_queue(
+            || Arc::clone(&self.gate).try_read_owned().ok(),
+            || LockKey::gate(&self.gate),
+        );
+        match taken {
+            Ok(share) => share,
+            Err(queued) => {
+                queued
+                    .wait(Box::pin(Arc::clone(&self.gate).read_owned()))
+                    .await
+            }
+        }
     }
 
     /// Run one reading in-memory method under its scopes. See the module
@@ -926,34 +948,55 @@ impl SpiRuntimeStore {
     /// on the realm does not hold this gate. The read still runs only with
     /// the gate exclusive: no call is between its change of memory and its
     /// settle, so it never reads a batch whose outcome is unknown.
-    async fn exclusive_gate(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+    ///
+    /// While it is in the gate's queue the read is counted in the realm's
+    /// hand-over record ([`super::handoff`]); leaving the queue drops that
+    /// wait, on the release thread when calls are queued behind it.
+    async fn exclusive_gate(&self) -> WholeGate {
         let mut slow = self.realm.slow_settles();
+        // Once the settle count can change no more, the gate is waited for
+        // in its queue.
+        let mut settles_gone = false;
         loop {
-            if let Ok(gate) = self.gate.try_write() {
-                return gate;
+            if let Ok(gate) = Arc::clone(&self.gate).try_write_owned() {
+                return self.whole(gate);
             }
-            if *slow.borrow_and_update() == 0 {
+            if settles_gone || *slow.borrow_and_update() == 0 {
+                let queued = match self.realm.handoff().try_or_queue(
+                    || Arc::clone(&self.gate).try_write_owned().ok(),
+                    || LockKey::gate(&self.gate),
+                ) {
+                    Ok(gate) => return self.whole(gate),
+                    Err(queued) => queued,
+                };
+                let mut wait = queued.wait(Box::pin(Arc::clone(&self.gate).write_owned()));
+                if settles_gone {
+                    return self.whole(wait.await);
+                }
                 tokio::select! {
                     biased;
-                    gate = self.gate.write() => return gate,
+                    gate = &mut wait => return self.whole(gate),
                     // A settle turned slow: leave the queue. The watch's
                     // guard stays inside this future (it is not `Send`).
                     gone = async { slow.wait_for(|count| *count > 0).await.is_err() } => {
                         if gone {
-                            return self.gate.write().await;
+                            return self.whole(wait.await);
                         }
                     }
                 }
             } else {
                 tokio::select! {
-                    changed = slow.changed() => {
-                        if changed.is_err() {
-                            return self.gate.write().await;
-                        }
-                    }
+                    changed = slow.changed() => settles_gone = changed.is_err(),
                     () = tokio::time::sleep(SLOW_SETTLE_RETRY) => {}
                 }
             }
+        }
+    }
+
+    fn whole(&self, gate: tokio::sync::OwnedRwLockWriteGuard<()>) -> WholeGate {
+        WholeGate {
+            realm: Arc::clone(&self.realm),
+            gate: Some(gate),
         }
     }
 
@@ -1134,14 +1177,14 @@ impl SpiRuntimeStore {
                 error.into_read()
             }
         };
-        let gate = Arc::clone(&self.gate).read_owned().await;
+        let gate = self.shared_gate().await;
+        let mut scopes = ArmedScopes::new(Arc::clone(&self.realm), Vec::new()).hold(gate);
         if mutate {
             self.realm.ensure_lease().await.map_err(refuse)?;
         } else {
             self.realm.check_realm().map_err(refuse)?;
         }
-        let guards = self.realm.lock_scopes(ids).await;
-        let scopes = ArmedScopes::new(Arc::clone(&self.realm), guards).hold(gate);
+        scopes.lock(ids).await;
         for guard in scopes.guards() {
             self.realm.check_scope(guard).map_err(refuse)?;
         }
@@ -1344,12 +1387,28 @@ impl SpiRuntimeStore {
     }
 }
 
+/// The store's gate held whole. It is let go through the realm's hand-over
+/// record: in place when no call is queued for the gate, on the release
+/// thread otherwise ([`super::handoff`]).
+struct WholeGate {
+    realm: Arc<SpiRealm>,
+    gate: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
+}
+
+impl Drop for WholeGate {
+    fn drop(&mut self) {
+        if let Some(gate) = self.gate.take() {
+            self.realm.handoff().release_whole(gate);
+        }
+    }
+}
+
 /// The controller custody of an [`SpiRuntimeStore`]: the in-memory custody
 /// plus the realm gate held exclusive, so no host commit is in flight while
 /// a controller visits the runtimes.
 struct SpiControllerCustody<'a> {
     inner: Box<dyn crate::store::RuntimeStoreControllerCustody + 'a>,
-    _gate: tokio::sync::RwLockWriteGuard<'a, ()>,
+    _gate: WholeGate,
 }
 
 impl crate::store::RuntimeStoreControllerCustody for SpiControllerCustody<'_> {
@@ -1374,9 +1433,10 @@ impl RuntimeSessionAuthorityOps for SpiRuntimeStore {
         self.realm
             .check_cross_scope_read_of(&[RUNTIME_FAMILY])
             .map_err(SpiError::into_write)?;
-        let gate = self.gate.try_write().map_err(|_| {
+        let gate = Arc::clone(&self.gate).try_write_owned().map_err(|_| {
             RuntimeStoreError::WriteFailed("controller administration memory writer is busy".into())
         })?;
+        let gate = self.whole(gate);
         let inner =
             <InMemoryRuntimeStore as RuntimeSessionAuthorityOps>::try_controller_mutation_custody(
                 &self.memory,

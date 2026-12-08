@@ -240,7 +240,7 @@ impl<T> Drop for ImageCustody<'_, T> {
         // left to tell.
         if waiting > 0 {
             let ended = Arc::clone(&self.lock.custody_ended);
-            ReleaseThread::of_process().make(Box::new(move || ended.notify_waiters()));
+            ReleaseThread::of_process().make_off_worker(Box::new(move || ended.notify_waiters()));
         }
     }
 }

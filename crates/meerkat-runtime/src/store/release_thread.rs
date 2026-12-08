@@ -10,8 +10,17 @@
 //! A release made on this thread wakes the queued call from a thread that is
 //! no worker of any runtime: its task goes to its runtime's shared queue and
 //! the first free worker runs it. The store's locks send a release here
-//! whenever a call is queued for what they let go. With nothing queued a
-//! release is made in place and is complete when it returns.
+//! whenever a call is queued for what they let go and the releasing thread
+//! belongs to a multi-thread runtime. With nothing queued a release is made
+//! in place and is complete when it returns.
+//!
+//! A release made by any other thread is made in place too, queue or not. A
+//! current-thread runtime has no slot: a task woken on its thread runs as
+//! soon as the running task yields, exactly as it would after a wake from
+//! here, and a thread of no runtime wakes every task through its runtime's
+//! shared queue already. (A runtime whose clock is paused, as in tests, is a
+//! current-thread one: its releases stay on its own thread, so its clock
+//! never runs ahead of a release in flight on another thread.)
 //!
 //! One thread serves the process. It starts with the first release that
 //! needs it and is never joined: it ends with the process. A release that
@@ -82,6 +91,29 @@ impl ReleaseThread {
     pub(crate) fn make(&self, release: Release) {
         release();
     }
+
+    /// Make a release that has calls queued behind it: on the thread when
+    /// this thread belongs to a multi-thread runtime, whose workers keep a
+    /// woken task to themselves, and in place on any other thread.
+    pub(crate) fn make_off_worker(&self, release: Release) {
+        if on_multi_thread_runtime() {
+            self.make(release);
+        } else {
+            release();
+        }
+    }
+}
+
+/// Whether this thread belongs to a multi-thread tokio runtime.
+#[cfg(not(target_arch = "wasm32"))]
+fn on_multi_thread_runtime() -> bool {
+    tokio::runtime::Handle::try_current()
+        .is_ok_and(|runtime| runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn on_multi_thread_runtime() -> bool {
+    false
 }
 
 /// Make one release on the thread. A panic ends that release only.
@@ -158,6 +190,50 @@ mod tests {
             .recv_timeout(BOUND)
             .expect("the release after the panic is made");
         assert_ne!(made_on, std::thread::current().id());
+    }
+
+    #[test]
+    fn a_release_with_calls_queued_is_made_in_place_off_a_multi_thread_runtime() {
+        let thread = ReleaseThread::start();
+        // A thread of no runtime.
+        let (report, made_on) = std::sync::mpsc::channel();
+        thread.make_off_worker(reporting(report));
+        assert_eq!(
+            made_on.try_recv().expect("the release is made in place"),
+            std::thread::current().id()
+        );
+        // The thread of a current-thread runtime.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a current-thread runtime");
+        let (report, made_on) = std::sync::mpsc::channel();
+        runtime.block_on(async {
+            thread.make_off_worker(reporting(report));
+        });
+        assert_eq!(
+            made_on.try_recv().expect("the release is made in place"),
+            std::thread::current().id()
+        );
+    }
+
+    #[test]
+    fn a_release_with_calls_queued_goes_to_the_thread_from_a_multi_thread_runtime() {
+        let thread = ReleaseThread::start();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .expect("a multi-thread runtime");
+        let (report, made_on) = std::sync::mpsc::channel();
+        let worker = runtime.block_on(async move {
+            tokio::spawn(async move {
+                thread.make_off_worker(reporting(report));
+                std::thread::current().id()
+            })
+            .await
+            .expect("the releasing task")
+        });
+        let made_on = made_on.recv_timeout(BOUND).expect("the release is made");
+        assert_ne!(made_on, worker);
     }
 
     #[test]

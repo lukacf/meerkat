@@ -170,6 +170,7 @@ use super::SpiError;
 use super::codec::{
     self, CHUNK_TAG, ChunkHeadV1, ChunkRef, FORMAT_V1, PinnedV1, RowOp, ScopeHeadV1, WindowV1,
 };
+use super::handoff::{HandoffRecord, LockKey};
 use super::writer_fence::{
     HostStoreWriterFenceEffect as FenceEffect, HostStoreWriterFenceInput as FenceInput,
     HostStoreWriterFenceMachineAuthority, HostStoreWriterFenceMachineMutator,
@@ -947,6 +948,9 @@ pub struct SpiRealm {
     /// on the scope settles it.
     uncertain: StdMutex<HashMap<(ScopeKind, String), Vec<Option<ScopeVersion>>>>,
     cells: StdMutex<HashMap<ScopeId, Arc<ScopeCell>>>,
+    /// Which calls wait for a scope's cell or for an adapter's gate, and how
+    /// those locks are let go ([`super::handoff`]).
+    handoff: HandoffRecord,
     listed: StdMutex<HashMap<String, Vec<ListedHead>>>,
     /// Families claimed so far, with the refusal of a claim that failed.
     claimed: StdMutex<HashMap<&'static str, Result<(), String>>>,
@@ -1247,6 +1251,7 @@ impl SpiRealm {
             known_heads: StdMutex::new(None),
             uncertain: StdMutex::new(HashMap::new()),
             cells: StdMutex::new(HashMap::new()),
+            handoff: HandoffRecord::default(),
             listed: StdMutex::new(HashMap::new()),
             claimed: StdMutex::new(HashMap::new()),
             chunks: StdMutex::new(HashMap::new()),
@@ -2758,13 +2763,47 @@ impl SpiRealm {
     }
 
     /// Lock several scopes in [`ScopeId`] order (deadlock free), once each.
+    ///
+    /// A scope that is free is taken at once. A call that has to wait is
+    /// counted in the realm's hand-over record while it is queued
+    /// ([`super::handoff`]), so the scope's holder lets it go on the release
+    /// thread. Dropping this future leaves the queues it joined the same way.
     pub async fn lock_scopes(&self, ids: &[ScopeId]) -> Vec<ScopeGuard> {
-        let unique: BTreeSet<&ScopeId> = ids.iter().collect();
-        let mut guards = Vec::with_capacity(unique.len());
-        for id in unique {
-            guards.push(self.cell(id).lock_owned().await);
+        /// The scopes locked so far: a drop while a later one is waited for
+        /// lets them go as a release does.
+        struct Locked<'a> {
+            record: &'a HandoffRecord,
+            guards: Vec<ScopeGuard>,
         }
-        guards
+        impl Drop for Locked<'_> {
+            fn drop(&mut self) {
+                self.record.release(std::mem::take(&mut self.guards), None);
+            }
+        }
+
+        let unique: BTreeSet<&ScopeId> = ids.iter().collect();
+        let mut locked = Locked {
+            record: &self.handoff,
+            guards: Vec::with_capacity(unique.len()),
+        };
+        for id in unique {
+            let cell = self.cell(id);
+            let taken = self.handoff.try_or_queue(
+                || Arc::clone(&cell).try_lock_owned().ok(),
+                || LockKey::Scope(id.clone()),
+            );
+            let guard = match taken {
+                Ok(guard) => guard,
+                Err(queued) => queued.wait(Box::pin(cell.lock_owned())).await,
+            };
+            locked.guards.push(guard);
+        }
+        std::mem::take(&mut locked.guards)
+    }
+
+    /// The realm's hand-over record, for an adapter's own gate.
+    pub(crate) fn handoff(&self) -> &HandoffRecord {
+        &self.handoff
     }
 
     /// The pinned values of a scope, chunked ones read and verified. A
@@ -3853,6 +3892,15 @@ impl ArmedScopes {
         self
     }
 
+    /// Lock `ids` into these scopes, which hold none yet. An adapter that
+    /// takes its gate first holds it here while it waits for the scopes, so
+    /// a call dropped in that wait lets the gate go as a release does.
+    pub(crate) async fn lock(&mut self, ids: &[ScopeId]) {
+        debug_assert!(self.guards.is_empty(), "these scopes are locked already");
+        let realm = Arc::clone(&self.realm);
+        self.guards = realm.lock_scopes(ids).await;
+    }
+
     /// From now on a drop poisons every held scope: call it right before the
     /// in-memory change starts.
     pub fn arm(&mut self) {
@@ -3942,6 +3990,12 @@ impl Drop for ArmedScopes {
                     .poison_scope(guard, ScopePoisonCause::Dropped, cause);
             }
         }
+        // Through the hand-over record: in place when no call is queued for
+        // a scope or for the gate, on the release thread otherwise, the
+        // scopes before the gate.
+        self.realm
+            .handoff
+            .release(std::mem::take(&mut self.guards), self.gate.take());
     }
 }
 

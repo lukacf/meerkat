@@ -82,6 +82,7 @@
 #[cfg(any(test, feature = "test-support"))]
 pub mod chapter;
 pub mod codec;
+pub(crate) mod handoff;
 pub mod realm;
 mod runtime;
 mod session;

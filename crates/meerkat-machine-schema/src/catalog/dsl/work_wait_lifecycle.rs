@@ -39,15 +39,12 @@
 //!   the wake only when the observation is at or after the deadline plus
 //!   seven days, a bound it holds and compares itself; an owner a host holds
 //!   and cannot wake now is never reported so.
-//! - **A recipient a host never delivers to.** A host that will never
-//!   deliver a wake to its recipient reports that with
-//!   `RecordWakeNeverDeliveredHere` and the time it observed. Either it
-//!   holds the recipient and states so by a typed fact about its own record,
-//!   or the recipient is one it delivers no wake to at all: an owner of a
-//!   kind it wakes nobody for, or a holder named by a name that names no
-//!   one member of the mob the wait's realm belongs to. That says nothing of
-//!   another host, so the wake ages to the same bound; at or after it the
-//!   wake ends as undeliverable, which is its true cause.
+//! - **A recipient a host never delivers to.** A host that holds a wake's
+//!   recipient and states, by a typed fact about its own record, that it
+//!   will never deliver the wake to it reports that with
+//!   `RecordWakeNeverDeliveredHere` and the time it observed. That says
+//!   nothing of another host, so the wake ages to the same bound; at or
+//!   after it the wake ends as undeliverable, which is its true cause.
 //!
 //! # Two kinds of wait
 //!
@@ -342,10 +339,9 @@ machine! {
                 recipient: Enum<WorkWaitWakeRecipient>,
                 observed_at_utc_ms: u64,
             },
-            // A host stated, at `observed_at_utc_ms`, that it will never
-            // deliver the wake owed to `recipient`: it holds the recipient
-            // and never delivers to it, or the recipient is one it delivers
-            // no wake to at all.
+            // A host stated, at `observed_at_utc_ms`, that it holds the
+            // recipient of the wake owed to `recipient` and will never
+            // deliver the wake to it.
             RecordWakeNeverDeliveredHere {
                 recipient: Enum<WorkWaitWakeRecipient>,
                 observed_at_utc_ms: u64,
@@ -1158,10 +1154,9 @@ machine! {
             emit WakeDeliveryObserved { verdict: WorkWaitWakeDeliveryVerdict::AlreadyDelivered }
         }
 
-        // A host states that it will never deliver an owed wake: it holds
-        // the recipient and states so by a typed fact about its own
-        // record, or the recipient is one it delivers no wake to at all.
-        // Either says nothing of another host. The
+        // A host states that it holds the recipient of an owed wake and
+        // will never deliver the wake to it: a typed fact of that host
+        // about its own record, which says nothing of another host. The
         // wake ages as a wake whose owner no host finds does, to the same
         // bound, and its end says the cause: at or after the wait's
         // deadline plus the fixed age it ends as undeliverable. An earlier
@@ -2790,11 +2785,10 @@ mod tests {
         ))
     }
 
-    /// The answers to a report that a host will never deliver a wake (it
-    /// holds the recipient and never delivers to it, or it delivers no wake
-    /// to such a recipient at all): no wake is owed while the wait goes on;
-    /// before the deadline plus the age the wake stays owed and nothing
-    /// changes, however often it is reported; at the age it ends, once, as
+    /// The answers to a report that a host holds the recipient of a wake and
+    /// will never deliver it: no wake is owed while the wait goes on; before
+    /// the deadline plus the age the wake stays owed and nothing changes,
+    /// however often it is reported; at the age it ends, once, as
     /// undeliverable and not as a wake whose owner was never found; a second
     /// report finds it ended so. The age is the one of a wake whose owner no
     /// host finds, counted from the deadline.

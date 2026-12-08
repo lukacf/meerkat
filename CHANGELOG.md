@@ -227,20 +227,36 @@ them.
   Once such an event is written, do not roll back to that reader or share the
   store with mixed pre-fix and fixed readers.
 - A compaction no longer keeps a session idle after its run. With a memory
-  store, finalizing a compaction built the session's whole semantic memory
-  index again from the database: every row the session had ever compacted was
-  embedded and inserted once more, between the run's commit and its
-  settlement, where the session starts nothing further. The wait followed the
-  session's age, not the compaction. Measured with the default ranking
-  policy it was about 3 seconds at 1,000 memory rows, 95 seconds at 10,000
-  and 12 minutes at 50,000, and `compaction_completed` arrived that long
-  after the run had ended. A finalization now adds only its own compaction's
-  rows to an index that is loaded and holds the session's rows (about 12 ms
-  a row at 10,000 rows in the same measurement), and does no index work for
-  a session whose index is not loaded: that session's first memory search
-  loads it, as before. An index that another process's writes have left
-  behind is still built again. Search results and the stored format are
-  unchanged.
+  store, a compaction's close took time that grew with the rows the
+  session's conversation had put into memory: finalizing the compaction
+  built the session's whole semantic memory index again from the database,
+  embedding and inserting every row the session had ever compacted, between
+  the run's commit and its settlement, where the session starts nothing
+  further. It now takes the time of the rows it adds. Measured with the
+  default ranking policy and a compaction of 20 entries, the close took
+  about 3 seconds at 1,000 memory rows, 95 seconds at 10,000 and 12 minutes
+  at 50,000, and `compaction_completed` arrived that long after the run had
+  ended. It now takes about 0.1, 0.25 and 0.35 seconds at those sizes for a
+  session whose index is loaded (about 1.8, 3.7 and 5.1 seconds for a
+  compaction of 300 entries), and about 10 milliseconds for a session whose
+  index is not loaded. A finalization adds its compaction's rows to an
+  index that is loaded and holds the session's rows, and does no index work
+  for a session whose index is not loaded. Everywhere else it does what it
+  did. An index that does not hold the session's rows (another process
+  wrote to the session's memory) and a poisoned one are built again from
+  the database in the call. So is the session's index, loaded or not, for
+  as long as the store holds a row that a release too old to write the
+  session column wrote and that the store has not repaired yet (it repairs
+  such rows when it opens and when it builds an index).
+
+  The first memory search of a session after a process start still builds
+  that session's index from the database, once, inside that search: about
+  3 seconds, 90 seconds and 12 minutes at the three sizes above.
+
+  Where a finalization builds no index it no longer reads the session's
+  earlier rows, so a corrupt text row among them is reported by the search
+  that would return it and by the next build of the index, not by the next
+  compaction. Search results and the stored format are unchanged.
 
 - `meerkat-machine-kernels`, with the opt-in `test-oracle` feature:
   `KernelValue::None` now sorts before the one-entry map that represents

@@ -2771,6 +2771,36 @@
         ]
       }
     ],
+    "specs/machines/detached_job/": [
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "target",
+        "features": [
+          "machine-authority"
+        ],
+        "sources": [
+          "crates/xtask/src/machines/detached_delivery.rs"
+        ]
+      }
+    ],
+    "specs/machines/detached_job/exclusivity-ci.cfg": [
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "target",
+        "features": [
+          "machine-authority"
+        ],
+        "tests": [
+          "detached_delivery_profile_preserves_every_other_config_line",
+          "detached_delivery_tlc_detects_overlap_that_parent_profile_misses"
+        ],
+        "sources": [
+          "crates/xtask/src/machines/detached_delivery.rs"
+        ]
+      }
+    ],
     "specs/machines/meerkat_machine/": [
       {
         "package": "xtask",

@@ -84,22 +84,6 @@ async fn open_without_segments(
     Ok((realm, store))
 }
 
-/// The three answers a host asks of the realm as a whole: the session
-/// listing, the delivery authority listing and the controller custody.
-/// Answers how many sessions the listing names.
-async fn realm_wide_answers(store: &SpiRuntimeStore) -> Result<usize, RuntimeStoreError> {
-    let sessions = store
-        .list_runtime_session_catalog_entries(meerkat_core::SessionFilter::default())
-        .await?;
-    store.list_runtime_delivery_authorities().await?;
-    let claim = RuntimeStore::execution_custody(store)
-        .expect("the store has an execution custody")
-        .try_acquire_governed()
-        .expect("the execution claim");
-    RuntimeStore::try_controller_mutation_custody(store, &claim).map(drop)?;
-    Ok(sessions.len())
-}
-
 /// A store written partly before its host declared segmented documents and
 /// partly under the declaration.
 struct Written {
@@ -701,7 +685,10 @@ async fn a_session_whose_save_did_not_land_is_named_and_saved_after_a_restart() 
 // manifest names is gone from the host). The listing reads which entries a
 // session holds, not its documents, so it names the session. The call cannot
 // put the document together: it names the session with the cause, rewrites
-// nothing of it, and saves the others.
+// nothing of it, and saves the others. Nothing of that document reached
+// memory, so its scope is not poisoned: the realm's session listing, its
+// delivery authority listing and its controller custody answer after the
+// call, and a second call names the session again for the same cause.
 #[tokio::test]
 async fn a_session_that_does_not_hold_together_is_named_and_the_others_are_saved() {
     let host = segmented_host();
@@ -762,6 +749,33 @@ async fn a_session_that_does_not_hold_together_is_named_and_the_others_are_saved
     assert!(
         committed_document(&opened.1, &sound_id).await == document(&sound),
         "the session that was saved reads back"
+    );
+
+    assert!(
+        !opened.0.has_poisoned_scopes(),
+        "the session that does not hold together is not poisoned"
+    );
+    assert_eq!(
+        realm_wide_answers(&opened.1).await.expect(
+            "the session listing, the delivery authority listing and the controller custody \
+             answer"
+        ),
+        2
+    );
+    let again = opened
+        .1
+        .save_session_documents_whole()
+        .await
+        .expect("the call answers again");
+    assert!(again.saved.is_empty(), "{again:?}");
+    assert_eq!(again.whole, 1);
+    let [still] = again.not_saved.as_slice() else {
+        unreachable!("the session is named again: {again:?}");
+    };
+    assert_eq!(still, unsaved, "for the same cause");
+    assert!(
+        broken_scope(&host) == before,
+        "and nothing of it was rewritten"
     );
 }
 

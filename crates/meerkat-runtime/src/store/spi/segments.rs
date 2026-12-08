@@ -680,7 +680,9 @@ impl SegmentedDocuments {
     /// # Errors
     /// [`SpiError::Corrupt`] for a manifest that does not decode, a document
     /// the scope holds in both forms, and a segment that is missing or
-    /// differs from its digest.
+    /// differs from its digest. Nothing is recorded for the runtime then,
+    /// and nothing was handed on: the caller answers the load as corrupt and
+    /// leaves the scope unloaded, without poisoning it.
     pub(super) fn import_body(
         &self,
         runtime_id: &str,

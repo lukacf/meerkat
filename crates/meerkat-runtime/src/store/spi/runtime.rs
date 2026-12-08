@@ -851,10 +851,11 @@ impl SpiRuntimeStore {
     /// Every session the realm lists is examined, archived, retired and
     /// destroyed ones included, up to 16 at once. A session whose body is in
     /// memory answers from memory. For any other the store reads the
-    /// session's journal rows and none of its documents: a whole document
-    /// above the inline limit sits in a chunk, which this read does not
-    /// open. A session found without segments is remembered until its body
-    /// loads, so a later call does not read it again.
+    /// session's journal rows and no chunk: a whole document above the
+    /// inline limit sits in a chunk and is not read (a smaller one is in the
+    /// rows). So the first call after a restart reads the rows of every
+    /// session at rest. A session found without segments is remembered until
+    /// its body loads, so a later call does not read it again.
     ///
     /// A session the store refuses (poisoned or quarantined), or whose rows
     /// do not read, is answered in [`SegmentedSessions::unexamined`] with
@@ -912,17 +913,25 @@ impl SpiRuntimeStore {
     /// that carried one leave the host with it, and the host holds the
     /// session in one form or the other, never between. A session in the
     /// middle of a run is saved like any other: the call waits for the
-    /// session's lock as a save does and changes no document's bytes. A
-    /// session the call saved is in memory afterwards, as after any call on
-    /// it; an archived session's body leaves memory again once its batch
-    /// landed.
+    /// session's lock as a save does and changes no document's bytes.
+    ///
+    /// After the call, memory holds the documents of every session it saved
+    /// that is not archived, as after any call on them; an archived
+    /// session's body leaves memory again once its batch landed, and a
+    /// session found without segments is not loaded at all. A process ended
+    /// for lack of memory during the call loses nothing: each session is
+    /// saved in one batch, and the next call saves what is left.
     ///
     /// The answer names the sessions the call saved and the ones it could
-    /// not save, each with the cause. A session whose batch did not land
-    /// refuses every call until the realm is reopened, as after any batch
-    /// that did not land. The call can be made again at any time, in this
-    /// process or after a restart: it examines every session again and
-    /// saves what still holds segments.
+    /// not save, each with the cause. A session whose document does not hold
+    /// together is named and left as it is, and its scope is not poisoned.
+    /// A session whose batch did not land refuses every call until the realm
+    /// is reopened, as after any batch that did not land, and while it
+    /// refuses so do the reads that answer for every session (the session
+    /// listing, the delivery authority listing, the controller custody): the
+    /// host makes this call when the process can be restarted. The call can
+    /// be made again at any time, in this process or after a restart: it
+    /// examines every session again and saves what still holds segments.
     ///
     /// # Errors
     /// A host that still declares the segmented layout, a realm that
@@ -1453,7 +1462,9 @@ impl SpiRuntimeStore {
 
     /// Install in memory the `body` the realm loaded for `state`'s scope,
     /// and mark the scope loaded. A body that does not import poisons the
-    /// scope: memory may hold part of it.
+    /// scope: memory may hold part of it. A segmented session document that
+    /// does not hold together answers as corrupt before the importer sees
+    /// anything, and does not poison: nothing of it reached memory.
     async fn install_body(
         &self,
         state: &mut ScopeState,
@@ -1462,17 +1473,13 @@ impl SpiRuntimeStore {
     ) -> Result<(), SpiError> {
         // A document the host holds as segments is whole again before the
         // importer sees it. One that does not hold together (a segment
-        // missing or altered) refuses like a body that does not import.
+        // missing or altered, a manifest this build does not read) answers
+        // as corrupt, as an entry's damaged chunk does. Nothing has reached
+        // memory by then, and this adapter's record of the scope's manifests
+        // is written only by a load that held together: the scope stays
+        // unloaded, and the next call reads it again.
         let body = match scope {
-            TouchScope::Runtime(runtime_id) => match self.documents.import_body(runtime_id, body) {
-                Ok(body) => body,
-                Err(error) => {
-                    let cause = format!("its body did not import: {error}");
-                    self.realm
-                        .poison_scope(state, ScopePoisonCause::ImportFailed, &cause);
-                    return Err(error);
-                }
-            },
+            TouchScope::Runtime(runtime_id) => self.documents.import_body(runtime_id, body)?,
             TouchScope::KeyBinding { .. } | TouchScope::MemberHighWater(_) => body,
         };
         // The import holds the in-memory lock without awaiting: it lands

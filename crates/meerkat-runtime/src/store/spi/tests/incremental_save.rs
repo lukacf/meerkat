@@ -808,12 +808,30 @@ fn alter_manifest(host: &TestHost, runtime: &LogicalRuntimeId, with: impl Fn(&mu
     assert_eq!(rows, 1, "one row was altered");
 }
 
+/// The three answers a host asks of the realm as a whole: the session
+/// listing, the delivery authority listing and the controller custody.
+/// Answers how many sessions the listing names.
+async fn realm_wide_answers(store: &SpiRuntimeStore) -> Result<usize, RuntimeStoreError> {
+    let sessions = store
+        .list_runtime_session_catalog_entries(meerkat_core::SessionFilter::default())
+        .await?;
+    store.list_runtime_delivery_authorities().await?;
+    let claim = RuntimeStore::execution_custody(store)
+        .expect("the store has an execution custody")
+        .try_acquire_governed()
+        .expect("the execution claim");
+    RuntimeStore::try_controller_mutation_custody(store, &claim).map(drop)?;
+    Ok(sessions.len())
+}
+
 /// A session is saved as segments and its process ends; then `alter` changes
 /// its rows on the host. The next process opens the realm (nothing of an idle
 /// session is read at open) and reads the session: the answer is typed, the
-/// stored data is corrupt, and no document reaches the caller. The session
-/// then refuses every call until the realm is reopened, and another session
-/// of the realm is served. Answers the refusal's text.
+/// stored data is corrupt, and no document reaches the caller. A second read
+/// answers the same. Nothing of the document reached memory, so the session's
+/// scope is not poisoned: the realm's session listing, its delivery authority
+/// listing and its controller custody answer, and another session of the
+/// realm is served. Answers the refusal's text.
 async fn refused_after(alter: impl FnOnce(&TestHost, &LogicalRuntimeId)) -> String {
     let host = segmented_host();
     let opened = open(&host).await;
@@ -843,8 +861,19 @@ async fn refused_after(alter: impl FnOnce(&TestHost, &LogicalRuntimeId)) -> Stri
         .await
         .map(|document| document.is_some());
     assert!(
-        matches!(again, Err(RuntimeStoreError::ScopeRefused { .. })),
-        "the session refuses until the realm is reopened: {again:?}"
+        matches!(&again, Err(RuntimeStoreError::Corrupt(second)) if *second == refusal),
+        "a second read answers the same: {again:?}"
+    );
+    assert!(
+        !reopened.0.has_poisoned_scopes(),
+        "the session's scope is not poisoned"
+    );
+    assert_eq!(
+        realm_wide_answers(&reopened.1).await.expect(
+            "the session listing, the delivery authority listing and the controller custody \
+             answer"
+        ),
+        2
     );
     assert!(
         committed_document(&reopened.1, &other_id).await == document(&other),

@@ -26,8 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     `memory` tool: `review_by` on `remember` and `update`, an RFC 3339
     date-time or date (a date stands for the end of that day in UTC), and
     `"none"` in an `update` to clear it. An `update` may name `review_by`
-    alone, which writes no revision. `recall` shows `review_by` on a record
-    that holds a time.
+    alone, which writes no revision and so settles no open verdict of the
+    usage audit. `recall` shows `review_by` on a record that holds a time.
+    Every other action refuses a call that names `review_by` and does
+    nothing. The argument is in the input schema of every agent's `memory`
+    tool, whether or not a time is ever set.
   - A host does it with `review_by_ms` on `meta/agent_memory/remember` and
     `meta/agent_memory/update`, on the stdio gateway and on the Console's
     RPC: milliseconds since the Unix epoch set or move the time, `null`
@@ -68,7 +71,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     `set_review_by` (refused as unsupported by default) and `review_by_of`
     (no times by default), so an existing provider compiles unchanged and
     keeps no times. `ReviewByOutcome` and `RecordReviewBy` are their types.
-  - Not included: the Console's Memory panel does not show the time. The
+  - Not included: the Console's Memory panel does not show the time, and
+    neither does the tool's `verdicts` action on the records it lists. The
     memory steward and the distiller set no time and are shown none; the
     manifest they read lists the records past their time after the others,
     as every manifest does.

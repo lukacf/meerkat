@@ -2099,11 +2099,18 @@ const VERDICT_REVIEW_DESCRIPTION: &str = " `verdicts` lists, in pages, the recor
      `cursor` to read on. Answer each one: `update` it, `forget` it, or `keep` it with a \
      `reason`. Each of the three settles the verdict.";
 
+/// What the description of `review_by` gains in a `memory` tool with the
+/// two actions over the usage audit's verdicts. The tool's description
+/// says that an `update` settles a verdict; one that names only a time
+/// rewrites nothing and settles none.
+const REVIEW_BY_SETTLES_NO_VERDICT: &str = " An update that names only `review_by` does not \
+     rewrite the record, so it settles no verdict on it.";
+
 /// The input schema of a `memory` tool with the two actions over the usage
 /// audit's verdicts: [`memory_tool_input_schema`] with their two names
-/// among the actions, their two arguments, and the two arguments they
-/// share with other actions described for them too. Everything else is that
-/// schema's.
+/// among the actions, their two arguments, and the three arguments they
+/// share with or bear on other actions described for them too. Everything
+/// else is that schema's.
 fn memory_tool_input_schema_with_verdict_review() -> serde_json::Value {
     let mut schema = memory_tool_input_schema();
     let Some(properties) = schema
@@ -2137,6 +2144,15 @@ fn memory_tool_input_schema_with_verdict_review() -> serde_json::Value {
         {
             *described = description.into();
         }
+    }
+    // An update that names only a review-by time writes no new version of
+    // the record, so it is no answer to a verdict: a tool that has the
+    // verdicts says so where it describes the time.
+    if let Some(serde_json::Value::String(described)) = properties
+        .get_mut("review_by")
+        .and_then(|argument| argument.get_mut("description"))
+    {
+        described.push_str(REVIEW_BY_SETTLES_NO_VERDICT);
     }
     properties.insert(
         "cursor".to_string(),
@@ -2881,9 +2897,12 @@ impl MemoryRecorder {
         // Every action reads or writes the scope the member's own records
         // are kept in, or answers why it reaches none.
         let own_scope = self.own_scope()?;
-        if args.review_by.is_some()
-            && matches!(args.action.as_str(), "forget" | "recall" | "propose_to_mob")
-        {
+        // A review-by time is set, moved and cleared by `remember` and
+        // `update` alone. Every other action refuses a call that names one
+        // before it does anything: the actions this tool has, with or
+        // without the two over the usage audit's verdicts, and any it
+        // gains. A time is never taken and dropped.
+        if args.review_by.is_some() && !matches!(args.action.as_str(), "remember" | "update") {
             return Err(format!(
                 "`review_by` is set with action \"remember\" or \"update\"; action \"{}\" takes \
                  none, and nothing was done",

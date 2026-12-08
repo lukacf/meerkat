@@ -746,8 +746,9 @@ async fn under_an_open_verdict(
 
 /// A tool that has the two actions over the usage audit's verdicts takes a
 /// review-by time as every `memory` tool does: its schema names `review_by`
-/// in the same words, a remember sets the time it names, a recall shows it,
-/// an update may name the time alone, and "none" clears it.
+/// in the same words and adds what an update that names only a time does
+/// not settle, a remember sets the time it names, a recall shows it, an
+/// update may name the time alone, and "none" clears it.
 #[tokio::test]
 async fn a_tool_with_the_verdict_actions_takes_a_review_by_as_any_other()
 -> Result<(), Box<dyn Error>> {
@@ -772,10 +773,20 @@ async fn a_tool_with_the_verdict_actions_takes_a_review_by_as_any_other()
         ]),
         "this is the tool with the two actions"
     );
+    let every_tools = memory_tool_input_schema();
+    let every_tools_words = every_tools["properties"]["review_by"]["description"]
+        .as_str()
+        .ok_or("every `memory` tool describes `review_by`")?;
+    let review_by = &def.input_schema["properties"]["review_by"];
+    assert_eq!(review_by["type"], "string");
     assert_eq!(
-        def.input_schema["properties"]["review_by"],
-        memory_tool_input_schema()["properties"]["review_by"],
-        "it names `review_by` as every `memory` tool does"
+        review_by["description"],
+        format!(
+            "{every_tools_words} An update that names only `review_by` does not rewrite the \
+             record, so it settles no verdict on it."
+        ),
+        "it describes `review_by` as every `memory` tool does, and says what a time alone \
+         does not settle"
     );
 
     let (text, is_error) = call_memory_tool(

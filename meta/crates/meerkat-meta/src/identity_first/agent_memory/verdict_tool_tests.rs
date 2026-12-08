@@ -545,7 +545,9 @@ async fn with_the_verdict_actions_the_memory_tool_gains_them_and_nothing_else()
             .remove(argument);
     }
     without["properties"]["action"]["enum"] = released_properties["action"]["enum"].clone();
-    for reworded in ["memory_id", "max_entries"] {
+    // `review_by` is reworded with them: where the tool has the verdicts,
+    // its words say that an update which names only a time settles none.
+    for reworded in ["memory_id", "max_entries", "review_by"] {
         assert_ne!(
             without["properties"][reworded]["description"],
             released_properties[reworded]["description"],

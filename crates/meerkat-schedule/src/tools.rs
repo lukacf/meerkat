@@ -556,7 +556,8 @@ fn writer_is_unrestricted(context: &meerkat_core::ToolDispatchContext) -> bool {
 /// writer's tools states it
 /// ([`meerkat_core::ToolDispatchContext::session_realm_stated`]) and only
 /// where that is the realm the schedule's service stands in
-/// ([`crate::SessionMaterializationSpec::realm_refusal`]), and no
+/// ([`crate::SessionMaterializationSpec::realm_refusal`]), no instance id,
+/// no backend and no config generation, and no
 /// label, peer-metadata label or app-context key the host reserves
 /// ([`crate::SessionMaterializationSpec::turn_refusal`]), nor a label this
 /// host keeps for itself ([`ScheduleService::reserve_session_label`]). The

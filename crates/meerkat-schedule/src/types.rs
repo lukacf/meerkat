@@ -1841,11 +1841,15 @@ impl SessionMaterializationSpec {
     }
 
     /// What a session's turn may not write in this spec: a comms name, a
-    /// realm other than the writer's own, and what no writer may write
+    /// realm other than the writer's own, an instance id, a backend, a
+    /// config generation, and what no writer may write
     /// ([`Self::reserved_member`]). `writer_realm` is the realm the
     /// composition that built the writer's tools states for it; where it
     /// states none, no realm can be shown to be the writer's own and none
-    /// is taken.
+    /// is taken. Nothing states the writer's instance or backend to the
+    /// tools, so neither is taken from a turn: the host places the session
+    /// it creates, and pins its configuration. `keep_alive` is the turn's
+    /// to write.
     pub fn turn_refusal(
         &self,
         writer_realm: Option<&meerkat_core::RealmId>,
@@ -1855,6 +1859,15 @@ impl SessionMaterializationSpec {
         }
         if !self.realm_is_absent_or(writer_realm) {
             return Some(SessionSpecRefusal::RealmNotTheWriters);
+        }
+        if self.instance_id.is_some() {
+            return Some(SessionSpecRefusal::InstanceFromATurn);
+        }
+        if self.backend.is_some() {
+            return Some(SessionSpecRefusal::BackendFromATurn);
+        }
+        if self.config_generation.is_some() {
+            return Some(SessionSpecRefusal::ConfigGenerationFromATurn);
         }
         self.reserved_member()
     }
@@ -1930,6 +1943,21 @@ pub enum SessionSpecRefusal {
     /// A realm that is not the writer's own, written from a session's turn.
     #[error("the create spec's realm_id is not this session's own realm")]
     RealmNotTheWriters,
+    /// An instance id, written from a session's turn.
+    #[error(
+        "the create spec carries an instance_id; a session's turn does not place the session a schedule creates"
+    )]
+    InstanceFromATurn,
+    /// A backend, written from a session's turn.
+    #[error(
+        "the create spec carries a backend; a session's turn does not place the session a schedule creates"
+    )]
+    BackendFromATurn,
+    /// A config generation, written from a session's turn.
+    #[error(
+        "the create spec carries a config_generation; a session's turn does not pin the configuration of the session a schedule creates"
+    )]
+    ConfigGenerationFromATurn,
     /// A realm that is not the schedule's own.
     #[error("the create spec's realm_id is not the schedule's own realm")]
     RealmNotTheSchedules,

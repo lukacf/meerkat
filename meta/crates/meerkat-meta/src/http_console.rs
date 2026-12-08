@@ -47588,6 +47588,95 @@ mod identity_family_console_access_tests {
         );
         Ok(())
     }
+
+    /// The Console of a host with no runtime of its own lists its methods
+    /// that act on one agent to every caller, whatever the caller's rules
+    /// give: a caller whose rule names an agent and a caller no rule names
+    /// are listed the same methods, and an administrator those and the
+    /// administration of the access rules. Each of its methods names its
+    /// agent under `identity` or names none, so a rule that gives an action
+    /// on some agents adds no method to its list.
+    #[tokio::test]
+    async fn the_console_with_no_runtime_lists_its_methods_of_one_agent_to_every_caller()
+    -> Result<(), crate::access::AccessConfigError> {
+        const ADMIN: &str = "root@example.test";
+        const READER: &str = "reader@example.test";
+        const STRANGER: &str = "stranger@example.test";
+        let controller = AccessController::new(crate::access::AccessControlConfig {
+            enabled: true,
+            admins: vec![ADMIN.to_string()],
+            rules: vec![AccessRule {
+                id: "reader-of-the-scout".to_string(),
+                subjects: vec![READER.to_string()],
+                actions: vec![ACTION_AGENT_VIEW.to_string()],
+                agents: vec!["scout".to_string()],
+                ..AccessRule::default()
+            }],
+            ..crate::access::AccessControlConfig::default()
+        })?;
+        let mut listed = BTreeMap::new();
+        for subject in [ADMIN, READER, STRANGER] {
+            let view = controller.view_for_subject(Some(subject));
+            let answer = handle_console_aggregator_rpc(
+                None,
+                JsonRpcRequest {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: Some(json!(1)),
+                    method: "meta/capabilities".to_string(),
+                    params: json!({}),
+                },
+                true,
+                false,
+                Some(&controller),
+                Some(&view),
+                &ConsoleSendScope::Anonymous,
+                None,
+            )
+            .await;
+            let methods: Vec<String> = answer["result"]["methods"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect();
+            listed.insert(subject, methods);
+        }
+        let of_every_caller = [
+            "meta/capabilities",
+            crate::rpc::CONSOLE_WHOAMI_METHOD,
+            crate::rpc::CONSOLE_SIGN_OUT_METHOD,
+            "meta/console/list_identities",
+            "meta/console/inspect_identity",
+            "meta/console/query_timeline",
+            "meta/retire",
+            "meta/console/send",
+            "meta/console/recover_send",
+            "meta/access/status",
+        ];
+        assert_eq!(
+            listed.get(STRANGER),
+            Some(&of_every_caller.map(String::from).to_vec())
+        );
+        assert_eq!(listed.get(READER), listed.get(STRANGER));
+        let to_the_administrator = listed.get(ADMIN).cloned().unwrap_or_default();
+        assert_eq!(
+            to_the_administrator
+                .iter()
+                .filter(
+                    |method| !method.starts_with("meta/access/") || *method == "meta/access/status"
+                )
+                .cloned()
+                .collect::<Vec<_>>(),
+            of_every_caller.map(String::from).to_vec(),
+            "an administrator is listed the same methods beside the access administration"
+        );
+        assert!(
+            to_the_administrator.contains(&"meta/access/rules/upsert".to_string()),
+            "{to_the_administrator:?}"
+        );
+        Ok(())
+    }
 }
 
 #[cfg(test)]

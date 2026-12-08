@@ -64,6 +64,15 @@ them.
   structured payload, and it is classified without overflowing the stack at
   the depth the advisory uses.
 
+### Fixed
+
+- Mob work-submission refusal guards no longer overlap when a request names
+  a stale session and the member is retiring or lacks a delivery route.
+  Callers keep the existing answers: `MemberNotFound` for retirement and
+  `NotExternallyAddressable` for missing external or peer-only internal
+  delivery, with `StaleSessionBinding` reserved for the remaining stale-session
+  cases.
+
 ## [0.9.21] - 2026-12-07
 
 ### Breaking
@@ -102,13 +111,6 @@ them.
 - **Restrict the source mobs of a temporary council.** An inline member profile can deny `council outside <mob> <mob> ...` to restrict where its convener may draw participants from. The list grants no authority over a named mob and does not prevent the member from participating in someone else's council. The host checks the current member seat or evidence from the original standalone actor before creating a council; a supplied session ID or restored standalone session is not that evidence. See [temporary councils](docs/guides/temporary-councils.mdx#standalone-sessions-and-rust-hosts) for Rust host and restart behavior.
 
 ### Fixed
-
-- Mob work-submission refusal guards no longer overlap when a request names
-  a stale session and the member is retiring or lacks a delivery route.
-  Callers keep the existing answers: `MemberNotFound` for retirement and
-  `NotExternallyAddressable` for missing external or peer-only internal
-  delivery, with `StaleSessionBinding` reserved for the remaining stale-session
-  cases.
 
 - **WorkGraph rollback correction to the 0.9.20 notes:** A realm with no waits can still have a `workgraph` schema that 0.9.19 cannot open. Enabling named audiences advances it to version 5, independently of waits, orders or register entries. To preserve a rollback point, stop all writers and back up the complete realm before upgrading. See the [upgrade guide](docs/guides/upgrading.mdx#workgraph-waits-what-to-know-before-you-roll-back).
 

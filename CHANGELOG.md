@@ -75,6 +75,20 @@ them.
   behaviour is unchanged: an agent that loads the skill is told one more
   sentence.
 
+- The mobs guide, the built-in tools reference and the documentation of
+  `MobHandle::member_recorded_progress` said more than the mob does. They
+  said that the mob records a member's work in flight and health class when
+  the member's status is read. The mob records them when a status read
+  (`MobHandle::member_status`, `mob_check_member`) observes the member: the
+  member's session answers the read within the short time the read waits
+  for it. A member in a turn answers only when the turn ends, so a status
+  read that meets it in a turn longer than that wait is answered with the
+  run state the runtime reports and health `unknown`, and records nothing.
+  `member_recorded_progress` and the `mob_member_load` tool then answer the
+  facts of the last status read that observed the member, and no observed
+  fact for a member none has observed, however often its status was read.
+  The three places now say so. Behaviour is unchanged.
+
 ### Security
 
 - `serde_json` is updated from 1.0.154 to 1.0.157 for RUSTSEC-2026-0649 and

@@ -2347,7 +2347,9 @@ agent reads it with the `mob_member_input_cause` tool; see
 
 How loaded a member is can be read without entering the mob's work loop:
 `MobHandle::member_recorded_progress` (the member's work in flight and its
-health class, as the mob recorded them at the member's last status read),
+health class, as the mob recorded them at the last status read that
+observed the member; a status read that meets the member in a turn can be
+answered without observing it, and then records nothing),
 `MobHandle::member_admission_backlog` (the deliveries parked behind each
 member's admission) and `MobHandle::member_admission_limits` (the bound on
 one member's parked deliveries). They are a host's reads: the host decides

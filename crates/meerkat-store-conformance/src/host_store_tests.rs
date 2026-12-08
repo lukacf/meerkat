@@ -1000,6 +1000,9 @@ struct SteppedAcquireFactory {
     /// The lapse, counted from the chapter's first, right after which the
     /// store grants a token nobody asked for.
     grants_at_lapse: Option<u64>,
+    /// The lapse from which the store grants a token nobody asked for
+    /// right after every lapse.
+    grants_from_lapse: Option<u64>,
     /// Whether the store grants a token nobody asked for, by a takeover,
     /// when the next process opens after the chapter dropped an acquire.
     grants_at_the_next_open: bool,
@@ -1015,6 +1018,7 @@ impl SteppedAcquireFactory {
             seen: Arc::new(Seen::default()),
             drops: Vec::new(),
             grants_at_lapse: None,
+            grants_from_lapse: None,
             grants_at_the_next_open: false,
             notes: Mutex::new(Vec::new()),
         }
@@ -1032,6 +1036,15 @@ impl SteppedAcquireFactory {
     fn granting_at_lapse(self, lapse: u64) -> Self {
         Self {
             grants_at_lapse: Some(lapse),
+            ..self
+        }
+    }
+
+    /// The store grants a token nobody asked for right after every lapse
+    /// from lapse `lapse` on.
+    fn granting_from_lapse(self, lapse: u64) -> Self {
+        Self {
+            grants_from_lapse: Some(lapse),
             ..self
         }
     }
@@ -1112,7 +1125,9 @@ impl HostStoreFactory for SteppedAcquireFactory {
             self.grant_a_dropped_acquire(self.seen.dropped_before_read.load(Ordering::SeqCst))
                 .await;
         }
-        if self.grants_at_lapse == Some(lapse) {
+        if self.grants_at_lapse == Some(lapse)
+            || self.grants_from_lapse.is_some_and(|from| lapse >= from)
+        {
             // A token nobody asked for: no acquire of the chapter is in
             // flight or was dropped.
             self.memory
@@ -1644,15 +1659,16 @@ async fn store_fencing_out_a_commit_and_serving_the_renew_fails_the_host_store_c
     .await;
 }
 
-// The same store naming, to the renew, another token than the one it named
-// to the commit before it: two tokens that no call was returned, and one
-// acquire dropped.
+// The same store naming, to the renew, a token below the one it named to the
+// commit before it. A name may fall, but nobody was granted either token:
+// the next process is granted a number that is not above every token the
+// store named.
 #[tokio::test]
 async fn store_naming_a_lower_token_to_the_renew_fails_the_host_store_chapter() {
     fails_the_dropped_acquire_row(
         Shape::leaving(Leaves::Mark).answering(OldToken::NamesALowerTokenAtRenew),
         "fenced out naming no grant",
-        "no dropped acquire accounts for | above every token the store named",
+        "above every token the store named",
     )
     .await;
 }
@@ -1776,7 +1792,7 @@ fn handles_the_row_fails() -> Vec<(Shape, &'static str, &'static str)> {
         (
             unfinished.answering(OldToken::NamesALowerTokenAtRenew),
             "fenced out naming no grant",
-            "no dropped acquire accounts for | above every token the store named",
+            "above every token the store named",
         ),
     ];
     for (keeps, why) in [
@@ -2210,31 +2226,31 @@ async fn store_granting_a_token_nobody_asked_for_fails_a_later_pass_that_dropped
     );
 }
 
-// The same where the one acquire the row dropped is accounted for: the first
-// pass dropped it after its grant, and the store named that grant when it
-// fenced the holder's token out. A further token that no call was returned,
-// met in the second pass, is one nobody asked for.
+// A store that grants a token to nobody after every lapse would hold a pass
+// before its drop point for ever. The row takes a `Held` there for a late
+// grant only so often in one pass, and then fails: the bound is the row's
+// own, not a rule of the contract.
 #[tokio::test]
-async fn store_granting_a_token_nobody_asked_for_fails_once_the_dropped_acquire_was_named() {
-    let factory = SteppedAcquireFactory::new(Shape::leaving(Leaves::Grant))
+async fn store_granting_a_token_after_every_lapse_meets_the_rows_bound() {
+    let shape = Shape::leaving(Leaves::Nothing).waiting_before_its_read();
+    let factory = SteppedAcquireFactory::new(shape)
         .dropping_at(&[AcquireDrop::AfterWakes(1)])
-        .granting_at_lapse(5);
+        .granting_from_lapse(5);
     let failure = chapters::host_store(&factory)
         .await
-        .expect_err("a holder nobody asked for fails the second pass");
+        .expect_err("a token after every lapse fails the second pass");
     assert_eq!(failure.step(), "an_acquire_dropped_part_way");
     assert!(
-        failure.detail().contains("must answer a token above") && failure.detail().contains("Held"),
+        failure.detail().contains("late grants in one pass"),
         "{}",
         failure.detail()
     );
     assert!(
-        said(&factory, 1, "answered FencedOut naming token"),
-        "{:?}",
+        said(&factory, 1, "the probe commit is visible"),
+        "the first pass went through: {:?}",
         factory.notes_of("pass 1: ")
     );
-    assert_eq!(factory.notes_of("pass 2: "), Vec::<String>::new());
-    assert_eq!(factory.seen.dropped_after_grant.load(Ordering::SeqCst), 1);
+    assert_eq!(factory.seen.lapses.load(Ordering::SeqCst), 9);
 }
 
 // An acquire that answers before its drop point is an ordinary grant only
@@ -2404,10 +2420,11 @@ async fn store_whose_handles_serve_only_their_own_tokens_passes_the_host_store_c
     );
 }
 
-// A grant that no call was returned is held by nobody, and a handle may void
-// it. The row rests no step on such a grant: whenever the store voids it,
-// before any answer named it or after, the store passes. The lower token
-// stays refused throughout, and every later grant is above the voided one.
+// The row rests no step on a grant that no call was returned. Behind these
+// handles such a grant is voided, before any answer named it or after, and
+// the store passes the row every time: the lower token stays refused
+// throughout, and every later grant is above the voided one. Whether a
+// store may void such a grant is for the contract to say, not for the row.
 #[tokio::test]
 async fn store_voiding_a_grant_no_call_was_returned_passes_the_host_store_chapter() {
     let granted = Shape::leaving(Leaves::Grant);
@@ -2617,49 +2634,50 @@ async fn store_naming_the_refused_token_itself_fails_the_host_store_chapter() {
     .await;
 }
 
-// The store names no more tokens that no call was returned than the row
-// dropped acquires, wherever it names them. Here the one dropped acquire was
-// granted and named to the holder's token, and the store grants a second
-// token nobody asked for: when the next process opens, which is then held
-// by it, or right before the handle's own next acquire.
+// The released contract does not say that a dropped acquire is granted once
+// at most, and the row does not count the tokens a store names. Once it has
+// dropped an acquire, a further token that no call was returned passes
+// wherever the store names it: before the next pass's drop point, where the
+// first was named already; to the new process; to the handle's own next
+// acquire.
 #[tokio::test]
-async fn store_granting_a_token_nobody_asked_for_fails_wherever_it_is_named() {
+async fn a_second_token_no_call_was_returned_passes_once_an_acquire_was_dropped() {
     let granted = Shape::leaving(Leaves::Grant);
-    for (factory, held) in [
+    for (factory, pass, says) in [
+        (
+            SteppedAcquireFactory::new(granted)
+                .dropping_at(&[AcquireDrop::AfterWakes(1)])
+                .granting_at_lapse(5),
+            2,
+            "an acquire dropped in an earlier pass was granted",
+        ),
         (
             SteppedAcquireFactory::new(granted).granting_at_the_next_open(),
-            "a new process's exclusive acquire was held,",
+            1,
+            "a new process's exclusive acquire was held by token 28",
         ),
         (
             SteppedAcquireFactory::new(granted.meeting_a_foreign_grant()),
-            "the handle's exclusive acquire was held,",
+            1,
+            "the handle's exclusive acquire was held by token 29",
         ),
     ] {
-        let failure = chapters::host_store(&factory)
+        chapters::host_store(&factory)
             .await
-            .expect_err("a second token that no call was returned fails");
-        assert_eq!(failure.step(), "an_acquire_dropped_part_way", "{held}");
-        assert!(
-            failure.detail().contains(held)
-                && failure
-                    .detail()
-                    .contains("which no dropped acquire accounts for"),
-            "{held}: {}",
-            failure.detail()
-        );
+            .unwrap_or_else(|failure| panic!("{says}: a second token passes: {failure}"));
         assert!(
             said(
                 &factory,
                 1,
                 "a renew of the holder's token 26 answered FencedOut naming token 27"
             ),
-            "{held}: {:?}",
+            "{says}: {:?}",
             factory.notes_of("pass 1: ")
         );
-        assert_eq!(
-            factory.seen.foreign_grants.load(Ordering::SeqCst),
-            1,
-            "{held}"
+        assert!(
+            said(&factory, pass, says),
+            "{says}: {:?}",
+            factory.notes_of(&format!("pass {pass}: "))
         );
     }
 }

@@ -161,6 +161,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   accepted any 1.x release, so a build that resolves `serde_json` with a
   lock of its own could keep an earlier version.
 
+### Upgrade notes
+
+- Candidate launches. A gateway launched as a candidate
+  (`mob_composition.authority = "candidate"`) refuses `meta/gating/evaluate`
+  in every risk tier with `-32047` (`candidate_launch`); it used to answer
+  every evaluation but an R3 action that named an approval route. A tool
+  that evaluates gating actions against a candidate gateway now gets that
+  refusal: send the evaluation to the authoritative launch.
+
 ## [0.9.21] - 2026-12-07
 
 ### Breaking

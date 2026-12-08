@@ -4,7 +4,8 @@
  * `mob-hosts.test.ts` pins the SDK's reading of the wire on a scripted
  * transport. These rows run the same calls through the shipping path,
  * TypeScript SDK -> rpc_gateway -> Meta -> the mob, on a mob that keeps
- * running: its agent holds the same session before and after.
+ * running: its roster and every agent's session are the same before and
+ * after.
  *
  * Two kinds of rows:
  *
@@ -17,7 +18,12 @@
  *   built from this tree): a second real process, `rkat mob host`, whose
  *   binding descriptor the row reads from the file it wrote. A bind commits,
  *   the listing shows the host bound with what it declared, and a revoke
- *   ends the binding.
+ *   ends the binding. A bind whose proof the host rejects, and one with a
+ *   descriptor whose token was already used, bind nothing.
+ *
+ * The gateway of every row logs at `debug` into a file, and keeps its home
+ * under the row's scratch directory: the rows that hand it a bootstrap token
+ * then search its log and every file it wrote for the token.
  *
  * No row makes a model call.
  *
@@ -25,7 +31,9 @@
  * starts no candidate launch, so that refusal is a row of the gateway's own
  * suite (`-32047`, `candidate_launch`) and of `mob-hosts.test.ts` (the SDK's
  * reading of it). A member placed on the bound host running a turn: the
- * member host would need a model.
+ * member host would need a model. A bind or a revoke whose outcome is not
+ * known (the host stops answering after the request left): the mob's actor
+ * stops for it, which no row here drives.
  */
 
 import { describe, it } from "node:test";
@@ -45,7 +53,7 @@ import {
 } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 
 import { Meta, RpcError } from "../src/index.js";
 import type { MetaRuntime } from "../src/index.js";
@@ -71,30 +79,67 @@ runtime_mode = "turn_driven"
 [profiles.researcher.tools]
 comms = true
 `;
+// The agents the host's configuration declares.
+const AGENTS = ["clerk", "scout"] as const;
 
 // A well-formed Ed25519 public key (the first test vector of RFC 8032), as a
 // descriptor names a member host. Nothing here answers as that host.
 const NO_HOSTS_KEY = "ed25519:11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=";
-// The bootstrap token of the rows that reach no host.
+// The bootstrap token of the rows that reach no host, and the one a row
+// offers a real host in place of its own.
 const TOKEN = "mob-host-bootstrap-token-typescript-6c2f";
+const NOT_THE_HOSTS_TOKEN = "mob-host-bootstrap-token-typescript-not-the-hosts-e37a";
 
-// The agents the host's configuration declares: one, `scout`.
 const roster = {
   async roster() {
-    return [
-      {
-        identity: "scout",
-        profile: "researcher",
-        addressability: "addressable",
-        displayName: null,
-        labels: {},
-        context: null,
-        additionalInstructions: [],
-        runtimeModeOverride: "turn_driven",
-      },
-    ];
+    return AGENTS.map((identity) => ({
+      identity,
+      profile: "researcher",
+      addressability: "addressable",
+      displayName: null,
+      labels: {},
+      context: null,
+      additionalInstructions: [],
+      runtimeModeOverride: "turn_driven",
+    }));
   },
 };
+
+/**
+ * Run `run` in a scratch directory. A gateway started while it runs keeps its
+ * home under the directory and logs at `debug` into `gateway.log`, so that a
+ * row can search everything the gateway wrote.
+ */
+async function inScratch(run: (dir: string) => Promise<void>): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), "meta-mob-hosts-"));
+  const home = join(dir, "gateway-home");
+  const environment: Record<string, string> = {
+    HOME: home,
+    XDG_CONFIG_HOME: join(home, "config"),
+    XDG_STATE_HOME: join(home, "state"),
+    XDG_DATA_HOME: join(home, "data"),
+    XDG_CACHE_HOME: join(home, "cache"),
+    META_GATEWAY_STDERR_FILE: join(dir, "gateway.log"),
+    RUST_LOG: "debug",
+  };
+  const kept = new Map<string, string | undefined>();
+  for (const [name, value] of Object.entries(environment)) {
+    kept.set(name, process.env[name]);
+    if (name !== "META_GATEWAY_STDERR_FILE" && name !== "RUST_LOG") {
+      mkdirSync(value, { recursive: true });
+    }
+    process.env[name] = value;
+  }
+  try {
+    await run(dir);
+  } finally {
+    for (const [name, value] of kept) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 
 /** Run `run` over a gateway on a state directory under `dir`. */
 async function withGateway(dir: string, run: (runtime: MetaRuntime) => Promise<void>): Promise<void> {
@@ -115,23 +160,29 @@ async function withGateway(dir: string, run: (runtime: MetaRuntime) => Promise<v
   }
 }
 
-async function inScratch(run: (dir: string) => Promise<void>): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), "meta-mob-hosts-"));
-  try {
-    await run(dir);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-}
-
 /**
- * What says the mob's agent is the one the launch seated: its session, its
- * generation, its runtime id and its state.
+ * What says the mob is the one the launch built and that nothing of it was
+ * built again: its roster as the mob lists it, and for every agent its
+ * session, its generation, its runtime id and its state.
  */
-async function theAgentsBinding(runtime: MetaRuntime): Promise<unknown[]> {
-  const status = await runtime.status("scout");
-  assert.ok(status.sessionId, JSON.stringify(status));
-  return [status.sessionId, status.generation, status.agentRuntimeId, status.lifecycleState];
+async function theMobAsItStands(runtime: MetaRuntime): Promise<unknown> {
+  const members = (await runtime.mobHandle().listMembers())
+    .map((member) => [member.agentIdentity, member.role, member.state, [...member.wiredTo].sort()])
+    .sort((left, right) => String(left[0]).localeCompare(String(right[0])));
+  const bindings: unknown[][] = [];
+  for (const identity of AGENTS) {
+    const status = await runtime.status(identity);
+    assert.ok(status.sessionId, JSON.stringify(status));
+    bindings.push([
+      identity,
+      status.sessionId,
+      status.generation,
+      status.agentRuntimeId,
+      status.lifecycleState,
+    ]);
+  }
+  assert.equal(new Set(bindings.map((binding) => binding[1])).size, AGENTS.length);
+  return { members, bindings };
 }
 
 /**
@@ -159,19 +210,59 @@ async function descriptorOfNoHost(): Promise<Record<string, unknown>> {
   };
 }
 
-/** The files under `root` whose bytes hold `needle`. */
-function filesHolding(root: string, needle: string): string[] {
+/**
+ * The files under `root` whose bytes hold `needle`, every file of every
+ * directory, leaving out the tree `outside`.
+ */
+function filesHolding(root: string, needle: string, outside?: string): string[] {
   const found: string[] = [];
   const pending = [root];
   while (pending.length > 0) {
     const dir = pending.pop() as string;
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const path = join(dir, entry.name);
+      if (outside !== undefined && (path === outside || path.startsWith(outside + sep))) continue;
       if (entry.isDirectory()) pending.push(path);
       else if (entry.isFile() && readFileSync(path).includes(needle)) found.push(path);
     }
   }
-  return found;
+  return found.sort();
+}
+
+/**
+ * After the gateway has stopped: `token` is in no line of the gateway's log
+ * (it logged at `debug`) and in no file under the row's scratch directory,
+ * which holds the gateway's state directory and its home. The member host's
+ * own directory is left out: the host keeps its own token.
+ */
+function theGatewayWroteNothingOf(dir: string, token: string, memberHost?: string): void {
+  const log = join(dir, "gateway.log");
+  assert.ok(existsSync(log) && statSync(log).size > 0, "the gateway logged into its file");
+  assert.ok(statSync(join(dir, "state")).isDirectory());
+  assert.deepEqual(filesHolding(dir, token, memberHost), []);
+}
+
+/** Everything `holder` holds, as text: its own properties, whatever their kind. */
+function held(holder: object): string {
+  const seen = new Set<unknown>();
+  const walk = (value: unknown, depth: number): string => {
+    if (typeof value === "string") return value;
+    if (value instanceof Uint8Array) return Buffer.from(value).toString("latin1");
+    if (typeof value !== "object" || value === null || seen.has(value) || depth > 8) return "";
+    seen.add(value);
+    return Reflect.ownKeys(value)
+      .map((key) => {
+        let member: unknown;
+        try {
+          member = (value as Record<PropertyKey, unknown>)[key];
+        } catch {
+          return String(key);
+        }
+        return `${String(key)}\n${walk(member, depth + 1)}`;
+      })
+      .join("\n");
+  };
+  return walk(holder, 0);
 }
 
 async function refused(work: Promise<unknown>): Promise<RpcError> {
@@ -194,7 +285,7 @@ class MemberHost {
   private process: ChildProcess | null = null;
   private ended: number | NodeJS.Signals | null = null;
 
-  constructor(private readonly home: string) {
+  constructor(readonly home: string) {
     this.descriptorPath = join(home, "host-binding.json");
     this.log = join(home, "member-host.log");
   }
@@ -203,11 +294,20 @@ class MemberHost {
     mkdirSync(this.home, { recursive: true });
     const environment: Record<string, string> = {};
     for (const [name, value] of Object.entries(process.env)) {
-      if (value !== undefined && !name.endsWith("_API_KEY")) environment[name] = value;
+      if (
+        value !== undefined &&
+        !name.endsWith("_API_KEY") &&
+        name !== "RUST_LOG" &&
+        name !== "META_GATEWAY_STDERR_FILE"
+      ) {
+        environment[name] = value;
+      }
     }
     environment.HOME = this.home;
     environment.XDG_CONFIG_HOME = join(this.home, "config");
     environment.XDG_STATE_HOME = join(this.home, "xdg-state");
+    environment.XDG_DATA_HOME = join(this.home, "xdg-data");
+    environment.XDG_CACHE_HOME = join(this.home, "xdg-cache");
     const log = openSync(this.log, "w");
     try {
       this.process = spawn(
@@ -305,11 +405,14 @@ describe("a mob's member hosts on a real gateway", () => {
       await inScratch(async (dir) => {
         await withGateway(dir, async (runtime) => {
           const mob = runtime.mobHandle();
-          const before = await theAgentsBinding(runtime);
+          const before = await theMobAsItStands(runtime);
 
           const error = await refused(mob.bindHost(await descriptorOfNoHost()));
-          assert.notEqual(error.code, -32601, "the gateway serves the method");
+          // The mob's own refusal of a host it could not reach, as Meerkat's
+          // RPC answers it: invalid params, with the mob's message.
+          assert.equal(error.code, -32602, String(error));
           assert.equal(String(error).includes(TOKEN), false);
+          assert.equal(held(error).includes(TOKEN), false);
           assert.equal(JSON.stringify(error.data ?? null).includes(TOKEN), false);
 
           const listed = await mob.hosts();
@@ -322,15 +425,19 @@ describe("a mob's member hosts on a real gateway", () => {
           assert.equal(host.authorityEpoch, null);
           assert.equal(host.capabilities, null);
           assert.equal(host.materializedMemberCount, 0);
-          assert.deepEqual(await theAgentsBinding(runtime), before);
+          assert.deepEqual(await theMobAsItStands(runtime), before);
 
           const revoked = await mob.revokeHost(host.hostId);
           assert.deepEqual(revoked, { hostId: host.hostId, releasedMembers: [] });
           assert.deepEqual(await mob.hosts(), []);
-          assert.deepEqual(await theAgentsBinding(runtime), before);
+          assert.deepEqual(await theMobAsItStands(runtime), before);
+
+          // A host the mob does not track is the mob's refusal too.
+          const unknown = await refused(mob.revokeHost(host.hostId));
+          assert.equal(unknown.code, -32602, String(unknown));
+          assert.deepEqual(await theMobAsItStands(runtime), before);
         });
-        // The gateway has stopped: nothing it stored holds the token.
-        assert.deepEqual(filesHolding(join(dir, "state"), TOKEN), []);
+        theGatewayWroteNothingOf(dir, TOKEN);
       });
     },
   );
@@ -372,17 +479,24 @@ describe("a mob's member hosts on a real gateway", () => {
           // The host wrote its descriptor for its owner alone.
           assert.equal(statSync(host.descriptorPath).mode & 0o777, 0o600);
           const token = descriptor.bootstrap_token as string;
+          const given = JSON.parse(JSON.stringify(descriptor)) as Record<string, unknown>;
+          let currentToken = "";
 
           await withGateway(dir, async (runtime) => {
             const mob = runtime.mobHandle();
-            const before = await theAgentsBinding(runtime);
+            const before = await theMobAsItStands(runtime);
             assert.deepEqual(await mob.hosts(), []);
 
             const bound = await mob.bindHost(descriptor);
             assert.ok(bound.hostId);
             assert.ok(bound.capabilities.protocolMin <= bound.capabilities.protocolMax);
             assert.ok(bound.capabilities.engineVersion);
+            // The SDK kept nothing of the descriptor and changed nothing in
+            // the caller's object.
             assert.equal(JSON.stringify(bound).includes(token), false);
+            assert.equal(held(mob).includes(token), false);
+            assert.equal(held(runtime).includes(token), false);
+            assert.deepEqual(descriptor, given);
 
             const listed = await mob.hosts();
             assert.equal(listed.length, 1);
@@ -393,43 +507,119 @@ describe("a mob's member hosts on a real gateway", () => {
             assert.equal(listed[0].authorityEpoch, bound.authorityEpoch);
             assert.deepEqual(listed[0].capabilities, bound.capabilities);
             assert.equal(listed[0].materializedMemberCount, 0);
-            // The mob was not recreated and its agent holds the same session.
-            assert.deepEqual(await theAgentsBinding(runtime), before);
+            // The mob was not recreated: its roster and every agent's
+            // session are what they were.
+            assert.deepEqual(await theMobAsItStands(runtime), before);
 
             // The bind consumed the host's token: the host wrote a new one.
-            assert.notEqual((await host.descriptor(token)).bootstrap_token, token);
+            const current = await host.descriptor(token);
+            currentToken = current.bootstrap_token as string;
+            assert.notEqual(currentToken, token);
+            // Binding the bound host again, with the descriptor it holds
+            // now, answers the same binding.
+            assert.deepEqual(await mob.bindHost(current), bound);
+            assert.deepEqual(
+              (await mob.hosts()).map((entry) => entry.hostId),
+              [bound.hostId],
+            );
+            assert.deepEqual(await theMobAsItStands(runtime), before);
 
             const revoked = await mob.revokeHost(bound.hostId);
             assert.deepEqual(revoked, { hostId: bound.hostId, releasedMembers: [] });
             assert.deepEqual(await mob.hosts(), []);
-            assert.deepEqual(await theAgentsBinding(runtime), before);
+            assert.deepEqual(await theMobAsItStands(runtime), before);
           });
-          // The gateway has stopped: nothing it stored holds the token it was
-          // given for the bind.
-          assert.deepEqual(filesHolding(join(dir, "state"), token), []);
+          // The gateway has stopped: nothing it logged or stored holds a
+          // token it was given for a bind.
+          for (const used of [token, currentToken]) {
+            theGatewayWroteNothingOf(dir, used, host.home);
+          }
         });
       });
     },
   );
 
   it(
-    "a revoked host binds again with its current descriptor",
+    "a bind whose proof the host rejects binds nothing",
     { skip: skipMemberHost },
     async () => {
-      // A revoke ends the binding and nothing else: the same host, with the
-      // descriptor it holds now, is bound to the same running mob again.
+      // A descriptor that names a real host and holds a token that is not
+      // the host's: the host rejects the proof made from it. The mob's
+      // refusal comes through as Meerkat's RPC answers it, nothing is bound,
+      // and the host's own token is still good for a bind.
+      await inScratch(async (dir) => {
+        await withMemberHost(join(dir, "member-host"), async (host) => {
+          const descriptor = await host.descriptor();
+          const hostsToken = descriptor.bootstrap_token as string;
+          const forged = { ...descriptor, bootstrap_token: NOT_THE_HOSTS_TOKEN };
+
+          await withGateway(dir, async (runtime) => {
+            const mob = runtime.mobHandle();
+            const before = await theMobAsItStands(runtime);
+
+            const error = await refused(mob.bindHost(forged));
+            assert.equal(error.code, -32602, String(error));
+            for (const token of [NOT_THE_HOSTS_TOKEN, hostsToken]) {
+              assert.equal(String(error).includes(token), false);
+              assert.equal(held(error).includes(token), false);
+            }
+
+            const requested = await mob.hosts();
+            assert.equal(requested.length, 1);
+            assert.equal(requested[0].bindPhase, "requested");
+            assert.equal(requested[0].endpoint, null);
+            assert.deepEqual(await theMobAsItStands(runtime), before);
+            await mob.revokeHost(requested[0].hostId);
+            assert.deepEqual(await mob.hosts(), []);
+
+            // The rejected bind used nothing up: the host's descriptor is
+            // the one it wrote, and it binds.
+            assert.deepEqual(await host.descriptor(), descriptor);
+            const bound = await mob.bindHost(descriptor);
+            assert.equal(bound.hostId, requested[0].hostId);
+            await mob.revokeHost(bound.hostId);
+            assert.deepEqual(await mob.hosts(), []);
+            assert.deepEqual(await theMobAsItStands(runtime), before);
+          });
+          for (const token of [NOT_THE_HOSTS_TOKEN, hostsToken]) {
+            theGatewayWroteNothingOf(dir, token, host.home);
+          }
+        });
+      });
+    },
+  );
+
+  it(
+    "a revoked host binds again with its current descriptor only",
+    { skip: skipMemberHost },
+    async () => {
+      // A revoke ends the binding and nothing else: the same host is bound to
+      // the same running mob again with the descriptor it holds now, and not
+      // with the one whose token the first bind used.
       await inScratch(async (dir) => {
         await withMemberHost(join(dir, "member-host"), async (host) => {
           const firstDescriptor = await host.descriptor();
+          const firstToken = firstDescriptor.bootstrap_token as string;
           await withGateway(dir, async (runtime) => {
             const mob = runtime.mobHandle();
-            const before = await theAgentsBinding(runtime);
+            const before = await theMobAsItStands(runtime);
 
             const first = await mob.bindHost(firstDescriptor);
             await mob.revokeHost(first.hostId);
             assert.deepEqual(await mob.hosts(), []);
 
-            const current = await host.descriptor(firstDescriptor.bootstrap_token as string);
+            // The first descriptor's token was used: it binds nothing.
+            const spent = await refused(mob.bindHost(firstDescriptor));
+            assert.equal(spent.code, -32602, String(spent));
+            assert.equal(String(spent).includes(firstToken), false);
+            const requested = await mob.hosts();
+            assert.equal(requested.length, 1);
+            assert.equal(requested[0].hostId, first.hostId);
+            assert.equal(requested[0].bindPhase, "requested");
+            await mob.revokeHost(first.hostId);
+            assert.deepEqual(await mob.hosts(), []);
+
+            const current = await host.descriptor(firstToken);
             const again = await mob.bindHost(current);
             // The same host: its id is its key, not a name of the binding.
             assert.equal(again.hostId, first.hostId);
@@ -440,7 +630,7 @@ describe("a mob's member hosts on a real gateway", () => {
 
             await mob.revokeHost(again.hostId);
             assert.deepEqual(await mob.hosts(), []);
-            assert.deepEqual(await theAgentsBinding(runtime), before);
+            assert.deepEqual(await theMobAsItStands(runtime), before);
           });
         });
       });

@@ -654,11 +654,13 @@ const COMPACT_MEMBER_DEFAULT_TIMEOUT_MS = 60_000;
 const COMPACT_MEMBER_TRANSPORT_HEADROOM_MS = 30_000;
 /**
  * A bind or a revoke of a member host has the gateway wait for the host's
- * answer, up to a minute, before it answers. The transport is told to wait
- * at least this long for the answer: a caller that gives up first cannot
- * tell a bind that committed from one that did not.
+ * answer before it answers: up to a minute for a bind, and up to two for a
+ * revoke, which has the host end the members placed on it first. The
+ * transport is told to wait at least this long for the answer: a caller that
+ * gives up first cannot tell a change that committed from one that did not.
  */
-const MOB_HOST_ANSWER_TRANSPORT_FLOOR_MS = 90_000;
+const MOB_HOST_BIND_TRANSPORT_FLOOR_MS = 90_000;
+const MOB_HOST_REVOKE_TRANSPORT_FLOOR_MS = 150_000;
 // Backoff between exact-ticket observation retries after an admitted
 // delivery's wait failed for a transport or RPC reason; bounded by the
 // caller's remaining deadline.
@@ -8204,14 +8206,12 @@ export class MobHandle {
 
   /**
    * How long the transport waits for the answer of a bind or a revoke: its
-   * own request timeout, and never less than the time the gateway may wait
-   * for the member host.
+   * own request timeout, and never less than `floorMs`, the time the gateway
+   * may wait for the member host and a margin.
    */
-  private _hostAnswerTransportTimeoutMs(): number {
+  private _hostAnswerTransportTimeoutMs(floorMs: number): number {
     const configured = this._runtime._transportRequestTimeoutMs();
-    return configured !== undefined && configured > MOB_HOST_ANSWER_TRANSPORT_FLOOR_MS
-      ? configured
-      : MOB_HOST_ANSWER_TRANSPORT_FLOOR_MS;
+    return configured !== undefined && configured > floorMs ? configured : floorMs;
   }
 
   /**
@@ -8246,10 +8246,16 @@ export class MobHandle {
    * The call reaches what the gateway's own connection may do and no more. A
    * refusal of the mob is thrown as the `RpcError` the gateway answered, with
    * the mob's code and data. A candidate launch refuses every bind (`-32047`,
-   * `kind` `candidate_launch`). A bind that could not reach its host binds
-   * nothing and leaves the host listed as `requested`: bind again with the
-   * host's descriptor, or clear it with {@link revokeHost}. Binding a bound
-   * host again with its descriptor answers the same binding.
+   * `kind` `candidate_launch`). A bind the host refuses (a token that is not
+   * the host's, or one an earlier bind used) binds nothing and leaves the
+   * host listed as `requested`; {@link revokeHost} clears it. The host writes
+   * a new descriptor once a bind has used its token, so read the file again
+   * for a bind after a revoke. Binding a bound host again answers the same
+   * binding.
+   *
+   * The gateway waits for the member host before it answers, so the
+   * transport waits at least 90 seconds for this answer. A caller whose wait
+   * ends first reads {@link hosts} to learn what the mob holds.
    */
   async bindHost(descriptor: Readonly<Record<string, unknown>>): Promise<MobBindHostResult> {
     if (typeof descriptor !== "object" || descriptor === null || Array.isArray(descriptor)) {
@@ -8264,7 +8270,11 @@ export class MobHandle {
       await this._runtime._rpc(
         "meta/mob_hosts/bind",
         { descriptor: { ...descriptor } },
-        { transportTimeoutMs: this._hostAnswerTransportTimeoutMs() },
+        {
+          transportTimeoutMs: this._hostAnswerTransportTimeoutMs(
+            MOB_HOST_BIND_TRANSPORT_FLOOR_MS,
+          ),
+        },
       ),
     );
   }
@@ -8282,6 +8292,11 @@ export class MobHandle {
    * A candidate launch refuses every revoke (`-32047`, `kind`
    * `candidate_launch`), and a refusal of the mob is thrown as the `RpcError`
    * the gateway answered.
+   *
+   * The gateway waits for a bound host to end its members before it answers,
+   * so the transport waits at least 150 seconds for this answer. A caller
+   * whose wait ends first reads {@link hosts} to learn whether the mob still
+   * tracks the host.
    */
   async revokeHost(hostId: string): Promise<MobRevokeHostResult> {
     if (typeof hostId !== "string" || hostId === "") {
@@ -8291,7 +8306,11 @@ export class MobHandle {
       await this._runtime._rpc(
         "meta/mob_hosts/revoke",
         { host_id: hostId },
-        { transportTimeoutMs: this._hostAnswerTransportTimeoutMs() },
+        {
+          transportTimeoutMs: this._hostAnswerTransportTimeoutMs(
+            MOB_HOST_REVOKE_TRANSPORT_FLOOR_MS,
+          ),
+        },
       ),
     );
   }

@@ -371,9 +371,10 @@ async def test_a_refusal_of_the_mob_is_raised_with_the_code_and_data_it_came_wit
 
 @pytest.mark.asyncio
 async def test_a_bind_and_a_revoke_wait_longer_than_the_gateway_waits_for_the_host():
-    """The gateway waits up to a minute for the member host before it
-    answers a bind or a revoke: the transport is told to wait longer, on
-    both handles alike, and the listing keeps the transport's own wait."""
+    """The gateway waits for the member host before it answers: up to a
+    minute for a bind and up to two for a revoke. The transport is told to
+    wait longer than either, on both handles alike, and the listing keeps
+    the transport's own wait."""
     for mob_id, features in ((None, ()), ("mob-b", ("mob_addressing",))):
         handle, transport = _handle(_ANSWERS, mob_id=mob_id, features=features)
         await handle.hosts()
@@ -387,14 +388,25 @@ async def test_a_bind_and_a_revoke_wait_longer_than_the_gateway_waits_for_the_ho
         assert waits == {
             "meta/mob_hosts/list": None,
             "meta/mob_hosts/bind": 90.0,
-            "meta/mob_hosts/revoke": 90.0,
+            "meta/mob_hosts/revoke": 150.0,
         }, mob_id
+        assert waits["meta/mob_hosts/bind"] > 60.0
+        assert waits["meta/mob_hosts/revoke"] > 120.0
 
     # A transport configured to wait longer than that keeps its own wait.
     handle, transport = _handle(_ANSWERS)
     transport.request_timeout = 300.0
     await handle.bind_host(DESCRIPTOR)
-    assert transport.timeouts == [300.0]
+    await handle.revoke_host(HOST_ID)
+    assert transport.timeouts == [300.0, 300.0]
+
+    # One configured between the two keeps its own wait for the bind and
+    # the longer one for the revoke.
+    handle, transport = _handle(_ANSWERS)
+    transport.request_timeout = 120.0
+    await handle.bind_host(DESCRIPTOR)
+    await handle.revoke_host(HOST_ID)
+    assert transport.timeouts == [120.0, 150.0]
 
 
 def _everything_held(*holders: Any) -> str:

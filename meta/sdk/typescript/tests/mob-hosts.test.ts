@@ -159,6 +159,43 @@ function held(holder: object): string {
   return walk(holder, 0);
 }
 
+/**
+ * Everything written through the console and to the process's error stream
+ * while `work` runs, as text. The output stream is left alone: the test
+ * runner reports on it.
+ */
+async function written(work: () => Promise<void>): Promise<string> {
+  const lines: string[] = [];
+  const text = (part: unknown): string =>
+    typeof part === "string"
+      ? part
+      : part instanceof Uint8Array
+        ? Buffer.from(part).toString()
+        : held(Object(part));
+  const names = ["log", "debug", "info", "warn", "error", "trace"] as const;
+  const kept = names.map((name) => console[name]);
+  const errorStream = process.stderr;
+  const keptWrite = errorStream.write;
+  names.forEach((name) => {
+    console[name] = (...parts: unknown[]) => {
+      lines.push(parts.map(text).join(" "));
+    };
+  });
+  errorStream.write = ((chunk: unknown) => {
+    lines.push(text(chunk));
+    return true;
+  }) as typeof errorStream.write;
+  try {
+    await work();
+  } finally {
+    names.forEach((name, index) => {
+      console[name] = kept[index];
+    });
+    errorStream.write = keptWrite;
+  }
+  return lines.join("\n");
+}
+
 describe("MobHandle member host wrappers", () => {
   it("send each method with exactly its params", async () => {
     const { handle, sent } = scripted(ANSWERS);
@@ -380,9 +417,10 @@ describe("MobHandle member host wrappers", () => {
   });
 
   it("wait longer for a bind and a revoke than the gateway waits for the host", async () => {
-    // The gateway waits up to a minute for the member host before it answers
-    // a bind or a revoke: the transport is told to wait longer, on both
-    // handles alike, and the listing keeps the transport's own wait.
+    // The gateway waits for the member host before it answers: up to a
+    // minute for a bind and up to two for a revoke. The transport is told to
+    // wait longer than either, on both handles alike, and the listing keeps
+    // the transport's own wait.
     for (const options of [{}, { mobId: "mob-b", features: ["mob_addressing"] }]) {
       const { handle, sent, waits } = scripted(ANSWERS, options);
       await handle.hosts();
@@ -396,23 +434,41 @@ describe("MobHandle member host wrappers", () => {
       assert.deepEqual(given, {
         "meta/mob_hosts/list": undefined,
         "meta/mob_hosts/bind": 90_000,
-        "meta/mob_hosts/revoke": 90_000,
+        "meta/mob_hosts/revoke": 150_000,
       });
+      assert.ok((given["meta/mob_hosts/bind"] ?? 0) > 60_000);
+      assert.ok((given["meta/mob_hosts/revoke"] ?? 0) > 120_000);
     }
 
     // A transport configured to wait longer than that keeps its own wait.
-    const { handle, waits, transport } = scripted(ANSWERS);
-    transport.requestTimeoutMs = 300_000;
-    await handle.bindHost(DESCRIPTOR);
-    assert.deepEqual(waits, [300_000]);
+    {
+      const { handle, waits, transport } = scripted(ANSWERS);
+      transport.requestTimeoutMs = 300_000;
+      await handle.bindHost(DESCRIPTOR);
+      await handle.revokeHost(HOST_ID);
+      assert.deepEqual(waits, [300_000, 300_000]);
+    }
+
+    // One configured between the two keeps its own wait for the bind and the
+    // longer one for the revoke.
+    {
+      const { handle, waits, transport } = scripted(ANSWERS);
+      transport.requestTimeoutMs = 120_000;
+      await handle.bindHost(DESCRIPTOR);
+      await handle.revokeHost(HOST_ID);
+      assert.deepEqual(waits, [120_000, 150_000]);
+    }
   });
 
   it("send the bootstrap token once and keep it nowhere", async () => {
     const { handle, rt, sent, transport } = scripted(ANSWERS);
     const given = JSON.parse(JSON.stringify(DESCRIPTOR)) as Record<string, unknown>;
-    const bound = await handle.bindHost(given);
-    await handle.hosts();
-    await handle.revokeHost(HOST_ID);
+    let bound: unknown;
+    const lines = await written(async () => {
+      bound = await handle.bindHost(given);
+      await handle.hosts();
+      await handle.revokeHost(HOST_ID);
+    });
 
     // Sent once: in the bind request and in no other.
     assert.deepEqual(
@@ -421,11 +477,12 @@ describe("MobHandle member host wrappers", () => {
     );
     // Kept nowhere: not on the handle, not on the runtime, not on the
     // transport, not in the answer as the SDK returns it; and the caller's
-    // own object is left as it was.
-    for (const holder of [handle, rt, transport, bound]) {
+    // own object is left as it was. Nothing was written of it either.
+    for (const holder of [handle, rt, transport, Object(bound)]) {
       assert.equal(held(holder).includes(TOKEN), false);
     }
     assert.deepEqual(given, DESCRIPTOR);
+    assert.equal(lines.includes(TOKEN), false);
   });
 
   it("keep the token out of the error a refused bind rejects with", async () => {
@@ -436,7 +493,10 @@ describe("MobHandle member host wrappers", () => {
     ];
     for (const refusal of errors) {
       const { handle, rt } = scripted({ "meta/mob_hosts/bind": { error: refusal } });
-      const error = await rejection(handle.bindHost(DESCRIPTOR));
+      let error: unknown;
+      const lines = await written(async () => {
+        error = await rejection(handle.bindHost(DESCRIPTOR));
+      });
       assert.ok(error instanceof RpcError);
       assert.equal(String(error).includes(TOKEN), false);
       assert.equal(JSON.stringify(error).includes(TOKEN), false);
@@ -444,6 +504,7 @@ describe("MobHandle member host wrappers", () => {
       assert.equal(held(error).includes(TOKEN), false);
       assert.equal(held(handle).includes(TOKEN), false);
       assert.equal(held(rt).includes(TOKEN), false);
+      assert.equal(lines.includes(TOKEN), false);
     }
   });
 

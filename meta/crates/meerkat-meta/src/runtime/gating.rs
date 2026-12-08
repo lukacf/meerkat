@@ -1041,11 +1041,14 @@ impl MetaRuntimeHandle {
     /// also says what the audit shows of who made it, against the approver
     /// the row of the request's creation names. A plain read: it applies no
     /// deadline and delivers no notice, so a request past its deadline that
-    /// no call has ended yet reads as held, and its end is told to the
-    /// observers registered when a later call applies it.
+    /// no call has ended yet reads as held, with its deadline passed, and
+    /// its end is told to the observers registered when a later call
+    /// applies it.
     pub(crate) fn gating_request_standing(&self, pending_id: &str) -> GatingRequestStanding {
-        if self.gating_pending.contains_key(pending_id) {
-            return GatingRequestStanding::Held;
+        if let Some(held) = self.gating_pending.get(pending_id) {
+            return GatingRequestStanding::Held {
+                deadline_passed: gating_time_ms() >= held.deadline_at_ms,
+            };
         }
         // The rows of the request, in the order they were recorded.
         let rows_of_the_request = || {
@@ -2098,7 +2101,9 @@ mod gating_identity_tests {
         for pending_id in [&approved, &rejected, &escalated, &timed_out, &withdrawn] {
             assert_eq!(
                 owner.gating_request_standing(pending_id),
-                GatingRequestStanding::Held
+                GatingRequestStanding::Held {
+                    deadline_passed: false
+                }
             );
         }
 
@@ -2121,10 +2126,12 @@ mod gating_identity_tests {
             .expect("withdraws");
         assert_eq!(
             owner.gating_request_standing(&successor),
-            GatingRequestStanding::Held
+            GatingRequestStanding::Held {
+                deadline_passed: false
+            }
         );
         // A request past its deadline that no call has ended yet reads as
-        // held: the read applies no deadline.
+        // held, with its deadline passed: the read applies no deadline.
         let entry = owner
             .gating_pending
             .get_mut(&timed_out)
@@ -2132,7 +2139,9 @@ mod gating_identity_tests {
         entry.deadline_at_ms = entry.created_at_ms;
         assert_eq!(
             owner.gating_request_standing(&timed_out),
-            GatingRequestStanding::Held
+            GatingRequestStanding::Held {
+                deadline_passed: true
+            }
         );
         // The next call that asks the owner applies the deadline.
         assert_eq!(

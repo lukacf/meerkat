@@ -414,7 +414,7 @@ Meta.builder().agentMemory({
 
 Each promotion is settled once: a later start finds it settled.
 
-A candidate launch settles no promotion, at its start or while it runs. Its steward is told of the end of no gate, no dream runs in it, and it refuses the review of a note that waits. A gate whose deadline passes while a candidate runs ends there as a timeout, as in any launch; its promotion waits as it did, with its staged batch, and the next start of the launch that speaks for the composition settles it. A candidate logs how many promotions wait and how many of them that start settles.
+A candidate launch settles no promotion, at its start or while it runs. Its steward is told of the end of no gate, no dream runs in it, and it refuses the review of a note that waits. A promotion whose gate's deadline passes while a candidate runs waits as it did, with its staged batch: the next start of the launch that speaks for the composition ends that gate, where it has not ended, and settles the promotion. A candidate logs how many promotions wait and how many of them that start settles.
 
 A gateway that could not read its stored gating state settles nothing either: it keeps gating in memory for that process and leaves the stored state as it is, and the gates that state holds may still be alive, so their promotions wait until a start reads the state again, or for the store's seven-day expiry. The same holds for a gateway whose metadata store keeps nothing across restarts.
 

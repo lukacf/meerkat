@@ -1308,7 +1308,11 @@ pub struct GatingResolutionNotice {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum GatingRequestStanding {
     /// The request is pending.
-    Held,
+    Held {
+        /// Its deadline has passed, and no call has ended it yet: the next
+        /// call that applies deadlines ends it as a timeout.
+        deadline_passed: bool,
+    },
     /// The request ended.
     Ended {
         /// The notice its end delivered, rebuilt from the audit row the end

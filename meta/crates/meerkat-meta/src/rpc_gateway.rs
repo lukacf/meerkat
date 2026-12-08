@@ -25165,11 +25165,11 @@ impl crate::MemoryGatingBridge for GatewayMemoryGatingBridge {
 ///
 /// A candidate launch does neither. It stands beside the launch that speaks
 /// for the composition, over that launch's stores or a copy of them, and
-/// settles no promotion: its steward is told of the end of no gate (a gate
-/// whose deadline passes while the candidate runs still ends in the
-/// candidate's gating owner), its start settles nothing, no dream runs in
-/// it, so the store's own expiry of an old promotion is not applied either,
-/// and it refuses the review of a note that waits. It logs what it leaves
+/// settles no promotion: its steward is told of the end of no gate, so a
+/// gate whose deadline passes while the candidate runs settles nothing
+/// there, its start settles nothing, no dream runs in it, so the store's
+/// own expiry of an old promotion is not applied either, and it refuses the
+/// review of a note that waits. It logs what it leaves
 /// ([`promotions_a_candidate_leaves`]); the next start of the launch that
 /// speaks for the composition settles it.
 ///
@@ -25188,7 +25188,8 @@ async fn serve_steward_promotion_gates(
                 settled_at_the_next_start,
                 "agent memory steward: this candidate launch settles no promotion and hears of \
                  the end of no gate; the next start of the launch that speaks for the \
-                 composition settles the promotions whose gate has ended"
+                 composition settles the promotions whose gate has ended or is past its \
+                 deadline"
             ),
             Some(PromotionsLeftWaiting {
                 waiting,
@@ -25229,10 +25230,11 @@ struct PromotionsLeftWaiting {
     waiting: usize,
     /// How many of them the next start of the launch that speaks for the
     /// composition settles as things stand: the ones whose gate ended, or
-    /// is not known to the gating owner, with no steward to hear of it
-    /// ([`gate_ends_no_steward_heard`]). `None` where this process cannot
-    /// tell: it keeps its gating state in memory only, so its owner read
-    /// none of their gates.
+    /// is not known to the gating owner, with no steward to hear of it, and
+    /// the ones whose gate is held past its deadline, which that start
+    /// ends ([`UnheardGateEnds`]). `None` where this process cannot tell:
+    /// it keeps its gating state in memory only, so its owner read none of
+    /// their gates.
     settled_at_the_next_start: Option<usize>,
 }
 
@@ -25263,12 +25265,15 @@ async fn promotions_a_candidate_leaves(
     }
     let mut settled_at_the_next_start = 0;
     for promotion in &waiting {
+        let found = gate_ends_no_steward_heard(runtime, promotion).await;
         // A promotion whose last unheard end names a successor is re-keyed
-        // to a gate that is still held, and keeps waiting.
-        if gate_ends_no_steward_heard(runtime, promotion)
-            .await
-            .last()
-            .is_some_and(|last| last.next_pending_id.is_none())
+        // to that gate and keeps waiting on it, unless that gate is past
+        // its deadline too.
+        if found.held_past_its_deadline
+            || found
+                .ends
+                .last()
+                .is_some_and(|last| last.next_pending_id.is_none())
         {
             settled_at_the_next_start += 1;
         }
@@ -25284,7 +25289,20 @@ async fn promotions_a_candidate_leaves(
 /// the next start.
 const PROMOTION_GATE_HOPS_FOLLOWED: usize = 64;
 
-/// The ends of the gate of the waiting promotion `promotion` that no
+/// What the gating owner's standing tells of the gate of one waiting
+/// promotion ([`gate_ends_no_steward_heard`]).
+struct UnheardGateEnds {
+    /// The ends no steward heard, in the order a start replays them.
+    ends: Vec<crate::runtime::GatingResolutionNotice>,
+    /// The gate the promotion waits on after those ends is held and past
+    /// its deadline: no call has ended it yet. The gating owner of a launch
+    /// that speaks for its composition ends it when it next applies its
+    /// deadlines, at the latest at its next start, and that end settles the
+    /// promotion.
+    held_past_its_deadline: bool,
+}
+
+/// Read the ends of the gate of the waiting promotion `promotion` that no
 /// steward heard, in the order a start replays them: the end of the gate
 /// the promotion waits on and, where that end is an escalation, the end of
 /// each successor in turn, up to the first gate that is still held. Read
@@ -25297,22 +25315,29 @@ const PROMOTION_GATE_HOPS_FOLLOWED: usize = 64;
 /// ([`crate::memory::steward::GATE_NOT_KNOWN_CAUSE`]). An approval the
 /// audit does not show as made by the approver the gate named, or by none
 /// it names, ends the chain before it and is logged: it is not replayed.
-/// Empty for a promotion whose gate is held, and for one under a pre-epoch
-/// sequential pending id, which is left as it is as a notice under one is.
+/// No end is read for a promotion whose gate is held, and for one under a
+/// pre-epoch sequential pending id, which is left as it is as a notice
+/// under one is.
 async fn gate_ends_no_steward_heard(
     runtime: &UnifiedRuntime,
     promotion: &crate::memory::capabilities::PendingPromotion,
-) -> Vec<crate::runtime::GatingResolutionNotice> {
+) -> UnheardGateEnds {
     use crate::runtime::{GatingRecordedApproval, GatingRequestStanding, GatingResolutionNotice};
 
-    let mut ends = Vec::new();
+    let mut found = UnheardGateEnds {
+        ends: Vec::new(),
+        held_past_its_deadline: false,
+    };
     let mut pending_id = promotion.pending_id.clone();
     if crate::runtime::is_legacy_sequential_pending_id(&pending_id) {
-        return ends;
+        return found;
     }
     for _ in 0..PROMOTION_GATE_HOPS_FOLLOWED {
         let notice = match runtime.gating_request_standing(&pending_id).await {
-            GatingRequestStanding::Held => break,
+            GatingRequestStanding::Held { deadline_passed } => {
+                found.held_past_its_deadline = deadline_passed;
+                break;
+            }
             GatingRequestStanding::Ended {
                 notice,
                 approval: None | Some(GatingRecordedApproval::AsRequested),
@@ -25366,13 +25391,13 @@ async fn gate_ends_no_steward_heard(
             },
         };
         let successor = notice.next_pending_id.clone();
-        ends.push(notice);
+        found.ends.push(notice);
         match successor {
             Some(successor) => pending_id = successor,
             None => break,
         }
     }
-    ends
+    found
 }
 
 /// Settle the promotions of `steward`'s realm whose gate ended while no
@@ -25467,7 +25492,9 @@ async fn settle_promotions_whose_gate_ended(
     }
     let mut replayed = false;
     for promotion in &waiting {
-        for notice in gate_ends_no_steward_heard(runtime, promotion).await {
+        // A gate held past its deadline is ended by the owner's next call
+        // that applies deadlines, and this launch's steward hears of it.
+        for notice in gate_ends_no_steward_heard(runtime, promotion).await.ends {
             tracing::info!(
                 pending_id = %notice.pending_id,
                 record_id = %promotion.record_id,

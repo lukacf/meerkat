@@ -2769,6 +2769,759 @@ mod tests {
         assert_eq!(page.records[0].content, "committed projection");
     }
 
+    /// The text of one fixture entry. Its group's word and six words drawn
+    /// from a small shared vocabulary put the entries near and far from one
+    /// another by degrees, as real text is: entries that are all equally far
+    /// apart leave the index a graph too sparse to search. Three words no
+    /// other entry has make every entry the nearest neighbour of its own
+    /// text.
+    fn entry_text(group: &str, index: usize) -> String {
+        const VOCABULARY: [&str; 16] = [
+            "deploy", "release", "review", "ledger", "schedule", "budget", "roster", "evidence",
+            "incident", "runbook", "handoff", "backlog", "metric", "rollout", "audit", "digest",
+        ];
+        let mut state = group.bytes().fold(
+            u64::try_from(index).unwrap_or(u64::MAX).wrapping_add(1),
+            |state, byte| state.wrapping_mul(31).wrapping_add(u64::from(byte)),
+        );
+        let mut text = format!("{group} {group}{index}a {group}{index}b {group}{index}c");
+        for _ in 0..6 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            text.push(' ');
+            text.push_str(VOCABULARY[usize::try_from(state >> 60).unwrap_or(0)]);
+        }
+        text
+    }
+
+    /// `count` entries of one group, as one batch of the session's scope.
+    fn entry_batch(session_id: &SessionId, group: &str, count: usize) -> MemoryIndexBatch {
+        MemoryIndexBatch::new(
+            MemoryIndexScope::for_session(session_id.clone()),
+            (0..count)
+                .map(|index| request(entry_text(group, index), session_id))
+                .collect(),
+        )
+        .unwrap()
+    }
+
+    /// Write `rows` entries of one group straight into the database, as a
+    /// store that held them before this process started left them. No index
+    /// is built.
+    fn fill_scope_durably(
+        db_path: &std::path::Path,
+        session_id: &SessionId,
+        group: &str,
+        rows: usize,
+    ) {
+        let mut conn = Connection::open(db_path).unwrap();
+        let first: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(point_id) + 1, 0) FROM memory_metadata",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let metadata_json = serde_json::to_vec(&meta(session_id)).unwrap();
+        let session_param = session_id.to_string();
+        let tx = conn.transaction().unwrap();
+        {
+            let mut insert_metadata = tx
+                .prepare(
+                    "INSERT INTO memory_metadata (point_id, metadata_json, session_id) \
+                     VALUES (?1, ?2, ?3)",
+                )
+                .unwrap();
+            let mut insert_text = tx
+                .prepare("INSERT INTO memory_text (point_id, content) VALUES (?1, ?2)")
+                .unwrap();
+            for row in 0..rows {
+                let point_id = first + i64::try_from(row).unwrap();
+                insert_metadata
+                    .execute(params![point_id, metadata_json, session_param])
+                    .unwrap();
+                insert_text
+                    .execute(params![point_id, entry_text(group, row).as_bytes()])
+                    .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+
+    /// An embedding model that counts the texts it embeds, so a row can state
+    /// how much of a scope a publication went through.
+    struct CountingEmbeddingModel {
+        inner: Box<dyn EmbeddingModel>,
+        embedded: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingEmbeddingModel {
+        fn over(inner: impl EmbeddingModel + 'static) -> Arc<Self> {
+            Arc::new(Self {
+                inner: Box::new(inner),
+                embedded: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        /// The texts embedded since the last call.
+        fn take_embedded(&self) -> usize {
+            self.embedded.swap(0, std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl EmbeddingModel for CountingEmbeddingModel {
+        fn dimension(&self) -> usize {
+            self.inner.dimension()
+        }
+
+        fn embed(&self, text: &str) -> Vec<f32> {
+            self.embedded
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.embed(text)
+        }
+    }
+
+    fn counting_store(
+        memory_dir: &std::path::Path,
+        model: &Arc<CountingEmbeddingModel>,
+    ) -> HnswMemoryStore {
+        HnswMemoryStore::open_with_policy(
+            memory_dir,
+            MemoryRankingPolicy::new(
+                Arc::clone(model) as Arc<dyn EmbeddingModel>,
+                HnswParams::default(),
+            ),
+        )
+        .unwrap()
+    }
+
+    /// What a search answers, in order: each hit's text and score.
+    async fn try_answers(
+        store: &HnswMemoryStore,
+        scope: &MemorySearchScope,
+        query: &str,
+    ) -> Result<Vec<(String, f32)>, MemoryStoreError> {
+        Ok(store
+            .search(scope, query, 10)
+            .await?
+            .into_iter()
+            .map(|hit| (hit.content, hit.score))
+            .collect())
+    }
+
+    async fn answers(
+        store: &HnswMemoryStore,
+        scope: &MemorySearchScope,
+        query: &str,
+    ) -> Vec<(String, f32)> {
+        try_answers(store, scope, query).await.unwrap()
+    }
+
+    /// The text of the nearest entry to `query`.
+    async fn nearest(store: &HnswMemoryStore, scope: &MemorySearchScope, query: &str) -> String {
+        store
+            .search(scope, query, 1)
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .map(|hit| hit.content)
+            .unwrap_or_default()
+    }
+
+    /// A finalization's work follows its stage: on a loaded scope it embeds
+    /// the stage's entries and nothing the scope already held, and both are
+    /// found afterwards.
+    #[tokio::test]
+    async fn a_finalization_embeds_its_stage_and_not_the_scope() {
+        let dir = TempDir::new().unwrap();
+        let memory_dir = dir.path().join("memory");
+        let session_id = SessionId::new();
+        let scope = MemorySearchScope::for_session(session_id.clone());
+        let model = CountingEmbeddingModel::over(BagOfWordsEmbeddingModel::new(1024));
+        let store = counting_store(&memory_dir, &model);
+        store
+            .index_scoped_batch(entry_batch(&session_id, "earlier", 200))
+            .await
+            .unwrap();
+        assert_eq!(store.hnsw_point_count(), 200, "the scope is loaded");
+
+        let projection = compaction_projection(&session_id, "parent-cost", "revision-cost");
+        store
+            .stage_compaction_batch(projection.clone(), entry_batch(&session_id, "staged", 20))
+            .await
+            .unwrap();
+        model.take_embedded();
+        let receipt = store.finalize_compaction_batch(&projection).await.unwrap();
+        assert_eq!(receipt.indexed_entries, 20);
+        assert_eq!(
+            model.take_embedded(),
+            20,
+            "a finalization embeds the entries of its stage, not the rows its scope already holds"
+        );
+        assert_eq!(store.hnsw_point_count(), 220);
+        for (group, index) in [
+            ("staged", 0),
+            ("staged", 19),
+            ("earlier", 0),
+            ("earlier", 199),
+        ] {
+            assert_eq!(
+                nearest(&store, &scope, &entry_text(group, index)).await,
+                entry_text(group, index)
+            );
+        }
+    }
+
+    /// A finalization of a scope this store has not loaded builds no index:
+    /// the rows are durable, and the first use loads the scope from them, the
+    /// stage's rows included.
+    #[tokio::test]
+    async fn a_finalization_of_an_unloaded_scope_builds_no_index() {
+        let dir = TempDir::new().unwrap();
+        let memory_dir = dir.path().join("memory");
+        let session_id = SessionId::new();
+        let scope = MemorySearchScope::for_session(session_id.clone());
+        let model = CountingEmbeddingModel::over(BagOfWordsEmbeddingModel::new(1024));
+        {
+            let store = counting_store(&memory_dir, &model);
+            store
+                .index_scoped_batch(entry_batch(&session_id, "earlier", 200))
+                .await
+                .unwrap();
+        }
+
+        let store = counting_store(&memory_dir, &model);
+        let projection = compaction_projection(&session_id, "parent-unloaded", "revision-unloaded");
+        store
+            .stage_compaction_batch(projection.clone(), entry_batch(&session_id, "staged", 20))
+            .await
+            .unwrap();
+        model.take_embedded();
+        let receipt = store.finalize_compaction_batch(&projection).await.unwrap();
+        assert_eq!(receipt.indexed_entries, 20);
+        assert_eq!(
+            model.take_embedded(),
+            0,
+            "a finalization of an unloaded scope embeds nothing"
+        );
+        assert_eq!(
+            store.hnsw_index_count(),
+            0,
+            "the scope stays unloaded until its first use"
+        );
+
+        assert_eq!(
+            nearest(&store, &scope, &entry_text("staged", 7)).await,
+            entry_text("staged", 7)
+        );
+        assert_eq!(
+            model.take_embedded(),
+            221,
+            "the first search embeds its query and every row of the scope once"
+        );
+        assert_eq!(store.hnsw_point_count(), 220);
+        assert_eq!(
+            nearest(&store, &scope, &entry_text("earlier", 123)).await,
+            entry_text("earlier", 123)
+        );
+    }
+
+    /// An entry whose embedding cannot match is a durable row with no point
+    /// in the index. The scope still counts as current after it, so the next
+    /// finalization embeds its own stage only.
+    #[tokio::test]
+    async fn unmatchable_entries_leave_a_loaded_scope_current() {
+        let dir = TempDir::new().unwrap();
+        let memory_dir = dir.path().join("memory");
+        let session_id = SessionId::new();
+        let scope = MemorySearchScope::for_session(session_id.clone());
+        let model = CountingEmbeddingModel::over(ZeroForOpaqueModel {
+            inner: BagOfWordsEmbeddingModel::new(1024),
+        });
+        let store = counting_store(&memory_dir, &model);
+        store
+            .index_scoped_batch(batch(&session_id, &["opaque", "apple pie recipe"]))
+            .await
+            .unwrap();
+        assert_eq!(store.hnsw_point_count(), 1);
+
+        let first = compaction_projection(&session_id, "parent-opaque-a", "revision-opaque-a");
+        store
+            .stage_compaction_batch(
+                first.clone(),
+                batch(&session_id, &["opaque", "banana bread recipe"]),
+            )
+            .await
+            .unwrap();
+        model.take_embedded();
+        store.finalize_compaction_batch(&first).await.unwrap();
+        assert_eq!(model.take_embedded(), 2);
+        assert_eq!(store.hnsw_point_count(), 2);
+
+        let second = compaction_projection(&session_id, "parent-opaque-b", "revision-opaque-b");
+        store
+            .stage_compaction_batch(second.clone(), batch(&session_id, &["cherry tart recipe"]))
+            .await
+            .unwrap();
+        store.finalize_compaction_batch(&second).await.unwrap();
+        assert_eq!(
+            model.take_embedded(),
+            1,
+            "rows without a point do not make the scope look changed"
+        );
+        assert_eq!(store.hnsw_point_count(), 3);
+        for text in [
+            "apple pie recipe",
+            "banana bread recipe",
+            "cherry tart recipe",
+        ] {
+            assert_eq!(nearest(&store, &scope, text).await, text);
+        }
+        assert_eq!(
+            store
+                .enumerate_scoped(&scope, enumeration(10, 0))
+                .await
+                .unwrap()
+                .records
+                .len(),
+            5,
+            "the unmatchable entries are durable rows all the same"
+        );
+    }
+
+    /// The fastest of three finalizations of a twenty-entry stage on a loaded
+    /// scope of `rows` rows.
+    async fn fastest_finalization_on_a_loaded_scope(rows: usize) -> Duration {
+        let dir = TempDir::new().unwrap();
+        let memory_dir = dir.path().join("memory");
+        let db_path = memory_dir.join("memory.sqlite3");
+        let session_id = SessionId::new();
+        let scope = MemorySearchScope::for_session(session_id.clone());
+        // A light policy: the scope's own load, which this row does not
+        // time, stays affordable at ten thousand rows.
+        let store = HnswMemoryStore::open_with_policy(
+            &memory_dir,
+            MemoryRankingPolicy::new(
+                Arc::new(BagOfWordsEmbeddingModel::new(64)),
+                HnswParams {
+                    max_nb_connection: 8,
+                    max_layer: 8,
+                    ef_construction: 16,
+                    ef_search: 16,
+                },
+            ),
+        )
+        .unwrap();
+        fill_scope_durably(&db_path, &session_id, "earlier", rows);
+        // The first search loads the scope.
+        store
+            .search(&scope, &entry_text("earlier", rows / 2), 1)
+            .await
+            .unwrap();
+        assert_eq!(store.hnsw_point_count(), rows);
+
+        let mut fastest = Duration::MAX;
+        for round in 0..3 {
+            let projection = compaction_projection(
+                &session_id,
+                &format!("parent-time-{round}"),
+                &format!("revision-time-{round}"),
+            );
+            store
+                .stage_compaction_batch(
+                    projection.clone(),
+                    entry_batch(&session_id, &format!("staged{round}x"), 20),
+                )
+                .await
+                .unwrap();
+            let started = std::time::Instant::now();
+            let receipt = store.finalize_compaction_batch(&projection).await.unwrap();
+            fastest = fastest.min(started.elapsed());
+            assert_eq!(receipt.indexed_entries, 20);
+        }
+        assert_eq!(store.hnsw_point_count(), rows + 60);
+        fastest
+    }
+
+    /// A finalization's time does not follow the scope: a stage of twenty
+    /// entries takes about as long on a scope of ten thousand rows as on one
+    /// of five hundred. The bound is loose, five times the small scope's time
+    /// and a quarter of a second, so that a loaded host passes it; a pass
+    /// over the large scope's rows takes many times longer. The scopes are
+    /// no larger because the row has to load them first.
+    #[tokio::test]
+    async fn a_finalization_takes_no_longer_on_a_large_scope() {
+        let small = fastest_finalization_on_a_loaded_scope(500).await;
+        let large = fastest_finalization_on_a_loaded_scope(10_000).await;
+        assert!(
+            large <= small * 5 + Duration::from_millis(250),
+            "a twenty-entry finalization took {large:?} on a scope of 10,000 rows and {small:?} on one of 500"
+        );
+    }
+
+    /// After a finalization the store answers searches exactly as a store
+    /// that builds its index from the database does: the same hits with the
+    /// same scores in the same order, for queries that land on the stages'
+    /// entries, on earlier ones and across both. Each probed entry is the
+    /// first hit of its own text.
+    ///
+    /// The index library draws a point's level from a fixed seed, so the same
+    /// rows inserted in the same order build the same graph: a live index
+    /// extended in id order and one rebuilt in id order do not differ.
+    #[tokio::test]
+    async fn a_finalization_answers_searches_as_a_rebuild_from_the_database_does() {
+        let dir = TempDir::new().unwrap();
+        let memory_dir = dir.path().join("memory");
+        let session_id = SessionId::new();
+        let scope = MemorySearchScope::for_session(session_id.clone());
+        let store = HnswMemoryStore::open(&memory_dir).unwrap();
+        store
+            .index_scoped_batch(entry_batch(&session_id, "earlier", 80))
+            .await
+            .unwrap();
+        // Two stages, so the second finalization extends an index the first
+        // one already extended.
+        for (name, count) in [("staged", 16), ("later", 8)] {
+            let projection = compaction_projection(
+                &session_id,
+                &format!("parent-{name}"),
+                &format!("revision-{name}"),
+            );
+            store
+                .stage_compaction_batch(projection.clone(), entry_batch(&session_id, name, count))
+                .await
+                .unwrap();
+            let receipt = store.finalize_compaction_batch(&projection).await.unwrap();
+            assert_eq!(receipt.indexed_entries, count);
+        }
+        assert_eq!(store.hnsw_point_count(), 104);
+
+        // A store opened on the same files builds its index from the database.
+        let rebuilt = HnswMemoryStore::open(&memory_dir).unwrap();
+        let general = [
+            "staged".to_string(),
+            "earlier".to_string(),
+            "later staged earlier".to_string(),
+            format!("{} {}", entry_text("staged", 3), entry_text("earlier", 57)),
+            "no entry holds any of these words".to_string(),
+        ];
+        for query in &general {
+            assert_eq!(
+                answers(&store, &scope, query).await,
+                answers(&rebuilt, &scope, query).await,
+                "query {query:?}"
+            );
+        }
+        // Every entry of both stages and every fourth earlier one, by its own
+        // text: found first, and answered as the rebuilt store answers it.
+        let own_texts = (0..80)
+            .step_by(4)
+            .map(|index| entry_text("earlier", index))
+            .chain((0..16).map(|index| entry_text("staged", index)))
+            .chain((0..8).map(|index| entry_text("later", index)));
+        for query in own_texts {
+            let answered = answers(&store, &scope, &query).await;
+            assert_eq!(
+                answered.first().map(|(text, _score)| text),
+                Some(&query),
+                "an entry is the first hit of its own text"
+            );
+            assert_eq!(
+                answered,
+                answers(&rebuilt, &scope, &query).await,
+                "query {query:?}"
+            );
+        }
+        assert_eq!(rebuilt.hnsw_point_count(), 104);
+    }
+
+    /// A finalization that stops after its transaction and before it updates
+    /// the live index, as a process that died there, leaves a store that
+    /// answers after a reopen as the completed finalization does.
+    #[tokio::test]
+    async fn a_finalization_interrupted_before_its_index_update_answers_the_same_after_a_reopen() {
+        let dir = TempDir::new().unwrap();
+        let memory_dir = dir.path().join("memory");
+        let session_id = SessionId::new();
+        let scope = MemorySearchScope::for_session(session_id.clone());
+        let projection =
+            compaction_projection(&session_id, "parent-interrupted", "revision-interrupted");
+        let store = Arc::new(HnswMemoryStore::open(&memory_dir).unwrap());
+        store
+            .index_scoped_batch(entry_batch(&session_id, "earlier", 60))
+            .await
+            .unwrap();
+        store
+            .stage_compaction_batch(projection.clone(), entry_batch(&session_id, "staged", 20))
+            .await
+            .unwrap();
+
+        let pause = store.arm_finalize_publish_pause();
+        let finalizing = Arc::clone(&store);
+        let finalize_projection = projection.clone();
+        let finalize = tokio::spawn(async move {
+            finalizing
+                .finalize_compaction_batch(&finalize_projection)
+                .await
+        });
+        wait_for_pause(&pause).await;
+
+        // A store opened on the same files now is the reopen after that
+        // death: the transaction is committed, no live index was updated.
+        // What it answers is read here and judged after the paused
+        // finalization is released, so a failed expectation cannot leave it
+        // paused.
+        let mut queries = vec!["staged".to_string(), "earlier staged".to_string()];
+        queries.extend((0..20).map(|index| entry_text("staged", index)));
+        queries.extend((0..60).step_by(7).map(|index| entry_text("earlier", index)));
+        let mut after_reopen = Vec::new();
+        let mut rows_after_reopen = None;
+        if let Ok(reopened) = HnswMemoryStore::open(&memory_dir) {
+            for query in &queries {
+                after_reopen.push(try_answers(&reopened, &scope, query).await);
+            }
+            rows_after_reopen = reopened
+                .enumerate_scoped(&scope, enumeration(200, 0))
+                .await
+                .ok()
+                .map(|page| page.records.len());
+        }
+
+        release_pause(&pause).await;
+        assert_eq!(finalize.await.unwrap().unwrap().indexed_entries, 20);
+        assert_eq!(rows_after_reopen, Some(80));
+        assert_eq!(after_reopen.len(), queries.len());
+        for (query, reopened_answer) in queries.iter().zip(after_reopen) {
+            let reopened_answer = reopened_answer.unwrap();
+            if query.starts_with("staged staged") {
+                assert_eq!(
+                    reopened_answer.first().map(|(text, _score)| text),
+                    Some(query),
+                    "the reopened store finds the stage's entry by its own text"
+                );
+            }
+            assert_eq!(
+                answers(&store, &scope, query).await,
+                reopened_answer,
+                "query {query:?}"
+            );
+        }
+    }
+
+    /// A live index that another store's writes left behind is not extended:
+    /// the finalization builds it from the database again, so the other
+    /// store's rows are found too.
+    #[tokio::test]
+    async fn a_finalization_rebuilds_a_scope_another_store_wrote_to() {
+        let dir = TempDir::new().unwrap();
+        let memory_dir = dir.path().join("memory");
+        let session_id = SessionId::new();
+        let scope = MemorySearchScope::for_session(session_id.clone());
+        let store = HnswMemoryStore::open(&memory_dir).unwrap();
+        store
+            .index_scoped_batch(entry_batch(&session_id, "earlier", 40))
+            .await
+            .unwrap();
+
+        let other = HnswMemoryStore::open(&memory_dir).unwrap();
+        other
+            .index_scoped_batch(entry_batch(&session_id, "foreign", 10))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.hnsw_point_count(),
+            40,
+            "this store's live index has not seen the other store's rows"
+        );
+
+        let projection = compaction_projection(&session_id, "parent-foreign", "revision-foreign");
+        store
+            .stage_compaction_batch(projection.clone(), entry_batch(&session_id, "staged", 20))
+            .await
+            .unwrap();
+        store.finalize_compaction_batch(&projection).await.unwrap();
+        assert_eq!(store.hnsw_point_count(), 70);
+        for (group, index) in [("earlier", 3), ("foreign", 4), ("staged", 5)] {
+            assert_eq!(
+                nearest(&store, &scope, &entry_text(group, index)).await,
+                entry_text(group, index)
+            );
+        }
+    }
+
+    /// A stage another store finalized is finalized already for this one:
+    /// its own finalization moves nothing and brings its live index up to
+    /// the rows.
+    #[tokio::test]
+    async fn a_repeated_finalization_reaches_an_index_the_first_one_did_not() {
+        let dir = TempDir::new().unwrap();
+        let memory_dir = dir.path().join("memory");
+        let session_id = SessionId::new();
+        let scope = MemorySearchScope::for_session(session_id.clone());
+        let store = HnswMemoryStore::open(&memory_dir).unwrap();
+        store
+            .index_scoped_batch(entry_batch(&session_id, "earlier", 40))
+            .await
+            .unwrap();
+        let projection = compaction_projection(&session_id, "parent-repeat", "revision-repeat");
+        store
+            .stage_compaction_batch(projection.clone(), entry_batch(&session_id, "staged", 20))
+            .await
+            .unwrap();
+
+        let other = HnswMemoryStore::open(&memory_dir).unwrap();
+        assert_eq!(
+            other
+                .finalize_compaction_batch_reporting(&projection)
+                .await
+                .unwrap()
+                .len(),
+            20
+        );
+        assert_eq!(store.hnsw_point_count(), 40);
+
+        let receipt = store.finalize_compaction_batch(&projection).await.unwrap();
+        assert_eq!(receipt.indexed_entries, 20);
+        assert_eq!(store.hnsw_point_count(), 60);
+        assert_eq!(
+            store
+                .enumerate_scoped(&scope, enumeration(200, 0))
+                .await
+                .unwrap()
+                .records
+                .len(),
+            60,
+            "the repeated finalization added no row"
+        );
+        for (group, index) in [("earlier", 11), ("staged", 0), ("staged", 19)] {
+            assert_eq!(
+                nearest(&store, &scope, &entry_text(group, index)).await,
+                entry_text(group, index)
+            );
+        }
+    }
+
+    /// A drop of the scope by another store, committed between a
+    /// finalization's transaction and its update of a loaded live index,
+    /// wins: the finalizing store serves nothing of the scope afterwards.
+    #[tokio::test]
+    async fn a_drop_by_another_store_wins_over_a_loaded_scope_finalization() {
+        let dir = TempDir::new().unwrap();
+        let memory_dir = dir.path().join("memory");
+        let session_id = SessionId::new();
+        let owner = MemoryOwner::canonical_session(session_id.clone());
+        let scope = MemorySearchScope::for_session(session_id.clone());
+        let projection = compaction_projection(&session_id, "parent-dropped", "revision-dropped");
+        let finalizing = Arc::new(HnswMemoryStore::open(&memory_dir).unwrap());
+        finalizing
+            .index_scoped_batch(entry_batch(&session_id, "earlier", 40))
+            .await
+            .unwrap();
+        finalizing
+            .stage_compaction_batch(projection.clone(), entry_batch(&session_id, "staged", 20))
+            .await
+            .unwrap();
+
+        let pause = finalizing.arm_finalize_publish_pause();
+        let finalizing_task_store = Arc::clone(&finalizing);
+        let finalize_projection = projection.clone();
+        let finalize_task = tokio::spawn(async move {
+            finalizing_task_store
+                .finalize_compaction_batch(&finalize_projection)
+                .await
+        });
+        wait_for_pause(&pause).await;
+
+        // Judged after the paused finalization is released, so a failed
+        // expectation cannot leave it paused.
+        let dropped = match HnswMemoryStore::open(&memory_dir) {
+            Ok(deleting) => deleting.drop_scope(&owner).await,
+            Err(error) => Err(error),
+        };
+        release_pause(&pause).await;
+        assert_eq!(dropped.unwrap().dropped_entries, 60);
+        assert_eq!(finalize_task.await.unwrap().unwrap().indexed_entries, 20);
+
+        for (group, index) in [("earlier", 3), ("staged", 5)] {
+            assert!(
+                finalizing
+                    .search(&scope, &entry_text(group, index), 10)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "the tombstone fences the live index the finalization updated after the drop"
+            );
+        }
+        assert!(
+            finalizing
+                .enumerate_scoped(&scope, enumeration(10, 0))
+                .await
+                .unwrap()
+                .records
+                .is_empty()
+        );
+    }
+
+    /// A finalization is a publication attempt on a poisoned scope: while a
+    /// durable row cannot be read it fails typed and the scope stays
+    /// poisoned, and once the row is readable the next one serves the scope
+    /// from the database again, its own stage included.
+    #[tokio::test]
+    async fn a_finalization_heals_a_poisoned_scope() {
+        let dir = TempDir::new().unwrap();
+        let memory_dir = dir.path().join("memory");
+        let db_path = memory_dir.join("memory.sqlite3");
+        let store = HnswMemoryStore::open(&memory_dir).unwrap();
+        let session_id = SessionId::new();
+        let scope = MemorySearchScope::for_session(session_id.clone());
+        store
+            .index_scoped(request("survivor pending corruption", &session_id))
+            .await
+            .unwrap();
+        corrupt_text_bytes(&db_path, &[0xff, 0x00, 0x41]);
+        store.arm_hnsw_insert_failure_after(1);
+        let doomed = batch(&session_id, &["doomed one", "doomed two"]);
+        let err = store.index_scoped_batch(doomed).await.unwrap_err();
+        assert_eq!(err.error_code(), "memory_scope_repair_failed");
+        store.arm_hnsw_insert_failure_after(-1);
+        let err = store.search(&scope, "survivor", 5).await.unwrap_err();
+        assert_eq!(err.error_code(), "memory_scope_poisoned");
+
+        let projection = compaction_projection(&session_id, "parent-poison", "revision-poison");
+        store
+            .stage_compaction_batch(
+                projection.clone(),
+                batch(&session_id, &["staged entry after poison"]),
+            )
+            .await
+            .unwrap();
+        let err = store
+            .finalize_compaction_batch(&projection)
+            .await
+            .unwrap_err();
+        assert_eq!(err.error_code(), "memory_text_corruption");
+        let err = store.search(&scope, "survivor", 5).await.unwrap_err();
+        assert_eq!(err.error_code(), "memory_scope_poisoned");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE memory_text SET content = ?1 WHERE point_id = \
+                 (SELECT MIN(point_id) FROM memory_text)",
+                params![b"survivor restored text".as_slice()],
+            )
+            .unwrap();
+        }
+        let receipt = store.finalize_compaction_batch(&projection).await.unwrap();
+        assert_eq!(receipt.indexed_entries, 1);
+        for text in ["survivor restored text", "staged entry after poison"] {
+            assert_eq!(nearest(&store, &scope, text).await, text);
+        }
+        assert_eq!(store.hnsw_point_count(), 2);
+    }
+
     #[tokio::test]
     async fn test_hnsw_index_and_search() {
         let dir = TempDir::new().unwrap();

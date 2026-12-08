@@ -953,7 +953,7 @@ several phases does not establish which shared phase was exercised. The seven
 machines requiring all-transition coverage retain that separate successor
 gate.
 
-The CI profile currently leaves 153 unresolved MeerkatMachine pairs and 63
+The CI profile currently leaves 143 unresolved MeerkatMachine pairs and 63
 MobMachine pairs blocked by empty domains. Every other machine has a zero
 allowance. The Mob count includes pairs whose record domains alias empty
 operators, not just literal empty sets in the configuration. A per-machine
@@ -1012,12 +1012,13 @@ WorkDeclaredRows release pair through a positive existential condition, leaving
 289 unresolved pairs. Those checker improvements add no reachable-state
 coverage. The image terminal guard repair removes fifteen real overlaps,
 leaving 274 pairs, and adds a separate witness described below. Quantified
-complements then remove eight checker gaps, leaving 266. The measured
-action-firing ratchet now allows 72 unresolved pairs with neither action firing
-for MeerkatMachine and 76 for MobMachine, and zero for every other machine: 148
-of 266 in total. This differs from the 216 pairs blocked by empty domains in
-the ordinary CI profiles. The nightly lane does not claim that all 266 pairs
-have been exercised, or that one representative owner covers every claim.
+complements then remove eight checker gaps, leaving 266. Record-field
+congruence removes ten more, leaving 256. The measured action-firing ratchet
+now allows 62 unresolved pairs with neither action firing for MeerkatMachine
+and 76 for MobMachine, and zero for every other machine: 138 of 256 in total.
+This differs from the 206 pairs blocked by empty domains in the ordinary CI
+profiles. The nightly lane does not claim that all 256 pairs have been
+exercised, or that one representative owner covers every claim.
 
 The declared-rows proof extracts only scalar conditions independent of the
 existential's bound row. Removing binder-dependent atoms weakens the positive
@@ -1056,8 +1057,40 @@ structural proof adds no claim about reachable host-placement states.
 The positive release witness explored 6,678 generated states and 566 distinct
 states in 11 seconds locally. The profile contract and four real TLC controls
 took 59 seconds; another 75 local seconds are reserved for the supplement and
-controls within the existing 80-minute Meerkat group budget. That is a projected
+controls in the 80-minute Meerkat budget used for that addition. That is a projected
 hosted allowance, not a measured hosted run.
+
+Record equality also propagates to matching field projections, including
+nested projections, until the finite equality classes stop changing. Equal
+fields do not imply equal records; different fields and unrelated records
+remain independent. An independent record interpreter checks the rule against
+64 environments and 4,883 jointly satisfiable pairs. This closes ten handoff
+pairs: claim, realization and denial versus their replays in Idle, Attached and
+Running, plus unresolved archival versus its replay in Retired. Removing the
+stored-record identity guard prevents each proof. Runtime guards remain
+unchanged.
+
+A separate handoff TLC witness retains the original initializer, checked
+actions and invariants. It reaches the three live phases and unresolved
+retirement through original lifecycle actions, supplies five valid record
+shapes for one request, and retains Deep cardinality bounds and eight steps.
+All 31 selected import, decision and replay actions must generate checked
+successors, independently of the static baseline. The canonical sweep and its
+empty payload-domain census stay separate. This covers the selected request
+and lifecycle paths, not arbitrary request identities or concurrent handoffs.
+
+Removing the Running realization replay must fail the action-coverage
+requirement even when invariants pass. Four controls remove the stored-record
+identity guard from the claim, realization, denial and archival replay actions
+and their corresponding guard predicates; each must violate
+`NoAmbiguousTransition`. These six real TLC runs execute once in the Meerkat
+group, or an ungrouped local Make run, with `--no-tests=fail`.
+
+The positive handoff witness explored 186 generated and 67 distinct states in
+11 seconds locally. Its profile contract and six real TLC controls took 82
+seconds. Reserving another 100 local seconds increases the Meerkat group from
+80 to 85 minutes under the existing slow-runner projection, setup allowance
+and margin. This is a projected hosted allowance, not a hosted measurement.
 
 Baseline reasons can name a conjunction as `invariant:first+second`; every
 name must identify a distinct invariant declared by that machine. This records

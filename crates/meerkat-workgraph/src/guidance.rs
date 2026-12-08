@@ -387,12 +387,17 @@ mod tests {
     #[test]
     fn the_text_states_how_work_is_taken_and_closed() {
         let text = text();
+        // An offer wakes nobody: an acceptor that looks for one by reading
+        // its pending offers again and again spends its turn on reads that
+        // answer nothing. The read has its two occasions and is never made
+        // in a loop, as the offerer's read of its order is not.
+        let pending = WorkOrderToolContract::Pending.name();
         assert!(
-            text.contains(
-                "When you start work, and whenever a party tells you of an order, call \
-                 `workgraph_order_pending`."
-            ),
-            "the text says when to read the pending offers"
+            text.contains(&format!(
+                "Call `{pending}` once when your turn begins and when a party tells you of an \
+                 order, never in a loop."
+            )),
+            "the text says when to read the pending offers, and that the read is no loop"
         );
         assert!(
             text.contains("do not start ordered work before you accepted it"),

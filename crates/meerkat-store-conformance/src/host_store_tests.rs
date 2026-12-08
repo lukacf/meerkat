@@ -638,6 +638,11 @@ struct Shape {
     /// Whether the handle refuses a commit under any token none of its own
     /// acquires returned as `Invalid`, a superseded token included.
     refuses_every_commit_of_another_handles_token: bool,
+    /// Whether the handle's exclusive acquire, held by exactly the grant an
+    /// earlier call on this handle was not returned, voids that grant by
+    /// granting the next number over it, and carries what remained of its
+    /// lease.
+    grants_over_its_own_unreturned_grant: bool,
     /// A batch the handle lands though the store refuses it.
     lands: Lands,
     /// Whether the store grants a token nobody asked for, by a takeover,
@@ -710,6 +715,12 @@ enum AfterFiveLapses {
     /// The store's grant where no lease is live, carrying a superseded
     /// lease all the same.
     GrantsWithALease,
+    /// The same at every fresh exclusive acquire from the fifth lapse on.
+    GrantsWithALeaseEveryTime,
+    /// Where no lease is live, a grant the store never made: the number
+    /// above the highest token, carrying a superseded lease. The highest
+    /// token is still the current one.
+    NamesAGrantItNeverMade,
 }
 
 impl Shape {
@@ -729,6 +740,7 @@ impl Shape {
             after_a_void: AfterAVoid::KeepsTheFence,
             serves_only_its_own_tokens: false,
             refuses_every_commit_of_another_handles_token: false,
+            grants_over_its_own_unreturned_grant: false,
             lands: Lands::Nothing,
             meets_a_foreign_grant: false,
         }
@@ -799,6 +811,13 @@ impl Shape {
     const fn refusing_every_commit_of_another_handles_token(self) -> Self {
         Self {
             refuses_every_commit_of_another_handles_token: true,
+            ..self
+        }
+    }
+
+    const fn granting_over_its_own_unreturned_grant(self) -> Self {
+        Self {
+            grants_over_its_own_unreturned_grant: true,
             ..self
         }
     }
@@ -928,6 +947,9 @@ struct SteppedAcquire {
     owes: Mutex<Option<FenceToken>>,
     /// The commits this handle answered `FencedOut`.
     fenced_out: Mutex<BTreeSet<CommitId>>,
+    /// Acquires on this handle whose caller dropped them before they
+    /// answered: the handle knows it sent a request nobody was returned.
+    unreturned: AtomicU64,
 }
 
 impl SteppedAcquire {
@@ -1126,6 +1148,7 @@ impl HostStoreFactory for SteppedAcquireFactory {
             returned: Mutex::new(BTreeSet::new()),
             owes: Mutex::new(None),
             fenced_out: Mutex::new(BTreeSet::new()),
+            unreturned: AtomicU64::new(0),
         }))
     }
 
@@ -1232,8 +1255,10 @@ impl SteppedAcquire {
         }
         // It reads the fence and applies its mode to it.
         let (above, lease) = self.inner.fence();
+        let lapses = self.seen.lapses.load(Ordering::SeqCst);
+        let every_time = self.shape.after_five_lapses == AfterFiveLapses::GrantsWithALeaseEveryTime;
         let after_five_lapses =
-            if mode == AcquireMode::Exclusive && self.seen.lapses.load(Ordering::SeqCst) == 5 {
+            if mode == AcquireMode::Exclusive && (lapses == 5 || (every_time && lapses > 5)) {
                 self.shape.after_five_lapses
             } else {
                 AfterFiveLapses::AsTheStore
@@ -1261,11 +1286,19 @@ impl SteppedAcquire {
                 });
             }
             // No lease is live, and the grant carries one all the same.
-            AfterFiveLapses::GrantsWithALease => {
+            AfterFiveLapses::GrantsWithALease | AfterFiveLapses::GrantsWithALeaseEveryTime => {
                 let grant = self.inner.acquire_fence(mode).await?;
                 return Ok(FenceGrant {
                     superseded_lease: self.inner.fence_timing().lease(),
                     ..grant
+                });
+            }
+            // No lease is live, and the handle answers a grant the store
+            // never made.
+            AfterFiveLapses::NamesAGrantItNeverMade => {
+                return Ok(FenceGrant {
+                    token: FenceToken::new(above.get() + 1),
+                    superseded_lease: self.inner.fence_timing().lease(),
                 });
             }
             AfterFiveLapses::AsTheStore | AfterFiveLapses::NamesNoLeaseLeft => {}
@@ -1433,11 +1466,37 @@ impl SteppedAcquire {
     fn told(&self) -> std::sync::MutexGuard<'_, Option<FenceToken>> {
         self.told.lock().unwrap_or_else(PoisonError::into_inner)
     }
-}
 
-#[async_trait]
-impl HostStore for SteppedAcquire {
-    async fn acquire_fence(&self, mode: AcquireMode) -> Result<FenceGrant, HostStoreError> {
+    /// The handle's acquire, as its shape goes about it.
+    async fn acquire(&self, mode: AcquireMode) -> Result<FenceGrant, HostStoreError> {
+        if self.shape.grants_over_its_own_unreturned_grant
+            && mode == AcquireMode::Exclusive
+            && self.unreturned.load(Ordering::SeqCst) > 0
+        {
+            let (above, lease) = self.inner.fence();
+            let late = *self
+                .seen
+                .late_grant
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let its_own = *self.owes() == Some(above) || late == Some(above);
+            if its_own && !lease.is_zero() {
+                // Held by exactly the grant an earlier call on this handle
+                // was not returned: the handle voids it by granting the next
+                // number over it, and the grant carries what remained of the
+                // voided grant's lease.
+                self.owes().take();
+                self.seen
+                    .late_grant
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                self.voided().push(above);
+                let grant = self.inner.acquire_fence(AcquireMode::Takeover).await?;
+                self.returned().insert(grant.token);
+                return Ok(grant);
+            }
+        }
         self.void_what_it_owes(At::Acquire);
         if self.shape.meets_a_foreign_grant
             && mode == AcquireMode::Exclusive
@@ -1465,6 +1524,18 @@ impl HostStore for SteppedAcquire {
         if let Ok(grant) = &answer {
             self.returned().insert(grant.token);
         }
+        answer
+    }
+}
+
+#[async_trait]
+impl HostStore for SteppedAcquire {
+    async fn acquire_fence(&self, mode: AcquireMode) -> Result<FenceGrant, HostStoreError> {
+        // A call its caller drops before it answers is one this handle was
+        // not returned.
+        let unreturned = Dropped::here(&self.unreturned);
+        let answer = self.acquire(mode).await;
+        unreturned.passed();
         answer
     }
 
@@ -2273,12 +2344,15 @@ async fn store_granting_a_token_after_every_lapse_meets_the_rows_bound() {
 }
 
 // An acquire that answers before its drop point is an ordinary grant only
-// with no lease superseded: every lease had lapsed. A handle whose grant
-// carries one all the same fails there.
+// with no lease superseded: every lease had lapsed. While the row has
+// dropped no acquire, no grant exists that a call was not returned, so a
+// grant that carries a lease all the same fails there. Behind these handles
+// the acquire answers at its first poll, so no pass drops one.
 #[tokio::test]
 async fn store_answering_an_early_grant_with_a_superseded_lease_fails_the_host_store_chapter() {
-    let shape =
-        Shape::leaving(Leaves::Nothing).after_five_lapses(AfterFiveLapses::GrantsWithALease);
+    let shape = Shape::leaving(Leaves::Nothing)
+        .answering_at_once()
+        .after_five_lapses(AfterFiveLapses::GrantsWithALease);
     let factory = SteppedAcquireFactory::new(shape).dropping_at(&[AcquireDrop::AfterWakes(1)]);
     let failure = chapters::host_store(&factory)
         .await
@@ -2290,11 +2364,138 @@ async fn store_answering_an_early_grant_with_a_superseded_lease_fails_the_host_s
         failure.detail()
     );
     assert!(
-        said(&factory, 1, "the handle's takeover answered token"),
+        said(
+            &factory,
+            1,
+            "the acquire answered before its drop at its first wait, with token"
+        ),
         "{:?}",
         factory.notes_of("pass 1: ")
     );
     assert_eq!(factory.notes_of("pass 2: "), Vec::<String>::new());
+    assert_eq!(
+        factory.seen.dropped_before_read.load(Ordering::SeqCst)
+            + factory.seen.dropped_before_grant.load(Ordering::SeqCst)
+            + factory.seen.dropped_after_grant.load(Ordering::SeqCst),
+        0,
+        "the row dropped no acquire"
+    );
+}
+
+// A store may void, in a handle's next acquire, the grant an earlier call on
+// that handle was not returned, and grant above it: the new grant carries
+// what remained of the voided grant's lease. Here the store grants the
+// acquire the first pass dropped once the second pass has let every lease
+// lapse, and the second pass's own acquire, held by exactly that grant,
+// answers so. The row takes that answer once it has dropped an acquire: the
+// old token's renew is fenced out naming the new grant, the holder goes on
+// under it, every lease lapses once more, and the pass drops its acquire at
+// its point all the same.
+#[tokio::test]
+async fn store_granting_over_its_handles_own_unreturned_grant_passes_the_host_store_chapter() {
+    let shape = Shape::leaving(Leaves::NothingGrantedAtTheNextLapse)
+        .waiting_before_its_read()
+        .granting_over_its_own_unreturned_grant();
+    let factory = SteppedAcquireFactory::new(shape).dropping_at(&[AcquireDrop::AfterWakes(1)]);
+    chapters::host_store(&factory)
+        .await
+        .unwrap_or_else(|failure| panic!("{shape:?} must satisfy the chapter: {failure}"));
+    assert_eq!(factory.seen.granted_late.load(Ordering::SeqCst), 1);
+    for fragment in [
+        "the store voided a grant no call was returned and granted token",
+        "a renew of the superseded token",
+        "the acquire was dropped after 1 wake",
+        "the probe commit is visible",
+    ] {
+        assert!(
+            said(&factory, 2, fragment),
+            "the second pass says {fragment:?}: {:?}",
+            factory.notes_of("pass 2: ")
+        );
+    }
+    assert_eq!(
+        factory
+            .seen
+            .voided
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len(),
+        1,
+        "the handle voided the late grant"
+    );
+    assert_eq!(factory.seen.lapses.load(Ordering::SeqCst), 6);
+}
+
+// Once the row has dropped an acquire it cannot tell that answer from a
+// grant that carries a lease no grant left, so it takes both: behind these
+// handles the first pass drops its acquire, and the second pass's acquire is
+// granted carrying a lease though no lease is live.
+#[tokio::test]
+async fn an_early_grant_with_a_lease_is_taken_for_a_void_once_an_acquire_was_dropped() {
+    let shape =
+        Shape::leaving(Leaves::Nothing).after_five_lapses(AfterFiveLapses::GrantsWithALease);
+    let factory = SteppedAcquireFactory::new(shape).dropping_at(&[AcquireDrop::AfterWakes(1)]);
+    chapters::host_store(&factory)
+        .await
+        .unwrap_or_else(|failure| panic!("{shape:?} must satisfy the chapter: {failure}"));
+    assert!(
+        said(
+            &factory,
+            2,
+            "the store voided a grant no call was returned and granted token"
+        ) && said(&factory, 2, "the acquire was dropped after 1 wake"),
+        "{:?}",
+        factory.notes_of("pass 2: ")
+    );
+    assert_eq!(factory.seen.lapses.load(Ordering::SeqCst), 6);
+}
+
+// The answer is a grant: the store made it, and the token it supersedes is
+// fenced out. A handle that answers a number the store never granted, with
+// a lease, leaves the holder's token current, and fails at its renew.
+#[tokio::test]
+async fn store_answering_a_grant_it_never_made_fails_the_host_store_chapter() {
+    let shape =
+        Shape::leaving(Leaves::Nothing).after_five_lapses(AfterFiveLapses::NamesAGrantItNeverMade);
+    let factory = SteppedAcquireFactory::new(shape).dropping_at(&[AcquireDrop::AfterWakes(1)]);
+    let failure = chapters::host_store(&factory)
+        .await
+        .expect_err("a grant the store never made fails the second pass");
+    assert_eq!(failure.step(), "an_acquire_dropped_part_way");
+    assert!(
+        failure
+            .detail()
+            .contains("must answer FencedOut with token"),
+        "{}",
+        failure.detail()
+    );
+    assert_eq!(factory.notes_of("pass 2: "), Vec::<String>::new());
+}
+
+// A store that answers so after every lapse would hold a pass before its
+// drop point for ever, as one that grants a token to nobody after every
+// lapse would. The row counts both in the one bound of a pass.
+#[tokio::test]
+async fn store_granting_with_a_lease_after_every_lapse_meets_the_rows_bound() {
+    let shape = Shape::leaving(Leaves::Nothing)
+        .waiting_before_its_read()
+        .after_five_lapses(AfterFiveLapses::GrantsWithALeaseEveryTime);
+    let factory = SteppedAcquireFactory::new(shape).dropping_at(&[AcquireDrop::AfterWakes(1)]);
+    let failure = chapters::host_store(&factory)
+        .await
+        .expect_err("a grant with a lease after every lapse fails the second pass");
+    assert_eq!(failure.step(), "an_acquire_dropped_part_way");
+    assert!(
+        failure.detail().contains("late grants in one pass"),
+        "{}",
+        failure.detail()
+    );
+    assert!(
+        said(&factory, 1, "the probe commit is visible"),
+        "the first pass went through: {:?}",
+        factory.notes_of("pass 1: ")
+    );
+    assert_eq!(factory.seen.lapses.load(Ordering::SeqCst), 9);
 }
 
 // A `Held` taken for an earlier pass's dropped acquire, granted late, names

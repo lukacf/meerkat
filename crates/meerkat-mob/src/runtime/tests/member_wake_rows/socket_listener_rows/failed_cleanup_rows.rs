@@ -514,19 +514,31 @@ impl Drop for SpawnCompletionsHeld {
     }
 }
 
-/// Wait until a spawn whose completion is held back has finished its
-/// provision on a session other than `predecessor`, and answer that session.
-async fn held_successor_session(predecessor: &SessionId) -> SessionId {
+/// Wait until a spawn of `fixture`'s mob whose completion is held back has
+/// finished its provision on a session other than `predecessor`, and answer
+/// that session.
+///
+/// The table of held completions is the process's: it names the session of
+/// every spawn any row held back, of whichever mob, and keeps it after that
+/// row has ended. The row's own successor is the held session whose live
+/// actor the row's own session service has.
+async fn held_successor_session(fixture: &WakeFixture, predecessor: &SessionId) -> SessionId {
     tokio::time::timeout(WAIT, async {
         loop {
-            let held = crate::runtime::actor::SPAWN_PROVISIONED_COMPLETIONS_HELD
+            let held: Vec<SessionId> = crate::runtime::actor::SPAWN_PROVISIONED_COMPLETIONS_HELD
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter()
-                .find(|session| *session != predecessor)
-                .cloned();
-            if let Some(session) = held {
-                return session;
+                .filter(|session| *session != predecessor)
+                .cloned()
+                .collect();
+            for session in held {
+                if MobSessionService::live_session_actor_registered(&*fixture.service, &session)
+                    .await
+                    .unwrap_or(false)
+                {
+                    return session;
+                }
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -565,7 +577,7 @@ async fn a_cancelled_respawn_whose_cleanup_does_not_settle_releases_the_listener
         let respawned = member.clone();
         tokio::spawn(async move { handle.respawn(respawned, None).await })
     };
-    let successor = held_successor_session(&predecessor).await;
+    let successor = held_successor_session(&fixture, &predecessor).await;
     assert_ne!(
         successor, predecessor,
         "the respawn builds its successor on a new session"

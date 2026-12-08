@@ -35,6 +35,10 @@ them.
 
 ## [Unreleased]
 
+### Breaking
+
+- **Rust hosts matching the MeerkatMachine kernel's `TransitionId` exhaustively:** `meerkat_machine_kernels::generated::meerkat::TransitionId` gains `DestroyUnbound`, after the last variant already published, `ResolveLiveContextAppendAmbiguousRevokedRunning`. No published variant moves. Add an arm for it, or a wildcard. It is the transition a destroy takes for a registration that holds no whole runtime binding (see Fixed).
+
 ### Fixed
 
 - Replaying the same `RecoverRosterMemberRetiring` signal now leaves the
@@ -62,6 +66,24 @@ them.
   `NotExternallyAddressable` for missing external or peer-only internal
   delivery, with `StaleSessionBinding` reserved for the remaining stale-session
   cases.
+
+- Destroying a session whose runtime registration holds no runtime binding
+  no longer announces a destroyed runtime. `MeerkatMachine` answered
+  `Destroy` with a `RuntimeDestroyed` effect whether or not the registration
+  held a binding, so a registration with no runtime id, or with a runtime id
+  and no fence (what a reset leaves), produced a notice that named an empty
+  runtime id or fence 0. A mob that composes the session received it as
+  `ObserveRuntimeDestroyed` and did not act on it: it matched no live
+  member, or it failed the member's fence check and the refusal was logged
+  as an error. Such a registration is now destroyed without a notice, as it
+  is already retired without one. A registration that holds both its
+  runtime id and its fence announces its destroy as before. A registration
+  that has not initialized was destroyed only with a runtime id; it now
+  needs the fence as well, a difference no transition of the machine can
+  reach, because none leaves an uninitialized registration with a runtime
+  id and no fence. `meerkat-machine-kernels` with the opt-in `test-oracle`
+  feature refused a destroy in these states with an evaluation error and
+  now gives the generated authority's answer.
 
 ### Security
 

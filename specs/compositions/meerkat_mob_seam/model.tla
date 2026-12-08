@@ -20914,7 +20914,7 @@ meerkat_DestroyInitializing(arg_session_id) ==
        /\ packet.payload.session_id = arg_session_id
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Initializing"
-       /\ (meerkat_active_runtime_id # None)
+       /\ ((meerkat_active_runtime_id # None) /\ (meerkat_active_fence_token # None))
        /\ meerkat_phase' = "Destroyed"
        /\ meerkat_current_run_id' = None
        /\ meerkat_pre_run_phase' = None
@@ -20939,6 +20939,7 @@ meerkat_Destroy(arg_session_id) ==
        /\ packet.payload.session_id = arg_session_id
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Idle" \/ meerkat_phase = "Attached" \/ meerkat_phase = "Running" \/ meerkat_phase = "Retired" \/ meerkat_phase = "Stopped"
+       /\ ((meerkat_active_runtime_id # None) /\ (meerkat_active_fence_token # None))
        /\ meerkat_phase' = "Destroyed"
        /\ meerkat_current_run_id' = None
        /\ meerkat_pre_run_phase' = None
@@ -20960,6 +20961,39 @@ meerkat_Destroy(arg_session_id) ==
        /\ delivered_routes' = delivered_routes \cup { [route |-> "runtime_destroyed_reaches_mob", source_machine |-> "meerkat", effect |-> "RuntimeDestroyed", target_machine |-> "mob", target_input |-> "ObserveRuntimeDestroyed", payload |-> [agent_runtime_id |-> (IF "value" \in DOMAIN meerkat_active_runtime_id THEN meerkat_active_runtime_id["value"] ELSE None), fence_token |-> (IF "value" \in DOMAIN meerkat_active_fence_token THEN meerkat_active_fence_token["value"] ELSE None)], actor |-> "mob_kernel", effect_id |-> (model_step_count + 1), source_transition |-> "Destroy"] }
        /\ emitted_effects' = emitted_effects \cup { [machine |-> "meerkat", variant |-> "RuntimeDestroyed", payload |-> [agent_runtime_id |-> (IF "value" \in DOMAIN meerkat_active_runtime_id THEN meerkat_active_runtime_id["value"] ELSE None), fence_token |-> (IF "value" \in DOMAIN meerkat_active_fence_token THEN meerkat_active_fence_token["value"] ELSE None)], effect_id |-> (model_step_count + 1), source_transition |-> "Destroy"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "meerkat", transition |-> "Destroy", actor |-> "meerkat_kernel", step |-> (model_step_count + 1), from_phase |-> meerkat_phase, to_phase |-> "Destroyed"]}
+       /\ UnchangedFrame_a3e39ead332f410b
+       /\ model_step_count' = model_step_count + 1
+
+
+meerkat_DestroyUnbound(arg_session_id) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "meerkat"
+       /\ packet.variant = "Destroy"
+       /\ packet.payload.session_id = arg_session_id
+       /\ ~HigherPriorityReady("meerkat_kernel")
+       /\ meerkat_phase = "Idle" \/ meerkat_phase = "Attached" \/ meerkat_phase = "Running" \/ meerkat_phase = "Retired" \/ meerkat_phase = "Stopped"
+       /\ (IF (meerkat_active_runtime_id = None) THEN TRUE ELSE (meerkat_active_fence_token = None))
+       /\ meerkat_phase' = "Destroyed"
+       /\ meerkat_current_run_id' = None
+       /\ meerkat_pre_run_phase' = None
+       /\ meerkat_runtime_stop_deferred' = FALSE
+       /\ meerkat_silent_intent_overrides' = {}
+       /\ meerkat_registration_phase' = "Queuing"
+       /\ meerkat_unregister_runtime_loop_drain_pending' = FALSE
+       /\ meerkat_unregister_comms_drain_exit_pending' = FALSE
+       /\ meerkat_unregister_completion_waiter_drain_pending' = FALSE
+       /\ meerkat_unregister_teardown_retains_snapshot' = FALSE
+       /\ meerkat_unregister_queued_inputs' = "Stop"
+       /\ meerkat_unregister_requeue_max_age_ms' = 0
+       /\ meerkat_input_live_boundary_join_run' = [x \in {} |-> None]
+       /\ meerkat_input_live_boundary_join_phase' = [x \in {} |-> None]
+       /\ UnchangedFrame_e8f47e851560b212
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "meerkat", transition |-> "DestroyUnbound", actor |-> "meerkat_kernel", step |-> (model_step_count + 1), from_phase |-> meerkat_phase, to_phase |-> "Destroyed"]}
        /\ UnchangedFrame_a3e39ead332f410b
        /\ model_step_count' = model_step_count + 1
 
@@ -155399,8 +155433,9 @@ EntryPacketAdmissible_meerkat(packet) ==
     \/ /\ (packet.variant = "ResolveRuntimeCompletionWaitFailure") /\ (meerkat_phase = "Running") /\ ((meerkat_session_id # None)) /\ (((IF "value" \in DOMAIN meerkat_session_id THEN meerkat_session_id["value"] ELSE None) = packet.payload.session_id)) /\ ((packet.payload.failure = "AuthorityUnavailable"))
     \/ /\ (packet.variant = "ResolveRuntimeCompletionWaitFailure") /\ (meerkat_phase = "Retired") /\ ((meerkat_session_id # None)) /\ (((IF "value" \in DOMAIN meerkat_session_id THEN meerkat_session_id["value"] ELSE None) = packet.payload.session_id)) /\ ((packet.payload.failure = "AuthorityUnavailable"))
     \/ /\ (packet.variant = "ResolveRuntimeCompletionWaitFailure") /\ (meerkat_phase = "Stopped") /\ ((meerkat_session_id # None)) /\ (((IF "value" \in DOMAIN meerkat_session_id THEN meerkat_session_id["value"] ELSE None) = packet.payload.session_id)) /\ ((packet.payload.failure = "AuthorityUnavailable"))
-    \/ /\ (packet.variant = "Destroy") /\ (meerkat_phase = "Initializing") /\ ((meerkat_active_runtime_id # None))
-    \/ /\ (packet.variant = "Destroy") /\ (meerkat_phase = "Idle" \/ meerkat_phase = "Attached" \/ meerkat_phase = "Running" \/ meerkat_phase = "Retired" \/ meerkat_phase = "Stopped")
+    \/ /\ (packet.variant = "Destroy") /\ (meerkat_phase = "Initializing") /\ (((meerkat_active_runtime_id # None) /\ (meerkat_active_fence_token # None)))
+    \/ /\ (packet.variant = "Destroy") /\ (meerkat_phase = "Idle" \/ meerkat_phase = "Attached" \/ meerkat_phase = "Running" \/ meerkat_phase = "Retired" \/ meerkat_phase = "Stopped") /\ (((meerkat_active_runtime_id # None) /\ (meerkat_active_fence_token # None)))
+    \/ /\ (packet.variant = "Destroy") /\ (meerkat_phase = "Idle" \/ meerkat_phase = "Attached" \/ meerkat_phase = "Running" \/ meerkat_phase = "Retired" \/ meerkat_phase = "Stopped") /\ ((IF (meerkat_active_runtime_id = None) THEN TRUE ELSE (meerkat_active_fence_token = None)))
     \/ /\ (packet.variant = "Recover") /\ (meerkat_phase = "Initializing")
     \/ /\ (packet.variant = "Recover") /\ (meerkat_phase = "Idle")
     \/ /\ (packet.variant = "Recover") /\ (meerkat_phase = "Attached")
@@ -162121,6 +162156,7 @@ CoreNext ==
     \/ \E arg_session_id \in SessionIdValues : \E arg_failure \in RuntimeCompletionWaitFailureObservationValues : meerkat_ResolveRuntimeCompletionWaitFailureAuthorityUnavailableStopped(arg_session_id, arg_failure)
     \/ \E arg_session_id \in SessionIdValues : meerkat_DestroyInitializing(arg_session_id)
     \/ \E arg_session_id \in SessionIdValues : meerkat_Destroy(arg_session_id)
+    \/ \E arg_session_id \in SessionIdValues : meerkat_DestroyUnbound(arg_session_id)
     \/ meerkat_RecoverInitializing
     \/ meerkat_RecoverIdle
     \/ meerkat_RecoverAttached

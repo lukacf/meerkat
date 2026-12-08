@@ -1,0 +1,125 @@
+name: macOS confinement acceptance
+
+# Seatbelt is exercised on macOS, with real DNS/TLS and a real Node MCP
+# connection. Linux compilation cannot execute these platform-gated cases.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - '.github/workflows/macos-confinement-check.yml'
+      - '.github/actions/setup-rust-ci/**'
+      - '.cargo/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'Makefile'
+      - 'ci/products.json'
+      - 'scripts/test-macos-confinement'
+      - 'scripts/repo-cargo'
+      - 'scripts/core-workspace-args.mjs'
+      - 'scripts/ci-products.mjs'
+      - 'crates/meerkat-core/**'
+      - 'crates/meerkat-sandbox/**'
+      - 'crates/meerkat-mcp/**'
+  schedule:
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: macos-confinement-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  acceptance:
+    name: macOS confinement (${{ matrix.suite }})
+    runs-on: macos-15
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [sandbox, node]
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      RUST_LANE_ID: macos-confinement
+      MACOS_CONFINEMENT_SUITE: ${{ matrix.suite }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Cargo cache location
+        shell: bash
+        run: echo "CARGO_HOME=${HOME}/.cargo" >> "${GITHUB_ENV}"
+      - uses: ./.github/actions/setup-rust-ci
+      - name: Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22"
+      - name: Cache compiled acceptance dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: macos-confinement-${{ matrix.suite }}
+          cache-bin: "false"
+          cache-on-failure: true
+      - name: Native trust service metadata
+        if: ${{ matrix.suite == 'sandbox' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            /usr/bin/sw_vers
+            /usr/bin/curl --version
+            for plist in /System/Library/LaunchAgents/com.apple.TrustEvaluationAgent.plist /System/Library/LaunchDaemons/com.apple.TrustEvaluationAgent.system.plist; do
+              if [[ -f "$plist" ]]; then
+                /usr/bin/plutil -p "$plist"
+              else
+                echo "Not installed: $plist"
+              fi
+            done
+            if /usr/bin/man -w 8 TrustEvaluationAgent; then
+              MANPAGER=cat /usr/bin/man 8 TrustEvaluationAgent
+            else
+              echo 'No installed TrustEvaluationAgent manual page'
+            fi
+          } 2>&1 | tee "${RUNNER_TEMP}/macos-confinement-platform.log"
+      - name: Actual confined launches
+        shell: bash
+        run: |
+          set -euo pipefail
+          export MEERKAT_NODE_BIN="$(command -v node)"
+          make test-macos-confinement 2>&1 | tee "${RUNNER_TEMP}/macos-confinement.log"
+      - name: Native failure diagnostics
+        if: failure()
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            /usr/bin/sw_vers
+            /usr/bin/curl --version
+            /usr/bin/openssl version
+            ls -l /etc/ssl/cert.pem /private/var/select/sh
+            sudo /usr/bin/log show --last 15m --style compact --predicate 'process == "sandboxd" OR subsystem == "com.apple.sandbox.reporting"'
+          } 2>&1 | tee "${RUNNER_TEMP}/macos-confinement-diagnostics.log"
+      - name: Keep acceptance output
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: macos-confinement-${{ matrix.suite }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/macos-confinement*.log
+          if-no-files-found: warn
+      - name: Lint the macOS test code
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${MACOS_CONFINEMENT_SUITE}" == sandbox ]]; then
+            ./scripts/repo-cargo clippy $(node scripts/core-workspace-args.mjs --tests -p meerkat-sandbox) --test process_confinement -- -D warnings
+          else
+            ./scripts/repo-cargo clippy $(node scripts/core-workspace-args.mjs --tests -p meerkat-mcp) --test macos_confined_node -- -D warnings
+          fi

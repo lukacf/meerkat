@@ -4040,6 +4040,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Idle`
 - On: `BeginImageOperation`(operation_id, target_model, target_realtime_capable, requires_approval, approval_available, approval_denied, approval_reason, realtime_detach_allowed, requires_scoped_override)
 - Guards:
+  - `no_operation_in_operation`
   - `approval_unavailable`
 - Emits: `ImageOperationDenied`
 - To: `Idle`
@@ -4048,6 +4049,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Attached`
 - On: `BeginImageOperation`(operation_id, target_model, target_realtime_capable, requires_approval, approval_available, approval_denied, approval_reason, realtime_detach_allowed, requires_scoped_override)
 - Guards:
+  - `no_operation_in_operation`
   - `approval_unavailable`
 - Emits: `ImageOperationDenied`
 - To: `Attached`
@@ -4056,6 +4058,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Running`
 - On: `BeginImageOperation`(operation_id, target_model, target_realtime_capable, requires_approval, approval_available, approval_denied, approval_reason, realtime_detach_allowed, requires_scoped_override)
 - Guards:
+  - `no_operation_in_operation`
   - `approval_unavailable`
 - Emits: `ImageOperationDenied`
 - To: `Running`
@@ -4064,6 +4067,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Idle`
 - On: `BeginImageOperation`(operation_id, target_model, target_realtime_capable, requires_approval, approval_available, approval_denied, approval_reason, realtime_detach_allowed, requires_scoped_override)
 - Guards:
+  - `no_operation_in_operation`
   - `approval_denied`
   - `approval_reason_present`
 - Emits: `ImageOperationDenied`, `ModelRoutingApprovalTerminalized`
@@ -4073,6 +4077,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Attached`
 - On: `BeginImageOperation`(operation_id, target_model, target_realtime_capable, requires_approval, approval_available, approval_denied, approval_reason, realtime_detach_allowed, requires_scoped_override)
 - Guards:
+  - `no_operation_in_operation`
   - `approval_denied`
   - `approval_reason_present`
 - Emits: `ImageOperationDenied`, `ModelRoutingApprovalTerminalized`
@@ -4082,6 +4087,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Running`
 - On: `BeginImageOperation`(operation_id, target_model, target_realtime_capable, requires_approval, approval_available, approval_denied, approval_reason, realtime_detach_allowed, requires_scoped_override)
 - Guards:
+  - `no_operation_in_operation`
   - `approval_denied`
   - `approval_reason_present`
 - Emits: `ImageOperationDenied`, `ModelRoutingApprovalTerminalized`
@@ -23155,6 +23161,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebrtcAnswerAdmissionResolved`
 - To: `Idle`
@@ -23167,6 +23174,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebrtcAnswerAdmissionResolved`
 - To: `Attached`
@@ -23179,6 +23187,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebrtcAnswerAdmissionResolved`
 - To: `Running`
@@ -23191,6 +23200,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebrtcAnswerAdmissionResolved`
 - To: `Retired`
@@ -23203,6 +23213,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebrtcAnswerAdmissionResolved`
 - To: `Stopped`
@@ -23759,6 +23770,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebsocketTokenAdmissionResolved`
 - To: `Idle`
@@ -23771,6 +23783,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebsocketTokenAdmissionResolved`
 - To: `Attached`
@@ -23783,6 +23796,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebsocketTokenAdmissionResolved`
 - To: `Running`
@@ -23795,6 +23809,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebsocketTokenAdmissionResolved`
 - To: `Retired`
@@ -23807,6 +23822,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebsocketTokenAdmissionResolved`
 - To: `Stopped`

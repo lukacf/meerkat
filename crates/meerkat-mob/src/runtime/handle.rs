@@ -20069,11 +20069,17 @@ impl MobHandle {
     /// and wakes no member, so it answers for every member of a large mob at
     /// the cost of one roster read and one borrow.
     ///
-    /// MobMachine records a member's progress when the member's status is
-    /// read ([`Self::member_status`]), so this is as fresh as the last such
-    /// read; `last_progress_at_ms` says when the member last advanced. `None`
-    /// when the machine holds no observation of the member: it was never
-    /// read, or the mob holds no member under the name. The machine keeps a
+    /// MobMachine records a member's progress when a status read
+    /// ([`Self::member_status`]) observes the member: the member's session
+    /// answers the read's execution snapshot within the time the read waits
+    /// for it. A member in a turn answers only when the turn ends, so a
+    /// read that meets it in a turn longer than that wait answers the run
+    /// state as the runtime holds it, with health unknown, and records
+    /// nothing. This is therefore as fresh as the last status read that
+    /// observed the member; `last_progress_at_ms` says when the member last
+    /// advanced. `None` when the machine holds no observation of the
+    /// member: no status read has observed it, or the mob holds no member
+    /// under the name. The machine keeps a
     /// retired member's last record under its name until a member is next
     /// spawned under it, so the record is answered only for a member the
     /// roster lists: a retired member's name reads `None`. The roster read

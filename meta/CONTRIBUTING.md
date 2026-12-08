@@ -268,7 +268,10 @@ counts too when its attestation shows every failure in rows Meta does not
 depend on (Meta depends on Core's and Meta's rows; a Connect-only red row does
 not hold Meta back; the root's `scripts/ci-product-evidence.mjs`, as the
 release commit's first parent has it, judges it, and refuses a commit that
-changes what decides that evidence). Collection, promotion, recovery and the
+changes what decides that evidence). So does a run that concluded cancelled,
+when it has that attestation (a row that reached its time cap leaves such a
+run); a run cancelled before its gate wrote none and never counts.
+Collection, promotion, recovery and the
 published-release check re-check the bound CI run the same way, on the attempt
 the candidate bound: re-running that run (as Connect's release needs a green
 run at the same commit) changes nothing they read. A candidate that should use

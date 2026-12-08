@@ -1234,7 +1234,7 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
         ("mob", 40, 1, 19.25),
         ("workgraph", 100, 1, 889.06 + 300.0),
         ("session_document", 80, 1, 709.41 + 145.0),
-        ("remaining", 135, 25, 2012.59),
+        ("remaining", 135, 25, 2012.59 + 10.0),
     ];
     assert_eq!(groups.len(), expected.len());
     for (row, (name, minutes, machines, local_seconds)) in groups.iter().zip(expected) {
@@ -1262,6 +1262,14 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
     );
     assert!(gate.get("continue-on-error").is_none());
     assert!(job.get("continue-on-error").is_none());
+    assert!(
+        gate["steps"][0].get("if").is_none(),
+        "the aggregate gate step must always evaluate group results"
+    );
+    assert!(
+        gate["steps"][0].get("continue-on-error").is_none(),
+        "a failed aggregate gate step must fail its job"
+    );
     let env = job["env"].as_object().expect("companion environment");
     for (name, value) in [
         ("TLC_RUN_CAP_SECS", "3300"),
@@ -1289,6 +1297,14 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
         .iter()
         .find(|step| step["run"].as_str() == Some("make machine-verify-exclusivity"))
         .expect("the real TLC step");
+    assert!(
+        run_step.get("if").is_none(),
+        "the group TLC step must run for every matrix row"
+    );
+    assert!(
+        run_step.get("continue-on-error").is_none(),
+        "a failed group TLC step must fail its job"
+    );
     assert_eq!(
         run_step["env"]["JAVA_TOOL_OPTIONS"].as_str(),
         Some("${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}"),
@@ -1301,6 +1317,23 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
         }),
         "the real controls use nextest to reject an empty test selection"
     );
+    let delivery_controls = job["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .find(|step| step["name"].as_str() == Some("Detached delivery witness controls"))
+        .expect("delivery witness mutation controls");
+    assert_eq!(
+        delivery_controls["if"].as_str(),
+        Some("${{ matrix.group == 'remaining' }}")
+    );
+    assert_eq!(
+        delivery_controls["run"].as_str(),
+        Some(
+            "./scripts/repo-cargo nextest run -p xtask --features machine-authority --lib detached_delivery_ --no-tests=fail --test-threads=1"
+        )
+    );
+    assert!(delivery_controls.get("continue-on-error").is_none());
 }
 
 #[test]

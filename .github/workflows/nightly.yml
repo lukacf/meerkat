@@ -936,6 +936,9 @@ jobs:
       # Meerkat reserves 100 additional local seconds for the context-deferral
       # witness and its real reachability/invariant controls; 45 minutes keeps
       # the same 1.3x margin over the slow projection plus setup.
+      # The remaining group reserves another 10 local seconds for the
+      # DetachedJob delivery witness (initially 1.27 s) and controls (5.14 s).
+      # Its rounded 135-minute limit still exceeds 1.3x the slow projection.
       # These remain projections until the grouped jobs run hosted.
       # A job timeout is cancellation, never a pass; a TLC cap is INCOMPLETE.
       TLC_RUN_CAP_SECS: "3300"
@@ -1005,6 +1008,14 @@ jobs:
         run: >-
           ./scripts/repo-cargo nextest run -p xtask --features machine-authority
           --lib live_context_deferral_ --no-tests=fail --test-threads=1
+
+      - name: Detached delivery witness controls
+        if: ${{ matrix.group == 'remaining' }}
+        env:
+          JAVA_TOOL_OPTIONS: ${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}
+        run: >-
+          ./scripts/repo-cargo nextest run -p xtask --features machine-authority
+          --lib detached_delivery_ --no-tests=fail --test-threads=1
 
   machine-verify-exclusivity-aggregate:
     name: Transition exclusivity TLC gate

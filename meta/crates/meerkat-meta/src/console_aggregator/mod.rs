@@ -2166,6 +2166,17 @@ impl MetaConsoleAggregator {
         runtime_key: &str,
         events: Vec<crate::console_contracts::ConsoleIdentityEventEnvelope>,
     ) -> ConsoleLogResult<()> {
+        // The events of a launch that does not speak for its composition
+        // are written at no time: its registration projects none, and
+        // neither does its shutdown.
+        let writes_frames = self.inner.runtimes.read().ok().is_none_or(|runtimes| {
+            runtimes
+                .get(runtime_key)
+                .is_none_or(|entry| entry.runtime.speaks_for_composition())
+        });
+        if !writes_frames {
+            return Ok(());
+        }
         let mut first_error = None;
         for envelope in events {
             if let Err(error) =
@@ -2443,6 +2454,11 @@ impl MetaConsoleAggregator {
         let Some(entry) = self.mob_entry_of_registration(mob, registration) else {
             return Ok(());
         };
+        // As for a runtime's own events: nothing of a launch that does not
+        // speak for its composition is written.
+        if !entry.runtime.speaks_for_composition() {
+            return Ok(());
+        }
         let mut first_error = None;
         for envelope in events {
             match project_mob_console_event(&self.inner, &entry, envelope).await {

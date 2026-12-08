@@ -1943,6 +1943,53 @@ fn apply_assistant_delta(
     finish_realtime_event(state, decision)
 }
 
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod assistant_delta_replay_tests {
+    use super::{
+        SessionRealtimeTranscriptState, TranscriptLane, apply_assistant_delta,
+        discard_realtime_assistant_response,
+    };
+
+    #[test]
+    fn replaying_a_delta_after_its_response_is_discarded_is_a_no_op() {
+        for lane in [
+            TranscriptLane::Display,
+            TranscriptLane::Spoken,
+            TranscriptLane::SpokenUnmeasured,
+        ] {
+            let mut state = SessionRealtimeTranscriptState::default();
+            let apply = |state: &mut SessionRealtimeTranscriptState| {
+                apply_assistant_delta(
+                    state,
+                    "response".into(),
+                    "delta".into(),
+                    "item".into(),
+                    None,
+                    0,
+                    "discarded text".into(),
+                    lane,
+                )
+            };
+            apply(&mut state).expect("initial delta is accepted");
+            assert!(state.seen_delta_ids.contains("delta"));
+            discard_realtime_assistant_response(&mut state, "response");
+            let before = serde_json::to_value(&state).expect("serialize state");
+
+            // Both duplicate and discarded observations are true at the actual
+            // generated-authority call site; this used to reject as ambiguous.
+            let commit = apply(&mut state).expect("discarded replay is accepted as a no-op");
+            assert!(commit.messages.is_empty());
+            assert_eq!(commit.outcome, Default::default());
+            assert_eq!(
+                serde_json::to_value(&state).expect("serialize state"),
+                before,
+                "{lane:?} replay must preserve the discarded transcript"
+            );
+        }
+    }
+}
+
 fn apply_assistant_text_replacement(
     state: &mut SessionRealtimeTranscriptState,
     response_id: String,

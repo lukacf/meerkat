@@ -36,6 +36,22 @@ use support::{ScriptedCouncilClient, ScriptedTurn, TurnGate, last_user_text, par
 /// to be cut).
 const ROW_BOUND: Duration = Duration::from_mins(2);
 
+/// The wait of a call whose run a row holds at its limit with the helper's
+/// turn in flight and the call still waiting. The wait counts from the
+/// call's entry into the tool, so the implicit mob's creation, the helper's
+/// seat and its turn's admission all have to fit in it: a limit that
+/// elapses before the turn is admitted answers the call at once
+/// (`end_pending`), and the run reaches the row's hold only afterwards. On
+/// an idle host that start takes about a tenth of a second; on a loaded
+/// runner it outlasted a wait of 5 s (CI job 146980086332). The rows use
+/// the least wait the tool itself gives a nested call to seat a helper in,
+/// and wait it out.
+const HELD_RUN_WAIT_SECS: u64 = 30;
+
+/// The work guard a mob holds for the tail of a member turn it admitted:
+/// the task that hands the turn's terminal to whoever waits for the turn.
+const MEMBER_TURN_TAIL: &str = "member_turn_tail";
+
 /// A host tool that never answers: a helper's slow tool.
 const HOST_WAIT: &str = "host_wait";
 
@@ -491,6 +507,54 @@ async fn wait_no_foreground_owner(mob: &MobHandle, why: &str) {
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+}
+
+/// Whether `mob` still owes the waiter of a member turn that turn's
+/// terminal.
+fn owes_a_turn_its_terminal(mob: &MobHandle) -> bool {
+    mob.open_work_guard_labels_for_test()
+        .contains(&MEMBER_TURN_TAIL)
+}
+
+/// Wait until the turn of the one helper `mob` runs is over for the run that
+/// waits for it: the run has the turn's terminal.
+///
+/// The helper's reply in its status (`output_preview`) does not say that. A
+/// session publishes its last reply as soon as its agent's run has returned;
+/// the runtime commits the turn after that, and the mob hands the committed
+/// terminal to the turn's waiter after that again. A run that is let go on
+/// the reply alone issues its cancel, may not find the terminal in the
+/// quarter of a second it rereads it for, and then answers its limit
+/// (`cancelled_and_retired`). The mob hands the terminal over in the tail of
+/// the turn's admission, under a work guard it takes when it admits the turn
+/// and settles once the waiter has the terminal: no such guard is open once
+/// the turn is over for the run.
+async fn wait_helpers_turn_over_for_its_run(mob: &MobHandle, why: &str) {
+    let started = Instant::now();
+    while owes_a_turn_its_terminal(mob) {
+        assert!(
+            started.elapsed() < ROW_BOUND,
+            "the helper's turn is not over for its run after {:?} ({why}): the mob's open work \
+             guards are {:?}",
+            started.elapsed(),
+            mob.open_work_guard_labels_for_test()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// The call `id` still waits for its run: no model was given its result.
+/// Checked just before a row lets its held run go. A call that has its
+/// answer by then was answered without the run: its wait ran out before its
+/// helper's turn was admitted, or the row held the run longer than the call
+/// waits for its helper's end. Either way the row's case did not come about,
+/// and the answer the row would go on to read is the limit's.
+fn assert_call_still_waits(rig: &Rig, id: &str) {
+    let answered = rig.script.results.lock().unwrap().get(id).cloned();
+    assert!(
+        answered.is_none(),
+        "call `{id}` was answered before its held run was let go: {answered:?}"
+    );
 }
 
 /// The typed data of a `delegate` error, from the result the model saw.
@@ -1032,6 +1096,10 @@ async fn a_caller_interrupted_at_any_point_leaves_no_helper_seated() {
 /// but the helper's turn completed before the cancel landed: the call is
 /// answered the completed result, and the helper is retired as after any
 /// completed call.
+///
+/// The turn has completed for the run when the run has its terminal, not
+/// when the helper's reply shows in its status: see
+/// [`wait_helpers_turn_over_for_its_run`].
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_helper_that_finishes_as_the_limit_fires_is_answered_its_result() {
     let rig = Rig::new().await;
@@ -1042,35 +1110,23 @@ async fn a_helper_that_finishes_as_the_limit_fires_is_answered_its_result() {
             "call",
             &hang("photo-finish"),
             "photo-finish",
-            Some(5),
+            Some(HELD_RUN_WAIT_SECS),
         )])
         .await;
     tokio::time::timeout(ROW_BOUND, reached)
         .await
         .expect("the run reaches its limit")
         .expect("the run is held at its limit");
+    let implicit = rig.implicit().await;
+    assert!(
+        owes_a_turn_its_terminal(&implicit),
+        "the run is held with its helper's turn in flight: the mob's open work guards are {:?}",
+        implicit.open_work_guard_labels_for_test()
+    );
     // The helper's turn completes while the run is held before its cancel.
     rig.script.gate("photo-finish").open();
-    let implicit = rig.implicit().await;
-    let finished = Instant::now();
-    loop {
-        let status = implicit
-            .member_status(&AgentIdentity::from("photo-finish"))
-            .await
-            .expect("helper status");
-        if status
-            .output_preview
-            .as_deref()
-            .is_some_and(|text| text.contains("late answer"))
-        {
-            break;
-        }
-        assert!(
-            finished.elapsed() < ROW_BOUND,
-            "the helper's turn did not complete: {status:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    wait_helpers_turn_over_for_its_run(&implicit, "its model answered").await;
+    assert_call_still_waits(&rig, "call");
     let _ = release.send(());
 
     let result = rig.result_of("call").await;
@@ -1099,52 +1155,50 @@ async fn a_helper_that_finishes_as_the_limit_fires_is_answered_its_result() {
 /// host's idle unload asks; the run still owes the helper's retirement. The
 /// unload does not close the mob under the run: the call is answered the
 /// completed result with no retirement owed, and the helper is retired.
+///
+/// The turn has completed for the run when the run has its terminal, not
+/// when the helper's reply shows in its status: see
+/// [`wait_helpers_turn_over_for_its_run`].
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_idle_unload_before_a_helpers_retirement_leaves_no_helper_seated() {
     let rig = Rig::unloading_idle_mobs().await;
-    let helper = AgentIdentity::from("held-through-unload");
-    let (reached, release) = meerkat_mob::hold_delegation_limit_for_test(helper.clone());
+    let (reached, release) =
+        meerkat_mob::hold_delegation_limit_for_test(AgentIdentity::from("held-through-unload"));
     let turn = rig
         .parent_calls(&[delegate_call(
             "call",
             &hang("held-through-unload"),
             "held-through-unload",
-            Some(5),
+            Some(HELD_RUN_WAIT_SECS),
         )])
         .await;
     tokio::time::timeout(ROW_BOUND, reached)
         .await
         .expect("the run reaches its limit")
         .expect("the run is held at its limit");
-    // The helper's turn completes while the run is held before its cancel.
-    rig.script.gate("held-through-unload").open();
     let implicit_id = rig.implicit_mob_id().await;
-    let finished = Instant::now();
-    loop {
-        let status = rig
+    {
+        // No handle of the mob is kept over the unload pass below.
+        let implicit = rig
             .state
             .handle_for(&implicit_id)
             .await
-            .expect("implicit mob")
-            .member_status(&helper)
-            .await
-            .expect("helper status");
-        if status
-            .output_preview
-            .as_deref()
-            .is_some_and(|text| text.contains("late answer"))
-        {
-            break;
-        }
+            .expect("implicit mob");
         assert!(
-            finished.elapsed() < ROW_BOUND,
-            "the helper's turn did not complete: {status:?}"
+            owes_a_turn_its_terminal(&implicit),
+            "the run is held with its helper's turn in flight: the mob's open work guards are \
+             {:?}",
+            implicit.open_work_guard_labels_for_test()
         );
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        // The helper's turn completes while the run is held before its
+        // cancel.
+        rig.script.gate("held-through-unload").open();
+        wait_helpers_turn_over_for_its_run(&implicit, "its model answered").await;
     }
     // One pass of the host's idle unload while the run is held: the helper
     // is seated, its turn is over, and its retirement is still owed.
     let unloaded = rig.state.unload_idle_mobs_for_tests().await;
+    assert_call_still_waits(&rig, "call");
     let _ = release.send(());
 
     let result = rig.result_of("call").await;

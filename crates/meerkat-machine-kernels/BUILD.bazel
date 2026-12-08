@@ -68,6 +68,7 @@ rust_library(
         "//tools/bazel:release_build": [],
         "//conditions:default": [
             "test-oracle",
+            "transition-exclusivity-checks",
         ],
     }),
     edition = "2024",
@@ -104,6 +105,7 @@ rust_library(
         "//tools/bazel:release_build": [],
         "//conditions:default": [
             "test-oracle",
+            "transition-exclusivity-checks",
         ],
     }),
     edition = "2024",
@@ -146,6 +148,7 @@ rust_test(
     crate_root = "src/lib.rs",
     crate_features = [
         "test-oracle",
+        "transition-exclusivity-checks",
     ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
@@ -200,6 +203,7 @@ rust_test(
     crate_root = "tests/content_shape_wire_contract.rs",
     crate_features = [
         "test-oracle",
+        "transition-exclusivity-checks",
     ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
@@ -255,6 +259,7 @@ rust_test(
     crate_root = "tests/kernel_typed_round_trip.rs",
     crate_features = [
         "test-oracle",
+        "transition-exclusivity-checks",
     ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
@@ -310,6 +315,7 @@ rust_test(
     crate_root = "tests/live_token_debug_redaction.rs",
     crate_features = [
         "test-oracle",
+        "transition-exclusivity-checks",
     ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
@@ -365,6 +371,7 @@ rust_test(
     crate_root = "tests/native_helper_arity.rs",
     crate_features = [
         "test-oracle",
+        "transition-exclusivity-checks",
     ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,

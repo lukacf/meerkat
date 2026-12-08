@@ -141,8 +141,13 @@ exports_files(
         "sdks/typescript/src/generated/types.ts",
         "sdks/web/package.json",
         "specs/compositions/meerkat_mob_seam/model.tla",
+        "specs/machines/detached_job/exclusivity-ci.cfg",
         "specs/machines/meerkat_machine/contract.md",
+        "specs/machines/meerkat_machine/exclusivity-ci.cfg",
+        "specs/machines/meerkat_machine/exclusivity.tla",
         "specs/machines/meerkat_machine/model.tla",
+        "specs/machines/mob_machine/exclusivity-ci.cfg",
+        "specs/machines/mob_machine/exclusivity.tla",
         "specs/machines/mob_machine/model.tla",
         "tests/fixtures/live_smoke/support.rs",
         "tests/live_smoke/README.md",
@@ -378,6 +383,66 @@ filegroup(
     name = "reader_dir_sdks_typescript_src",
     srcs = glob(
         ["sdks/typescript/src/**"],
+        exclude = [
+            "**/node_modules/**",
+            "**/*.log",
+            "**/secrets.env",
+            "**/*credential*.json",
+            "**/*credentials*.json",
+            "**/*service-account*.json",
+            "**/*service_account*.json",
+            "**/BUILD",
+            "**/BUILD.bazel",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "reader_dir_specs_machines_detached_job",
+    srcs = glob(
+        ["specs/machines/detached_job/**"],
+        exclude = [
+            "**/node_modules/**",
+            "**/*.log",
+            "**/secrets.env",
+            "**/*credential*.json",
+            "**/*credentials*.json",
+            "**/*service-account*.json",
+            "**/*service_account*.json",
+            "**/BUILD",
+            "**/BUILD.bazel",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "reader_dir_specs_machines_meerkat_machine",
+    srcs = glob(
+        ["specs/machines/meerkat_machine/**"],
+        exclude = [
+            "**/node_modules/**",
+            "**/*.log",
+            "**/secrets.env",
+            "**/*credential*.json",
+            "**/*credentials*.json",
+            "**/*service-account*.json",
+            "**/*service_account*.json",
+            "**/BUILD",
+            "**/BUILD.bazel",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "reader_dir_specs_machines_mob_machine",
+    srcs = glob(
+        ["specs/machines/mob_machine/**"],
         exclude = [
             "**/node_modules/**",
             "**/*.log",

@@ -12,6 +12,13 @@ documentation.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+default = []
+transition-exclusivity-checks = []
+
+[package.metadata.meerkat.standalone-tests]
+features = ["transition-exclusivity-checks"]
+
 [dependencies]
 proc-macro2 = "1"
 quote = "1"

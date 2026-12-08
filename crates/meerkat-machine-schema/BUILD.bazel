@@ -49,7 +49,12 @@ rust_library(
     aliases = aliases(package_name = "crates/meerkat-machine-schema"),
     crate_name = "meerkat_machine_schema",
     crate_root = "src/lib.rs",
-    crate_features = [],
+    crate_features = select({
+        "//tools/bazel:release_build": [],
+        "//conditions:default": [
+            "transition-exclusivity-checks",
+        ],
+    }),
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -83,7 +88,12 @@ rust_library(
     aliases = aliases(package_name = "crates/meerkat-machine-schema"),
     crate_name = "meerkat_machine_schema",
     crate_root = "src/lib.rs",
-    crate_features = [],
+    crate_features = select({
+        "//tools/bazel:release_build": [],
+        "//conditions:default": [
+            "transition-exclusivity-checks",
+        ],
+    }),
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -125,7 +135,9 @@ rust_test(
     ),
     crate_name = "meerkat_machine_schema",
     crate_root = "src/lib.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -193,7 +205,9 @@ rust_test(
     ),
     crate_name = "auth_machine_oauth_flow",
     crate_root = "tests/auth_machine_oauth_flow.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -249,7 +263,9 @@ rust_test(
     ),
     crate_name = "auth_machine_release",
     crate_root = "tests/auth_machine_release.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -305,7 +321,9 @@ rust_test(
     ),
     crate_name = "catalog_typed_round_trip",
     crate_root = "tests/catalog_typed_round_trip.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -361,7 +379,9 @@ rust_test(
     ),
     crate_name = "coverage_symbol_ref",
     crate_root = "tests/coverage_symbol_ref.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -417,7 +437,9 @@ rust_test(
     ),
     crate_name = "coverage_validation",
     crate_root = "tests/coverage_validation.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -473,7 +495,9 @@ rust_test(
     ),
     crate_name = "defer_input_totality",
     crate_root = "tests/defer_input_totality.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -529,7 +553,9 @@ rust_test(
     ),
     crate_name = "delivery_refusal_settlement",
     crate_root = "tests/delivery_refusal_settlement.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -585,7 +611,9 @@ rust_test(
     ),
     crate_name = "delivery_status_classification_totality",
     crate_root = "tests/delivery_status_classification_totality.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -641,7 +669,9 @@ rust_test(
     ),
     crate_name = "detached_job_end_host_event",
     crate_root = "tests/detached_job_end_host_event.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -697,7 +727,9 @@ rust_test(
     ),
     crate_name = "docs_machine_authority_alignment",
     crate_root = "tests/docs_machine_authority_alignment.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -763,7 +795,9 @@ rust_test(
     ),
     crate_name = "draining_registration_fence",
     crate_root = "tests/draining_registration_fence.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -819,7 +853,9 @@ rust_test(
     ),
     crate_name = "durable_decision_machine",
     crate_root = "tests/durable_decision_machine.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -875,7 +911,9 @@ rust_test(
     ),
     crate_name = "empty_resume_keep_inputs",
     crate_root = "tests/empty_resume_keep_inputs.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -931,7 +969,9 @@ rust_test(
     ),
     crate_name = "forked_participant_lifecycle_machine",
     crate_root = "tests/forked_participant_lifecycle_machine.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -987,7 +1027,9 @@ rust_test(
     ),
     crate_name = "generation_guard_call_sites",
     crate_root = "tests/generation_guard_call_sites.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -1043,7 +1085,9 @@ rust_test(
     ),
     crate_name = "gpt_live_authority_contract",
     crate_root = "tests/gpt_live_authority_contract.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -1099,7 +1143,9 @@ rust_test(
     ),
     crate_name = "grant_tlc_model",
     crate_root = "tests/grant_tlc_model.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -1155,7 +1201,9 @@ rust_test(
     ),
     crate_name = "host_store_writer_fence_machine",
     crate_root = "tests/host_store_writer_fence_machine.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -1211,7 +1259,9 @@ rust_test(
     ),
     crate_name = "identity_roundtrip",
     crate_root = "tests/identity_roundtrip.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -1267,7 +1317,9 @@ rust_test(
     ),
     crate_name = "input_field_domains",
     crate_root = "tests/input_field_domains.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -1323,7 +1375,9 @@ rust_test(
     ),
     crate_name = "live_context_readiness_guard_contract",
     crate_root = "tests/live_context_readiness_guard_contract.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -1379,7 +1433,9 @@ rust_test(
     ),
     crate_name = "member_residency_guard_phase_scan",
     crate_root = "tests/member_residency_guard_phase_scan.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -1437,7 +1493,9 @@ rust_test(
     ),
     crate_name = "mob_hosted_set_lifecycle_machine",
     crate_root = "tests/mob_hosted_set_lifecycle_machine.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -1493,7 +1551,9 @@ rust_test(
     ),
     crate_name = "mob_machine_identity_life",
     crate_root = "tests/mob_machine_identity_life.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -1549,7 +1609,9 @@ rust_test(
     ),
     crate_name = "mob_machine_member_custody_region",
     crate_root = "tests/mob_machine_member_custody_region.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -1605,7 +1667,9 @@ rust_test(
     ),
     crate_name = "mob_machine_member_dispatch_admission_region",
     crate_root = "tests/mob_machine_member_dispatch_admission_region.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -1661,7 +1725,9 @@ rust_test(
     ),
     crate_name = "mob_machine_operation_owner_facts",
     crate_root = "tests/mob_machine_operation_owner_facts.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -1717,7 +1783,9 @@ rust_test(
     ),
     crate_name = "mob_machine_operator_instruction_region",
     crate_root = "tests/mob_machine_operator_instruction_region.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -1773,7 +1841,9 @@ rust_test(
     ),
     crate_name = "mob_machine_peer_wake_admission",
     crate_root = "tests/mob_machine_peer_wake_admission.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -1829,7 +1899,9 @@ rust_test(
     ),
     crate_name = "mob_store_restore_lifecycle_machine",
     crate_root = "tests/mob_store_restore_lifecycle_machine.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -1885,7 +1957,9 @@ rust_test(
     ),
     crate_name = "model_routing_handoff_lifecycle",
     crate_root = "tests/model_routing_handoff_lifecycle.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -1941,7 +2015,9 @@ rust_test(
     ),
     crate_name = "named_type_binding_covers_catalog",
     crate_root = "tests/named_type_binding_covers_catalog.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -1997,7 +2073,9 @@ rust_test(
     ),
     crate_name = "occurrence_completed_entry_lattice",
     crate_root = "tests/occurrence_completed_entry_lattice.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -2053,7 +2131,9 @@ rust_test(
     ),
     crate_name = "peer_endpoint_structural_equivalence",
     crate_root = "tests/peer_endpoint_structural_equivalence.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -2109,7 +2189,9 @@ rust_test(
     ),
     crate_name = "phase_target_contract",
     crate_root = "tests/phase_target_contract.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -2165,7 +2247,9 @@ rust_test(
     ),
     crate_name = "placed_lifecycle_origin_fence",
     crate_root = "tests/placed_lifecycle_origin_fence.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -2221,7 +2305,9 @@ rust_test(
     ),
     crate_name = "queued_input_abandon_totality",
     crate_root = "tests/queued_input_abandon_totality.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -2277,7 +2363,9 @@ rust_test(
     ),
     crate_name = "recovered_steer_delivery",
     crate_root = "tests/recovered_steer_delivery.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -2333,7 +2421,9 @@ rust_test(
     ),
     crate_name = "runtime_authority_reconciliation_totality",
     crate_root = "tests/runtime_authority_reconciliation_totality.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -2389,7 +2479,9 @@ rust_test(
     ),
     crate_name = "runtime_completion_cleanup_rule",
     crate_root = "tests/runtime_completion_cleanup_rule.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -2445,7 +2537,9 @@ rust_test(
     ),
     crate_name = "schema_construction_cache",
     crate_root = "tests/schema_construction_cache.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -2501,7 +2595,9 @@ rust_test(
     ),
     crate_name = "schema_contracts",
     crate_root = "tests/schema_contracts.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -2561,7 +2657,9 @@ rust_test(
     ),
     crate_name = "session_document_activation_retirement_region",
     crate_root = "tests/session_document_activation_retirement_region.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -2617,7 +2715,9 @@ rust_test(
     ),
     crate_name = "session_document_guidance_region",
     crate_root = "tests/session_document_guidance_region.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -2673,7 +2773,9 @@ rust_test(
     ),
     crate_name = "session_document_instruction_region",
     crate_root = "tests/session_document_instruction_region.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -2729,7 +2831,9 @@ rust_test(
     ),
     crate_name = "stopped_phase_revival_lattice",
     crate_root = "tests/stopped_phase_revival_lattice.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -2785,7 +2889,9 @@ rust_test(
     ),
     crate_name = "strict_guard_map_reads",
     crate_root = "tests/strict_guard_map_reads.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -2841,7 +2947,9 @@ rust_test(
     ),
     crate_name = "temporary_council_lifecycle_machine",
     crate_root = "tests/temporary_council_lifecycle_machine.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -2897,7 +3005,9 @@ rust_test(
     ),
     crate_name = "tool_grant_gate",
     crate_root = "tests/tool_grant_gate.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -2953,7 +3063,9 @@ rust_test(
     ),
     crate_name = "tool_grant_lifecycle_machine",
     crate_root = "tests/tool_grant_lifecycle_machine.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -3009,7 +3121,9 @@ rust_test(
     ),
     crate_name = "tool_grant_run_scope",
     crate_root = "tests/tool_grant_run_scope.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -3065,7 +3179,9 @@ rust_test(
     ),
     crate_name = "transition_arm_exclusivity",
     crate_root = "tests/transition_arm_exclusivity.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -3121,7 +3237,9 @@ rust_test(
     ),
     crate_name = "unclaimed_transition_ratchet",
     crate_root = "tests/unclaimed_transition_ratchet.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -3177,7 +3295,9 @@ rust_test(
     ),
     crate_name = "work_declared_rows_lifecycle_machine",
     crate_root = "tests/work_declared_rows_lifecycle_machine.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -3233,7 +3353,9 @@ rust_test(
     ),
     crate_name = "work_exchange_lifecycle_machine",
     crate_root = "tests/work_exchange_lifecycle_machine.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -3289,7 +3411,9 @@ rust_test(
     ),
     crate_name = "work_order_lifecycle_machine",
     crate_root = "tests/work_order_lifecycle_machine.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -3345,7 +3469,9 @@ rust_test(
     ),
     crate_name = "work_responsibility_lifecycle_machine",
     crate_root = "tests/work_responsibility_lifecycle_machine.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -3401,7 +3527,9 @@ rust_test(
     ),
     crate_name = "work_ruling_lifecycle_machine",
     crate_root = "tests/work_ruling_lifecycle_machine.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [

@@ -4,7 +4,7 @@ description: "TypeScript SDK for Meta with type-safe contracts, parity tests, an
 icon: "js"
 ---
 
-*Mirrored from Meerkat Meta main at [38f0441d53bd](https://github.com/lukacf/meerkat/commit/38f0441d53bd7f08aa5d9da9f5b38f9b7983ce9d) on 2026-12-05; Meta version 0.9.20 at that commit.*
+*Mirrored from Meerkat Meta main at [b4deac11b6cb](https://github.com/lukacf/meerkat/commit/b4deac11b6cb9a7c851b42464e40d9e86f8b8c67) on 2026-12-08; Meta version 0.9.21 at that commit.*
 
 The TypeScript SDK (`@rkat/meta-sdk`) provides type-safe access to the Meta JSON-RPC gateway from Node.js.
 
@@ -307,10 +307,11 @@ result.messages_before, result.messages_after;
 await rt.compactMember("triage:main", { floorTokens: 256, timeoutMs: 180_000 });
 ```
 
-A changed instruction that waits for a compaction takes effect with it: an
-update whose `instructions` outcome is `applies_after_compaction`, because
-the member's model takes a system instruction only ahead of the
-conversation.
+Against an earlier gateway a changed instruction that waits for a
+compaction takes effect with it: an update whose `instructions` outcome is
+`applies_after_compaction`, because the member's model takes a system
+instruction only ahead of the conversation. The gateway now applies such a
+change at the member's next run and needs no compaction for it.
 
 `floorTokens` is the member's compaction threshold for that one turn (gateway
 default 1024 tokens). A conversation shorter than the floor is left as it is,
@@ -657,6 +658,7 @@ const state = await identities.operation({ requestId: "adopt-scout-1" });
 | `operation({ requestId } \| { operationId })` | exactly one of the two | `IdentityOperation` |
 | `directory({ query?, after? })` | | `AgentDirectoryPage` |
 | `plan(change, request)` | `change` and a `CreateAgents`, `UpdateAgent` or `AgentRef` | `IdentityChangePlan` |
+| `tools({ name?, profile? })` | the agent, a profile alone, or both | `AgentToolsPage`: the tool families (`AgentToolUnit`), each with its tools (`AgentToolEntry`). A read: the SDK sends no choice of tools |
 
 An `archive` or a `remove` of an agent that still owns mobs it created is
 refused `owns_mobs` (a mob a member release recorded as kept does not
@@ -676,11 +678,13 @@ poll: read `operation` when you want the state; it also resolves `refused`
 (the operation ended refused) and `unknown`. Each `AgentOutcome` carries the
 agent's `specDigest` afterwards, a create's `seat` (`seated` or `owed`) and
 an update's `instructions` (`applies_at_next_run`,
-`applies_after_compaction`, `applies_at_next_session` with a `reason`, or
-`unchanged`). `applies_after_compaction` is a change that waits: the
-agent's model takes a system instruction only ahead of the conversation, and
-a short conversation may never reach the compaction that brings it into
-effect. `rt.reset(name)` does, and gives the agent's conversation up.
+`applies_at_next_session` with a `reason`, or
+`unchanged`). `applies_at_next_run` is the answer on every model that takes
+a system instruction. The vocabulary also holds `applies_after_compaction`,
+which only an earlier gateway answers: there the change of an agent
+whose model takes a system instruction only ahead of the conversation waits
+for a compaction, which a short conversation may never reach, and
+`rt.reset(name)` brings it into effect and gives the agent's conversation up.
 `rt.instructionStatus` is the authority for whether a change is in
 effect; see
 [Changing an agent's instructions](/meta/concepts/roster#changing-an-agent%E2%80%99s-instructions).
@@ -866,7 +870,7 @@ draft.registerTool("read_mail", async (args, requester) => {
 });
 ```
 
-For identity-first builds with a `rosterProvider`, `.agentMemory()` enables optional identity-scoped hot memory injection from `<persistentState>/agent-memory` with contextual recall by default. Options include `realm`, `selection`, `maxEntries`, `recallTimeoutMs`, `recallFailurePolicy`, and `instructionHeader`; automatic injection defaults to a 500 ms timeout and skips the memory block if recall fails. Write records with `handle.rememberAgentMemory(identity, { title, body, tags, realm })`, read them with `handle.recallAgentMemory(identity, { realm, selection, queryText, queryTerms, maxEntries })`, and withdraw them from the agent with `handle.forgetAgentMemory(identity, memoryId, { realm })`; new records are available on the next identity-first send and during later materialize/resume/respawn/reset flows. Forgetting a record removes it from future recall/injection, but does not erase text already delivered into an active model context, and it is not an erasure of the record: the bundled store keeps its text (see [`meta/agent_memory/forget`](/meta/api/rpc#meta%2Fagent_memory%2Fforget)).
+For identity-first builds with a `rosterProvider`, `.agentMemory()` enables optional identity-scoped hot memory injection from `<persistentState>/agent-memory` with contextual recall by default. Options include `realm`, `selection`, `maxEntries`, `recallTimeoutMs`, `recallFailurePolicy`, and `instructionHeader`; automatic injection defaults to a 500 ms timeout and skips the memory block if recall fails. Write records with `handle.rememberAgentMemory(identity, { title, body, tags, realm })`, read them with `handle.recallAgentMemory(identity, { realm, selection, queryText, queryTerms, maxEntries })`, and withdraw them from the agent with `handle.forgetAgentMemory(identity, memoryId, { realm })`; new records are available on the next identity-first send and during later materialize/resume/respawn/reset flows. Forgetting a record removes it from future recall/injection, but does not erase text already delivered into an active model context, and it is not an erasure of the record: the bundled store keeps its text until it is purged with `handle.purgeAgentMemory`, a call of its own that a release before it does not have (see [`meta/agent_memory/forget`](/meta/api/rpc#meta%2Fagent_memory%2Fforget)).
 
 `recallAgentMemory` selects records and does not list them: `"contextual"`
 (the default) returns the active records that match the query, `"always"`
@@ -894,6 +898,8 @@ const newest = await handle.recallAgentMemory("scout", {
   maxEntries: 64,
 });
 ```
+
+A record of a shared scope is retired with `handle.forgetAgentMemoryInScope({ kind: "mob", key: mobId }, memoryId, { realm })` (or `{ kind: "realm" }`), and the content of a retired record is blanked for good with `handle.purgeAgentMemory({ kind: "identity", key: identity }, memoryId, { realm })`, which answers `{ memoryId, purged, purgedIds }`. The memory steward's write limit is `agentMemory({ steward: { writeScopes: "all" | "identity" | "own_identity" } })`. See [Removing and purging records](/meta/concepts/memory#removing-and-purging-records) and [Where the memory steward writes](/meta/concepts/memory#where-the-memory-steward-writes).
 
 ## Type definitions
 
@@ -1277,6 +1283,364 @@ other. A mob created under the id of a destroyed mob starts with none of that
 mob's callback tools: the gateway names each mob's incarnation with the build
 (`mob_incarnation` beside `mob_id`), and the first member build of the later
 mob releases every tool kept under that mob id.
+
+## Work orders
+
+A work order is an offer of work from one owner to another, kept in the
+mob's WorkGraph: a transfer of an item the offerer holds, or an assignment
+of an item the offer proposes. `MobHandle` has one call for each of the
+gateway's work order methods (`meta/workgraph/orders/*`,
+`meta/workgraph/exchanges/*`). A caller of these calls is a principal, the
+host itself: it offers orders and withdraws them, accepts or declines an
+order offered to it, closes one it holds, and reads the orders it is a party
+of. A mob member decides and closes its own orders through its tools, bound
+to its seat; no call speaks for a member.
+
+| Method | Wire method | Resolves |
+|--------|-------------|----------|
+| `workgraphOrdersOffer(operationKey, offer)` | `orders/offer` | `WorkOrderOutcome` |
+| `workgraphOrdersWithdraw(operationKey, orderId, expectedVersion, { reason? })` | `orders/withdraw` | `WorkOrderOutcome` |
+| `workgraphOrdersAccept(operationKey, orderId, expectedVersion)` | `orders/accept` | `WorkOrderOutcome` |
+| `workgraphOrdersDecline(operationKey, orderId, expectedVersion, reason)` | `orders/decline` | `WorkOrderOutcome` |
+| `workgraphOrdersClose(operationKey, orderId, expectedVersion, outcome, { evidence?, reason?, result? })` | `orders/close` | `WorkOrderOutcome` |
+| `workgraphOrdersSever(operationKey, orderId, expectedVersion, { reason? })` | `orders/sever` | `WorkOrderOutcome` |
+| `workgraphOrdersGet(orderId, { exchange? })` | `orders/get` | `WorkOrderRead` |
+| `workgraphOrdersList({ namespace?, mine?, acceptor?, offerer?, itemId?, parentItemId?, exchange?, counterpartOrder?, states?, limit?, cursor?, extra? })` | `orders/list` | `WorkOrderPage` (`orders`, `nextCursor`, `notYetCarried`) |
+| `workgraphOrdersPending({ role?, ...the list's options without mine and states })` | `orders/pending` | `WorkOrderPage` |
+| `workgraphOrdersPairs()` | `orders/pairs` | `readonly WorkOrderFollowedPair[]` |
+| `workgraphExchangesGet()` | `exchanges/get` | `WorkOrderExchange` |
+| `workgraphExchangesApply(declaration, { revision? })` | `exchanges/apply` | `WorkOrderExchange` with `outcome` |
+
+```typescript
+import { WorkOrderRefusedError, workOrderTransfer } from "@rkat/meta-sdk";
+
+const mob = rt.mobHandle();
+
+// The host holds the claim of an item and offers it to the member "intake".
+const outcome = await mob.workgraphOrdersOffer(
+  "offer-2026-11-29-intake", // your key: keep it for a retry
+  workOrderTransfer("intake", item.id, item.revision),
+);
+if (outcome.outcome === "conflict") {
+  // the key is owned by another input: outcome.orderId, outcome.step
+}
+
+for (const order of (await mob.workgraphOrdersPending()).orders) {
+  // An offer can have run out though no input has recorded it yet.
+  if (order.standing !== "current" || order.version === null) continue;
+  try {
+    // A key that is the same on a retry of this withdrawal.
+    await mob.workgraphOrdersWithdraw(`withdraw-${order.id}`, order.id, order.version);
+  } catch (error) {
+    if (error instanceof WorkOrderRefusedError && error.kind === "stale_order_version") {
+      const current = error.details.current; // the order moved: read it again
+    }
+  }
+}
+```
+
+**Before the first call.** A gateway that serves work orders for the mob to
+this caller lists the feature capability `work_orders.v1`
+(`supportsWorkOrders(await mob.capabilities())`); the order calls send their
+request either way, and a gateway without work orders answers method not
+found. `work_orders.launch_declaration.v1`
+(`supportsWorkOrderLaunchDeclaration`) says that the launch carries the
+exchange declaration that is applied; it pins no member (see the exchange
+declaration below).
+
+**The key of a write.** `operationKey` is yours and required on every
+order write; the SDK never makes one. After a lost answer, retry with the
+original key. That never repeats a committed write. If you can still read
+the recorded work, the same content resolves to `replayed` with the first
+receipt; other content resolves to `conflict`, an outcome rather than an
+error. Losing access can instead reject the call without the receipt or
+winning order id. This does not free the key. An initial refusal that made
+no keyed commit leaves the key available.
+
+**An offer.** `workOrderTransfer(acceptor, itemId, itemRevision)` offers the
+whole of an item the caller holds, as it is at that revision;
+`workOrderAssign(acceptor, title, { description })` proposes an item that is
+created when the offer is accepted. `acceptor` is the name of a member of
+the handle's mob, or a designation object: `workOrderMember(name)`, or
+Core's `{ kind: "local", key }` for another owner of this graph. The gateway
+refuses a `counterpart` designation as invalid params: an order between two
+mobs is offered by a member's own tool, never through these calls. `terms` (`offer_expires_at`, `holder_lease_seconds`, `note`),
+`parent` and `supersedes` are optional; the objects of Core's request are
+wire objects, sent as given. The caller is the offerer and never a member of
+the offer; `counterpart_order` and `realm_id` are never sent, and an offer
+that names either throws a `TypeError` before anything is sent.
+
+**Deciding and closing.** `workgraphOrdersPending({ role: "acceptor" })`
+lists the orders offered to the host. `workgraphOrdersAccept` takes one (a
+transfer moves the whole item to the acceptor; an assign creates the
+proposed item with the acceptor's claim) and
+`workgraphOrdersDecline(..., reason)` turns it down; both need the caller to
+be the order's intended acceptor (its offerer is refused
+`not_intended_acceptor`, and a caller that is no party of the order
+`order_not_found`).
+`workgraphOrdersClose(..., outcome, { evidence, reason, result })` closes an
+accepted order the caller holds: `completed` needs `evidence` (ids of
+evidence recorded on the subject item, or evidence objects), and `failed`
+and `cancelled` may state a `reason`. A reason is a note (text) or
+`workOrderReason(note, { code })`. A `completed` close may also state a
+`result`: a text for the other party, which the order's read shows as the
+closure's `result` (the `result` member of `order.closure`). Core takes it only with the
+outcome `completed`, not empty and of at most 4096 bytes, and answers
+invalid input otherwise; it is part of what the key stands for, so a retry
+passes the same text. The request never names the input's kind: the method
+does.
+
+**A holder that is gone.** `workgraphOrdersSever` ends an accepted order
+whose holder's seat has ended (the member was reset, respawned or retired)
+or whose claim on the item is gone. It ends nothing a live holder holds:
+until then it rejects with `order_state_mismatch` and writes nothing. The
+order's offerer may ask it, and so may the host's own connection, which
+these calls use, as an operator of the host. The receipt says what the
+commit recorded (`input` `sever` or `lapse`). A `sever` it records for a
+holder whose seat ended has the cause `party_seat_ended` (the decision's
+`sever_cause`), and that commit releases the item's claim in the holder's
+mob, through the item's own lifecycle, and stops its attention.
+
+**Reading one order.** `workgraphOrdersGet(orderId)` reads an order the caller is a
+party of; an order it is no party of answers exactly like one that does not
+exist (`order_not_found`). An operator of the host is the exception: it
+reads any one order of the mob by its id, which is how the host's own
+connection reads the version a sever states. The exception is that call's
+alone: `workgraphOrdersList` and `workgraphOrdersPending` list only
+the orders the caller is a party of.
+
+**Reads.** `WorkOrderRead` has the order's `id`, `version`, `kind`, `state`,
+`standing`, its parties (`offerer`, `acceptor`), `subject`, `terms`,
+`decisions` and timestamps. `state` is the stored state; `standing` says how
+the order stood when it was read. A read records nothing, so an offer whose
+stated time has run out is still `offered` with standing
+`offer_expired_unobserved`: read both. An order whose stored record the
+lifecycle cannot classify reads the standing `not_classified`, with `state`
+and `version` as stored: nothing is said of how it stands now, it is never
+read as `current`, and every input on it is answered as a fault of the
+store. `workgraphOrdersPending` lists the
+orders that are still offered, in the part `role` names (`"offerer"`, the
+gateway's default, or `"acceptor"`); `role` is sent only when given.
+
+**An order between two mobs.** A member offers work to a member of another
+mob of the same gateway through its own tool: an assign whose acceptor is
+`{"kind": "counterpart", "exchange": ..., "party_ref": ...}`, under a pair
+the host's exchange declaration names. These calls offer none (the gateway
+refuses that acceptor here), and they read one: the host's own connection
+reads any one order of the mob by its id. Such an order can end without a
+decision of either party, and the read says how:
+
+- `state` `severed`: the host ended the order, and the last decision's
+  `sever_cause` (one of `WORK_ORDER_SEVER_CAUSES`) says why.
+  With the cause `exchange_withdrawn`, the host ended it because its pair
+  was removed (or declared again with other parties) or the other mob was
+  destroyed. For the cause `exchange_withdrawn` the item, its claim and its
+  attention are untouched.
+  With the cause `party_seat_ended`, the holder's seat ended and an operator
+  ended the order in the holder's mob (`workgraphOrdersSever` there). That
+  sever, of the order in the holder's mob, releases the item's claim there,
+  through the item's own lifecycle, and stops its attention. The offerer's
+  order in the other mob then reads `severed` with the same cause and
+  touches no item: the offering mob holds no item of that work.
+- `state` `declined` with the reason code `offer_expired` (the last
+  decision's `reason`, `code`, one of `WORK_ORDER_REASON_CODES`): the offer's
+  time ran out on the other side, or before the work reached it.
+- `state` `declined` with a note that says that the seat the work was
+  offered to, or the seat that offered it, has ended: an offer bound to a
+  seat that ended was taken back. The note is text for a person. No code
+  states it, so do not branch on it.
+
+A cause or a code an SDK does not list is kept as the gateway sent it.
+
+**Following the orders of a pair.** A caller that may view both mobs of a
+pair follows the orders between them, and the host's own connection, which
+these calls use, follows every pair. `workgraphOrdersPairs()` lists the
+pairs of the exchange in force that name the handle's mob and that the
+caller follows: each a `WorkOrderFollowedPair` with the pair's id (`pair`),
+the host's `label` for it, its two mobs (`offererMob`, `acceptorMob`) and
+the `side` the handle's mob is on (`offerer` or `acceptor`,
+`WORK_ORDER_PAIR_SIDES`). A caller that follows none reads an empty list,
+as on a host that declared no pair. An order is read where it was sent. At
+the handle of a pair's offering mob, `workgraphOrdersList({ exchange: pair })`
+with no other selection lists the orders that mob sent under the pair, and
+`workgraphOrdersGet(orderId, { exchange: pair })` reads one of them: each
+reduced to what the other side of the pair is told. A list that selects by
+anything else beside the pair is the caller's own list, and a pair the
+caller does not follow at that handle is answered exactly as a pair that
+does not exist. The handle of the accepting mob shows a follower nothing of
+what that mob received.
+
+```typescript
+for (const followed of await mob.workgraphOrdersPairs()) {
+  // The orders of a pair are read at the handle of its offering mob.
+  if (followed.side !== "offerer") continue;
+  const page = await mob.workgraphOrdersList({ exchange: followed.pair });
+  for (const order of page.orders) {
+    const waiting = page.notYetCarried.includes(order.id);
+  }
+}
+```
+
+**Whether an offer has reached the other side.** An offer a member makes
+under a pair is written in its own mob first, and the host then carries it
+to the other mob. Three reads say where it stands:
+
+- `WorkOrderRead.carried` (`carried`, `not_yet` or `not_known`,
+  `WORK_ORDER_CARRIED`) is on the read of the order's offerer, and of an
+  operator of the host reading one order by its id, while the order is
+  stored as `offered`. It is `null` on every other read, which means that
+  nothing was asked. `not_known` says that the host cannot tell now: it is
+  never `carried` in its place.
+- A follower's read says it without a cause: `WorkOrderRead.notYetCarried`
+  is true on `workgraphOrdersGet(orderId, { exchange: pair })` of an order
+  whose offer is not carried yet, and `WorkOrderPage.notYetCarried` holds
+  the ids of such orders among those
+  `workgraphOrdersList({ exchange: pair })` lists. The gateway says neither
+  where nothing waits, and `workgraphOrdersPending` never does: the flag is
+  then false and the list empty. False, or an id the list does not hold,
+  does not say that the offer is carried: the gateway names what the host's
+  last pass left not carried, and an order offered since that pass is not
+  named yet.
+- The cause is on the exchange's read and on the answer of an apply: a
+  pair's `notCarried` lists what the host's last pass left not carried,
+  each a `WorkOrderNotCarried` with the sending order's `orderId`, the
+  `direction` (`offer`, or `decision` for what the other side did and the
+  sending order does not read yet), the `cause`
+  (`offering_mob_not_loaded`, `accepting_mob_not_loaded`,
+  `accepting_mob_has_no_workgraph`, `refused` or `failed`) and, only with
+  the cause `refused`, Core's refusal code in `orderRefusal` (`null` for
+  every other cause). It is empty where every order of the pair is
+  carried, and also where the host's pass carries nothing under the pair:
+  a table this run has not declared carries nothing, and the offerer's
+  `carried` then reads `not_known`, not `not_yet`. Only a caller that came
+  with no access view reads it, and the
+  host's own connection is one; for any other caller it is empty whatever
+  waits.
+
+**The exchange declaration.** A member the host's exchange declaration names
+as an acceptor takes offers only once an apply made in this load of its mob
+has reached its seat; a member no declaration names needs none. `workgraphExchangesApply(tomlText)` applies a
+declaration and pins the seat each declared member has now (`outcome`
+`applied`, or `unchanged` for the declaration that was applied already,
+which pins again: apply it again after a member is seated or its mob is
+loaded again). `workgraphExchangesGet()` shows the applied rows, a
+withdrawn row included with its state and revision, and, for each member a
+row in force names as its acceptor, how it stands: `standing` is one of
+three (`WORK_ORDER_EXCHANGE_MEMBER_STANDINGS`), with a `reason` where it is
+not `pinned`. `pinned`: an apply made in this load of the member's mob
+reached the seat it has now. `not_pinned`: none did, and `reason` says which
+reading was made (`mob_not_loaded`, `no_live_seat`,
+`no_apply_in_this_load`, `private_member`). `not_known`, with the reason
+`seat_not_known` and no seat: the read says neither that the member is
+pinned nor that it is not, as an offer to it would be told to ask again.
+Either the member's mob could not answer for it at that read. Or the member
+is seated and the exchange does not know: an apply that names a new
+acceptor in its mob is being recorded, or an apply of this run is still
+owed (its write has no known outcome, or its pin could not be made). While
+one is owed, a seated member no apply pinned reads so, and so does every
+member listed among the offerers; an acceptor an earlier apply pinned still
+reads `pinned`, except where the record the gateway read back holds a table
+this run did not declare, and there it reads so too. The gateway makes
+that apply again by itself. Or an earlier apply pinned the member under a
+table that is no longer the one this run declared, and no apply is owed: it
+reads so until an operator applies a declaration (a member no apply pinned
+reads `no_apply_in_this_load` there). The seat is read
+first: a member whose mob is not loaded, that has no live seat or that is
+private to a person reads `not_pinned` with that reason whatever the
+exchange holds. In every case but the last a later read answers by itself;
+in the last only an operator's apply does. A member only a
+withdrawn row names is not listed: an offer to it is answered as an offer
+to a member no row declares. Every load of a mob begins with
+no declared member pinned, after a restart and after a reload alike, and
+also where the launch carried the declaration: such a member reads
+`no_apply_in_this_load` and an offer to it is refused `authority_not_live`
+until the declaration is applied in that load.
+`declaredInThisRun` (the wire's `declared_in_this_run`, a boolean on the
+read and on the answer of an apply) is whether this run declared the
+applied table: its launch's declaration stands as the applied one, or an
+operator's apply answered in this run. A pair listed with `state`
+`in_force` admits a use only where it is true. After a restart whose
+launch carried no declaration it is false: `launch` reads `absent`, `pairs`
+still lists the table an earlier run applied, and every use of a row is
+refused `authority_not_live` until `workgraphExchangesApply` is called in
+that run. Where the gateway answers no such member it is not said
+(`null`), which is neither true nor false. A value that is no boolean is
+refused, never read as false: the call rejects with `ContractMismatchError`.
+`offerers` lists, in the same
+row shape, the members that may offer under a row in force: every member
+such a row names, marked or not, and, for a row that admits every member of
+its mob (such a row names nobody), the members of that mob an apply marked
+in this load; a member of that mob with no mark is not listed. A member only
+a withdrawn row lets offer is not listed either: it offers nothing under
+that row. An apply
+marks them as it marks acceptors, and a load begins with no mark for them
+too. The exchange is the host's own,
+one for all its mobs, so every handle reads the same one; the gateway serves
+the apply on the host's connection only. A row's `state` is `in_force`,
+`withdrawn` or `not_served` (`WORK_ORDER_EXCHANGE_PAIR_STATES`). A row that
+reads `not_served` is a stored row whose other mob is another gateway's:
+the gateway serves no such row, and it admits no use. Every apply and every
+launch refuses a declaration that holds one, so only a store that a
+development build wrote can hold such a row.
+
+**Errors.** A refusal of Core's order service rejects with
+`WorkOrderRefusedError` (code `-32061`): `kind` is Core's refusal code and
+`details` holds the refusal's own fields. Every failure on the acceptor's
+side of a new offer is the one kind `authority_not_live`, whatever its cause
+(a name no member holds, a declared member no apply has reached); the reason
+is read with `workgraphExchangesGet`. `authority_not_known` is another answer and says nothing
+about either party: the host could not read, at that moment, what the call
+stands on. Nothing was written, and the same call with the same
+`operationKey` may be made again. A call made while the mob's roster is
+being changed (for example, a member is being placed or retired) can be
+answered so: an offer, for one, is admitted under the same key once the
+change is over. So can an offer or an accept where the host could not read
+a member's seat or how the member stands under the exchange declaration,
+and an offer to a member of a mob while an apply that names a new acceptor
+in that mob is being recorded. While an apply of this run is still owed
+(its write ended with no known outcome, or its pin could not be made), an
+offer to a declared member, or a member's own offer or act, can be
+answered so too: the gateway makes that apply again by itself, one
+attempt each pass, and no call of yours is owed. It stays owed until an
+attempt answers or is refused for what the declaration is, or until an
+operator's apply answers (which ends it) or
+ends with no known outcome (which takes its place); an operator's apply
+that wrote nothing (it was refused, or answered that nothing was recorded)
+leaves it owed. Under a table this run did not declare, with no apply
+owed, an offer to a member an earlier apply pinned is answered so for as
+long as that lasts: until an operator applies a declaration.
+An exchange call rejects with
+`WorkOrderExchangeError` (code `-32060`) with its `kind`:
+`WorkOrderExchangeApplyRefusedError` for `exchange_apply_refused` (`refusal`
+is `older_revision`, `other_content`, `too_many_withdrawn`, or
+`route_not_served` with `pair`: the declaration holds a row whose other mob
+is another gateway's, which the gateway does not serve, and `pair` is the id
+of the first such row; nothing
+changed), `WorkOrderExchangeOutcomeNotKnownError` for
+`exchange_outcome_not_known` (`pending` lists the rows that answer unknown
+until a declaration is applied again) and
+`WorkOrderExchangeSeatsNotKnownError` for `exchange_seats_not_known` (the
+apply could not read the seat of a member the declaration names, or of a
+member of a mob whose every member a row lets offer; `mob` and
+`member` say which, and `member` can be a name the declaration does not
+hold; `member` is `null` beside a `mob` where the gateway could not read
+that mob's set at that moment, and no member's seat was read; nothing
+changed and nobody was marked, and the same
+declaration can be applied again). Params the gateway cannot read stay
+JSON-RPC invalid params (`-32602`). Decide by `kind`; a message is for
+display only.
+
+**Values this SDK does not list.** The order's vocabularies are Core's and
+may gain values. `WORK_ORDER_KINDS`, `WORK_ORDER_STATES`,
+`WORK_ORDER_STANDINGS`, `WORK_ORDER_OUTCOMES`, `WORK_ORDER_REFUSAL_KINDS`,
+`WORK_ORDER_CARRIED`, the exchange's lists and the lists of what a pair has
+not carried (`WORK_ORDER_NOT_CARRIED_DIRECTIONS`,
+`WORK_ORDER_NOT_CARRIED_CAUSES`) name what this SDK knows, and the typed fields are
+open unions (`| (string & {})`). A value it does not list reaches you as the
+gateway sent it, with the matching `known*` field false: it is never a throw
+and never read as a known value. Members a result does not name are kept in
+its `extra`, and nested objects (parties, subject, terms, decisions) are the
+gateway's, under the wire's names.
 
 ## Mob announcements
 

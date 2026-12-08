@@ -2447,7 +2447,6 @@ mod tests {
                     },
                 ],
                 contributing_input_ids: vec![meerkat_core::lifecycle::InputId::new()],
-                stage_attempt: None,
                 turn_metadata: Some(
                     meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata {
                         execution_kind: Some(

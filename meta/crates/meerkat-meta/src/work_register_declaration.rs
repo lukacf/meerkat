@@ -2283,7 +2283,7 @@ fn standing_at_the_door(facts: &MobWorkRegisterHostFacts, row: &WorkDeclaredRow)
 
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
-#[allow(clippy::expect_used)]
+#[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
 

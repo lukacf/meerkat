@@ -911,6 +911,10 @@ export function selectCommands({ paths, push, pr, ctx }) {
       suite.triggers.some((name) => seedSet.has(name)) ||
       (suite.paths ?? []).some((prefix) => paths.some((path) => path.startsWith(prefix)));
     const flags = row.package_flags.split(" ");
+    if (row.transition_exclusivity_mode) {
+      if (selected) add("tests", `bash scripts/check-transition-exclusivity-mode ${row.transition_exclusivity_mode}`);
+      continue;
+    }
     const hasFeatures = flags.includes("--features");
     const suiteFeatures = hasFeatures ? flags[flags.indexOf("--features") + 1].split(",") : [];
     if (!selected) {

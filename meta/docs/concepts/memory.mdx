@@ -369,7 +369,13 @@ Both read and write the scope the host bound the tool to, the member's own ident
 
 Without a steward nothing queues a verdict, and the tool is the one described under [The `memory` recorder tool](#the-memory-recorder-tool): the same name, description and input schema, and the two action names are answered as actions it does not have. A member private to a person and a Console side chat keep that tool either way; their verdicts are settled by an update or a forget like any other.
 
-Rust hosts reach the same two calls on the provider: `AgentMemoryProvider::open_verdicts` and `AgentMemoryProvider::keep_record`, for a scope and with the resolver the host names (`supports_verdict_review` says whether a provider has them; the bundled SQLite store does). A page read there carries each verdict whole, the steward's rationale included. That rationale is model-written text over transcripts that can include untrusted content, so a host that shows it to a member must treat it as untrusted. A keep's reason is the answering model's own text and is no more trusted than that.
+### A host answers for an identity
+
+A host reads and answers the verdicts of an identity it names with two calls of the stdio gateway, `meta/agent_memory/verdicts` and `meta/agent_memory/keep` (TypeScript `handle.listAgentMemoryVerdicts(identity, { cursor, limit })` and `handle.keepAgentMemory(identity, recordId, { reason, resolver })`; Python `handle.list_agent_memory_verdicts(identity, cursor=..., limit=...)` and `handle.keep_agent_memory(identity, record_id, reason=..., resolver=...)`). The listing answers each record whole, with its usage figures and each open verdict with the steward's rationale. A keep is recorded as the application's or, with `resolver: "member"`, as the identity's. Both name an identity's scope whether or not the identity is still registered, as a purge does, and a request that names a mob reads that mob's memory realm. Both are served wherever the provider keeps such verdicts, with or without a steward: where nothing queued a verdict the listing answers an empty page. The Console serves neither call, and a candidate launch refuses the keep. See [`meta/agent_memory/verdicts`](/api/rpc#meta%2Fagent_memory%2Fverdicts) and [`meta/agent_memory/keep`](/api/rpc#meta%2Fagent_memory%2Fkeep).
+
+The steward's rationale is model-written text over transcripts that can include untrusted content, so a host that shows it to a member must treat it as untrusted. A keep's reason is the text of whoever answered, a model's included; it is kept with the verdict and shown to no agent.
+
+Rust hosts reach the same two calls on the provider: `AgentMemoryProvider::open_verdicts` and `AgentMemoryProvider::keep_record`, for a scope and with the resolver the host names (`supports_verdict_review` says whether a provider has them; the bundled SQLite store does).
 
 ## Removing and purging records
 

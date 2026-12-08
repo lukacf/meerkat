@@ -343,6 +343,150 @@ async def test_agent_memory_purge_rpc_name_params_and_result():
 
 
 @pytest.mark.asyncio
+async def test_agent_memory_verdicts_rpc_name_params_and_result():
+    """Listing the open verdicts names the identity and reads each record whole."""
+    record = {
+        "record_id": "mem-1",
+        "memory_id": "mem-2",
+        "kind": "fact",
+        "title": "Watering day",
+        "description": "",
+        "body": "The beds are watered on Fridays.",
+        "tags": ["beds"],
+        "trust": "agent_observed",
+        "created_at_ms": 10,
+        "updated_at_ms": 20,
+        "usage": {
+            "injected_count": 3,
+            "turn_injections": 2,
+            "last_injected_at_ms": 15,
+            "explicit_recall_count": 1,
+            "last_recalled_at_ms": None,
+            "judged_useful_count": 0,
+            "last_useful_at_ms": None,
+        },
+        "verdicts": [
+            {
+                "run_id": "dream-1",
+                "verdict": "dead_weight",
+                "rationale": "no reply depended on it",
+                "created_at_ms": 30,
+            }
+        ],
+    }
+    handle, calls = make_mock_mob_handle({
+        "meta/agent_memory/verdicts": {
+            "records": [record],
+            "next_cursor": "30:mem-2",
+        },
+    })
+
+    page = await handle.list_agent_memory_verdicts(
+        "identity:desk", realm="example", cursor="7:mem-0", limit=8
+    )
+    await handle.list_agent_memory_verdicts("identity:desk")
+
+    assert calls == [
+        (
+            "meta/agent_memory/verdicts",
+            {
+                "identity": "identity:desk",
+                "realm": "example",
+                "cursor": "7:mem-0",
+                "limit": 8,
+            },
+        ),
+        ("meta/agent_memory/verdicts", {"identity": "identity:desk"}),
+    ]
+    assert page.next_cursor == "30:mem-2"
+    (under,) = page.records
+    assert (under.record_id, under.memory_id) == ("mem-1", "mem-2")
+    assert under.body == "The beds are watered on Fridays."
+    assert under.tags == ("beds",)
+    assert (under.created_at_ms, under.updated_at_ms) == (10, 20)
+    assert under.usage.injected_count == 3
+    assert under.usage.turn_injections == 2
+    assert under.usage.last_injected_at_ms == 15
+    assert under.usage.last_recalled_at_ms is None
+    assert [(verdict.run_id, verdict.verdict) for verdict in under.verdicts] == [
+        ("dream-1", "dead_weight")
+    ]
+    assert under.verdicts[0].rationale == "no reply depended on it"
+
+
+@pytest.mark.asyncio
+async def test_agent_memory_verdicts_last_page_has_no_cursor():
+    """The last page answers no cursor, and a page that is no page is refused."""
+    handle, _ = make_mock_mob_handle({
+        "meta/agent_memory/verdicts": {"records": [], "next_cursor": None},
+    })
+
+    page = await handle.list_agent_memory_verdicts("identity:desk")
+
+    assert page.records == ()
+    assert page.next_cursor is None
+
+    handle, _ = make_mock_mob_handle({
+        "meta/agent_memory/verdicts": {"records": [{"record_id": "mem-1"}]},
+    })
+    with pytest.raises(ValueError):
+        await handle.list_agent_memory_verdicts("identity:desk")
+
+
+@pytest.mark.asyncio
+async def test_agent_memory_keep_rpc_name_params_and_result():
+    """A keep names the identity, the record and the reason, and who answered."""
+    handle, calls = make_mock_mob_handle({
+        "meta/agent_memory/keep": {
+            "record_id": "mem-1",
+            "memory_id": "mem-2",
+            "kept": True,
+            "settled": 2,
+        },
+    })
+
+    kept = await handle.keep_agent_memory(
+        "identity:desk",
+        "mem-1",
+        reason="still how the beds are watered",
+        resolver="member",
+        realm="example",
+    )
+    await handle.keep_agent_memory("identity:desk", "mem-1", reason="still true")
+
+    assert calls == [
+        (
+            "meta/agent_memory/keep",
+            {
+                "identity": "identity:desk",
+                "record_id": "mem-1",
+                "reason": "still how the beds are watered",
+                "resolver": "member",
+                "realm": "example",
+            },
+        ),
+        (
+            "meta/agent_memory/keep",
+            {
+                "identity": "identity:desk",
+                "record_id": "mem-1",
+                "reason": "still true",
+            },
+        ),
+    ]
+    assert kept.kept is True
+    assert (kept.record_id, kept.memory_id, kept.settled) == ("mem-1", "mem-2", 2)
+
+    handle, _ = make_mock_mob_handle({
+        "meta/agent_memory/keep": {"record_id": "mem-9", "kept": False, "settled": 0},
+    })
+    missing = await handle.keep_agent_memory("identity:desk", "mem-9", reason="mine")
+    assert missing.kept is False
+    assert missing.memory_id is None
+    assert missing.settled == 0
+
+
+@pytest.mark.asyncio
 async def test_agent_memory_update_and_manifest_rpc_names_and_params():
     """update/manifest must hit the v2 durable-memory RPCs with exact params."""
     handle, calls = make_mock_mob_handle({

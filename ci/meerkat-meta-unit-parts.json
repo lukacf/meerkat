@@ -104,6 +104,7 @@
       "rpc::mob_methods::member_declaration_wire_tests",
       "rpc::schedule_methods::tests",
       "rpc::storage_methods::tests",
+      "rpc::verdict_methods::tests",
       "rpc_gateway::dispatch_end_admission_tests",
       "rpc_gateway::prepared_application_tests",
       "rpc_gateway::steward_context_tests",

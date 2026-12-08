@@ -25,7 +25,9 @@ name: CI
 #                     reuse, the non-Rust reader inventory)
 #   path-classifier-selftest - always, beside fmt-governance: make
 #                     path-classifier-selftest (the shell path classifiers,
-#                     the TLC lane parts, gate wiring)
+#                     gate wiring, the TLC lane under a caller's JVM options)
+#   tlc-lane-selftest - always, beside fmt-governance: make tlc-lane-selftest
+#                     (the TLC lane's parts over a stand-in tlc)
 #   ratchets        - generated-contract freshness when contract paths
 #                     changed; machine/protocol drift when machine authority
 #                     changed; the runtime authority bypass audit when Rust,
@@ -172,13 +174,14 @@ on:
   #                                   that is to get a whole-workspace run
   # A push that changes neither file starts no run (the paths filter below;
   # meta-ci.yml carries the same list on its push and on its pull request).
-  # A pull request always starts a run, so that the required `CI gate` check
-  # reports on every pull request by a job of its own (a workflow a filter
-  # leaves out reports nothing; it does not pass). For a pull request that
-  # changes neither file the change classification plans no lane
+  # A pull request always starts this workflow: `CI gate` reports on it by a
+  # job of its own (a workflow a filter leaves out reports nothing; it does
+  # not pass). `CI gate` is not a required check; the required context is
+  # `Builder check` (builder-check.yml). For a pull request that changes
+  # neither file the change classification plans no lane
   # (`--candidate-only`, scripts/ci-cargo-lanes.mjs): only the jobs that run
   # on every event run (the classification, the stagger wait, Format +
-  # governance, the two planner self-tests, the ratchets job, whose checks
+  # governance, the three planner self-tests, the ratchets job, whose checks
   # are all conditional, and the gate), and local validation carries the
   # change. A candidate's pull request gets the pull-request plan. The xtask
   # row only_a_release_candidate_starts_ci_and_meta_ci pins all of it. A
@@ -580,9 +583,9 @@ jobs:
   fmt-governance:
     name: Format + governance
     runs-on: ubuntu-24.04
-    # The planner self-tests run beside this job, in ci-lanes-selftest and
-    # path-classifier-selftest. The steps left here took 340-542 s on the
-    # monorepo pull requests of 2026-11-02..03.
+    # The planner self-tests run beside this job, in ci-lanes-selftest,
+    # path-classifier-selftest and tlc-lane-selftest. The steps left here
+    # took 340-542 s on the monorepo pull requests of 2026-11-02..03.
     timeout-minutes: 20
     env:
       RUSTC_WRAPPER: sccache
@@ -801,6 +804,26 @@ jobs:
   # gate's budget step) and are required by the CI gate. They compile
   # nothing: cargo only reads metadata, so they restore the registry cache
   # and start no sccache.
+  #
+  # By 2026-12-08 each of the two jobs took 15 to 23 minutes by itself (993
+  # to 1354 s for the first, 884 to 1287 s for the second), so the gate
+  # failed pull requests whose every job had passed. Each job ran its
+  # scripts one after another on one of the runner's four CPUs. Their Make
+  # targets now run independent groups at once, the lane classifier's
+  # contracts are shared out over worker processes, the reader guard scans
+  # the sources in about half the time and memory and its contract test
+  # runs two scans at a time, and the planner keeps its line counts between
+  # plans. The gate rows that run the TLC lane over a stand-in tlc are five
+  # runs of that lane, two to three minutes of one CPU each: more than one
+  # runner's four CPUs work off in the time a job that runs on every pull
+  # request should take. So path-classifier-selftest runs the two runs under
+  # a caller's JVM options, and tlc-lane-selftest, below, the lane's parts
+  # (scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows). Every row of
+  # that script outside those two groups runs in both jobs. On their first
+  # two hosted runs as three jobs (2026-12-08) the first job took 290 and
+  # 414 s, the second 222 and 255 s, and the third 421 s on a runner from
+  # Azure and 277 s on one from AWS. The third is as long as one run of the
+  # whole lane, which no further sharing out shortens.
   ci-lanes-selftest:
     name: CI lane classifier selftest
     runs-on: ubuntu-24.04
@@ -859,6 +882,19 @@ jobs:
       # nothing ran them.
       - name: Path classifiers route gate inputs
         run: make path-classifier-selftest
+
+  # The lane parts rows of the gate tests (see the comment above
+  # ci-lanes-selftest): shell and Python over the checkout, no cargo.
+  tlc-lane-selftest:
+    name: TLC lane selftest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: TLC lane parts hold over a stand-in tlc
+        run: make tlc-lane-selftest
 
   ratchets:
     name: Generation ratchets
@@ -4579,6 +4615,7 @@ jobs:
       - fmt-governance
       - ci-lanes-selftest
       - path-classifier-selftest
+      - tlc-lane-selftest
       - ratchets
       - governance-gates
       - governance-docs-gate
@@ -4618,6 +4655,7 @@ jobs:
           FMT_GOVERNANCE_RESULT: ${{ needs.fmt-governance.result }}
           CI_LANES_SELFTEST_RESULT: ${{ needs.ci-lanes-selftest.result }}
           PATH_CLASSIFIER_SELFTEST_RESULT: ${{ needs.path-classifier-selftest.result }}
+          TLC_LANE_SELFTEST_RESULT: ${{ needs.tlc-lane-selftest.result }}
           RATCHETS_RESULT: ${{ needs.ratchets.result }}
           TLC_AUDITS_RESULT: ${{ needs.tlc-audits.result }}
           MACHINE_AUTHORITY: ${{ needs.changes.outputs.machine_authority }}
@@ -4778,7 +4816,7 @@ jobs:
           if [[ -n "${READER_WHOLE_LIBRARY}" ]]; then
             echo "::warning title=Reader row builds a whole library test binary::a reader row keeps the whole library test binary of a package whose library tests compile in parts: ${READER_WHOLE_LIBRARY}"
           fi
-          echo "changes=${CHANGES_RESULT} fmt-governance=${FMT_GOVERNANCE_RESULT} ci-lanes-selftest=${CI_LANES_SELFTEST_RESULT} path-classifier-selftest=${PATH_CLASSIFIER_SELFTEST_RESULT} ratchets=${RATCHETS_RESULT} governance-gates=${GOVERNANCE_GATES_RESULT} tlc-audits=${TLC_AUDITS_RESULT}"
+          echo "changes=${CHANGES_RESULT} fmt-governance=${FMT_GOVERNANCE_RESULT} ci-lanes-selftest=${CI_LANES_SELFTEST_RESULT} path-classifier-selftest=${PATH_CLASSIFIER_SELFTEST_RESULT} tlc-lane-selftest=${TLC_LANE_SELFTEST_RESULT} ratchets=${RATCHETS_RESULT} governance-gates=${GOVERNANCE_GATES_RESULT} tlc-audits=${TLC_AUDITS_RESULT}"
           echo "clippy=${CLIPPY_RESULT} unit=${UNIT_RESULT} governed-jsonl=${GOVERNED_JSONL_RESULT} mcp-confinement-positive=${MCP_CONFINEMENT_POSITIVE_RESULT} integration=${INTEGRATION_RESULT} (${INTEGRATION_COUNT} suites) closure-tests=${CLOSURE_TESTS_RESULT} (${CLOSURE_TEST_COUNT} rows, ${HOOK_BINARY_COUNT} hook binaries, ${HOOK_RETAINED_COUNT} of them lib binaries left to the main and nightly unit lanes, ${TEST_SCOPE_COUNT}-package scope) main-unit=${MAIN_UNIT_RESULT} closure-check=${CLOSURE_CHECK_RESULT} rustdoc=${RUSTDOC_RESULT} feature-check=${FEATURE_CHECK_RESULT} wasm-check=${WASM_CHECK_RESULT} sdk-host=${SDK_HOST_RESULT} example-web=${EXAMPLE_WEB_RESULT} wasm-timers=${WASM_TIMERS_RESULT} bazel-graph=${BAZEL_GRAPH_RESULT}"
           failed=0
           # Each lane flagged below, and each plan-level error, for the
@@ -4820,6 +4858,7 @@ jobs:
           require_success "Format + governance" "${FMT_GOVERNANCE_RESULT}"
           require_success "CI lane classifier selftest" "${CI_LANES_SELFTEST_RESULT}"
           require_success "Path classifier selftest" "${PATH_CLASSIFIER_SELFTEST_RESULT}"
+          require_success "TLC lane selftest" "${TLC_LANE_SELFTEST_RESULT}"
           require_success "Generation ratchets" "${RATCHETS_RESULT}"
           # The rest waves and the short lanes wait for the stagger job.
           require_success "Stagger the short rows" "${STAGGER_RESULT}"
@@ -5161,7 +5200,7 @@ jobs:
           GATE_JOB_NAME: CI gate
           CLASSIFICATION_JOB_NAME: Change classification
           # The jobs that wait for no plan, by exact name.
-          ROOT_JOB_NAMES: Change classification,Format + governance,CI lane classifier selftest,Path classifier selftest
+          ROOT_JOB_NAMES: Change classification,Format + governance,CI lane classifier selftest,Path classifier selftest,TLC lane selftest
           STAGGER_JOB_NAME: Stagger the short rows
           # Why the plan ran each exact-profile lane, and those lanes' job
           # names (exact matches).

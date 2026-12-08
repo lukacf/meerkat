@@ -156,6 +156,30 @@ async fn work_guards_settled(handle: &MobHandle) {
     eprintln!("ROW waited for the work guards: {waited_for:?}");
 }
 
+/// An idle close that its row pins as `Closed`, asked once no work guard of
+/// the mob is open.
+///
+/// The owner tasks of a spawn and of a retire hold a work guard to their
+/// end and do not run on the row's thread. A close asked as soon as the
+/// call has answered can therefore find a guard of the row's own spawn
+/// still open and answer `Busy`, which is the designed answer and not what
+/// the row is about. The row waits for the guards first. If the close then
+/// answers anything but `Closed`, the failure names the work guards open
+/// before the close and after its answer, so that it says what kept the
+/// mob busy.
+async fn closed_idle_once_guards_settled(handle: &MobHandle, what: &str) {
+    work_guards_settled(handle).await;
+    let before = handle.work_guards.open_labels();
+    let outcome = handle.close_if_idle().await.expect("close if idle");
+    let after = handle.work_guards.open_labels();
+    eprintln!("ROW {what}: {outcome:?}");
+    assert_eq!(
+        outcome,
+        CloseIfIdleOutcome::Closed,
+        "{what}; work guards open before the close: {before:?}, after its answer: {after:?}"
+    );
+}
+
 /// A retired member's last execution observation is not work in flight: a
 /// status read that saw an open run, then the member's retirement, leaves the
 /// mob idle, so an idle close closes.
@@ -183,11 +207,11 @@ async fn idle_close_ignores_a_retired_members_last_observed_work() {
     service.set_execution_snapshots(std::iter::empty());
 
     handle.retire(member).await.expect("retire worker");
-    assert_eq!(
-        handle.close_if_idle().await.expect("close if idle"),
-        CloseIfIdleOutcome::Closed,
-        "a retired member's last observed work must not keep the mob busy"
-    );
+    closed_idle_once_guards_settled(
+        &handle,
+        "a retired member's last observed work must not keep the mob busy",
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -265,11 +289,11 @@ async fn an_idle_close_whose_caller_is_gone_closes_nothing() {
         .await
         .expect("the mob still admits work");
 
-    assert_eq!(
-        handle.close_if_idle().await.expect("close if idle"),
-        CloseIfIdleOutcome::Closed,
-        "an idle close whose caller waits is decided as before"
-    );
+    closed_idle_once_guards_settled(
+        &handle,
+        "an idle close whose caller waits is decided as before",
+    )
+    .await;
     handle.shutdown().await.expect("shutdown");
 }
 
@@ -497,9 +521,7 @@ async fn an_open_work_guard_keeps_an_idle_close_from_closing() {
         .expect("the mob still admits work");
 
     guard.settle();
-    let closed = handle.close_if_idle().await.expect("close if idle");
-    eprintln!("ROW the same close once the guard has settled: {closed:?}");
-    assert_eq!(closed, CloseIfIdleOutcome::Closed);
+    closed_idle_once_guards_settled(&handle, "the same close once the guard has settled").await;
 }
 
 /// AN OPEN WORK GUARD KEEPS A LAST-OWNER RELEASE FROM CLOSING, AND ITS END
@@ -1751,10 +1773,7 @@ async fn an_idle_observation_reads_what_a_close_would_find_and_closes_nothing() 
         .expect("a mob that was observed idle still admits work");
 
     observed_idle(&handle).await;
-    assert_eq!(
-        handle.close_if_idle().await.expect("close if idle"),
-        CloseIfIdleOutcome::Closed
-    );
+    closed_idle_once_guards_settled(&handle, "the close of a mob that was observed idle").await;
     let closed = handle.observe_idle().await.expect("observe a closed mob");
     assert_eq!(
         closed.admission_closed,

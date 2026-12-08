@@ -99,6 +99,41 @@ pub(in crate::runtime) fn declared_apply_decisions_for_test(
         .unwrap_or_default()
 }
 
+/// Every effect the copies of a mob's roster previews produced, in order:
+/// the structural witness that a preview's machine steps name effects, all
+/// of which are dropped with the copy.
+#[cfg(test)]
+static PREVIEW_DROPPED_EFFECTS_FOR_TEST: std::sync::Mutex<
+    BTreeMap<crate::ids::MobId, Vec<mob_dsl::MobMachineEffect>>,
+> = std::sync::Mutex::new(BTreeMap::new());
+
+/// Record the effects one step of a roster preview of `mob_id` dropped.
+#[cfg(test)]
+pub(in crate::runtime) fn record_preview_dropped_effects_for_test(
+    mob_id: &crate::ids::MobId,
+    effects: &[mob_dsl::MobMachineEffect],
+) {
+    if let Ok(mut dropped) = PREVIEW_DROPPED_EFFECTS_FOR_TEST.lock() {
+        dropped
+            .entry(mob_id.clone())
+            .or_default()
+            .extend(effects.iter().cloned());
+    }
+}
+
+/// Test read: every effect the roster previews of `mob_id` dropped so far,
+/// in order.
+#[cfg(test)]
+pub(in crate::runtime) fn preview_dropped_effects_for_test(
+    mob_id: &crate::ids::MobId,
+) -> Vec<mob_dsl::MobMachineEffect> {
+    PREVIEW_DROPPED_EFFECTS_FOR_TEST
+        .lock()
+        .ok()
+        .and_then(|dropped| dropped.get(mob_id).cloned())
+        .unwrap_or_default()
+}
+
 /// A host's declared roster ([`super::MobHandle::apply_declared_roster`]).
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
@@ -583,6 +618,83 @@ pub struct DeclaredRosterOutcome {
     pub receipt: Option<crate::identity::IdentityChangeReceipt>,
 }
 
+/// What a declared apply of a roster would decide for each identity the
+/// roster declares, read without applying it
+/// ([`super::MobHandle::preview_declared_roster`]).
+///
+/// A preview is no decision. Nothing was declared, seated, moved, unlisted,
+/// journaled or woken for it, and no apply of the mob was opened. An apply
+/// made later decides again, on the state it finds then: a preview binds
+/// neither that apply nor a start of the mob.
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct DeclaredRosterPreview {
+    /// Every declared identity's preview, and every identity a first-boot
+    /// request names.
+    pub entries: BTreeMap<AgentIdentity, DeclaredEntryPreview>,
+    /// The session each declared identity no member holds would be seated
+    /// on by resuming it, with the role that session was last built under:
+    /// the observation the apply decides such an identity over. It is the
+    /// session an owed seat resumes ([`DeclaredEntryVerdict::SeatOwed`]) and
+    /// the one a held role move keeps the identity off
+    /// ([`DeclaredEntryVerdict::RoleMigrationHeld`]). An identity a member
+    /// holds, one whose first-boot request is `Fresh`, and one with no
+    /// session to resume have none: an owed seat of theirs is a fresh one.
+    pub resumes: BTreeMap<AgentIdentity, DeclaredResume>,
+    /// Whether the mob read Stopped when the preview was decided. The
+    /// verdicts are then the ones MobMachine gives the declarations once
+    /// the mob is resumed: they were decided on a copy of its state that
+    /// took the machine's own resume, and the mob itself stayed stopped.
+    /// `false` for a running mob, whose declarations were decided over its
+    /// state as it is.
+    pub decided_as_resumed: bool,
+}
+
+/// The session a declared identity no member holds would be seated on by
+/// resuming it, as a roster preview observed it
+/// ([`DeclaredRosterPreview::resumes`]): its first-boot `Resume` request's
+/// session or, with no request, on a service that keeps durable sessions,
+/// the archived session MobMachine records for it.
+///
+/// It is what the apply observes before it decides, not a promise of the
+/// seat: a seat whose session is gone from the store by then is seated on a
+/// fresh one, with the notice ([`DeclaredEntryOutcome::Seated`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DeclaredResume {
+    /// The session.
+    pub session_id: SessionId,
+    /// The role the session was last built under, as its owner records it.
+    /// `None` for a session no build created, and for one that records no
+    /// role.
+    pub last_built_under: Option<ProfileName>,
+}
+
+/// One identity's answer of a roster preview ([`DeclaredRosterPreview`]).
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum DeclaredEntryPreview {
+    /// The verdict the apply of an authoritative composition gives the
+    /// declaration over the mob's state as it is stored now, decided by
+    /// MobMachine's one verdict rule. A candidate composition answers the
+    /// same verdict: the one its own apply reports it would be
+    /// ([`DeclaredEntryRefusal::NonAuthoritative`]).
+    Verdict(DeclaredEntryVerdict),
+    /// The apply would refuse the identity for a cause no verdict names: a
+    /// duplicate declaration, a first-boot request for an identity the
+    /// roster does not declare, a removed name or a name whose entry this
+    /// build cannot read.
+    Refused(DeclaredEntryRefusal),
+    /// The apply would leave the identity as it is, for a typed note
+    /// ([`DeclaredEntryOutcome::Noted`]).
+    Noted(DeclaredEntryNote),
+    /// The declaration could not be decided: an observation it is decided
+    /// by could not be read now, its role does not resolve in the mob's
+    /// definition, or its member's incarnation moved while it was
+    /// observed. The apply answers such an identity deferred or failed.
+    Undecided(MobError),
+}
+
 /// One declaration MobMachine decides (`DeclareIdentityEntry`), with the
 /// shell's raw observations. A spec that names no runtime mode declares its
 /// role's, which the actor resolves.
@@ -665,6 +777,82 @@ impl IdentityDeclaration {
     }
 }
 
+/// The raw observations the declarations of one roster are decided by, as
+/// the shell read them once for the pass: an apply's, or a preview's. Both
+/// build each identity's declaration from them here, so a preview is decided
+/// on what the apply would declare.
+struct DeclarationObservations<'a> {
+    /// The role migrations the roster declares, by identity.
+    role_migrations: &'a BTreeMap<AgentIdentity, ProfileName>,
+    /// The roster's first-boot requests, by identity.
+    first_boot_requests: &'a BTreeMap<AgentIdentity, FirstBootRequest>,
+    /// The declared identities the identity store manages.
+    intent_managed: &'a BTreeSet<AgentIdentity>,
+    /// Whether the session service keeps no durable member session.
+    session_memory_only: bool,
+    /// The role the session each unseated identity's seat would resume was
+    /// last built under.
+    resume_session_roles: &'a BTreeMap<AgentIdentity, ProfileName>,
+    /// The legacy adoption's observation of each listed legacy member.
+    legacy_observed: &'a BTreeMap<AgentIdentity, super::identity_entry::ObservedLegacyMember>,
+}
+
+impl DeclarationObservations<'_> {
+    /// `entry`'s declaration, with the observations of its identity.
+    fn declaration_of(&self, entry: &DeclaredEntry) -> IdentityDeclaration {
+        let identity = &entry.spec.identity;
+        IdentityDeclaration {
+            agent_identity: identity.clone(),
+            profile_name: entry.spec.role_name.clone(),
+            runtime_mode: entry.spec.runtime_mode,
+            placement: placement_kind(&entry.spec),
+            held_creation: entry.held_creation,
+            declared_migration_from: self.role_migrations.get(identity).cloned(),
+            intent_managed: self.intent_managed.contains(identity),
+            session_memory_only: self.session_memory_only,
+            resume_session_role: self.resume_session_roles.get(identity).cloned(),
+            first_boot: match self.first_boot_requests.get(identity) {
+                None => mob_dsl::FirstBootRequestKind::None,
+                Some(FirstBootRequest::Resume { .. }) => mob_dsl::FirstBootRequestKind::Resume,
+                Some(FirstBootRequest::Fresh) => mob_dsl::FirstBootRequestKind::Fresh,
+            },
+            created_custody: entry.spec.created_custody,
+            preparation_required: !entry.spec.created_custody
+                && super::identity_preparation::preparation_required(entry.preparation),
+            legacy: self.legacy_observed.get(identity).copied(),
+        }
+    }
+}
+
+impl DeclaredEntryPreview {
+    /// The preview of `identity` for MobMachine's verdict `verdict`, which a
+    /// preview's copy of the machine decided as an authoritative
+    /// composition does. A name the apply answers with a note or a refusal
+    /// no verdict names is answered as the apply answers it.
+    fn of_machine(identity: &AgentIdentity, verdict: mob_dsl::IdentityEntryVerdict) -> Self {
+        match verdict {
+            mob_dsl::IdentityEntryVerdict::RefusedNameOwnedByCreated => {
+                Self::Noted(DeclaredEntryNote::OwnedByStore)
+            }
+            mob_dsl::IdentityEntryVerdict::RefusedNameTombstoned => {
+                Self::Refused(DeclaredEntryRefusal::NameTombstoned)
+            }
+            mob_dsl::IdentityEntryVerdict::RefusedNameUnreadable => {
+                Self::Refused(DeclaredEntryRefusal::NameUnreadable)
+            }
+            verdict => match DeclaredEntryVerdict::of_authoritative(verdict) {
+                Some(verdict) => Self::Verdict(verdict),
+                // A candidate's own refusal is answered with the verdict it
+                // reports, and the copy a preview decides on runs: neither
+                // reaches here.
+                None => Self::Undecided(MobError::Internal(format!(
+                    "MobMachine answered the preview of '{identity}' with {verdict:?}"
+                ))),
+            },
+        }
+    }
+}
+
 /// MobMachine's verdict for one declaration, with the runtime mode it was
 /// declared with and the identity's archived session record after the step;
 /// or the typed reason it was not decided.
@@ -696,6 +884,36 @@ pub(in crate::runtime) struct SealAnswer {
     pub(in crate::runtime) verdict: mob_dsl::DeclaredRosterSealVerdict,
     pub(in crate::runtime) marked: Vec<AgentIdentity>,
     pub(in crate::runtime) removed: Vec<AgentIdentity>,
+}
+
+/// One declaration a roster preview decides
+/// ([`super::MobHandle::preview_declared_roster`]).
+#[derive(Debug, Clone)]
+pub(in crate::runtime) struct PreviewedDeclaration {
+    pub(in crate::runtime) declaration: IdentityDeclaration,
+    /// For a listed legacy member the roster's apply would offer
+    /// MobMachine's adoption first (the declaration carries its
+    /// observation, [`IdentityDeclaration::legacy`]): whether a host's
+    /// identity intent row names the member, readable or not, as the
+    /// history the preview read records it. Not read for any other
+    /// declaration.
+    pub(in crate::runtime) legacy_intent_row: bool,
+}
+
+/// One previewed declaration's verdict: MobMachine's verdict for it as an
+/// authoritative composition decides it, or the typed reason it was not
+/// decided.
+pub(in crate::runtime) struct PreviewedVerdict {
+    pub(in crate::runtime) agent_identity: AgentIdentity,
+    pub(in crate::runtime) verdict: Result<mob_dsl::IdentityEntryVerdict, MobError>,
+}
+
+/// A roster preview's answer from the actor: each declaration's verdict,
+/// and whether they were decided as after the mob's resume
+/// ([`DeclaredRosterPreview::decided_as_resumed`]).
+pub(in crate::runtime) struct DeclarationPreview {
+    pub(in crate::runtime) verdicts: Vec<PreviewedVerdict>,
+    pub(in crate::runtime) decided_as_resumed: bool,
 }
 
 /// Where a declared spec's member lives: a placed member or one bound to an
@@ -740,6 +958,39 @@ fn declared_apply_intent_managed(
         })
         .cloned()
         .collect()
+}
+
+/// The legacy adoption's observation of the listed member `identity`, for a
+/// roster preview: the generation and the legacy marks of the member's
+/// current incarnation, and whether a host's identity intent row names it,
+/// read from `history` alone (the one read the preview made). Nothing is
+/// sent to the actor and nothing is adopted. A mob without an identity store
+/// has no history to observe the member in, as the apply's adoption has no
+/// store to adopt it in; a member the history does not record yet is
+/// answered retryable.
+fn observed_listed_legacy_member(
+    history: Option<&super::MemberBindingHistory>,
+    identity: &AgentIdentity,
+) -> Result<(super::identity_entry::ObservedLegacyMember, bool), MobError> {
+    let history =
+        history.ok_or(crate::store::MobStoreError::IdentityMemberAtomicPersistenceUnavailable)?;
+    let binding =
+        history
+            .last_binding(identity)
+            .ok_or_else(|| MobError::LifecycleOperationPending {
+                intent: format!(
+                    "preview the declaration of '{identity}', whose seat the member history \
+                     does not record yet"
+                ),
+            })?;
+    let observation = super::identity_entry::LegacyMemberObservation::of(binding, true);
+    Ok((
+        super::identity_entry::ObservedLegacyMember {
+            generation: binding.generation(),
+            marks: observation.marks,
+        },
+        observation.intent_row,
+    ))
 }
 
 /// A declared identity's answer for an error of its realization.
@@ -1017,6 +1268,230 @@ impl super::MobHandle {
             .map(|(outcome, _)| outcome)
     }
 
+    /// What [`Self::apply_declared_roster`] would decide for each identity
+    /// `roster` declares, read without applying it: MobMachine's verdict for
+    /// each declaration, decided on a copy of its state that is dropped with
+    /// the read. Nothing is declared, seated, restamped, moved, unlisted,
+    /// journaled or woken, no legacy member is adopted, and no apply of the
+    /// mob is opened, so a preview never refuses an apply and is never
+    /// refused for one. A read: the handle's principal must hold
+    /// [`crate::ControlScope::List`], and the agent lane (and a principal
+    /// acting for an agent) is refused [`MobError::ScopeDenied`], as for the
+    /// apply.
+    ///
+    /// The verdicts are the ones an authoritative composition's apply gives
+    /// the same declarations over the same state
+    /// ([`DeclaredEntryPreview::Verdict`]); a candidate composition answers
+    /// them too. They are decided from the observations the apply reads (the
+    /// identity store's intent rows and the member binding history in one
+    /// read, the session service's durability, the role the session an
+    /// unseated identity's seat would resume was last built under, a listed
+    /// legacy member's marks), read here as the apply reads them. An
+    /// identity whose observation cannot be read is answered
+    /// [`DeclaredEntryPreview::Undecided`] for itself alone; the read of the
+    /// intent rows and the binding history fails the preview as it fails
+    /// the apply.
+    ///
+    /// A mob that reads Stopped is previewed as after its resume: the copy
+    /// takes MobMachine's own resume first, and the mob stays stopped
+    /// ([`DeclaredRosterPreview::decided_as_resumed`]). So a host reads what
+    /// its roster's apply would decide at the mob's next start without
+    /// starting it. A resume the machine does not admit now, and a mob that
+    /// is completed or destroyed, are answered
+    /// [`MobError::InvalidTransition`]; a mob whose lifecycle phase moved
+    /// while a roster of several chunks was previewed is answered
+    /// [`MobError::LifecycleOperationPending`], retryable.
+    ///
+    /// The preview does not answer what a complete roster's seal would
+    /// unlist ([`DeclaredRoster::complete`] is not read: the roster's
+    /// declarations alone are decided), nor how a verdict would be realized
+    /// (a member that is busy, a build that fails, a session gone from the
+    /// store when its seat is taken). It does report the session an
+    /// identity no member holds would be seated on by resuming it, as the
+    /// apply observes it before deciding
+    /// ([`DeclaredRosterPreview::resumes`]).
+    /// A roster that carries a change ([`DeclaredRoster::with_change`]) is
+    /// refused: a preview writes no receipt.
+    ///
+    /// A preview is no decision, and guarantees nothing of a later apply or
+    /// start of the mob: each decides again on the state it finds.
+    pub async fn preview_declared_roster(
+        &self,
+        roster: DeclaredRoster,
+    ) -> Result<DeclaredRosterPreview, MobError> {
+        self.admit_control_scope_for(
+            mob_dsl::ControlScope::List,
+            ScopeAdmissionSubject::DeclaredApply,
+        )
+        .await?;
+        let DeclaredRoster {
+            entries,
+            complete: _,
+            role_migrations,
+            first_boot_requests,
+            change,
+        } = roster;
+        if change.is_some() {
+            return Err(super::identity_change::refused(
+                super::IdentityChangeRefusal::InvalidRequest {
+                    problem: "a roster that carries a change is applied, not previewed".to_string(),
+                },
+            ));
+        }
+        let mut preview = DeclaredRosterPreview::default();
+
+        // One declaration per identity, as the apply takes them: an identity
+        // declared twice is refused, and so is a first-boot request for an
+        // identity the roster does not declare.
+        let mut listed = BTreeSet::new();
+        let mut duplicated = BTreeSet::new();
+        for entry in &entries {
+            if !listed.insert(entry.spec.identity.clone()) {
+                duplicated.insert(entry.spec.identity.clone());
+            }
+        }
+        let mut declared: BTreeMap<AgentIdentity, DeclaredEntry> = BTreeMap::new();
+        for entry in entries {
+            if duplicated.contains(&entry.spec.identity) {
+                continue;
+            }
+            declared.insert(entry.spec.identity.clone(), entry);
+        }
+        for identity in duplicated {
+            preview.entries.insert(
+                identity,
+                DeclaredEntryPreview::Refused(DeclaredEntryRefusal::DuplicateDeclaration),
+            );
+        }
+        for identity in first_boot_requests.keys() {
+            if !listed.contains(identity) {
+                preview.entries.insert(
+                    identity.clone(),
+                    DeclaredEntryPreview::Refused(DeclaredEntryRefusal::UndeclaredFirstBootRequest),
+                );
+            }
+        }
+
+        // The apply's raw observations, read as the apply reads them.
+        let history = self.declared_apply_history().await?;
+        let intent_managed = declared_apply_intent_managed(history.as_ref(), &declared);
+        let session_memory_only = !self.session_service.keeps_durable_member_sessions();
+
+        // A listed legacy member is offered MobMachine's adoption on the
+        // preview's copy: its observation is read from the history the
+        // preview read, and nothing is adopted in the mob.
+        let mut legacy_observed: BTreeMap<
+            AgentIdentity,
+            super::identity_entry::ObservedLegacyMember,
+        > = BTreeMap::new();
+        let mut legacy_intent_rows = BTreeSet::new();
+        for identity in self.listed_legacy_members(&declared, &intent_managed) {
+            match observed_listed_legacy_member(history.as_ref(), &identity) {
+                Ok((observed, intent_row)) => {
+                    if intent_row {
+                        legacy_intent_rows.insert(identity.clone());
+                    }
+                    legacy_observed.insert(identity, observed);
+                }
+                Err(error) => {
+                    declared.remove(&identity);
+                    preview
+                        .entries
+                        .insert(identity, DeclaredEntryPreview::Undecided(error));
+                }
+            }
+        }
+
+        let mut resume_session_roles: BTreeMap<AgentIdentity, ProfileName> = BTreeMap::new();
+        for (identity, session_id) in
+            self.declared_resume_sessions(&declared, &first_boot_requests, session_memory_only)
+        {
+            let observed = match session_id {
+                Ok(session_id) => self
+                    .resume_session_role(&session_id)
+                    .await
+                    .map(|role| (session_id, role)),
+                Err(error) => Err(error),
+            };
+            match observed {
+                Ok((session_id, last_built_under)) => {
+                    if let Some(role) = &last_built_under {
+                        resume_session_roles.insert(identity.clone(), role.clone());
+                    }
+                    preview.resumes.insert(
+                        identity,
+                        DeclaredResume {
+                            session_id,
+                            last_built_under,
+                        },
+                    );
+                }
+                Err(error) => {
+                    declared.remove(&identity);
+                    preview
+                        .entries
+                        .insert(identity, DeclaredEntryPreview::Undecided(error));
+                }
+            }
+        }
+
+        let observations = DeclarationObservations {
+            role_migrations: &role_migrations,
+            first_boot_requests: &first_boot_requests,
+            intent_managed: &intent_managed,
+            session_memory_only,
+            resume_session_roles: &resume_session_roles,
+            legacy_observed: &legacy_observed,
+        };
+        let mut declarations = declared
+            .values()
+            .map(|entry| PreviewedDeclaration {
+                declaration: observations.declaration_of(entry),
+                legacy_intent_row: legacy_intent_rows.contains(&entry.spec.identity),
+            })
+            .peekable();
+
+        // Each chunk is decided in one actor step, on a copy of its own:
+        // one identity's verdict does not depend on another's declaration.
+        // A roster with no declaration left is still asked once, for the
+        // phase the preview is of.
+        let chunk_size = self.declared_apply_chunk();
+        let mut decided_as_resumed = None;
+        loop {
+            let chunk: Vec<PreviewedDeclaration> = declarations.by_ref().take(chunk_size).collect();
+            let decided = self
+                .send_actor_command(|reply_tx| MobCommand::PreviewDeclaredEntries {
+                    declarations: chunk,
+                    reply_tx,
+                })
+                .await??;
+            if *decided_as_resumed.get_or_insert(decided.decided_as_resumed)
+                != decided.decided_as_resumed
+            {
+                return Err(MobError::LifecycleOperationPending {
+                    intent: "preview a declared roster while the mob's lifecycle phase moves"
+                        .to_string(),
+                });
+            }
+            for PreviewedVerdict {
+                agent_identity,
+                verdict,
+            } in decided.verdicts
+            {
+                let entry = match verdict {
+                    Ok(verdict) => DeclaredEntryPreview::of_machine(&agent_identity, verdict),
+                    Err(error) => DeclaredEntryPreview::Undecided(error),
+                };
+                preview.entries.insert(agent_identity, entry);
+            }
+            if declarations.peek().is_none() {
+                break;
+            }
+        }
+        preview.decided_as_resumed = decided_as_resumed.unwrap_or(false);
+        Ok(preview)
+    }
+
     /// Run one declared apply of `roster` under the mob's apply lease, with
     /// the store-owned update `update` it carries out, if any (see
     /// [`Self::apply_declared_roster`]): the answer, and what the apply's
@@ -1263,20 +1738,7 @@ impl super::MobHandle {
         // decided on: a candidate composition adopts nothing, and MobMachine
         // decides the verdict it reports an authoritative composition would
         // give on the basis that composition's adoption gives.
-        let legacy: Vec<AgentIdentity> = {
-            let state = self.machine_state_watch_rx.borrow();
-            declared
-                .iter()
-                .filter(|(identity, entry)| {
-                    let dsl_identity = mob_dsl::AgentIdentity::from_domain(identity);
-                    !entry.spec.created_custody
-                        && state.identity_to_runtime.contains_key(&dsl_identity)
-                        && !state.identity_entry_origins.contains_key(&dsl_identity)
-                        && !intent_managed.contains(*identity)
-                })
-                .map(|(identity, _)| identity.clone())
-                .collect()
-        };
+        let legacy = self.listed_legacy_members(&declared, &intent_managed);
         let mut legacy_observed: BTreeMap<
             AgentIdentity,
             super::identity_entry::ObservedLegacyMember,
@@ -1374,27 +1836,18 @@ impl super::MobHandle {
             }
         }
 
-        let declare = |entry: &DeclaredEntry| IdentityDeclaration {
-            agent_identity: entry.spec.identity.clone(),
-            profile_name: entry.spec.role_name.clone(),
-            runtime_mode: entry.spec.runtime_mode,
-            placement: placement_kind(&entry.spec),
-            held_creation: entry.held_creation,
-            declared_migration_from: role_migrations.get(&entry.spec.identity).cloned(),
-            intent_managed: intent_managed.contains(&entry.spec.identity),
+        let observations = DeclarationObservations {
+            role_migrations: &role_migrations,
+            first_boot_requests: &first_boot_requests,
+            intent_managed: &intent_managed,
             session_memory_only,
-            resume_session_role: resume_session_roles.get(&entry.spec.identity).cloned(),
-            first_boot: match first_boot_requests.get(&entry.spec.identity) {
-                None => mob_dsl::FirstBootRequestKind::None,
-                Some(FirstBootRequest::Resume { .. }) => mob_dsl::FirstBootRequestKind::Resume,
-                Some(FirstBootRequest::Fresh) => mob_dsl::FirstBootRequestKind::Fresh,
-            },
-            created_custody: entry.spec.created_custody,
-            preparation_required: !entry.spec.created_custody
-                && super::identity_preparation::preparation_required(entry.preparation),
-            legacy: legacy_observed.get(&entry.spec.identity).copied(),
+            resume_session_roles: &resume_session_roles,
+            legacy_observed: &legacy_observed,
         };
-        let declarations: Vec<IdentityDeclaration> = declared.values().map(declare).collect();
+        let declarations: Vec<IdentityDeclaration> = declared
+            .values()
+            .map(|entry| observations.declaration_of(entry))
+            .collect();
         let (verdicts, change) = self.declare_identity_entries(declarations, change).await?;
         outcome.receipt = change.as_ref().map(|answer| answer.receipt().clone());
         // A replayed store-owned update realizes nothing again.
@@ -1568,6 +2021,30 @@ impl super::MobHandle {
                 .await?;
         }
         Ok((outcome, change))
+    }
+
+    /// The declared identities the apply offers MobMachine's legacy adoption
+    /// before their declaration: listed by a roster (never a store-owned
+    /// update's identity), held by a member that is no identity entry, and
+    /// named by no host's identity intent row (`intent_managed`). Read from
+    /// the published machine state.
+    fn listed_legacy_members(
+        &self,
+        declared: &BTreeMap<AgentIdentity, DeclaredEntry>,
+        intent_managed: &BTreeSet<AgentIdentity>,
+    ) -> Vec<AgentIdentity> {
+        let state = self.machine_state_watch_rx.borrow();
+        declared
+            .iter()
+            .filter(|(identity, entry)| {
+                let dsl_identity = mob_dsl::AgentIdentity::from_domain(identity);
+                !entry.spec.created_custody
+                    && state.identity_to_runtime.contains_key(&dsl_identity)
+                    && !state.identity_entry_origins.contains_key(&dsl_identity)
+                    && !intent_managed.contains(*identity)
+            })
+            .map(|(identity, _)| identity.clone())
+            .collect()
     }
 
     /// The session each declared identity no member holds would be seated

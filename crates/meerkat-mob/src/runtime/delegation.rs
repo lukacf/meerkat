@@ -494,6 +494,8 @@ impl DelegationExecutionHandle {
             Ok(turn) => DelegationTurnTerminal::Completed(turn),
             Err(error) => DelegationTurnTerminal::Failed(error),
         };
+        #[cfg(any(test, feature = "test-support"))]
+        hold_run_if_requested(&identity, RunHoldPoint::TerminalReached).await;
         DelegationTerminalizedExecution {
             spawn,
             wired,
@@ -2611,6 +2613,9 @@ enum RunHoldPoint {
     /// Once the helper's turn has completed and the run has told its caller
     /// the result, before the helper's retirement.
     TurnCompleted,
+    /// Once the helper's turn has reached its terminal, before the run that
+    /// waits for the terminal has it.
+    TerminalReached,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -2678,6 +2683,18 @@ pub fn hold_delegation_start_for_test(identity: AgentIdentity) -> DelegationRunH
 #[doc(hidden)]
 pub fn hold_delegation_retirement_for_test(identity: AgentIdentity) -> DelegationRunHoldEnds {
     hold_run_for_test(identity, RunHoldPoint::TurnCompleted)
+}
+
+/// Hold the terminal of the next delegated turn of the helper `identity` on
+/// its way to the run that waits for it: the turn has reached its terminal,
+/// and the run does not have it yet. What a terminal that reaches the run
+/// late looks like to the run, whatever makes it late. The ends are those of
+/// [`hold_delegation_limit_for_test`]. Exposed only by test builds, for the
+/// rows of a turn whose terminal reaches its run after the run's limit.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn hold_delegation_terminal_for_test(identity: AgentIdentity) -> DelegationRunHoldEnds {
+    hold_run_for_test(identity, RunHoldPoint::TerminalReached)
 }
 
 /// Make the task of the next bounded delegation of the helper `identity`

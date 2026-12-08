@@ -18,6 +18,13 @@
 //! start does not work here: a retire hands its command to the mob's actor
 //! through the process's own cleanup tasks, on other threads, and a paused
 //! runtime that is idle meanwhile moves its clock on by itself.
+//!
+//! The same holds at the run's limit. A turn that completed before the limit
+//! is the delegation's answer whenever its terminal reaches the run: the run
+//! ends its helper once the limit has elapsed, and goes on waiting for the
+//! terminal for as long as its caller waits. The rows of the limit hold the
+//! terminal on its way to the run, move the Tokio clock past the limit and
+//! let it run again, so that the helper's end happens in real time.
 
 use super::*;
 use crate::runtime::actor::retirement_stage_hold;
@@ -44,6 +51,25 @@ const HELD_END_WITHIN: Duration = Duration::from_secs(5);
 /// A hang guard for a step that must happen: it only turns a hang into a
 /// failure.
 const STEP: Duration = Duration::from_mins(1);
+
+/// How long the caller of a row whose run reaches its limit waits for the
+/// helper's result: far longer than a helper's start and turn take on any
+/// host. The row moves the Tokio clock past it.
+const LIMIT_MAX_RUN: Duration = Duration::from_mins(2);
+
+/// How long that caller waits, after the limit, for the helper's end: the
+/// helper is ended in real time, so this is longer than a cancel and a
+/// retirement take on any host.
+const LIMIT_END_WITHIN: Duration = Duration::from_secs(45);
+
+/// Move the Tokio clock on by `by` and let it run again: what waits on it
+/// (a run's limit, a caller's deadline) sees the time pass, and everything
+/// after it happens in real time.
+async fn pass(by: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(by).await;
+    tokio::time::resume();
+}
 
 /// A session's implicit delegation mob, as the `delegate` tool creates it.
 async fn delegation_mob(label: &str) -> (MobHandle, Arc<MockSessionService>) {
@@ -287,4 +313,226 @@ async fn a_completed_turn_whose_helpers_retirement_failed_in_time_carries_the_de
         "the outcome of a delegation whose helper's retirement failed names its debt and \
          nothing new"
     );
+}
+
+/// One bounded delegation, as a row holds it across its steps.
+type Call = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<DelegationExecutionOutcome, DelegationRunFailure>>>,
+>;
+
+/// Start a bounded delegation of `helper` under the limit rows' bounds whose
+/// turn's terminal is held on its way to the run, and wait until the turn
+/// has reached that terminal: the turn has completed, and its run does not
+/// know it. Returns the call and the end that lets the terminal through.
+async fn call_with_a_held_terminal(
+    handle: &MobHandle,
+    helper: &AgentIdentity,
+) -> (Call, tokio::sync::oneshot::Sender<()>) {
+    let (mut reached, release) =
+        crate::runtime::delegation::hold_delegation_terminal_for_test(helper.clone());
+    let service = DelegationExecutionService::new(handle.clone());
+    let request = delegation(helper);
+    let mut call: Call = Box::pin(async move {
+        service
+            .execute_within(
+                request,
+                DelegationRunBounds::new(LIMIT_MAX_RUN, LIMIT_END_WITHIN),
+            )
+            .await
+    });
+    tokio::time::timeout(STEP, async {
+        tokio::select! {
+            biased;
+            held = &mut reached => {
+                held.expect("the turn's terminal is held on its way to the run");
+            }
+            answer = &mut call => panic!(
+                "the call was answered before its helper's turn reached its terminal: ok={}",
+                answer.is_ok()
+            ),
+        }
+    })
+    .await
+    .expect("the helper's turn reaches its terminal");
+    (call, release)
+}
+
+/// The end a run that reached its limit says its helper came to.
+fn end_at_the_limit(failure: &DelegationRunFailure) -> &DelegationHelperEnded {
+    match &failure.error {
+        DelegationExecutionError::MaxRunElapsed { max_run, ended } => {
+            assert_eq!(
+                *max_run, LIMIT_MAX_RUN,
+                "the answer names the wait that applied"
+            );
+            ended
+        }
+        other => panic!("the delegation ended at its limit: {other}"),
+    }
+}
+
+/// THE DEFECT AT THE LIMIT. The helper's turn completed before the run's
+/// limit, and its terminal is still on its way to the run when the limit
+/// elapses. The run ends its helper; the terminal reaches the run after
+/// that. The call is answered the helper's result. It used to be answered
+/// its limit, with no result: the run read the terminal for a quarter of a
+/// second after its cancel and never again.
+#[tokio::test]
+async fn a_completed_turn_whose_terminal_reaches_the_run_after_its_limit_is_answered_its_result() {
+    let (handle, _service) = delegation_mob("answer-late-terminal").await;
+    let helper = AgentIdentity::from("helper-late-terminal");
+    let (mut call, release) = call_with_a_held_terminal(&handle, &helper).await;
+
+    // The run's limit elapses with the terminal still on its way: the run
+    // ends its helper, in real time.
+    pass(LIMIT_MAX_RUN + Duration::from_secs(1)).await;
+    let early = tokio::time::timeout(STEP, async {
+        tokio::select! {
+            biased;
+            answer = &mut call => Some(answer),
+            () = wait_until_no_member(&handle, &helper) => None,
+        }
+    })
+    .await
+    .expect("the run ends its helper once its limit has elapsed");
+    if let Some(answer) = early {
+        match answer {
+            Ok(_) => panic!("the call was answered a result its run did not have"),
+            Err(failure) => panic!(
+                "a turn that completed before its run's limit is answered its result once its \
+                 terminal reaches the run; the call was answered before that: {}",
+                failure.error
+            ),
+        }
+    }
+
+    // The terminal reaches the run only now.
+    let _ = release.send(());
+    let answer = tokio::time::timeout(STEP, &mut call)
+        .await
+        .expect("the call is answered once the terminal has reached its run");
+    let outcome = match answer {
+        Ok(outcome) => outcome,
+        Err(failure) => panic!(
+            "a turn that completed before its run's limit is answered its result once its \
+             terminal reaches the run; the call was answered: {}",
+            failure.error
+        ),
+    };
+    assert_eq!(
+        outcome.turn().result().result().text(),
+        TASK,
+        "the answer is the completed turn's result"
+    );
+    assert_eq!(
+        outcome.helper_retirement(),
+        DelegationHelperRetirement::Retired,
+        "the helper was retired before the call answered"
+    );
+    assert_eq!(outcome.retirement_error(), None);
+    assert_eq!(
+        outcome_keys(&outcome),
+        ["spawn", "turn", "wired"],
+        "the outcome names nothing new"
+    );
+    assert!(
+        !is_member(&handle, &helper).await,
+        "the helper is retired when the call answers"
+    );
+    wait_until_the_run_is_over(&handle).await;
+}
+
+/// CONTROL: what the last release answers at the limit. A helper whose turn
+/// has not completed when the run's limit elapses is cancelled and retired,
+/// and the call is answered that, with no result.
+#[tokio::test]
+async fn a_turn_that_has_not_completed_at_the_limit_is_answered_the_limit_as_before() {
+    let (handle, service) = delegation_mob("answer-limit").await;
+    let helper = AgentIdentity::from("helper-limit-answer");
+    // The helper's turn does not end by itself.
+    service.hold_start_turns();
+    let mut held = service.held_start_turn_entries();
+    let entered_before = *held.borrow_and_update();
+
+    let delegation_service = DelegationExecutionService::new(handle.clone());
+    let call = delegation_service.execute_within(
+        delegation(&helper),
+        DelegationRunBounds::new(LIMIT_MAX_RUN, LIMIT_END_WITHIN),
+    );
+    tokio::pin!(call);
+    tokio::time::timeout(STEP, async {
+        tokio::select! {
+            biased;
+            entered = held.wait_for(|entries| *entries > entered_before) => {
+                entered.expect("the helper's turn enters the hold");
+            }
+            answer = &mut call => panic!(
+                "the helper's turn is held and the limit is far, so the call cannot end: ok={}",
+                answer.is_ok()
+            ),
+        }
+    })
+    .await
+    .expect("the delegation reaches its helper's turn");
+
+    pass(LIMIT_MAX_RUN + Duration::from_secs(1)).await;
+    let failure = match tokio::time::timeout(STEP, &mut call)
+        .await
+        .expect("the call is answered once its helper was ended")
+    {
+        Ok(_) => panic!("a turn that did not complete has no result"),
+        Err(failure) => failure,
+    };
+    let ended = end_at_the_limit(&failure);
+    assert_eq!(
+        ended.end,
+        DelegationHelperEnd::CancelledAndRetired,
+        "the helper was cancelled and retired: {}",
+        failure.error
+    );
+    assert_eq!(ended.cancel_error, None, "{}", failure.error);
+    assert_eq!(ended.retirement_error, None, "{}", failure.error);
+    assert!(
+        !is_member(&handle, &helper).await,
+        "the helper is retired when the call answers"
+    );
+    service.release_held_start_turns();
+    wait_until_the_run_is_over(&handle).await;
+}
+
+/// A helper that was ended at the limit, and a terminal that does not reach
+/// the run while the caller waits. The caller's own wait ends: it is
+/// answered the limit with the end its helper came to. The helper was
+/// retired, and the answer says so; it does not say that the helper's end
+/// is pending.
+#[tokio::test]
+async fn a_caller_whose_wait_ends_before_the_terminal_is_answered_the_end_its_helper_came_to() {
+    let (handle, _service) = delegation_mob("answer-no-terminal").await;
+    let helper = AgentIdentity::from("helper-no-terminal");
+    let (mut call, release) = call_with_a_held_terminal(&handle, &helper).await;
+
+    // The run's limit elapses with the terminal still on its way: the run
+    // ends its helper, in real time.
+    pass(LIMIT_MAX_RUN + Duration::from_secs(1)).await;
+    wait_until_no_member(&handle, &helper).await;
+
+    // The caller's own wait ends, and the terminal has not reached the run.
+    pass(LIMIT_END_WITHIN).await;
+    let failure = match tokio::time::timeout(STEP, &mut call)
+        .await
+        .expect("the call is answered when its own wait ends")
+    {
+        Ok(_) => panic!("the call was answered a result its run did not have"),
+        Err(failure) => failure,
+    };
+    assert_eq!(
+        end_at_the_limit(&failure).end,
+        DelegationHelperEnd::CancelledAndRetired,
+        "the caller is told the end its helper came to: {}",
+        failure.error
+    );
+
+    // The terminal reaches nobody.
+    drop(release);
+    wait_until_the_run_is_over(&handle).await;
 }

@@ -539,7 +539,7 @@ pub use delegation::{
 pub use delegation::{
     helper_tool_bound_slot_for_test, hold_delegation_limit_for_test,
     hold_delegation_retirement_for_test, hold_delegation_start_for_test,
-    lose_delegation_run_for_test,
+    hold_delegation_terminal_for_test, lose_delegation_run_for_test,
 };
 pub use delivery_scope::{
     DeliveryScopeDecodeError, LineageSteps, MEMBER_DELIVERY_SCOPE_VERSION, MemberBinding,

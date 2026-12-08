@@ -517,6 +517,7 @@ ResolveRealtimeAssistantDeltaInvalidOrDuplicate(response_id_valid, response_disc
 ResolveRealtimeAssistantDeltaDiscarded(response_id_valid, response_discarded, delta_id_present, delta_id_seen, item_has_text, current_lane, requested_lane, response_completed, text_after_write_present) ==
     /\ phase = "Ready"
     /\ (response_id_valid /\ response_discarded)
+    /\ (realtime_delta_is_duplicate(delta_id_present, delta_id_seen) = FALSE)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_c7bd4476f53ecf0a

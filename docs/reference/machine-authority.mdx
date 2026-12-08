@@ -883,10 +883,106 @@ CI runs the relevant gates for normal development, and
 commands a change needs locally. Use the direct targets when you are touching
 the catalog, generated kernels, composition routes, or runtime bridge code.
 
+### Transition exclusivity
+
+`machine-verify` keeps the canonical `model.tla` sweep with `ci.cfg` or
+`deep.cfg`. `make machine-verify-exclusivity` is a separate nightly lane:
+it validates the structural pair baseline, runs the standalone companions with
+`exclusivity-ci.cfg`, and requires the generator's actual TLC mutation controls.
+The explicit xtask selector is `machine-verify --all --exclusivity
+--skip-cargo-tests --tlc-run-cap-secs 3300`; `--all --exclusivity` selects
+only standalone machines. The Make target defaults to a 3300-second cap and
+accepts a `TLC_RUN_CAP_SECS` override. Nightly partitions the companions into
+five groups: Meerkat, Mob, WorkGraph, SessionDocument and the remaining machines.
+The workflow matrix is the group registry; each group checks the whole matrix
+against the canonical machine list before starting TLC. Missing or duplicate
+machines, empty groups and extra matrix axes fail the lane. The final gate
+requires every matrix group to succeed, with sibling cancellation disabled.
+Generic semantic and out-of-memory controls run once, in the SessionDocument
+group. Local `make machine-verify-exclusivity` still runs every companion and
+those controls; set `MACHINE_EXCLUSIVITY_GROUP=mob` to run a single group.
+
+At most two groups run concurrently. Each runner uses one TLC process
+with four workers, a 10 GiB heap and a 512 MiB young generation. Group limits
+are 40, 40, 85, 80 and 135 minutes respectively. These are projections: scale
+the measured group and control time by the slow hosted factor 2.13, add 30
+minutes for setup, then allow at least 1.3 times that whole figure. Every later
+coverage addition must recalculate its group's budget. The coverage
+trees need space for long-lived objects; an untuned 8–10 GiB heap exhausts
+memory on MeerkatMachine. Local parallel runs need capacity for each JVM.
+The workflow contract pins both heap and young-generation settings. A separate
+real-TLC control exhausts a tiny isolated heap and requires a failed run with
+the original memory error; it cannot pass as a timeout or skipped check. If
+the model outgrows the measured heap, the lane retains that error and advises
+a larger runner with a measured heap budget or smaller bounded profiles.
+Raising the time cap does not solve a memory failure.
+`--profile deep` selects `exclusivity-deep.cfg` for a deliberate deeper run.
+Companions retain the original model's invariants and bounds and add
+`NoAmbiguousTransition`. Their independent cap and job budget do not change
+the canonical, Bazel or release sweeps.
+
+When a wrapper accepts an explored payload, it checks whether another arm
+accepts the same payload in the same source phase and input or signal
+namespace. An overlap produces a diagnostic successor that keeps the original
+state and step count, so a normal update beyond a state bound cannot hide the
+witness. Otherwise the wrapper calls the original generated action. Both guard
+renderings come from the schema. This also checks arms that only emit effects.
+
+This is bounded coverage: it covers the states expanded under the profile's
+constraints and the payloads represented by its input domains, including
+explicit samples and representative inputs. It does not establish exclusivity
+for every possible runtime state or payload, or explore outgoing transitions
+from states rejected by the profile's constraints. The structural guard
+contract and runtime classification tests provide separate evidence.
+
+Each companion also asks TLC to evaluate whether the payload fields bound by
+its modeled input/signal actions have nonempty configured domains. The lane
+joins that evidence to the structural test's unresolved pair baseline and
+reports, for every machine,
+total unresolved pairs, domain-eligible pairs and pairs blocked by an empty
+domain. Missing, duplicate or unrecognized census output fails the lane.
+An eligible pair is **not** a reached pair: source phases, state constraints,
+guards and representative payload selection still bound the actual check.
+Every companion with unresolved baseline pairs requests TLC action coverage.
+The existing all-transition requirements also keep it enabled. Companions
+with neither requirement still check all their invariants without collecting
+unused action counters. A second census reports
+unresolved pairs with neither checked action firing, with at least one firing,
+and with both firing. This is aggregate action coverage: an action spanning
+several phases does not establish which shared phase was exercised. The seven
+machines requiring all-transition coverage retain that separate successor
+gate.
+
+The CI profile currently leaves 189 unresolved MeerkatMachine pairs and 95
+MobMachine pairs blocked by empty domains. Every other machine has a zero
+allowance. The Mob count includes 47 pairs whose record domains alias empty
+operators, not just literal empty sets in the configuration. A per-machine
+ratchet rejects increases; lower its ceiling when coverage improves.
+
+The action-firing ratchet separately starts at 200 pairs with neither arm
+firing for MeerkatMachine, 95 for MobMachine and 4 for WorkGraphLifecycleMachine
+(zero for every other machine): 299 of 366 in total. The independent review
+observed 67 pairs with at least one arm firing, including 33 with both. This
+is a different measurement from the 284 pairs blocked by empty domains.
+The nightly lane does not claim that all 366 pairs have been exercised.
+
+To run the generator's positive and deliberately overlapping controls with
+TLC installed on `PATH` (or selected by `MEERKAT_TLC_BIN`):
+
+```bash
+MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo test \
+  $(node scripts/core-workspace-args.mjs --tests -p meerkat-machine-codegen) \
+  --test artifacts_semantic_model exclusivity_
+```
+
+The controls require the intended invariant violation for each defect; an
+unrelated parser error or failed process does not count as detecting it.
+
 ### What the models do not check
 
-A transition that writes no state and only answers through an effect leaves
-nothing in a model to put an invariant on. The completion cleanup rule
+The exclusivity check does not verify the values an effect carries. A
+transition that writes no state and only answers through an effect leaves no
+state change against which to check those values. The completion cleanup rule
 (`ResolveRuntimeCompletionCleanup`) is of that kind: it answers which cleanup
 follows a request (`RetainRuntime`, `CleanupRuntime`, or
 `CleanupArchivedSession`, the only one that ends the mobs a session owns).

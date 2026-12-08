@@ -10742,6 +10742,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `live_provider_turn_occupancy_has_exact_interaction`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `live_provider_turn_requires_started_conversation`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `live_assistant_turn_has_frozen_typed_attribution`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)

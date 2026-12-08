@@ -34,6 +34,12 @@ pub use crate::authority_language::collect_authority_language_mismatches;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 
+mod detached_delivery;
+mod exclusivity_groups;
+mod live_context_deferral;
+mod mob_member_removal;
+mod recovery_cancellation;
+
 #[derive(Debug, Clone, Args)]
 pub struct SelectionArgs {
     /// Operate on every registered machine and composition.
@@ -68,6 +74,9 @@ pub struct VerifyArgs {
     /// With --all this selects machines only; compositions have no companion.
     #[arg(long, conflicts_with = "compositions")]
     exclusivity: bool,
+    /// Run one complete, disjoint nightly companion group from nightly.yml.
+    #[arg(long, requires = "exclusivity", conflicts_with_all = ["all", "machines", "compositions"])]
+    exclusivity_group: Option<String>,
     /// TLC config profile to run.
     #[arg(long, value_enum, default_value_t = VerifyProfile::Ci)]
     profile: VerifyProfile,
@@ -139,11 +148,25 @@ pub fn machine_verify(args: VerifyArgs) -> Result<()> {
     let registry = CanonicalRegistry::load();
     registry.validate()?;
 
-    let mut selection = registry.select(&args.selection)?;
+    let root = repo_root()?;
+    let group_selection;
+    let selection_args = if let Some(group) = &args.exclusivity_group {
+        if !matches!(args.profile, VerifyProfile::Ci) {
+            bail!("nightly exclusivity groups require the CI profile");
+        }
+        group_selection = SelectionArgs {
+            all: false,
+            machines: exclusivity_groups::select_group(&root, &registry, group)?,
+            compositions: Vec::new(),
+        };
+        &group_selection
+    } else {
+        &args.selection
+    };
+    let mut selection = registry.select(selection_args)?;
     if args.exclusivity {
         selection.compositions.clear();
     }
-    let root = repo_root()?;
     let budget = TlcRunBudget::resolve(args.workers, args.tlc_run_cap_secs)?;
     let skip_tlc_compositions =
         resolve_skip_tlc_compositions(&selection, &args.skip_tlc_compositions)?;
@@ -551,9 +574,192 @@ fn run_tlc_lane(
                 job_budget,
                 machine_requires_transition_coverage(&machine.schema, profile)
                     || (exclusivity
-                        && has_unresolved_exclusivity_pairs(&machine.schema, &baseline)),
+                        && (has_unresolved_exclusivity_pairs(&machine.schema, &baseline)
+                            || (matches!(profile, VerifyProfile::Ci)
+                                && matches!(
+                                    machine.schema.machine.as_str(),
+                                    "MobMachine" | "WorkDeclaredRowsLifecycleMachine"
+                                )))),
             );
+            if exclusivity
+                && matches!(profile, VerifyProfile::Ci)
+                && machine.schema.machine.as_str() == "WorkGraphLifecycleMachine"
+                && capture.result.is_ok()
+            {
+                let witness = run_workgraph_claim_witness(
+                    &machine_dir(root, &machine.slug),
+                    &machine.schema,
+                    job_budget,
+                );
+                // Keep the baseline domain census distinct from this additional
+                // profile. Its action evidence is merged only after it passes.
+                for line in witness.output.lines() {
+                    capture.output.push_str("[WorkGraph claim witness] ");
+                    capture.output.push_str(line);
+                    capture.output.push('\n');
+                }
+                capture.result = capture.result.and_then(|mut coverage| {
+                    let witness_coverage = witness.result?.context("claim witness coverage")?;
+                    merge_tlc_coverage(
+                        coverage.get_or_insert_with(TlcCoverageSummary::default),
+                        Some(&witness_coverage),
+                    );
+                    Ok(coverage)
+                });
+            }
+            if exclusivity
+                && matches!(profile, VerifyProfile::Ci)
+                && machine.schema.machine.as_str() == "MeerkatMachine"
+                && capture.result.is_ok()
+            {
+                let witness = live_context_deferral::run(
+                    &machine_dir(root, &machine.slug),
+                    &machine.schema,
+                    job_budget,
+                );
+                // Keep the original payload-domain census separate from the
+                // explicit-payload witness. Only successful action hits join.
+                for line in witness.output.lines() {
+                    capture.output.push_str("[Context deferral witness] ");
+                    capture.output.push_str(line);
+                    capture.output.push('\n');
+                }
+                capture.result = capture.result.and_then(|mut coverage| {
+                    let witness_coverage = witness.result?.context("context-deferral coverage")?;
+                    merge_tlc_coverage(
+                        coverage.get_or_insert_with(TlcCoverageSummary::default),
+                        Some(&witness_coverage),
+                    );
+                    Ok(coverage)
+                });
+            }
+            if exclusivity
+                && matches!(profile, VerifyProfile::Ci)
+                && machine.schema.machine.as_str() == "MeerkatMachine"
+                && capture.result.is_ok()
+            {
+                let witness = recovery_cancellation::run(
+                    &machine_dir(root, &machine.slug),
+                    &machine.schema,
+                    job_budget,
+                );
+                // Keep the original payload-domain census separate from the
+                // explicit-payload witness. Only successful action hits join.
+                for line in witness.output.lines() {
+                    capture.output.push_str("[Recovery cancellation witness] ");
+                    capture.output.push_str(line);
+                    capture.output.push('\n');
+                }
+                capture.result = capture.result.and_then(|mut coverage| {
+                    let witness_coverage =
+                        witness.result?.context("recovery-cancellation coverage")?;
+                    merge_tlc_coverage(
+                        coverage.get_or_insert_with(TlcCoverageSummary::default),
+                        Some(&witness_coverage),
+                    );
+                    Ok(coverage)
+                });
+            }
+            if exclusivity
+                && matches!(profile, VerifyProfile::Ci)
+                && machine.schema.machine.as_str() == "DetachedJobMachine"
+                && capture.result.is_ok()
+            {
+                let witness = detached_delivery::run(
+                    &machine_dir(root, &machine.slug),
+                    &machine.schema,
+                    job_budget,
+                );
+                // Preserve the original domain census. Only successful action
+                // evidence from the additional profile joins its counters.
+                for line in witness.output.lines() {
+                    capture.output.push_str("[Detached delivery witness] ");
+                    capture.output.push_str(line);
+                    capture.output.push('\n');
+                }
+                capture.result = capture.result.and_then(|mut coverage| {
+                    let witness_coverage = witness.result?.context("delivery witness coverage")?;
+                    merge_tlc_coverage(
+                        coverage.get_or_insert_with(TlcCoverageSummary::default),
+                        Some(&witness_coverage),
+                    );
+                    Ok(coverage)
+                });
+            }
+            if exclusivity
+                && matches!(profile, VerifyProfile::Ci)
+                && machine.schema.machine.as_str() == "MeerkatMachine"
+                && capture.result.is_ok()
+            {
+                let witness = run_meerkat_rotation_witness(
+                    &machine_dir(root, &machine.slug),
+                    &machine.schema,
+                    job_budget,
+                );
+                // Supplemental domains must not alter the canonical census.
+                for line in witness.output.lines() {
+                    capture.output.push_str("[Meerkat rotation witness] ");
+                    capture.output.push_str(line);
+                    capture.output.push('\n');
+                }
+                capture.result = capture.result.and_then(|mut coverage| {
+                    let witness_coverage = witness.result?.context("rotation witness coverage")?;
+                    merge_tlc_coverage(
+                        coverage.get_or_insert_with(TlcCoverageSummary::default),
+                        Some(&witness_coverage),
+                    );
+                    Ok(coverage)
+                });
+            }
+            if exclusivity
+                && matches!(profile, VerifyProfile::Ci)
+                && machine.schema.machine.as_str() == "MobMachine"
+                && capture.result.is_ok()
+            {
+                let witness = mob_member_removal::run(
+                    &machine_dir(root, &machine.slug),
+                    &machine.schema,
+                    job_budget,
+                );
+                // Keep explicit-input reachability separate from the canonical
+                // domain census; merge only successful checked-action evidence.
+                for line in witness.output.lines() {
+                    capture.output.push_str("[Mob member-removal witness] ");
+                    capture.output.push_str(line);
+                    capture.output.push('\n');
+                }
+                capture.result = capture.result.and_then(|mut coverage| {
+                    let witness_coverage = witness.result?.context("member-removal coverage")?;
+                    merge_tlc_coverage(
+                        coverage.get_or_insert_with(TlcCoverageSummary::default),
+                        Some(&witness_coverage),
+                    );
+                    Ok(coverage)
+                });
+            }
             capture.result = capture.result.and_then(|mut coverage| {
+                if exclusivity
+                    && matches!(profile, VerifyProfile::Ci)
+                    && machine.schema.machine.as_str() == "MobMachine"
+                {
+                    ensure_mob_kickoff_exclusivity_coverage(
+                        &machine.schema,
+                        coverage
+                            .as_ref()
+                            .context("Mob kickoff TLC counters missing")?,
+                    )?;
+                }
+                if exclusivity
+                    && matches!(profile, VerifyProfile::Ci)
+                    && machine.schema.machine.as_str() == "WorkDeclaredRowsLifecycleMachine"
+                {
+                    ensure_work_declared_release_coverage(
+                        &machine.schema,
+                        coverage
+                            .as_ref()
+                            .context("declared-rows release TLC counters missing")?,
+                    )?;
+                }
                 if exclusivity && let Some(coverage) = &mut coverage {
                     credit_machine_exclusivity_coverage(&machine.schema, coverage)?;
                 }
@@ -801,6 +1007,416 @@ fn machine_profile_config(profile: VerifyProfile, exclusivity: bool) -> &'static
         (VerifyProfile::Deep, true) => "exclusivity-deep.cfg",
         (_, false) => lane_profile_config(profile),
     }
+}
+
+const WORKGRAPH_CLAIM_WITNESS_ACTIONS: &[&str] = &[
+    "ClaimOpen",
+    "ClassifyConfirmationAdmissionEvidenceKindInProgress",
+    "ClassifyConfirmationAdmissionPrincipalKindMismatchInProgress",
+    "ClassifyConfirmationAdmissionPrincipalRequiredInProgress",
+    "ClassifyConfirmationAdmissionSelfAttestEmptyInProgress",
+    "ClassifyConfirmationAdmissionSupervisorMismatchInProgress",
+];
+
+// Keep both release paths covered after the structural checker closes the
+// machine's last unresolved pair. A static proof is not reachability evidence.
+fn ensure_work_declared_release_coverage(
+    schema: &MachineSchema,
+    coverage: &TlcCoverageSummary,
+) -> Result<()> {
+    let wrappers = machine_exclusivity_transition_names(schema)?;
+    for action in ["ReleaseOwed", "ReleaseRows"] {
+        let wrapper = wrappers.get(action).with_context(|| {
+            format!("declared-rows release action {action} missing from catalog")
+        })?;
+        if coverage
+            .counts_by_operator
+            .get(wrapper)
+            .is_none_or(|counts| counts.evaluations == 0)
+        {
+            bail!("declared-rows release did not generate a checked successor for {action}");
+        }
+    }
+    Ok(())
+}
+
+fn ensure_mob_kickoff_exclusivity_coverage(
+    schema: &MachineSchema,
+    coverage: &TlcCoverageSummary,
+) -> Result<()> {
+    let wrappers = machine_exclusivity_transition_names(schema)?;
+    for action in ["KickoffMarkStarting", "KickoffMarkStartingReplayRunning"] {
+        let wrapper = wrappers
+            .get(action)
+            .with_context(|| format!("Mob kickoff action {action} missing from the catalog"))?;
+        if coverage
+            .counts_by_operator
+            .get(wrapper)
+            .is_none_or(|counts| counts.evaluations == 0)
+        {
+            bail!("Mob kickoff did not generate a checked successor for {action}");
+        }
+    }
+    Ok(())
+}
+
+/// A supplemental profile, not a replacement for the canonical CI sweep.
+/// One typed principal sample lets Create/Claim reach InProgress. Two steps
+/// suffice to examine the confirmation guards there, including the ambiguity
+/// witness that does not consume an original model step.
+fn workgraph_claim_profile(model: &str, companion: &str, config: &str) -> Result<(String, String)> {
+    const OWNERS: &str = "ExclusivityClaimWitnessOwnerValues";
+    const BOUND: &str = "ExclusivityClaimWitnessStateConstraint";
+    for name in [OWNERS, BOUND] {
+        if [model, companion].iter().any(|source| {
+            source
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(|identifier| identifier == name)
+        }) {
+            bail!("claim witness operator collides with generated identifier {name}");
+        }
+    }
+    let mut config = config.to_owned();
+    for (from, to) in [
+        (
+            "  WorkOwnerKeyValues <- WorkOwnerKeyValuesCi\n",
+            format!("  WorkOwnerKeyValues <- {OWNERS}\n"),
+        ),
+        ("  CiStateConstraint\n", format!("  {BOUND}\n")),
+    ] {
+        if config.matches(from).count() != 1 {
+            bail!("claim witness requires exactly one config anchor {from:?}");
+        }
+        config = config.replacen(from, &to, 1);
+    }
+    let (body, footer) = companion
+        .trim_end()
+        .rsplit_once('\n')
+        .context("claim witness companion has no module footer")?;
+    if footer.len() < 4 || !footer.bytes().all(|byte| byte == b'=') {
+        bail!("claim witness companion has an invalid module footer");
+    }
+    // Take the sample from the generated typed domain. No guard, action,
+    // initializer or original invariant is rewritten by this profile.
+    let companion = format!(
+        "{body}\n\n{OWNERS} == LET owners == {{owner \\in WorkOwnerKeyValuesDeep : owner.kind = \"Principal\"}} IN IF owners = {{}} THEN {{}} ELSE {{CHOOSE owner \\in owners : TRUE}}\n{BOUND} == CiStateConstraint /\\ model_step_count <= 2\n{footer}\n"
+    );
+    Ok((companion, config))
+}
+
+fn ensure_workgraph_claim_witness_coverage(
+    schema: &MachineSchema,
+    coverage: &TlcCoverageSummary,
+) -> Result<()> {
+    let wrappers = machine_exclusivity_transition_names(schema)?;
+    for action in WORKGRAPH_CLAIM_WITNESS_ACTIONS {
+        let wrapper = wrappers
+            .get(*action)
+            .with_context(|| format!("claim witness action {action} missing from the catalog"))?;
+        if coverage
+            .counts_by_operator
+            .get(wrapper)
+            .is_none_or(|counts| counts.evaluations == 0)
+        {
+            bail!("claim witness did not generate a checked successor for {action}");
+        }
+    }
+    Ok(())
+}
+
+fn run_workgraph_claim_witness(
+    machine_dir: &Path,
+    schema: &MachineSchema,
+    budget: TlcRunBudget,
+) -> TlcCapture {
+    let dir = match verification_metadir("workgraph-claim-witness-inputs", VerifyProfile::Ci) {
+        Ok(dir) => dir,
+        Err(error) => {
+            return TlcCapture {
+                output: String::new(),
+                result: Err(error),
+            };
+        }
+    };
+    let mut output = String::new();
+    let result = (|| {
+        fs::create_dir_all(&dir)?;
+        let model = fs::read_to_string(machine_dir.join("model.tla"))?;
+        let companion = fs::read_to_string(machine_dir.join("exclusivity.tla"))?;
+        let config = fs::read_to_string(machine_dir.join("exclusivity-ci.cfg"))?;
+        let (companion, config) = workgraph_claim_profile(&model, &companion, &config)?;
+        fs::write(dir.join("model.tla"), model)?;
+        fs::write(dir.join("exclusivity.tla"), companion)?;
+        fs::write(dir.join("exclusivity-ci.cfg"), config)?;
+        let capture = run_tlc_capture(
+            &dir,
+            "workgraph-claim-witness",
+            "exclusivity-ci.cfg",
+            VerifyProfile::Ci,
+            TlcRunBudget {
+                cap: budget.cap.min(Duration::from_mins(15)),
+                ..budget
+            },
+            true,
+        );
+        output = capture.output;
+        let coverage = capture
+            .result?
+            .context("claim witness TLC counters missing")?;
+        ensure_workgraph_claim_witness_coverage(schema, &coverage)?;
+        output.push_str("claim witness: ClaimOpen and all five InProgress confirmation guards generated checked successors\n");
+        Ok(Some(coverage))
+    })();
+    if dir.exists()
+        && let Err(error) = fs::remove_dir_all(&dir)
+    {
+        output.push_str(&format!(
+            "warning: claim witness cleanup failed: {error:#}\n"
+        ));
+    }
+    TlcCapture { output, result }
+}
+
+// These named successor requirements are independent of the static baseline.
+// Every phase is entered through original actions from the original Init.
+fn meerkat_rotation_witness_actions() -> BTreeSet<String> {
+    let mut actions = [
+        "Initialize",
+        "RegisterSessionIdle",
+        "EnsureSessionWithExecutorIdle",
+        "PrepareIdle",
+        "RuntimeExecutorExitedFromIdle",
+        "RetireRequestedFromIdleUnbound",
+        "Destroy",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect::<BTreeSet<_>>();
+    for phase in [
+        "Idle",
+        "Attached",
+        "Running",
+        "Retired",
+        "Stopped",
+        "Destroyed",
+    ] {
+        for stem in [
+            "SubmitSupervisorRotationExistingPending",
+            "SubmitSupervisorRotationExistingCompleted",
+            "SubmitSupervisorRotationExistingRejected",
+            "SubmitSupervisorRotationConflict",
+            "SubmitSupervisorRotationUnavailable",
+            "SupervisorRotationPreviousRevoked",
+            "SupervisorRotationNextPublished",
+            "ObserveSupervisorRotationPreviousRevokePending",
+            "ObserveSupervisorRotationNextPublishPending",
+            "ObserveSupervisorRotationCompleted",
+            "ObserveSupervisorRotationRejected",
+            "ObserveSupervisorRotationNotFound",
+            "SupervisorTrustEdgePublished",
+        ] {
+            actions.insert(format!("{stem}{phase}"));
+        }
+        if phase != "Destroyed" {
+            actions.insert(format!("BindSupervisor{phase}"));
+        }
+        if matches!(phase, "Idle" | "Attached" | "Running") {
+            for stem in [
+                "SubmitSupervisorRotationNew",
+                "SubmitSupervisorRotationAdoptCurrent",
+                "SubmitSupervisorRotationPersistPreflightRejected",
+                "SubmitSupervisorRotationPersistRejected",
+            ] {
+                actions.insert(format!("{stem}{phase}"));
+            }
+        }
+    }
+    actions
+}
+
+/// Restrict scheduling only. In particular, retain every sibling's guard and
+/// every checked action body, including competitors absent from this Next.
+/// The generated disjuncts occupy one line each; reject drift in that format.
+fn project_exclusivity_next(companion: &str, actions: &BTreeSet<String>) -> Result<String> {
+    const ANCHOR: &str = "\nExclusivityNext ==\n";
+    if companion.matches(ANCHOR).count() != 1 || actions.is_empty() {
+        bail!("rotation witness requires one Next anchor and nonempty actions");
+    }
+    let (prefix, rest) = companion.split_once(ANCHOR).context("Next anchor")?;
+    let (next, suffix) = rest.split_once("\n\n").context("Next end anchor")?;
+    let mut found = BTreeSet::new();
+    let mut selected = Vec::new();
+    let mut terminal = 0;
+    for line in next.lines() {
+        if !line.starts_with("    \\/ ") {
+            bail!("rotation witness requires one-line generated Next disjuncts");
+        }
+        if line == "    \\/ ExclusivityTerminalStutter" {
+            terminal += 1;
+            selected.push(line);
+            continue;
+        }
+        let wrappers = line
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .filter(|name| name.starts_with("Checked_"))
+            .collect::<Vec<_>>();
+        if wrappers.len() != 1 {
+            bail!("rotation witness Next disjunct must call exactly one checked action");
+        }
+        if actions.contains(wrappers[0]) {
+            if !found.insert(wrappers[0].to_owned()) {
+                bail!("rotation witness duplicate Next action {}", wrappers[0]);
+            }
+            selected.push(line);
+        }
+    }
+    if terminal != 1 || found != *actions {
+        bail!("rotation witness missing selected Next action or terminal stutter");
+    }
+    Ok(format!(
+        "{prefix}{ANCHOR}{}\n\n{suffix}",
+        selected.join("\n")
+    ))
+}
+
+/// A six-step supplement to the unchanged full CI sweep. Original lifecycle
+/// actions reach every phase; in Running, initialization/registration/preparation
+/// followed by binding/submission/revocation acknowledgement reaches the pending
+/// publication state at step six, whose outgoing actions TLC then examines.
+/// The original Deep bounds still apply. The three singleton payload samples
+/// are represented in the generated Deep domains.
+fn meerkat_rotation_profile(
+    schema: &MachineSchema,
+    model: &str,
+    companion: &str,
+    config: &str,
+) -> Result<(String, String)> {
+    const BOUND: &str = "ExclusivityRotationWitnessStateConstraint";
+    if [model, companion].iter().any(|source| {
+        source
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|identifier| identifier == BOUND)
+    }) {
+        bail!("rotation witness operator collides with generated identifier {BOUND}");
+    }
+    let mut config = config.to_owned();
+    for (from, to) in [
+        (
+            "  StringValues = {}\n",
+            "  StringValues = {\"sessionid_1\"}\n".to_owned(),
+        ),
+        (
+            "  SessionIdValues = {}\n",
+            "  SessionIdValues = {\"sessionid_1\"}\n".to_owned(),
+        ),
+        (
+            "  RunIdValues = {}\n",
+            "  RunIdValues = {\"runid_1\"}\n".to_owned(),
+        ),
+        ("  CiStateConstraint\n", format!("  {BOUND}\n")),
+    ] {
+        if config.matches(from).count() != 1 {
+            bail!("rotation witness requires exactly one config anchor {from:?}");
+        }
+        config = config.replacen(from, &to, 1);
+    }
+    let wrappers = machine_exclusivity_transition_names(schema)?;
+    let actions = meerkat_rotation_witness_actions()
+        .iter()
+        .map(|action| {
+            wrappers.get(action).cloned().with_context(|| {
+                format!("rotation witness action {action} missing from the catalog")
+            })
+        })
+        .collect::<Result<BTreeSet<_>>>()?;
+    let companion = project_exclusivity_next(companion, &actions)?;
+    let (body, footer) = companion
+        .trim_end()
+        .rsplit_once('\n')
+        .context("rotation witness companion has no module footer")?;
+    if footer.len() < 4 || !footer.bytes().all(|byte| byte == b'=') {
+        bail!("rotation witness companion has an invalid module footer");
+    }
+    Ok((
+        format!("{body}\n\n{BOUND} == DeepStateConstraint /\\ model_step_count <= 6\n{footer}\n"),
+        config,
+    ))
+}
+
+fn ensure_meerkat_rotation_witness_coverage(
+    schema: &MachineSchema,
+    coverage: &TlcCoverageSummary,
+) -> Result<()> {
+    let wrappers = machine_exclusivity_transition_names(schema)?;
+    for action in meerkat_rotation_witness_actions() {
+        let wrapper = wrappers.get(&action).with_context(|| {
+            format!("rotation witness action {action} missing from the catalog")
+        })?;
+        if coverage
+            .counts_by_operator
+            .get(wrapper)
+            .is_none_or(|counts| counts.evaluations == 0)
+        {
+            bail!("rotation witness did not generate a checked successor for {action}");
+        }
+    }
+    Ok(())
+}
+
+fn run_meerkat_rotation_witness(
+    machine_dir: &Path,
+    schema: &MachineSchema,
+    budget: TlcRunBudget,
+) -> TlcCapture {
+    let dir = match verification_metadir("meerkat-rotation-witness-inputs", VerifyProfile::Ci) {
+        Ok(dir) => dir,
+        Err(error) => {
+            return TlcCapture {
+                output: String::new(),
+                result: Err(error),
+            };
+        }
+    };
+    let mut output = String::new();
+    let result = (|| {
+        fs::create_dir_all(&dir)?;
+        let model = fs::read_to_string(machine_dir.join("model.tla"))?;
+        let companion = fs::read_to_string(machine_dir.join("exclusivity.tla"))?;
+        let config = fs::read_to_string(machine_dir.join("exclusivity-ci.cfg"))?;
+        let (companion, config) = meerkat_rotation_profile(schema, &model, &companion, &config)?;
+        fs::write(dir.join("model.tla"), model)?;
+        fs::write(dir.join("exclusivity.tla"), companion)?;
+        fs::write(dir.join("exclusivity-ci.cfg"), config)?;
+        let capture = run_tlc_capture(
+            &dir,
+            "meerkat-rotation-witness",
+            "exclusivity-ci.cfg",
+            VerifyProfile::Ci,
+            TlcRunBudget {
+                cap: budget.cap.min(Duration::from_mins(3)),
+                ..budget
+            },
+            true,
+        );
+        output = capture.output;
+        let coverage = capture
+            .result?
+            .context("rotation witness TLC counters missing")?;
+        ensure_meerkat_rotation_witness_coverage(schema, &coverage)?;
+        output.push_str(&format!(
+            "rotation witness: all {} required checked actions generated successors\n",
+            meerkat_rotation_witness_actions().len()
+        ));
+        Ok(Some(coverage))
+    })();
+    if dir.exists()
+        && let Err(error) = fs::remove_dir_all(&dir)
+    {
+        output.push_str(&format!(
+            "warning: rotation witness cleanup failed: {error:#}\n"
+        ));
+    }
+    TlcCapture { output, result }
 }
 
 fn lane_profile_config(profile: VerifyProfile) -> &'static str {
@@ -4852,11 +5468,11 @@ fn check_exclusivity_domain_ratchet(
 ) -> Result<()> {
     // Review any decrease by lowering this ceiling. Every other machine has
     // zero allowance, so new empty-domain holes fail without being listed.
-    // Mob includes 47 pairs whose record domains alias empty *ValuesCi
+    // Mob includes pairs whose record domains alias empty *ValuesCi
     // operators, as evaluated by TLC (not just literal {} in the config).
     let ceiling = match (profile, schema.machine.as_str()) {
-        (VerifyProfile::Ci, "MeerkatMachine") => 198,
-        (VerifyProfile::Ci, "MobMachine") => 100,
+        (VerifyProfile::Ci, "MeerkatMachine") => 168,
+        (VerifyProfile::Ci, "MobMachine") => 64,
         _ => 0,
     };
     if census.empty > ceiling {
@@ -4924,9 +5540,8 @@ fn check_exclusivity_action_ratchet(
     // Initial measured CI allowance. Lower this after improving coverage.
     // Deep runs use the same ceiling: they must not lose checked pairs.
     let ceiling = match schema.machine.as_str() {
-        "MeerkatMachine" => 209,
-        "MobMachine" => 100,
-        "WorkGraphLifecycleMachine" => 4,
+        "MeerkatMachine" => 101,
+        "MobMachine" => 77,
         _ => 0,
     };
     if census.neither > ceiling {

@@ -5364,6 +5364,7 @@ pub mod eval {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(
     clippy::cloned_ref_to_slice_refs,
     clippy::expect_used,

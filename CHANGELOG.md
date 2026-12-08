@@ -37,6 +37,12 @@ them.
 
 ### Fixed
 
+- Replaying the same `RecoverRosterMemberRetiring` signal now leaves the
+  complete member state and topology epoch unchanged. The first recovery
+  still marks the member retiring and advances the epoch once. This corrects
+  a latent behavior of the public machine API; the runtime currently has no
+  caller of this signal.
+
 - Replayed assistant transcript deltas for discarded realtime responses are
   ignored as duplicates instead of returning an ambiguous-transition error.
   **Store compatibility:** these accepted duplicate events are now persisted in
@@ -56,6 +62,18 @@ them.
   `NotExternallyAddressable` for missing external or peer-only internal
   delivery, with `StaleSessionBinding` reserved for the remaining stale-session
   cases.
+
+- The WorkGraph reference and the stock `workgraph-workflow` skill say how a
+  `blocked` item ends. It holds no claim and cannot take one, so it is closed
+  directly with `workgraph_close`, with no claim first, by any caller that has
+  the tool and is given the item; `cancelled` and `failed` need no evidence,
+  and `completed` needs the item's completion policy satisfied. The skill told
+  agents to claim before shared work and that a blocked item cannot be
+  claimed, and did not say how one is closed; the reference described
+  `self_attest` by who may close, and neither it nor the guide said that a
+  completion policy decides a close as `completed` only. WorkGraph's
+  behaviour is unchanged: an agent that loads the skill is told one more
+  sentence.
 
 ### Security
 

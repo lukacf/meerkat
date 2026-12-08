@@ -4,7 +4,7 @@ description: "Operational memory assertions plus optional identity-first agent m
 icon: "brain"
 ---
 
-*Mirrored from Meerkat Meta main at [50071a3ac714](https://github.com/lukacf/meerkat/commit/50071a3ac714456926e26344e1fa5f1ebe30e683) on 2026-12-08; Meta version 0.9.21 at that commit.*
+*Mirrored from Meerkat Meta main at [b4deac11b6cb](https://github.com/lukacf/meerkat/commit/b4deac11b6cb9a7c851b42464e40d9e86f8b8c67) on 2026-12-08; Meta version 0.9.21 at that commit.*
 
 Meta has two memory-adjacent surfaces, and they serve different latency
 classes:
@@ -34,7 +34,7 @@ and renames each source to `.md.imported`.
 No external memory hub is integrated today. A real hub integration - a deep-memory
 hub with a knowledge graph, document/vector retrieval, truth maintenance,
 provenance, and ABAC/redaction - is the wire-boundary provider described in the
-memory hub roadmap (`docs/design/memory-hub-roadmap.md` in the repository).
+memory hub roadmap (`meta/docs/design/memory-hub-roadmap.md` in the repository).
 Nothing in the current runtime sends data to an external memory hub.
 
 Meerkat's session semantic memory is a separate layer again: it indexes
@@ -221,8 +221,31 @@ select as follows:
 
 | `selection` | What it returns |
 | --- | --- |
-| `contextual` (default) | The records that match a word of the query in their tags, title or body, best match first. The words of the query are those of `query_text` and `query_terms` without common stopwords and without words shorter than three characters. A word is a run of ASCII letters, digits, `-` and `_`, so a query wholly in a non-Latin script leaves no word and returns nothing. A word of five characters or more also matches inside a longer word of the title or body, which counts for less: one such match alone does not select a record. A record that matches no word is left out, however few records there are, and a recall whose query leaves no word (no query, or only stopwords and short words such as `AI`) returns nothing. |
+| `contextual` (default) | The records that match a word of the query in their tags, title or body, best match first. The words of the query are those of `query_text` and `query_terms`, read as described under this table, without common English stopwords and without words shorter than three characters. A word of five characters or more also matches inside a longer word of the title or body, which counts for less: one such match alone does not select a record. A record that matches no word is left out, however few records there are, and a recall whose query leaves no word (no query, or only stopwords and short words such as `AI`) returns nothing. |
 | `always` | The most recently updated records, newest first, whatever the query. Over more than `max_entries` records it returns the newest `max_entries`, not all of them. |
+
+The words of a text are read the same way for the query and for a record.
+First the text is put in lower case by Unicode's lower-case mapping (`Å`
+matches `å`; `ß` and `ss` stay different), and a letter typed as a base
+letter and a combining mark becomes the single letter Unicode has for it
+(the composed form, NFC). Then a word is the longest run of letters and
+digits of one script. A combining mark, a variation selector or a zero
+width joiner counts with the letter it directly follows, so a word followed
+by one is not found by the bare word. ASCII letters, digits, `-` and `_`
+count as Latin, and so do full-width letters. So `blåbär`, `Москва`,
+`follow-up`, `snake_case` and `höst-2024` are each one word, and `API를`
+reads as the word `api` and one Korean character too short to be a word,
+because a word ends where another script begins. Only the ASCII hyphen
+joins, and only Latin: after a letter of another script a hyphen or a run
+of ASCII digits opens the next word, the hyphen included. `Санкт-Петербург`
+gives the two words `санкт` and `петербург`, and `Ту-154` gives `ту` and
+`-154`, which a query for `154` does not find. Every other character
+separates words. That includes the characters of the scripts that write no
+spaces between their words (Chinese, Japanese with katakana included, Thai
+and others): a text in such a script gives no words of its own, so a query
+wholly in it leaves no word, and a word in Latin letters or digits inside
+such text is read. In a text made only of ASCII, a word is a run of ASCII
+letters, digits, `-` and `_`.
 
 To enumerate an identity's memory, read its manifest.
 `meta/agent_memory/manifest` (`manifest_agent_memory`,
@@ -487,5 +510,5 @@ Embedders wire the panel by handing the runtime any panel-capable store handle (
 
 - [Gating](/meta/concepts/gating) -- conflict-aware approval gates
 - [Access control](/meta/concepts/access-control) -- the memory read actions governing panel visibility
-- `docs/design/memory-hub-roadmap.md` (in the repository) -- the roadmap for a real external memory hub
+- `meta/docs/design/memory-hub-roadmap.md` (in the repository) -- the roadmap for a real external memory hub
 - [RPC API](/meta/api/rpc) -- `memory.*` methods

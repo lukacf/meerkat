@@ -1007,14 +1007,30 @@ only after these requirements pass, while its domain census remains separate
 from the baseline census. The supplement has a 900-second cap, further bounded
 by the caller's per-run cap, and uses the same worker and heap settings.
 
-The structural checker now proves another 76 pairs exclusive, leaving 290
-unresolved pairs. This shrinks the baseline, without adding reachable-state
+The structural checker proves another 76 pairs exclusive, followed by the
+WorkDeclaredRows release pair through a positive existential condition, leaving
+289 unresolved pairs. This shrinks the baseline, without adding reachable-state
 coverage: the model inputs and bounds have not changed. The action-firing
 ratchet allows 101 unresolved pairs with neither action firing for
 MeerkatMachine and 77 for MobMachine, and zero for every other machine: 178 of
-290 in total. This is a different measurement from the 232 pairs blocked by
-empty domains. The nightly lane does not claim that all 290 pairs have been
+289 in total. This is a different measurement from the 232 pairs blocked by
+empty domains. The nightly lane does not claim that all 289 pairs have been
 exercised, or that one representative owner covers every claim.
+
+The declared-rows proof extracts only scalar conditions independent of the
+existential's bound row. Removing binder-dependent atoms weakens the positive
+body; it does not identify separate witnesses, infer anything from an empty
+universal, negate a weakened body, or promote tolerant reads to strict reads.
+`ReleaseOwed` needs `NotKnown`; `ReleaseRows` needs a witness whose predicate
+requires `NoMob` or `Stands`. No runtime guard or model changes.
+
+The CI companion still requires checked successors from both release arms,
+independently of the now-empty machine baseline. Removing either Next action
+must fail that requirement even when TLC finds no invariant violation. A
+control that drops the separating standing condition must instead violate
+`NoAmbiguousTransition`. The four real TLC cases run once in the remaining
+group, or an ungrouped local run, with `--no-tests=fail`; another 15 local
+seconds fit within that group's existing 135-minute budget.
 
 Baseline reasons can name a conjunction as `invariant:first+second`; every
 name must identify a distinct invariant declared by that machine. This records
@@ -1154,7 +1170,7 @@ runs the controls with `--no-tests=fail`; its 45-minute budget reserves another
 100 local seconds for the witness and controls under the existing slow-runner
 projection and setup margin.
 
-The non-default `transition-exclusivity-checks` Cargo feature also checks
+On main after 0.9.21, the non-default `transition-exclusivity-checks` Cargo feature also checks
 generated Rust dispatch when debug assertions are enabled. It is forwarded by
 `meerkat-machine-kernels`, `meerkat-machine-schema`, `meerkat-machine-dsl`,
 `meerkat-runtime`, `meerkat-mob`, and `meerkat-authorization` to the DSL

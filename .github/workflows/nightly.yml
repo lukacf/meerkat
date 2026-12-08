@@ -940,6 +940,7 @@ jobs:
       # witness and its real reachability/invariant controls.
       # The remaining group reserves another 10 local seconds for the
       # DetachedJob delivery witness (initially 1.27 s) and controls (5.14 s).
+      # Another 15 local seconds cover the four declared-rows release cases.
       # Its rounded 135-minute limit still exceeds 1.3x the slow projection.
       # Meerkat reserves 400 more local seconds for its six-phase rotation
       # witness and six controls, within the 70-minute group budget.

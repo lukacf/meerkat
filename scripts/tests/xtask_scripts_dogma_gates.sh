@@ -3043,6 +3043,39 @@ else
 fi
 rm -rf "$alias_tlc_tmp"
 
+# The steer runner holds its premise that the audit module names
+# input_is_prompt in comments only by reading the module's text (the rows
+# above run it over the module as it is, which names the flag in a comment,
+# and it makes its runs). A copy of the runner beside a copy of the module
+# that names the flag in a definition near its start must stop on exactly
+# that finding and start no TLC run, and the module's length after the
+# definition must not change that: the copy is longer there than a pipe
+# holds. A reader that leaves at its first match ends the command that is
+# still writing such a module to it, and under pipefail the runner then
+# takes the module for one that does not name the flag.
+steer_flag_tmp="$(mktemp -d)"
+mkdir "$steer_flag_tmp/spec" "$steer_flag_tmp/bin"
+cp "$durable_steer_runner" "$steer_flag_tmp/spec/"
+for steer_flag_input in ci.cfg model.tla tlc_run_cap.sh; do
+  ln -s "$ROOT/specs/machines/meerkat_machine/$steer_flag_input" "$steer_flag_tmp/spec/$steer_flag_input"
+done
+awk 'NR == 2 { print "FlagNamedOutsideAComment == input_is_prompt"; for (i = 0; i < 12000; i++) print "FillerDefinition" i " == TRUE" } { print }' \
+  specs/machines/meerkat_machine/durable_in_turn_steer_audit.tla > "$steer_flag_tmp/spec/durable_in_turn_steer_audit.tla"
+printf '#!/bin/sh\n: > "%s/tlc-ran"\nexit 1\n' "$steer_flag_tmp" > "$steer_flag_tmp/bin/tlc"
+chmod +x "$steer_flag_tmp/bin/tlc"
+steer_flag_rc=0
+steer_flag_out="$(PATH="$steer_flag_tmp/bin:$PATH" TMPDIR="$steer_flag_tmp" TLC_WORKERS=1 \
+  bash "$steer_flag_tmp/spec/durable_in_turn_steer_audit.sh" 9 2>&1)" || steer_flag_rc=$?
+if [ "$steer_flag_rc" = 1 ] && [ ! -e "$steer_flag_tmp/tlc-ran" ] \
+  && printf '%s\n' "$steer_flag_out" \
+    | pipe_has -F "error: the audit module now names input_is_prompt outside a comment"; then
+  ok "durable in-turn steer audit refuses an audit module that names input_is_prompt outside a comment before any TLC run, however much of the module follows the naming"
+else
+  bad "durable in-turn steer audit took an audit module that names input_is_prompt outside a comment, with more of the module after the naming than a pipe holds, for one that does not name it (rc=$steer_flag_rc, $([ -e "$steer_flag_tmp/tlc-ran" ] && echo "a TLC run was started" || echo "no TLC run was started"))"
+  show_tail steer-flag-guard "$steer_flag_out"
+fi
+rm -rf "$steer_flag_tmp"
+
 # tlc_run_cap.sh: the per-run watchdog must never outlive a run that ended
 # first, or hold a caller's `$(...)` capture open. A sleep orphaned between
 # its start and the recording of its pid used to block such a capture for

@@ -1040,9 +1040,10 @@ async fn a_wake_whose_session_is_written_after_every_verdict_ends_retryable_and_
     first
         .assert_retryable_and_resumed_by_the_next_wake(&resumed, &service, &member)
         .await;
-    assert!(
-        (2..=8).contains(&verdicts),
-        "the unfinished restore took a bounded number of verdicts, more than one: {verdicts}"
+    assert_eq!(
+        verdicts,
+        crate::runtime::builder::RESUME_AUTHORITY_VERDICTS as u64,
+        "the unfinished restore took its bounded number of verdicts"
     );
 }
 
@@ -1065,9 +1066,10 @@ async fn a_wake_whose_session_is_written_during_every_load_ends_retryable_and_it
     first
         .assert_retryable_and_resumed_by_the_next_wake(&resumed, &service, &member)
         .await;
-    assert!(
-        (2..=8).contains(&verdicts),
-        "the unfinished restore took a bounded number of verdicts, more than one: {verdicts}"
+    assert_eq!(
+        verdicts,
+        crate::runtime::builder::RESUME_AUTHORITY_VERDICTS as u64,
+        "the unfinished restore took its bounded number of verdicts"
     );
 }
 

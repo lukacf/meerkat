@@ -386,7 +386,11 @@ pub enum MemberWakeRefusal {
     /// be checked without waiting, a provider credential whose source or
     /// store cannot answer now or whose lookup is in flight), or the mob's
     /// identity store could not serve the row of a store-owned member for
-    /// its build, or holds a row of it this build cannot read.
+    /// its build, or holds a row of it this build cannot read, or the
+    /// member's stored session was written again under every resume verdict
+    /// its restore took (a write that commits once is read by the restore's
+    /// next verdict, within the same wake). The member is dormant again and
+    /// its next wake starts from the session as it then stands.
     ResumeGateUnavailable,
     /// The mob's wake bound (`MobBuilder::with_member_wake_timeout`) ended
     /// before the member was ready. The member is dormant again.

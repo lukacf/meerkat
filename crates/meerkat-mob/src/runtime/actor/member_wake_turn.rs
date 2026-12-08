@@ -931,6 +931,14 @@ impl MobActor {
                 return;
             }
             MemberRestorePlan::Seated {
+                outcome: SeatedMemberRestoreOutcome::Retryable { reason, cause },
+                ..
+            } => {
+                self.end_member_wake_for_restore_retry(&run, reason, *cause)
+                    .await;
+                return;
+            }
+            MemberRestorePlan::Seated {
                 outcome: SeatedMemberRestoreOutcome::Provision(provision),
                 ..
             } => match &provision.outcome {
@@ -939,24 +947,8 @@ impl MobActor {
                     return;
                 }
                 MemberRestoreProvisionOutcome::Retryable { reason, cause } => {
-                    tracing::info!(
-                        mob_id = %self.definition.id,
-                        agent_identity = %run.identity,
-                        ?cause,
-                        %reason,
-                        "the member's wake is to be retried"
-                    );
-                    self.member_wakes.running.remove(&run.attempt);
-                    meerkat_runtime::stack_relief::box_in_own_frame(|| {
-                        self.resolve_member_wake_retryable(
-                            &run.identity,
-                            run.attempt,
-                            cause.wake_kind(),
-                            cause.wake_refusal(),
-                            "member_wake_restore_retryable",
-                        )
-                    })
-                    .await;
+                    self.end_member_wake_for_restore_retry(&run, reason, *cause)
+                        .await;
                     return;
                 }
                 // A session another materialization made live is kept: the
@@ -1917,6 +1909,35 @@ impl MobActor {
             self.finish_closed_member_wake(&run.identity, run.attempt)
                 .await;
         }
+    }
+
+    /// End `run`'s attempt retryable for a restore whose plan says it is to
+    /// be retried (`cause`): nothing was provisioned, the member is Dormant
+    /// again, and its callers get the cause's typed retryable refusal.
+    async fn end_member_wake_for_restore_retry(
+        &mut self,
+        run: &WakeRun,
+        reason: &str,
+        cause: RetryableRestoreCause,
+    ) {
+        tracing::info!(
+            mob_id = %self.definition.id,
+            agent_identity = %run.identity,
+            ?cause,
+            %reason,
+            "the member's wake is to be retried"
+        );
+        self.member_wakes.running.remove(&run.attempt);
+        meerkat_runtime::stack_relief::box_in_own_frame(|| {
+            self.resolve_member_wake_retryable(
+                &run.identity,
+                run.attempt,
+                cause.wake_kind(),
+                cause.wake_refusal(),
+                "member_wake_restore_retryable",
+            )
+        })
+        .await;
     }
 
     /// Resolve `run`'s attempt Broken with `diagnostic` and answer its

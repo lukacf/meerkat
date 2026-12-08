@@ -75,6 +75,28 @@ them.
   behaviour is unchanged: an agent that loads the skill is told one more
   sentence.
 
+- A mob member whose stored session is written while the member is being
+  resumed is no longer recorded broken. A mob records an operator
+  instruction in a dormant member's session without waking it. When such a
+  record, or any other store-only write of the session, committed after the
+  member's resume had read the session and before its provision, the wake
+  failed with "durable authority changed during resume materialization",
+  the member was held broken, and every later wake answered the same
+  `MemberRestoreFailed` until the process was restarted. A resume now reads
+  again: the session's resume preparation observes and loads again when the
+  two observations around its body differ, and the member's restore takes a
+  fresh resume verdict when its provision finds the authority moved, each a
+  bounded number of times. The wake that met the write makes the member
+  ready from the session as written, and an instruction recorded meanwhile
+  is in the built session, written once. A session that is written again
+  under every verdict ends the wake with the retryable `MemberWakeRefused`
+  (`resume_gate_unavailable`) instead: the member is dormant, not broken,
+  and its next wake starts clean. The same holds at a mob start and on the
+  lift of a stopped mob. A durable member's provision that its session
+  answers busy, or whose store cannot serve it now, also ends retryable
+  instead of breaking the member; one refused because another runtime owner
+  hosts the session breaks it as before.
+
 ### Security
 
 - `serde_json` is updated from 1.0.154 to 1.0.157 for RUSTSEC-2026-0649 and

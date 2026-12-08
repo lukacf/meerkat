@@ -421,6 +421,14 @@ mod whole_blob_read_error_tests {
 /// counted attempts, never wall clock (issue #1104).
 const OBSERVATION_LOAD_ATTEMPTS: usize = 8;
 
+/// How many passes one resume preparation makes, the first included, while
+/// the session's durable authority moves under the body a pass reads:
+/// counted passes, never wall clock. A store-only write of the session
+/// commits once and is read by the next pass; a session written during
+/// every one of these is answered as changed authority
+/// ([`PreparedCommittedBoundaryResume::AuthorityChangedDuringMaterialization`]).
+const RESUME_PREPARATION_PASSES: usize = 4;
+
 /// Bound on the wait for a session's turn-finalization boundary before a
 /// tail settle that does not hold it: a strict read running a settle an
 /// observation deferred (`settle_deferred_ended_tail_for_strict_read`), and a
@@ -2109,6 +2117,10 @@ pub enum PreparedCommittedBoundaryResume {
         observation: meerkat_runtime::store::RuntimeSessionResumeObservation,
         reason: String,
     },
+    /// The session's durable authority moved under the body of every pass
+    /// the preparation made (it observes and loads again a bounded number
+    /// of times): no body is served. Transient: nothing is kept, and a later
+    /// preparation reads the session as it then stands.
     AuthorityChangedDuringMaterialization {
         observation: meerkat_runtime::store::RuntimeSessionResumeObservation,
     },
@@ -24231,7 +24243,14 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
     /// session-owner pipeline.
     ///
     /// The body is accepted only between equal backend-atomic resume
-    /// observations. A successful materialization returns a non-cloneable
+    /// observations. A body read between two different ones (a store-only
+    /// write of the session committed meanwhile) is never served: the
+    /// preparation observes and loads again, a bounded number of times, and
+    /// answers
+    /// [`PreparedCommittedBoundaryResume::AuthorityChangedDuringMaterialization`]
+    /// for a session written during every pass. That answer keeps nothing:
+    /// the next preparation starts clean. A successful materialization
+    /// returns a non-cloneable
     /// capability that the same service/store owner must later consume during
     /// actor creation; callers never reduce that proof to a boolean.
     ///
@@ -24301,6 +24320,46 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
     }
 
     async fn prepare_committed_boundary_resume_hosted(
+        &self,
+        id: &SessionId,
+    ) -> Result<PreparedCommittedBoundaryResume, SessionError> {
+        // A store-only write of the session (the record of an operator
+        // instruction in a dormant session, for one) can commit while a pass
+        // reads: the observations around the pass's body then differ, and
+        // that body is never served. Such a write commits once, so the
+        // preparation observes and loads again, from its recovery on. A
+        // session written during every pass is answered as changed
+        // authority; nothing of the passes is kept, so the next preparation
+        // starts clean.
+        let mut passes = 0;
+        loop {
+            passes += 1;
+            // A pass's future holds the state of the whole resume body.
+            // Built boxed in its own frame, it stays out of this poll frame.
+            let prepared = meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                self.prepare_committed_boundary_resume_pass(id)
+            })
+            .await?;
+            match prepared {
+                PreparedCommittedBoundaryResume::AuthorityChangedDuringMaterialization {
+                    ..
+                } if passes < RESUME_PREPARATION_PASSES => {
+                    tracing::debug!(
+                        session_id = %id,
+                        passes,
+                        "the session's durable authority moved while its resume body was read; \
+                         the preparation observes and loads again"
+                    );
+                }
+                prepared => return Ok(prepared),
+            }
+        }
+    }
+
+    /// One pass of [`Self::prepare_committed_boundary_resume_hosted`]:
+    /// durable-tail recovery, then a body bracketed by equal observations,
+    /// or the answer that the authority changed between them.
+    async fn prepare_committed_boundary_resume_pass(
         &self,
         id: &SessionId,
     ) -> Result<PreparedCommittedBoundaryResume, SessionError> {
@@ -63360,10 +63419,10 @@ mod tests {
                 "a session that never rests is answered as changed authority: {prepared:?}"
             );
             // One pass of the preparation makes four observations.
-            assert!(
-                (5..=64).contains(&observations),
-                "the preparation observed and loaded again, a bounded number of times: \
-                 {observations} observations"
+            assert_eq!(
+                observations,
+                RESUME_PREPARATION_PASSES * 4,
+                "the preparation observed and loaded again its bounded number of times"
             );
 
             let written = generation.load(Ordering::SeqCst) as u64;

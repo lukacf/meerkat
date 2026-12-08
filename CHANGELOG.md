@@ -255,13 +255,13 @@ them.
 
 - The description of the `mob_member_load` tool that a model reads said
   that `in_flight` and `health` are as of the member's last status read.
-  They are as of the last `mob_check_member` call that observed the member:
-  a call that meets the member in a turn may answer without observing it,
-  and the two facts then stay as they were, or `never_observed` when no
-  call has observed the member. The description now says so, and that such
-  a call's own `progress.run_state` says whether a run is open. The tool's
-  answers are unchanged: an agent that is offered the tool reads different
-  words.
+  They are as of the last status read that observed the member
+  (`mob_check_member` is one): a status read that meets the member in a
+  turn may answer without observing it, and the two facts then stay as they
+  were, or `never_observed` when no status read has observed the member.
+  The description now says so, and that a `mob_check_member` call's own
+  `progress.run_state` says whether a run is open. The tool's answers are
+  unchanged: an agent that is offered the tool reads different words.
 
 - The upgrade guide says what work orders add to the tools of a mob member
   on a Meerkat Meta gateway. A member that has the WorkGraph tools is

@@ -4961,6 +4961,391 @@ mod tests {
 
         const MARK_TEXTS: &[TextTerms] = &[("मुझे हिन्दी आती है", &["आती", "मुझे", "हिन्दी"])];
 
+        /// One query against a record that holds it only inside longer
+        /// words, once in the title and once in the body. A term that counts
+        /// inside a longer word scores one point in each, which together is
+        /// the selection's minimum; a term that does not scores nothing.
+        struct PartRow {
+            label: &'static str,
+            query: &'static str,
+            title: &'static str,
+            body: &'static str,
+            selected: bool,
+        }
+
+        /// Only the ASCII hyphen joins, and only Latin. After a letter of
+        /// another script a hyphen or a run of ASCII digits opens the next
+        /// word, the hyphen included, so the parts of a hyphenated Cyrillic
+        /// name are two words and a number behind a hyphen is not found
+        /// bare. Digits of the word's own script continue it.
+        const HYPHEN_ROWS: &[Row] = &[
+            row(
+                "the first part of a hyphenated Cyrillic name is a word",
+                "санкт",
+                "Поезд в Санкт-Петербург прибыл",
+                true,
+                "санкт",
+            ),
+            row(
+                "the second part of a hyphenated Cyrillic name is a word",
+                "петербург",
+                "Поезд в Санкт-Петербург прибыл",
+                true,
+                "петербург",
+            ),
+            row(
+                "a number after a Cyrillic word and a hyphen is not found bare",
+                "154",
+                "Самолёт Ту-154 вылетел",
+                false,
+                "154",
+            ),
+            row(
+                "the same number is found with its hyphen",
+                "-154",
+                "Самолёт Ту-154 вылетел",
+                true,
+                "-154",
+            ),
+            row(
+                "a number directly after a Cyrillic word is a word",
+                "154",
+                "Самолёт Ту154 вылетел",
+                true,
+                "154",
+            ),
+            row(
+                "digits of the word's own script continue the word",
+                "غرفة",
+                "في غرفة\u{661}\u{662}\u{663} الآن",
+                false,
+                "غرفة",
+            ),
+        ];
+
+        const HYPHEN_TEXTS: &[TextTerms] = &[
+            ("Санкт-Петербург", &["петербург", "санкт"]),
+            ("Ту-154", &["-154"]),
+        ];
+
+        /// Case is matched by Unicode's lower-case mapping, which is not its
+        /// case folding and follows no language. A sharp s is not `ss`; the
+        /// capital sharp s (U+1E9E) is the sharp s. A capital sigma that
+        /// ends a word is the final sigma (U+03C2), which is not the sigma
+        /// written inside a word (U+03C3). A capital I with a dot above
+        /// (U+0130) is `i` and a combining dot (U+0307), which is not the
+        /// plain `i`; a capital I is the plain `i`, not the dotless one
+        /// (U+0131).
+        const CASE_ROWS: &[Row] = &[
+            row(
+                "sharp s in the text, ss in the query",
+                "strasse",
+                "Die Straße ist gesperrt",
+                false,
+                "strasse",
+            ),
+            row(
+                "ss in the text, sharp s in the query",
+                "straße",
+                "DIE STRASSE IST GESPERRT",
+                false,
+                "straße",
+            ),
+            row(
+                "a capital sharp s in the query",
+                "STRA\u{1e9e}E",
+                "Die Straße ist gesperrt",
+                true,
+                "straße",
+            ),
+            row(
+                "a capital sigma that ends a word",
+                "ΦΩΣ",
+                "Το φως είναι αναμμένο",
+                true,
+                "φως",
+            ),
+            row(
+                "the sigma written inside a word, at the end of the query",
+                "φωσ",
+                "Το φως είναι αναμμένο",
+                false,
+                "φωσ",
+            ),
+            row(
+                "a capital I with a dot above, in the query and in the text",
+                "\u{130}stanbul",
+                "Tren \u{130}stanbul garına geldi",
+                true,
+                "i\u{307}stanbul",
+            ),
+            row(
+                "a plain i in the query, a capital I with a dot above in the text",
+                "istanbul",
+                "Tren \u{130}stanbul garına geldi",
+                false,
+                "istanbul",
+            ),
+            row(
+                "a capital I with a dot above in the query, a plain i in the text",
+                "\u{130}stanbul",
+                "tren istanbul garına geldi",
+                false,
+                "i\u{307}stanbul",
+            ),
+            row(
+                "a capital I in the query, a dotless i in the text",
+                "ISPARTA",
+                "\u{131}sparta ilinde",
+                false,
+                "isparta",
+            ),
+        ];
+
+        /// A letter with a mark and the bare letter are different letters,
+        /// whether the mark is in the letter (e-acute, a Greek vowel with
+        /// its tonos) or follows it (Hebrew points, Arabic vowel marks, a
+        /// Russian stress mark). The word without its marks does not find
+        /// the word with them, nor the other way.
+        const MARKED_LETTER_ROWS: &[Row] = &[
+            row(
+                "an e in the query, an e-acute in the text",
+                "cafe",
+                "Vi ses på café Opera",
+                false,
+                "cafe",
+            ),
+            row(
+                "an e-acute in the query, an e in the text",
+                "café",
+                "The cafe is open",
+                false,
+                "café",
+            ),
+            row(
+                "a Greek word without its tonos",
+                "οδος",
+                "Η οδός είναι κλειστή",
+                false,
+                "οδος",
+            ),
+            row(
+                "the same word in capitals, which carry no tonos",
+                "ΟΔΟΣ",
+                "Η οδός είναι κλειστή",
+                false,
+                "οδος",
+            ),
+            row(
+                "a Hebrew word without its points",
+                "שלום",
+                "אמרתי ש\u{5b8}\u{5c1}לו\u{5b9}ם לכולם",
+                false,
+                "שלום",
+            ),
+            row(
+                "an Arabic word without its vowel marks",
+                "سلام",
+                "قلت س\u{64e}ل\u{64e}ام للجميع",
+                false,
+                "سلام",
+            ),
+            row(
+                "a Russian word without its stress mark",
+                "замок",
+                "Старый за\u{301}мок на холме",
+                false,
+                "замок",
+            ),
+        ];
+
+        /// The least length of a term that counts inside a longer word is
+        /// five characters, not five bytes: `höst` is four characters in
+        /// five bytes, `färja` five characters in six.
+        const PART_ROWS: &[PartRow] = &[
+            PartRow {
+                label: "four ASCII characters",
+                query: "pass",
+                title: "Passport",
+                body: "The passports",
+                selected: false,
+            },
+            PartRow {
+                label: "five ASCII characters",
+                query: "sport",
+                title: "Sportsman",
+                body: "The passports",
+                selected: true,
+            },
+            PartRow {
+                label: "four characters in five bytes",
+                query: "höst",
+                title: "Höstplan",
+                body: "En höstlig dag",
+                selected: false,
+            },
+            PartRow {
+                label: "five characters in six bytes",
+                query: "färja",
+                title: "Färjans tidtabell",
+                body: "Vi tar färjan",
+                selected: true,
+            },
+        ];
+
+        /// Words of scripts written from right to left.
+        const RIGHT_TO_LEFT_ROWS: &[Row] = &[
+            row("a Hebrew word", "שלום", "אמרתי שלום לכולם", true, "שלום"),
+            row(
+                "the start of a longer Hebrew word",
+                "שלו",
+                "אמרתי שלום לכולם",
+                false,
+                "שלו",
+            ),
+            row("an Arabic word", "سلام", "قلت سلام للجميع", true, "سلام"),
+            row(
+                "the end of a longer Arabic word",
+                "جميع",
+                "قلت سلام للجميع",
+                false,
+                "جميع",
+            ),
+        ];
+
+        /// A combining mark, a variation selector (U+FE0F), a zero width
+        /// joiner (U+200D) or a zero width non-joiner (U+200C) is in the
+        /// word of the letter it directly follows. So the bare word does not
+        /// find a word that one of them follows, and the two sides of a zero
+        /// width non-joiner are one word. After a digit, `_` or `-`, and
+        /// where no letter stands before it, it is in no word.
+        const JOINER_ROWS: &[Row] = &[
+            row(
+                "a word followed by a zero width joiner",
+                "passport",
+                "the passport\u{200d} office",
+                false,
+                "passport",
+            ),
+            row(
+                "a word followed by a variation selector",
+                "passport",
+                "the passport\u{fe0f} office",
+                false,
+                "passport",
+            ),
+            row(
+                "a word followed by a combining mark",
+                "passport",
+                "the passport\u{301} office",
+                false,
+                "passport",
+            ),
+            row(
+                "a word with a zero width non-joiner as a whole",
+                "می\u{200c}خواهم",
+                "من می\u{200c}خواهم بروم",
+                true,
+                "می\u{200c}خواهم",
+            ),
+            row(
+                "the same word typed without the zero width non-joiner",
+                "میخواهم",
+                "من می\u{200c}خواهم بروم",
+                false,
+                "میخواهم",
+            ),
+            row(
+                "the letters after the zero width non-joiner are no word",
+                "خواهم",
+                "من می\u{200c}خواهم بروم",
+                false,
+                "خواهم",
+            ),
+            row(
+                "a mark after a number is not in it",
+                "2024",
+                "Plan 2024\u{301} klar",
+                true,
+                "2024",
+            ),
+            row(
+                "a mark that opens the text is not in the word after it",
+                "passport",
+                "\u{301}passport renewed",
+                true,
+                "passport",
+            ),
+            row(
+                "a mark that opens the query is not in its term",
+                "\u{301}passport",
+                "the passport renewed",
+                true,
+                "passport",
+            ),
+        ];
+
+        const JOINER_TEXTS: &[TextTerms] = &[
+            ("snake_\u{301}case", &["case", "snake_"]),
+            ("follow-\u{301}up", &["follow-"]),
+        ];
+
+        /// Full-width letters and digits are letters and digits: they form
+        /// words. A full-width letter is a Latin letter, so it and ASCII
+        /// letters make one word, and it is not the ASCII letter it stands
+        /// for. A full-width digit belongs to no one script (its `Script`
+        /// value is Common), so it continues neither a word of full-width
+        /// letters nor an ASCII number.
+        const FULL_WIDTH_ROWS: &[Row] = &[
+            row(
+                "a word of full-width letters",
+                "ｐａｓｓｐｏｒｔ",
+                "新しいｐａｓｓｐｏｒｔを申請する",
+                true,
+                "ｐａｓｓｐｏｒｔ",
+            ),
+            row(
+                "upper-case full-width query",
+                "ＰＡＳＳＰＯＲＴ",
+                "新しいｐａｓｓｐｏｒｔを申請する",
+                true,
+                "ｐａｓｓｐｏｒｔ",
+            ),
+            row(
+                "the ASCII word does not find the full-width word",
+                "passport",
+                "新しいｐａｓｓｐｏｒｔを申請する",
+                false,
+                "passport",
+            ),
+            row(
+                "full-width and ASCII letters make one word",
+                "port",
+                "ｐａｓｓport",
+                false,
+                "port",
+            ),
+            row(
+                "a number of full-width digits",
+                "２０２４",
+                "計画２０２４年",
+                true,
+                "２０２４",
+            ),
+            row(
+                "the ASCII number does not find the full-width number",
+                "2024",
+                "計画２０２４年",
+                false,
+                "2024",
+            ),
+        ];
+
+        const FULL_WIDTH_TEXTS: &[TextTerms] = &[
+            ("ＲＯＯＭ１０１", &["ｒｏｏｍ", "１０１"]),
+            ("2024２０２４", &["2024", "２０２４"]),
+        ];
+
         fn recall_request(query: &str) -> Result<AgentMemoryRecallRequest, Box<dyn Error>> {
             Ok(AgentMemoryRecallRequest {
                 identity: identity()?,
@@ -5081,6 +5466,35 @@ mod tests {
             Ok(differing)
         }
 
+        /// Run `rows` against a title and a body that hold the query only
+        /// inside longer words, and answer the ones that differ.
+        fn differing_parts(table: &str, rows: &[PartRow]) -> Result<Vec<String>, Box<dyn Error>> {
+            let mut differing = Vec::new();
+            for row in rows {
+                let (selected, score) =
+                    selection_of(row.query, one_record(row.title, row.body, &[]))?;
+                let line = format!(
+                    "{table} | {} | query {:?} of {} characters in {} bytes | title {:?} | body \
+                     {:?} | expected {} | {} with score {score}",
+                    row.label,
+                    row.query,
+                    row.query.chars().count(),
+                    row.query.len(),
+                    row.title,
+                    row.body,
+                    observation(row.selected),
+                    observation(selected),
+                );
+                let wrong: &[&str] = if selected == row.selected {
+                    &[]
+                } else {
+                    &["the selection"]
+                };
+                report(&mut differing, line, wrong);
+            }
+            Ok(differing)
+        }
+
         /// Read the terms of each text, and answer the texts whose terms
         /// differ.
         fn differing_texts(table: &str, texts: &[TextTerms]) -> Vec<String> {
@@ -5175,6 +5589,90 @@ mod tests {
             let mut differing = differing_rows("marks", MARK_ROWS)?;
             differing.extend(differing_texts("marks", MARK_TEXTS));
             assert_none_differ(MARK_ROWS.len() + MARK_TEXTS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn only_the_ascii_hyphen_joins_and_only_latin_words() -> Result<(), Box<dyn Error>> {
+            // The digits of the last row (U+0661 to U+0663) are Arabic-Indic
+            // digits: digits of the Arabic script, which the word before
+            // them is written in.
+            let mut differing = differing_rows("hyphen", HYPHEN_ROWS)?;
+            differing.extend(differing_texts("hyphen", HYPHEN_TEXTS));
+            assert_none_differ(HYPHEN_ROWS.len() + HYPHEN_TEXTS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn case_is_matched_by_the_lower_case_mapping_not_by_folding() -> Result<(), Box<dyn Error>>
+        {
+            // The rows are written with the letters they name.
+            assert!("straße".contains('\u{df}'));
+            assert!("φως".ends_with('\u{3c2}'));
+            assert!("φωσ".ends_with('\u{3c3}'));
+            assert!("ΦΩΣ".ends_with('\u{3a3}'));
+            let differing = differing_rows("case", CASE_ROWS)?;
+            assert_none_differ(CASE_ROWS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn a_letter_with_a_mark_is_not_the_bare_letter() -> Result<(), Box<dyn Error>> {
+            // The e-acute and the Greek vowel with its tonos are written as
+            // one character each; the points, the vowel marks and the stress
+            // mark follow their letters.
+            assert!("café".ends_with('\u{e9}'));
+            assert!("οδός".contains('\u{3cc}'));
+            assert_eq!("ש\u{5b8}\u{5c1}לו\u{5b9}ם".chars().count(), 7);
+            assert_eq!("س\u{64e}ل\u{64e}ام".chars().count(), 6);
+            let differing = differing_rows("marked letters", MARKED_LETTER_ROWS)?;
+            assert_none_differ(MARKED_LETTER_ROWS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn a_part_of_a_longer_word_counts_from_five_characters_not_five_bytes()
+        -> Result<(), Box<dyn Error>> {
+            assert_eq!(("höst".chars().count(), "höst".len()), (4, 5));
+            assert_eq!(("färja".chars().count(), "färja".len()), (5, 6));
+            let differing = differing_parts("parts", PART_ROWS)?;
+            assert_none_differ(PART_ROWS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn words_written_from_right_to_left_match_as_whole_words() -> Result<(), Box<dyn Error>> {
+            let differing = differing_rows("right to left", RIGHT_TO_LEFT_ROWS)?;
+            assert_none_differ(RIGHT_TO_LEFT_ROWS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn a_mark_or_a_joiner_is_in_the_word_of_the_letter_before_it() -> Result<(), Box<dyn Error>>
+        {
+            // The word with the zero width non-joiner is eight characters:
+            // two letters, the non-joiner, five letters.
+            assert_eq!("می\u{200c}خواهم".chars().count(), 8);
+            assert_eq!("میخواهم".chars().count(), 7);
+            let mut differing = differing_rows("joiners", JOINER_ROWS)?;
+            differing.extend(differing_texts("joiners", JOINER_TEXTS));
+            assert_none_differ(JOINER_ROWS.len() + JOINER_TEXTS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn full_width_letters_and_digits_form_words() -> Result<(), Box<dyn Error>> {
+            // The rows are written with full-width letters (U+FF21 to
+            // U+FF3A, U+FF41 to U+FF5A) and full-width digits (U+FF10 to
+            // U+FF19).
+            assert!("ｐａｓｓｐｏｒｔ".starts_with('\u{ff50}'));
+            assert!("ＰＡＳＳＰＯＲＴ".starts_with('\u{ff30}'));
+            assert_eq!("ｐａｓｓport".chars().count(), 8);
+            assert!("２０２４".starts_with('\u{ff12}'));
+            assert!("ＲＯＯＭ１０１".ends_with('\u{ff11}'));
+            let mut differing = differing_rows("full width", FULL_WIDTH_ROWS)?;
+            differing.extend(differing_texts("full width", FULL_WIDTH_TEXTS));
+            assert_none_differ(FULL_WIDTH_ROWS.len() + FULL_WIDTH_TEXTS.len(), &differing);
             Ok(())
         }
     }

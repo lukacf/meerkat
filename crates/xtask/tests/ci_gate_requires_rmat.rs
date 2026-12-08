@@ -1234,7 +1234,7 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
         ("mob", 50, 1, 19.25 + 100.0 + 100.0),
         ("workgraph", 100, 1, 889.06 + 300.0),
         ("session_document", 80, 1, 709.41 + 145.0),
-        ("remaining", 135, 25, 2012.59 + 10.0),
+        ("remaining", 135, 25, 2012.59 + 10.0 + 15.0),
     ];
     assert_eq!(groups.len(), expected.len());
     for (row, (name, minutes, machines, local_seconds)) in groups.iter().zip(expected) {
@@ -1417,6 +1417,7 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
     let mut removal_calls = 0;
     let mut rotation_calls = 0;
     let mut recovery_calls = 0;
+    let mut declared_calls = 0;
     for group in groups {
         let name = group["group"].as_str().expect("group name");
         let calls = run(name, "", false);
@@ -1468,6 +1469,11 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
             .count();
         assert_eq!(recoveries, usize::from(name == "meerkat"));
         recovery_calls += recoveries;
+        let declared = calls
+            .matches("--lib work_declared_release_tlc_controls")
+            .count();
+        assert_eq!(declared, usize::from(name == "remaining"));
+        declared_calls += declared;
         semantic_calls += semantic;
         oom_calls += oom;
         for line in calls.lines().filter(|line| line.contains("nextest run")) {
@@ -1482,13 +1488,14 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
             kickoff_calls,
             removal_calls,
             rotation_calls,
-            recovery_calls
+            recovery_calls,
+            declared_calls
         ),
-        (1, 1, 1, 1, 1, 1, 1)
+        (1, 1, 1, 1, 1, 1, 1, 1)
     );
     let all = run("", "", false);
     assert!(all.contains("--all"));
-    assert_eq!(all.matches("nextest run").count(), 7);
+    assert_eq!(all.matches("nextest run").count(), 8);
     run("meerkat", "meerkat_rotation_witness_tlc_controls", false);
     run("meerkat", "recovery_cancellation_tlc_controls", false);
     assert!(!run("meerkat", "", true).contains("nextest run"));
@@ -1505,6 +1512,8 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
         false,
     );
     assert!(!run("session_document", "", true).contains("nextest run"));
+    run("remaining", "work_declared_release_tlc_controls", false);
+    assert!(!run("remaining", "", true).contains("nextest run"));
 }
 
 #[test]

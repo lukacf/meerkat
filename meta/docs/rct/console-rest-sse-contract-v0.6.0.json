@@ -3532,7 +3532,7 @@
               "supersedes",
               "protocol"
             ],
-            "note": "Offer work as the bound caller. The panel names the acceptor as {kind: member, member}; this door accepts local designations only. subject names proposed work or a specific held item and revision. An authority_not_live refusal gives no reason about the intended acceptor. The operation key identifies this request; retrying the same act uses the same key. The server binds the caller, not a field in the request."
+            "note": "Offer work as the bound caller. The bundled Work orders panel sends no offer; a client of this door names a member as {kind: member, member}, and this door accepts local designations only. subject names proposed work or a specific held item and revision. An authority_not_live refusal gives no reason about the intended acceptor. The operation key identifies this request; retrying the same act uses the same key. The server binds the caller, not a field in the request."
           },
           "success": {
             "required_fields": [

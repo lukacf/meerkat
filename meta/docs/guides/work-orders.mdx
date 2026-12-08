@@ -41,8 +41,12 @@ An order is about one of two things:
 
 The Console entries above are its RPC (`POST /console/rpc`). The bundled
 Console also has a Work orders panel, beside WorkGraph: it is shown where
-the gateway serves work orders to you, lists what waits for you and what you
-offered, and offers the writes you may make. The Work orders panel shows and
+the gateway serves work orders to you, lists what waits for you and your own
+orders, and offers what you may do to each of them: accept or decline an
+offer made to you, take back an offer you made, close what you accepted, end
+an order whose holder is gone. The panel has no form to offer work: a member
+offers with its own tool, and a client of the gateway offers with
+`meta/workgraph/orders/offer`. The Work orders panel shows and
 acts on the orders of the team that is chosen in it: the gateway's own team,
 or a hosted team. It is not offered on a Console shared over
 several team runtimes, whose aggregator does not serve work orders. In Work

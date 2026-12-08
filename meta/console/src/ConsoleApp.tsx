@@ -277,9 +277,7 @@ import {
   consoleWorkOrderDoor,
   consoleWorkOrdersApi,
   consoleWorkOrdersOffer,
-  workOrderHeldItems,
   workOrderItemTitles,
-  workOrderMembers,
   workOrderOwnerTitle,
   workOrderTeamItems,
   workOrderTeamOption,
@@ -8118,10 +8116,6 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
                 run: waking ? workOrderRunTelling(executeWorkOrderCommand, (answered) => workOrderWakeAnswered(waking, answered)) : executeWorkOrderCommand,
                 team,
               })}
-              // The members a team's order door can name are the agents
-              // behind that team's door, each as that door knows it.
-              members={workOrderMembers(agents, agentDisplayTitle, memberDoorForRequest, team.mobId)}
-              heldItems={workOrderHeldItems(teamItems, workGraphClaimant)}
               // An owner's key names its mob: the roster reads it as the
               // member of that mob, whichever team is shown.
               memberTitle={(ownerId) => workOrderOwnerTitle(ownerId, agentDirectory)}

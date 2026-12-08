@@ -1,5 +1,5 @@
-/* The Work orders panel: the offers that wait for the caller, the caller's
-   own orders, and the form to offer work. */
+/* The Work orders panel: the offers that wait for the caller and the
+   caller's own orders. */
 .work-orders {
   display: flex;
   flex-direction: column;

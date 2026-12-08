@@ -48,6 +48,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     [Token usage on completion events](docs/sdks/python.mdx#token-usage-on-completion-events)
     and [Token usage payload](docs/concepts/events.mdx#token-usage-payload).
 
+### Changed
+
+- Console: the Work orders panel no longer has a form to offer work. Agents
+  make work orders, with their own tools, and the panel is where a person
+  inspects orders and answers the ones that involve them. What a person
+  does to an order they are a party of stays as it was: accept or decline
+  an offer, take back an offer, close what was accepted, end an order whose
+  holder is gone. Nothing changes in the gateway or in the SDKs:
+  `meta/workgraph/orders/offer` is served as before on the stdio gateway
+  and on `POST /console/rpc`, under the same grant (`workgraph.manage`), so
+  a client that offers work keeps working, and an offer a person made
+  before the upgrade is still listed and can still be taken back. A
+  deployment whose people offered work to an agent in the panel now asks
+  an agent to offer it, or calls the method.
+
 ### Fixed
 
 - Console: `meta/capabilities` on `/console/rpc` now lists a method that

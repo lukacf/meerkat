@@ -25,9 +25,10 @@
 // click, and carries the key of its act: the same act with the same content
 // sent again (after an answer that was lost) carries the same key, so it
 // changes nothing twice. A changed draft is another act, with a key of its
-// own. The keys live with the page: a reload of the page drops them, and an
-// offer sent again after a reload is a new offer (the lists, read first,
-// show whether the earlier one was taken).
+// own. The keys live with the page: a reload of the page drops them.
+//
+// The console offers no work. Agents make work orders, with their own
+// tools; a person answers an offer made to them and ends what they hold.
 //
 // What the console says of an answer is what the answer says. "Nothing was
 // changed" is said only where the door's answer says so; where the console
@@ -557,12 +558,13 @@ export function workOrderSubjectTitle(subject: WorkOrderSubject, titleOf: (itemI
  * accepted order whose holder is gone or holds the item no longer. */
 export type WorkOrderAction = "accept" | "decline" | "withdraw" | "close" | "sever";
 
-/** Everything the console can send: an offer, and the actions. */
-export type WorkOrderWrite = "offer" | WorkOrderAction;
+/** Everything the console can send: the actions on an order that exists.
+ * It sends no offer: agents make work orders. */
+export type WorkOrderWrite = WorkOrderAction;
 
-/** What this console's order door takes. The gateway's doors serve an
- * offer and the five actions to a console that may write; a console that
- * is read-only (a candidate launch is one) offers none of them. */
+/** What this console's order door takes. The gateway's doors serve the
+ * five actions to a console that may write; a console that is read-only (a
+ * candidate launch is one) offers none of them. */
 export interface WorkOrderDoor {
   readOnly: boolean;
   /** Whether the methods the gateway lists for this caller hold the order
@@ -864,110 +866,6 @@ export function workOrderIdOf(typed: string): string | null {
 }
 
 // ---------------------------------------------------------------------------
-// The offer form
-// ---------------------------------------------------------------------------
-
-/** What an offer form holds. */
-export interface OfferDraft {
-  /** `assign`: ask a member to take on new work. `transfer`: hand an item
-   * the caller holds over, whole. */
-  kind: "assign" | "transfer";
-  /** The member the work is offered to, by its name in the team. */
-  acceptor: string;
-  /** Assign: the proposed item. */
-  title: string;
-  description: string;
-  /** Transfer: the item, and its revision as the form showed it. */
-  itemId: string;
-  itemRevision: number | null;
-  /** When the offer runs out, as an instant in milliseconds; null for an
-   * offer that states no time. */
-  offerExpiresAtMs: number | null;
-  /** The lease the acceptor's claim gets, in whole seconds, as typed;
-   * empty for none. */
-  holderLeaseSeconds: string;
-  note: string;
-}
-
-export function emptyOfferDraft(): OfferDraft {
-  return { kind: "assign", acceptor: "", title: "", description: "", itemId: "", itemRevision: null, offerExpiresAtMs: null, holderLeaseSeconds: "", note: "" };
-}
-
-/** The fields of an offer form that can be at fault. */
-export type OfferField = "acceptor" | "title" | "item" | "offer_expires_at" | "holder_lease_seconds";
-
-/** The longest lease the host takes for a holder's claim: 365 days. */
-export const MAX_HOLDER_LEASE_SECONDS = 365 * 24 * 60 * 60;
-
-const LEASE_OUT_OF_BOUNDS = `The lease is a whole number of seconds, from 1 to ${MAX_HOLDER_LEASE_SECONDS} (365 days).`;
-
-/** An offer the console may send, or what is at fault in the form. */
-export type OfferRequest = { ok: true; params: Raw } | { ok: false; errors: Partial<Record<OfferField, string>>; why?: string };
-
-/** What the offer form says where this console cannot offer work: it is
- * read-only, or the caller may not change work orders. Null where it can. */
-export function offerClosedWords(door: WorkOrderDoor | null | undefined): string | null {
-  return doorClosedWords(door);
-}
-
-/**
- * The request of an offer: the kind, the acceptor as a member of this team
- * by name, the subject, and the terms the form states (none where it
- * states none). `nowMs` is the moment of sending: an offer whose stated
- * time has already passed is not sent. The item of a transfer is named
- * with the revision the form SHOWED.
- */
-export function offerRequest(draft: OfferDraft, door: WorkOrderDoor | null | undefined, key: WorkOrderKey, nowMs: number): OfferRequest {
-  const closed = offerClosedWords(door);
-  if (closed) return { ok: false, errors: {}, why: closed };
-  const errors: Partial<Record<OfferField, string>> = {};
-  const acceptor = draft.acceptor.trim();
-  if (!acceptor) errors.acceptor = "Choose who the work is offered to.";
-  let subject: Raw | null = null;
-  if (draft.kind === "assign") {
-    const title = draft.title.trim();
-    const description = draft.description.trim();
-    if (!title) errors.title = "Say what the work is, in a title.";
-    else subject = { proposed: { title, ...(description ? { description } : {}) } };
-  } else {
-    const itemId = draft.itemId.trim();
-    if (!itemId) errors.item = "Choose the item to hand over.";
-    else if (draft.itemRevision === null) errors.item = "The console did not show this item's version, so it cannot be offered. Read the item again.";
-    else subject = { item: { item_id: itemId, item_revision: draft.itemRevision } };
-  }
-  const terms: Raw = {};
-  if (draft.offerExpiresAtMs !== null) {
-    if (!Number.isFinite(draft.offerExpiresAtMs) || draft.offerExpiresAtMs <= nowMs) errors.offer_expires_at = "The time the offer stands until must be later than now.";
-    else terms.offer_expires_at = new Date(draft.offerExpiresAtMs).toISOString();
-  }
-  const lease = draft.holderLeaseSeconds.trim();
-  if (lease) {
-    if (!/^[1-9][0-9]*$/.test(lease) || !(Number(lease) <= MAX_HOLDER_LEASE_SECONDS)) errors.holder_lease_seconds = LEASE_OUT_OF_BOUNDS;
-    else terms.holder_lease_seconds = Number(lease);
-  }
-  const note = draft.note.trim();
-  if (note) terms.note = note;
-  if (Object.keys(errors).length > 0 || !subject) return { ok: false, errors };
-  const content: Raw = {
-    kind: draft.kind,
-    acceptor: { kind: "member", member: acceptor },
-    subject,
-    ...(Object.keys(terms).length ? { terms } : {}),
-  };
-  const operationKey = keyOf(key, content);
-  if (!operationKey) return { ok: false, errors: {}, why: NO_KEY };
-  return { ok: true, params: { operation_key: operationKey, ...content } };
-}
-
-/** What the offer form says of the time it states, before the offer is
- * sent: the instant itself. Null where the form states none. */
-export function offerStatedTimeWords(draft: Pick<OfferDraft, "offerExpiresAtMs">, formatTime: (ms: number) => string): string | null {
-  return draft.offerExpiresAtMs === null || !Number.isFinite(draft.offerExpiresAtMs)
-    ? null
-    : `The offer stands until ${formatTime(draft.offerExpiresAtMs)}. After that it can no longer be accepted.`;
-}
-
-// ---------------------------------------------------------------------------
 // Answers
 // ---------------------------------------------------------------------------
 
@@ -997,7 +895,6 @@ export function parseWorkOrderOutcome(value: unknown): WorkOrderOutcome | null {
  * receipt gives the order. A write has the one state it leads to; the end
  * of an accepted order has two, and the receipt says which. */
 const DONE_WORDS: Readonly<Record<WorkOrderWrite, Readonly<Record<string, string>>>> = {
-  offer: { offered: "The work was offered. It waits for the acceptor's answer." },
   accept: { accepted: "Accepted. You hold the item under this work order." },
   decline: { declined: "Declined." },
   withdraw: { withdrawn: "Withdrawn. The offer no longer stands." },
@@ -1028,7 +925,7 @@ export const WORK_ORDER_KEY_CONFLICT = "The host already took another request un
 
 /**
  * What the console says of an outcome. `orderId` is the order the write
- * named (none for an offer, which names no order). A committed or replayed
+ * named. A committed or replayed
  * answer is said as done only where its receipt is of that order and gives
  * a state the write leads to; `settled` says whether the console knows what
  * came of the act (it does not for a receipt that does not match).
@@ -1142,7 +1039,7 @@ export const FORM_VALUE_NOT_TAKEN_WORDS = "The host did not take a value of the 
 export const FORM_VALUE_NOT_TAKEN_NO_DETAIL_WORDS = "The host did not take a value of the form. Nothing was changed: check the values, then send it again.";
 
 /** The writes that carry what a person typed. */
-const WRITES_WITH_TYPED_VALUES: readonly WorkOrderWrite[] = ["offer", "decline", "close"];
+const WRITES_WITH_TYPED_VALUES: readonly WorkOrderWrite[] = ["decline", "close"];
 
 function gatewayKindOf(refusal: WorkOrderRefusal): string {
   if (wordsOf(GATEWAY_WORDS, refusal.kind)) return refusal.kind;
@@ -1198,11 +1095,6 @@ export const REFUSALS_WITH_A_SENTENCE: readonly string[] = [...Object.keys(REFUS
 /** Where the same code says another thing of one write: the caller is the
  * party the plain sentence names, or the write stands on another fact. */
 const REFUSAL_WORDS_OF_A_WRITE: Readonly<Partial<Record<WorkOrderWrite, Readonly<Record<string, string>>>>> = {
-  offer: {
-    item_revision_moved: "The item changed since this form showed it. Nothing was changed: read the item again, then offer it as it is now.",
-    old_owner_mismatch: "You do not hold this item, so you cannot hand it over. Nothing was changed.",
-    old_owner_lease_expired: "Your hold on this item has run out, so you cannot hand it over. Nothing was changed.",
-  },
   accept: {
     attention_target_occupied: "You are attending to other work now. Nothing was changed: try again later.",
   },

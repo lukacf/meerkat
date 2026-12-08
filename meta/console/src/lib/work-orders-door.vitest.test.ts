@@ -15,9 +15,7 @@ import {
   consoleWorkOrdersApi,
   consoleWorkOrdersOffer,
   workOrderCommandError,
-  workOrderHeldItems,
   workOrderItemTitles,
-  workOrderMembers,
   workOrderOwnerTitle,
   workOrderTeamItems,
   workOrderTeamOption,
@@ -39,7 +37,6 @@ import { mobDoorTable } from "../../../packages/console-core/src/mob-door";
 const READS = [CONSOLE_RPC_METHODS.workOrderList, CONSOLE_RPC_METHODS.workOrderPending];
 const GET = CONSOLE_RPC_METHODS.workOrderGet;
 const WRITES = [
-  CONSOLE_RPC_METHODS.workOrderOffer,
   CONSOLE_RPC_METHODS.workOrderWithdraw,
   CONSOLE_RPC_METHODS.workOrderAccept,
   CONSOLE_RPC_METHODS.workOrderDecline,
@@ -53,7 +50,7 @@ describe("what the gateway's capabilities offer of work orders", () => {
     expect(WORK_ORDERS_FEATURE).toBe("work_orders.v1");
     expect([GET, ...READS, ...WRITES]).toEqual([
       "meta/workgraph/orders/get", "meta/workgraph/orders/list", "meta/workgraph/orders/pending",
-      "meta/workgraph/orders/offer", "meta/workgraph/orders/withdraw", "meta/workgraph/orders/accept",
+      "meta/workgraph/orders/withdraw", "meta/workgraph/orders/accept",
       "meta/workgraph/orders/decline", "meta/workgraph/orders/close", "meta/workgraph/orders/sever",
     ]);
   });
@@ -79,6 +76,10 @@ describe("what the gateway's capabilities offer of work orders", () => {
 
   it("offers the writes only where every write is listed, and the read by id only where it is listed", () => {
     const featureCapabilities = [WORK_ORDERS_FEATURE];
+    // The console sends no offer, so whether the gateway lists that method says nothing of its writes.
+    expect(WRITES).not.toContain(CONSOLE_RPC_METHODS.workOrderOffer);
+    expect(consoleWorkOrdersOffer({ methods: [...READS, ...WRITES, CONSOLE_RPC_METHODS.workOrderOffer], featureCapabilities }).writes).toBe(true);
+    expect(consoleWorkOrdersOffer({ methods: [...READS, CONSOLE_RPC_METHODS.workOrderOffer], featureCapabilities }).writes).toBe(false);
     expect(consoleWorkOrdersOffer({ methods: READS, featureCapabilities })).toEqual({ panel: true, writes: false, readOne: false });
     expect(consoleWorkOrdersOffer({ methods: [...READS, GET], featureCapabilities })).toEqual({ panel: true, writes: false, readOne: true });
     expect(consoleWorkOrdersOffer({ methods: [...READS, ...WRITES], featureCapabilities })).toEqual({ panel: true, writes: true, readOne: false });
@@ -148,9 +149,9 @@ describe("the panel's api over the console's commands", () => {
     const { calls, run } = recorded();
     const api = consoleWorkOrdersApi({ door: DOOR, offer: EVERYTHING, run });
     const params = { order_id: "order-1", expected_version: 3, operation_key: "key-1" };
-    for (const write of ["offer", "withdraw", "accept", "decline", "close", "sever"] as const) await api.send(write, params);
+    for (const write of ["withdraw", "accept", "decline", "close", "sever"] as const) await api.send(write, params);
     expect(calls.map((call) => call.command)).toEqual([
-      CONSOLE_COMMAND_NAMES.workOrderOffer, CONSOLE_COMMAND_NAMES.workOrderWithdraw, CONSOLE_COMMAND_NAMES.workOrderAccept,
+      CONSOLE_COMMAND_NAMES.workOrderWithdraw, CONSOLE_COMMAND_NAMES.workOrderAccept,
       CONSOLE_COMMAND_NAMES.workOrderDecline, CONSOLE_COMMAND_NAMES.workOrderClose, CONSOLE_COMMAND_NAMES.workOrderSever,
     ]);
     for (const call of calls) expect(call.params).toBe(params);
@@ -559,43 +560,6 @@ describe("the teams whose work orders can be asked for", () => {
 });
 
 describe("the values the panel is handed", () => {
-  it("lists as members the agents behind the team's own door, each by the name that door knows, the title first", () => {
-    const agents = [
-      { identity: "scout", member_id: "member-1", label: "Scout" },
-      { identity: "", member_id: "ranger", label: "Ranger" },
-      { identity: "support/reviewer", member_id: "support/reviewer", label: "Reviewer" },
-      { identity: "support/clerk", label: "Clerk" },
-      { identity: "scout", member_id: "member-9", label: "Scout again" },
-      { identity: " ", member_id: null, label: "Nobody" },
-      { identity: "quiet", label: "  " },
-    ];
-    // The console's table of doors: a key under "support/" is the hosted team's member, by its name there.
-    const asked: string[] = [];
-    const doorOf = (rowKey: string) => {
-      asked.push(rowKey);
-      return rowKey.startsWith("support/") ? { mobId: "support", identity: rowKey.slice("support/".length) } : { mobId: null, identity: rowKey };
-    };
-    const title = (agent: (typeof agents)[number]) => `${agent.label}, the title`;
-    // The launch team: the agents behind the launch door; a name once; no name, no member.
-    expect(workOrderMembers(agents, title, doorOf, null)).toEqual([
-      { name: "scout", title: "Scout, the title" },
-      { name: "ranger", title: "Ranger, the title" },
-      { name: "quiet", title: ", the title" },
-    ]);
-    // The hosted team: its own agents only, each by the name its door lowers, never by the console's key.
-    expect(workOrderMembers(agents, title, doorOf, "support")).toEqual([
-      { name: "reviewer", title: "Reviewer, the title" },
-      { name: "clerk", title: "Clerk, the title" },
-    ]);
-    // An agent without a key is not looked up in the table.
-    expect(asked.includes("")).toBe(false);
-    // A team none of the agents is behind has no member.
-    expect(workOrderMembers(agents, title, doorOf, "billing")).toEqual([]);
-    // An agent without a title is listed by its name; a door that knows no name for it lists nothing.
-    expect(workOrderMembers([{ identity: "quiet" }], () => "  ", doorOf, null)).toEqual([{ name: "quiet", title: "quiet" }]);
-    expect(workOrderMembers([{ identity: "quiet" }], () => "T", () => ({ mobId: null, identity: "  " }), null)).toEqual([]);
-  });
-
   it("finds a title for an owner's id where the roster has one, and none otherwise", () => {
     const directory = createAgentDirectory([{ id: "scout", label: "Scout, the reviewer", aliases: ["member-1"] }, { id: "blank", label: "  " }]);
     expect(workOrderOwnerTitle("scout", directory)).toBe("Scout, the reviewer");
@@ -610,7 +574,7 @@ describe("the values the panel is handed", () => {
     expect(workOrderOwnerTitle("blank", blank)).toBeUndefined();
   });
 
-  it("reads item titles and the caller's held items from the work items the app holds", () => {
+  it("reads item titles from the work items the app holds", () => {
     const mine = { owner: { key: { kind: "principal", id: "ana@example.com" } } };
     const items = [
       { id: "item-1", title: "Ship the fix", revision: 4, claim: mine },
@@ -627,12 +591,5 @@ describe("the values the panel is handed", () => {
     expect(titleOf("item-2")).toBeUndefined();
     expect(titleOf("item-0")).toBeUndefined();
     expect(workOrderItemTitles(undefined)("item-1")).toBeUndefined();
-    // Held: the caller's own claim, with the revision that was read. No principal holds nothing.
-    expect(workOrderHeldItems(items, "ana@example.com")).toEqual([
-      { id: "item-1", title: "Ship the fix", revision: 4 },
-      { id: "item-2", title: "A work item", revision: 2 },
-    ]);
-    expect(workOrderHeldItems(items, undefined)).toEqual([]);
-    expect(workOrderHeldItems(undefined, "ana@example.com")).toEqual([]);
   });
 });

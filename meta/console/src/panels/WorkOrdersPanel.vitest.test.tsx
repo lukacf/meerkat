@@ -1,6 +1,6 @@
 /**
- * The Work orders panel: the offers that wait for the caller, the caller's
- * own orders, and the form to offer work.
+ * The Work orders panel: the offers that wait for the caller, and the
+ * caller's own orders. It offers no work: agents make work orders.
  *
  * EVERY ROW HERE IS A MOCK ROW. The panel runs over a scripted order door
  * written in this file, which answers in the shapes of the gateway's order
@@ -91,7 +91,6 @@ function apiOf(of: Script): WorkOrdersApi {
   };
 }
 
-const MEMBERS = [{ name: "scout", title: "Scout, the reviewer" }, { name: "ranger", title: "Ranger" }];
 let keys = 0;
 
 async function shown(of: Script, props: Partial<React.ComponentProps<typeof WorkOrdersPanel>> = {}) {
@@ -99,10 +98,8 @@ async function shown(of: Script, props: Partial<React.ComponentProps<typeof Work
   const view = render(
     <WorkOrdersPanel
       api={apiOf(of)}
-      members={MEMBERS}
       memberTitle={(id) => ({ "mob/team/agent/scout": "Scout, the reviewer", "ana@example.com": "Ana Lima" } as Record<string, string>)[id]}
       itemTitle={(id) => (id === "item-7" ? "Ship the fix" : undefined)}
-      now={() => Date.parse("2030-12-31T12:00:00Z")}
       newKey={() => `key-${(keys += 1)}`}
       actKeys={new Map()}
       {...props}
@@ -640,8 +637,10 @@ describe("mock: the actions of a row", () => {
     expect(actionsOf(rowOf(view, "acceptor:order-3"))).toEqual(["Close with evidence"]);
     expect(view.container.querySelectorAll("[data-testid^='work-order-no-action:']")).toHaveLength(0);
     expect(view.container.querySelectorAll("[data-testid^='work-order-withheld:']")).toHaveLength(0);
-    expect(view.queryByTestId("work-order-offer-closed")).toBeNull();
-    expect(view.getByTestId("work-order-offer")).toBeTruthy();
+    // The panel offers no work: agents make work orders.
+    expect(view.container.querySelector("form")).toBeNull();
+    expect(view.queryByTestId("work-order-offer")).toBeNull();
+    expect(view.queryByTestId("work-orders:offer")).toBeNull();
   });
 
   it("mock: offers no write where the caller may see work orders and not change them, and says that, not read-only", async () => {
@@ -650,45 +649,31 @@ describe("mock: the actions of a row", () => {
     expect(view.container.querySelectorAll("[data-testid^='work-order-action:']")).toHaveLength(0);
     const SAYS = "You can see work orders here, but the host's access settings do not let you change them.";
     for (const at of ["acceptor:order-1", "offerer:order-2", "acceptor:order-3"]) expect(view.getByTestId(`work-order-no-action:${at}`).textContent).toBe(SAYS);
-    expect(view.queryByTestId("work-order-offer")).toBeNull();
-    expect(view.getByTestId("work-order-offer-closed").textContent).toBe(SAYS);
     // No operator's form either: it ends orders, and this caller changes none.
     expect(view.queryByTestId("work-orders:operator")).toBeNull();
     expect(of.writes).toEqual([]);
   });
 
-  it("mock: offers no write where the lists say there is no work ledger: the read's own sentence stands where the offer form would", async () => {
+  it("mock: says the read's own sentence where the lists say there is no work ledger, and shows no operator's form", async () => {
     const noLedger = { reject: gatewayError(-32041, "workgraph_unavailable", "workgraph is not configured on this runtime") };
     const SAYS = "This host has no shared work ledger set up, so it keeps no work orders.";
     const asked: string[] = [];
     const of = script({ door: { readOnly: false, operator: true }, pending: noLedger, offered: noLedger, taken: noLedger });
     const view = await shown(of, { api: { ...apiOf(of), readOne: async (orderId: string) => { asked.push(orderId); return wireOrder(); } } });
     for (const key of ["pending", "offered", "taken"]) expect(view.getByTestId(`work-orders-refused-text:${key}`).textContent).toBe(SAYS);
-    expect(view.queryByTestId("work-order-offer")).toBeNull();
-    expect(view.getByTestId("work-order-offer-closed").textContent).toBe(SAYS);
     // Nothing to end by an id either, though the door says the caller is an operator and the read by id is served.
     expect(view.queryByTestId("work-orders:operator")).toBeNull();
     expect(of.writes).toEqual([]);
     expect(asked).toEqual([]);
-    view.unmount();
-    // One list refused so is enough; any other refusal of a list leaves the form.
-    const one = await shown(script({ pending: noLedger }));
-    expect(one.queryByTestId("work-order-offer")).toBeNull();
-    one.unmount();
-    const denied = await shown(script({ pending: { reject: gatewayError(-32030, "access_denied") } }));
-    expect(denied.getByTestId("work-order-offer")).toBeTruthy();
-    expect(denied.queryByTestId("work-order-offer-closed")).toBeNull();
   });
 
-  it("mock: offers no write on a read-only console: no action, no offer form", async () => {
+  it("mock: offers no write on a read-only console: no action", async () => {
     const READ_ONLY: WorkOrderDoor = { readOnly: true };
     const of = script({ door: READ_ONLY, pending: [wireOrder()], offered: [wireOrder({ id: "order-2" })], taken: [wireOrder({ id: "order-3", state: "accepted" })] });
     const view = await shown(of);
     expect(view.container.querySelectorAll("[data-testid^='work-order-action:']")).toHaveLength(0);
     const SAYS = "This console is read-only. Work orders are shown as they are, and nothing can be changed here.";
     for (const at of ["acceptor:order-1", "offerer:order-2", "acceptor:order-3"]) expect(view.getByTestId(`work-order-no-action:${at}`).textContent).toBe(SAYS);
-    expect(view.queryByTestId("work-order-offer")).toBeNull();
-    expect(view.getByTestId("work-order-offer-closed").textContent).toBe(SAYS);
     expect(of.writes).toEqual([]);
   });
 
@@ -705,8 +690,6 @@ describe("mock: the actions of a row", () => {
       expect(rowOf(view, "acceptor:order-1").querySelector(".work-orders__title")?.textContent).toBe("Review the release notes");
       expect(view.container.querySelectorAll("[data-testid^='work-order-action:']")).toHaveLength(0);
       for (const at of ["acceptor:order-1", "offerer:order-2", "offerer:order-3"]) expect(view.getByTestId(`work-order-no-action:${at}`).textContent).toBe(SAYS);
-      expect(view.queryByTestId("work-order-offer")).toBeNull();
-      expect(view.getByTestId("work-order-offer-closed").textContent).toBe(SAYS);
       expect(of.writes).toEqual([]);
       cleanup();
     }
@@ -822,105 +805,9 @@ describe("mock: the key of an act", () => {
     await settled(third, other);
   });
 
-  it("mock: gives a changed draft a key of its own: the same control with other content is another request", async () => {
-    const of = script({ pending: [wireOrder()], next: { error: new Error("timed out") } });
-    const view = await shown(of);
-    const fill = (title: string) => {
-      fireEvent.change(view.getByTestId("work-order-offer-title"), { target: { value: title } });
-      fireEvent.change(view.getByTestId("work-order-offer-acceptor"), { target: { value: "scout" } });
-    };
-    const offer = async () => {
-      await settled(view, of);
-      const sent = of.writes.length;
-      fireEvent.submit(view.getByTestId("work-order-offer"));
-      await waitFor(() => expect(of.writes).toHaveLength(sent + 1));
-    };
-    // An offer whose answer was lost, then the SAME offer, then a changed one, then the changed one again.
-    fill("Review the release notes");
-    await offer();
-    of.next = { error: new Error("timed out") };
-    await offer();
-    fill("Review the release notes and the changelog");
-    of.next = { error: new Error("timed out") };
-    await offer();
-    of.next = { error: new Error("timed out") };
-    await offer();
-    expect(keysOf(of)).toEqual(["key-1", "key-1", "key-2", "key-2"]);
-    expect(of.writes[2].params.subject).toEqual({ proposed: { title: "Review the release notes and the changelog" } });
-    // A decline with another note is another request too.
-    const decline = async (note: string) => {
-      await settled(view, of);
-      fireEvent.click(await view.findByTestId("work-order-action:acceptor:order-1:decline"));
-      fireEvent.change(view.getByTestId("work-order-decline-note:acceptor:order-1"), { target: { value: note } });
-      of.next = { error: new Error("timed out") };
-      await press(view, of, "work-order-decline-send:acceptor:order-1");
-    };
-    await decline("Not this week.");
-    await decline("Not this week.");
-    await decline("Not this month.");
-    expect(keysOf(of).slice(4)).toEqual(["key-3", "key-3", "key-4"]);
-    await settled(view, of);
-  });
-
-  it("mock: sends an offer whose answer was lost again under the same key, and a new offer under a new one", async () => {
-    const of = script({ next: { error: new Error("timed out") } });
-    const view = await shown(of);
-    const fill = (title: string) => {
-      fireEvent.change(view.getByTestId("work-order-offer-title"), { target: { value: title } });
-      fireEvent.change(view.getByTestId("work-order-offer-acceptor"), { target: { value: "scout" } });
-    };
-    const offer = async () => {
-      await settled(view, of);
-      const sent = of.writes.length;
-      fireEvent.submit(view.getByTestId("work-order-offer"));
-      await waitFor(() => expect(of.writes).toHaveLength(sent + 1));
-    };
-    fill("Review the release notes");
-    await offer();
-    expect(await saidAt(view, "offer")).toBe(UNREAD);
-    // Nothing is known of the offer: the form keeps what was typed, and the same offer is the same request.
-    expect((view.getByTestId("work-order-offer-title") as HTMLInputElement).value).toBe("Review the release notes");
-    of.next = { answer: receipt("replayed", "offered", "order-9") };
-    await offer();
-    expect(of.writes[1]).toEqual(of.writes[0]);
-    expect(of.writes[1].params.operation_key).toBe("key-1");
-    await waitFor(() => expect((view.getByTestId("work-order-offer-title") as HTMLInputElement).value).toBe(""));
-    // The offer was answered: the next offer is a new act.
-    fill("Tidy the backlog");
-    of.next = { answer: committed("offered", "order-10") };
-    await offer();
-    expect(keysOf(of)).toEqual(["key-1", "key-1", "key-2"]);
-    await settled(view, of);
-  });
 });
 
 describe("mock: what the panel says of an answer", () => {
-  it("mock: says the one generic refusal in the sentence that guesses nothing, with the gateway's text as a detail only", async () => {
-    const of = script({ next: { error: refused("authority_not_live", "the authority for this order input is not current") } });
-    const view = await shown(of);
-    fireEvent.change(view.getByTestId("work-order-offer-title"), { target: { value: "Review the release notes" } });
-    fireEvent.change(view.getByTestId("work-order-offer-acceptor"), { target: { value: "scout" } });
-    fireEvent.submit(view.getByTestId("work-order-offer"));
-    expect(await saidAt(view, "offer")).toBe("The host did not take this, and answers with the one answer it gives for several causes: it does not say which. Nothing was changed.");
-    expect(view.getByTestId("work-order-said:offer").getAttribute("role")).toBe("alert");
-    expect(view.getByTestId("work-order-said-details:offer").textContent).toContain("the authority for this order input is not current");
-    // The form keeps what was typed: nothing was offered.
-    expect((view.getByTestId("work-order-offer-title") as HTMLInputElement).value).toBe("Review the release notes");
-    await settled(view, of);
-  });
-
-  it("mock: says a value of the form the host did not take as the form's, with the host's text as the detail", async () => {
-    const of = script({ next: { error: gatewayError(-32602, undefined, "the offer is invalid: the note is too long") } });
-    const view = await shown(of);
-    fireEvent.change(view.getByTestId("work-order-offer-title"), { target: { value: "Review the release notes" } });
-    fireEvent.change(view.getByTestId("work-order-offer-acceptor"), { target: { value: "scout" } });
-    fireEvent.submit(view.getByTestId("work-order-offer"));
-    expect(await saidAt(view, "offer")).toBe("The host did not take a value of the form. Nothing was changed: the details say which value, so change it and send it again.");
-    expect(view.getByTestId("work-order-said-details:offer").textContent).toContain("the offer is invalid: the note is too long");
-    expect((view.getByTestId("work-order-offer-title") as HTMLInputElement).value).toBe("Review the release notes");
-    await settled(view, of);
-  });
-
   it("mock: reads the lists again after every answer and after no answer: an outcome, a refusal, an error of the gateway", async () => {
     const answers: Array<[string, Script["next"], string]> = [
       ["committed", { answer: committed("accepted") }, "Accepted. You hold the item under this work order."],
@@ -993,29 +880,6 @@ describe("mock: what the panel says of an answer", () => {
     expect(keysOf(of)).toEqual(["key-1", "key-1", "key-1"]);
   });
 
-  it("mock: affirms nothing of a receipt that is not of what was sent: the offer form keeps its draft, and the lists are read again", async () => {
-    const of = script({ next: { answer: committed("accepted", "order-9") } });
-    const view = await shown(of);
-    fireEvent.change(view.getByTestId("work-order-offer-title"), { target: { value: "Review the release notes" } });
-    fireEvent.change(view.getByTestId("work-order-offer-acceptor"), { target: { value: "scout" } });
-    fireEvent.submit(view.getByTestId("work-order-offer"));
-    expect(await saidAt(view, "offer")).toBe(MISMATCH);
-    expect(view.getByTestId("work-order-said:offer").getAttribute("role")).toBe("status");
-    await settled(view, of);
-    expect(of.reads).toHaveLength(6);
-    // Nothing says the work was offered: the form keeps what was typed.
-    expect((view.getByTestId("work-order-offer-title") as HTMLInputElement).value).toBe("Review the release notes");
-    expect((view.getByTestId("work-order-offer-acceptor") as HTMLSelectElement).value).toBe("scout");
-    // The same offer again is the same request.
-    of.next = { answer: committed("offered", "order-9") };
-    fireEvent.submit(view.getByTestId("work-order-offer"));
-    await waitFor(() => expect(of.writes).toHaveLength(2));
-    expect(of.writes[1]).toEqual(of.writes[0]);
-    expect(await saidAt(view, "offer")).toBe("The work was offered. It waits for the acceptor's answer.");
-    await waitFor(() => expect((view.getByTestId("work-order-offer-title") as HTMLInputElement).value).toBe(""));
-    await settled(view, of);
-  });
-
   it("mock: keeps what was said of an order whose row is no longer listed, until the lists are read again by hand", async () => {
     const of = script({ pending: [wireOrder()], taken: [wireOrder({ id: "order-2", state: "accepted" })], next: { error: refused("order_not_found", "no such work order") } });
     const view = await shown(of);
@@ -1049,116 +913,5 @@ describe("mock: what the panel says of an answer", () => {
     await waitFor(() => expect(of.reads).toHaveLength(9));
     await waitFor(() => expect(view.container.querySelector("[data-testid^='work-orders-loading:']")).toBeNull());
     expect(within(rowOf(view, "acceptor:order-1")).getByTestId("work-order-said-text:acceptor:order-1").textContent).toBe("This work order was not offered to you. Nothing was changed.");
-  });
-});
-
-describe("mock: the offer form", () => {
-  it("mock: lists the members by title with the name as a detail, and offers new work with the terms it states", async () => {
-    const of = script({ next: { answer: committed("offered", "order-9") } });
-    const view = await shown(of);
-    const picker = view.getByTestId("work-order-offer-acceptor") as HTMLSelectElement;
-    expect([...picker.options].map((option) => [option.textContent, option.value])).toEqual([["Choose a member", ""], ["Scout, the reviewer", "scout"], ["Ranger", "ranger"]]);
-    // With no item the caller holds, the form offers new work only.
-    expect(view.queryByTestId("work-order-offer-kind")).toBeNull();
-    fireEvent.change(view.getByTestId("work-order-offer-title"), { target: { value: "Review the release notes" } });
-    fireEvent.change(picker, { target: { value: "scout" } });
-    fireEvent.change(view.getByTestId("work-order-offer-until"), { target: { value: "2031-01-01T10:00" } });
-    fireEvent.change(view.getByTestId("work-order-offer-note"), { target: { value: "Thank you." } });
-    // The time the form states is said back as the instant, before the offer is sent.
-    expect(view.getByTestId("work-order-offer-stated").textContent).toMatch(/^The offer stands until .+\. After that it can no longer be accepted\.$/);
-    fireEvent.submit(view.getByTestId("work-order-offer"));
-    await waitFor(() => expect(of.writes).toHaveLength(1));
-    expect(of.writes[0]).toEqual({
-      write: "offer",
-      params: {
-        operation_key: "key-1",
-        kind: "assign",
-        acceptor: { kind: "member", member: "scout" },
-        subject: { proposed: { title: "Review the release notes" } },
-        terms: { offer_expires_at: new Date("2031-01-01T10:00").toISOString(), note: "Thank you." },
-      },
-    });
-    expect(await saidAt(view, "offer")).toBe("The work was offered. It waits for the acceptor's answer.");
-    // The offer was made: the form is empty again.
-    await waitFor(() => expect((view.getByTestId("work-order-offer-title") as HTMLInputElement).value).toBe(""));
-  });
-
-  it("mock: shows in the time field what the draft holds: empty after a sent offer, and the next offer states no time", async () => {
-    const of = script({ next: { answer: committed("offered", "order-9") } });
-    const view = await shown(of);
-    const until = () => view.getByTestId("work-order-offer-until") as HTMLInputElement;
-    const fill = (title: string) => {
-      fireEvent.change(view.getByTestId("work-order-offer-title"), { target: { value: title } });
-      fireEvent.change(view.getByTestId("work-order-offer-acceptor"), { target: { value: "scout" } });
-    };
-    fill("Review the release notes");
-    fireEvent.change(until(), { target: { value: "2031-01-01T10:00" } });
-    // The field shows what was typed, and the form says the instant back.
-    expect(until().value).toBe("2031-01-01T10:00");
-    expect(view.getByTestId("work-order-offer-stated")).toBeTruthy();
-    fireEvent.submit(view.getByTestId("work-order-offer"));
-    await waitFor(() => expect(of.writes).toHaveLength(1));
-    expect((of.writes[0].params.terms as Wire).offer_expires_at).toBe(new Date("2031-01-01T10:00").toISOString());
-    // The form was emptied: so was the time, on the screen as in the draft.
-    await waitFor(() => expect(until().value).toBe(""));
-    expect(view.queryByTestId("work-order-offer-stated")).toBeNull();
-    await settled(view, of);
-    fill("Tidy the backlog");
-    of.next = { answer: committed("offered", "order-10") };
-    fireEvent.submit(view.getByTestId("work-order-offer"));
-    await waitFor(() => expect(of.writes).toHaveLength(2));
-    expect(of.writes[1].params).toEqual({ operation_key: "key-2", kind: "assign", acceptor: { kind: "member", member: "scout" }, subject: { proposed: { title: "Tidy the backlog" } } });
-    expect("terms" in of.writes[1].params).toBe(false);
-    // A time that was typed and taken out again is no time.
-    await settled(view, of);
-    fireEvent.change(until(), { target: { value: "2031-01-01T10:00" } });
-    fireEvent.change(until(), { target: { value: "" } });
-    expect(until().value).toBe("");
-    expect(view.queryByTestId("work-order-offer-stated")).toBeNull();
-  });
-
-  it("mock: says what is at fault field by field, and sends nothing", async () => {
-    const of = script();
-    const view = await shown(of);
-    fireEvent.change(view.getByTestId("work-order-offer-until"), { target: { value: "2030-01-01T10:00" } });
-    fireEvent.change(view.getByTestId("work-order-offer-lease"), { target: { value: "an hour" } });
-    fireEvent.submit(view.getByTestId("work-order-offer"));
-    expect(view.getByTestId("work-order-offer-error:acceptor").textContent).toBe("Choose who the work is offered to.");
-    expect(view.getByTestId("work-order-offer-error:title").textContent).toBe("Say what the work is, in a title.");
-    expect(view.getByTestId("work-order-offer-error:offer_expires_at").textContent).toBe("The time the offer stands until must be later than now.");
-    expect(view.getByTestId("work-order-offer-error:holder_lease_seconds").textContent).toBe("The lease is a whole number of seconds, from 1 to 31536000 (365 days).");
-    // A lease longer than the host takes is the form's fault too, before anything is sent.
-    fireEvent.change(view.getByTestId("work-order-offer-lease"), { target: { value: "31536001" } });
-    fireEvent.submit(view.getByTestId("work-order-offer"));
-    expect(view.getByTestId("work-order-offer-error:holder_lease_seconds").textContent).toBe("The lease is a whole number of seconds, from 1 to 31536000 (365 days).");
-    expect(of.writes).toEqual([]);
-  });
-
-  it("mock: hands over an item the caller holds, by its title, with the revision the form showed; a form that was at fault spent no key", async () => {
-    const of = script({ next: { answer: committed("offered", "order-9") } });
-    const view = await shown(of, { heldItems: [{ id: "item-7", title: "Ship the fix", revision: 4 }] });
-    fireEvent.change(view.getByTestId("work-order-offer-kind"), { target: { value: "transfer" } });
-    const items = view.getByTestId("work-order-offer-item") as HTMLSelectElement;
-    expect([...items.options].map((option) => [option.textContent, option.value])).toEqual([["Choose an item", ""], ["Ship the fix", "item-7"]]);
-    fireEvent.change(view.getByTestId("work-order-offer-acceptor"), { target: { value: "ranger" } });
-    fireEvent.submit(view.getByTestId("work-order-offer"));
-    expect(view.getByTestId("work-order-offer-error:item").textContent).toBe("Choose the item to hand over.");
-    // The form was at fault twice: no request was built, so no key was made.
-    fireEvent.submit(view.getByTestId("work-order-offer"));
-    expect(of.writes).toEqual([]);
-    fireEvent.change(items, { target: { value: "item-7" } });
-    fireEvent.submit(view.getByTestId("work-order-offer"));
-    await waitFor(() => expect(of.writes).toHaveLength(1));
-    expect(of.writes[0].params).toEqual({ operation_key: "key-1", kind: "transfer", acceptor: { kind: "member", member: "ranger" }, subject: { item: { item_id: "item-7", item_revision: 4 } } });
-    expect(keys).toBe(1);
-  });
-
-  it("mock: has no form, and sends nothing, where the door does not say the console may write", async () => {
-    const of = script({ door: {} as unknown as WorkOrderDoor, pending: [wireOrder()] });
-    const view = await shown(of);
-    expect(view.queryByTestId("work-order-offer")).toBeNull();
-    expect(view.getByTestId("work-order-offer-closed").textContent).toBe("This console is read-only. Work orders are shown as they are, and nothing can be changed here.");
-    expect(view.container.querySelectorAll("[data-testid^='work-order-action:']")).toHaveLength(0);
-    expect(of.writes).toEqual([]);
   });
 });

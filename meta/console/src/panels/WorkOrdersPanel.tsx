@@ -5,10 +5,6 @@ import {
   CLOSE_OUTCOMES,
   WORK_ORDER_ANSWER_UNREADABLE,
   closeDraftProblem,
-  emptyOfferDraft,
-  offerClosedWords,
-  offerRequest,
-  offerStatedTimeWords,
   parseWorkOrderOutcome,
   parseWorkOrdersPage,
   workOrderActionRequest,
@@ -32,8 +28,6 @@ import {
   workOrderWithheldWords,
   workOrdersNotShownWords,
   type CloseDraft,
-  type OfferDraft,
-  type OfferField,
   type WorkOrderAction,
   type WorkOrderDoor,
   type WorkOrderParty,
@@ -75,8 +69,8 @@ export interface WorkOrdersApi {
    * gave). Resolves with the gateway's answer as it is; rejects with the
    * transport's error. */
   read: (asked: WorkOrdersAsked, cursor?: string) => Promise<unknown>;
-  /** Send an offer or an action. Resolves with the gateway's answer as it
-   * is; rejects with the transport's error. */
+  /** Send an action. Resolves with the gateway's answer as it is; rejects
+   * with the transport's error. */
   send: (write: WorkOrderWrite, params: Record<string, unknown>) => Promise<unknown>;
   /** Read one order by its id (the door answers any order of the team to
    * an operator, and only the caller's own to anyone else). Absent where
@@ -93,21 +87,6 @@ type OperatorLoad =
   | { kind: "refused"; refusal: WorkOrderRefusal }
   /** No answer, or one that is no order. */
   | { kind: "unreadable" };
-
-/** A member the work can be offered to: its title first, its name in the
- * team as the detail the offer names. */
-export interface WorkOrderMember {
-  name: string;
-  title: string;
-}
-
-/** An item the caller holds, for an offer that hands it over: its title,
- * and its revision as it was read. */
-export interface WorkOrderHeldItem {
-  id: string;
-  title: string;
-  revision: number;
-}
 
 type Load =
   | { kind: "reading" }
@@ -155,8 +134,8 @@ export type WorkOrderActKeys = Map<string, { key: string; content: string }>;
 const PAGE_ACT_KEYS: WorkOrderActKeys = new Map();
 
 /**
- * Work orders: the offers that wait for the caller, the caller's own
- * orders, and a form to offer work.
+ * Work orders: the offers that wait for the caller, and the caller's own
+ * orders. The console offers no work: agents make work orders.
 
  * An operator of the host (the door value says who is one; no read does)
  * may also end an order it is no party of. The door lists no such order,
@@ -172,25 +151,16 @@ const PAGE_ACT_KEYS: WorkOrderActKeys = new Map();
  */
 export function WorkOrdersPanel({
   api,
-  members,
-  heldItems = [],
   memberTitle = () => undefined,
   itemTitle = () => undefined,
-  now = Date.now,
   newKey = () => createConsoleId("work-order"),
   actKeys = PAGE_ACT_KEYS,
 }: {
   api: WorkOrdersApi;
-  /** The members work can be offered to. */
-  members: readonly WorkOrderMember[];
-  /** The items the caller holds and may hand over. None: the form offers
-   * new work only. */
-  heldItems?: readonly WorkOrderHeldItem[];
   /** A title for an owner's id, where the console has one. */
   memberTitle?: (ownerId: string) => string | undefined;
   /** A title for an item's id, where the console has one. */
   itemTitle?: (itemId: string) => string | undefined;
-  now?: () => number;
   newKey?: () => string;
   /** The keys of the unanswered acts of this caller; the page's own store
    * where none is handed in. */
@@ -202,10 +172,6 @@ export function WorkOrdersPanel({
   const [opened, setOpened] = React.useState<{ row: string; action: Stepped } | null>(null);
   const [note, setNote] = React.useState("");
   const [close, setClose] = React.useState<CloseDraft>({ outcome: "completed", evidence: "" });
-  const [offer, setOffer] = React.useState<OfferDraft>(emptyOfferDraft);
-  // The time field as it was typed: the field shows what the draft holds.
-  const [until, setUntil] = React.useState("");
-  const [offerErrors, setOfferErrors] = React.useState<Partial<Record<OfferField, string>>>({});
   const [operatorId, setOperatorId] = React.useState("");
   const [operatorLoad, setOperatorLoad] = React.useState<OperatorLoad>({ kind: "idle" });
   const readOne = React.useRef(api.readOne);
@@ -271,7 +237,7 @@ export function WorkOrdersPanel({
   };
 
   // The key of each act that the door has not answered yet. An act is one
-  // thing a person does to one order (or one offer) with one content: its
+  // thing a person does to one order with one content: its
   // key is made when its first request is built and kept until the console
   // knows what came of it, so the same act sent again (after a lost answer)
   // carries the same key and changes nothing twice. A new act gets a new
@@ -348,22 +314,6 @@ export function WorkOrdersPanel({
     }
     setOpened(null);
     void send(at, actId, "sever", request.params, order.id).then(() => readOperatorOrder(order.id));
-  };
-
-  const submitOffer = (event: React.FormEvent) => {
-    event.preventDefault();
-    const request = offerRequest(offer, api.door, keyOf("offer"), now());
-    if (request.ok === false) {
-      setOfferErrors(request.errors);
-      if (request.why) setSaid((before) => ({ ...before, offer: { tone: "warn", text: request.why ?? "" } }));
-      return;
-    }
-    setOfferErrors({});
-    void send("offer", "offer", "offer", request.params).then((done) => {
-      if (!done) return;
-      setOffer(emptyOfferDraft());
-      setUntil("");
-    });
   };
 
   const notice = (at: string) => {
@@ -625,9 +575,9 @@ export function WorkOrdersPanel({
 
   // An offer that waits for the caller is shown once, where it waits.
   const pendingLoad = loads.pending;
-  // A list that was refused because there is no work ledger: there is
-  // nothing to offer work in, so the panel offers no write and says the
-  // read's own sentence where the offer form would be.
+  // A list that was refused because there is no work ledger: there are no
+  // work orders to end, so the operator's form is not shown; the list says
+  // the read's own sentence.
   let noLedger: WorkOrderRefusal | null = null;
   for (const { key } of LISTS) {
     const load = loads[key];
@@ -642,12 +592,9 @@ export function WorkOrdersPanel({
     ...ordersOf("offered", new Set()).map((order) => rowKey(order, "offerer")),
     ...ordersOf("taken", waiting).map((order) => rowKey(order, "acceptor")),
   ]);
-  // (The offer form and the operator's form say their own answers.)
-  const ownPlace = (at: string) => at === "offer" || at.startsWith("operator:");
+  // (The operator's form says its own answers.)
+  const ownPlace = (at: string) => at.startsWith("operator:");
   const unlisted = reading ? [] : Object.keys(said).filter((at) => !ownPlace(at) && !listed.has(at));
-  const offerClosed = noLedger ? workOrderReadRefusalWords(noLedger) : offerClosedWords(api.door);
-  const stated = offerStatedTimeWords(offer, formatAbsoluteTime);
-  const field = (name: OfferField) => (offerErrors[name] ? <span className="identity-form__error" role="alert" data-testid={`work-order-offer-error:${name}`}>{offerErrors[name]}</span> : null);
   return (
     <div className="work-orders" data-testid="work-orders">
       <div className="cc-btn-row">
@@ -673,90 +620,6 @@ export function WorkOrdersPanel({
       {section("offered", "My orders: offered by me", "offerer", "You have offered no work.")}
       {section("taken", "My orders: offered to me", "acceptor", "No other work order was offered to you.", waiting)}
       {operatorSection()}
-      <section className="work-orders__section" data-testid="work-orders:offer" aria-label="Offer work">
-        <h3 className="work-orders__heading">Offer work</h3>
-        {offerClosed ? (
-          <Notice tone="neutral" role="status" testId="work-order-offer-closed"><span>{offerClosed}</span></Notice>
-        ) : (
-          <form className="work-orders__form" onSubmit={submitOffer} data-testid="work-order-offer">
-            {heldItems.length ? (
-              <label className="work-orders__field">
-                <span>What is offered</span>
-                <select value={offer.kind} onChange={(event) => setOffer({ ...offer, kind: event.target.value === "transfer" ? "transfer" : "assign" })} data-testid="work-order-offer-kind">
-                  <option value="assign">New work, for the acceptor to take on</option>
-                  <option value="transfer">An item I hold, handed over whole</option>
-                </select>
-              </label>
-            ) : null}
-            {offer.kind === "transfer" ? (
-              <label className="work-orders__field">
-                <span>Item</span>
-                <select
-                  value={offer.itemId}
-                  onChange={(event) => {
-                    const held = heldItems.find((item) => item.id === event.target.value);
-                    // The item is named with the revision this form shows.
-                    setOffer({ ...offer, itemId: held?.id ?? "", itemRevision: held?.revision ?? null });
-                  }}
-                  data-testid="work-order-offer-item"
-                >
-                  <option value="">Choose an item</option>
-                  {heldItems.map((item) => <option key={item.id} value={item.id} title={item.id}>{item.title}</option>)}
-                </select>
-                {field("item")}
-              </label>
-            ) : (
-              <>
-                <label className="work-orders__field">
-                  <span>Title of the work</span>
-                  <input value={offer.title} onChange={(event) => setOffer({ ...offer, title: event.target.value })} data-testid="work-order-offer-title" />
-                  {field("title")}
-                </label>
-                <label className="work-orders__field">
-                  <span>Description (optional)</span>
-                  <textarea value={offer.description} onChange={(event) => setOffer({ ...offer, description: event.target.value })} data-testid="work-order-offer-description" />
-                </label>
-              </>
-            )}
-            <label className="work-orders__field">
-              <span>Offered to</span>
-              <select value={offer.acceptor} onChange={(event) => setOffer({ ...offer, acceptor: event.target.value })} data-testid="work-order-offer-acceptor">
-                <option value="">Choose a member</option>
-                {members.map((member) => <option key={member.name} value={member.name} title={member.name}>{member.title}</option>)}
-              </select>
-              {offer.acceptor ? <TechnicalId value={offer.acceptor} label="Member" copy={false} className="work-orders__id" /> : null}
-              {field("acceptor")}
-            </label>
-            <label className="work-orders__field">
-              <span>The offer stands until (optional)</span>
-              <input
-                type="datetime-local"
-                value={until}
-                onChange={(event) => {
-                  setUntil(event.target.value);
-                  setOffer({ ...offer, offerExpiresAtMs: event.target.value ? new Date(event.target.value).getTime() : null });
-                }}
-                data-testid="work-order-offer-until"
-              />
-              {stated ? <span className="work-orders__line work-orders__line--quiet" data-testid="work-order-offer-stated">{stated}</span> : null}
-              {field("offer_expires_at")}
-            </label>
-            <label className="work-orders__field">
-              <span>Lease of the acceptor's claim, in seconds (optional)</span>
-              <input value={offer.holderLeaseSeconds} inputMode="numeric" onChange={(event) => setOffer({ ...offer, holderLeaseSeconds: event.target.value })} data-testid="work-order-offer-lease" />
-              {field("holder_lease_seconds")}
-            </label>
-            <label className="work-orders__field">
-              <span>Note for the acceptor (optional)</span>
-              <textarea value={offer.note} onChange={(event) => setOffer({ ...offer, note: event.target.value })} data-testid="work-order-offer-note" />
-            </label>
-            <div className="cc-btn-row">
-              <Button size="sm" variant="primary" type="submit" disabled={busy !== null} data-testid="work-order-offer-send">Offer the work</Button>
-            </div>
-          </form>
-        )}
-        {notice("offer")}
-      </section>
     </div>
   );
 }

@@ -1,7 +1,7 @@
 // The Work orders panel's door in the Console app: what the gateway offers
 // (from its `meta/capabilities` answer), the panel's api over the console's
-// commands, and the values the panel is handed (members, titles, the items
-// the caller holds). The app passes values in; nothing here reads state.
+// commands, and the values the panel is handed (the titles of members and
+// of items). The app passes values in; nothing here reads state.
 //
 // The order doors are served for the mob a request names: a request for a
 // hosted team names its mob, a request for the launch team names none (as
@@ -14,10 +14,9 @@ import { useEffect, useRef, type ReactNode } from "react";
 import { CONSOLE_COMMAND_NAMES, type ConsoleCommandName } from "./headless";
 import { CONSOLE_RPC_METHODS } from "./contract";
 import { workGraphOwnerMemberEntry } from "./workgraph-layout";
-import { workGraphClaimOwnedBy } from "./workgraph-actions";
 import { mobIdParam } from "./network";
 import type { WorkOrderDoor, WorkOrderWrite } from "./work-orders";
-import type { WorkOrderHeldItem, WorkOrderMember, WorkOrdersApi, WorkOrdersAsked } from "../panels/WorkOrdersPanel";
+import type { WorkOrdersApi, WorkOrdersAsked } from "../panels/WorkOrdersPanel";
 import type { AgentDirectory } from "../../../packages/console-components/src/panel-kit/agents";
 import { mobState } from "../../../packages/console-core/src/mobs";
 import type { WorkGraphWireItem } from "../types";
@@ -34,11 +33,11 @@ export const WORK_ORDERS_FEATURE = "work_orders.v1";
 /** The reads the panel's three lists make. */
 const LIST_METHODS: readonly string[] = [CONSOLE_RPC_METHODS.workOrderList, CONSOLE_RPC_METHODS.workOrderPending];
 
-/** Every order write. The door's access check is one for all of them, so
- * the caller holds all or none; the panel's writes are offered only where
- * every one is listed. */
+/** Every order write the panel sends. The door's access check is one for
+ * all of them, so the caller holds all or none; the panel's writes are
+ * offered only where every one is listed. The panel sends no offer: agents
+ * make work orders. */
 const WRITE_METHODS: readonly string[] = [
-  CONSOLE_RPC_METHODS.workOrderOffer,
   CONSOLE_RPC_METHODS.workOrderWithdraw,
   CONSOLE_RPC_METHODS.workOrderAccept,
   CONSOLE_RPC_METHODS.workOrderDecline,
@@ -109,7 +108,6 @@ export function consoleWorkOrderDoor(input: {
 }
 
 const WRITE_COMMANDS: Readonly<Record<WorkOrderWrite, ConsoleCommandName>> = {
-  offer: CONSOLE_COMMAND_NAMES.workOrderOffer,
   withdraw: CONSOLE_COMMAND_NAMES.workOrderWithdraw,
   accept: CONSOLE_COMMAND_NAMES.workOrderAccept,
   decline: CONSOLE_COMMAND_NAMES.workOrderDecline,
@@ -428,40 +426,6 @@ export function consoleWorkOrdersApi(input: { door: WorkOrderDoor; offer: Consol
   };
 }
 
-/** The part of a roster agent the member picker reads. */
-export interface WorkOrderRosterAgent {
-  identity?: string | null;
-  member_id?: string | null;
-}
-
-/**
- * The members work can be offered to in a team: the agents behind that
- * team's door (`teamMobId`; null for the launch door), each by the name the
- * team's order door lowers (the agent's identity as that door knows it)
- * and with its title. An agent behind another door is not one: the team's
- * door would read its name as a member of its own. `doorOf` is the
- * console's own table of doors.
- */
-export function workOrderMembers<TAgent extends WorkOrderRosterAgent>(
-  agents: readonly TAgent[],
-  titleOf: (agent: TAgent) => string,
-  doorOf: (rowKey: string) => { mobId: string | null; identity: string },
-  teamMobId: string | null,
-): WorkOrderMember[] {
-  const members: WorkOrderMember[] = [];
-  const named = new Set<string>();
-  for (const agent of agents) {
-    const rowKey = (agent.identity || agent.member_id || "").trim();
-    if (!rowKey) continue;
-    const door = doorOf(rowKey);
-    const name = door.identity.trim();
-    if (door.mobId !== teamMobId || !name || named.has(name)) continue;
-    named.add(name);
-    members.push({ name, title: titleOf(agent).trim() || name });
-  }
-  return members;
-}
-
 /** A title for an owner's id, where the roster has one: the directory's
  * label for the id itself, or for the member a lowered owner key names.
  * Undefined otherwise: the panel then says a neutral word, never the id. */
@@ -478,17 +442,4 @@ export function workOrderItemTitles(items: readonly WorkGraphWireItem[] | undefi
     if (item.id && title) titles.set(item.id, title);
   }
   return (itemId) => titles.get(itemId);
-}
-
-/** The items the caller holds and may hand over: the items the app holds
- * whose claim is the caller's own, each with the revision that was read
- * (an item without one cannot be named in an offer). */
-export function workOrderHeldItems(items: readonly WorkGraphWireItem[] | undefined, principal: string | undefined): WorkOrderHeldItem[] {
-  const held: WorkOrderHeldItem[] = [];
-  for (const item of items ?? []) {
-    if (!item.id || !workGraphClaimOwnedBy(item, principal)) continue;
-    if (typeof item.revision !== "number" || !Number.isSafeInteger(item.revision) || item.revision < 0) continue;
-    held.push({ id: item.id, title: item.title?.trim() || "A work item", revision: item.revision });
-  }
-  return held;
 }

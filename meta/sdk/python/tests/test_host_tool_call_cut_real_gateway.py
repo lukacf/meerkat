@@ -27,11 +27,12 @@ tool, once for each token, and every other request with fixed text. The
 gateway process gets an environment of its own (the
 ``keyless_gateway_transport`` fixture).
 
-The rows are skipped without a built gateway.
+The rows are skipped without a built gateway. A gateway built from an older
+tree advertises no limit and tells of no cut: build it again from this tree.
 
 Run:
     scripts/repo-cargo build -p meerkat-meta --bin rpc_gateway
-    META_GATEWAY_BIN=<the built rpc_gateway> PYTHONPATH=sdk/python python3 -m pytest \
+    PYTHONPATH=sdk/python python3 -m pytest \
         sdk/python/tests/test_host_tool_call_cut_real_gateway.py -q
 """
 
@@ -50,12 +51,18 @@ from meerkat_meta import AgentSpec, HostToolCall, HostToolCallCut, IdentityDone,
 from meerkat_meta.identity_first_models import DurableAgentSpec
 
 from .test_identity_family_real_gateway import _HOST_MAY_CHANGE_AGENTS
-from .test_wire_cross_mob_real_gateways import _GATEWAY_BIN, _MODEL, _FakeModel, _config_toml
+from .test_wire_cross_mob_real_gateways import (
+    _GATEWAY_BIN,
+    _MODEL,
+    _NO_GATEWAY,
+    _FakeModel,
+    _config_toml,
+)
 
 pytestmark = [
     pytest.mark.skipif(
         not (_GATEWAY_BIN and os.path.isfile(_GATEWAY_BIN)),
-        reason="META_GATEWAY_BIN not set to a built rpc_gateway",
+        reason=_NO_GATEWAY,
     ),
     pytest.mark.asyncio,
     pytest.mark.timeout(240),
@@ -271,6 +278,15 @@ async def _within(seconds: float, holds) -> bool:
     return True
 
 
+def _assert_the_limit_is_advertised(runtime) -> None:
+    """The gateway's own limit is readable before any call."""
+    advertised = runtime.host_tool_call_time_limit_ms
+    assert advertised == _GATEWAY_LIMIT_MS, (
+        f"the gateway advertised {advertised!r} as its host tool call time limit, "
+        f"not {_GATEWAY_LIMIT_MS} (a gateway built from an older tree advertises none)"
+    )
+
+
 @pytest.mark.parametrize("registration", _REGISTRATIONS)
 async def test_a_host_tool_cut_at_the_operators_tool_timeout_ends_its_handler_with_a_typed_cut(
     tmp_path: Path, keyless_gateway_transport, registration: str,
@@ -292,7 +308,7 @@ async def test_a_host_tool_cut_at_the_operators_tool_timeout_ends_its_handler_wi
             operator_config=_operator_tool_timeout(),
         )
         # The gateway's own limit is readable before any call.
-        assert runtime.host_tool_call_time_limit_ms == _GATEWAY_LIMIT_MS
+        _assert_the_limit_is_advertised(runtime)
         handle = runtime.mob_handle()
         await _create_the_agent(handle)
 
@@ -341,7 +357,7 @@ async def test_an_answered_host_tool_call_names_its_time_limit_and_is_not_cut(
         runtime = await _gateway(
             tmp_path, fake, keyless_gateway_transport, registration=registration, tool=tool,
         )
-        assert runtime.host_tool_call_time_limit_ms == _GATEWAY_LIMIT_MS
+        _assert_the_limit_is_advertised(runtime)
         handle = runtime.mob_handle()
         await _create_the_agent(handle)
         text = await handle.agent(_AGENT).send_and_wait("CALL-TOOL token=one", timeout=90)

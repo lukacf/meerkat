@@ -72,6 +72,10 @@ const CALL = /CALL-TOOL token=([a-z0-9-]+)/g;
 
 // The gateway's host tool call time limit, as it advertises it.
 const GATEWAY_LIMIT_MS = 120_000;
+// What a row says when the gateway advertises another limit, or none.
+const NO_LIMIT_ADVERTISED =
+  "the gateway did not advertise its host tool call time limit " +
+  "(a gateway built from an older tree advertises none)";
 // The operator's tool timeout of the cut rows.
 const TOOL_TIMEOUT_MS = 2_000;
 // How long the handler of the cut rows would work if nothing stopped it.
@@ -394,7 +398,7 @@ describe("a host tool call that outlasts a time bound on a real gateway", { skip
           tool,
           operatorConfig: OPERATOR_TOOL_TIMEOUT,
         });
-        assert.equal(advertisedLimitMs, GATEWAY_LIMIT_MS);
+        assert.equal(advertisedLimitMs, GATEWAY_LIMIT_MS, NO_LIMIT_ADVERTISED);
         // The handler was called once, with the call: its tool, and what the
         // call had left, which is the operator's bound less what the dispatch
         // had used.
@@ -433,7 +437,7 @@ describe("a host tool call that outlasts a time bound on a real gateway", { skip
           tool,
           operatorConfig: "",
         });
-        assert.equal(advertisedLimitMs, GATEWAY_LIMIT_MS);
+        assert.equal(advertisedLimitMs, GATEWAY_LIMIT_MS, NO_LIMIT_ADVERTISED);
         assert.equal(tool.calls.length, 1);
         const call = tool.calls[0];
         assert.ok(call, "the handler was not given the call");

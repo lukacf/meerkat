@@ -396,6 +396,16 @@ minutes on the hosted runners, which is why a pull request does not wait for
 it. The `Builder check` job succeeds when the jobs of its event did. It runs
 no test and no CI self-test.
 
+`Builder check` is the one status check the rulesets on `main` require of a
+pull request (since 4 December 2026; before that it was `CI gate`). Two
+rulesets apply to `main`. `Protect MAIN` requires a pull request, with no
+approving review, and that check, and refuses the deletion of `main` and
+force pushes to it. `Governance paths: owner review, builder exempt` requires
+a code owner's review, which `.github/CODEOWNERS` asks for `.github/` and
+`renovate.json` alone; a pull request that the GitHub App `meerkat-builder`
+merges needs no such review, because that App is on the ruleset's bypass
+list.
+
 Pull-request CI is `.github/workflows/ci.yml`. It runs on pull requests,
 pushes to `main` and to `release/**` integration branches, and manual
 dispatches (any other branch head runs once, through its pull request), entirely with Cargo on GitHub-hosted `ubuntu-24.04` runners
@@ -446,8 +456,12 @@ of two files:
 A push that changes neither file starts no run of either workflow: the push
 triggers of both carry one `paths` filter with the two files, and so does
 Meta CI's pull-request trigger. A pull request always starts `ci.yml`, so
-that the required `CI gate` check reports on every pull request by a job of
+that its `CI gate` check reports on every pull request by a job of
 its own (a workflow a filter leaves out reports nothing, it does not pass).
+No ruleset requires `CI gate` of a pull request any more, so that run does
+not hold a merge. A release still needs the workflow's push run:
+`release.yml` refuses a tag whose commit has no exact-tree `ci.yml` run that
+`require_ci_green` accepts.
 For a pull request that changes neither file the change classification plans
 no lane (the planner's `--candidate-only`): only the jobs that run on every
 event run (the classification, the stagger wait, Format + governance, the two
@@ -665,7 +679,8 @@ request over its lib and bin targets (`--all-targets` of meerkat-mob took
 1226 s on run 38859112297, most of it its 54 test targets and lib test,
 which lint on the push). A red `push: main` run shows as a
 failed `CI gate` check on the main commit and blocks the release gate
-(`require_ci_green` needs a successful exact-main run).
+(`require_ci_green` needs a successful exact-main run, or one whose
+attestation's product evidence clears the release's product).
 
 The classifier fails closed. Any `.rs`, `Cargo.toml`, `Cargo.lock`,
 `.cargo/`, nextest, toolchain, build-wrapper, or `ci.yml` change yields at
@@ -723,7 +738,7 @@ The gate emits a schema-4 attestation for every push to `main` and to a
 the repository, exact commit SHA, Git tree SHA, workflow run and attempt,
 event, and ref. Its backend is `github-hosted-cargo`; `plan` records the
 selected mode and counts, and `component_results` records every lane result.
-Pull requests, dispatched runs and runs cancelled before the gate emit no
+Pull requests, dispatched runs and attempts cancelled before the gate emit no
 such attestation.
 
 `.github/workflows/cargo.yml` remains a separate reusable/manual workflow with
@@ -874,7 +889,7 @@ Treat check-context precedence as part of retry recovery:
    reach the top-level `CI gate`.
 4. Inspect every check suite on the reviewed head, including `CI gate`.
    Check the repository's actual required-check settings rather than
-   inferring them from workflow names (`CI gate` is the only required
+   inferring them from workflow names (`Builder check` is the only required
    context today). A green shard or successful manual Cargo workflow is not
    proof that the active CI graph or a required context in another suite is
    green.

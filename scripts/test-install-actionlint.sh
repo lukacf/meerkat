@@ -896,7 +896,8 @@ check "lint-ignore-files: named files are held to the same configuration" exit_i
 # The lint's own checks read lines, so they read one spelling of each thing
 # and report the others a workflow is written with as ones they do not read:
 # a step whose `uses:` is in flow style, has its value on the next line or a
-# quoted key is a finding, not a step the checks pass over. A line of a
+# quoted key, or whose value starts with an anchor, an alias, a tag or a
+# block scalar is a finding, not a step the checks pass over. A line of a
 # script that looks like a step is no step.
 unread_uses="this \`uses\` is not written as \`uses: <target>\` on one line, the only form this check reads [unread-uses]"
 make_repo unread-uses
@@ -923,14 +924,19 @@ jobs:
           echo
           uses: ./not-a-step-either
       - uses: ./.github/actions/used-more
+      - uses: &anchored ./.github/actions/used-more
+      - uses: *anchored
+      - uses: !!str ./.github/actions/used-more
+      - uses: >-
+          ./.github/actions/used-more
 EOF
 run_lint lint-unread-uses unread-uses "$STANDINS/pinned"
 check "lint-unread-uses: a \`uses\` in a form the checks do not read is exit 1" exit_is 1
-for found in "7:7" "8:7" "9:7" "11:7"; do
+for found in "7:7" "8:7" "9:7" "11:7" "23:7" "24:7" "25:7" "26:7"; do
   check "lint-unread-uses: found at ${found}" has_line stdout ".github/workflows/forms.yml:${found}: ${unread_uses}"
 done
 check "lint-unread-uses: and nowhere else (the lines of a script, a step in the one form)" \
-  test "$(grep -c -F '[unread-uses]' "$case_dir/stdout")" = 4
+  test "$(grep -c -F '[unread-uses]' "$case_dir/stdout")" = 8
 check "lint-unread-uses: a line of a script is no missing action either" \
   test "$(grep -c -F '[missing-local-target]' "$case_dir/stdout")" = 0
 

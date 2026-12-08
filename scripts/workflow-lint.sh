@@ -59,7 +59,8 @@
 #   (`[unread-config]`: a quoted or escaped key would spell `paths` past the
 #   check above);
 # - a step's `uses` is `uses: <target>` on one line (`[unread-uses]`: flow
-#   style, the value on the next line, a quoted key). The lines of a block
+#   style, a quoted key, the value on the next line or as a block scalar, an
+#   anchor, an alias or a tag before the value). The lines of a block
 #   scalar, a script say, are text and hold no step.
 # A line reader does not close this for a file written to be misread. It
 # does not see a `uses` key spelled with a YAML escape, written as a complex

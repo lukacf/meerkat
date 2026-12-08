@@ -4246,6 +4246,158 @@ mod tests {
             ("HO\u{308}ST", &["höst"]),
         ];
 
+        /// Words of ASCII letters and digits directly beside characters that
+        /// are no part of them: the letters of a script written without
+        /// spaces between words, the letters of another script, a symbol,
+        /// and a mark that follows no letter. These rows hold today, when
+        /// every character outside ASCII separates words, and they hold
+        /// after words with other letters are matched: such a word does not
+        /// grow by what stands beside it.
+        const BESIDE_ROWS: &[Row] = &[
+            row(
+                "word inside Chinese text",
+                "passport",
+                "我的passport在抽屉里",
+                true,
+                "passport",
+            ),
+            row(
+                "word inside Japanese text",
+                "passport",
+                "新しいpassportを申請する",
+                true,
+                "passport",
+            ),
+            row(
+                "word between katakana words",
+                "passport",
+                "パスポートpassportメモ",
+                true,
+                "passport",
+            ),
+            row(
+                "word inside Thai text",
+                "passport",
+                "หนังสือเดินทางpassportของฉัน",
+                true,
+                "passport",
+            ),
+            row(
+                "word before a Korean particle",
+                "passport",
+                "제 passport를 찾아 주세요",
+                true,
+                "passport",
+            ),
+            row(
+                "number before a Korean counter",
+                "2024",
+                "2024년 계획",
+                true,
+                "2024",
+            ),
+            row(
+                "word after an emoji",
+                "passport",
+                "\u{2705}passport renewed",
+                true,
+                "passport",
+            ),
+            row(
+                "word after an emoji with a variation selector",
+                "passport",
+                "\u{2764}\u{fe0f}passport renewed",
+                true,
+                "passport",
+            ),
+            row(
+                "word after a keycap digit",
+                "passport",
+                "1\u{fe0f}\u{20e3}passport renewed",
+                true,
+                "passport",
+            ),
+            row(
+                "word before a narrow no-break space",
+                "passport",
+                "Is this my passport\u{202f}?",
+                true,
+                "passport",
+            ),
+            row(
+                "word before a typographic apostrophe",
+                "passport",
+                "the passport\u{2019}s number",
+                true,
+                "passport",
+            ),
+        ];
+
+        /// A text in a script written without spaces between words reads as
+        /// no term of its own, today and after: only its words of ASCII
+        /// letters and digits are terms.
+        const BESIDE_TEXTS: &[TextTerms] = &[
+            ("Rustで書くAPIクライアント", &["api", "rust"]),
+            ("API를 2024년에 사용", &["2024", "api"]),
+            ("2024年3月の東京", &["2024"]),
+            ("東京に行きます", &[]),
+            ("コンピュータ", &[]),
+            ("หนังสือเดินทาง", &[]),
+        ];
+
+        /// Words whose letters carry marks that no precomposed letter holds:
+        /// a Devanagari word with a conjunct (a vowel sign, the conjunct's
+        /// sign, a vowel sign), `o` with a dot below and a grave accent
+        /// (U+1ECD U+0300, also typed as `o` + U+0300 + U+0323), and `l`
+        /// with a tilde (`l` + U+0303). A mark stays in the word of the
+        /// letter it follows.
+        const MARK_ROWS: &[Row] = &[
+            row(
+                "a Devanagari word with a conjunct",
+                "हिन्दी",
+                "मुझे हिन्दी आती है",
+                true,
+                "हिन्दी",
+            ),
+            row(
+                "the letters before the conjunct's sign are no word",
+                "हिन",
+                "मुझे हिन्दी आती है",
+                false,
+                "हिन",
+            ),
+            row(
+                "marks with no precomposed letter",
+                "\u{1ecd}\u{300}r\u{1ecd}\u{300}",
+                "Kini \u{1ecd}\u{300}r\u{1ecd}\u{300} yii",
+                true,
+                "\u{1ecd}\u{300}r\u{1ecd}\u{300}",
+            ),
+            row(
+                "the same word with its marks typed in the other order",
+                "o\u{300}\u{323}ro\u{300}\u{323}",
+                "Kini \u{1ecd}\u{300}r\u{1ecd}\u{300} yii",
+                true,
+                "\u{1ecd}\u{300}r\u{1ecd}\u{300}",
+            ),
+            row(
+                "the same word in upper case",
+                "\u{1ecc}\u{300}R\u{1ecc}\u{300}",
+                "Kini \u{1ecd}\u{300}r\u{1ecd}\u{300} yii",
+                true,
+                "\u{1ecd}\u{300}r\u{1ecd}\u{300}",
+            ),
+            row(
+                "the letters before such a mark are no word",
+                "vil",
+                "Tai vil\u{303}kas",
+                false,
+                "vil",
+            ),
+        ];
+
+        const MARK_TEXTS: &[TextTerms] = &[("मुझे हिन्दी आती है", &["आती", "मुझे", "हिन्दी"])];
+
         fn recall_request(query: &str) -> Result<AgentMemoryRecallRequest, Box<dyn Error>> {
             Ok(AgentMemoryRecallRequest {
                 identity: identity()?,
@@ -4440,6 +4592,26 @@ mod tests {
             let mut differing = differing_rows("combining forms", COMBINING_ROWS)?;
             differing.extend(differing_texts("combining forms", COMBINING_TEXTS));
             assert_none_differ(COMBINING_ROWS.len() + COMBINING_TEXTS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn ascii_words_beside_other_scripts_and_symbols_stay_whole_words()
+        -> Result<(), Box<dyn Error>> {
+            let mut differing = differing_rows("beside", BESIDE_ROWS)?;
+            differing.extend(differing_texts("beside", BESIDE_TEXTS));
+            assert_none_differ(BESIDE_ROWS.len() + BESIDE_TEXTS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn marks_stay_in_the_word_of_their_letter() -> Result<(), Box<dyn Error>> {
+            // The Devanagari word is six characters: three letters, two
+            // vowel signs and the conjunct's sign.
+            assert_eq!("हिन्दी".chars().count(), 6);
+            let mut differing = differing_rows("marks", MARK_ROWS)?;
+            differing.extend(differing_texts("marks", MARK_TEXTS));
+            assert_none_differ(MARK_ROWS.len() + MARK_TEXTS.len(), &differing);
             Ok(())
         }
     }

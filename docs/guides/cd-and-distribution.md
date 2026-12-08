@@ -585,8 +585,9 @@ BuildBuddy-plus-dense-Mob attestations; the current producer does not emit
 those formats.
 Manual recovery dispatches still require exact-main CI (for a
 maintenance release, the push CI on its release branch) for the
-selected release commit: a successful run, or a failed one the product-scoped
-evidence accepts for Core as above (a dispatch does not verify the retained
+selected release commit: a successful run, or a failed one, or one that
+concluded cancelled at a row's time cap, that the product-scoped evidence
+accepts for Core as above (a dispatch does not verify the retained
 attestation again). When release validation applies, the dispatch runs
 the selected validation lane directly rather than requiring a retained **CI**
 attestation artifact. Narrow `assets`,
@@ -645,7 +646,8 @@ head, which never reaches `main` before the tag.
 - A push to `release/<version>` writes the exact-tree CI attestation and,
   for a `Cargo.toml` or `CHANGELOG.md` change, the readiness push evidence,
   as a push to `main` does. `require_ci_green` accepts a successful push run
-  (or a failed one the product-scoped evidence accepts for Core)
+  (or a failed one, or one that concluded cancelled at a row's time cap,
+  that the product-scoped evidence accepts for Core)
   of `ci.yml` at exactly the release commit on `main` or on
   `release/<version>`, where `<version>` is the checked-out workspace version
   the tag is bound to, and requires the verified attestation's ref to be

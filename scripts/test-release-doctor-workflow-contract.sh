@@ -1865,9 +1865,10 @@ fi
 #    (their own workflow tests pin the two floor steps). The script's
 #    contract test runs here for the reason given under 7: its status is the
 #    build's, it sets no limit where the swap that makes up for the limit
-#    could not be made, and its summary holds a reading taken when the build
-#    has ended. No privilege and no network: a copy of the script on scratch
-#    files, with stand-ins for sudo, df and ps.
+#    could not be made and says so in the summary, and its summary holds a
+#    reading taken when the build has ended and none of an earlier call's.
+#    No privilege and no network: copies of the script and of its sampler on
+#    scratch files, with stand-ins for sudo, df, ps, free and pkill.
 if ! memory_limited_log="$("$PYTHON" "${REPO_ROOT}/scripts/test_run_memory_limited.py" 2>&1)"; then
   fail "scripts/run-memory-limited does not keep the contract scripts/test_run_memory_limited.py requires" \
     "${memory_limited_log}"

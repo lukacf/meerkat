@@ -187,6 +187,26 @@ pub enum GatedPromotionCommit {
     NotPending,
 }
 
+/// What [`StewardStore::end_gated_promotion`] did for the promotion that
+/// waits on a gate that ended with no approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GatedPromotionEnd {
+    /// This call discarded the promotion's staged batch and settled the
+    /// promotion as it was asked to (`denied` or `expired`).
+    Ended,
+    /// The store shows that the promotion's staged batch was applied before
+    /// this call and the promotion was left waiting (a process ended in
+    /// between). A promotion that is published stays published: this call
+    /// resolved the proposal it was made from (where it was made from one)
+    /// as accepted and settled the promotion committed, and discarded
+    /// nothing. `memory_ids` are the records the batch wrote, in op order.
+    AlreadyApplied { memory_ids: Vec<MemoryId> },
+    /// No promotion waits on the gate: none was staged under it, or it was
+    /// settled before. Nothing was written.
+    NotPending,
+}
+
 /// One persisted dream run (§8.5): the durable verdict sheet — phases,
 /// verdict counters, and skips as `DreamRun::detail()` JSON — written by the
 /// steward at the end of every pipeline run (one row per partition run).
@@ -486,6 +506,53 @@ pub trait StewardStore: StagedMemoryStore + TombstoneSource {
             );
         }
         Ok(GatedPromotionCommit::Committed(receipt))
+    }
+
+    /// End the gated promotion that waits on `pending_id` where its gate
+    /// ended with no approval: discard its staged batch and settle the
+    /// promotion `status` (`denied` or `expired`). The two writes are one
+    /// decision.
+    ///
+    /// A promotion whose batch was applied is published, whatever became of
+    /// its gate afterwards. The bundled store makes the look-up and the
+    /// writes one transaction, tells a batch that was applied before this
+    /// call apart by what the batch's own transaction left, as
+    /// [`Self::commit_gated_promotion`] does, and settles such a promotion
+    /// committed ([`GatedPromotionEnd::AlreadyApplied`]).
+    ///
+    /// This default makes the two existing calls one after the other: the
+    /// discard, then the settlement. A store that keeps it cannot recognise
+    /// an applied batch here, and settles the promotion as it was asked to.
+    async fn end_gated_promotion(
+        &self,
+        realm: &str,
+        pending_id: &str,
+        status: &str,
+    ) -> Result<GatedPromotionEnd, AgentMemoryError> {
+        let Some(promotion) = self.pending_promotion_by_id(realm, pending_id).await? else {
+            return Ok(GatedPromotionEnd::NotPending);
+        };
+        if let Err(error) = self
+            .discard_stage(StageToken {
+                realm: realm.to_string(),
+                token: promotion.stage_token.clone(),
+            })
+            .await
+        {
+            tracing::warn!(
+                pending_id,
+                %error,
+                "agent memory: the staged batch of a gated promotion could not be discarded"
+            );
+        }
+        if self
+            .resolve_pending_promotion(realm, pending_id, status)
+            .await?
+        {
+            Ok(GatedPromotionEnd::Ended)
+        } else {
+            Ok(GatedPromotionEnd::NotPending)
+        }
     }
 
     /// Discard a staged-but-uncommitted batch (denied/expired gated

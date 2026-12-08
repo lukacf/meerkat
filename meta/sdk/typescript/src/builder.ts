@@ -1147,20 +1147,31 @@ export class MetaBuilder {
           steward.write_scopes = config.steward.writeScopes;
         }
         if (config.steward.promotionGate !== undefined) {
-          const gate = config.steward.promotionGate;
-          rejectUnknownKeys(
-            gate,
-            PROMOTION_GATE_KEYS,
-            "agentMemory steward promotionGate",
-          );
-          const promotionGate: Record<string, unknown> = {};
-          if (gate.requestedApprover !== undefined) {
-            promotionGate.requested_approver = gate.requestedApprover;
+          const gate: unknown = config.steward.promotionGate;
+          if (gate === null || typeof gate !== "object" || Array.isArray(gate)) {
+            // A gate that is no object is sent as given: the gateway
+            // refuses it at init, as it refuses every value of this option
+            // it cannot honour.
+            steward.promotion_gate = gate;
+          } else {
+            rejectUnknownKeys(
+              gate,
+              PROMOTION_GATE_KEYS,
+              "agentMemory steward promotionGate",
+            );
+            const given = gate as {
+              requestedApprover?: unknown;
+              approvalTimeoutMs?: unknown;
+            };
+            const promotionGate: Record<string, unknown> = {};
+            if (given.requestedApprover !== undefined) {
+              promotionGate.requested_approver = given.requestedApprover;
+            }
+            if (given.approvalTimeoutMs !== undefined) {
+              promotionGate.approval_timeout_ms = given.approvalTimeoutMs;
+            }
+            steward.promotion_gate = promotionGate;
           }
-          if (gate.approvalTimeoutMs !== undefined) {
-            promotionGate.approval_timeout_ms = gate.approvalTimeoutMs;
-          }
-          steward.promotion_gate = promotionGate;
         }
         wire.steward = steward;
       }

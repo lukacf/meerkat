@@ -24,8 +24,8 @@ use meerkat_meta::memory::records::{
 use meerkat_meta::memory::steward::StewardConfig;
 use meerkat_meta::memory::{
     CommitReceipt, DreamAuditVerdict, DreamRunAudit, EvidenceRefResolver, GatedPromotionCommit,
-    LlmWriteGate, MemoryEventSink, MemoryPanelStore, PanelRecordsPage, PendingHarvest,
-    PendingPromotion, PendingProposal, PersistedDreamRun, QuarantineReviewError,
+    GatedPromotionEnd, LlmWriteGate, MemoryEventSink, MemoryPanelStore, PanelRecordsPage,
+    PendingHarvest, PendingPromotion, PendingProposal, PersistedDreamRun, QuarantineReviewError,
     QuarantineReviewOutcome, QuarantineReviewRequest, ScopeOverview, SelectedRecordFetch,
     StageToken, StagedMemoryStore, StagedMutationBatch, StewardStore, TaintableStore,
     TombstoneMeta, TombstoneSource,
@@ -87,8 +87,9 @@ struct FakeState {
     resolver: Mutex<Option<Arc<dyn EvidenceRefResolver>>>,
     /// The gated promotion that waits, when a test seeded one.
     promotion: Mutex<Option<PendingPromotion>>,
-    /// The writes of an approval this store was asked for, in call order:
-    /// a batch's commit, a proposal's status, a promotion's resolution.
+    /// The writes of an approval, or of an end with no approval, this store
+    /// was asked for, in call order: a batch's commit or discard, a
+    /// proposal's status, a promotion's resolution.
     approval_writes: Mutex<Vec<String>>,
 }
 
@@ -440,7 +441,12 @@ impl StewardStore for FakeJudgmentStore {
         Ok(false)
     }
 
-    async fn discard_stage(&self, _token: StageToken) -> Result<(), AgentMemoryError> {
+    async fn discard_stage(&self, token: StageToken) -> Result<(), AgentMemoryError> {
+        self.state
+            .approval_writes
+            .lock()
+            .unwrap()
+            .push(format!("discard {}", token.token));
         Ok(())
     }
 
@@ -912,6 +918,51 @@ async fn a_store_without_its_own_gated_commit_makes_the_writes_of_an_approval_in
         .await
         .expect("the store answers");
     assert_eq!(none_waits, GatedPromotionCommit::NotPending);
+    assert!(writes().is_empty(), "nothing is written");
+}
+
+/// A store that has only the trait's own `end_gated_promotion` ends a
+/// promotion whose gate ended with no approval with the two calls it already
+/// had, in this order: the staged batch is discarded, then the promotion is
+/// settled as it was asked to. It cannot tell a batch that was applied
+/// before apart, so it answers that it ended the promotion. Where no
+/// promotion waits on the gate nothing is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_without_its_own_gated_end_discards_the_batch_and_then_settles_the_promotion() {
+    let fake = FakeJudgmentStore::default();
+    let writes = || std::mem::take(&mut *fake.state.approval_writes.lock().unwrap());
+
+    for status in ["denied", "expired"] {
+        *fake.state.promotion.lock().unwrap() = Some(PendingPromotion {
+            pending_id: "gate-1".to_string(),
+            stage_token: "stage-1".to_string(),
+            record_id: "prop-1".to_string(),
+            scope_kind: "mob".to_string(),
+            scope_key: "front-desk".to_string(),
+            rationale: None,
+            status: "pending".to_string(),
+            created_at_ms: 1,
+        });
+        let ended = fake
+            .end_gated_promotion(REALM, "gate-1", status)
+            .await
+            .expect("the promotion is ended");
+        assert_eq!(ended, GatedPromotionEnd::Ended, "{status}");
+        assert_eq!(
+            writes(),
+            [
+                "discard stage-1".to_string(),
+                format!("promotion gate-1 {status}")
+            ],
+            "the discard, then the settlement"
+        );
+    }
+
+    let none_waits = fake
+        .end_gated_promotion(REALM, "gate-1", "expired")
+        .await
+        .expect("the store answers");
+    assert_eq!(none_waits, GatedPromotionEnd::NotPending);
     assert!(writes().is_empty(), "nothing is written");
 }
 

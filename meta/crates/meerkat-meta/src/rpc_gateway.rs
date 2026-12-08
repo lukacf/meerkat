@@ -25163,6 +25163,22 @@ impl crate::MemoryGatingBridge for GatewayMemoryGatingBridge {
 /// whose gate ended before it listened are settled
 /// ([`settle_promotions_whose_gate_ended`]).
 ///
+/// The record of an end is stored before its effect. The gating state holds
+/// the record of each end; for an approval that is the audit row that says
+/// who approved. A gateway keeps that state across restarts, and its
+/// runtime tells an observer of an end only once the state is written
+/// ([`UnifiedRuntime::register_gating_resolution_observer`]). A steward
+/// told at once could publish an approved promotion before that write, and
+/// a process that ended between the two would start again with the gate
+/// waiting, the record published and nothing stored of who approved it. As
+/// it is, a process that ends after the write starts again with the end on
+/// record, and its start settles the promotion; one that ends before it
+/// starts again with the gate as it was, and nothing of the promotion
+/// applied. Where the state cannot be written the steward is not told and
+/// the promotion waits with its staged batch: nothing tells the steward
+/// again in that process, and a start whose stored state holds the end
+/// settles the promotion.
+///
 /// A candidate launch does neither. It stands beside the launch that speaks
 /// for the composition, over that launch's stores or a copy of them, and
 /// settles no promotion: its steward is told of the end of no gate, so a
@@ -25443,10 +25459,15 @@ async fn gate_ends_no_steward_heard(
 /// the staged batch, the resolution of the proposal the promotion was made
 /// from and the promotion's settlement land together or not at all, so a
 /// later start finds the promotion settled, or finds it waiting with
-/// nothing applied and applies the approval then. A promotion an earlier
-/// release left waiting behind a batch it had applied is told by the audit
-/// rows that batch wrote under its stage token: it is settled committed,
-/// its proposal is resolved, and nothing is applied again.
+/// nothing applied and applies the approval then.
+///
+/// A promotion that is published stays published, whatever end its gate
+/// has. An earlier release could leave a promotion waiting behind a batch
+/// it had applied. The store tells such a promotion by the audit rows that
+/// batch wrote under its stage token, where its gate is approved and where
+/// it ends in any other way ([`crate::StewardStore::end_gated_promotion`]):
+/// it is settled committed, its proposal is resolved accepted, and nothing
+/// is applied again or discarded.
 ///
 /// Nothing is settled by an owner that did not read its stored state. A
 /// process whose stored gating state could not be read or restored keeps
@@ -25459,6 +25480,13 @@ async fn gate_ends_no_steward_heard(
 /// restored, or none was stored); the same holds for a process whose
 /// metadata store keeps nothing across restarts. Their promotions wait for
 /// the store's own expiry, as before.
+///
+/// The ends replayed are stored first. The owner may have ended a gate
+/// since it restored its state (one past its deadline), and the record of
+/// an end is stored before its effect, here as where the steward hears of
+/// an end ([`serve_steward_promotion_gates`]): the owner's state is written
+/// before anything is replayed ([`UnifiedRuntime::store_gating_state`]),
+/// and a start that cannot write it settles nothing.
 ///
 /// A promotion under a pre-epoch sequential pending id is left as it is, as
 /// a notice under one is. Returns how many promotions this call settled; a
@@ -25487,6 +25515,19 @@ async fn settle_promotions_whose_gate_ended(
             "agent memory steward: this process keeps its gating state in memory only (its \
              stored gating state could not be read, or its metadata store keeps none across \
              restarts); the promotions that wait are not settled at this start"
+        );
+        return 0;
+    }
+    // The ends replayed below are read from the owner's state in this
+    // process, and the owner may have ended a gate since it restored that
+    // state (one past its deadline). The record of an end is stored before
+    // its effect, here as where the steward hears of an end.
+    if runtime.store_gating_state().await == crate::gating_persistence::GatingStateStored::NotStored
+    {
+        tracing::warn!(
+            waiting = waiting.len(),
+            "agent memory steward: the gating state as it is at this start is not stored (its \
+             write failed); the promotions that wait are not settled at this start"
         );
         return 0;
     }
@@ -35930,6 +35971,72 @@ mod steward_promotion_gate_tests {
             "a runtime that keeps its gating state in memory only tells inside the call"
         );
         let _ = launch.shut_down().await;
+    }
+
+    /// A launch that keeps its gating state across restarts writes it on
+    /// request and says that the store holds it, for a caller that acts on
+    /// the end of a gate only once its record is stored. While a write
+    /// fails it says that the state is not stored. A launch that could not
+    /// read its stored state keeps gating in memory: it has no state to
+    /// store, and leaves the stored one as it is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_gating_state_is_stored_on_request_where_the_launch_keeps_it() {
+        use crate::gating_persistence::GatingStateStored;
+
+        let launch = Launch::start(State::new(), json!({}), Steward::NotListening).await;
+        let (_, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        assert_eq!(
+            launch.runtime.store_gating_state().await,
+            GatingStateStored::Stored
+        );
+        assert!(
+            launch
+                .state
+                .gating_state()
+                .await
+                .pending
+                .iter()
+                .any(|request| request.pending_id == pending_id),
+            "the stored state holds the gate once the call has answered"
+        );
+
+        let writer = launch
+            .runtime
+            .gating_state_writer_for_test()
+            .await
+            .expect("the launch keeps its gating state across restarts");
+        writer.fail_writes_for_test(true);
+        let rejected = launch.decide(&pending_id, OTHER, "reject").await;
+        assert!(rejected["error"].is_null(), "{rejected}");
+        assert_eq!(
+            launch.runtime.store_gating_state().await,
+            GatingStateStored::NotStored,
+            "a write that fails"
+        );
+        writer.fail_writes_for_test(false);
+        assert_eq!(
+            launch.runtime.store_gating_state().await,
+            GatingStateStored::Stored
+        );
+        assert!(
+            launch.state.gating_state().await.pending.is_empty(),
+            "the stored state holds the rejection"
+        );
+        let state = launch.shut_down().await;
+
+        state.store_gating_document(Some("no gating state")).await;
+        let launch = Launch::start(state, json!({}), Steward::NotListening).await;
+        assert_eq!(
+            launch.runtime.store_gating_state().await,
+            GatingStateStored::NotKept
+        );
+        let state = launch.shut_down().await;
+        assert_eq!(
+            state.gating_document().await,
+            "no gating state",
+            "the stored state is left as it is"
+        );
     }
 
     /// A gateway whose store failed while it applied an approval: a dream

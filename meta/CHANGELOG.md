@@ -23,7 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   embedding host vouches for the id it passes, and on the Console the
   signed-in person must be that approver or hold its id. No agent reaches
   either door. Both SDK builders pass the option through (`promotion_gate`,
-  `promotionGate`). See
+  `promotionGate`), a value that is no object included, so the gateway
+  refuses it by name. See
   [Promotion gates](docs/concepts/memory.mdx#promotion-gates).
 - `meta/agent_memory/pending_promotions` lists the promotions into shared
   memory that wait on a gate, each with the gate's id, the approver it
@@ -45,6 +46,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   custom steward store keeps compiling on the default, which makes the
   three calls the steward made before, the proposal's resolution now
   before the promotion's settlement.
+- `StewardStore::end_gated_promotion` (Rust) ends a promotion whose gate
+  ended with no approval and answers a `GatedPromotionEnd`. It is a
+  provided method: the bundled store makes the look-up and the writes one
+  transaction and settles a promotion whose batch was already applied
+  `committed` (see Fixed), and a custom steward store keeps compiling on
+  the default, which makes the two calls the steward made before, the
+  discard of the staged batch and then the promotion's settlement, and
+  cannot tell an applied batch apart.
 
 ### Fixed
 
@@ -141,6 +150,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and its proposal is resolved. A store failure while an approval is
   written no longer expires the promotion: it stays pending, and the
   approval is applied when the gateway next starts.
+- A promotion that is published is never settled as unpublished. A gateway
+  of an earlier release that ended between the commit of an approved batch
+  and the settlement that followed left a published record behind a
+  promotion that still waited. Where the gate of such a promotion then
+  ended with no approval (a timeout, a rejection, a withdrawal, or the
+  store's seven-day expiry), the promotion was settled `expired` or
+  `denied` and its proposal stayed held or was rejected, so a later dream
+  could put a published record before an approver again. The bundled
+  store now tells such a promotion by the audit rows its batch wrote, on
+  each of those ends as on an approval, at a start and while the gateway
+  runs: the promotion is settled `committed`, its proposal is resolved as
+  accepted, and nothing is applied again or discarded.
+- A gateway stores the record of the end of a gate before its steward acts
+  on that end. The gating state, which holds the audit row of an approval,
+  was written by a task of its own, after the steward had been told. A
+  gateway that ended between the two had published the record and started
+  again with the gate still pending and nothing stored of who approved it,
+  and a later timeout or rejection of that gate was recorded for a
+  promotion that was published. The state is now written first, while the
+  gateway runs and before a start settles anything: a gateway that ends
+  after the write applies the approval at its next start, and one that
+  ends before it starts again with the gate waiting and nothing applied.
+  Where the state cannot be written at that moment, the steward is not
+  told and the promotion waits; nothing retries in that process, and the
+  next start whose stored state holds the end settles it.
+  - For a Rust host: the runtime does this for every observer of the ends
+    of gates. On a runtime that keeps its gating state across restarts
+    (the stock gateways, or `UnifiedRuntimeBuilder::keep_gating_state`),
+    an observer registered through
+    `UnifiedRuntime::register_gating_resolution_observer` is told of an
+    end from a task of the runtime once the state is written, no longer
+    inside the call that ended the gate, and it is not told while the
+    write fails. A runtime that keeps its gating state in memory only
+    tells its observers inside that call, as before.
 
 ### Security
 

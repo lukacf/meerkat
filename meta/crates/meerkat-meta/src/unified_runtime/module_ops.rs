@@ -284,7 +284,35 @@ impl UnifiedRuntime {
         let task = persistence.spawn(std::sync::Arc::downgrade(&self.module_runtime), changes);
         self.other_mobs()
             .keep_gating_state(std::sync::Arc::clone(&persistence));
+        // From here on an observer of this runtime is told of the end of a
+        // gate once the state that records it is written
+        // ([`crate::gating_persistence::ToldOnceStored`]).
+        let _ = self
+            .gating_state_writer
+            .set(std::sync::Arc::clone(&persistence));
         *slot = Some(super::GatingPersistence { persistence, task });
+    }
+
+    /// Write the gating owner's state to the store now, where this runtime
+    /// keeps that state across restarts. A component that acts on the end
+    /// of a gate calls it first, so the record of that end is stored before
+    /// its effect: a process that ends after the write starts again with
+    /// the record, and one that ends before it starts again with the gate
+    /// as it was. The observers of this runtime are told of an end the same
+    /// way ([`Self::register_gating_resolution_observer`]). A runtime that
+    /// never kept its state, or could not read the stored one, keeps gating
+    /// in memory and has nothing to write.
+    pub(crate) async fn store_gating_state(&self) -> crate::gating_persistence::GatingStateStored {
+        use crate::gating_persistence::GatingStateStored;
+
+        let Some(writer) = self.gating_state_writer.get() else {
+            return GatingStateStored::NotKept;
+        };
+        if writer.persist(&self.module_runtime).await {
+            GatingStateStored::Stored
+        } else {
+            GatingStateStored::NotStored
+        }
     }
 
     /// Test seam: the writer of this runtime's gating state, where the

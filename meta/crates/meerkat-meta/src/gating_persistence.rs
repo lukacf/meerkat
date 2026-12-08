@@ -13,16 +13,130 @@
 //! keeps gating in memory only: nothing it decides overwrites the stored
 //! state.
 
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 
 use crate::runtime::{
-    GatingStateSnapshot, MetaRuntimeHandle, PersistentMetadataStore, RecordRetention,
+    GatingResolutionNotice, GatingResolutionObserver, GatingStateSnapshot, MetaRuntimeHandle,
+    PersistentMetadataStore, RecordRetention,
 };
 
 /// The realm document the gating owner's state is kept in.
 pub(crate) const GATING_STATE_DOCUMENT: &str = "gating/state";
+
+/// Whether the store holds the gating owner's state as it is now
+/// ([`crate::UnifiedRuntime::store_gating_state`]): what a component asks
+/// before it acts on the end of a gate, so the record of that end is
+/// stored before its effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GatingStateStored {
+    /// The store holds it.
+    Stored,
+    /// The runtime keeps its gating state in memory only: there is no
+    /// stored state to write.
+    NotKept,
+    /// The runtime keeps its gating state across restarts, and the state as
+    /// it is now is not stored: the write failed.
+    NotStored,
+}
+
+/// The writer of a runtime's gating state, from when the runtime keeps that
+/// state across restarts. Empty until then, and for good in a runtime that
+/// keeps its gating state in memory only.
+pub(crate) type GatingStateWriter = Arc<OnceLock<Arc<GatingStatePersistence>>>;
+
+/// An observer of the ends of gates that is told of an end once the store
+/// holds the record of it.
+///
+/// The gating owner tells its observers of an end as it happens, and the
+/// state that holds the record of that end (for an approval, the audit row
+/// that says who approved) is written by a task of its own
+/// ([`GatingStatePersistence::spawn`]). An observer told at once could act
+/// on an approval before that write, and a process that ended between the
+/// two would start again with the gate waiting, the effect made, and
+/// nothing stored of who approved. So a runtime tells each observer through
+/// this one: where it keeps its gating state across restarts, the state is
+/// written first, on a task of the runtime, and the observer is told after
+/// it. A process that ends after the write starts again with the end on
+/// record; one that ends before it starts again with the gate as it was,
+/// and nothing done.
+///
+/// Where the state as it is now is not stored (the write failed, or the
+/// owner is gone) the observer is not told, whatever the end, and nothing
+/// tells it again in this process: what waits on that end waits for a
+/// start whose stored state holds it. A runtime that keeps its gating state
+/// in memory only has no stored state to write, and its observers are told
+/// inside the call that ends the gate, as they always were.
+pub(crate) struct ToldOnceStored {
+    observer: Arc<dyn GatingResolutionObserver>,
+    /// Held weakly: the owner holds this observer.
+    owner: Weak<tokio::sync::Mutex<MetaRuntimeHandle>>,
+    writer: GatingStateWriter,
+    /// The owner tells of an end synchronously, inside its lock; the write
+    /// runs on the runtime this observer was registered in. `None` without
+    /// a tokio runtime, where nothing writes the state after a change
+    /// either ([`GatingStatePersistence::spawn`]): the observer is then
+    /// told at once.
+    handle: Option<tokio::runtime::Handle>,
+}
+
+impl ToldOnceStored {
+    /// `observer`, told of the ends of the gates of `owner` once `writer`
+    /// has stored them. Called inside the runtime whose tasks make the
+    /// writes.
+    pub(crate) fn new(
+        observer: Arc<dyn GatingResolutionObserver>,
+        owner: Weak<tokio::sync::Mutex<MetaRuntimeHandle>>,
+        writer: GatingStateWriter,
+    ) -> Self {
+        Self {
+            observer,
+            owner,
+            writer,
+            handle: tokio::runtime::Handle::try_current().ok(),
+        }
+    }
+}
+
+impl GatingResolutionObserver for ToldOnceStored {
+    fn on_gating_resolution(&self, notice: &GatingResolutionNotice) {
+        let (Some(writer), Some(handle)) = (self.writer.get(), self.handle.as_ref()) else {
+            self.observer.on_gating_resolution(notice);
+            return;
+        };
+        let writer = Arc::clone(writer);
+        let observer = Arc::clone(&self.observer);
+        let owner = Weak::clone(&self.owner);
+        let notice = notice.clone();
+        handle.spawn(async move {
+            let stored = match owner.upgrade() {
+                Some(owner) => writer.persist(&owner).await,
+                None => false,
+            };
+            if stored {
+                observer.on_gating_resolution(&notice);
+            } else if notice.approved {
+                tracing::error!(
+                    pending_id = %notice.pending_id,
+                    "this gating request was approved, and the gating state that records the \
+                     approval is not stored (its write failed); no observer is told of the \
+                     approval in this process, and what waits on it waits for a start whose \
+                     stored gating state holds it"
+                );
+            } else {
+                tracing::warn!(
+                    pending_id = %notice.pending_id,
+                    cause = %notice.cause,
+                    "this gating request ended, and the gating state that records its end is \
+                     not stored (its write failed); no observer is told of the end in this \
+                     process, and what waits on it waits for a start whose stored gating state \
+                     holds it"
+                );
+            }
+        });
+    }
+}
 
 /// Writes the gating owner's state to the realm's metadata store.
 pub(crate) struct GatingStatePersistence {
@@ -98,35 +212,42 @@ impl GatingStatePersistence {
     }
 
     /// Write the owner's state now, when it changed since the last write.
-    /// A failed write is logged; the next change writes again.
-    pub(crate) async fn persist(&self, owner: &tokio::sync::Mutex<MetaRuntimeHandle>) {
+    /// A failed write is logged; the next change writes again. Answers
+    /// whether the store holds the owner's state as this call read it.
+    pub(crate) async fn persist(&self, owner: &tokio::sync::Mutex<MetaRuntimeHandle>) -> bool {
         let mut written = self.written.lock().await;
         let snapshot = owner.lock().await.gating_state_snapshot();
         let document = match serde_json::to_string(&snapshot) {
             Ok(document) => document,
             Err(error) => {
                 tracing::warn!(%error, "the gating state could not be encoded");
-                return;
+                return false;
             }
         };
         if written.as_deref() == Some(document.as_str()) {
-            return;
+            return true;
         }
         #[cfg(test)]
         if self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
             tracing::warn!("the gating state was not written: a test made the write fail");
-            return;
+            return false;
         }
         match self
             .store
             .set_realm_document(GATING_STATE_DOCUMENT, Some(&document))
             .await
         {
-            Ok(()) => *written = Some(document),
-            Err(error) => tracing::warn!(
-                %error,
-                "the gating state could not be written; the next gating change writes it again"
-            ),
+            Ok(()) => {
+                *written = Some(document);
+                true
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "the gating state could not be written; the next gating change writes it again"
+                );
+                false
+            }
         }
     }
 

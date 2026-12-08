@@ -1743,7 +1743,12 @@ def _lookup_scenarios() -> list[_LookupScenario]:
             ("37", "1"),
             warns=True,
             attestations=((37, 1, _scoped_attestation(connect_red, conclusion="cancelled")),),
-            warning_says=(*names_the_rows, "concluded cancelled because a row reached its time limit"),
+            warning_says=(
+                *names_the_rows,
+                "concluded cancelled",
+                "Its gate ran and attested it; cancelled in the attestation, as a row at its time limit is: "
+                "Main unit tests (connect[console])",
+            ),
         ),
         _LookupScenario(
             "a push run on main that concluded cancelled, whose attestation shows a Core row cancelled at its "
@@ -1767,7 +1772,8 @@ def _concluded_cancelled(scenario: _LookupScenario) -> _LookupScenario:
     """`scenario`, a failed run's, with each failed run concluded cancelled
     instead and nothing else changed: the same attempts, attestations, reader
     and changes. The warning of a selected run then also says how the run
-    concluded."""
+    concluded and that its gate attested it; no row of these attestations is
+    cancelled."""
     return replace(
         scenario,
         label=f"{scenario.label}, when GitHub concluded that run cancelled",
@@ -1775,7 +1781,15 @@ def _concluded_cancelled(scenario: _LookupScenario) -> _LookupScenario:
             tuple({**run, "conclusion": "cancelled"} if run["conclusion"] == "failure" else run for run in runs)
             for runs in scenario.timeline
         ),
-        warning_says=(*scenario.warning_says, "concluded cancelled") if scenario.selects else (),
+        warning_says=(
+            (
+                *scenario.warning_says,
+                "concluded cancelled",
+                "Its gate ran and attested it; the attestation records no cancelled row",
+            )
+            if scenario.selects
+            else ()
+        ),
         same_as=scenario.label,
     )
 

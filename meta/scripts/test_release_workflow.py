@@ -2869,19 +2869,21 @@ class MetaCiGateTests(unittest.TestCase):
         self.accepted(result)
         self.assertEqual(result["sleeps"], 0)
         self.assertEqual(len(result["warnings"]), 1)
-        # The warning of a red run, and why a cancelled run was taken: the
-        # rows its attestation records as cancelled.
-        self.assertIn("only in rows Meta does not depend on", result["warnings"][0])
-        self.assertIn("concluded cancelled because a row reached its time limit", result["warnings"][0])
-        self.assertIn("cancelled in its attestation: Main unit tests (connect[console])", result["warnings"][0])
+        # The warning of a red run, and why a cancelled run was taken: its
+        # gate attested it, and the rows the attestation records as
+        # cancelled.
+        self.assertIn("Exact-main CI at deadbeef concluded cancelled (https://example.invalid/runs/42), "
+                      "only in rows Meta does not depend on", result["warnings"][0])
+        self.assertIn("Its gate ran and attested it; cancelled in the attestation, as a row at its time limit is: "
+                      "Main unit tests (connect[console])", result["warnings"][0])
         self.assertNotIn("gh run rerun", result["warnings"][0])
         # The run-level word changes nothing the reader decides: a row that
         # failed, in a run that concluded cancelled, is judged the same way.
         result = self.gate([[capped]], attestations=((42, 1, self.scoped(connect)),), reader=True)
         self.accepted(result)
-        self.assertIn("concluded cancelled after its gate had attested it", result["warnings"][0])
+        self.assertIn("concluded cancelled", result["warnings"][0])
         self.assertIn("connect[console]", result["warnings"][0])
-        self.assertNotIn("reached its time limit", result["warnings"][0])
+        self.assertIn("Its gate ran and attested it; the attestation records no cancelled row", result["warnings"][0])
         for case, failed in (("a Meta row at its cap", {"Main unit tests (meta)": "meta"}),
                              ("a Core row at its cap", {"Clippy (core)": "core"})):
             with self.subTest(case=case):

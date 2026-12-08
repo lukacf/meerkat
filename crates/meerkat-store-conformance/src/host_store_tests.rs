@@ -522,9 +522,20 @@ enum Leaves {
     /// A mark above the current token and no grant: the handle has decided
     /// that its acquire goes on, and the store has granted nothing.
     Mark,
+    /// The same when the call is dropped. The store then grants the dropped
+    /// call before the next process's acquire reads the fence, as a store
+    /// does that completes a request its caller dropped.
+    MarkGrantedLater,
     /// The grant: the store granted the call, and the call stopped before
     /// its answer reached the caller.
     Grant,
+}
+
+impl Leaves {
+    /// Whether the dropped call left a mark and no grant.
+    const fn is_mark(self) -> bool {
+        matches!(self, Self::Mark | Self::MarkGrantedLater)
+    }
 }
 
 /// What a handle keeps of an acquire its caller dropped, and answers a later
@@ -543,6 +554,17 @@ enum Keeps {
     /// The holder's remaining lease as the dropped call read it: a later
     /// call's grant carries that reading.
     Lease,
+    /// Its mark as a token: a later call that the store answers `Held`
+    /// names, as the holder, the token above the one the store named, which
+    /// nobody was granted.
+    MarkAsHolder,
+}
+
+/// A commit or a renew of the token an unfinished acquire stands above.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Call {
+    Commit,
+    Renew,
 }
 
 /// What a handle answers a commit or a renew of the token its unfinished
@@ -563,6 +585,12 @@ enum OldToken {
     /// `FencedOut` naming the token the acquire would be granted, while no
     /// higher token is granted.
     NamesAnUngrantedToken,
+    /// The same for a commit only: a renew is left to the store, which
+    /// serves it.
+    NamesAnUngrantedTokenAtCommit,
+    /// `FencedOut` naming a token nobody was granted, while no higher token
+    /// is granted: a renew names a lower one than the commit before it.
+    NamesALowerTokenAtRenew,
 }
 
 /// How a [`SteppedAcquire`] handle's acquire goes, and what the handle does
@@ -609,6 +637,10 @@ struct Seen {
     named_ungranted: AtomicU64,
     /// Renews a handle answered `Unavailable` after it recorded them.
     recorded_refused: AtomicU64,
+    /// Dropped acquires the store was asked to grant afterwards.
+    late_grants_tried: AtomicU64,
+    /// Dropped acquires the store granted afterwards.
+    granted_late: AtomicU64,
     /// How often the chapter let every lease lapse.
     lapses: AtomicU64,
 }
@@ -691,7 +723,7 @@ impl SteppedAcquire {
     /// The handle's own answer to a commit or a renew of `token`, where its
     /// unfinished acquire stands above that token and its shape does not
     /// leave the answer to the store.
-    fn old_token_answer(&self, token: FenceToken) -> Option<HostStoreError> {
+    fn old_token_answer(&self, token: FenceToken, call: Call) -> Option<HostStoreError> {
         let unfinished = (*self.unfinished())?;
         if token != unfinished.above {
             return None;
@@ -702,15 +734,22 @@ impl SteppedAcquire {
                 "an acquire above token {token} is not granted yet"
             ))
         };
-        let answer = match self.shape.old_token {
-            OldToken::AsTheStore => None,
-            OldToken::UnavailableUntilGranted | OldToken::UnavailableAfterRecording => {
+        // A token above the holder's that nobody was granted.
+        let fenced_out = |above: u64| HostStoreError::FencedOut {
+            current: FenceToken::new(token.get() + above),
+        };
+        let answer = match (self.shape.old_token, call) {
+            (OldToken::AsTheStore, _) | (OldToken::NamesAnUngrantedTokenAtCommit, Call::Renew) => {
+                None
+            }
+            (OldToken::UnavailableUntilGranted | OldToken::UnavailableAfterRecording, _) => {
                 ungranted.then(unavailable)
             }
-            OldToken::UnavailableWhileKept => Some(unavailable()),
-            OldToken::NamesAnUngrantedToken => ungranted.then(|| HostStoreError::FencedOut {
-                current: FenceToken::new(token.get() + 1),
-            }),
+            (OldToken::UnavailableWhileKept, _) => Some(unavailable()),
+            (OldToken::NamesAnUngrantedToken, _)
+            | (OldToken::NamesAnUngrantedTokenAtCommit, Call::Commit)
+            | (OldToken::NamesALowerTokenAtRenew, Call::Renew) => ungranted.then(|| fenced_out(1)),
+            (OldToken::NamesALowerTokenAtRenew, Call::Commit) => ungranted.then(|| fenced_out(2)),
         };
         if matches!(answer, Some(HostStoreError::Unavailable(_))) {
             self.seen.unavailable.fetch_add(1, Ordering::SeqCst);
@@ -743,6 +782,19 @@ impl SteppedAcquireFactory {
 #[async_trait]
 impl HostStoreFactory for SteppedAcquireFactory {
     async fn open(&self) -> Result<Arc<dyn HostStore>, ConformanceFailure> {
+        let dropped = self.seen.dropped_before_grant.load(Ordering::SeqCst);
+        if self.shape.leaves == Leaves::MarkGrantedLater
+            && self.seen.late_grants_tried.swap(dropped, Ordering::SeqCst) < dropped
+            && self
+                .memory
+                .acquire_fence(AcquireMode::Exclusive)
+                .await
+                .is_ok()
+        {
+            // The store completed the request its caller dropped: the
+            // dropped acquire is granted, and nobody holds its answer.
+            self.seen.granted_late.fetch_add(1, Ordering::SeqCst);
+        }
         Ok(Arc::new(SteppedAcquire {
             inner: Arc::clone(&self.memory),
             shape: self.shape,
@@ -795,6 +847,21 @@ impl HostStore for SteppedAcquire {
                         ..grant
                     });
                 }
+                // The fence read in this call and the call's own mode, but
+                // where the store answers `Held`, the handle names the
+                // token above the holder's, its own mark's, as the holder.
+                (Keeps::MarkAsHolder, _) => {
+                    *self.unfinished() = None;
+                    return match self.inner.acquire_fence(mode).await {
+                        Err(HostStoreError::Held { holder, remaining }) => {
+                            Err(HostStoreError::Held {
+                                holder: FenceToken::new(holder.get() + 1),
+                                remaining,
+                            })
+                        }
+                        answer => answer,
+                    };
+                }
                 // Only a mark is kept: the call goes on in its own mode on
                 // what the store shows now.
                 (Keeps::Nothing | Keeps::Grant, _) => {
@@ -809,7 +876,7 @@ impl HostStore for SteppedAcquire {
         if mode == AcquireMode::Exclusive && !lease.is_zero() {
             return self.inner.acquire_fence(AcquireMode::Exclusive).await;
         }
-        if self.shape.leaves == Leaves::Mark || self.shape.keeps != Keeps::Nothing {
+        if self.shape.leaves.is_mark() || self.shape.keeps != Keeps::Nothing {
             *self.unfinished() = Some(Unfinished {
                 above,
                 lease,
@@ -840,7 +907,7 @@ impl HostStore for SteppedAcquire {
     }
 
     async fn renew_fence(&self, token: FenceToken) -> Result<(), HostStoreError> {
-        if let Some(answer) = self.old_token_answer(token) {
+        if let Some(answer) = self.old_token_answer(token, Call::Renew) {
             if self.shape.old_token == OldToken::UnavailableAfterRecording {
                 // The renew is written before the store reads what stands
                 // above the token: the lease it wrote counts for other
@@ -880,7 +947,7 @@ impl HostStore for SteppedAcquire {
     }
 
     async fn commit(&self, batch: &CommitBatch) -> Result<(), HostStoreError> {
-        if let Some(answer) = self.old_token_answer(batch.fence()) {
+        if let Some(answer) = self.old_token_answer(batch.fence(), Call::Commit) {
             return Err(answer);
         }
         self.inner.commit(batch).await
@@ -977,6 +1044,23 @@ async fn store_recording_a_renew_it_refuses_passes_the_host_store_chapter() {
     assert_eq!(seen.recorded_refused.load(Ordering::SeqCst), 1);
 }
 
+// The same store completing the request its caller dropped: it grants the
+// dropped acquire before the next process acquires. That process is held by
+// the grant, a token above the holder's whose answer reached nobody, and the
+// store passes.
+#[tokio::test]
+async fn store_granting_a_dropped_acquire_before_the_next_process_passes_the_host_store_chapter() {
+    let shape =
+        Shape::leaving(Leaves::MarkGrantedLater).answering(OldToken::UnavailableUntilGranted);
+    let seen = passes_with_a_dropped_acquire(shape, "unavailable", 4).await;
+    assert_eq!(
+        seen.unavailable.load(Ordering::SeqCst),
+        2,
+        "the commit and the renew of the holder's token"
+    );
+    assert_eq!(seen.granted_late.load(Ordering::SeqCst), 1);
+}
+
 // The same store answering `FencedOut` instead, naming the token its
 // unfinished acquire would be granted: nobody was granted that token, so it
 // does not renew as the current token does.
@@ -987,6 +1071,31 @@ async fn store_naming_an_ungranted_token_below_an_unfinished_acquire_fails_the_h
         Shape::leaving(Leaves::Mark).answering(OldToken::NamesAnUngrantedToken),
         "fenced out naming no grant",
         "FencedOut names a token the store granted",
+    )
+    .await;
+}
+
+// The same store naming that token to a commit only and serving the renew
+// after it: a commit refused `FencedOut` says that a higher token is
+// granted, so the renew of the same token cannot be served.
+#[tokio::test]
+async fn store_fencing_out_a_commit_and_serving_the_renew_fails_the_host_store_chapter() {
+    fails_the_dropped_acquire_row(
+        Shape::leaving(Leaves::Mark).answering(OldToken::NamesAnUngrantedTokenAtCommit),
+        "fenced out naming no grant",
+        "so a higher token is granted, yet the renew",
+    )
+    .await;
+}
+
+// The same store naming, to the renew, a token below the one it named to the
+// commit before it: the granted token never goes down.
+#[tokio::test]
+async fn store_naming_a_lower_token_to_the_renew_fails_the_host_store_chapter() {
+    fails_the_dropped_acquire_row(
+        Shape::leaving(Leaves::Mark).answering(OldToken::NamesALowerTokenAtRenew),
+        "fenced out naming no grant",
+        "is below the token its commit was refused for",
     )
     .await;
 }
@@ -1049,6 +1158,22 @@ async fn store_answering_a_kept_lease_reading_fails_the_host_store_chapter() {
     for (shape, old_token) in every_answer_to_the_holders_token() {
         fails_the_dropped_acquire_row(shape.keeping(Keeps::Lease), old_token, "remaining lease")
             .await;
+    }
+}
+
+// A handle that names its own mark as the holder: where the store answers
+// `Held`, it names the token above the holder's, which nobody was granted.
+// The takeover after it is then granted that very token. After each answer
+// to the holder's own token.
+#[tokio::test]
+async fn store_naming_an_ungranted_token_as_the_holder_fails_the_host_store_chapter() {
+    for (shape, old_token) in every_answer_to_the_holders_token() {
+        fails_the_dropped_acquire_row(
+            shape.keeping(Keeps::MarkAsHolder),
+            old_token,
+            "above every token the store named before it",
+        )
+        .await;
     }
 }
 

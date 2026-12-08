@@ -224,10 +224,15 @@ select as follows:
 
 The words of a text are read the same way for the query and for a record.
 First the text is put in lower case by Unicode's lower-case mapping (`Å`
-matches `å`; `ß` and `ss` stay different), and a letter typed as a base
+matches `å`; `ß` and `ss` stay different; the mapping follows no language,
+so `İ` becomes `i` and a combining dot, which a plain `i` does not match,
+and `I` becomes `i`, not the dotless `ı`), and a letter typed as a base
 letter and a combining mark becomes the single letter Unicode has for it
-(the composed form, NFC). Then a word is the longest run of letters and
-digits of one script. A combining mark, a variation selector or a zero
+(the composed form, NFC). A letter with a mark and the bare letter are
+different letters: `cafe` does not find `café`, and the same holds for a
+Greek tonos, Hebrew points, Arabic vowel marks and a Russian stress mark.
+Then a word is the longest run of letters and digits of one script. A
+combining mark, a variation selector or a zero
 width joiner counts with the letter it directly follows, so a word followed
 by one is not found by the bare word. ASCII letters, digits, `-` and `_`
 count as Latin, and so do full-width letters. So `blåbär`, `Москва`,

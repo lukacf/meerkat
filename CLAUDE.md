@@ -386,7 +386,7 @@ ANTHROPIC_API_KEY=... ./scripts/repo-cargo run --example simple
 
 ## Build Efficiency
 
-This is a large workspace (50 members). Careless builds waste minutes. Follow these rules:
+This is a large workspace (~60 members: Core's and the two products'). Careless builds waste minutes. Follow these rules:
 
 **Use package-scoped commands during development.** Do NOT default to `--workspace` for every build or check. Scope to the crate you're changing and its immediate dependents:
 
@@ -412,7 +412,8 @@ plus `workspace-tests` when it declares that feature. No dev-dependency turns
 them on (a path-only self dev-dependency made the crate's lib test wait for
 its own library), so every test command passes them:
 `node scripts/core-workspace-args.mjs --tests -p NAME` prints one crate's
-selection with them (`-p meerkat-mob --features test-support`), and `--tests`
+selection with them
+(`-p meerkat-mob --features transition-exclusivity-checks,test-support`), and `--tests`
 alone prints Core's whole selection with every member's. Use that form, as
 above, for every test command. The Make targets, the CI planner's rows, the
 Cargo aliases and the Bazel generator pass them already. A test build of such
@@ -505,6 +506,9 @@ meerkat-rpc       → JSON-RPC stdio server (stateful SessionRuntime, IDE/deskto
 meerkat-rest      → Optional REST API server
 meerkat-comms     → Inter-agent communication (Ed25519-signed messaging, transports, trust model)
 meerkat-capabilities → Typed capability vocabulary and feature-owned declaration collection
+meerkat-authorization-contracts → Portable host-trusted authorization contracts
+meerkat-authorization → Process-local generated grant authority
+meerkat-sandbox   → OS enforcement of process confinement requirements
 meerkat-contracts → Wire types, error codes, generated schemas, supervisor bridge protocol
                      (canonical over all surfaces; BridgeCommand/BridgeReply for mob↔runtime boundary)
 meerkat-atif      → ATIF-v1.7 trajectory model and canonical committed-event exporter
@@ -683,6 +687,22 @@ list.
 
 ### GitHub Workflows
 
+**Builder check** (`.github/workflows/builder-check.yml`) runs on every pull
+request and on every push to `main`. Its gate job, `Builder check`, is the
+one status check the rulesets on `main` require of a pull request (until
+4 December 2026 that was `CI gate`). On a pull request it checks formatting
+(`make fmt-check`) and nothing else: it compiles nothing and runs no test. On
+a push to `main` it also compiles the library and binary targets of each
+product (`cargo check`, one job per product: Core, Meta, Connect), so a
+change that breaks the build shows as a failed run on `main` after its merge.
+Two rulesets apply to `main`. `Protect MAIN` requires a pull request (no
+approving review) and the status check `Builder check`, and refuses the
+deletion of `main` and force pushes to it. `Governance paths: owner review,
+builder exempt` requires a code owner's review, which `.github/CODEOWNERS`
+asks for `/.github/` and `/renovate.json` alone (their owner is the
+repository owner); its bypass list holds the GitHub App `meerkat-builder`, so
+a pull request that App merges needs no such review.
+
 **CI** (`.github/workflows/ci.yml`) runs on pushes to `main` and to
 `release/**` integration branches, PRs, and manual dispatch (any other branch
 head runs once, via its PR; a release-branch push runs the same push-only
@@ -695,9 +715,10 @@ stamp only the release hook moves) or `ci/release-candidate` (one line,
 changed only to declare the change's head a candidate: a head that lands
 after the release commit and is to be tagged, or a release's parent that is
 to get a whole-workspace run). A push that changes neither file starts no run
-of either workflow: both push triggers and Meta CI's pull-request trigger
-carry one `paths` filter with the two files. A pull request always starts
-`ci.yml`, so that the required `CI gate` reports by a job of its own; for one
+of `ci.yml` or `meta-ci.yml`: both push triggers and Meta CI's pull-request
+trigger carry one `paths` filter with the two files. A pull request always starts
+`ci.yml`, so that its `CI gate` reports by a job of its own (no ruleset
+requires that check of a pull request any more, so it holds no merge); for one
 that changes neither file the planner plans no lane (`--candidate-only`), only
 the jobs that run on every event run (the change classification, the stagger
 wait, Format + governance, the two planner self-tests, the ratchets job,
@@ -713,9 +734,10 @@ variable
 reads it; Meta CI's jobs that compile Rust on a push or a dispatch read the
 same variable; see `docs/reference/build-and-ci.mdx`, which also says how a
 dispatch on a `rel/**` branch fills the compile cache before a release
-merge). A pull request runs what fits the 20-minute cap from
-the start of the pre-push hook to a green `CI gate`; the push runs every lane,
-and its CI must be green before a release tag (`require_ci_green`):
+merge). A candidate's pull request runs what fits the 20-minute cap from
+the start of the pre-push hook to a green `CI gate`; its push runs every lane,
+and a release tag needs that run green, or failed or capped only in rows the
+release's product does not depend on (`require_ci_green`):
 - `changes` classifies the diff with `scripts/ci-cargo-lanes.mjs --event
   <event>` (fail closed: every Rust-relevant change yields lanes; unmapped
   Rust paths, a missing base, or global build configuration escalate to the
@@ -795,7 +817,10 @@ and its CI must be green before a release tag (`require_ci_green`):
   changed against the crates.io releases of its dependencies
   (`scripts/published_crates_standalone.py floor --product <name>`):
   advisory on pull requests and main pushes, required on the product's own
-  `release/<product>-*` branch and in its release workflow.
+  `release/<product>-*` branch and in its release workflow. In the release
+  workflows of Meta and Connect (the `floor_check` jobs of `meta-release.yml`
+  and `connect-release.yml`) that build runs through
+  `scripts/run-memory-limited` (see the release tag path below).
   `connect-checks` runs Connect's packaging, docs and Console panel checks
   on every change under `connect/`.
 - `fmt-governance` (always): fmt, docs-check, semver self-test, version
@@ -821,7 +846,10 @@ and its CI must be green before a release tag (`require_ci_green`):
   (`scripts/machine-posters-changed`, a separate classifier so poster-only
   changes never start the machine lanes) changed; `make
   runtime-authority-bypass` on every Rust change and every governance change
-  (the audit reads every production Rust source of the workspace).
+  (the audit reads every production Rust source of the workspace), and on the
+  same changes `make wrapper-forwarding-gate` (every production wrapper of a
+  trait declared in `ci/trait-wrapper-forwarding.toml` forwards each method
+  of the trait or lists it there with a reason).
 - `governance-gates`: the typed governance gates (`make rmat-audit
   seam-inventory`; `rmat-audit` runs its three audits concurrently once
   xtask is built) in a job of their own, and
@@ -846,7 +874,12 @@ and its CI must be green before a release tag (`require_ci_green`):
   shards of their own (`CLIPPY_HEAD_SHARDS`) and packs the rest. Its
   `RUSTC_WRAPPER` is `scripts/ci-clippy-sccache-wrapper`, which sends the
   crates Clippy does not lint to sccache as plain rustc so they are cached;
-  the lane's own packages still go through clippy-driver.
+  the lane's own packages still go through clippy-driver. The wrapper lints
+  the library test target of each crate in its `DEP_GRAPH_TEST_TARGETS`
+  (meerkat-meta) with `-C incremental`, whatever the lane's
+  `CARGO_INCREMENTAL` says: without its dependency graph rustc numbers every
+  task of that compilation afresh, and Clippy over that target passes a
+  32-bit limit about an hour in (`assertion failed: value <= 0xFFFF_FF00`).
 - `unit`: `nextest --lib --bins --profile ci-pr` (`fast` plus a 4-minute hung-test kill; a
   row names only the target kinds its packages have, so the binary-only
   rkat and surface-build-fixtures run `--bins`) for
@@ -863,8 +896,21 @@ and its CI must be green before a release tag (`require_ci_green`):
   meerkat-runtime's lane of its own runs as two rows
   (`PARTITIONED_UNIT_PACKAGES`): each builds the crate (10-11 minutes) and
   runs one `--partition hash:k/2` of its tests (7-8 minutes in one job).
+  meerkat-meta's library test binary compiles in three parts
+  (`UNIT_SPLIT_PACKAGES`): each of its unit rows, its feature suites'
+  included, runs as `<row> part k of 3` with `--features
+  unit-split,unit-part-k`. A test module gated to a part compiles only
+  there, an ungated one in every part, under a line budget
+  (`ungated_lines_budget` in `ci/meerkat-meta-unit-parts.json`).
+  `scripts/unit-test-parts.py` keeps the gates and that list: it reads every
+  `mod` of the crate by the compiler's rules and stops on one it cannot
+  read; `apply` writes the gates and the list together, and `check` (run by
+  `make ci-lanes-selftest`) fails when they differ, when a module names a
+  module of another part or when the budget is exceeded
+  (`meta/CONTRIBUTING.md`, "Unit-test modules and parts").
 - Feature-gated unit suites (`FEATURE_UNIT_SUITES` in
-  `scripts/ci-cargo-lanes.mjs`): the unit lanes build default features only,
+  `scripts/ci-cargo-lanes.mjs`): the unit lanes build each package's default
+  features and its own test features (see Build Efficiency) only,
   so each suite adds a `nextest -p <package> --features <list>` row to
   `main-unit` on every Rust-relevant main push, and to a pull request's
   `unit` lane when that package changed outside the meerkat-mob chain
@@ -886,7 +932,16 @@ and its CI must be green before a release tag (`require_ci_green`):
   xtask with machine-authority, also on any `.github/workflows/` or `sdks/`
   edit, because its tests pin the workflows and read the SDK manifests and
   generated types), on main pushes, and on PRs for the suites whose package
-  does not compile meerkat-mob. The lane also runs the reader rows: the
+  does not compile meerkat-mob. Two entries are no nextest rows:
+  `transition-exclusivity-feature-off` and
+  `transition-exclusivity-debug-assertions-off` run
+  `scripts/check-transition-exclusivity-mode <mode>`, which builds
+  machine-dsl-tests' `transition_exclusivity` target with the
+  `transition-exclusivity-checks` feature off, or on with debug assertions
+  off, and runs it (the binary of each mode must hold the lazy-guard no-op
+  control, which a build that checks exclusivity compiles out); a
+  change to meerkat-machine-dsl-core, meerkat-machine-dsl, machine-dsl-tests,
+  that script or `ci.yml` selects them. The lane also runs the reader rows: the
   exact target that reads a changed non-Rust input
   (`scripts/ci-non-rust-readers.json`: docs, skills, CHANGELOG, specs,
   fixtures), with the inventory's features and a filter on the reading
@@ -1064,8 +1119,11 @@ and its CI must be green before a release tag (`require_ci_green`):
   row's member count, so a repack keeps the measurement while the bin's
   heaviest member stays the same), or never measured, start first, and the
   rest and the short lanes wait for the `stagger` job. A red main run is
-  a failed `CI gate` on the main commit and blocks `require_ci_green`.
-- `gate` (`CI gate`, the only required context): fail-closed aggregate; on
+  a failed `CI gate` on the main commit and blocks `require_ci_green`, unless
+  its attestation's product evidence clears the release's product (below).
+- `gate` (`CI gate`; no ruleset requires it of a pull request, see Builder
+  check above, while a release tag reads its verdict on the push run,
+  `require_ci_green`): fail-closed aggregate; on
   pull requests a 1080-second lane execution budget (classification, the
   stagger job for the lanes that wait for it, and each lane's own run time,
   runner queue excluded) and a 1200-second
@@ -1084,13 +1142,16 @@ and its CI must be green before a release tag (`require_ci_green`):
   run, failed runs included; a push or a dispatch is a full validation run
   that only reports the budget (a failure to measure only warns there);
   schema-4 attestation (backend `github-hosted-cargo`) on every push to
-  `main` and to a `release/**` branch that is not cancelled: its
+  `main` and to a `release/**` branch, by each attempt whose gate runs (an
+  attempt cancelled before its gate writes none; a run that concludes
+  cancelled because a row reached its time cap still writes it): its
   `validation_result` is `success` only when the gate succeeded, and its
   `product_evidence` lists each job of the attempt with its conclusion and
   product (the planner's `row_products` for matrix rows, a fixed table in
   `scripts/ci-product-evidence.mjs` for the other jobs, the gate's flagged
   lanes and plan errors), so a release whose product depends on none of the
-  failed rows can still use a failed run (see `require_ci_green` below). A
+  rows that did not succeed can still use a failed run, or one that
+  concluded cancelled at a row's time cap (see `require_ci_green` below). A
   release gate judges that evidence with the release commit's first parent's
   copy of the script, told the commit's changes against that parent (`git
   diff --name-status --no-renames`: a renamed path counts under both names);
@@ -1148,7 +1209,15 @@ witness with its completion proof), `machine-verify-deep` (`make
 machine-verify-deep-compositions`: Deep TLC over the compositions that fit
 the 900 s per-run cap; a capped run fails as TLC INCOMPLETE; then the
 AuthMachine source-credential publication audit with `--whole-domain`, over
-the whole domains of the restore inputs its CI profile samples), `sdk-host`,
+the whole domains of the restore inputs its CI profile samples),
+`machine-verify-exclusivity` (`make machine-verify-exclusivity`, a lane apart
+from the canonical sweep: the generated machines' transition-exclusivity
+companions under bounded TLC with the generator's real TLC controls, in five
+machine groups, each a job with a time limit of its own, at most two at
+once; `machine-verify-exclusivity-aggregate` requires every group, and the
+xtask row `nightly_exclusivity_steps_preserve_the_job_environment` fails a
+step that overrides the job's group selection or TLC opt-in; see
+`docs/reference/machine-authority.mdx`), `sdk-host`,
 `nushell-rows` (`scripts/ci-nightly-nushell-rows.sh`: the shell tool's
 ignored real-shell rows against the one Nushell release
 `ci/nushell-pin.json` pins, with `MEERKAT_REQUIRE_NUSHELL=1`, under which a
@@ -1157,8 +1226,11 @@ row that needs Nushell and finds no `nu` fails; no gate reads its result),
 (`buildbuddy.yml` in `full-fresh` mode: the whole Bazel graph), plus the
 existing `lint` (clippy `--all-targets`), `lint-feature-matrix`,
 `test-feature-matrix`, `test-minimal`, `test-surface-modularity`,
-`e2e-system`, `test-sdk-web`, `wasm-contract`, `check-rust-release-packaging`,
-and cargo-deny sweep.
+`stack-budget-release`, `e2e-system`, `test-sdk-web`, `wasm-contract`,
+`check-rust-release-packaging`, the cargo-deny sweep, the Meta docs mirror
+lag check (`meta-docs-lag`), and two jobs no gate reads: `example-standalone`
+(the standalone example workspaces 034 and 035) and `meta-example-006` (Meta
+example pack 006's keyless script).
 
 **Published crates standalone** (`.github/workflows/published-crates-standalone.yml`,
 daily after nightly's chains and on dispatch) runs
@@ -1177,7 +1249,9 @@ feature when its test targets would build without it. Publication does not
 wait for the census yet: the release gate on a passing run at the release
 commit returns once a nightly run has passed and its duration is measured.
 
-The release tag path requires successful exact-main CI (schema-4 attestation;
+The release tag path requires exact-main CI that `require_ci_green` accepts
+(a successful push run, or a failed or capped one whose product evidence
+clears Core; schema-4 attestation;
 for a maintenance release, the same push CI on `release/<version>`, the
 release branch of the tag's version)
 and then, while `MEERKAT_GCP_BUILDBUDDY_ENABLED` is `true`, runs the full
@@ -1203,6 +1277,18 @@ cross-compiled on an Apple silicon runner (macos-15). The critical archives
 publish as soon as
 their lane passes; the trailing ones are added afterwards, add-only, with the
 complete manifest and the Homebrew formula.
+The Windows cross-build takes one Cargo job per 7 GiB of the runner's memory
+(two on a 16 GB hosted runner) and runs through `scripts/run-memory-limited`,
+as the published-floor builds of the Meta and Connect release workflows do:
+the script tops swap up to 16 GiB, moves the build into a control group that
+may hold the machine's memory less 2 GiB, so that a build that outgrows the
+runner pages or fails with its log and does not take the runner with it, and
+prints a memory reading into the step's log every 60 seconds and once more
+when the build has ended (`scripts/sample-build-memory`). A part the machine
+does not allow is left out with a warning, the limit too where the swap could
+not be topped up (the limit takes 2 GiB of the machine's memory from the
+build, and only the swap makes up for it), and the build's exit status is
+the step's.
 
 **Release semver readiness** (`.github/workflows/release-semver-readiness.yml`)
 is a separate workflow triggered by `Cargo.toml`/`CHANGELOG.md` changes on
@@ -1219,7 +1305,7 @@ or from the release branch of the tag's version; PR and manual artifacts are pre
 
 | Job | Trigger | What it does |
 |-----|---------|-------------|
-| `require_ci_green` | Always | Requires successful exact-main CI for the release commit (a successful push run of `ci.yml` at exactly that commit on `main`, or on `release/<version>` for a maintenance release, `<version>` being the checked-out workspace version; no other branch, pull-request or dispatched run), or a failed run of that kind, or one that concluded cancelled, whose attestation's product evidence shows every failure in rows Core does not depend on (Core depends on its own rows and the downstream type-check rows; `scripts/ci-product-evidence.mjs`, the release commit's first parent's copy, which refuses whatever it cannot attribute: no evidence, a plan error, a release projection, a job of unknown product, a commit that changes what decides the evidence; a run in which a row reached its time cap concludes cancelled with that attestation, a run cancelled before its gate has none and never counts); tag runs also verify its retained exact-tree attestation (schema 4, backend `github-hosted-cargo`; legacy schemas accepted; its ref `main` or that release branch) and, for a `release-projection` attestation, re-verify the reused first-parent run and its attestation with the parent's copies of the scripts; a prebuild dispatch instead verifies its request (on main, no publishing or recovery input, tag not yet created) and waits for nothing |
+| `require_ci_green` | Always | Requires successful exact-main CI for the release commit (a successful push run of `ci.yml` at exactly that commit on `main`, or on `release/<version>` for a maintenance release, `<version>` being the checked-out workspace version; no other branch, pull-request or dispatched run), or a failed run of that kind, or one that concluded cancelled, whose attestation's product evidence shows every failure in rows Core does not depend on (Core depends on its own rows and the downstream type-check rows; `scripts/ci-product-evidence.mjs`, the release commit's first parent's copy, which refuses whatever it cannot attribute: no evidence, a plan error, a release projection, a job of unknown product, a commit that changes what decides the evidence; a run in which a row reached its time cap concludes cancelled with that attestation, an attempt cancelled before its gate has none and never counts, while a later attempt whose gate ran is judged on its own attestation); tag runs also verify its retained exact-tree attestation (schema 4, backend `github-hosted-cargo`; legacy schemas accepted; its ref `main` or that release branch) and, for a `release-projection` attestation, re-verify the reused first-parent run and its attestation with the parent's copies of the scripts; a prebuild dispatch instead verifies its request (on main, no publishing or recovery input, tag not yet created) and waits for nothing |
 | `release_validate_buildbuddy_full` | Tag runs while `MEERKAT_GCP_BUILDBUDDY_ENABLED` is `true` | Runs the whole BuildBuddy/Bazel graph (`buildbuddy.yml`, `full-fresh`) on the release tree |
 | `release_validate_cargo` / `release_validate_buildbuddy` | Eligible manual dispatches; `release_validate_cargo` also on tags whose attestation does not prove its lanes ran, while the self-hosted graph is off | Validate release state through the selected lane; tag runs whose attestation covers those lanes (or with the graph on) reuse exact-tree CI and skip both jobs |
 | `release_validate_gate` | Tags and full/package dispatches | On tags require exact-tree CI plus the full BuildBuddy graph (graph on), or with the graph off pass on a verified attestation that covers the Cargo validation lanes (`release_validate_cargo` otherwise); on manual dispatches accept the selected validation lane; Web-only and asset-only recovery skip it |
@@ -1300,16 +1386,18 @@ Installed via `make install-hooks`. Two stages:
 - `repo-cargo fmt --all`
 - `node scripts/precommit-build-hook.mjs` (runs `scripts/generate-bazel-rust-builds.mjs` to regenerate Bazel rust build metadata when the staged changes, deletions included, touch Cargo metadata, a Rust source under `crates/` or `tests/`, or a generator input; about 5 s. It refuses the commit while a Rust file under `crates/` or `tests/` is not in the index, since the generator would read it from disk)
 - `scripts/sync-meerkat-dogma-skill-docs.sh` (syncs dogma docs into the skill)
+- `scripts/gpt-live-scrub-provider-stream check` (on a staged `tests/integration/fixtures/gpt_live_replay/*.jsonl`: a recorded gpt-live provider stream must be scrubbed of credentials, SDP, host details and voice audio)
 
 **On push** (`pre-push`), sized to finish in a few minutes warm (the CI it
 duplicated is the authority; heavy lanes are CI's, below):
 - Secret detection (gitleaks)
 - Trailing whitespace, end-of-file, YAML/TOML validation, merge conflict check, large file check
 - `repo-cargo fmt --all -- --check`
+- `scripts/sync-meerkat-dogma-skill-docs.sh --check` (verify-only, on every push: a skill copy of the dogma docs that differs from the canonical ones fails the push)
 - `scripts/pre-push-audit-generated-headers.sh`
 - `scripts/pre-push-bridge-no-responsestatus.sh` (thin wrapper over `xtask bridge-classifier`)
 - `scripts/pre-push-bazel-locks.sh` (generated BUILD freshness, offline MODULE.bazel.lock recorded-input check, the release test-code gate `scripts/check-bazel-release-features.py` (every Bazel release build passes `--define=meerkat_release_build=1`, under which no target the shipped binaries link enables a feature from `scripts/non-shipping-features.json`, and no crate_universe repository of an external crate listed there under `external_crate_features` enables one of its listed features: tokio's `test-util`, which `tools/third-party/patches/rules_rust-release-stripped-crate-features.patch` moves behind the release select), `bb mod deps --lockfile_mode=error` when the pinned CLI is present; `--require-bb` makes that last gate mandatory and the release preflight passes it)
-- `scripts/test-lock-consistency-gate.sh`, `scripts/test-bazel-module-lock-gate.sh`, `scripts/test-crate-enumeration-gate.sh`, `scripts/test-crate-license-files-gate.sh` (contract tests: each new release-infra gate must still fail on the defect it was written for)
+- `scripts/test-lock-consistency-gate.sh`, `scripts/test-bazel-module-lock-gate.sh`, `scripts/test-crate-enumeration-gate.sh`, `scripts/test-crate-license-files-gate.sh` (contract tests: each new release-infra gate must still fail on the defect it was written for; the lock gate's test also runs `scripts/test_example_locks.py`: the contracts of the lock files the standalone example workspaces 034 and 035 keep, and a row that fails when one of their manifests lacks a setting of the root's dev or test profile, package overrides included, or gives it another value)
 - `scripts/test_release_stamp_sdk_binary_digests.py` (synthetic releases and a stubbed `gh`, no network; runs when the stamp, wait or SDK client files change: the SDK binary digest stamp writes nothing unless the release manifest is complete for the tag, every `rkat-rpc` archive is within the SDKs' 256 MiB cap, re-hashes to its entry, carries a build attestation from the release workflow and holds exactly one root binary, and both SDK packages carry the tag's version; `verify`, the publish steps' gate, refuses an unstamped, wrong-version, incomplete or different table; the committed digest modules are the unstamped rendering; `scripts/release-await-binary-manifest` fails at once on a failed publisher and counts a failed API call as not yet)
 - `scripts/test-gcp-buildbuddy-workflow-gate.sh` (plans nightly, release and `buildbuddy.yml` jobs with `MEERKAT_GCP_BUILDBUDDY_ENABLED` unset and `true`: unset starts nothing in GCP and tags validate on an exact-tree CI attestation that covers the Cargo validation lanes, with Cargo otherwise; `true` keeps the full-graph route)
 - `scripts/test-gcp-buildbuddy-hardening.sh` (stubbed `gcloud`/`bb`, no network: the self-hosted control plane renders authenticated, TLS-only, executor-authorized config and installs exactly it; `ensure` creates only IAP/executor allows behind an explicit deny, never edits or re-enables a firewall rule, and refuses open, legacy, disabled or drifted rules, VMs, disks and digest-less images; executors get per-secret IAM and gRPCS only; the wrapper never sends an API key to a non-TLS endpoint, and the self-hosted path never uses the BuildBuddy Cloud key)
@@ -1318,17 +1406,20 @@ duplicated is the authority; heavy lanes are CI's, below):
 
 **Manual** (`pre-commit run --hook-stage manual <id> --from-ref <base> --to-ref HEAD`):
 the push stage ran these before 0.9.3, 68-116 minutes of every push on 2026-10-14..16,
-and CI runs each of them before merge or on the push a release tag requires
-green, except the deterministic gate's lib tests under the workspace's unified
-features, which only nightly's workspace unit lane runs:
+and a release candidate's CI runs each of them before merge or on the push
+whose run a release tag needs (for any other change `ci.yml` runs only the
+release contracts of the last entry, until the next candidate's push), except
+the deterministic gate's lib tests under
+the workspace's unified features, which only nightly's workspace unit lane runs:
 - `machine-codegen-drift` / `machine-codegen-verify`: `scripts/pre-push-machines.sh --codegen-only|--verify-only` (machine and protocol codegen under the clean-tree contract; the canonical TLC lane). CI: the `ratchets` job's `machine-check-drift`/`protocol-check-drift` and the `tlc-audits` shards on a machine-authority change; the `machine-verify --all` sweep nightly and on the release gate
 - `cargo-test`: `scripts/pre-push-unit.sh` (deterministic Cargo/nextest gate: when fresh execution is needed, runs workspace unit, integration-fast, HeadCanonical cold-restart, and `e2e-fast` lanes; serializes identical source evidence and retries a timed-out lane once. `MEERKAT_BUILDBUDDY` does not switch this hook's backend). CI: the pull request's unit lanes for the changed packages, the push's `main-unit` and `closure-tests` rows, nightly's workspace unit lane
-- `release-test-code-guards-contract`, `release-doctor-workflow-contract`, `release-find-prebuild-contract`, `release-standalone-gate-contract`, `macos-x86-release-binary-check-contract`, `release-sqlite-profile-check-contract`, `release-registration-check-contract`, `release-asset-provenance-contract`: CI's `Format + governance` job runs these on every pull request (the registration check's contract test as the last section of `scripts/test-release-doctor-workflow-contract.sh`, not as a step of its own)
+- `release-test-code-guards-contract`, `release-doctor-workflow-contract`, `release-find-prebuild-contract`, `release-standalone-gate-contract`, `macos-x86-release-binary-check-contract`, `release-sqlite-profile-check-contract`, `release-registration-check-contract`, `release-asset-provenance-contract`: CI's `Format + governance` job runs these on every pull request (the registration check's contract test as a section of `scripts/test-release-doctor-workflow-contract.sh`, not as a step of its own; another section of it runs `scripts/test_run_memory_limited.py`, the contract of `scripts/run-memory-limited`, through which the Windows cross-build and the published-floor builds of Meta and Connect run)
 
 The manual deterministic gate's source-test cache uses a source fingerprint that excludes
 root `Cargo.lock` and `MODULE.bazel.lock`. On a lock-only cache hit, the current
-lock graph is compiled by the required CI Clippy lanes but is not re-tested locally;
-the reused tests ran against the prior lock graph, and CI remains
+lock graph is compiled by a release candidate's CI Clippy lanes (for any other
+change first by `Builder check`'s compile on the push to `main`) but is not
+re-tested locally; the reused tests ran against the prior lock graph, and CI remains
 authoritative. Fail-closed `release-projection-only` and
 `pre-push-harness-only` classifiers can also reuse existing parent source-test
 evidence; CI's `release-projection` plan uses the same
@@ -1350,15 +1441,23 @@ Run the change-specific regression and required stress checks during development
 For a candidate proceeding through normal commit hooks, one normal push and its
 pull request, use that pull request's CI for overlapping final lint, governance
 and deterministic tests instead of prepending another standalone `make test` or
-`node scripts/affected-tests.mjs --run`. If no pull request will run, retain an appropriate standalone
+`node scripts/affected-tests.mjs --run`. Only a release candidate's pull
+request has those lanes (see GitHub Workflows): for any other pull request
+`ci.yml` plans no lane (its Format + governance job and the planner
+self-tests still run, and hold no merge) and `Builder check` checks
+formatting alone, so no CI lane lints or tests the change before it merges
+and local validation carries it. If no pull request will run, retain an appropriate standalone
 gate before declaring the work qualified. This changes scheduling, not required
 coverage or hook behavior.
 
 Only deduplicate an inventory actually covered by the selected push backend,
 paths, test targets and features. The push hook runs no Clippy, no ratchets
-and no tests: CI runs them before merge (the pull request's Clippy, unit,
-integration, ratchet and TLC lanes) or on the push to `main` (the
-`closure-tests` rows, `main-unit`, the closure and feature checks).
+and no tests: for a release candidate CI runs them before merge (the pull
+request's Clippy, unit, integration, ratchet and TLC lanes) or on the push to
+`main` (the `closure-tests` rows, `main-unit`, the closure and feature
+checks), and for any other change no `ci.yml` lane runs them before the next
+release candidate's push to `main`, which plans every change since the last
+green, attested main commit (nightly's lanes run on `main` every day).
 `scripts/affected-tests.mjs` diffs from `merge-base(origin/main, HEAD)` and adds
 uncommitted changes, which can differ from the dispatcher's remote-ref range.
 The manual deterministic lane covers workspace
@@ -1568,9 +1667,9 @@ When running tests or demos that involve multiple LLM providers/models, use thes
 
 | Provider | Model Name |
 |----------|------------|
-| OpenAI | `gpt-5.6-sol` or `gpt-5.6-terra` or `gpt-5.6-luna` or `gpt-5.6` or `gpt-5.5` or `gpt-5.5-pro` or `gpt-5.4` or `gpt-5.4-mini` or `gpt-5.3-codex` |
-| Gemini | `gemini-4-argon` (paid Gemini API tier) or `gemini-4-carbon` (paid Gemini API tier) or `gemini-4-neon` (paid Gemini API tier; low/medium/high only) or `gemini-4-hydrogen` or `gemini-3.8-flash` or `gemini-3.6-flash` or `gemini-3.5-flash-lite` or `gemini-3.1-flash-lite` or `gemini-3.5-flash` or `gemini-3.1-pro-preview` or `gemini-3.1-flash-lite-preview` |
-| Anthropic | `claude-opus-5-5` or `claude-opus-5` or `claude-fable-5` or `claude-opus-4-8` or `claude-sonnet-5-5` or `claude-sonnet-4-6` or `claude-sonnet-4-5` or `claude-haiku-5-5` |
+| OpenAI | `gpt-6-astra` or `gpt-6-sol` or `gpt-6.1-sol` or `gpt-6.1-terra` or `gpt-6.2-astra` or `gpt-6.2-sol` or `gpt-6-luna` or `gpt-5.6-sol` or `gpt-5.6-terra` or `gpt-5.6-luna` or `gpt-5.6` or `gpt-5.5` or `gpt-5.5-pro` or `gpt-5.4` or `gpt-5.4-mini` or `gpt-5.3-codex` |
+| Gemini | `gemini-4-carbon` (paid Gemini API tier) or `gemini-4-argon` (paid Gemini API tier) or `gemini-4-hydrogen` or `gemini-4-neon` (paid Gemini API tier; low/medium/high only) or `gemini-3.8-flash` or `gemini-3.7-flash` (deprecated by Google, which routes it to `gemini-3.8-flash`) or `gemini-3.6-flash` or `gemini-3.5-flash` (deprecated by Google, which routes it to `gemini-3.6-flash`) or `gemini-3.5-flash-lite` or `gemini-3.1-pro-preview` or `gemini-3.1-flash-lite` or `gemini-3.1-flash-lite-preview` |
+| Anthropic | `claude-fable-5-2` or `claude-fable-5-1` or `claude-fable-5` or `claude-opus-5-5` or `claude-opus-5` or `claude-opus-4-8` or `claude-opus-4-7` or `claude-sonnet-5-5` or `claude-sonnet-5` (legacy, still available) or `claude-sonnet-4-6` or `claude-sonnet-4-5` or `claude-haiku-5-5` or `claude-haiku-4-5-20251001` or `claude-haiku-4-5` or `claude-opus-4-5` |
 
 These are catalog text-model ids (`meerkat-models` is the source of truth; `rkat models` prints the live list); models outside the catalog require a config `[models.<id>]` entry.
 GPT-5.6 is a limited preview; use `gpt-5.5` for generally runnable OpenAI

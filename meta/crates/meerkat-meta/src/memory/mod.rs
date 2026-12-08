@@ -16,6 +16,7 @@ pub mod factory_handle;
 pub mod guards;
 pub mod hygienist;
 pub mod own_memory_only;
+pub(crate) mod prompt_render;
 pub mod records;
 pub mod review;
 pub mod secrets;

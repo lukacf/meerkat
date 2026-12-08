@@ -5389,7 +5389,7 @@ pub mod eval {
 }
 
 #[cfg(test)]
-#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod kept_revision_tests;
 
 #[cfg(test)]

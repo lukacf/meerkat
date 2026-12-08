@@ -2801,6 +2801,24 @@
         ]
       }
     ],
+    "specs/machines/meerkat_machine/": [
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "target",
+        "tests": [
+          "live_context_deferral_profile_preserves_model_and_invariants",
+          "live_context_deferral_tlc_detects_missing_conversation_start",
+          "live_context_deferral_tlc_requires_every_phase"
+        ],
+        "features": [
+          "machine-authority"
+        ],
+        "sources": [
+          "crates/xtask/src/machines/live_context_deferral.rs"
+        ]
+      }
+    ],
     "specs/machines/meerkat_machine/contract.md": [
       {
         "package": "meerkat-runtime",
@@ -2811,6 +2829,42 @@
         ],
         "sources": [
           "crates/meerkat-runtime/tests/core_apply_terminal_truth.rs"
+        ]
+      }
+    ],
+    "specs/machines/meerkat_machine/exclusivity-ci.cfg": [
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "target",
+        "tests": [
+          "live_context_deferral_profile_preserves_model_and_invariants",
+          "live_context_deferral_tlc_detects_missing_conversation_start",
+          "live_context_deferral_tlc_requires_every_phase"
+        ],
+        "features": [
+          "machine-authority"
+        ],
+        "sources": [
+          "crates/xtask/src/machines/live_context_deferral.rs"
+        ]
+      }
+    ],
+    "specs/machines/meerkat_machine/exclusivity.tla": [
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "target",
+        "tests": [
+          "live_context_deferral_profile_preserves_model_and_invariants",
+          "live_context_deferral_tlc_detects_missing_conversation_start",
+          "live_context_deferral_tlc_requires_every_phase"
+        ],
+        "features": [
+          "machine-authority"
+        ],
+        "sources": [
+          "crates/xtask/src/machines/live_context_deferral.rs"
         ]
       }
     ],
@@ -2831,10 +2885,17 @@
         "target": "lib",
         "scope": "target",
         "tests": [
+          "live_context_deferral_profile_preserves_model_and_invariants",
+          "live_context_deferral_tlc_detects_missing_conversation_start",
+          "live_context_deferral_tlc_requires_every_phase",
           "output_paths_land_under_canonical_specs_dirs"
         ],
         "sources": [
+          "crates/xtask/src/machines/live_context_deferral.rs",
           "crates/xtask/src/machines_tests.rs"
+        ],
+        "features": [
+          "machine-authority"
         ]
       }
     ],

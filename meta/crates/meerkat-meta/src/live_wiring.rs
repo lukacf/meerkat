@@ -7800,6 +7800,7 @@ mod tests {
 }
 
 #[cfg(all(test, feature = "openai-live"))]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod live_close_error_code_tests {
     use super::{INTERNAL_ERROR_CODE, INVALID_PARAMS_CODE, live_close_error_code};
     use meerkat::surface::ExperimentalLiveChannelCloseError as CloseError;

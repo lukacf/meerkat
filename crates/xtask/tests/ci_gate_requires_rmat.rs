@@ -1159,9 +1159,9 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
     assert_eq!(strategy["max-parallel"].as_u64(), Some(2));
     let groups = strategy["matrix"]["include"].as_array().expect("groups");
     let expected = [
-        ("meerkat", 40, 1, 19.85),
+        ("meerkat", 45, 1, 19.85 + 100.0),
         ("mob", 40, 1, 19.25),
-        ("workgraph", 85, 1, 889.06),
+        ("workgraph", 100, 1, 889.06 + 300.0),
         ("session_document", 80, 1, 709.41 + 145.0),
         ("remaining", 135, 25, 2012.59 + 10.0),
     ];
@@ -1341,6 +1341,7 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
         .expect("groups");
     let mut semantic_calls = 0;
     let mut oom_calls = 0;
+    let mut claim_calls = 0;
     for group in groups {
         let name = group["group"].as_str().expect("group name");
         let calls = run(name, "", false);
@@ -1367,16 +1368,23 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
                 (0, 0)
             }
         );
+        let claims = calls
+            .matches("--lib workgraph_claim_witness_tlc_controls")
+            .count();
+        assert_eq!(claims, usize::from(name == "workgraph"));
+        claim_calls += claims;
         semantic_calls += semantic;
         oom_calls += oom;
         for line in calls.lines().filter(|line| line.contains("nextest run")) {
             assert!(line.contains("--no-tests=fail --test-threads=1"));
         }
     }
-    assert_eq!((semantic_calls, oom_calls), (1, 1));
+    assert_eq!((semantic_calls, oom_calls, claim_calls), (1, 1, 1));
     let all = run("", "", false);
     assert!(all.contains("--all"));
-    assert_eq!(all.matches("nextest run").count(), 2);
+    assert_eq!(all.matches("nextest run").count(), 3);
+    run("workgraph", "workgraph_claim_witness_tlc_controls", false);
+    assert!(!run("workgraph", "", true).contains("nextest run"));
     let failed = run("session_document", "artifacts_semantic_model", false);
     assert!(!failed.contains("exclusivity_tlc_oom_is_a_visible_failure"));
     run(
@@ -1734,4 +1742,32 @@ fn ci_runs_the_typed_governance_gates_on_governance_changes() {
     ] {
         assert!(ci.contains(contract), "CI must carry `{contract}`");
     }
+}
+
+#[test]
+fn nightly_live_context_deferral_controls_run_only_in_meerkat_group() {
+    let doc = read_workflow(&workflow_yml_path("nightly.yml"));
+    let job = &doc["jobs"]["machine-verify-exclusivity"];
+    let steps = job["steps"].as_array().expect("steps");
+    let controls: Vec<_> = steps
+        .iter()
+        .filter(|step| step["name"].as_str() == Some("Live context deferral witness controls"))
+        .collect();
+    assert_eq!(controls.len(), 1);
+    let control = controls[0];
+    assert_eq!(
+        control["if"].as_str(),
+        Some("${{ matrix.group == 'meerkat' }}")
+    );
+    assert!(control.get("continue-on-error").is_none());
+    assert_eq!(
+        control["run"].as_str(),
+        Some(
+            "./scripts/repo-cargo nextest run -p xtask --features machine-authority --lib live_context_deferral_ --no-tests=fail --test-threads=1"
+        )
+    );
+    assert_eq!(
+        control["env"]["JAVA_TOOL_OPTIONS"].as_str(),
+        Some("${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}")
+    );
 }

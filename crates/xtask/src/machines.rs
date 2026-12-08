@@ -36,6 +36,7 @@ use syn::visit::Visit;
 
 mod detached_delivery;
 mod exclusivity_groups;
+mod live_context_deferral;
 
 #[derive(Debug, Clone, Args)]
 pub struct SelectionArgs {
@@ -575,6 +576,58 @@ fn run_tlc_lane(
             );
             if exclusivity
                 && matches!(profile, VerifyProfile::Ci)
+                && machine.schema.machine.as_str() == "WorkGraphLifecycleMachine"
+                && capture.result.is_ok()
+            {
+                let witness = run_workgraph_claim_witness(
+                    &machine_dir(root, &machine.slug),
+                    &machine.schema,
+                    job_budget,
+                );
+                // Keep the baseline domain census distinct from this additional
+                // profile. Its action evidence is merged only after it passes.
+                for line in witness.output.lines() {
+                    capture.output.push_str("[WorkGraph claim witness] ");
+                    capture.output.push_str(line);
+                    capture.output.push('\n');
+                }
+                capture.result = capture.result.and_then(|mut coverage| {
+                    let witness_coverage = witness.result?.context("claim witness coverage")?;
+                    merge_tlc_coverage(
+                        coverage.get_or_insert_with(TlcCoverageSummary::default),
+                        Some(&witness_coverage),
+                    );
+                    Ok(coverage)
+                });
+            }
+            if exclusivity
+                && matches!(profile, VerifyProfile::Ci)
+                && machine.schema.machine.as_str() == "MeerkatMachine"
+                && capture.result.is_ok()
+            {
+                let witness = live_context_deferral::run(
+                    &machine_dir(root, &machine.slug),
+                    &machine.schema,
+                    job_budget,
+                );
+                // Keep the original payload-domain census separate from the
+                // explicit-payload witness. Only successful action hits join.
+                for line in witness.output.lines() {
+                    capture.output.push_str("[Context deferral witness] ");
+                    capture.output.push_str(line);
+                    capture.output.push('\n');
+                }
+                capture.result = capture.result.and_then(|mut coverage| {
+                    let witness_coverage = witness.result?.context("context-deferral coverage")?;
+                    merge_tlc_coverage(
+                        coverage.get_or_insert_with(TlcCoverageSummary::default),
+                        Some(&witness_coverage),
+                    );
+                    Ok(coverage)
+                });
+            }
+            if exclusivity
+                && matches!(profile, VerifyProfile::Ci)
                 && machine.schema.machine.as_str() == "DetachedJobMachine"
                 && capture.result.is_ok()
             {
@@ -847,6 +900,132 @@ fn machine_profile_config(profile: VerifyProfile, exclusivity: bool) -> &'static
         (VerifyProfile::Deep, true) => "exclusivity-deep.cfg",
         (_, false) => lane_profile_config(profile),
     }
+}
+
+const WORKGRAPH_CLAIM_WITNESS_ACTIONS: &[&str] = &[
+    "ClaimOpen",
+    "ClassifyConfirmationAdmissionEvidenceKindInProgress",
+    "ClassifyConfirmationAdmissionPrincipalKindMismatchInProgress",
+    "ClassifyConfirmationAdmissionPrincipalRequiredInProgress",
+    "ClassifyConfirmationAdmissionSelfAttestEmptyInProgress",
+    "ClassifyConfirmationAdmissionSupervisorMismatchInProgress",
+];
+
+/// A supplemental profile, not a replacement for the canonical CI sweep.
+/// One typed principal sample lets Create/Claim reach InProgress. Two steps
+/// suffice to examine the confirmation guards there, including the ambiguity
+/// witness that does not consume an original model step.
+fn workgraph_claim_profile(model: &str, companion: &str, config: &str) -> Result<(String, String)> {
+    const OWNERS: &str = "ExclusivityClaimWitnessOwnerValues";
+    const BOUND: &str = "ExclusivityClaimWitnessStateConstraint";
+    for name in [OWNERS, BOUND] {
+        if [model, companion].iter().any(|source| {
+            source
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(|identifier| identifier == name)
+        }) {
+            bail!("claim witness operator collides with generated identifier {name}");
+        }
+    }
+    let mut config = config.to_owned();
+    for (from, to) in [
+        (
+            "  WorkOwnerKeyValues <- WorkOwnerKeyValuesCi\n",
+            format!("  WorkOwnerKeyValues <- {OWNERS}\n"),
+        ),
+        ("  CiStateConstraint\n", format!("  {BOUND}\n")),
+    ] {
+        if config.matches(from).count() != 1 {
+            bail!("claim witness requires exactly one config anchor {from:?}");
+        }
+        config = config.replacen(from, &to, 1);
+    }
+    let (body, footer) = companion
+        .trim_end()
+        .rsplit_once('\n')
+        .context("claim witness companion has no module footer")?;
+    if footer.len() < 4 || !footer.bytes().all(|byte| byte == b'=') {
+        bail!("claim witness companion has an invalid module footer");
+    }
+    // Take the sample from the generated typed domain. No guard, action,
+    // initializer or original invariant is rewritten by this profile.
+    let companion = format!(
+        "{body}\n\n{OWNERS} == LET owners == {{owner \\in WorkOwnerKeyValuesDeep : owner.kind = \"Principal\"}} IN IF owners = {{}} THEN {{}} ELSE {{CHOOSE owner \\in owners : TRUE}}\n{BOUND} == CiStateConstraint /\\ model_step_count <= 2\n{footer}\n"
+    );
+    Ok((companion, config))
+}
+
+fn ensure_workgraph_claim_witness_coverage(
+    schema: &MachineSchema,
+    coverage: &TlcCoverageSummary,
+) -> Result<()> {
+    let wrappers = machine_exclusivity_transition_names(schema)?;
+    for action in WORKGRAPH_CLAIM_WITNESS_ACTIONS {
+        let wrapper = wrappers
+            .get(*action)
+            .with_context(|| format!("claim witness action {action} missing from the catalog"))?;
+        if coverage
+            .counts_by_operator
+            .get(wrapper)
+            .is_none_or(|counts| counts.evaluations == 0)
+        {
+            bail!("claim witness did not generate a checked successor for {action}");
+        }
+    }
+    Ok(())
+}
+
+fn run_workgraph_claim_witness(
+    machine_dir: &Path,
+    schema: &MachineSchema,
+    budget: TlcRunBudget,
+) -> TlcCapture {
+    let dir = match verification_metadir("workgraph-claim-witness-inputs", VerifyProfile::Ci) {
+        Ok(dir) => dir,
+        Err(error) => {
+            return TlcCapture {
+                output: String::new(),
+                result: Err(error),
+            };
+        }
+    };
+    let mut output = String::new();
+    let result = (|| {
+        fs::create_dir_all(&dir)?;
+        let model = fs::read_to_string(machine_dir.join("model.tla"))?;
+        let companion = fs::read_to_string(machine_dir.join("exclusivity.tla"))?;
+        let config = fs::read_to_string(machine_dir.join("exclusivity-ci.cfg"))?;
+        let (companion, config) = workgraph_claim_profile(&model, &companion, &config)?;
+        fs::write(dir.join("model.tla"), model)?;
+        fs::write(dir.join("exclusivity.tla"), companion)?;
+        fs::write(dir.join("exclusivity-ci.cfg"), config)?;
+        let capture = run_tlc_capture(
+            &dir,
+            "workgraph-claim-witness",
+            "exclusivity-ci.cfg",
+            VerifyProfile::Ci,
+            TlcRunBudget {
+                cap: budget.cap.min(Duration::from_mins(15)),
+                ..budget
+            },
+            true,
+        );
+        output = capture.output;
+        let coverage = capture
+            .result?
+            .context("claim witness TLC counters missing")?;
+        ensure_workgraph_claim_witness_coverage(schema, &coverage)?;
+        output.push_str("claim witness: ClaimOpen and all five InProgress confirmation guards generated checked successors\n");
+        Ok(Some(coverage))
+    })();
+    if dir.exists()
+        && let Err(error) = fs::remove_dir_all(&dir)
+    {
+        output.push_str(&format!(
+            "warning: claim witness cleanup failed: {error:#}\n"
+        ));
+    }
+    TlcCapture { output, result }
 }
 
 fn lane_profile_config(profile: VerifyProfile) -> &'static str {
@@ -4972,7 +5151,6 @@ fn check_exclusivity_action_ratchet(
     let ceiling = match schema.machine.as_str() {
         "MeerkatMachine" => 200,
         "MobMachine" => 95,
-        "WorkGraphLifecycleMachine" => 4,
         _ => 0,
     };
     if census.neither > ceiling {

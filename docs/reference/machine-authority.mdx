@@ -904,7 +904,7 @@ those controls; set `MACHINE_EXCLUSIVITY_GROUP=mob` to run a single group.
 
 At most two groups run concurrently. Each runner uses one TLC process
 with four workers, a 10 GiB heap and a 512 MiB young generation. Group limits
-are 40, 40, 85, 80 and 135 minutes respectively. These are projections: scale
+are 45, 40, 100, 80 and 135 minutes respectively. These are projections: scale
 the measured group and control time by the slow hosted factor 2.13, add 30
 minutes for setup, then allow at least 1.3 times that whole figure. Every later
 coverage addition must recalculate its group's budget. The coverage
@@ -959,14 +959,34 @@ allowance. The Mob count includes 47 pairs whose record domains alias empty
 operators, not just literal empty sets in the configuration. A per-machine
 ratchet rejects increases; lower its ceiling when coverage improves.
 
-The action-firing ratchet separately starts at 200 pairs with neither arm
-firing for MeerkatMachine, 95 for MobMachine and 4 for WorkGraphLifecycleMachine
-(zero for every other machine): 299 of 366 in total. Combining the original
-census with the supplemental delivery run below gives 67 pairs with at least
-one arm firing, including 53 with both; other machines reuse the original
-census. This
-is a different measurement from the 284 pairs blocked by empty domains.
-The nightly lane does not claim that all 366 pairs have been exercised.
+WorkGraph's CI companion also runs a supplemental claim profile. The ordinary
+CI owner domain is empty, so it cannot reach `InProgress` through `ClaimOpen`.
+The supplement selects one principal from the generated typed Deep domain and
+adds a two-step constraint to the existing CI constraint. It preserves the
+original initializer, guards, actions and invariants. It must generate checked
+successors for `ClaimOpen` and all five `InProgress` confirmation guards;
+successful TLC completion alone is insufficient. Its action evidence is merged
+only after these requirements pass, while its domain census remains separate
+from the baseline census. The supplement has a 900-second cap, further bounded
+by the caller's per-run cap, and uses the same worker and heap settings.
+
+This removes the four WorkGraph pairs for which neither action fired. The
+action-firing ratchet now allows 200 such pairs for MeerkatMachine and 95 for
+MobMachine, and zero for every other machine: 295 of 366 in total. This is a
+different measurement from the 284 pairs blocked by empty domains. The nightly
+lane does not claim that all 366 pairs have been exercised, or that one
+representative owner establishes coverage of every claim.
+
+The nightly also runs real TLC controls for the claim profile. Removing its
+owner sample or preventing exploration of `InProgress` leaves TLC green but
+must fail the action-coverage gate. These controls distinguish the absence of
+an invariant violation from evidence that the required guards were reached.
+
+Including the context-deferral and delivery witnesses, the observed joined
+census is 83 pairs with at least one arm firing, including 72 with both. The claim controls run
+only in the WorkGraph group (or an ungrouped local run), with `--no-tests=fail`. Its 100-minute budget includes
+300 additional local seconds for the witness and controls under the existing
+slow-runner projection and setup margin.
 
 DetachedJobMachine has a supplemental CI-profile run with `StringValues =
 {"terminal"}`. The existing `{"alpha"}` run remains: it reaches notification
@@ -992,6 +1012,36 @@ MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo test \
 
 The controls require the intended invariant violation for each defect; an
 unrelated parser error or failed process does not count as detecting it.
+
+MeerkatMachine also checks `live_provider_turn_requires_started_conversation`:
+recording a provider turn records the same channel's conversation start, and
+later actions only remove provider turns or add conversation-start facts.
+This separates context append deferred by a turn from append waiting for a
+conversation in Idle, Attached and Running. Those three baseline pairs name
+the invariant.
+
+A supplemental context-deferral witness starts at the original initialization,
+uses original lifecycle actions to construct an attached live channel, then
+branches into Idle, Attached and Running. In each phase it queues text-chat
+context, reaches conversation deferral, records a provider turn, and reaches
+turn deferral. It retains all generated invariants and Deep profile cardinality
+bounds, with a 24-step limit, unchanged CI parameter domains and explicit
+singleton payloads. The model and
+guards are unchanged; the supplemental next relation selects the witness
+paths. This checks these paths, not all live-channel states or input values.
+The original CI-profile run remains separate.
+With the witness, MeerkatMachine has 14 pairs with at least one arm firing,
+4 with both and 188 with neither, among its 202 unresolved pairs. This reaches
+an arm in 12 previously unfired pairs. The shared Deep-profile allowance stays
+at 200; the nine required witness actions have their own fail-closed gate.
+
+All nine phase-specific deferral/provider-start actions must generate checked
+successors. The controls demonstrate that removing the Running branch passes
+TLC's invariants but fails that reachability requirement, and omitting the
+conversation-start update fails the named invariant. The Meerkat group alone
+runs the controls with `--no-tests=fail`; its 45-minute budget reserves another
+100 local seconds for the witness and controls under the existing slow-runner
+projection and setup margin.
 
 ### What the models do not check
 

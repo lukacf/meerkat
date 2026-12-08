@@ -5826,9 +5826,12 @@ wherever a rule grants, or denies, `agent.view`), and
 otherwise to any Console caller. In both cases the memory of an agent
 private to a person is shown to no other person except an access admin named
 in `admins`. The panel's list of open usage-audit verdicts
-(`meta/memory/panel/audit_verdicts`) no longer names a forgotten record; the
-verdict's row, with the steward's rationale, stays in the realm's database
-until the record is purged. A purge is a call of its own, separate from `forget`:
+(`meta/memory/panel/audit_verdicts`) leaves out a verdict of a forgotten
+record; the verdict's row, with the steward's rationale, stays in the
+realm's database until the record is purged. A verdict on an earlier version
+of a forgotten record, one that an update replaced and that was not purged,
+stays listed until a purge removes that version too. A purge is a call of
+its own, separate from `forget`:
 [`meta/agent_memory/purge`](#meta%2Fagent_memory%2Fpurge) blanks the content
 of a retired record on a gateway that advertises it in `meta/capabilities`,
 and a release before that call has none that erases one record. See

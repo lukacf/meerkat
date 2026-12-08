@@ -62,16 +62,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   record that was forgotten or purged (`meta/memory/panel/audit_verdicts`),
   and such verdicts take no place in the list's `limit`. Until now it
   listed them, with the steward's rationale, to callers who may read the
-  record's scope, also after the record was purged. Forgetting still
-  erases nothing: the verdict's row and its rationale stay in the realm's
-  memory database until the record is purged, as the record's own text
-  does.
+  record's scope, also after the record was purged. A verdict on an
+  earlier version of a forgotten record, one that an update replaced and
+  that was not purged, stays listed until a purge removes that version
+  too. Forgetting still erases nothing: the verdict's row and its
+  rationale stay in the realm's memory database until the record is
+  purged, as the record's own text does.
 - Rationale that earlier purges left is blanked for the launch's memory
   realm at the next start of a launch that speaks for its composition (a
   candidate launch reads and writes nothing for it), and in any realm by
-  the next purge made there. Nothing changes in the stored shape: a
-  blanked rationale is an empty text in the same column, and an earlier
-  release reads it as such.
+  the next purge of a forgotten record made there. A dream that is under
+  way during a purge can still save a verdict on the purged record
+  afterwards, with a rationale written from what it read before the
+  purge: the list does not show that verdict, and its rationale stays in
+  the realm's memory database until one of the same two steps blanks it.
+  Nothing changes in the stored shape: a blanked rationale is an empty
+  text in the same column, and an earlier release reads it as such.
 
 ### Fixed
 

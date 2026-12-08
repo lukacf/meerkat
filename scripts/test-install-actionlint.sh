@@ -944,6 +944,9 @@ jobs:
             uses: ./nor-this-one
     steps:
       - run: echo x
+      - name: >-
+          A name written as a block scalar
+        uses: ./.github/actions/no-such-action
 EOF
 run_lint lint-unread-uses unread-uses "$STANDINS/pinned"
 check "lint-unread-uses: a \`uses\` in a form the checks do not read is exit 1" exit_is 1
@@ -952,8 +955,10 @@ for found in "7:7" "8:7" "9:7" "11:7" "23:7" "24:7" "25:7" "26:7"; do
 done
 check "lint-unread-uses: and nowhere else (the lines of a script, a step in the one form)" \
   test "$(grep -c -F '[unread-uses]' "$case_dir/stdout")" = 8
-check "lint-unread-uses: a line of a script is no missing action either" \
-  test "$(grep -c -F '[missing-local-target]' "$case_dir/stdout")" = 0
+check "lint-unread-uses: the key after a block scalar, at the column of the scalar's key, is read again" has_line stdout \
+  ".github/workflows/forms.yml:45:15: \"./.github/actions/no-such-action\" ${missing}"
+check "lint-unread-uses: a line of a script is no missing action" \
+  test "$(grep -c -F '[missing-local-target]' "$case_dir/stdout")" = 1
 
 # The same for `on:`: an event the reader cannot read as a plain name (a YAML
 # escape in the key or the name, an alias, an anchor, a tag, a block scalar,

@@ -53826,6 +53826,28 @@ struct RuntimeParityMachineReport {
     after: RuntimeModeledStateSummary,
     /// Every State field the call changed, compared or not, by name.
     changed_fields: Vec<String>,
+    /// What a fork of the authority, taken right before the call, answers
+    /// to the inputs the call stages. `None` where the audit has no typed
+    /// form of one of them.
+    fork: Option<RuntimeParityForkReport>,
+}
+
+/// The inputs a probed call stages, applied in order to a fork of the
+/// authority taken right before the call. It shows what the authority
+/// itself answers to each, with nothing of the shell in between, and
+/// whether the list is what the shell staged: applied to the fork, it must
+/// leave exactly the State the real call left.
+#[derive(Debug, Clone, Serialize)]
+struct RuntimeParityForkReport {
+    /// One line per applied input: its name and the authority's answer.
+    steps: Vec<String>,
+    /// The input the fork refused. The replay ends there, as the shell's
+    /// staging does.
+    refused: Option<String>,
+    /// The fields in which the fork's State after the replay differs from
+    /// the State the call left. Empty: the list did to the State exactly
+    /// what the call did.
+    differs_in: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -54056,6 +54078,12 @@ struct RuntimeModeledStateSchemaReport {
     detail: String,
     result_summary: Option<String>,
     kernel: RuntimeKernelOutcome,
+    /// The inputs the oracle was asked in order, each with the transition it
+    /// fired or its refusal: the inputs the probed call stages.
+    replayed: Vec<String>,
+    /// The transition the oracle fired for the input of the probe's own
+    /// command, where the staged inputs hold it and the oracle fired it.
+    own_transition: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -55032,8 +55060,20 @@ fn runtime_modeled_tool_filter_all_inner() -> KernelValue {
     KernelValue::String("All".to_string())
 }
 
+/// The names of a tool filter in the shape the machine carries the tool name
+/// domain everywhere else (the keys of witness and catalog maps, the
+/// deferred name sets): the named `ToolName` value. The oracle compares
+/// values structurally, so a filter whose names were bare strings would not
+/// meet the keys of a witness map where a guard joins the two.
 fn runtime_modeled_tool_filter_names(values: impl Iterator<Item = String>) -> KernelValue {
-    KernelValue::Set(values.map(KernelValue::String).collect())
+    KernelValue::Set(
+        values
+            .map(|name| KernelValue::Named {
+                type_name: runtime_parity_named_type("ToolName"),
+                value: Box::new(KernelValue::String(name)),
+            })
+            .collect(),
+    )
 }
 
 fn runtime_modeled_tool_filter_inner_from_domain(filter: &meerkat_core::ToolFilter) -> KernelValue {
@@ -55127,6 +55167,13 @@ fn runtime_modeled_tool_filter_json_from_inner(value: &KernelValue) -> serde_jso
                                 KernelValue::String(name) => {
                                     Some(serde_json::Value::String(name.clone()))
                                 }
+                                // A name carried as the named `ToolName`.
+                                KernelValue::Named { value, .. } => match value.as_ref() {
+                                    KernelValue::String(name) => {
+                                        Some(serde_json::Value::String(name.clone()))
+                                    }
+                                    _ => None,
+                                },
                                 _ => None,
                             })
                             .collect::<Vec<_>>(),
@@ -56046,14 +56093,27 @@ fn runtime_modeled_kernel_input_for(
     probe: RuntimeParityProbeInput,
     runtime: Option<&RuntimeParityInvocationReport>,
 ) -> Result<KernelInput, String> {
-    let variant_name = runtime_parity_probe_input_variant(probe).as_str();
+    runtime_modeled_kernel_input_from_pins(
+        schema,
+        runtime_parity_probe_input_variant(probe).as_str(),
+        runtime_modeled_probe_arguments(before, probe, runtime),
+    )
+}
+
+/// The oracle input `variant_name` with `pins` as its arguments and the
+/// oracle's typed default for every other declared field. A pin the input
+/// does not declare is an error.
+fn runtime_modeled_kernel_input_from_pins(
+    schema: &MachineSchema,
+    variant_name: &str,
+    mut pins: BTreeMap<&'static str, RuntimeModeledPin>,
+) -> Result<KernelInput, String> {
     let declared = schema
         .inputs
         .variant_named(variant_name)
         .map_err(|err| err.to_string())?;
     let variant = meerkat_machine_schema::identity::InputVariantId::parse(variant_name)
         .map_err(|err| err.to_string())?;
-    let mut pins = runtime_modeled_probe_arguments(before, probe, runtime);
     let mut fields = BTreeMap::new();
     for field in &declared.fields {
         let value = match pins.remove(field.name.as_str()) {
@@ -56070,7 +56130,7 @@ fn runtime_modeled_kernel_input_for(
     }
     if let Some(stray) = pins.keys().next() {
         return Err(format!(
-            "{probe:?} pins `{stray}`, which `{variant_name}` does not declare"
+            "an argument `{stray}` is pinned, which `{variant_name}` does not declare"
         ));
     }
 
@@ -59505,6 +59565,300 @@ fn runtime_parity_run_interrupt(probe: RuntimeParityProbeInput) -> RuntimeParity
     }
 }
 
+/// One machine input a probed call stages. Most calls stage exactly the
+/// input of their own command; [`runtime_parity_staged_inputs`] names the
+/// calls that stage others around it or in its place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuntimeParityStagedInput {
+    /// The input of the probe's own command, with the arguments it sends.
+    Own,
+    RegisterSession,
+    StopRuntimeExecutor,
+    RuntimeExecutorExited,
+    AttachSessionIngress,
+    SpawnDrain,
+    StageVisibilityFilter,
+    BeginUnregisterSession,
+    RuntimeLoopStoppedForUnregister,
+    CommsDrainExitedForUnregister,
+    CompletionWaitersResolvedForUnregister,
+}
+
+impl RuntimeParityStagedInput {
+    /// The machine input the step stages.
+    fn input_variant(self, probe: RuntimeParityProbeInput) -> SchemaMeerkatMachineInputVariant {
+        match self {
+            Self::Own => runtime_parity_probe_input_variant(probe),
+            Self::RegisterSession => SchemaMeerkatMachineInputVariant::RegisterSession,
+            Self::StopRuntimeExecutor => SchemaMeerkatMachineInputVariant::StopRuntimeExecutor,
+            Self::RuntimeExecutorExited => SchemaMeerkatMachineInputVariant::RuntimeExecutorExited,
+            Self::AttachSessionIngress => SchemaMeerkatMachineInputVariant::AttachSessionIngress,
+            Self::SpawnDrain => SchemaMeerkatMachineInputVariant::SpawnDrain,
+            Self::StageVisibilityFilter => SchemaMeerkatMachineInputVariant::StageVisibilityFilter,
+            Self::BeginUnregisterSession => {
+                SchemaMeerkatMachineInputVariant::BeginUnregisterSession
+            }
+            Self::RuntimeLoopStoppedForUnregister => {
+                SchemaMeerkatMachineInputVariant::RuntimeLoopStoppedForUnregister
+            }
+            Self::CommsDrainExitedForUnregister => {
+                SchemaMeerkatMachineInputVariant::CommsDrainExitedForUnregister
+            }
+            Self::CompletionWaitersResolvedForUnregister => {
+                SchemaMeerkatMachineInputVariant::CompletionWaitersResolvedForUnregister
+            }
+        }
+    }
+}
+
+/// The machine inputs the probed call of `probe` stages from `phase`, in
+/// the order the shell stages them. Where it is not the one input of the
+/// probe's own command, the list is stated here, and the audit proves it:
+/// applied to a fork of the authority it must leave exactly the State the
+/// real call left (see [`RuntimeParityForkReport`]).
+///
+/// The lists were read off the shell and measured once with a temporary log
+/// in the counted door helpers of `session_quiescence::doors`, which saw
+/// every door call of each probed call.
+fn runtime_parity_staged_inputs(
+    phase: RuntimeParityPhase,
+    probe: RuntimeParityProbeInput,
+) -> Vec<RuntimeParityStagedInput> {
+    use RuntimeParityPhase as Phase;
+    use RuntimeParityProbeInput as Probe;
+    use RuntimeParityStagedInput as Staged;
+
+    match (probe, phase) {
+        // The shell registers before it prepares, in every phase: the
+        // machine owns whether that registration restates the entry or
+        // revives a stopped one.
+        (Probe::PrepareBindings, _) => vec![Staged::RegisterSession, Staged::Own],
+        // The ingress is attached and its drain spawned in the same call.
+        (Probe::SetPeerIngressContext, _) => vec![
+            Staged::Own,
+            Staged::AttachSessionIngress,
+            Staged::SpawnDrain,
+        ],
+        // The command hands the call to the tool visibility owner, which
+        // stages StageVisibilityFilter and never the input of the command's
+        // own name.
+        (Probe::StagePersistentFilter, _) => vec![Staged::StageVisibilityFilter],
+        // A stop is followed by the executor's exit, which terminalizes. A
+        // stop behind a run in flight is deferred and nothing follows it; a
+        // stop of a stopped registration is answered from the stop that
+        // completed and stages nothing.
+        (Probe::StopRuntimeExecutor, Phase::Idle | Phase::Retired) => {
+            vec![Staged::Own, Staged::RuntimeExecutorExited]
+        }
+        (Probe::StopRuntimeExecutor, Phase::Attached) => vec![
+            Staged::Own,
+            Staged::RuntimeExecutorExited,
+            Staged::RuntimeExecutorExited,
+        ],
+        (Probe::StopRuntimeExecutor, Phase::Stopped) => Vec::new(),
+        // An unregister opens the drain window, closes its three
+        // obligations (the runtime loop's exit among them) and only then
+        // unregisters. With an executor attached it stops the executor
+        // first. From Running the run's commit comes in between: that cell
+        // keeps the one input and its uncompared changes are listed.
+        (Probe::UnregisterSession, Phase::Idle | Phase::Retired | Phase::Stopped) => vec![
+            Staged::BeginUnregisterSession,
+            Staged::RuntimeLoopStoppedForUnregister,
+            Staged::CommsDrainExitedForUnregister,
+            Staged::RuntimeExecutorExited,
+            Staged::CompletionWaitersResolvedForUnregister,
+            Staged::Own,
+        ],
+        (Probe::UnregisterSession, Phase::Attached) => vec![
+            Staged::BeginUnregisterSession,
+            Staged::StopRuntimeExecutor,
+            Staged::RuntimeExecutorExited,
+            Staged::RuntimeLoopStoppedForUnregister,
+            Staged::CommsDrainExitedForUnregister,
+            Staged::RuntimeExecutorExited,
+            Staged::CompletionWaitersResolvedForUnregister,
+            Staged::Own,
+        ],
+        _ => vec![Staged::Own],
+    }
+}
+
+/// Whether the staged inputs of the cell are stated: anything but the one
+/// input of the probe's own command. A stated list must be proven by the
+/// fork.
+fn runtime_parity_staged_inputs_are_stated(
+    phase: RuntimeParityPhase,
+    probe: RuntimeParityProbeInput,
+) -> bool {
+    runtime_parity_staged_inputs(phase, probe) != [RuntimeParityStagedInput::Own]
+}
+
+/// The typed input of one staged step, built the way the shell builds it
+/// from the State the step meets. `state` is the fork's State before the
+/// step. `left` is the State the real call left, read for the two values
+/// the shell mints itself: the comms runtime id of the ingress and the mode
+/// of its drain. `None`: the audit has no typed form of the step.
+fn runtime_parity_typed_staged_input(
+    step: RuntimeParityStagedInput,
+    probe: RuntimeParityProbeInput,
+    fixture: &RuntimeParityFixture,
+    state: &mm_dsl::MeerkatMachineState,
+    left: &mm_dsl::MeerkatMachineState,
+) -> Option<mm_dsl::MeerkatMachineInput> {
+    use RuntimeParityProbeInput as Probe;
+    use RuntimeParityStagedInput as Staged;
+    use mm_dsl::MeerkatMachineInput as Input;
+
+    let session_id = mm_dsl::SessionId::from_domain(&fixture.session_id);
+    Some(match step {
+        Staged::RegisterSession => Input::RegisterSession {
+            session_id,
+            // The shell restates the epoch of the entry it registered.
+            runtime_epoch_id: state.active_runtime_epoch_id.clone(),
+            initial_run_start_holds: BTreeSet::new(),
+        },
+        Staged::StopRuntimeExecutor => Input::StopRuntimeExecutor {
+            reason: "runtime parity probe".to_string(),
+        },
+        Staged::RuntimeExecutorExited => Input::RuntimeExecutorExited,
+        Staged::AttachSessionIngress => Input::AttachSessionIngress {
+            comms_runtime_id: left.peer_ingress_comms_runtime_id.clone()?,
+        },
+        Staged::SpawnDrain => Input::SpawnDrain {
+            mode: left.drain_mode?,
+        },
+        Staged::StageVisibilityFilter => {
+            // The filter and witnesses of the probe's command; the owner
+            // sends the witnesses the machine holds together with the new.
+            let filter =
+                meerkat_core::ToolFilter::Deny(["probe_tool".to_string()].into_iter().collect());
+            let mut witnesses = state.filter_visibility_witnesses.clone();
+            witnesses.extend(runtime_parity_witnesses().iter().map(|(name, witness)| {
+                (name.clone(), mm_dsl::ToolVisibilityWitness::from(witness))
+            }));
+            Input::StageVisibilityFilter {
+                filter: mm_dsl::ToolFilter::from(&filter),
+                witnesses,
+            }
+        }
+        Staged::BeginUnregisterSession => Input::BeginUnregisterSession {
+            session_id,
+            // The shell observes the binding it unregisters.
+            agent_runtime_id: state.active_runtime_id.clone(),
+            fence_token: state.active_fence_token,
+            generation: state.active_runtime_generation,
+            runtime_epoch_id: state.active_runtime_epoch_id.clone(),
+            queued_inputs: mm_dsl::UnregisterQueuedInputsDisposition::Stop,
+            requeue_max_age_ms: 0,
+        },
+        Staged::RuntimeLoopStoppedForUnregister => Input::RuntimeLoopStoppedForUnregister {
+            session_id,
+            forced_abort: false,
+        },
+        Staged::CommsDrainExitedForUnregister => Input::CommsDrainExitedForUnregister {
+            session_id,
+            forced_abort: false,
+        },
+        Staged::CompletionWaitersResolvedForUnregister => {
+            Input::CompletionWaitersResolvedForUnregister { session_id }
+        }
+        Staged::Own => match probe {
+            Probe::PrepareBindings => Input::PrepareBindings {
+                // A standalone placement: the session's logical runtime at
+                // fence 0 and generation 0, under the registration's epoch.
+                agent_runtime_id: mm_dsl::AgentRuntimeId::from_domain(&fixture.runtime_id),
+                fence_token: mm_dsl::FenceToken::from(0u64),
+                generation: Some(mm_dsl::Generation::from(0u64)),
+                runtime_epoch_id: state.active_runtime_epoch_id.clone(),
+                session_id,
+                residency_owner: mm_dsl::SessionResidencyOwner::Session,
+            },
+            Probe::SetPeerIngressContext => Input::SetPeerIngressContext { keep_alive: true },
+            Probe::StopRuntimeExecutor => Input::StopRuntimeExecutor {
+                reason: "runtime parity probe".to_string(),
+            },
+            Probe::UnregisterSession => Input::UnregisterSession {
+                session_id,
+                agent_runtime_id: state.active_runtime_id.clone(),
+                fence_token: state.active_fence_token,
+                generation: state.active_runtime_generation,
+                runtime_epoch_id: state.active_runtime_epoch_id.clone(),
+            },
+            Probe::RequestDeferredTools => {
+                // The owner sends the authorities the machine has staged
+                // together with the new.
+                let mut authorities = state.staged_deferred_authorities.clone();
+                authorities.extend(runtime_parity_load_authorities().iter().map(|authority| {
+                    (
+                        authority.name.clone(),
+                        mm_dsl::ToolVisibilityWitness::from(&authority.witness),
+                    )
+                }));
+                Input::RequestDeferredTools { authorities }
+            }
+            Probe::Ingest => Input::Ingest {
+                session_id,
+                runtime_id: mm_dsl::AgentRuntimeId::from_domain(&fixture.runtime_id),
+                // The shell reads the binding back from the authority; an
+                // absent fence token is sent as 0.
+                fence_token: state.active_fence_token.unwrap_or_default(),
+                generation: state.active_runtime_generation,
+                runtime_epoch_id: state.active_runtime_epoch_id.clone(),
+                work_id: mm_dsl::WorkId::from_domain(
+                    runtime_parity_prompt("runtime parity ingest").id(),
+                ),
+                origin: mm_dsl::WorkOrigin::Ingest,
+            },
+            _ => return None,
+        },
+    })
+}
+
+/// The first word of a value's `Debug` text: the name of an enum variant.
+fn runtime_parity_debug_head(value: &impl std::fmt::Debug) -> String {
+    let text = format!("{value:?}");
+    let end = text.find([' ', '{', '(']).unwrap_or(text.len());
+    text[..end].to_string()
+}
+
+/// Applies the inputs the cell's probed call stages to `fork`, a fork of
+/// the authority taken right before the call, and compares the State the
+/// fork ends in with `left`, the State the call left. `None` where the
+/// audit has no typed form of one of the inputs.
+fn runtime_parity_fork_replay(
+    mut fork: mm_dsl::MeerkatMachineAuthority,
+    phase: RuntimeParityPhase,
+    probe: RuntimeParityProbeInput,
+    fixture: &RuntimeParityFixture,
+    left: &mm_dsl::MeerkatMachineState,
+) -> Option<RuntimeParityForkReport> {
+    let mut steps = Vec::new();
+    let mut refused = None;
+    for step in runtime_parity_staged_inputs(phase, probe) {
+        let input = runtime_parity_typed_staged_input(step, probe, fixture, fork.state(), left)?;
+        let name = step.input_variant(probe).as_str();
+        match mm_dsl::MeerkatMachineMutator::apply(&mut fork, input) {
+            Ok(transition) => steps.push(format!(
+                "{name}: fired {:?} -> {:?}",
+                transition.from_phase, transition.to_phase
+            )),
+            Err(error) => {
+                steps.push(format!(
+                    "{name}: refused ({})",
+                    runtime_parity_debug_head(&error)
+                ));
+                refused = Some(name.to_string());
+                break;
+            }
+        }
+    }
+    Some(RuntimeParityForkReport {
+        steps,
+        refused,
+        differs_in: runtime_parity_changed_state_fields(fork.state(), left),
+    })
+}
+
 /// The phase and compared fields of `state`, with the fixture's ids replaced
 /// by the placeholders every row shows.
 fn runtime_parity_machine_summary(
@@ -59547,8 +59901,15 @@ async fn execute_runtime_parity_probe_inner(
     // The State is read with no await between the read and the call, and
     // again with none between the call's return and the read. The test runs
     // on a current-thread runtime, so no other task runs in either gap: the
-    // two States are what the call started from and what it left.
+    // two States are what the call started from and what it left. The fork
+    // is taken with the first read: the same State, as an authority.
     let state_before = read_state();
+    let fork = authority.as_ref().map(|authority| {
+        authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .fork()
+    });
     let result = tokio::time::timeout(
         RUNTIME_PARITY_PROBE_DEADLINE,
         runtime_parity_probed_call(&fixture, probe, prepared.command),
@@ -59556,6 +59917,9 @@ async fn execute_runtime_parity_probe_inner(
     .await;
     let state_after = read_state();
     let mut after = runtime_parity_snapshot_summary(&fixture.adapter, &fixture.session_id).await;
+    let fork = fork
+        .zip(state_after.as_ref())
+        .and_then(|(fork, left)| runtime_parity_fork_replay(fork, phase, probe, &fixture, left));
     let machine =
         state_before
             .as_ref()
@@ -59564,6 +59928,7 @@ async fn execute_runtime_parity_probe_inner(
                 before: runtime_parity_machine_summary(state_before),
                 after: runtime_parity_machine_summary(state_after),
                 changed_fields: runtime_parity_changed_state_fields(state_before, state_after),
+                fork,
             });
     // The snapshots take their compared fields from the same two States, so
     // the oracle starts from exactly the State the call started from.
@@ -59710,14 +60075,131 @@ fn runtime_modeled_unevaluated_schema_report(
         detail: detail.clone(),
         result_summary: None,
         kernel: RuntimeKernelOutcome::NotEvaluated { detail },
+        replayed: Vec::new(),
+        own_transition: None,
     }
 }
 
-/// What the oracle answers to the probe's input from the state the probed
-/// call started in.
+/// The oracle's state at one step of a replay, as a snapshot summary:
+/// `before` with its phase and compared fields taken from `state`. The
+/// arguments a staged input observes off the machine are read from it.
+fn runtime_parity_oracle_view(
+    schema: &MachineSchema,
+    before: &RuntimeParitySnapshotSummary,
+    state: &KernelState,
+) -> RuntimeParitySnapshotSummary {
+    let summary = runtime_modeled_state_summary_from_kernel_state(schema, state, before);
+    let mut view = before.clone();
+    view.phase = summary.phase;
+    view.formal_available_fields = summary.formal_fields;
+    view
+}
+
+/// The oracle input of one staged step, asked of the oracle's own state at
+/// that step (`state`, and `view` as its snapshot summary): the arguments
+/// the shell sends with it and the oracle's typed default for every other
+/// declared field.
+fn runtime_parity_staged_oracle_input(
+    schema: &MachineSchema,
+    view: &RuntimeParitySnapshotSummary,
+    state: &KernelState,
+    step: RuntimeParityStagedInput,
+    probe: RuntimeParityProbeInput,
+    runtime: &RuntimeParityInvocationReport,
+) -> Result<KernelInput, String> {
+    use RuntimeModeledPin::{Json, Kernel};
+    use RuntimeParityStagedInput as Staged;
+    use serde_json::json;
+
+    // What the shell reads back from the machine and hands to the input.
+    let observed = |field: &str| Json(runtime_modeled_before_json(view, field));
+    let pins = match step {
+        Staged::Own => {
+            return runtime_modeled_kernel_input_for(schema, view, probe, Some(runtime));
+        }
+        Staged::RegisterSession => {
+            return runtime_modeled_kernel_input_for(
+                schema,
+                view,
+                RuntimeParityProbeInput::RegisterSession,
+                None,
+            );
+        }
+        Staged::StopRuntimeExecutor => {
+            return runtime_modeled_kernel_input_for(
+                schema,
+                view,
+                RuntimeParityProbeInput::StopRuntimeExecutor,
+                None,
+            );
+        }
+        Staged::RuntimeExecutorExited => BTreeMap::new(),
+        Staged::AttachSessionIngress => {
+            BTreeMap::from([("comms_runtime_id", Json(json!("<comms-runtime-id>")))])
+        }
+        Staged::SpawnDrain => {
+            // The drain's mode is the shell's choice: it is read off the
+            // State the call left.
+            let mode = runtime
+                .machine
+                .as_ref()
+                .and_then(|machine| machine.after.formal_fields.get("drain_mode"))
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                .unwrap_or(serde_json::Value::Null);
+            BTreeMap::from([("mode", Json(mode))])
+        }
+        Staged::StageVisibilityFilter => {
+            // The filter and witnesses of the probe's command; the owner
+            // sends the witnesses the machine holds together with the new.
+            let mut pins = runtime_modeled_probe_arguments(
+                view,
+                RuntimeParityProbeInput::StagePersistentFilter,
+                None,
+            );
+            let held = state
+                .fields
+                .get(&modeled_field_id("filter_visibility_witnesses"))
+                .cloned();
+            if let (Some(KernelValue::Map(mut held)), Some(Kernel(KernelValue::Map(new)))) =
+                (held, pins.get("witnesses").cloned())
+            {
+                held.extend(new);
+                pins.insert("witnesses", Kernel(KernelValue::Map(held)));
+            }
+            pins
+        }
+        Staged::BeginUnregisterSession => BTreeMap::from([
+            ("session_id", observed("session_id")),
+            // The shell observes the binding it unregisters.
+            ("agent_runtime_id", observed("active_runtime_id")),
+            ("fence_token", observed("active_fence_token")),
+            ("generation", observed("active_runtime_generation")),
+            ("runtime_epoch_id", observed("active_runtime_epoch_id")),
+            ("queued_inputs", Json(json!("Stop"))),
+            ("requeue_max_age_ms", Json(json!(0))),
+        ]),
+        Staged::RuntimeLoopStoppedForUnregister | Staged::CommsDrainExitedForUnregister => {
+            BTreeMap::from([
+                ("session_id", observed("session_id")),
+                ("forced_abort", Json(json!(false))),
+            ])
+        }
+        Staged::CompletionWaitersResolvedForUnregister => {
+            BTreeMap::from([("session_id", observed("session_id"))])
+        }
+    };
+    runtime_modeled_kernel_input_from_pins(schema, step.input_variant(probe).as_str(), pins)
+}
+
+/// What the oracle answers to the inputs the probed call stages
+/// ([`runtime_parity_staged_inputs`]), asked in order from the state the
+/// call started in. The replay ends at the first input the oracle refuses,
+/// as the shell's staging does. A call that stages nothing is asked the
+/// input of its own command once, to say whether an arm would fire.
 fn runtime_modeled_schema_report(
     schema: &MachineSchema,
     runtime: &RuntimeParityInvocationReport,
+    phase: RuntimeParityPhase,
     probe: RuntimeParityProbeInput,
 ) -> RuntimeModeledStateSchemaReport {
     let Some(before) = runtime.before.as_ref() else {
@@ -59726,55 +60208,100 @@ fn runtime_modeled_schema_report(
             "missing runtime pre-state".to_string(),
         );
     };
-
-    let prepared = try_runtime_modeled_kernel_state(schema, before).and_then(|state| {
-        runtime_modeled_kernel_input_for(schema, before, probe, Some(runtime))
-            .map(|input| (state, input))
-    });
-    let (state, input) = match prepared {
-        Ok(prepared) => prepared,
+    let mut state = match try_runtime_modeled_kernel_state(schema, before) {
+        Ok(state) => state,
         Err(detail) => return runtime_modeled_unevaluated_schema_report(Some(before), detail),
     };
+    let mut steps = runtime_parity_staged_inputs(phase, probe);
+    if steps.is_empty() {
+        steps.push(RuntimeParityStagedInput::Own);
+    }
 
-    match runtime_parity_kernel().transition(&state, &input) {
-        Ok(outcome) => {
-            let refusal_effect = outcome
-                .effects
-                .iter()
-                .map(|effect| effect.variant.as_str())
-                .find(|variant| MEERKAT_MACHINE_REFUSAL_EFFECTS.contains(variant))
-                .map(str::to_owned);
+    let mut replayed = Vec::new();
+    let mut own = None;
+    let mut last_fired = None;
+    let mut refusal_effect = None;
+    let mut refusal = None;
+    for step in steps {
+        let view = runtime_parity_oracle_view(schema, before, &state);
+        let input =
+            match runtime_parity_staged_oracle_input(schema, &view, &state, step, probe, runtime) {
+                Ok(input) => input,
+                Err(detail) => {
+                    return runtime_modeled_unevaluated_schema_report(Some(before), detail);
+                }
+            };
+        let name = step.input_variant(probe).as_str();
+        match runtime_parity_kernel().transition(&state, &input) {
+            Ok(outcome) => {
+                replayed.push(format!("{name}: {}", outcome.transition));
+                if refusal_effect.is_none() {
+                    refusal_effect = outcome
+                        .effects
+                        .iter()
+                        .map(|effect| effect.variant.as_str())
+                        .find(|variant| MEERKAT_MACHINE_REFUSAL_EFFECTS.contains(variant))
+                        .map(str::to_owned);
+                }
+                last_fired = Some(outcome.transition.to_string());
+                state = outcome.next_state.clone();
+                if step == RuntimeParityStagedInput::Own {
+                    own = Some(outcome);
+                }
+            }
+            Err(error) => {
+                replayed.push(format!(
+                    "{name}: {}",
+                    runtime_modeled_transition_refusal_detail(&error)
+                ));
+                refusal = Some(error);
+                break;
+            }
+        }
+    }
+
+    let after = Some(runtime_modeled_state_summary_from_kernel_state(
+        schema, &state, before,
+    ));
+    let own_transition = own.as_ref().map(|outcome| outcome.transition.to_string());
+    match refusal {
+        Some(error) => RuntimeModeledStateSchemaReport {
+            outcome_kind: RuntimeModeledStateOutcomeKind::Err,
+            after,
+            detail: runtime_modeled_transition_refusal_detail(&error),
+            result_summary: None,
+            kernel: runtime_modeled_kernel_refusal(schema, &error),
+            replayed,
+            own_transition,
+        },
+        None => {
             let refused = refusal_effect.is_some();
+            // The row names the arm of the call's own input where the
+            // staged inputs hold it, the last arm fired otherwise.
+            let transition = own_transition.clone().or(last_fired).unwrap_or_default();
             RuntimeModeledStateSchemaReport {
                 outcome_kind: if refused {
                     RuntimeModeledStateOutcomeKind::Err
                 } else {
                     RuntimeModeledStateOutcomeKind::Ok
                 },
-                after: Some(runtime_modeled_state_summary_from_kernel_state(
-                    schema,
-                    &outcome.next_state,
-                    before,
-                )),
-                detail: outcome.transition.to_string(),
+                after,
+                detail: transition.clone(),
                 result_summary: if refused {
                     None
                 } else {
-                    runtime_modeled_schema_result_summary(before, probe, &outcome)
+                    own.as_ref().and_then(|outcome| {
+                        runtime_modeled_schema_result_summary(before, probe, outcome)
+                    })
                 },
                 kernel: RuntimeKernelOutcome::Transition {
-                    transition: outcome.transition.to_string(),
+                    transition,
                     refusal_effect,
                 },
+                replayed,
+                own_transition,
             }
         }
-        Err(error) => RuntimeModeledStateSchemaReport {
-            outcome_kind: RuntimeModeledStateOutcomeKind::Err,
-            after: runtime_modeled_summary_from_runtime_snapshot(Some(before)),
-            detail: runtime_modeled_transition_refusal_detail(&error),
-            result_summary: None,
-            kernel: runtime_modeled_kernel_refusal(schema, &error),
-        },
     }
 }
 
@@ -59986,7 +60513,7 @@ async fn execute_runtime_parity_cells() -> Vec<RuntimeParityCell> {
                 continue;
             }
             let runtime = Box::pin(execute_runtime_parity_probe(phase, probe)).await;
-            let schema_report = runtime_modeled_schema_report(schema, &runtime, probe);
+            let schema_report = runtime_modeled_schema_report(schema, &runtime, phase, probe);
             cells.push(RuntimeParityCell {
                 phase,
                 input,
@@ -60001,7 +60528,8 @@ async fn execute_runtime_parity_cells() -> Vec<RuntimeParityCell> {
 
 /// One kernel row of the audit next to the runtime outcome it models. Two
 /// things are kept apart in it. What the machine did is the authority's own
-/// State on either side of the call, and only that is judged against the
+/// State on either side of the call, and what a fork of the authority
+/// answers to the inputs the call stages; only that is judged against the
 /// oracle. What the shell answered (`runtime`, `runtime_result`) is listed
 /// beside it and never judged against the oracle.
 #[derive(Debug, Clone)]
@@ -60018,8 +60546,12 @@ struct RuntimeParityObservation {
     runtime_timed_out: bool,
     identity_churn: Option<String>,
     kernel: RuntimeKernelOutcome,
+    /// The inputs the oracle was asked in order, each with its answer.
+    replayed: Vec<String>,
+    /// The oracle fired the arm of the call's own input.
+    own_fired: bool,
     /// The compared fields (and `phase`) in which the authority's State
-    /// after the call differs from the oracle's state after the input.
+    /// after the call differs from the oracle's state after the inputs.
     differing_keys: Vec<String>,
     /// The authority's State was read on both sides of the call.
     machine_read: bool,
@@ -60027,6 +60559,14 @@ struct RuntimeParityObservation {
     state_changed: bool,
     /// State fields the call changed that the audit does not compare.
     uncompared_changes: Vec<String>,
+    /// The cell's staged inputs are stated: they are not the one input of
+    /// the call's own command.
+    staged_stated: bool,
+    /// The call stages nothing.
+    staged_nothing: bool,
+    /// What a fork of the authority answers to the staged inputs, where the
+    /// audit has a typed form of each.
+    fork: Option<RuntimeParityForkReport>,
 }
 
 impl RuntimeParityObservation {
@@ -60052,6 +60592,7 @@ impl RuntimeParityObservation {
         let listed = runtime_parity_uncompared_changes(cell.input);
         differing_keys.retain(|key| !listed.contains(&key.as_str()));
         let machine = cell.runtime.machine.as_ref();
+        let staged = runtime_parity_staged_inputs(cell.phase, cell.probe);
         Self {
             phase: cell.phase,
             pre_state_phase: cell
@@ -60065,6 +60606,8 @@ impl RuntimeParityObservation {
             runtime_timed_out: cell.runtime.timed_out,
             identity_churn: cell.runtime.identity_churn.clone(),
             kernel: cell.schema.kernel.clone(),
+            replayed: cell.schema.replayed.clone(),
+            own_fired: cell.schema.own_transition.is_some(),
             differing_keys,
             machine_read: machine.is_some(),
             state_changed: machine.is_some_and(|machine| !machine.changed_fields.is_empty()),
@@ -60083,11 +60626,15 @@ impl RuntimeParityObservation {
                         .collect()
                 })
                 .unwrap_or_default(),
+            staged_stated: staged != [RuntimeParityStagedInput::Own],
+            staged_nothing: staged.is_empty(),
+            fork: machine.and_then(|machine| machine.fork.clone()),
         }
     }
 
     /// The machine took the call, as the oracle and the State agree it did:
-    /// a transition fired that is no machine-owned refusal.
+    /// every staged input fired a transition and none is a machine-owned
+    /// refusal.
     fn machine_took_call(&self) -> bool {
         matches!(
             self.kernel,
@@ -60098,21 +60645,50 @@ impl RuntimeParityObservation {
         )
     }
 
+    /// The fork and the oracle say the same of the staged inputs: the fork
+    /// refused the very input the oracle refuses, or neither refused one.
+    /// Where the audit has no fork replay of the cell, or the call stages
+    /// nothing, there is nothing to hold against the oracle here.
+    fn fork_agrees_with_oracle(&self) -> bool {
+        let Some(fork) = &self.fork else {
+            return true;
+        };
+        if self.staged_nothing {
+            return true;
+        }
+        match (&fork.refused, &self.kernel) {
+            (
+                Some(refused),
+                RuntimeKernelOutcome::NoArm { input } | RuntimeKernelOutcome::ArmsBlocked { input },
+            ) => refused == input,
+            (None, RuntimeKernelOutcome::Transition { .. }) => true,
+            _ => false,
+        }
+    }
+
     /// The machine side agrees with the oracle: the authority's State after
     /// the call holds the oracle's phase and compared fields after the
-    /// input, whether the oracle fired a transition or has no arm to fire.
+    /// staged inputs, whether the oracle fired them or has no arm to fire,
+    /// and the fork, where there is one, refused what the oracle refuses.
     /// The shell's answer is no part of this. Arms the oracle finds blocked
-    /// are no agreement on the State alone: an unmoved State does not show
-    /// that the authority refused that input. A timed-out probe never
-    /// agrees, nor a call whose State could not be read.
+    /// agree only beside the authority's own refusal of that input, which
+    /// the fork shows: an unmoved State alone does not show it. A timed-out
+    /// probe never agrees, nor a call whose State could not be read.
     fn aligned(&self) -> bool {
         self.machine_read
             && !self.runtime_timed_out
             && self.differing_keys.is_empty()
-            && matches!(
-                self.kernel,
-                RuntimeKernelOutcome::Transition { .. } | RuntimeKernelOutcome::NoArm { .. }
-            )
+            && self.fork_agrees_with_oracle()
+            && match &self.kernel {
+                RuntimeKernelOutcome::Transition { .. } | RuntimeKernelOutcome::NoArm { .. } => {
+                    true
+                }
+                RuntimeKernelOutcome::ArmsBlocked { input } => self
+                    .fork
+                    .as_ref()
+                    .is_some_and(|fork| fork.refused.as_deref() == Some(input.as_str())),
+                _ => false,
+            }
     }
 
     /// The shell's answer differs from the arm's outcome: it refused a call
@@ -60123,10 +60699,15 @@ impl RuntimeParityObservation {
 
     fn describe(&self) -> String {
         format!(
-            "row {} {}: kernel {:?}, differing keys {:?}; shell {:?} [{}]{}",
+            "row {} {}: kernel {:?}{}, differing keys {:?}; shell {:?} [{}]{}",
             self.phase.schema_name(),
             self.input.as_str(),
             self.kernel,
+            if self.staged_stated {
+                format!(" after {:?}", self.replayed)
+            } else {
+                String::new()
+            },
             self.differing_keys,
             self.runtime,
             self.runtime_result,
@@ -60284,11 +60865,23 @@ fn runtime_parity_uncompared_changes(
 
 /// Probed inputs for which no kernel row fires a transition, and why. Every
 /// other probed input needs a row on which the machine side agrees and the
-/// oracle fires an arm that the State shows was taken: the shell accepted
-/// the call, the State moved, or the arm is a machine-owned refusal. An
-/// input whose rows carry an oracle-gap mark needs none. An entry whose
-/// input does fire such a row is stale.
-const RUNTIME_PARITY_KERNEL_LIVENESS_GAPS: &[(SchemaMeerkatMachineInputVariant, &str)] = &[];
+/// oracle fires the arm of the call's own input, and on which the shell
+/// accepted the call, the State moved, or the arm is a machine-owned
+/// refusal. For an arm that changes nothing such a row shows that the State
+/// is what the arm leaves; the State cannot show that the shell staged the
+/// input. An entry whose input does fire such a row is stale.
+const RUNTIME_PARITY_KERNEL_LIVENESS_GAPS: &[(SchemaMeerkatMachineInputVariant, &str)] = &[
+    (
+        SchemaMeerkatMachineInputVariant::ReconfigureSessionLlmIdentity,
+        RUNTIME_PARITY_RECONFIGURE_ORACLE_REASON,
+    ),
+    (
+        SchemaMeerkatMachineInputVariant::StagePersistentFilter,
+        "the command of this name stages StageVisibilityFilter, a runtime-internal input, and \
+         never this one; its own arm is a self-loop that changes nothing and no shipped code \
+         builds the input",
+    ),
+];
 
 /// Command inputs without a probe of their own, and why: one command drives
 /// several of them in sequence, or picks one of them by its arguments, so no
@@ -60556,7 +61149,6 @@ fn runtime_parity_audit_failures(
     let mut uncompared_seen = BTreeSet::new();
     let mut observed = BTreeSet::new();
     let mut fired = BTreeSet::new();
-    let mut oracle_gap_inputs = BTreeSet::new();
     for observation in observations {
         observed.insert(observation.input);
         if observation.runtime_timed_out {
@@ -60612,6 +61204,32 @@ fn runtime_parity_audit_failures(
             continue;
         }
 
+        // Stated staged inputs must be proven: applied to a fork of the
+        // authority they leave exactly the State the call left.
+        if observation.staged_stated {
+            match &observation.fork {
+                None => {
+                    failures.push(format!(
+                        "{}: the audit has no typed form of one of the inputs it states the \
+                         call stages, so the list is not proven",
+                        observation.describe()
+                    ));
+                    continue;
+                }
+                Some(fork) if !fork.differs_in.is_empty() => {
+                    failures.push(format!(
+                        "{}: the inputs stated for the call, applied to a fork of the authority \
+                         ({:?}), leave a State that differs from the one the call left in {:?}",
+                        observation.describe(),
+                        fork.steps,
+                        fork.differs_in
+                    ));
+                    continue;
+                }
+                Some(_) => {}
+            }
+        }
+
         // A marked row must show exactly what its mark records.
         if let Some(index) = RUNTIME_PARITY_MARKED_ROWS
             .iter()
@@ -60627,9 +61245,6 @@ fn runtime_parity_audit_failures(
                     && observation.state_changed);
             if shows_refusal && one_sided {
                 mark_used[index] = true;
-                if mark.kind == RuntimeParityMarkKind::OracleGap {
-                    oracle_gap_inputs.insert(observation.input);
-                }
             } else {
                 failures.push(format!(
                     "{}: differs from its mark ({:?}, oracle refusal `{}`); remove the mark if \
@@ -60652,8 +61267,14 @@ fn runtime_parity_audit_failures(
             continue;
         }
         if !observation.aligned() {
-            failures.push(match &observation.kernel {
-                RuntimeKernelOutcome::ArmsBlocked { .. }
+            failures.push(match (&observation.kernel, &observation.fork) {
+                (_, Some(fork)) if !observation.fork_agrees_with_oracle() => format!(
+                    "{}: a fork of the authority answers the staged inputs otherwise than the \
+                     oracle ({:?})",
+                    observation.describe(),
+                    fork.steps
+                ),
+                (RuntimeKernelOutcome::ArmsBlocked { .. }, None)
                     if observation.differing_keys.is_empty() =>
                 {
                     format!(
@@ -60697,9 +61318,13 @@ fn runtime_parity_audit_failures(
             (false, _) => {}
         }
 
-        // The row shows the arm taken where the shell accepted the call, the
-        // State moved, or the arm is a machine-owned refusal.
-        if let RuntimeKernelOutcome::Transition { refusal_effect, .. } = &observation.kernel
+        // The row shows the arm of the call's own input taken where the
+        // oracle fired it and the shell accepted the call, the State moved,
+        // or the arm is a machine-owned refusal. For an arm that changes
+        // nothing this shows that the State is what the arm leaves; the
+        // State cannot show that the shell staged the input.
+        if observation.own_fired
+            && let RuntimeKernelOutcome::Transition { refusal_effect, .. } = &observation.kernel
             && (refusal_effect.is_some()
                 || observation.runtime == RuntimeParityOutcomeKind::Ok
                 || observation.state_changed)
@@ -60748,9 +61373,6 @@ fn runtime_parity_audit_failures(
     }
 
     for input in &observed {
-        if oracle_gap_inputs.contains(input) {
-            continue;
-        }
         let gap = RUNTIME_PARITY_KERNEL_LIVENESS_GAPS
             .iter()
             .find(|(gap_input, _)| gap_input == input);
@@ -60807,18 +61429,24 @@ fn runtime_parity_audit_failures(
 }
 
 /// Every kernel row, one line each: the machine side first (the oracle's
-/// answer, the compared fields that differ, the fields changed unseen), the
-/// shell's answer after the bar.
+/// answer, with the inputs it was asked where the cell states them, the
+/// compared fields that differ, the fields changed unseen), the shell's
+/// answer after the bar.
 fn runtime_parity_observation_table(observations: &[RuntimeParityObservation]) -> String {
     observations
         .iter()
         .map(|observation| {
             format!(
-                "{:<9} {:<30} kernel {:?} differing keys {:?} changed unseen {:?} | shell {:?} \
-                 [{}]{}",
+                "{:<9} {:<30} kernel {:?}{} differing keys {:?} changed unseen {:?} | shell \
+                 {:?} [{}]{}",
                 observation.phase.schema_name(),
                 observation.input.as_str(),
                 observation.kernel,
+                if observation.staged_stated {
+                    format!(" after {:?}", observation.replayed)
+                } else {
+                    String::new()
+                },
                 observation.differing_keys,
                 observation.uncompared_changes,
                 observation.runtime,
@@ -60847,6 +61475,9 @@ fn runtime_parity_gap_table() -> String {
             phase.schema_name(),
             input.as_str()
         ));
+    }
+    for (input, reason) in RUNTIME_PARITY_KERNEL_LIVENESS_GAPS {
+        lines.push(format!("liveness gap {}: {reason}", input.as_str()));
     }
     for mark in RUNTIME_PARITY_MARKED_ROWS {
         lines.push(format!(
@@ -61302,14 +61933,22 @@ fn runtime_parity_probe_inventory_closes_required_executable_probes() {
 ///
 /// The machine side is the generated authority's own State, read on either
 /// side of the call, and only it is judged against the test oracle. The
-/// oracle is asked the same input from the same State, and the row agrees
-/// when the authority's State after the call holds the oracle's phase and
-/// compared fields, whether the oracle fired a transition or has no arm for
-/// the input in the phase. The compared fields are the ones
+/// oracle is asked the inputs the call stages, from the same State, and the
+/// row agrees when the authority's State after the call holds the oracle's
+/// phase and compared fields, whether the oracle fired a transition or has
+/// no arm for the input in the phase. The compared fields are the ones
 /// `runtime_parity_state_projection` reads from the authority. Every other
 /// field of the State is watched: a field a call changes must be compared,
 /// or be listed for the call's input in `RUNTIME_PARITY_UNCOMPARED_CHANGES`
 /// with its reason.
+///
+/// Most calls stage the one input of their command. Where a call stages
+/// others around it or in its place, `runtime_parity_staged_inputs` states
+/// them, and the statement is proven: the stated inputs, applied to a fork
+/// of the authority taken right before the call, must leave exactly the
+/// State the call left, in every field. The fork also shows the
+/// authority's own answer to each input, so arms the oracle finds blocked
+/// agree only beside the authority's own refusal of that input.
 ///
 /// The shell's answer is the second column. Where it differs from the arm's
 /// outcome on a row whose machine side agrees, it is listed in
@@ -61320,18 +61959,21 @@ fn runtime_parity_probe_inventory_closes_required_executable_probes() {
 /// marks it with the oracle's exact refusal and a reason: a known defect of
 /// the machine, or an input the oracle cannot evaluate. Every list entry
 /// that no longer describes its row fails the test. Every probed input must
-/// show its arm taken in some phase, no probed input may drop out of the
-/// rows, and a call that outlives its deadline is a failed row.
+/// have a row on which the oracle fires its arm and the machine side
+/// agrees, or stand in `RUNTIME_PARITY_KERNEL_LIVENESS_GAPS` with the
+/// reason none does; no probed input may drop out of the rows; and a call
+/// that outlives its deadline is a failed row.
 ///
 /// What it does not cover. The runtime-internal inputs have no command, so
-/// no row here drives them (one, `InterruptCurrentRun`, has a probe through
-/// its public helper). A command that stages further inputs around its own
-/// is asked of the oracle as its own input alone. The oracle starts from the
-/// machine's declared initial value for every state field that is not
-/// compared, so a guard that reads such a field is evaluated on that initial
-/// value. For those inputs and fields no test compares the generated
-/// authority's answers with the oracle's; what holds for them is that the
-/// runtime's machine is the catalog's definition
+/// no row here drives them, except the ones a stated list holds and
+/// `InterruptCurrentRun`, which has a probe through its public helper. For
+/// an arm that changes nothing, an agreeing row shows that the State is
+/// what the arm leaves; the State cannot show that the shell staged the
+/// input. The oracle starts from the machine's declared initial value for
+/// every state field that is not compared, so a guard that reads such a
+/// field is evaluated on that initial value. For those inputs and fields no
+/// test compares the generated authority's answers with the oracle's; what
+/// holds for them is that the runtime's machine is the catalog's definition
 /// (`phase1_production_machine_schemas_match_catalog_shape` compares state,
 /// inputs and transitions) and that the definition is model-checked.
 #[tokio::test]

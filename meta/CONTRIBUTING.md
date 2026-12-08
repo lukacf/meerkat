@@ -84,8 +84,11 @@ their lanes: a pull request or push that changes the version stamp
 (`artifacts/schemas/version.json`, moved by the release hook) or
 `ci/release-candidate` (edited to declare a head the candidate). Every other
 change is carried by local validation: its push starts no run, and its pull
-request starts only the root CI's jobs that run on every event, so that the
-required `CI gate` reports; no lane runs for it. The root CI
+request starts only the root CI's jobs that run on every event, so that
+`CI gate` reports; no lane runs for it. The one status check the rulesets on
+`main` require of a pull request is `Builder check`
+(`.github/workflows/builder-check.yml`), which checks formatting on a pull
+request and compiles each product on the push to `main`. The root CI
 (`.github/workflows/ci.yml`, planned by `scripts/ci-cargo-lanes.mjs`) runs
 Meta's Rust rows: rustfmt with the root's fmt check, Clippy on every pull
 request that changes Meta's crates, and on the push to main (or a release
@@ -281,7 +284,7 @@ not hold Meta back; the root's `scripts/ci-product-evidence.mjs`, as the
 release commit's first parent has it, judges it, and refuses a commit that
 changes what decides that evidence). So does a run that concluded cancelled,
 when it has that attestation (a row that reached its time cap leaves such a
-run); a run cancelled before its gate wrote none and never counts.
+run); an attempt cancelled before its gate wrote none and never counts.
 Collection, promotion, recovery and the
 published-release check re-check the bound CI run the same way, on the attempt
 the candidate bound: re-running that run (as Connect's release needs a green

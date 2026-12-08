@@ -129,6 +129,68 @@ describe("MetaBuilder.agentMemory()", () => {
     assert.deepEqual(boolBuilder._config.agentMemoryConfig, { distiller: true });
   });
 
+  it("passes the distiller's output-token ceiling through as max_output_tokens", () => {
+    const builder = Meta.builder();
+    builder.agentMemory({ distiller: { enabled: true, maxOutputTokens: 32768 } });
+    assert.deepEqual(builder._config.agentMemoryConfig, {
+      distiller: { enabled: true, max_output_tokens: 32768 },
+    });
+
+    const unset = Meta.builder();
+    unset.agentMemory({ distiller: { enabled: true } });
+    assert.deepEqual(unset._config.agentMemoryConfig, {
+      distiller: { enabled: true },
+    });
+  });
+
+  // The three memory stages and what `enabled` each may carry here: the
+  // hygienist takes only its disabled form.
+  const MEMORY_STAGES: Array<[string, boolean]> = [
+    ["distiller", true],
+    ["steward", true],
+    ["hygienist", false],
+  ];
+
+  it("forwards each stage's output-token ceiling under either spelling", () => {
+    for (const [stage, enabled] of MEMORY_STAGES) {
+      for (const key of ["maxOutputTokens", "max_output_tokens"]) {
+        const builder = Meta.builder();
+        // The cast is a plain JavaScript caller: the stage and the spelling vary.
+        builder.agentMemory({ [stage]: { enabled, [key]: 8192 } } as never);
+        assert.deepEqual(
+          builder._config.agentMemoryConfig,
+          { [stage]: { enabled, max_output_tokens: 8192 } },
+          `${stage} ${key}`,
+        );
+      }
+    }
+  });
+
+  it("refuses a stage's two spellings of the ceiling with different values", () => {
+    for (const [stage, enabled] of MEMORY_STAGES) {
+      assert.throws(
+        () =>
+          Meta.builder().agentMemory({
+            [stage]: { enabled, maxOutputTokens: 8192, max_output_tokens: 4096 },
+          } as never),
+        new RegExp(
+          `agentMemory ${stage} got maxOutputTokens and max_output_tokens with different values`,
+        ),
+        stage,
+      );
+      // The same value under both spellings is one word, and is forwarded.
+      const same = Meta.builder();
+      same.agentMemory({
+        [stage]: { enabled, maxOutputTokens: 8192, max_output_tokens: 8192 },
+      } as never);
+      assert.deepEqual(
+        same._config.agentMemoryConfig,
+        { [stage]: { enabled, max_output_tokens: 8192 } },
+        stage,
+      );
+    }
+  });
+
   it("serializes the steward block to gateway wire keys", () => {
     const builder = Meta.builder();
     builder.agentMemory({

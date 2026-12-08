@@ -1158,7 +1158,7 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
         ("MEERKAT_EXCLUSIVITY_TLC", "1"),
         (
             "JAVA_TOOL_OPTIONS",
-            "-Xmx10g -Xmn512m -XX:ParallelGCThreads=4 -Djava.io.tmpdir=${{ runner.temp }}",
+            "-Xmx10g -Xmn512m -XX:ParallelGCThreads=4",
         ),
     ] {
         assert_eq!(env[name].as_str(), Some(value), "companion setting {name}");
@@ -1170,6 +1170,17 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
             .iter()
             .any(|step| { step["run"].as_str() == Some("make machine-verify-exclusivity") }),
         "the nightly invokes the Make target that executes the real TLC controls"
+    );
+    let run_step = job["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .find(|step| step["run"].as_str() == Some("make machine-verify-exclusivity"))
+        .expect("the real TLC step");
+    assert_eq!(
+        run_step["env"]["JAVA_TOOL_OPTIONS"].as_str(),
+        Some("${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}"),
+        "runner context is only available to step env; retain the job's heap and GC options"
     );
     assert!(
         job["steps"].as_array().expect("steps").iter().any(|step| {

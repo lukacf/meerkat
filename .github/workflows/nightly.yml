@@ -79,7 +79,7 @@ name: Nightly
 #          measured yet) > workspace-int-aggregate
 #        release-stack-budget (86-148) > minimal-and-modularity (13-72) >
 #          e2e-fast (3-34) > sdk-host (3-52) > nushell-rows (not measured
-#          yet) > machine-verify-exclusivity (61 locally, 150-minute limit)
+#          yet) > machine-verify-exclusivity (61 locally, 180-minute limit)
 #        machine-verify (40-50) > workspace-unit (117-173) > clippy-full
 #          (30-63) > dense-topology (24-70) > wasm-contract (4-26)
 # Minutes are the range over the 2026-11-01 to 11-07 runs, a job that ran
@@ -866,8 +866,7 @@ jobs:
       # with 9.22 GiB peak RSS. One JVM + 1.15 GiB driving xtask + a 1-GiB
       # OS/runner reserve leaves 4.23 GiB of the hosted runner's 15.6 GiB.
       TLC_WORKERS: "4"
-      # Java ignores TMPDIR; keep TLC temporary files in this job's directory.
-      JAVA_TOOL_OPTIONS: -Xmx10g -Xmn512m -XX:ParallelGCThreads=4 -Djava.io.tmpdir=${{ runner.temp }}
+      JAVA_TOOL_OPTIONS: -Xmx10g -Xmn512m -XX:ParallelGCThreads=4
       # Separate from canonical verification. Same-host 4-worker/8-GiB
       # companion runs summed to 2889.36 s; SessionDocument took 914.33 s
       # versus 519.49 s original (1.760x). Scaling the earlier hosted 846 s
@@ -936,6 +935,9 @@ jobs:
           setup-java: "false"
 
       - name: Real TLC controls, structural baseline, companion sweep and domain ratchet
+        # Java ignores TMPDIR; runner.temp is available in step env, not job env.
+        env:
+          JAVA_TOOL_OPTIONS: ${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}
         run: make machine-verify-exclusivity
 
   machine-verify-deep:

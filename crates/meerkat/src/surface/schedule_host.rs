@@ -11949,6 +11949,136 @@ mod tests {
         )
     }
 
+    /// `occurrence` as the adapter is handed it from a store that holds a
+    /// create spec written before a write was held to the spec's rules: the
+    /// spec of its target, changed by `write`. A write through the service
+    /// refuses such a spec, so it is put on the occurrence itself.
+    fn with_stored_create_spec(
+        mut occurrence: Occurrence,
+        write: fn(&mut SessionMaterializationSpec),
+    ) -> Occurrence {
+        let TargetBinding::Session(binding) = &mut occurrence.target_snapshot else {
+            panic!("expected a session target binding");
+        };
+        let SessionTargetBinding::MaterializeOnDemandSession { create, .. } = binding.as_mut()
+        else {
+            panic!("expected a session created on demand");
+        };
+        write(create);
+        occurrence
+    }
+
+    /// THE STORED SPEC IS JUDGED AT THE FIRE, WHOEVER WROTE IT. A fire
+    /// builds no session from a stored create spec that carries a label, a
+    /// peer-metadata label or an app-context key the host reserves, a comms
+    /// name of a mob member's form, or a realm where the host states none
+    /// of its own. The occurrence ends `DeliveryFailed` as
+    /// `target_materialization_failed`, its detail names the member, the
+    /// session host is not asked to build anything, and the schedule
+    /// stays. A stored spec with members of its own (a plain comms name,
+    /// ordinary labels, peer metadata and app context) builds as before.
+    #[tokio::test]
+    async fn a_fire_builds_no_session_from_a_stored_spec_with_a_reserved_member() {
+        let cases: [(&str, &str, fn(&mut SessionMaterializationSpec)); 8] = [
+            ("the label mob_id", "mob_id", |spec| {
+                spec.labels.insert("mob_id".into(), "ops".into());
+            }),
+            ("the label agent_identity", "agent_identity", |spec| {
+                spec.labels.insert("agent_identity".into(), "w1".into());
+            }),
+            ("a reserved label in another letter case", "Role", |spec| {
+                spec.labels.insert("Role".into(), "worker".into());
+            }),
+            (
+                "a label of the reserved namespace",
+                "meerkat.runtime_id",
+                |spec| {
+                    spec.labels
+                        .insert("meerkat.runtime_id".into(), "r-1".into());
+                },
+            ),
+            ("a reserved peer-metadata label", "meerkat_id", |spec| {
+                spec.peer_meta =
+                    Some(meerkat_core::PeerMeta::default().with_label("meerkat_id", "w1"));
+            }),
+            (
+                "an app-context key of the reserved namespace",
+                "meerkat.runtime_id",
+                |spec| {
+                    spec.app_context = Some(serde_json::json!({ "meerkat.runtime_id": "r-1" }));
+                },
+            ),
+            (
+                "a comms name of a mob member's form",
+                "comms_name",
+                |spec| {
+                    spec.comms_name = Some("ops/worker/w1".into());
+                },
+            ),
+            (
+                "a realm, where the host states none of its own",
+                "realm_id",
+                |spec| {
+                    spec.realm_id = Some("another".into());
+                },
+            ),
+        ];
+        for (case, member, write) in cases {
+            let store =
+                Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+            let service = ScheduleService::new(store);
+            let planned = planned_commissioned_occurrence(&service).await;
+            let occurrence = with_stored_create_spec(planned.clone(), write);
+
+            let (phase, reason, detail, materialized) =
+                deliver_under_host_agent(service.clone(), None, &occurrence).await;
+
+            assert_eq!(
+                (phase, reason),
+                (
+                    OccurrencePhase::DeliveryFailed,
+                    Some(DeliveryFailureReason::TargetMaterializationFailed)
+                ),
+                "{case}: {detail:?}"
+            );
+            assert!(
+                detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains(member)),
+                "{case}: the detail names the member: {detail:?}"
+            );
+            assert_eq!(materialized, 0, "{case}: no session is built");
+            let schedule = service
+                .get(&planned.schedule_id)
+                .await
+                .expect("the schedule stays");
+            assert_ne!(
+                schedule.phase,
+                meerkat_schedule::SchedulePhase::Deleted,
+                "{case}: the schedule is not deleted"
+            );
+        }
+
+        // Members of its own: built as before.
+        let store =
+            Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let service = ScheduleService::new(store);
+        let planned = planned_commissioned_occurrence(&service).await;
+        let occurrence = with_stored_create_spec(planned, |spec| {
+            spec.comms_name = Some("scheduled-worker".into());
+            spec.labels.insert("team".into(), "infra".into());
+            spec.peer_meta = Some(meerkat_core::PeerMeta::default().with_label("lang", "rust"));
+            spec.app_context = Some(serde_json::json!({ "client_ref": "r-1" }));
+        });
+        let (phase, reason, detail, materialized) =
+            deliver_under_host_agent(service, None, &occurrence).await;
+        assert_eq!(
+            (phase, reason, materialized),
+            (OccurrencePhase::Completed, None, 1),
+            "a spec with members of its own builds: {detail:?}"
+        );
+    }
+
     #[tokio::test]
     async fn governed_host_fires_a_schedule_its_own_agent_commissioned() {
         let store =

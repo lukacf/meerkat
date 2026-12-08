@@ -4835,6 +4835,81 @@ mod tests {
         assert!((held.1 - 0.9).abs() < 1e-4, "{held:?}");
     }
 
+    /// An index is judged by the heals that had passed when its rows were
+    /// read, not when it was published. Here a finalization builds its scope
+    /// (the store holds an unhealed row of an old binary, of another scope)
+    /// and is held between its build and the publication of the index. In
+    /// that time the scope's lowest row is replaced by an old binary, and
+    /// another store of this process heals the replacement as it opens. The
+    /// published index holds the rows as they were read, and the next
+    /// finalization does not take it as current: it builds the scope, and
+    /// the store answers as one opened afresh does.
+    #[tokio::test]
+    async fn a_heal_between_a_build_and_its_publication_leaves_the_index_to_be_built_again() {
+        let dir = TempDir::new().unwrap();
+        let memory_dir = dir.path().join("memory");
+        let db_path = memory_dir.join("memory.sqlite3");
+        let session_id = SessionId::new();
+        let other_session_id = SessionId::new();
+        let scope = MemorySearchScope::for_session(session_id.clone());
+        let store = Arc::new(five_text_store(&memory_dir));
+        for text in ["old alpha", "near replacement", "third"] {
+            store
+                .index_scoped(request(text, &session_id))
+                .await
+                .unwrap();
+        }
+        let old_id = query_i64(
+            &db_path,
+            "SELECT point_id FROM memory_text WHERE content = CAST('old alpha' AS BLOB)",
+        );
+        insert_old_binary_row(&db_path, 500, &other_session_id, "elsewhere");
+
+        let first = compaction_projection(&session_id, "parent-held", "revision-held");
+        store
+            .stage_compaction_batch(first.clone(), batch(&session_id, &["new stage"]))
+            .await
+            .unwrap();
+        let pause = store.arm_finalize_publish_pause();
+        let finalizing = Arc::clone(&store);
+        let finalize_task =
+            tokio::spawn(async move { finalizing.finalize_compaction_batch(&first).await });
+        wait_for_pause(&pause).await;
+
+        // The scope is built and not yet published. Judged after the held
+        // finalization is released, so a failed step cannot leave it held.
+        remove_row(&db_path, old_id);
+        insert_old_binary_row(&db_path, old_id, &session_id, "replacement");
+        let other = HnswMemoryStore::open_with_policy(
+            &memory_dir,
+            MemoryRankingPolicy::new(Arc::new(FiveTextEmbeddingModel), HnswParams::default()),
+        );
+        let unhealed = null_projection_cells(&db_path);
+        release_pause(&pause).await;
+        other.unwrap();
+        assert_eq!(unhealed, 0, "the other store healed the replacement");
+        assert_eq!(finalize_task.await.unwrap().unwrap().indexed_entries, 1);
+        assert_eq!(
+            store.hnsw_point_count(),
+            4,
+            "the index was published as it was built"
+        );
+
+        let second = compaction_projection(&session_id, "parent-after", "revision-after");
+        store
+            .stage_compaction_batch(second.clone(), batch(&session_id, &["later stage"]))
+            .await
+            .unwrap();
+        store.finalize_compaction_batch(&second).await.unwrap();
+        let afresh = five_text_store(&memory_dir);
+        let (held, afresh) = (
+            top(&store, &scope, "replacement").await,
+            top(&afresh, &scope, "replacement").await,
+        );
+        assert_the_replacement_is_the_nearest(&afresh);
+        assert_eq!(held, afresh);
+    }
+
     /// A point ID is issued once. The rollback of a batch that committed
     /// removes its rows and leaves the allocator's counter where it stood,
     /// and so does the removal of the highest row: the next row takes an ID

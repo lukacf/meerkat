@@ -2847,16 +2847,41 @@ impl StewardEngine {
             ));
             return Ok(Vec::new());
         }
+        // A revision whose keeper answered that it is kept is not judged
+        // again: the answer stands while that revision is the record's
+        // content, and a record that is rewritten is a new revision.
+        let mut turn_injected: Vec<String> = Vec::new();
+        let mut listed = HashSet::new();
+        for entry in &turn_ledger {
+            if listed.insert(entry.record_id.as_str()) {
+                turn_injected.push(entry.record_id.clone());
+            }
+        }
+        let kept = self
+            .store
+            .kept_revisions(&self.realm, &turn_injected)
+            .await
+            .map_err(store_err)?;
         // Deterministic sample: most-recently-turn-injected records first.
         let mut seen = HashSet::new();
         let mut sampled: Vec<&crate::memory::records::InjectionLogEntry> = Vec::new();
         for entry in turn_ledger.iter().copied() {
+            if kept.contains(&entry.record_id) {
+                continue;
+            }
             if seen.insert(entry.record_id.clone()) {
                 sampled.push(entry);
             }
             if sampled.len() >= USAGE_RECORDS_JUDGED {
                 break;
             }
+        }
+        if sampled.is_empty() {
+            run.phases.push((
+                "usage_audit".to_string(),
+                "every turn-injected record was answered as kept, skipped".to_string(),
+            ));
+            return Ok(Vec::new());
         }
         let ids: Vec<String> = sampled
             .iter()
@@ -5448,6 +5473,10 @@ pub mod eval {
         ))
     }
 }
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+mod kept_revision_tests;
 
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]

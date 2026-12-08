@@ -1522,10 +1522,22 @@ async fn a_seated_member_whose_operation_ended_behind_the_mob_is_unknown() {
         .mark_retired(&operation_id)
         .expect("end the member's operation: retired");
 
+    // The observation the row judges names the missing operation alone. One
+    // taken while the retirement above is still settling can name it beside
+    // `unstable` and `member_work_unvalidated`: the retirement is a terminal
+    // transition in the registry a member's quiescence read waits on, and it
+    // moves that member's generation between the scan's two passes. That is
+    // a correct answer, never idle, and no repeat of the scan cures it (a
+    // missing operation is no passing obstacle), so the row asks again.
     let observed = scene
-        .observed_when("unknown by the missing member operation", |observed| {
-            observed.unread.member_operation_missing == 1 && observed.accounted.is_none()
-        })
+        .observed_when(
+            "unknown by the missing member operation alone",
+            |observed| {
+                observed.unread.member_operation_missing == 1
+                    && observed.accounted.is_none()
+                    && causes_of(observed) == [MobUnknownCause::MemberOperationMissing]
+            },
+        )
         .await;
     eprintln!("ROW a seated member's operation ended behind the mob: {observed:?}");
     assert_eq!(

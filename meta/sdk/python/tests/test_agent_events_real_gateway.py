@@ -26,6 +26,7 @@ from meerkat_meta import Meta
 
 from .test_wire_cross_mob_real_gateways import (
     _GATEWAY_BIN,
+    _NO_GATEWAY,
     _FakeModel,
     _config_toml,
     _mob_toml,
@@ -33,7 +34,7 @@ from .test_wire_cross_mob_real_gateways import (
 
 pytestmark = pytest.mark.skipif(
     not (_GATEWAY_BIN and os.path.isfile(_GATEWAY_BIN)),
-    reason="META_GATEWAY_BIN not set to a built rpc_gateway",
+    reason=_NO_GATEWAY,
 )
 
 # How long a run and the delivery of its events may take together. The model

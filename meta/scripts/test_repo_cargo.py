@@ -40,7 +40,9 @@ class RepoCargoCacheTests(unittest.TestCase):
         for key in ("CARGO_HOME", "CARGO_TARGET_DIR"):
             path = Path(values[key])
             self.assertTrue(path.is_relative_to(self.root), values)
-            self.assertTrue(path.is_dir())
+            # Asking for the environment makes nothing: a test that only looks
+            # for a built binary must not leave an empty lane behind.
+            self.assertFalse(path.exists(), f"--print-env created {path}")
         return values
 
     def test_defaults_remain_repo_and_lane_scoped(self):
@@ -84,6 +86,9 @@ class RepoCargoCacheTests(unittest.TestCase):
         self.assertIn("doctor=ok", result.stdout)
         self.assertIn(f"CARGO_HOME={env['CARGO_HOME']}", result.stdout)
         self.assertIn(f"CARGO_TARGET_DIR={env['CARGO_TARGET_DIR']}", result.stdout)
+        # The doctor tests that both roots can be written, so it makes them.
+        for key in ("CARGO_HOME", "CARGO_TARGET_DIR"):
+            self.assertTrue(Path(env[key]).is_dir(), env[key])
 
 
 if __name__ == "__main__":

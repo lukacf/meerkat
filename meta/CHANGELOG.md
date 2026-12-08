@@ -48,6 +48,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     [Token usage on completion events](docs/sdks/python.mdx#token-usage-on-completion-events)
     and [Token usage payload](docs/concepts/events.mdx#token-usage-payload).
 
+- **Console log retention, off unless a launch declares it.** A launch can
+  say how long the console log (`meta_console.sqlite3`) keeps the frames
+  retention removes: `runtime_options.console_log = {"retention_ms": N}` on
+  `rpc_gateway`, the `console_log` init param on `meta_gateway`,
+  `.console_log(retention_ms=N)` in Python, `.consoleLog({ retentionMs: N })`
+  in TypeScript, and `UnifiedRuntimeBuilder::with_console_log_retention` or
+  `UnifiedRuntime::set_console_log_retention` for a Rust host. `N` is a
+  whole number of milliseconds, at least 3600000 (one hour). A launch
+  without the option removes nothing, as before.
+  - When the gateway builds its console, and then every hour, a run
+    removes from the old end of the log each removable frame that is older
+    than the retention and stops at the first that is not. A frame is
+    removed once it, and every removable frame stored before it, is older
+    than the retention: every frame is gone at the latest one retention
+    after it was stored, and never earlier than one retention after its
+    own time. A transcript row stored late with an older time stays up to
+    one retention after it was stored.
+  - Kept however old: the record of every console send, every private
+    reply, the agent lifecycle records (`identity_respawned`,
+    `identity_retired`, `identity_reset`, `identity_deleted`), app locators
+    (`mcp_app`) and the record of each run. Removed once old: live event
+    rows (the spawn and retirement of a temporary member among them),
+    transcript rows, history snapshots, update markers and gap markers.
+  - Only rows of the console log go. A session's transcript is not touched,
+    and the console's reading of a session's history keeps to the same
+    cutoff, so a removed transcript row is not stored again.
+  - A run that removes anything leaves one frame of the kind
+    `console_log_pruned` under the console's own identity, with the counts
+    by frame kind. No cursor is given out again.
+  - No schema changes: an older gateway opens a log a run removed frames
+    from. An `rpc_gateway` older than the option refuses it as an
+    unsupported runtime option; an older `meta_gateway` ignores the init
+    param and keeps every frame.
+  - The file does not shrink: the pages of removed frames are reused for
+    the frames to come.
+  - A candidate launch removes nothing and logs one
+    `candidate launch census` line with the number of frames the
+    authoritative launch will remove.
+  - `ConsoleLogStore` has two more provided methods,
+    `remove_frames_older_than` and `supports_removal_by_age`. A custom
+    store that keeps the provided forms compiles as before and removes
+    nothing by age, and a launch that declares a retention over it is
+    refused.
+  - See
+    [Console log retention](docs/reference/configuration.mdx#console-log-retention).
+
 ### Fixed
 
 - Console: `meta/capabilities` on `/console/rpc` now lists a method that

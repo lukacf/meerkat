@@ -615,6 +615,29 @@ else_job="$(sed -n '/^  int-else:$/,/^  int-rest:$/p' "$WORKFLOW")"
   echo "int-else execution does not depend on int-archives" >&2
   exit 1
 }
+# The int-rest lane builds the library tests of every package it names
+# (`nextest run ... --tests`), and a library test build without a crate's
+# test features stops at the crate's canary. So the lane takes each group's
+# selection, those features included, from the derivation every test lane
+# uses, as the archive families above do, and writes no package selection of
+# its own.
+rest_job="$(sed -n '/^  int-rest:$/,/^  e2e-fast:$/p' "$WORKFLOW")"
+for contract in \
+  'package_selection="$(node scripts/core-workspace-args.mjs --tests "${selection[@]}")"' \
+  './scripts/repo-cargo nextest run "${package_args[@]}"'; do
+  [[ "$rest_job" == *"$contract"* ]] || {
+    echo "Cargo int-rest job is missing contract: ${contract}" >&2
+    exit 1
+  }
+done
+if grep -Eq -- 'nextest run .*\$\{\{' <<<"$rest_job"; then
+  echo "Cargo int-rest job passes a workflow expression straight to nextest: its packages' test features are not derived" >&2
+  exit 1
+fi
+if grep -Eq -- '(^|[[:space:]])-p[[:space:]]+[A-Za-z]' <<<"$rest_job"; then
+  echo "Cargo int-rest job writes a -p selection in the workflow: the selection is the derivation's to print" >&2
+  exit 1
+fi
 
 # The archived lanes run Core's tests only (every family over Core's whole
 # workspace excludes the other products' packages), so the scans below read

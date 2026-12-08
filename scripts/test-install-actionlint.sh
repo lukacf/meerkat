@@ -18,6 +18,7 @@
 # - refuses a binary that reports another version or does not run;
 # - fails when the download fails both ways, and on a machine with no pinned
 #   build without downloading anything;
+# - leaves no directory behind when it fails where there was none;
 # - `--print-path` prints the binary's path and does nothing else.
 #
 # scripts/workflow-lint.sh (in a scratch repository, with a stub actionlint):
@@ -27,8 +28,16 @@
 # - takes ACTIONLINT first, then the binary in the installer's directory,
 #   then PATH;
 # - gives the linter the configuration file, switches its shellcheck and
-#   pyflakes integrations off, and passes file arguments through;
-# - exits 1 on findings, and on a local action no workflow uses;
+#   pyflakes integrations off, and names it the tree's workflow files, or the
+#   files it was given;
+# - gives the linter a file that uses a local action through the release
+#   tooling checkout (`./.release-tooling/<path>`) on stdin, under the file's
+#   name and with that prefix removed, so that the linter reads those steps;
+# - exits 1 on findings, on a local action no workflow uses, and on a
+#   `uses:` of a local path that is no action or workflow of the tree (the
+#   linter skips such a step without a word);
+# - exits 1 when the configuration holds `paths` or `ignore`: the lint
+#   ignores no finding;
 # - exits 1 on a workflow whose top-level `on:` names `pull_request_target`
 #   (GitHub starts no workflow for it in a public repository without an
 #   Actions policy that allows it), however YAML writes the event there, in
@@ -77,6 +86,8 @@ asset_of() { echo "actionlint_${version}_$1.tar.gz"; }
 # call and whether it saw a GH_TOKEN; asked for its version it prints
 # <reported version> (or exits <version status>); asked to lint it records
 # its arguments, prints STUB_ACTIONLINT_OUTPUT and exits STUB_ACTIONLINT_EXIT.
+# When its last argument is `-` it also records what it read from stdin, and
+# exits STUB_ACTIONLINT_STDIN_EXIT when that is set.
 make_standin() {
   local label="$1" reported="$2" version_status="${3:-0}" path="$4"
   cat > "$path" <<EOF
@@ -88,8 +99,14 @@ if [[ "\${1:-}" == "-version" ]]; then
   echo "installed by downloading from release page"
   exit 0
 fi
+status="\${STUB_ACTIONLINT_EXIT:-0}"
+for last in "\$@"; do :; done
+if [[ "\${last:-}" == "-" ]]; then
+  cat >> "\$ACTIONLINT_TEST_RAN.stdin"
+  status="\${STUB_ACTIONLINT_STDIN_EXIT:-\$status}"
+fi
 if [[ -n "\${STUB_ACTIONLINT_OUTPUT:-}" ]]; then echo "\$STUB_ACTIONLINT_OUTPUT"; fi
-exit "\${STUB_ACTIONLINT_EXIT:-0}"
+exit "\$status"
 EOF
   chmod +x "$path"
 }
@@ -295,10 +312,14 @@ installed() {
   check "$label: only the binary is unpacked, and no archive is left" only_the_binary
 }
 no_install_reported() { ! grep -Eq '^install-actionlint: .* installed$' "$case_dir/stdout" && ! grep -Fxq -- "$bin" "$case_dir/stdout"; }
+# The home directory of a case holds nothing before its run: a failed
+# install into the default directory must leave it that way.
+home_is_empty() { [[ -z "$(find "$case_dir/home" -mindepth 1 -print -quit)" ]]; }
 not_installed() {
   local label="$1"
   check "$label: no binary is installed" no_binary
   check "$label: no archive or unpacked file is left" no_staging
+  check "$label: no directory is left where there was none" home_is_empty
   check "$label: no install and no path is reported" no_install_reported
 }
 
@@ -471,6 +492,10 @@ mkdir -p "$STANDINS/pinned" "$STANDINS/other"
 make_standin pinned "$version" 0 "$STANDINS/pinned/actionlint"
 make_standin other "9.9.9" 0 "$STANDINS/other/actionlint"
 OPTIONS="-no-color -shellcheck= -pyflakes= -config-file .github/actionlint.yaml"
+# The one workflow of the scratch repository: the lint names the tree's
+# workflow files to the linter.
+TREE=".github/workflows/build.yml"
+verdict="workflow-lint: the findings above fail the check (actionlint ${version}); the lint ignores none, so each is settled in the file it names"
 
 # run_lint <label> <repository label> <extra PATH entry or -> [VAR=value...] [-- <lint argument>...]
 # runs the lint from a directory outside the repository, with a home
@@ -521,9 +546,9 @@ check "lint-other-version: the binary was asked for its version only" ran_is "ot
 
 run_lint lint-path plain "$STANDINS/pinned"
 check "lint-path: with the pinned binary on PATH the lint passes" exit_is 0
-check "lint-path: the linter gets the configuration file, with shellcheck and pyflakes off, and no file" \
+check "lint-path: the linter gets the configuration file, with shellcheck and pyflakes off, and the tree's workflow files" \
   ran_is "pinned -version token=
-pinned ${OPTIONS} token="
+pinned ${OPTIONS} ${TREE} token="
 check "lint-path: the verdict counts the workflows and the local actions" has_line stdout \
   "workflow-lint: 1 workflow files and the 1 local actions they use pass actionlint ${version}"
 
@@ -532,14 +557,14 @@ cp "$STANDINS/pinned/actionlint" "$(default_bin_of lint-default-dir)"
 run_lint lint-default-dir plain "$STANDINS/other"
 check "lint-default-dir: the installer's directory is taken before PATH" exit_is 0
 check "lint-default-dir: the binary on PATH never ran" ran_is "pinned -version token=
-pinned ${OPTIONS} token="
+pinned ${OPTIONS} ${TREE} token="
 
 mkdir -p "$(dirname "$(default_bin_of lint-env-first)")"
 cp "$STANDINS/other/actionlint" "$(default_bin_of lint-env-first)"
 run_lint lint-env-first plain "$STANDINS/other" ACTIONLINT="$STANDINS/pinned/actionlint"
 check "lint-env-first: ACTIONLINT is taken before the installer's directory and PATH" exit_is 0
 check "lint-env-first: no other binary ran" ran_is "pinned -version token=
-pinned ${OPTIONS} token="
+pinned ${OPTIONS} ${TREE} token="
 
 run_lint lint-env-missing plain "$STANDINS/pinned" ACTIONLINT="$TEST_ROOT/no-such-binary"
 check "lint-env-missing: an ACTIONLINT that is no executable is refused" exit_is 2
@@ -551,7 +576,7 @@ check "lint-env-missing: the binary on PATH is not used instead" never_ran
 run_lint lint-no-home plain "$STANDINS/pinned" HOME=
 check "lint-no-home: without a cache directory the binary on PATH is taken" exit_is 0
 check "lint-no-home: it linted" ran_is "pinned -version token=
-pinned ${OPTIONS} token="
+pinned ${OPTIONS} ${TREE} token="
 
 run_lint lint-no-home-no-binary plain - HOME=
 check "lint-no-home-no-binary: without a cache directory and a binary the lint refuses" exit_is 2
@@ -570,7 +595,7 @@ run_lint lint-findings plain "$STANDINS/pinned" STUB_ACTIONLINT_EXIT=1 \
 check "lint-findings: findings in the tree are exit 1" exit_is 1
 check "lint-findings: the finding is printed" has_line stdout ".github/workflows/build.yml:1:1: a finding [syntax-check]"
 check "lint-findings: the verdict says the check failed" has_line stderr \
-  "workflow-lint: the findings above fail the check (actionlint ${version}); a finding of the linter that is not a defect gets an ignore in .github/actionlint.yaml, with its reason"
+  "${verdict}"
 
 run_lint lint-did-not-lint plain "$STANDINS/pinned" STUB_ACTIONLINT_EXIT=3
 check "lint-did-not-lint: a linter that fails to lint is exit 2, not a finding" exit_is 2
@@ -726,7 +751,7 @@ done
 check "lint-blocked-event: and nowhere else (a comment, an input, a variable, a condition, a script, a nested \`on\`, a longer name)" \
   test "$(grep -c -F '[blocked-event]' "$case_dir/stdout")" = 12
 check "lint-blocked-event: the verdict says the check failed" has_line stderr \
-  "workflow-lint: the findings above fail the check (actionlint ${version}); a finding of the linter that is not a defect gets an ignore in .github/actionlint.yaml, with its reason"
+  "${verdict}"
 
 run_lint lint-blocked-event-files blocked-event "$STANDINS/pinned" -- .github/workflows/scalar.yml .github/workflows/elsewhere.yml
 check "lint-blocked-event-files: a named file started by the blocked event is exit 1" exit_is 1
@@ -735,6 +760,125 @@ check "lint-blocked-event-files: only that file is reported" test "$(cat "$case_
 run_lint lint-blocked-event-absent blocked-event "$STANDINS/pinned" -- .github/workflows/elsewhere.yml .github/workflows/nested-on.yml .github/workflows/lookalike.yml
 check "lint-blocked-event-absent: named files that only mention the event pass" exit_is 0
 check "lint-blocked-event-absent: nothing is reported" is_empty stdout
+
+# A step that uses a local action through the release tooling checkout
+# (`./.release-tooling/<path>`, a second checkout of the repository): the
+# tree holds no such directory, and the linter skips a step whose action it
+# cannot find. The lint gives the linter such a file on stdin, under the
+# file's name and with the prefix removed from each `uses:`, and the other
+# files by name. An action used only through the checkout counts as used.
+make_repo tooling
+mkdir -p "$TEST_ROOT/repo-tooling/.github/actions/tooling-only"
+cp "$TEST_ROOT/repo-tooling/.github/actions/used-more/action.yml" "$TEST_ROOT/repo-tooling/.github/actions/tooling-only/action.yml"
+cat > "$TEST_ROOT/repo-tooling/.github/workflows/release.yml" <<'EOF'
+name: Release
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: ./.release-tooling/.github/actions/tooling-only # the tooling checkout
+        with:
+          mode: fast
+      - name: Quoted
+        uses: "./.release-tooling/.github/actions/used-more"
+      - name: A script that names the checkout
+        run: ls ./.release-tooling/.github/actions
+EOF
+cat > "$TEST_ROOT/release-as-read.yml" <<'EOF'
+name: Release
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: ./.github/actions/tooling-only # the tooling checkout
+        with:
+          mode: fast
+      - name: Quoted
+        uses: "./.github/actions/used-more"
+      - name: A script that names the checkout
+        run: ls ./.release-tooling/.github/actions
+EOF
+run_lint lint-tooling tooling "$STANDINS/pinned"
+check "lint-tooling: a tree with tooling checkout steps passes" exit_is 0
+check "lint-tooling: the linter gets the other files by name and that file on stdin, under its name" ran_is "pinned -version token=
+pinned ${OPTIONS} ${TREE} token=
+pinned ${OPTIONS} -stdin-filename .github/workflows/release.yml - token="
+check "lint-tooling: what it reads is the file with the prefix removed from each \`uses:\`, and nothing else changed" \
+  diff "$TEST_ROOT/release-as-read.yml" "$case_dir/ran.stdin"
+check "lint-tooling: an action used only through the tooling checkout counts as used" has_line stdout \
+  "workflow-lint: 2 workflow files and the 2 local actions they use pass actionlint ${version}"
+
+run_lint lint-tooling-files tooling "$STANDINS/pinned" STUB_ACTIONLINT_EXIT=1 -- .github/workflows/release.yml .github/workflows/build.yml
+check "lint-tooling-files: findings in named files are exit 1" exit_is 1
+check "lint-tooling-files: named files are split the same way, and a finding in one does not stop the next" ran_is "pinned -version token=
+pinned ${OPTIONS} .github/workflows/build.yml token=
+pinned ${OPTIONS} -stdin-filename .github/workflows/release.yml - token="
+
+run_lint lint-tooling-did-not-lint tooling "$STANDINS/pinned" STUB_ACTIONLINT_STDIN_EXIT=3
+check "lint-tooling-did-not-lint: a linter that fails to lint the file on stdin is exit 2, not a finding" exit_is 2
+check "lint-tooling-did-not-lint: it says nothing was checked" not_checked
+
+# A `uses:` of a local path that names no action and no workflow of the tree:
+# the linter skips such a step, its inputs included, so the lint reports the
+# path, written plainly or through the tooling checkout. A directory with no
+# action metadata is no action either.
+missing='is no local action or workflow of this tree: the linter skips such a step, its inputs included [missing-local-target]'
+make_repo missing-target
+mkdir -p "$TEST_ROOT/repo-missing-target/.github/actions/no-metadata"
+cat > "$TEST_ROOT/repo-missing-target/.github/workflows/uses.yml" <<'EOF'
+name: Uses
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@0123456789012345678901234567890123456789
+      - uses: docker://alpine:3
+      - uses: ./.github/actions/used-more/
+      - uses: ./.github/actions/used-mor
+      - name: Through the tooling checkout
+        uses: ./.release-tooling/.github/actions/used-mor # misspelled
+      - uses: './.github/actions/no-metadata'
+  call:
+    uses: ./.github/workflows/build.yml
+  call-missing:
+    uses: ./.github/workflows/no-such-workflow.yml
+EOF
+run_lint lint-missing-target missing-target "$STANDINS/pinned"
+check "lint-missing-target: a local path that is no action or workflow is exit 1" exit_is 1
+for found in '10:15: "./.github/actions/used-mor"' '12:15: "./.release-tooling/.github/actions/used-mor"' \
+  '13:15: "./.github/actions/no-metadata"' '17:11: "./.github/workflows/no-such-workflow.yml"'; do
+  check "lint-missing-target: found at ${found}" has_line stdout ".github/workflows/uses.yml:${found} ${missing}"
+done
+check "lint-missing-target: and nowhere else (another repository's action, an image, an action and a workflow the tree holds)" \
+  test "$(grep -c -F '[missing-local-target]' "$case_dir/stdout")" = 4
+check "lint-missing-target: the verdict says the check failed" has_line stderr "${verdict}"
+
+# The configuration may hold no ignore. With one, a defect in the tree passes
+# while the fixtures, which sit outside the ignored path, still fail.
+no_ignore='the lint ignores no finding, so each is settled in the workflow file it names [no-ignore]'
+make_repo ignore
+cat > "$TEST_ROOT/repo-ignore/.github/actionlint.yaml" <<'EOF'
+# The words paths and ignore in a comment are no entry.
+config-variables: []
+paths:
+  .github/workflows/**/*.yml:
+    ignore:
+      - '.*'
+EOF
+run_lint lint-ignore ignore "$STANDINS/pinned"
+check "lint-ignore: a configuration that ignores findings is exit 1" exit_is 1
+check "lint-ignore: the paths entry is named" has_line stdout \
+  ".github/actionlint.yaml:3:1: the configuration may not hold \`paths\`: ${no_ignore}"
+check "lint-ignore: and the ignore list under it" has_line stdout \
+  ".github/actionlint.yaml:5:5: the configuration may not hold \`ignore\`: ${no_ignore}"
+check "lint-ignore: the comment is not" test "$(grep -c -F '[no-ignore]' "$case_dir/stdout")" = 2
+check "lint-ignore: the verdict says the check failed" has_line stderr "${verdict}"
+
+run_lint lint-ignore-files ignore "$STANDINS/pinned" -- .github/workflows/build.yml
+check "lint-ignore-files: named files are held to the same configuration" exit_is 1
 
 # --- The wiring: ci.yml's steps and the Makefile ----------------------------
 

@@ -1,11 +1,11 @@
 # Workflow lint fixture: the control. Every construct the defect fixtures
 # break is here in its valid form (the runner context in a step-level env, a
 # known job key, a `needs` on a job that exists, the declared inputs of the
-# fixture action and of the fixture reusable workflow, a pull request event
-# GitHub does start workflows for), and the lint must pass it. The blocked
-# event's name outside `on:` (this comment's pull_request_target, the step's
-# condition) is no finding. scripts/test-workflow-lint.sh runs the lint
-# command on it.
+# fixture action, used directly and through the release tooling checkout,
+# and of the fixture reusable workflow, a pull request event GitHub does
+# start workflows for), and the lint must pass it. The blocked event's name
+# outside `on:` (this comment's pull_request_target, the step's condition)
+# is no finding. scripts/test-workflow-lint.sh runs the lint command on it.
 name: Clean
 on:
   pull_request:
@@ -21,6 +21,10 @@ jobs:
         uses: ./scripts/tests/fixtures/workflow-lint/support/one-input-action
         with:
           component: clippy
+      - name: Use the fixture action through the tooling checkout
+        uses: ./.release-tooling/scripts/tests/fixtures/workflow-lint/support/one-input-action
+        with:
+          component: rustfmt
       - name: Show the options
         if: github.event_name != 'pull_request_target'
         env:

@@ -367,7 +367,10 @@ async fn a_release_without_segments_serves_the_realm_once_every_document_was_sav
         .await
         .expect("the round commits");
     written.run.promote(&old, &written.live_id).await;
-    assert!(committed_document(&old, &written.live_id).await == document(&written.live));
+    assert!(
+        committed_document(&old, &written.live_id).await == document(&written.live),
+        "the boundary it commits is the run's last candidate"
+    );
     assert_eq!(stored_form(&host, &written.live_id), whole_form(false));
 }
 
@@ -435,7 +438,10 @@ async fn a_release_without_segments_cannot_serve_a_realm_that_still_holds_segmen
         .find(|(id, _)| *id == whole_id)
         .map(|(_, committed)| committed)
         .expect("the session saved before the declaration");
-    assert!(committed_document(&old, &whole_id).await == *whole);
+    assert!(
+        committed_document(&old, &whole_id).await == *whole,
+        "a session that holds no segment is read"
+    );
 
     let read = old
         .load_committed_whole_blob_snapshot(&idle_id)
@@ -511,7 +517,10 @@ async fn a_release_without_segments_cannot_serve_a_realm_that_still_holds_segmen
             "the release that wrote the store reads {id:?}"
         );
     }
-    assert!(committed_document(&opened.1, &live_id).await == document(&live));
+    assert!(
+        committed_document(&opened.1, &live_id).await == document(&live),
+        "and the session whose run ended"
+    );
 }
 
 // A session in the middle of a run is saved whole like any other, and its
@@ -543,8 +552,14 @@ async fn a_run_in_flight_goes_on_after_its_documents_were_saved_whole() {
     assert_eq!(report.saved, vec![runtime_id.clone()]);
     assert!(report.is_clear(), "{report:?}");
     assert_eq!(stored_form(&host, &runtime_id), whole_form(true));
-    assert!(committed_document(&opened.1, &runtime_id).await == base);
-    assert!(candidate_document(&opened.1, &runtime_id).await == Some(document(&session)));
+    assert!(
+        committed_document(&opened.1, &runtime_id).await == base,
+        "the committed document is unchanged"
+    );
+    assert!(
+        candidate_document(&opened.1, &runtime_id).await == Some(document(&session)),
+        "and so is the run's candidate"
+    );
 
     append_round(&mut session, 2);
     run.round(&opened.1, &runtime_id, &session)
@@ -555,7 +570,10 @@ async fn a_run_in_flight_goes_on_after_its_documents_were_saved_whole() {
     assert_eq!(stored_form(&host, &runtime_id), whole_form(false));
 
     let opened = reopen(&host, opened).await;
-    assert!(committed_document(&opened.1, &runtime_id).await == document(&session));
+    assert!(
+        committed_document(&opened.1, &runtime_id).await == document(&session),
+        "the committed history reads back after a restart"
+    );
     assert_eq!(candidate_document(&opened.1, &runtime_id).await, None);
 }
 
@@ -741,7 +759,10 @@ async fn a_session_that_does_not_hold_together_is_named_and_the_others_are_saved
         broken_scope(&host) == before,
         "nothing of the session that does not hold together was rewritten"
     );
-    assert!(committed_document(&opened.1, &sound_id).await == document(&sound));
+    assert!(
+        committed_document(&opened.1, &sound_id).await == document(&sound),
+        "the session that was saved reads back"
+    );
 }
 
 // A call dropped while a session's batch is in flight. The batch runs on a
@@ -789,7 +810,10 @@ async fn a_call_dropped_during_a_batch_leaves_the_session_whole_and_nothing_refu
     );
     assert_eq!(stored_form(&host, &runtime_id), whole_form(false));
     assert!(realm.realm_poisoned().is_none() && !realm.has_poisoned_scopes());
-    assert!(committed_document(&store, &runtime_id).await == document(&session));
+    assert!(
+        committed_document(&store, &runtime_id).await == document(&session),
+        "the session reads back"
+    );
 }
 
 // A session the store refuses (here a quarantined one: the host reports a
@@ -1145,13 +1169,25 @@ async fn a_checkpoint_after_the_declaration_was_withdrawn_leaves_no_manifest_and
         whole_form(true),
         "the checkpoint wrote both documents whole, with no manifest and no segment"
     );
-    assert!(committed_document(&opened.1, &runtime_id).await == base);
-    assert!(candidate_document(&opened.1, &runtime_id).await == Some(document(&session)));
+    assert!(
+        committed_document(&opened.1, &runtime_id).await == base,
+        "the committed document reads back"
+    );
+    assert!(
+        candidate_document(&opened.1, &runtime_id).await == Some(document(&session)),
+        "and the run's candidate"
+    );
 
     drop(opened);
     let (_realm, old) = open_without_segments(&host)
         .await
         .expect("a release without segments opens the realm");
-    assert!(committed_document(&old, &runtime_id).await == base);
-    assert!(candidate_document(&old, &runtime_id).await == Some(document(&session)));
+    assert!(
+        committed_document(&old, &runtime_id).await == base,
+        "a release without segments reads the committed document"
+    );
+    assert!(
+        candidate_document(&old, &runtime_id).await == Some(document(&session)),
+        "and the run's candidate"
+    );
 }

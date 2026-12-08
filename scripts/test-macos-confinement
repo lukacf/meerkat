@@ -52,7 +52,9 @@ suite() {
 }
 status=0
 if [[ "${selected_suite}" != node ]]; then
-  suite positive no "${sandbox_args[@]}" --test process_confinement --test compiled_confinement --test bootstrap_integrity || status=1
+  for target in process_confinement compiled_confinement bootstrap_integrity; do
+    suite positive no "${sandbox_args[@]}" --test "${target}" || status=1
+  done
   suite 3 yes "${sandbox_args[@]}" --test process_confinement macos_compatibility:: || status=1
 fi
 if [[ "${selected_suite}" != sandbox ]]; then

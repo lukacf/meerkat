@@ -106,7 +106,7 @@ mod macos_compatibility {
             Duration::from_secs(30),
             fixture.shell(
                 network(fixture),
-                r#"exec /usr/bin/curl --noproxy '*' --silent --show-error --fail --output /dev/null --connect-timeout 5 --max-time 15 "$@""#,
+                r#"exec /usr/bin/curl --noproxy '*' --silent --show-error --verbose --fail --output /dev/null --connect-timeout 5 --max-time 15 "$@""#,
                 arguments,
             ),
         )
@@ -181,6 +181,18 @@ mod macos_compatibility {
         assert!(host.status.success(), "runner TLS prerequisite: {host:?}");
         let fixture = Fixture::new();
         let checked = curl(&fixture, &["https://example.com".into()]).await;
+        if !checked.status.success() {
+            let file_ca = curl(
+                &fixture,
+                &[
+                    "--cacert".into(),
+                    "/etc/ssl/cert.pem".into(),
+                    "https://example.com".into(),
+                ],
+            )
+            .await;
+            eprintln!("explicit system CA diagnostic: {file_ca:?}");
+        }
         assert!(
             checked.status.success(),
             "confined system TLS verification: {checked:?}"
@@ -229,7 +241,7 @@ mod macos_compatibility {
             .args([
                 "s_server",
                 "-accept",
-                &endpoint.to_string(),
+                &endpoint.port().to_string(),
                 "-cert",
                 "cert.pem",
                 "-key",

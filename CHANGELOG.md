@@ -224,6 +224,27 @@ them.
   a latent behavior of the public machine API; the runtime currently has no
   caller of this signal.
 
+- A durable host could stop making progress when many operations ended at
+  once. An operation's end waited for its durable write on a runtime worker
+  while it held the operations registry for writing, and every end and
+  reader behind it waited on a worker of its own; a mob also held its
+  binding table across such a wait. With enough of them at once, a burst of
+  member retirements larger than the worker count included, no worker was
+  left, and the host did not recover without a restart. Now the registry
+  stays readable while an end waits for its write, a mob's binding table is
+  not held while a registry is changed, and a worker that has to wait for a
+  durable write is handed back to the runtime for as long as it waits. An
+  operation's end is still shown to no reader before it is durable. The
+  hand-back happens on the runtimes Meerkat starts: the host binaries and
+  Meta's gateways. A host that builds its own tokio runtime calls
+  `meerkat_runtime::host_stack::mark_runtime_thread` from its thread-start
+  hook to get the same; without it such waits still keep their workers, and
+  Meerkat logs one warning the first time that happens. See
+  [Worker Threads](docs/guides/deploying.mdx#worker-threads). Earlier
+  releases are affected; until you upgrade, keep bursts of retirements
+  below the worker count (`RKAT_WORKER_THREADS` raises it) and restart a
+  host whose saves stop completing.
+
 - A failed hosted mob create now cleans up a written creation or, if that
   cleanup fails, quarantines the retained store for this process. Through the
   hosted mob set (the mob tools, `mob/create`, mobpack creates, a

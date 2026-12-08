@@ -2496,6 +2496,8 @@ mod tests {
     use futures::stream;
     use std::sync::Mutex as StdMutex;
 
+    mod render_once;
+
     /// Memory recalled into a turn is not evidence. An injected-context row
     /// (what memory delivers with a turn, a person's operator memory among
     /// it) stays out of the distillation window, so a recalled fact is never

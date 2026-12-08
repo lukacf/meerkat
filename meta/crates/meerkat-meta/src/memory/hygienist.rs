@@ -1728,6 +1728,8 @@ mod tests {
     use meerkat_core::types::{AssistantBlock, BlockAssistantMessage, ToolResult};
     use std::sync::Mutex as StdMutex;
 
+    mod render_once;
+
     #[tokio::test]
     async fn complete_text_uses_final_assistant_output() {
         for provisional in [None, Some("discarded provisional text")] {

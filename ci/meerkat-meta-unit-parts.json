@@ -219,6 +219,7 @@
       "memory::review::tests",
       "memory::set_aside::tests",
       "memory::side_chat_memory::tests",
+      "memory::steward::render_once_tests",
       "mob_announcements::escalations_tests",
       "mob_announcements::handling::tests",
       "mob_announcements::host_store_tests",

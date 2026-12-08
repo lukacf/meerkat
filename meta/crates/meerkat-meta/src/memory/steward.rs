@@ -5387,7 +5387,7 @@ mod tests {
 
     mod removal_binding;
 
-    const REALM: &str = "team";
+    pub(super) const REALM: &str = "team";
 
     #[tokio::test]
     async fn complete_text_uses_final_assistant_output() {
@@ -5543,7 +5543,7 @@ mod tests {
     /// the prompt to the scripted replies.
     type Answer = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
-    struct ScriptedLlm {
+    pub(super) struct ScriptedLlm {
         replies: StdMutex<Vec<String>>,
         /// The stop reason each reply ends with, in reply order. A reply
         /// past the end of this list ends its turn.
@@ -5587,7 +5587,7 @@ mod tests {
             }
         }
 
-        fn prompts(&self) -> Vec<String> {
+        pub(super) fn prompts(&self) -> Vec<String> {
             self.prompts
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -5668,7 +5668,7 @@ mod tests {
 
     // -- scripted sources / bridges -------------------------------------------
 
-    struct ScriptedTranscripts {
+    pub(super) struct ScriptedTranscripts {
         sessions: StdMutex<HashMap<String, Vec<String>>>,
         /// Sessions of members private to a person.
         private: StdMutex<HashSet<String>>,
@@ -5703,7 +5703,7 @@ mod tests {
                 .insert(session.to_string());
         }
 
-        fn insert(&self, session: &str, messages: Vec<&str>) {
+        pub(super) fn insert(&self, session: &str, messages: Vec<&str>) {
             self.sessions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -5866,7 +5866,7 @@ mod tests {
 
     // -- store seeding ----------------------------------------------------------
 
-    fn identity_scope(identity: &str) -> MemoryScope {
+    pub(super) fn identity_scope(identity: &str) -> MemoryScope {
         MemoryScope::Identity {
             realm: REALM.to_string(),
             identity: identity.to_string(),
@@ -5892,7 +5892,7 @@ mod tests {
         }
     }
 
-    async fn seed_active(
+    pub(super) async fn seed_active(
         store: &SqliteAgentMemoryStore,
         id: &str,
         scope: &MemoryScope,
@@ -5951,18 +5951,18 @@ mod tests {
         receipt.memory_id
     }
 
-    struct Fixture {
-        engine: Arc<StewardEngine>,
-        store: Arc<SqliteAgentMemoryStore>,
-        llm: Arc<ScriptedLlm>,
-        events: Arc<CollectingEventSink>,
+    pub(super) struct Fixture {
+        pub(super) engine: Arc<StewardEngine>,
+        pub(super) store: Arc<SqliteAgentMemoryStore>,
+        pub(super) llm: Arc<ScriptedLlm>,
+        pub(super) events: Arc<CollectingEventSink>,
         gating: Arc<ScriptedGatingBridge>,
         conflicts: Arc<CapturingConflictBridge>,
-        transcripts: Arc<ScriptedTranscripts>,
+        pub(super) transcripts: Arc<ScriptedTranscripts>,
         _dir: tempfile::TempDir,
     }
 
-    fn build_fixture(replies: Vec<String>, pending_ids: Vec<&str>) -> Fixture {
+    pub(super) fn build_fixture(replies: Vec<String>, pending_ids: Vec<&str>) -> Fixture {
         build_fixture_with_gate(replies, pending_ids, Arc::new(TaintedSessionGate))
     }
 
@@ -6027,15 +6027,15 @@ mod tests {
         }
     }
 
-    fn json_reply(value: serde_json::Value) -> String {
+    pub(super) fn json_reply(value: serde_json::Value) -> String {
         value.to_string()
     }
 
-    fn empty_gather() -> String {
+    pub(super) fn empty_gather() -> String {
         json_reply(serde_json::json!({"requests": []}))
     }
 
-    fn empty_consolidate() -> String {
+    pub(super) fn empty_consolidate() -> String {
         json_reply(serde_json::json!({
             "ops": [], "proposal_verdicts": [], "quarantine_verdicts": [],
             "open_loop_escalations": [], "contradictions": [], "working_set": []
@@ -12201,3 +12201,8 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+mod render_once_tests;

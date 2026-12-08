@@ -84,8 +84,26 @@ configuration sets `agent_schedules_may_create_sessions = true` under
 `[tools]` takes both kinds from every agent that holds the schedule tools;
 the host configuration is the file
 [`meerkat_config_path`](/reference/configuration#sdk-and-gateway-runtime-options)
-names. Schedules the host writes are not judged, and a schedule stored
-earlier fires as before.
+names. Schedules the host writes are not judged this way, and a schedule
+stored earlier is not changed by this rule about its writer.
+
+The create spec of a schedule that creates a session (`create`) is held to
+Meerkat's rule for it, on a gateway as on every host: what the spec may
+carry through an agent's schedule tools and through the host's own doors,
+and what is built from a stored spec when the schedule fires. See
+[Scheduling](https://docs.rkat.ai/guides/scheduling). A gateway adds one
+thing. The spec carries none of the labels only Meta writes on a session
+(`console.private_to`, `side_chat_of`, `side_chat_of_session` and
+`side_chat_creator`), among its `labels` or among the labels of its
+`peer_meta`, in any letter case. An agent's schedule tools refuse a create
+or an update that carries one, a write through the gateway's schedule
+service is refused as an invalid schedule, and a schedule stored earlier
+with such a spec builds no session when it fires: the occurrence ends
+`delivery_failed` with failure class `target_materialization_failed`, and
+the schedule stays until its target is written again without the label.
+The gateway's schedule service states no realm, so a create spec that names
+a `realm_id` is refused when it is written, and one stored earlier builds
+no session; a spec that names none is built as before.
 
 Python applications register deterministic host runnables with
 `MetaBuilder.host_runnables(...)` and handle

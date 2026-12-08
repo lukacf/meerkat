@@ -355,7 +355,56 @@ can still read, pause and delete such a schedule. A host that wants its
 agents to schedule fresh sessions sets
 `agent_schedules_may_create_sessions = true` under `[tools]` in its
 configuration; the key is read when the host starts and is off by default.
-A schedule of this form stored earlier is not changed and fires as before.
+A schedule of this form stored earlier is not changed by this rule about
+its writer. What the host builds when it fires is held to the rule below.
+
+The create spec of such a target (`create`) is held to what its writer may
+decide: the host names and places the session it creates. The session a
+schedule creates stands in the schedule's own realm, which is the realm of
+the host that fires it: in every door, a spec names that realm or none. The
+host reserves some keys for facts it owns: among `labels` and among the
+labels of `peer_meta`, the keys `mob_id`, `role`, `meerkat_id` and
+`agent_identity` and any key that is `meerkat` or begins with `meerkat.`,
+in any letter case; and in `app_context`, a top-level key that is `meerkat`
+or begins with `meerkat.`. A host can keep further label keys for itself
+(`ScheduleService::reserve_session_label`).
+
+- Written through an agent's schedule tools, the spec carries no
+  `comms_name`, no reserved key, no label the host keeps for itself, and a
+  `realm_id` only when it names the realm the agent's own session was built
+  in and that realm is the schedule's own. Such a write is refused as a
+  policy denial with the code `schedule_session_spec_not_allowed`: the tool
+  call's error carries the code and a message that names the member, and
+  nothing is stored.
+- Written by the host through any other door (RPC, REST, the MCP server's
+  schedule tools, a tool call the host makes itself, the schedule service),
+  the spec keeps its `comms_name`. It is refused as an invalid schedule
+  when it carries a reserved key, a label the host keeps for itself, a
+  `comms_name` of a mob member's form (`<mob>/<role>/<member>`, which a mob
+  gives its members), or a `realm_id` that names a realm other than the
+  schedule's own: invalid params (`-32602`) on RPC, `400` on REST, invalid
+  arguments from the schedule tools, `ScheduleDomainError::InvalidSchedule`
+  in Rust. The message names the member.
+
+When the schedule fires, the host judges the stored spec again before it
+builds anything, whoever wrote the spec and whenever, so a schedule stored
+by an earlier release is held to the same rule. A spec that carries a
+reserved key, a label the host keeps for itself, a `comms_name` of a mob
+member's form, or a `realm_id` that names a realm other than the schedule's
+own builds no session: the occurrence ends `delivery_failed` with failure
+class `target_materialization_failed` and a detail that names the member.
+The schedule is not changed, paused or deleted: it stays active, its later
+occurrences end the same way, and it is read, paused and deleted as before.
+To repair such a schedule, read its occurrences (`schedule/occurrences`,
+`GET /schedules/{id}/occurrences` or `meerkat_schedule_occurrences`) for
+the member the detail names, and write the schedule's `target` again
+without it; the occurrences planned from the new target build their
+session. A spec that names no realm is built in the schedule's own realm on
+every host. A target that an earlier fire already bound to a session is
+delivered to that session as before. An embedding that builds its own
+`ScheduleService` states the realm with `ScheduleService::stand_in_realm`;
+until it does, a spec that names no realm is taken and built, and a spec
+that names any realm is refused.
 
 A session target that names another session by id (`exact_session` or
 `resumable_session` with a `session_id` that is not the writer's own) has the

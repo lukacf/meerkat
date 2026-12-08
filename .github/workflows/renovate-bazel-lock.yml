@@ -9,12 +9,18 @@ name: Renovate Bazel lock sync
 # read-only token whatever a workflow asks for. The workflow that runs is
 # the pull request's own copy of this file: for a diff the admission step
 # accepts (Cargo metadata only) that is the base branch's file.
+#
+# Only a pull request that changes Cargo.lock starts it: the job refreshes
+# nothing otherwise, so every other pull request gets no run of this
+# workflow at all.
 on:
   pull_request:
     types:
       - opened
       - synchronize
       - reopened
+    paths:
+      - Cargo.lock
 
 concurrency:
   group: renovate-bazel-lock-${{ github.event.pull_request.number }}

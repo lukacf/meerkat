@@ -105,9 +105,11 @@ asset_of() { echo "actionlint_${version}_$1.tar.gz"; }
 # <reported version> (or exits <version status>); asked to lint it records
 # its arguments, prints STUB_ACTIONLINT_OUTPUT and exits STUB_ACTIONLINT_EXIT.
 # When its last argument is `-` it also records what it read from stdin, and
-# exits STUB_ACTIONLINT_STDIN_EXIT when that is set. For the file it is given
-# under `-stdin-filename NAME` it prints to stderr what the real linter's
-# debug output would hold, when the scratch repository has that text in
+# exits STUB_ACTIONLINT_STDIN_EXIT when that is set. Asked to lint, it prints
+# to stderr what the real linter's debug output would hold: the directory it
+# takes for the project (its working directory, or STUB_ACTIONLINT_PROJECT,
+# or none when that is `-`), then, for the file it is given under
+# `-stdin-filename NAME`, the text the scratch repository has in
 # .stub-debug/NAME (%ROOT% in it stands for the repository's directory), and
 # then STUB_ACTIONLINT_STDERR.
 make_standin() {
@@ -132,6 +134,8 @@ if [[ "\$last" == "-" ]]; then
   cat >> "\$ACTIONLINT_TEST_RAN.stdin"
   status="\${STUB_ACTIONLINT_STDIN_EXIT:-\$status}"
 fi
+project="\${STUB_ACTIONLINT_PROJECT:-\$PWD}"
+if [[ "\$project" != "-" ]]; then echo "verbose: Using project at \$project" >&2; fi
 if [[ -n "\$name" && -f ".stub-debug/\$name" ]]; then
   sed "s#%ROOT%#\$PWD#g" ".stub-debug/\$name" >&2
 fi
@@ -509,8 +513,6 @@ jobs:
         uses: ./.github/actions/used-more # the one use site
 EOF
   cat > "$repo/.stub-debug/.github/workflows/build.yml" <<'EOF'
-verbose: Linting .github/workflows/build.yml
-verbose: Using project at %ROOT%
 [Visitor] VisitWorkflowPre took 0ms
 [LocalActionsCache] New metadata parsed from action %ROOT%/.github/actions/used-more: &{%ROOT%/.github/actions/used-more action.yml Used A local action a workflow uses. map[] map[] false false {composite      [map[run:true shell:bash]]     [] map[]} { }}
 [action] Checking metadata of {composite      [map[run:true shell:bash]]     [] map[]} action "Used" at "./.github/actions/used-more"
@@ -663,6 +665,23 @@ check "lint-did-not-lint: the exit status is named" has_line stderr \
 check "lint-did-not-lint: what the linter said is shown, without its debug output" has_line stderr "  actionlint: could not read the file"
 check "lint-did-not-lint: and only that" test "$(grep -c -E '^  ' "$case_dir/stderr")" = 1
 check "lint-did-not-lint: it says nothing was checked" not_checked
+
+# The linter reads a file's local actions from the directory it takes for the
+# project: the nearest one above the file with a .git beside
+# .github/workflows. When that is another tree than this one, or none, the
+# actions it read (or did not look up at all) are not this tree's, so the
+# lint refuses.
+run_lint lint-other-project plain "$STANDINS/pinned" STUB_ACTIONLINT_PROJECT=/somewhere/else
+check "lint-other-project: a linter that reads another tree is exit 2" exit_is 2
+check "lint-other-project: both trees are named" has_line stderr \
+  "workflow-lint: the linter read .github/workflows/build.yml as a file of /somewhere/else, not of this tree ($TEST_ROOT/repo-plain): the local actions it reads are that tree's"
+check "lint-other-project: it says nothing was checked" not_checked
+
+run_lint lint-no-project plain "$STANDINS/pinned" STUB_ACTIONLINT_PROJECT=-
+check "lint-no-project: a linter that finds no project is exit 2" exit_is 2
+check "lint-no-project: it says so" has_line stderr \
+  "workflow-lint: the linter found no project for .github/workflows/build.yml (it takes the nearest directory above the file with a .git beside .github/workflows), so it read no local action"
+check "lint-no-project: it says nothing was checked" not_checked
 
 make_repo no-config
 rm "$TEST_ROOT/repo-no-config/.github/actionlint.yaml"
@@ -870,7 +889,6 @@ jobs:
         run: ls ./.release-tooling/.github/actions
 EOF
 cat > "$TEST_ROOT/repo-tooling/.stub-debug/.github/workflows/release.yml" <<EOF
-verbose: Using project at %ROOT%
 [LocalActionsCache] New metadata parsed from action %ROOT%/.github/actions/tooling-only: &{%ROOT%/.github/actions/tooling-only ${used_dump}
 [Visitor] VisitStep at line:7,col:9 took 0ms
 [LocalActionsCache] New metadata parsed from action %ROOT%/.github/actions/used-more: &{%ROOT%/.github/actions/used-more ${used_dump}
@@ -954,8 +972,6 @@ jobs:
       - {uses: ./.release-tooling/.github/actions/used-more, with: {no-such-input: x}}
 EOF
 cat > "$TEST_ROOT/repo-missing-target/.stub-debug/.github/workflows/uses.yml" <<EOF
-verbose: Linting .github/workflows/uses.yml
-verbose: Using project at %ROOT%
 [Visitor] VisitStep at line:7,col:9 took 0ms
 [Visitor] VisitStep at line:8,col:9 took 0ms
 [LocalActionsCache] New metadata parsed from action %ROOT%/.github/actions/used-more: &{%ROOT%/.github/actions/used-more ${used_dump}
@@ -1002,7 +1018,6 @@ check "lint-missing-target-files: with the same findings" test "$(grep -c -E '\[
 # line, with the path as the linter gave it.
 make_repo unplaced
 cat > "$TEST_ROOT/repo-unplaced/.stub-debug/.github/workflows/build.yml" <<EOF
-verbose: Using project at %ROOT%
 [LocalActionsCache] New metadata parsed from action %ROOT%/.github/actions/used-more: &{%ROOT%/.github/actions/used-more ${used_dump}
 [Visitor] VisitStep at line:7,col:9 took 0ms
 [LocalActionsCache] No action metadata found in %ROOT%/.github/actions/somewhere

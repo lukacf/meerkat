@@ -18,6 +18,61 @@ mkdir -p "$repo/crates/meerkat-live/src" "$repo/crates/meerkat-core/src" "$repo/
 echo "pub fn a() {}" > "$repo/crates/meerkat-core/src/lib.rs"
 echo "pub fn b() {}" > "$repo/crates/meerkat-live/src/lib.rs"
 echo "doc" > "$repo/docs/guide.md"
+
+# Two packages for the rows on what a scenario target compiles (below): a
+# library with modules under each kind of declaration, and the harness.
+put() { mkdir -p "$(dirname "$repo/$1")"; printf '%s\n' "${@:2}" > "$repo/$1"; }
+runtime=crates/meerkat-runtime
+put "$runtime/Cargo.toml" '[package]' 'name = "meerkat-runtime"'
+put "$runtime/src/lib.rs" \
+  'mod machine;' \
+  'mod channel;' \
+  'mod becoming_rows;' \
+  '#[cfg(test)]' \
+  'mod rows;' \
+  '#[cfg(all(test, feature = "sqlite-store"))]' \
+  'mod stored_rows;' \
+  '#[cfg(any(test, feature = "test-support"))]' \
+  'mod test_support;' \
+  'mod twice;' \
+  '#[path = "mounted_tests.rs"]' \
+  'mod mounted;' \
+  '#[cfg(test)]' \
+  'mod included_rows;' \
+  'pub const ROWS: &str = include_str!("included_rows.rs");' \
+  '#[cfg(test)]' \
+  'mod tests {' \
+  '    mod inline_rows;' \
+  '}' \
+  'mod plain {' \
+  '    mod plain_rows;' \
+  '}'
+put "$runtime/src/machine/mod.rs" \
+  'pub fn machine() {}' \
+  '#[cfg(test)]' \
+  '#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]' \
+  '#[path = "../machine_tests.rs"]' \
+  'mod tests;' \
+  '#[cfg(test)]' \
+  'mod twice;'
+put "$runtime/src/machine_tests.rs" 'mod child_rows;' 'fn machine_row() {}'
+for module in child_rows rows stored_rows test_support twice mounted_tests included_rows becoming_rows \
+  unmounted_tests tests/inline_rows plain/plain_rows; do
+  put "$runtime/src/${module}.rs" 'fn row() {}'
+done
+put "$runtime/src/channel.rs" 'pub fn live_channel_count() -> usize { 0 }'
+put "$runtime/tests/rows.rs" 'fn row() {}'
+put "$runtime/tests/shared.rs" 'pub fn shared() {}'
+put tests/integration/Cargo.toml '[package]' 'name = "meerkat-integration-tests"'
+put tests/integration/src/lib.rs '#[cfg(test)]' 'mod unit_rows;'
+put tests/integration/src/unit_rows.rs 'fn row() {}'
+put tests/integration/tests/other.rs 'mod support;' 'fn row() {}'
+put tests/integration/tests/support/mod.rs \
+  '#[path = "../../../../crates/meerkat-runtime/tests/shared.rs"]' \
+  'mod shared;'
+put crates/meerkat-live/Cargo.toml '[package]' 'name = "meerkat-live"'
+put crates/meerkat-live/src/lib.rs 'pub fn b() {}' '#[cfg(test)]' 'mod unit_tests;'
+put crates/meerkat-live/src/unit_tests.rs 'fn row() {}'
 g add -A && g commit -qm base
 base="$(g rev-parse HEAD)"
 
@@ -159,6 +214,92 @@ done <<'LINES'
     async fn absent_member_live_slot_rejects_an_absent_host() {
         let live_slot = host.slot();
 LINES
+
+# A scenario runs the harness's test and the libraries it links, built as
+# dependencies. A file that is compiled only into its own package's tests is
+# in no scenario binary, so the names on its lines decide nothing: a parity
+# audit that names the realtime and live fields of machine commands in a unit
+# test file of the runtime started the scenarios on five pushes of one
+# tests-only change.
+rows=0
+while IFS= read -r line; do
+  rows=$((rows + 1))
+  expect_line 1 "a change to a test file declared under cfg(test) through a path attribute classified live" \
+    "test-fields-${rows}" "$runtime/src/machine_tests.rs" "$line"
+done <<'LINES'
+            target_realtime_capable: true,
+            realtime_detach_allowed: false,
+        assert!(after.registration_live_input_seen);
+        let command = MeerkatMachineCommand::ObserveLiveProviderTurnStarted { channel_id };
+LINES
+rows=0
+while IFS= read -r path; do
+  rows=$((rows + 1))
+  expect_line 1 "a change to a file that only tests compile classified live (${path})" \
+    "test-only-${rows}" "$path" 'fn live_channel_rows(channel: LiveChannelId) {}'
+done <<LINES
+$runtime/src/rows.rs
+$runtime/src/stored_rows.rs
+$runtime/src/child_rows.rs
+$runtime/src/tests/inline_rows.rs
+$runtime/tests/rows.rs
+LINES
+expect_line 1 "a change removing a line from a file that only tests compile classified live" \
+  test-only-removed "$runtime/src/rows.rs" 'fn live_channel_rows() {}' removed
+
+# Every doubt keeps a file under the content rule: a module that a feature
+# can bring into a dependent's build, one that is also declared without a
+# test cfg, one that a plain path attribute mounts, one that compiled code
+# includes, one that nothing declares, one inside an inline module without a
+# test cfg, library code, a test file that the harness mounts, and every
+# source of the harness itself.
+rows=0
+while IFS= read -r path; do
+  rows=$((rows + 1))
+  expect_line 0 "a change to a file a scenario target may compile classified not live (${path})" \
+    "compiled-${rows}" "$path" 'fn live_channel_rows(channel: LiveChannelId) {}'
+done <<LINES
+$runtime/src/test_support.rs
+$runtime/src/twice.rs
+$runtime/src/mounted_tests.rs
+$runtime/src/included_rows.rs
+$runtime/src/unmounted_tests.rs
+$runtime/src/plain/plain_rows.rs
+$runtime/src/machine/mod.rs
+$runtime/tests/shared.rs
+tests/integration/src/unit_rows.rs
+tests/integration/tests/other.rs
+LINES
+# The path rule is not narrowed: a test file of the live stack is live.
+expect_line 0 "a test file under a live-stack path classified not live" \
+  live-stack-test crates/meerkat-live/src/unit_tests.rs 'fn row_two() {}'
+
+# The file must be out of the build on both sides of the change. One that the
+# same change puts under a test cfg was compiled before it, and one whose
+# test cfg the change takes away is compiled after it.
+lib="$repo/$runtime/src/lib.rs"
+rewrite_lib() { awk "$1" "$lib" > "$lib.new" && mv "$lib.new" "$lib"; }
+g checkout -q "$base" && g checkout -qb becomes-test-only
+rewrite_lib '$0 == "mod becoming_rows;" { print "#[cfg(test)]" } { print }'
+echo 'fn live_channel_rows() {}' >> "$repo/$runtime/src/becoming_rows.rs"
+g commit -qam becomes-test-only
+[[ "$(classify "$(g rev-parse HEAD)")" == 0 ]] \
+  || fail "a change to a file that it puts under a test cfg itself classified not live"
+g checkout -q "$base" && g checkout -qb stops-being-test-only
+rewrite_lib 'NR > 1 && !(held == "#[cfg(test)]" && $0 == "mod rows;") { print held } { held = $0 } END { print held }'
+echo 'fn live_channel_rows() {}' >> "$repo/$runtime/src/rows.rs"
+g commit -qam stops-being-test-only
+[[ "$(classify "$(g rev-parse HEAD)")" == 0 ]] \
+  || fail "a change to a file whose test cfg it takes away classified not live"
+
+# A rename is a removal and an addition: live state that moves out of a
+# compiled file into a test file is still read where it was compiled.
+g checkout -q "$base" && g checkout -qb moved-into-tests
+g mv "$runtime/src/channel.rs" "$runtime/src/channel_rows.rs"
+rewrite_lib '$0 == "mod channel;" { print "#[cfg(test)]"; print "mod channel_rows;"; next } { print }'
+g commit -qam moved-into-tests
+[[ "$(classify "$(g rev-parse HEAD)")" == 0 ]] \
+  || fail "live state renamed out of a compiled file into a test file classified not live"
 
 # An unknown revision is an error, never "not live".
 [[ "$(classify deadbeefdeadbeef)" == 2 ]] || fail "an unknown revision did not fail closed"

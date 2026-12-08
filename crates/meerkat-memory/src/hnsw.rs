@@ -4095,6 +4095,185 @@ mod tests {
         );
     }
 
+    /// The store holds one unhealed row of an old binary, in the finalizing
+    /// scope or in another one, and the finalizing scope is loaded in this
+    /// store or not. In every case the finalization takes the path it took
+    /// before: it builds its scope from the database in the call, every row
+    /// of it embedded, and the build heals the old binary's row. That row is
+    /// found in its own scope and stays out of the other.
+    async fn a_finalization_builds_its_scope_while_an_old_binary_row_is_unhealed(
+        legacy_in_the_finalizing_scope: bool,
+        loaded: bool,
+    ) {
+        let dir = TempDir::new().unwrap();
+        let memory_dir = dir.path().join("memory");
+        let db_path = memory_dir.join("memory.sqlite3");
+        let session_id = SessionId::new();
+        let other_session_id = SessionId::new();
+        let scope = MemorySearchScope::for_session(session_id.clone());
+        let other_scope = MemorySearchScope::for_session(other_session_id.clone());
+        let projection =
+            compaction_projection(&session_id, "parent-earlier-path", "revision-earlier-path");
+        let model = CountingEmbeddingModel::over(BagOfWordsEmbeddingModel::new(1024));
+        {
+            let earlier = counting_store(&memory_dir, &model);
+            earlier
+                .index_scoped_batch(entry_batch(&session_id, "earlier", 12))
+                .await
+                .unwrap();
+            earlier
+                .stage_compaction_batch(projection.clone(), entry_batch(&session_id, "staged", 5))
+                .await
+                .unwrap();
+        }
+        let store = counting_store(&memory_dir, &model);
+        if loaded {
+            assert_eq!(
+                nearest(&store, &scope, &entry_text("earlier", 4)).await,
+                entry_text("earlier", 4)
+            );
+        }
+        assert_eq!(store.hnsw_index_count(), usize::from(loaded));
+
+        let legacy_session_id = if legacy_in_the_finalizing_scope {
+            &session_id
+        } else {
+            &other_session_id
+        };
+        insert_old_binary_row(
+            &db_path,
+            500,
+            legacy_session_id,
+            "legacy entry charlie delta",
+        );
+
+        model.take_embedded();
+        let receipt = store.finalize_compaction_batch(&projection).await.unwrap();
+        assert_eq!(receipt.indexed_entries, 5);
+        let scope_rows = 17 + usize::from(legacy_in_the_finalizing_scope);
+        assert_eq!(
+            model.take_embedded(),
+            scope_rows,
+            "the scope was built in the call, every row of it"
+        );
+        assert_eq!(store.hnsw_point_count(), scope_rows);
+        assert_eq!(
+            null_projection_cells(&db_path),
+            0,
+            "the build healed the old binary's row"
+        );
+
+        assert_eq!(
+            nearest(&store, &scope, &entry_text("staged", 3)).await,
+            entry_text("staged", 3)
+        );
+        let (home, away) = if legacy_in_the_finalizing_scope {
+            (&scope, &other_scope)
+        } else {
+            (&other_scope, &scope)
+        };
+        assert_eq!(
+            nearest(&store, home, "legacy entry charlie delta").await,
+            "legacy entry charlie delta"
+        );
+        let hits = store
+            .search(away, "legacy entry charlie delta", 10)
+            .await
+            .unwrap();
+        assert!(
+            hits.iter()
+                .all(|hit| hit.content != "legacy entry charlie delta"),
+            "the old binary's row is served in its own scope alone"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_finalization_of_an_unloaded_scope_builds_it_while_it_holds_an_unhealed_row_of_an_old_binary()
+     {
+        a_finalization_builds_its_scope_while_an_old_binary_row_is_unhealed(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn a_finalization_on_a_loaded_scope_builds_it_while_another_scope_holds_an_unhealed_row_of_an_old_binary()
+     {
+        a_finalization_builds_its_scope_while_an_old_binary_row_is_unhealed(false, true).await;
+    }
+
+    /// A caller that meets a failure after a finalization keeps the stage and
+    /// retries it; nothing rolls a committed batch back. The retry of a
+    /// finalization that extended a loaded index changes nothing: one stage
+    /// row, no row written, no point ID taken, no text embedded, no point
+    /// added, and the reporting form answers no record.
+    #[tokio::test]
+    async fn a_finalization_repeated_after_it_extended_a_loaded_index_changes_nothing() {
+        let dir = TempDir::new().unwrap();
+        let memory_dir = dir.path().join("memory");
+        let db_path = memory_dir.join("memory.sqlite3");
+        let session_id = SessionId::new();
+        let scope = MemorySearchScope::for_session(session_id.clone());
+        let model = CountingEmbeddingModel::over(BagOfWordsEmbeddingModel::new(1024));
+        let store = counting_store(&memory_dir, &model);
+        store
+            .index_scoped_batch(entry_batch(&session_id, "earlier", 40))
+            .await
+            .unwrap();
+        let projection = compaction_projection(&session_id, "parent-retry", "revision-retry");
+        store
+            .stage_compaction_batch(projection.clone(), entry_batch(&session_id, "staged", 20))
+            .await
+            .unwrap();
+        model.take_embedded();
+        let receipt = store.finalize_compaction_batch(&projection).await.unwrap();
+        assert_eq!(receipt.indexed_entries, 20);
+        assert_eq!(
+            model.take_embedded(),
+            20,
+            "the finalization extended the loaded index"
+        );
+        assert_eq!(store.hnsw_point_count(), 60);
+        let rows = query_i64(&db_path, "SELECT COUNT(*) FROM memory_metadata");
+        let issued = query_i64(
+            &db_path,
+            "SELECT high_water FROM memory_allocator WHERE id = 0",
+        );
+
+        let receipt = store.finalize_compaction_batch(&projection).await.unwrap();
+        assert_eq!(receipt.indexed_entries, 20);
+        assert!(
+            store
+                .finalize_compaction_batch_reporting(&projection)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(model.take_embedded(), 0, "the retries embedded nothing");
+        assert_eq!(store.hnsw_point_count(), 60);
+        assert_eq!(
+            query_i64(&db_path, "SELECT COUNT(*) FROM memory_compaction_stage"),
+            1,
+            "one stage row"
+        );
+        assert_eq!(
+            query_i64(&db_path, "SELECT COUNT(*) FROM memory_metadata"),
+            rows,
+            "the retries wrote no row"
+        );
+        assert_eq!(
+            query_i64(
+                &db_path,
+                "SELECT high_water FROM memory_allocator WHERE id = 0",
+            ),
+            issued,
+            "and took no point ID"
+        );
+        for (group, index) in [("earlier", 7), ("staged", 0), ("staged", 19)] {
+            assert_eq!(
+                nearest(&store, &scope, &entry_text(group, index)).await,
+                entry_text(group, index)
+            );
+        }
+    }
+
     /// A row of an old binary whose metadata does not decode belongs to no
     /// scope anyone can name: it is the store's typed fault, met by every
     /// build of a scope. A finalization meets it where it did before, in the

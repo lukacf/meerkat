@@ -652,7 +652,7 @@ class RunMemoryLimitedTests(unittest.TestCase):
         self.assertNotIn("08:00:00Z", samples.read_text())
 
     def test_a_sampler_that_has_ended_is_sent_nothing(self):
-        """The script stops the sampler as its job, %1, the one job it
+        """The script stops the sampler as its job, %1, the first job it
         starts, and not by its number. bash sends a job's signal only to a
         process it has not seen end, and the number of a process it has seen
         end may be another process's by now. The sleep the sampler may be in
@@ -664,9 +664,12 @@ class RunMemoryLimitedTests(unittest.TestCase):
                              ["kill -STOP %1 2>/dev/null || true",
                               'pkill -KILL -P "${sampler}" -x sleep 2>/dev/null || true',
                               "kill -KILL %1 2>/dev/null || true", "wait %1 2>/dev/null || true"])
-            # %1 is the sampler as long as it is the only job.
+            # The sampler is the one job the script starts in the background
+            # and its first, so %1 is the sampler while bash keeps that job;
+            # the script uses %1 only while bash says it is.
             self.assertEqual([line.strip() for line in text.splitlines() if line.rstrip().endswith(" &")],
                              ['bash "${here}/sample-build-memory" run "${label}" "${samples}" 60 "${group}" &'])
+            self.assertIn('  if [[ "$(jobs -p %1 2>/dev/null)" == "${sampler}" ]]; then\n    kill -STOP %1 ', text)
         with self.subTest("a sampler that ended while the build ran"):
             machine = self.machine(sudo="refuse", sampler_run="exit 0")
             # The build ends when the script has no child but the build:

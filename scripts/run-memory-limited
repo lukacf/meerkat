@@ -176,20 +176,28 @@ finish() {
   # stopped where it stands, the sleep it may be in is ended, and then it
   # is: nothing of it is left behind, and this script cannot be left waiting
   # for it.
-  # It is addressed as this shell's job, %1, the one job this script starts,
-  # and not by its number: bash sends a job's signal only to a process it
-  # has not seen end, and once it has seen one end the kernel may give the
-  # number to another process. The sleep can only be found by the sampler's
-  # number, so it is looked for only while bash lists the sampler among its
-  # running jobs. Stopped, the sampler does not end by itself, so the number
-  # stays its own until the next lines have ended it, unless something else
-  # kills it in between.
-  kill -STOP %1 2>/dev/null || true
-  if [[ "$(jobs -pr)" == "${sampler}" ]]; then
-    pkill -KILL -P "${sampler}" -x sleep 2>/dev/null || true
+  # It is addressed as this shell's job and not by its number: bash sends a
+  # job's signal only to a process it has not seen end, and once it has seen
+  # one end the kernel may give the number to another process. The sampler
+  # is the first job this script starts, so it is job 1 for as long as bash
+  # keeps its job. bash drops the job of a sampler that a signal killed
+  # once it has reported it, and the next job, the build, is then job 1:
+  # this function also runs while the build does, when a signal ends the
+  # script. So %1 is used only while `jobs -p %1` prints the sampler's
+  # number.
+  # The sleep can only be found by the sampler's number, so it is looked for
+  # only while that number is among the jobs bash lists as running (the
+  # build can be another). Stopped, the sampler does not end by itself, so
+  # the number stays its own until the next lines have ended it, unless
+  # something else kills it in between.
+  if [[ "$(jobs -p %1 2>/dev/null)" == "${sampler}" ]]; then
+    kill -STOP %1 2>/dev/null || true
+    if [[ $'\n'"$(jobs -pr)"$'\n' == *$'\n'"${sampler}"$'\n'* ]]; then
+      pkill -KILL -P "${sampler}" -x sleep 2>/dev/null || true
+    fi
+    kill -KILL %1 2>/dev/null || true
+    wait %1 2>/dev/null || true
   fi
-  kill -KILL %1 2>/dev/null || true
-  wait %1 2>/dev/null || true
   # The reading for the moment COMMAND ended.
   bash "${here}/sample-build-memory" once "${label}" "${samples}" "${group}" || true
   if [[ -r "${group}/memory.events" ]]; then

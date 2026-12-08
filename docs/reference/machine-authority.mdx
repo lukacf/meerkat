@@ -939,9 +939,9 @@ several phases does not establish which shared phase was exercised. The seven
 machines requiring all-transition coverage retain that separate successor
 gate.
 
-The CI profile currently leaves 198 unresolved MeerkatMachine pairs and 103
+The CI profile currently leaves 177 unresolved MeerkatMachine pairs and 86
 MobMachine pairs blocked by empty domains. Every other machine has a zero
-allowance. The Mob count includes 47 pairs whose record domains alias empty
+allowance. The Mob count includes pairs whose record domains alias empty
 operators, not just literal empty sets in the configuration. A per-machine
 ratchet rejects increases; lower its ceiling when coverage improves.
 
@@ -956,12 +956,19 @@ only after these requirements pass, while its domain census remains separate
 from the baseline census. The supplement has a 900-second cap, further bounded
 by the caller's per-run cap, and uses the same worker and heap settings.
 
-This removes the four WorkGraph pairs for which neither action fired. The
-action-firing ratchet now allows 209 such pairs for MeerkatMachine and 103 for
-MobMachine, and zero for every other machine: 312 of 383 in total. This is a
-different measurement from the 301 pairs blocked by empty domains. The nightly
-lane does not claim that all 383 pairs have been exercised, or that one
-representative owner establishes coverage of every claim.
+The structural checker now proves another 76 pairs exclusive, leaving 307
+unresolved pairs. This shrinks the baseline, without adding reachable-state
+coverage: the model inputs and bounds have not changed. The action-firing
+ratchet allows 188 unresolved pairs with neither action firing for
+MeerkatMachine and 86 for MobMachine, and zero for every other machine: 274 of
+307 in total. This is a different measurement from the 263 pairs blocked by
+empty domains. The nightly lane does not claim that all 307 pairs have been
+exercised, or that one representative owner covers every claim.
+
+All 28 previously unresolved WorkGraph pairs are among the new structural
+proofs. Its supplemental claim profile still runs and must reach all six
+required actions, even with no unresolved pairs left. A guard proof does not
+replace evidence that TLC can reach `InProgress` and check its actions.
 
 The nightly also runs real TLC controls for the claim profile. Removing its
 owner sample or preventing exploration of `InProgress` leaves TLC green but

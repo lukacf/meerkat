@@ -5004,11 +5004,11 @@ fn check_exclusivity_domain_ratchet(
 ) -> Result<()> {
     // Review any decrease by lowering this ceiling. Every other machine has
     // zero allowance, so new empty-domain holes fail without being listed.
-    // Mob includes 47 pairs whose record domains alias empty *ValuesCi
+    // Mob includes pairs whose record domains alias empty *ValuesCi
     // operators, as evaluated by TLC (not just literal {} in the config).
     let ceiling = match (profile, schema.machine.as_str()) {
-        (VerifyProfile::Ci, "MeerkatMachine") => 198,
-        (VerifyProfile::Ci, "MobMachine") => 103,
+        (VerifyProfile::Ci, "MeerkatMachine") => 177,
+        (VerifyProfile::Ci, "MobMachine") => 86,
         _ => 0,
     };
     if census.empty > ceiling {
@@ -5076,8 +5076,8 @@ fn check_exclusivity_action_ratchet(
     // Initial measured CI allowance. Lower this after improving coverage.
     // Deep runs use the same ceiling: they must not lose checked pairs.
     let ceiling = match schema.machine.as_str() {
-        "MeerkatMachine" => 209,
-        "MobMachine" => 103,
+        "MeerkatMachine" => 188,
+        "MobMachine" => 86,
         _ => 0,
     };
     if census.neither > ceiling {

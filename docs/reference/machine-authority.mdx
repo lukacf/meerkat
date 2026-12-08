@@ -1018,8 +1018,8 @@ overlaps, leaving 250. Live-token known guards close twenty more, leaving 230.
 Known-key map congruence removes twelve Mob checker gaps, leaving 218.
 Bounded-successor reasoning removes three playback checker gaps, leaving 215.
 The measured action-firing ratchet now allows 21 unresolved pairs with neither
-action firing for MeerkatMachine and 64 for MobMachine, and zero for every
-other machine: 85 of 215 in total. This differs from the 177 pairs blocked by
+action firing for MeerkatMachine and 55 for MobMachine, and zero for every
+other machine: 76 of 215 in total. This differs from the 177 pairs blocked by
 empty domains in the ordinary CI profiles. The nightly lane does not claim
 that all 215 pairs have been
 exercised, or that one representative owner covers every claim.
@@ -1226,7 +1226,8 @@ This adds no arithmetic assumption about native `u64` overflow and no new
 invariant. All twelve pairs remain in the baseline, attributed to the named
 invariant. With the three playback pairs removed by the bounded-successor
 proof and the supersession attribution below, the baseline has 215 entries:
-48 invariant-attributed and 167 unproven.
+59 invariant-attributed and 156 unproven, including the remote-turn attribution
+below.
 
 Three supersession pairs use the existing
 `live_delegation_terminal_is_worker_bound` invariant. Cancellation requires a
@@ -1238,6 +1239,36 @@ membership guard or the live-worker guard prevents the proof. An independent
 32-row finite interpretation includes the two overlapping cases possible
 without the invariant. The three pairs stay in the baseline with that named
 reason; no runtime guard changes.
+
+Eleven remote-turn replay pairs use the existing
+`remote_turn_custody_sets_are_pairwise_disjoint` invariant. The original guards
+establish membership in pending or committed custody before the native control
+instantiates the corresponding universal exclusion. Removing the invariant,
+either arm's membership facts, or a necessary pairwise exclusion defeats that
+proof. A separate 64-environment interpretation covers two distinct obligations
+in the three sets, including overlaps admitted by each weakened partition.
+These are conditional proofs: the eleven pairs remain in the baseline.
+
+The remote-turn TLC supplement recovers an owner, a host and a placed member
+through original actions, then records, commits, resolves and acknowledges a
+remote turn, including each replay. It requires 29 checked actions across
+Running, Stopped and Completed. Its explicit witness profile retains the Deep
+cardinality bounds with a 12-step limit, while keeping the generated model,
+initializer, guards and invariants unchanged. Seven actual TLC runs cover the
+positive witness, separately committed and resolved commit replays, missing
+resolve-replay coverage, two broken partition updates and an overlapping replay
+guard. Destroyed pairs receive the conditional proof only: the original destroy
+path requires drained custody, so the witness claims no execution there. The
+original CI input-domain census remains separate from supplemental coverage.
+
+The local positive witness generated 465 states (130 distinct). Its seven TLC
+runs plus the profile contract took 60.57 test seconds with four workers and a
+10 GiB heap. The full Mob sweep completed in 92.62 seconds: ten of its 65 pairs
+had both actions firing, and 55 had neither, down from 64. The 63 empty-domain
+pairs in the original CI profile remain visible. Nightly runs the controls in
+the Mob group and reserves another 75 local seconds; the slow-runner projection
+is 3,362.45 seconds, covered by the new 60-minute job limit. This remains a
+projection until measured on a hosted runner.
 
 Playback advance and replay compare the same stored segment with the previous
 segment and its successor. Both guards bound the previous segment below
@@ -1380,9 +1411,9 @@ member's fence check must instead violate `NoAmbiguousTransition`.
 
 The local witness generated 680 states (59 distinct) in seven seconds. Four
 real TLC cases plus the profile contract took 33.72 seconds with four workers
-and a 10 GiB heap. The full Mob sweep completed in 85.51 seconds. Its 65 remaining pairs include
-63 blocked by empty CI input domains; one pair has both actions firing and
-64 have neither. The original domain census stays separate, and the
+and a 10 GiB heap. The full Mob sweep at that stage completed in 85.51 seconds. Of its 65
+remaining pairs, 63 were blocked by empty CI input domains; one pair had both
+actions firing and 64 had neither. The original domain census stays separate, and the
 supplement's successful action counts join only after its own requirements
 pass.
 The Make target runs its controls once in the Mob group or an all-groups run,

@@ -54,7 +54,7 @@
 //!   any other kind is `QuestionSetRefusal::NotAQuestionSet`, which each
 //!   route answers as it answers an unknown pending id. A request for an
 //!   open set that is at fault in one field names that field, typed
-//!   ([`decide_field`]), records nothing and leaves the set as it was held:
+//!   (`decide_field`), records nothing and leaves the set as it was held:
 //!   the same set takes the corrected request. A set that is no longer open
 //!   is answered with the decision's own refusal before any field is read.
 //! - **Notice.** The kind's executor is driven for the runtime from its first

@@ -25,9 +25,9 @@
 //!   acknowledgement: who gave it, the digest of what they were shown and
 //!   when are the decision's own human evidence. Showing an alert is never
 //!   recorded as reading it. A request for an open alert that is at fault
-//!   in one field names that field, typed ([`super::decide_field`]), as a
-//!   question set's does; an alert that is no longer open is answered with
-//!   the decision's own refusal before any field is read.
+//!   in one field names that field, typed (`decide_field`), as a question
+//!   set's does; an alert that is no longer open is answered with the
+//!   decision's own refusal before any field is read.
 //! - **Notice.** The kind's executor is driven beside the questions'
 //!   (`spawn_member_decisions_driver`); the end of an alert reaches the
 //!   member that raised it as a keyed send (key [`alert_user_notice_key`])

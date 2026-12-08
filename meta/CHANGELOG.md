@@ -26,7 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - The Console marks the question whose answer the gateway named, says
     what to correct under its prompt, keeps what the person picked and
     wrote, puts the focus on the answer, and sends the corrected reply from
-    the same card.
+    the same card. A host that embeds the Console's question set resource
+    reads one more refusal kind there, `field_invalid`, with the `field`
+    and the `reason`.
   - Both SDKs raise `DecisionFieldInvalidError` (`field`, `question_id` or
     `questionId`, `reason`) from the calls that answer, dismiss and
     acknowledge; `DECISION_FIELD_NAMES` and `DECISION_FIELD_REASONS` are

@@ -10,8 +10,12 @@ use sha2::{Digest, Sha256};
 
 #[test]
 fn live_tokens_work_after_recovery_from_released_0_8_10_lifecycle_bytes() {
-    let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/v0_8_10_released_realm/corpus");
+    // Nextest supplies the remapped crate directory when an archived test
+    // runs on another machine; a compile-time path would name its builder.
+    let corpus = std::path::PathBuf::from(
+        std::env::var_os("CARGO_MANIFEST_DIR").expect("test runner supplies the crate directory"),
+    )
+    .join("tests/fixtures/v0_8_10_released_realm/corpus");
     let manifest: serde_json::Value = serde_json::from_slice(
         &std::fs::read(corpus.join("fixture-manifest.json")).expect("released fixture manifest"),
     )

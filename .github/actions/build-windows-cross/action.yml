@@ -96,34 +96,13 @@ runs:
     # dependent crate as soon as its dependency's metadata exists, so they
     # overlap: the catalog and runtime side by side held 23 to 24 GiB at
     # four jobs, with 0.7 GiB of memory left available and 9.9 of 11 GiB of
-    # swap in use. So the build pages, and swap is what it pages to.
-    - name: Ensure swap
-      shell: bash
-      run: |
-        set -euo pipefail
-        # A hosted runner image mounts a 3 GiB /swapfile or none (both seen
-        # on 2026-12-08). The total goes up to 16 GiB with a separate file,
-        # so the live one is never touched and every image has the same
-        # room. A machine with 32 GiB of memory or more gets none, and so
-        # does one that would be left with under 40 GiB of disk.
-        want_kib=$(( 16 * 1024 * 1024 ))
-        mem_kib="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)"
-        swap_kib="$(awk '/^SwapTotal:/ { print $2 }' /proc/meminfo)"
-        if (( mem_kib < 32 * 1024 * 1024 && swap_kib < want_kib )); then
-          add_mib=$(( (want_kib - swap_kib + 1023) / 1024 ))
-          free_kib="$(df --output=avail -k / | tail -n 1 | tr -d ' ')"
-          if (( free_kib < (add_mib + 40 * 1024) * 1024 )); then
-            echo "::warning title=Windows cross-build swap::a ${add_mib} MiB swap file would leave under 40 GiB free on /: none added"
-          else
-            sudo fallocate -l "${add_mib}M" /xwin-swapfile
-            sudo chmod 600 /xwin-swapfile
-            sudo mkswap /xwin-swapfile
-            sudo swapon /xwin-swapfile
-          fi
-        fi
-        free -g
-        df -h /
-
+    # swap in use. So the build pages. It runs through
+    # scripts/run-memory-limited, whose comments say what a build that takes
+    # a hosted runner's memory does to the runner: swap topped up to 16 GiB,
+    # a memory reading in this step's log every 60 seconds, and the build in
+    # a control group that may hold the machine's memory less 2 GiB, so that
+    # it pages inside its own limit, or loses a process and fails with its
+    # log, and does not take the runner with it.
     - name: Cross-compile surface binaries
       shell: bash
       env:
@@ -131,22 +110,22 @@ runs:
         CARGO_INCREMENTAL: "0"
         XWIN_CACHE_DIR: ${{ runner.temp }}/xwin-cache
         # The workflow-ref checkout this action is loaded from.
-        MEMORY_SAMPLER: ${{ github.action_path }}/../../../scripts/sample-build-memory
-        MEMORY_SAMPLES: ${{ runner.temp }}/windows-cross-memory.tsv
+        MEMORY_LIMITED: ${{ github.action_path }}/../../../scripts/run-memory-limited
       run: |
         set -euo pipefail
         # One Cargo job per 7 GiB of the machine's memory, at most one per
         # CPU and at least one: two on the 4-vCPU, 16 GB hosted runner
         # (15.6 GiB reported), where Cargo's default is four. A machine with
         # 7 GiB or more per CPU keeps one job per CPU.
-        # Four jobs are not faster on the hosted runner (builds of 83 and 100
-        # minutes against 86 and 90 at two): the catalog and meerkat-runtime
-        # then overlap in full and the machine pages (see the swap step),
-        # where two jobs put 2 to 4 GiB into swap at that point.
+        # Four jobs took 74, 83 and 100 minutes of Cargo on the hosted runner
+        # and two jobs 86, 90 and 110: the runners differ by more than the
+        # job counts do. At four the catalog and meerkat-runtime overlap in
+        # full and the machine pages for about ten minutes; at two they put
+        # 2 to 4 GiB into swap for two or three.
         # Two jobs do not make the build fit either: of the first builds at
         # two jobs, two lost their runner about 71 minutes in, one of them a
         # build of the rkat binary alone. What keeps the runner is the
-        # control group below.
+        # memory limit.
         mem_kib="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)"
         cpus="$(nproc)"
         jobs=$(( mem_kib / (7 * 1024 * 1024) ))
@@ -157,78 +136,17 @@ runs:
           jobs="${cpus}"
         fi
         echo "Windows cross-build: --jobs ${jobs} (nproc ${cpus}, MemTotal ${mem_kib} kB)"
-        build_group=/sys/fs/cgroup/windows-cross-build
-        # A memory reading every 60 seconds in this step's log for as long as
-        # the build runs (scripts/sample-build-memory), and its extremes in
-        # the step summary when the step ends, also when the build failed.
-        # The sampler starts before the build moves into its control group,
-        # so it stays outside of it.
-        bash "${MEMORY_SAMPLER}" run "Windows cross-build" "${MEMORY_SAMPLES}" 60 "${build_group}" &
-        sampler_pid=$!
-        stop_memory_sampler() {
-          kill "${sampler_pid}" 2>/dev/null || true
-          wait "${sampler_pid}" 2>/dev/null || true
-          if [[ -r "${build_group}/memory.events" ]]; then
-            echo "Windows cross-build: control group events: $(tr '\n' ' ' <"${build_group}/memory.events")"
-            echo "Windows cross-build: control group peaks in bytes: memory $(cat "${build_group}/memory.peak" 2>/dev/null || echo "?"), swap $(cat "${build_group}/memory.swap.peak" 2>/dev/null || echo "?")"
-          fi
-          bash "${MEMORY_SAMPLER}" summary "Windows cross-build" "${MEMORY_SAMPLES}" | tee -a "${GITHUB_STEP_SUMMARY}" || true
-        }
-        trap stop_memory_sampler EXIT
-        # The build runs in a control group of its own whose hard limit
-        # (memory.max) is the machine's memory less 2 GiB. A hosted runner
-        # keeps the runner's processes and the job's in one group
-        # (hosted-compute-agent.service, oom_score_adj 0), so a build that
-        # takes the machine's memory takes the runner's with it. Measured on
-        # 2026-12-08 with four processes that hold and keep rewriting memory
-        # on such runners (run 47963387826 and 47964136043):
-        # - 22 GiB, more than the memory and less than memory plus swap, no
-        #   limit: the machine stopped answering within a minute. It sent no
-        #   further reading, its step, due after ten minutes, never ended,
-        #   and GitHub ended the job at its 40-minute limit, without a log.
-        # - 32 GiB, more than memory plus swap, no limit: within three minutes
-        #   "The runner has received a shutdown signal", the ending of the
-        #   release build that died 41 minutes in on 2026-12-07.
-        # - The same loads inside this group, with 11 GiB of swap: about
-        #   1.2 GiB of memory stayed available and the machine answered every
-        #   30 seconds throughout. When the swap was full the kernel killed
-        #   one of the four processes, and the other three ran their ten
-        #   minutes.
-        # So a build that outgrows the runner pages inside its group, slowly,
-        # and one that outgrows memory and swap loses a process and fails
-        # with its log. A machine where the group cannot be made builds
-        # without it, with a warning.
-        confine_build() {
-          local max
-          [[ -f /sys/fs/cgroup/cgroup.controllers ]] || return 1
-          grep -qw memory /sys/fs/cgroup/cgroup.subtree_control || return 1
-          sudo -n true 2>/dev/null || return 1
-          max=$(( (mem_kib - 2 * 1024 * 1024) * 1024 ))
-          (( max >= 4 * 1024 * 1024 * 1024 )) || return 1
-          # A group an earlier job on this machine left behind is empty by
-          # now; a new one starts its counters at zero.
-          if [[ -d "${build_group}" ]]; then
-            sudo rmdir "${build_group}" || return 1
-          fi
-          sudo mkdir "${build_group}" || return 1
-          echo "${max}" | sudo tee "${build_group}/memory.max" >/dev/null || return 1
-          echo "$$" | sudo tee "${build_group}/cgroup.procs" >/dev/null || return 1
-          echo "Windows cross-build: runs in ${build_group} (memory.max ${max} bytes)"
-        }
-        if ! confine_build; then
-          echo "::warning title=Windows cross-build memory::the build could not be moved into a control group of its own and runs without a memory limit"
-        fi
         # One command for the four packages. Beyond the catalog,
         # meerkat-runtime and meerkat-mob nothing in this build is large:
-        # the other libraries held up to 4.5 GiB, rkat's own rustc 4 to 5 GiB,
-        # the three smaller binaries and their linker under 3 GiB each
-        # (readings of 2026-12-08), so building the binaries apart from each
-        # other, in one job or in four, would not change what the build
-        # needs.
+        # the other libraries and rkat's own rustc held 5 GiB or less, the
+        # three smaller binaries and their linker under 3 GiB each (readings
+        # of 2026-12-08), so building the binaries apart from each other, in
+        # one job or in four, would not change what the build needs.
         # Package names (for cargo build -p); binary names differ via [[bin]].
-        cargo xwin build --locked --release --target x86_64-pc-windows-msvc \
-          --jobs "${jobs}" \
-          -p rkat -p meerkat-rpc -p meerkat-rest -p meerkat-mcp-server
+        bash "${MEMORY_LIMITED}" "Windows cross-build" \
+          cargo xwin build --locked --release --target x86_64-pc-windows-msvc \
+            --jobs "${jobs}" \
+            -p rkat -p meerkat-rpc -p meerkat-rest -p meerkat-mcp-server
 
     - name: Save Windows SDK cache
       if: ${{ inputs.save-sdk-cache == 'true' && !startsWith(github.ref, 'refs/tags/') && steps.sdk-cache.outputs.cache-hit != 'true' }}

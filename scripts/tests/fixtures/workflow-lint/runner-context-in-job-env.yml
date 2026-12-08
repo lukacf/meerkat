@@ -1,0 +1,16 @@
+# Workflow lint fixture: an expression in a job-level `env` names the
+# `runner` context. GitHub provides no `runner` context at
+# `jobs.<job_id>.env` and refuses the whole workflow file, so no run of it
+# starts. The same expression in a step-level `env` is valid (clean.yml).
+# Expected finding: context "runner" is not allowed here.
+name: Runner context in a job-level env
+on:
+  workflow_dispatch: {}
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    env:
+      JAVA_TOOL_OPTIONS: -Djava.io.tmpdir=${{ runner.temp }}
+    steps:
+      - name: Show the options
+        run: echo "${JAVA_TOOL_OPTIONS}"

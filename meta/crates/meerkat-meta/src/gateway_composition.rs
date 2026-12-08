@@ -1184,13 +1184,20 @@ pub fn gateway_tokio_runtime() -> std::io::Result<tokio::runtime::Runtime> {
 
 /// [`gateway_tokio_runtime`] with its worker count already resolved; `None`
 /// keeps Tokio's one worker per available CPU.
+///
+/// The runtime's threads carry meerkat's thread mark
+/// ([`meerkat_runtime::host_stack::mark_runtime_thread`]): a gateway task
+/// that waits for an operations registry's durable write hands its worker
+/// back for the wait, so waits made by members and mobs do not use up the
+/// gateway's workers.
 fn gateway_tokio_runtime_with(
     worker_threads: Option<std::num::NonZeroUsize>,
 ) -> std::io::Result<tokio::runtime::Runtime> {
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder
         .enable_all()
-        .thread_stack_size(GATEWAY_WORKER_STACK_BYTES);
+        .thread_stack_size(GATEWAY_WORKER_STACK_BYTES)
+        .on_thread_start(meerkat_runtime::host_stack::mark_runtime_thread);
     if let Some(workers) = worker_threads {
         builder.worker_threads(workers.get());
     }
@@ -4121,6 +4128,84 @@ default_binding = "local"
         assert_eq!(runtime.metrics().num_workers(), 3);
         let single = gateway_tokio_runtime_with(std::num::NonZeroUsize::new(1))?;
         assert_eq!(single.metrics().num_workers(), 1);
+        Ok(())
+    }
+
+    /// A gateway task that waits for an operations registry's durable write
+    /// hands its worker back for the wait: the gateway's runtime threads
+    /// carry meerkat's thread mark. The runtime here has one worker, and the
+    /// store's answer to the write comes from a task of that runtime; a wait
+    /// that kept the worker would never be answered.
+    #[test]
+    fn a_durable_registry_write_waited_for_on_a_gateway_worker_hands_the_worker_back()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use meerkat_core::ops_lifecycle::{
+            OperationId, OperationKind, OperationResult, OperationSpec, OpsLifecycleRegistry,
+        };
+
+        let runtime = gateway_tokio_runtime_with(std::num::NonZeroUsize::new(1))?;
+        let registry = std::sync::Arc::new(meerkat_runtime::RuntimeOpsLifecycleRegistry::new());
+        let (persist_tx, mut persist_rx) = tokio::sync::mpsc::unbounded_channel::<
+            meerkat_runtime::OpsLifecyclePersistenceRequest,
+        >();
+        registry.set_persistence_channel(
+            persist_tx,
+            meerkat_core::RuntimeEpochId::new(),
+            std::sync::Arc::new(meerkat_core::EpochCursorState::new()),
+        );
+        // The registry's persistence worker, on a thread of its own as in
+        // production. It answers a snapshot once the row's store answers.
+        let (answer, answered) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            while let Some(request) = persist_rx.blocking_recv() {
+                // An answer, or the row's end: the snapshot is written.
+                let _ = answered.recv();
+                request.complete(Ok(()));
+            }
+        });
+        let spec = OperationSpec {
+            id: OperationId::new(),
+            kind: OperationKind::BackgroundToolOp,
+            owner_session_id: meerkat_core::types::SessionId::new(),
+            display_name: "ends-on-a-gateway-worker".into(),
+            source_label: "test".into(),
+            operation_source: None,
+            child_session_id: None,
+            expect_peer_channel: false,
+        };
+        let op_id = spec.id.clone();
+        registry.register_operation(spec)?;
+        registry.provisioning_succeeded(&op_id)?;
+
+        let (ended_tx, ended_rx) = std::sync::mpsc::channel();
+        runtime.spawn({
+            let registry = std::sync::Arc::clone(&registry);
+            async move {
+                // The store's answer. This task runs only once the task
+                // below has let the runtime's one worker go.
+                drop(tokio::spawn(async move {
+                    let _ = answer.send(());
+                }));
+                let ended = registry.complete_operation(
+                    &op_id,
+                    OperationResult {
+                        id: op_id.clone(),
+                        content: "done".into(),
+                        is_error: false,
+                        duration_ms: 1,
+                        tokens_used: 0,
+                    },
+                );
+                let _ = ended_tx.send(ended);
+            }
+        });
+        let ended = ended_rx.recv_timeout(std::time::Duration::from_secs(5));
+        // A worker still held by the wait would hold a plain drop for good.
+        runtime.shutdown_background();
+        assert!(
+            matches!(ended, Ok(Ok(()))),
+            "a durable registry write waited for on a gateway worker must not keep that worker: {ended:?}"
+        );
         Ok(())
     }
 

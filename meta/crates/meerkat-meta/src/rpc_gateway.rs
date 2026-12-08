@@ -22934,6 +22934,19 @@ external_addressable = true
                                 format!("failed to open agent memory store: {e}"),
                             )
                         })?;
+                    // The store is told which launch it serves. Only the
+                    // store of the launch that speaks for the composition
+                    // settles, at a realm's open, the usage-audit verdicts
+                    // left open on records retired before; a candidate
+                    // launch certifies and changes nothing, and leaves them
+                    // to that launch. Said before anything opens a realm,
+                    // for this store and for the stores it makes for the
+                    // mobs the launch hosts.
+                    store.serve_a_launch(
+                        gateway_options
+                            .composition_authority
+                            .speaks_for_composition(),
+                    );
                     // The release of a hosted mob's memory is this store's:
                     // the one directory of that mob below the store's root.
                     // It is bound as soon as the store is open, before
@@ -23249,15 +23262,19 @@ external_addressable = true
                 // The launch mob's agents are built with the launch mob's
                 // memory, and who of them is listed its own memory only is
                 // read from the launch mob's own records, through its
-                // identity runtime.
-                Some(Arc::new(launch_mob_memory_customizer(
-                    base_customizer.clone(),
-                    provider,
-                    agent_memory.config.clone(),
-                    own_memory_only_profiles.clone(),
-                    &runtime.mob_handle(),
-                    &irt,
-                )))
+                // identity runtime. Where the launch runs a steward, its
+                // usage audit queues the verdicts these agents answer.
+                Some(Arc::new(
+                    launch_mob_memory_customizer(
+                        base_customizer.clone(),
+                        provider,
+                        agent_memory.config.clone(),
+                        own_memory_only_profiles.clone(),
+                        &runtime.mob_handle(),
+                        &irt,
+                    )
+                    .with_verdict_review(agent_memory_steward.is_some()),
+                ))
             } else {
                 base_customizer.clone()
             };

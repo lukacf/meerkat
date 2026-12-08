@@ -1333,7 +1333,20 @@ server. `workgraph_snapshot` answers whole items as before. See
 reaches a condition, and until when it is willing to wait. It answers at
 once and never blocks the turn. When the condition is met first, the waiter
 is woken once. When `deadline_at` passes first, the waiter is woken once
-and, if an owner holds the item then, that owner is woken once too.
+and, if an owner holds the item then, the wait owes that owner one wake too.
+The host wakes an owner that is a session, or a mob member when the wait is
+in the realm of the member's mob: a member named by its member owner key
+(`mob/<mob_id>/agent/<agent_identity>`), or by an agent key that holds its
+name alone, as a member that claims an item as itself writes it, if the host
+can name the member within seven days after the deadline. The member the
+claim names is woken, not the member that made the call. Any other owner is
+not woken. Where it is named as a member (a name no member of that mob has,
+a member of another mob) its wake ends as `undeliverable` once the deadline
+plus seven days has passed; the wake of an owner of another kind (a
+principal, a label, a mob) stays `owed`.
+[`workgraph_wait_status`](#workgraph_wait_status-how-waits-and-their-wakes-stand)
+shows either. [Who a host wakes](/reference/workgraph-reference#who-a-host-wakes)
+has the rule.
 
 The condition is the item's close (`until: "closed"`) or the first evidence
 record added after the wait was opened (`until: "evidence"`). With
@@ -1426,10 +1439,17 @@ schedule doors neither list it nor read it, and its id answers there as an
 id that names nothing. The host deletes it when the wait's last wake has
 ended.
 `waiter_wake` is `delivered` when the arming host delivers a wake to this
-kind of waiter and `owed_only` when it does not (the wake is then recorded
-and stays owed until a host that can reach the waiter serves the store).
+kind of waiter and `owed_only` when it does not: the wake is then recorded
+and stays owed until a host that can reach the waiter serves the store. The
+receipt reads the form of the waiter's key alone, so it says `owed_only`
+also for an agent key that holds a name alone: such a waiter is woken where
+a host can say which member the name names, and its wake otherwise ends as
+undeliverable once the deadline plus seven days has passed.
 `delivered_recipient_kinds` lists the kinds of recipient the arming host
-wakes: `session`, `mob_agent_owner`, `other_owner`.
+wakes by the form of their key. The kinds are `session`, `mob_agent_owner`
+and `other_owner`, and the stock hosts list the first two: among the owner
+keys of any other form they wake only an agent key that holds the name of a
+member of the mob whose realm the wait is in.
 
 | Error code | When |
 |------------|------|
@@ -1509,9 +1529,10 @@ close of the item itself. `state` is `waiting`, `satisfied`, `timed_out` or
 is absent while the wait is waiting. An ended wait for evidence or on a
 checklist also says what ended it: `ended_by` is `condition_met`,
 `item_closed_first` or `deadline_passed`. `waiter_wake` and `owner_wake` are each
-`not_owed`, `owed`, `delivered`, `undeliverable` (the recipient is durably
-gone, so the wake ended) or `owner_not_found` (no host found the owner for
-the whole age a wake is kept). `truncated` is `true` when there are more
+`not_owed`, `owed`, `delivered`, `undeliverable` (the wake ended with nobody
+woken: its recipient is durably gone, or no host delivers a wake to it and
+the deadline plus seven days has passed) or `owner_not_found` (no host found
+the owner for the whole age a wake is kept). `truncated` is `true` when there are more
 waits than `limit`, or more waits in the scope than one read looks at (2000
 in each of its two lists).
 

@@ -1,0 +1,221 @@
+import { describe, expect, it } from "vitest";
+
+import { computeGraphLayout } from "./compute";
+import { itemCardSize } from "./geometry";
+import type { VizEdge, VizFrame, VizNode, VizNodeBox } from "../graph/types";
+
+// The layered layout as the work ledger draws it: cards with nothing
+// between them wrap into a grid at the layout's width, dependency chains
+// read left to right, and no card sits on another or under a link.
+
+const card = (id: string, frame?: string, extra: Partial<VizNode> = {}): VizNode => ({ id, kind: "item", label: id, frame, ...extra });
+const goal = (id: string, frame?: string): VizNode => ({ id, kind: "goal", label: id, frame });
+const blocks = (from: string, to: string): VizEdge => ({ id: `blocks:${from}:${to}`, from, to, relation: "blocks" });
+const related = (from: string, to: string): VizEdge => ({ id: `related:${from}:${to}`, from, to, relation: "related" });
+
+interface Place { layer: number; order: number }
+
+/// The layer (column, left to right) and the order in it (top to bottom) of
+/// each of `ids`, read back from the placed boxes.
+function placement(boxes: ReadonlyMap<string, VizNodeBox>, ids: readonly string[]): Map<string, Place> {
+  const columns = [...new Set(ids.map((id) => Math.round(boxes.get(id)!.x)))].sort((a, b) => a - b);
+  const result = new Map<string, Place>();
+  for (const id of ids) {
+    const box = boxes.get(id)!;
+    const layer = columns.indexOf(Math.round(box.x));
+    const above = ids.filter((other) => Math.round(boxes.get(other)!.x) === Math.round(box.x) && boxes.get(other)!.y < box.y).length;
+    result.set(id, { layer, order: above });
+  }
+  return result;
+}
+
+/// Every pair of `ids` whose rectangles intersect.
+function overlapping(boxes: ReadonlyMap<string, VizNodeBox>, ids: readonly string[]): string[] {
+  const pairs: string[] = [];
+  for (let i = 0; i < ids.length; i += 1) {
+    for (let j = i + 1; j < ids.length; j += 1) {
+      const a = boxes.get(ids[i])!;
+      const b = boxes.get(ids[j])!;
+      const apart = Math.abs(a.x - b.x) >= (a.w + b.w) / 2 || Math.abs(a.y - b.y) >= (a.h + b.h) / 2;
+      if (!apart) pairs.push(`${ids[i]}|${ids[j]}`);
+    }
+  }
+  return pairs;
+}
+
+const range = (count: number, prefix: string) => Array.from({ length: count }, (_, index) => `${prefix}${String(index).padStart(2, "0")}`);
+
+describe("layered layout, wrapped", () => {
+  it("wraps cards that depend on nothing into a grid at the layout's width", () => {
+    const ids = range(12, "loose-");
+    const nodes = [goal("g"), ...ids.map((id) => card(id, "g"))];
+    const layout = computeGraphLayout({ nodes, edges: [], layout: "layered", width: 1000, wrapLoose: true });
+    const places = placement(layout.nodes, ids);
+    const layers = new Set([...places.values()].map((place) => place.layer));
+    const rows = new Set([...places.values()].map((place) => place.order));
+    // 1000 wide, 16 of frame padding each side: four 216 px cards across.
+    expect(layers.size).toBe(4);
+    expect(rows.size).toBe(3);
+    // Reading order: left to right, then down.
+    expect(ids.map((id) => `${places.get(id)!.order}:${places.get(id)!.layer}`)).toEqual([
+      "0:0", "0:1", "0:2", "0:3", "1:0", "1:1", "1:2", "1:3", "2:0", "2:1", "2:2", "2:3",
+    ]);
+    const frame = layout.frames.find((candidate) => candidate.id === "g")!;
+    for (const id of ids) {
+      const box = layout.nodes.get(id)!;
+      expect(box.x - box.w / 2 >= frame.x).toBe(true);
+      expect(box.x + box.w / 2 <= frame.x + frame.w).toBe(true);
+      expect(box.y + box.h / 2 <= frame.y + frame.h).toBe(true);
+    }
+    expect(overlapping(layout.nodes, ids)).toEqual([]);
+  });
+
+  it("keeps a dependency chain left to right, each blocked card a layer after what blocks it, and wraps the rest below it", () => {
+    const loose = range(6, "loose-");
+    const nodes = [goal("g"), card("a", "g"), card("b", "g"), card("c", "g"), ...loose.map((id) => card(id, "g"))];
+    const edges = [blocks("a", "b"), blocks("b", "c")];
+    const layout = computeGraphLayout({ nodes, edges, layout: "layered", width: 1000, wrapLoose: true });
+    const chain = placement(layout.nodes, ["a", "b", "c"]);
+    expect(["a", "b", "c"].map((id) => chain.get(id)!.layer)).toEqual([0, 1, 2]);
+    const chainY = layout.nodes.get("a")!.y;
+    expect(layout.nodes.get("b")!.y).toBe(chainY);
+    expect(layout.nodes.get("c")!.y).toBe(chainY);
+    // The cards with no dependency sit under the chain, more than one across.
+    for (const id of loose) expect(layout.nodes.get(id)!.y > chainY).toBe(true);
+    expect(new Set(loose.map((id) => Math.round(layout.nodes.get(id)!.x))).size > 1).toBe(true);
+    expect(overlapping(layout.nodes, ["a", "b", "c", ...loose])).toEqual([]);
+  });
+
+  it("counts a card as linked by any kind of link to a card of its block", () => {
+    const nodes = [goal("g"), card("a", "g"), card("b", "g"), card("free", "g")];
+    const layout = computeGraphLayout({ nodes, edges: [related("a", "b")], layout: "layered", width: 1000, wrapLoose: true });
+    // a and b are joined by a link, so they are not wrapped away from it.
+    expect(layout.nodes.get("free")!.y > layout.nodes.get("a")!.y).toBe(true);
+    expect(layout.nodes.get("free")!.y > layout.nodes.get("b")!.y).toBe(true);
+    expect(layout.routes.has("related:a:b")).toBe(true);
+  });
+
+  it("leaves a pinned card in its column", () => {
+    const nodes = [card("pinned", undefined, { rank: 2 }), card("a"), card("b")];
+    const layout = computeGraphLayout({ nodes, edges: [blocks("a", "b")], layout: "layered", width: 1000, wrapLoose: true });
+    const places = placement(layout.nodes, ["a", "b", "pinned"]);
+    expect(places.get("pinned")!.layer).toBe(2);
+  });
+
+  it("wraps nothing unless asked to", () => {
+    const ids = range(12, "loose-");
+    const nodes = [goal("g"), ...ids.map((id) => card(id, "g"))];
+    const layout = computeGraphLayout({ nodes, edges: [], layout: "layered", width: 1000 });
+    const places = placement(layout.nodes, ids);
+    expect(new Set([...places.values()].map((place) => place.layer)).size).toBe(1);
+    expect(new Set([...places.values()].map((place) => place.order)).size).toBe(12);
+  });
+
+  it("wraps four across when it is given no width", () => {
+    const ids = range(9, "loose-");
+    const layout = computeGraphLayout({ nodes: ids.map((id) => card(id)), edges: [], layout: "layered", wrapLoose: true });
+    expect(new Set(ids.map((id) => Math.round(layout.nodes.get(id)!.x))).size).toBe(4);
+  });
+
+  it("wraps inside a nested frame at the narrower width the nesting leaves", () => {
+    const outer = range(8, "outer-");
+    const inner = range(8, "inner-");
+    const nodes = [goal("g"), goal("n", "g"), ...outer.map((id) => card(id, "g")), ...inner.map((id) => card(id, "n"))];
+    const frames: VizFrame[] = [{ id: "g", label: "g" }, { id: "n", label: "n", parent: "g" }];
+    // 950 wide: four cards fit the outer frame's 918 px, three the nested frame's 886.
+    const layout = computeGraphLayout({ nodes, edges: [], frames, layout: "layered", width: 950, wrapLoose: true });
+    expect(new Set(outer.map((id) => Math.round(layout.nodes.get(id)!.x))).size).toBe(4);
+    expect(new Set(inner.map((id) => Math.round(layout.nodes.get(id)!.x))).size).toBe(3);
+    const nested = layout.frames.find((frame) => frame.id === "n")!;
+    for (const id of inner) {
+      const box = layout.nodes.get(id)!;
+      expect(box.x + box.w / 2 <= nested.x + nested.w).toBe(true);
+    }
+    expect(overlapping(layout.nodes, [...outer, ...inner])).toEqual([]);
+  });
+});
+
+describe("layered layout, links", () => {
+  it("keeps the row of a link that skips a layer clear of the card between", () => {
+    // a blocks b, b blocks c, and a blocks c directly: the direct link must
+    // not run through b.
+    const nodes = [card("a"), card("b"), card("c")];
+    const edges = [blocks("a", "b"), blocks("b", "c"), blocks("a", "c")];
+    const layout = computeGraphLayout({ nodes, edges, layout: "layered", width: 1200, wrapLoose: true });
+    const a = layout.nodes.get("a")!;
+    const b = layout.nodes.get("b")!;
+    const c = layout.nodes.get("c")!;
+    expect(a.x < b.x && b.x < c.x).toBe(true);
+    // The straight line from a's right edge to c's left edge, at b's column.
+    const t = (b.x - (a.x + a.w / 2)) / ((c.x - c.w / 2) - (a.x + a.w / 2));
+    const lineY = a.y + (c.y - a.y) * t;
+    expect(Math.abs(lineY - b.y) >= b.h / 2).toBe(true);
+    expect(overlapping(layout.nodes, ["a", "b", "c"])).toEqual([]);
+  });
+
+  it("places every card once with no overlap in a layer, across frames, nested frames, chains and loose cards", () => {
+    const nodes: VizNode[] = [goal("g1"), goal("g2"), goal("n1", "g1")];
+    const edges: VizEdge[] = [];
+    const ids: string[] = [];
+    for (const [frame, count] of [["g1", 14], ["g2", 9], ["n1", 7]] as const) {
+      for (let index = 0; index < count; index += 1) {
+        const id = `${frame}-${index}`;
+        ids.push(id);
+        nodes.push(card(id, frame));
+        // Every third card is blocked by the one before it; every fifth by two.
+        if (index % 3 === 2) edges.push(blocks(`${frame}-${index - 1}`, id));
+        if (index % 5 === 4) edges.push(blocks(`${frame}-${index - 4}`, id));
+      }
+    }
+    // A link between frames: its ends are placed by their own frames.
+    edges.push(blocks("g1-0", "g2-0"));
+    const layout = computeGraphLayout({ nodes, edges, layout: "layered", width: 1100, wrapLoose: true });
+    for (const id of ids) expect(layout.nodes.has(id)).toBe(true);
+    expect(overlapping(layout.nodes, ids)).toEqual([]);
+    for (const edge of edges) {
+      const from = layout.nodes.get(edge.from)!;
+      const to = layout.nodes.get(edge.to)!;
+      const sameFrame = edge.from.split("-")[0] === edge.to.split("-")[0];
+      // Inside a frame a blocked card is always right of its blocker.
+      if (sameFrame) expect(from.x < to.x).toBe(true);
+    }
+  });
+
+  it("gives the same picture for the same input", () => {
+    const build = () => {
+      const nodes = [goal("g"), ...range(20, "i-").map((id) => card(id, "g"))];
+      const edges = [blocks("i-00", "i-05"), blocks("i-05", "i-09"), blocks("i-02", "i-09"), related("i-11", "i-12")];
+      return computeGraphLayout({ nodes, edges, layout: "layered", width: 1000, wrapLoose: true });
+    };
+    const first = build();
+    const second = build();
+    expect([...second.nodes.entries()]).toEqual([...first.nodes.entries()]);
+    expect(second.bounds).toEqual(first.bounds);
+  });
+
+  it("lays out 2,000 cards in 100 frames well inside a frame's budget of work", () => {
+    const nodes: VizNode[] = [];
+    const edges: VizEdge[] = [];
+    for (let frame = 0; frame < 100; frame += 1) {
+      const frameId = `g${frame}`;
+      nodes.push(goal(frameId));
+      for (let index = 0; index < 20; index += 1) {
+        const id = `${frameId}-${index}`;
+        nodes.push(card(id, frameId));
+        if (index % 4 === 3) edges.push(blocks(`${frameId}-${index - 1}`, id));
+        if (index % 7 === 6) edges.push(blocks(`${frameId}-${index - 6}`, id));
+      }
+    }
+    const started = performance.now();
+    const layout = computeGraphLayout({ nodes, edges, layout: "layered", width: 1200, wrapLoose: true });
+    const elapsed = performance.now() - started;
+    expect(layout.nodes.size).toBe(2100);
+    const size = itemCardSize("comfortable");
+    // Wrapped, a frame of 20 cards is a few rows, not a column of 20.
+    const first = layout.frames.find((frame) => frame.id === "g0")!;
+    expect(first.h < 12 * size.h).toBe(true);
+    // Generous for a loaded machine; the run prints the real figure.
+    console.info(`layered layout of 2,000 cards in 100 frames: ${elapsed.toFixed(1)} ms`);
+    expect(elapsed < 1500).toBe(true);
+  });
+});

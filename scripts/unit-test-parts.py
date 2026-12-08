@@ -26,15 +26,23 @@ knows a test module by. A module with no part attribute is in every part.
 A test module that holds no test (test support) is never assigned: it is
 counted with the modules of every part.
 
+Only a test build reads a test module's files: the compiler does not look
+for the file of a `mod` that its cfg leaves out. So the crate's package
+leaves them out. With `package_manifest` in the list, this tool keeps the
+manifest's `[package] exclude` equal to the files of the library's test
+modules, but the ones `packaged_test_files` states with the reason the
+package needs them.
+
     unit-test-parts.py check     the tree is consistent and matches the list
     unit-test-parts.py apply     assign what is unassigned, write gates + list
+                                 and the package's exclude list
     unit-test-parts.py apply --rebalance
                                  forget the current parts and assign afresh
     unit-test-parts.py plan      print what apply would do, change nothing
     unit-test-parts.py filter N  print the nextest filter of part N's row
                                  (nothing for the first part), from the list
 
-Rules (check fails on each; apply restores them, the last one excepted):
+Rules (check fails on each; apply restores the first six):
   - a module that names a gated module (`super::NAME`, `NAME::item`, ...) is
     gated to the same part: a part's build leaves the other parts' modules
     out, so a use from another part or from ungated code would not compile;
@@ -54,6 +62,14 @@ Rules (check fails on each; apply restores them, the last one excepted):
     of its own among the module's attributes) or a line of the crate root's
     lint attribute: a part attribute this tool cannot attach to such a module
     would compile in one part and be in no later part's filter;
+  - the package's exclude list names every file of a test module of the
+    library, its own and the ones declared inside it, whatever its test
+    attribute says beside `test`, and no other Rust source of the crate: a
+    build of the package would not find that one;
+  - no code outside a test module includes a test module file the package
+    leaves out (`include_str!` and its kin, of a path written out), and no
+    bin target loads one as a module of its own: state such a file in
+    `packaged_test_files`;
   - every `mod` of the crate is read. check, plan and apply stop on a module
     declared inside a macro or a block, a `mod NAME;` that resolves to no
     file or to a file another `mod` loads, a source file no `mod` reaches, a
@@ -74,11 +90,13 @@ import json
 import os
 import re
 import sys
+import tomllib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIST = os.path.join(ROOT, "ci", "meerkat-meta-unit-parts.json")
 
 WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+INCLUDES = ("include", "include_str", "include_bytes")
 # One token of Rust source. The order matters: a raw or prefixed literal
 # before the word its prefix would be, a character before a lifetime.
 TOKEN = re.compile(
@@ -217,6 +235,7 @@ class Source:
         self.inner = []    # the file's inner attributes
         self.blocked = []  # (line, why) of each `mod` this tool does not read
         self.tests = []    # the line of each test attribute
+        self.includes = []  # (line, path as written) of each include!, include_str! and include_bytes! of a literal
         self.read(tree, 0, len(self.tokens), self.items, self.inner, None)
 
     def attribute(self, tree, sharp, bracket):
@@ -278,6 +297,8 @@ class Source:
                         self.tests.append(tokens[at - 1][2])
                 elif not (text == "[" and before == "!" and at >= 2 and tokens[at - 2][1] == "#"):
                     macro = before == "!" or (at >= 3 and tokens[at - 1][0] == "word" and tokens[at - 2][1] == "!" and tokens[at - 3][1] == "macro_rules")
+                    if before == "!" and at >= 2 and tokens[at - 2][1] in INCLUDES and match[at] == at + 2 and re.fullmatch(r'"[^"\\]*"', tokens[at + 1][1]):
+                        self.includes.append((tokens[at - 2][2], tokens[at + 1][1][1:-1]))
                     self.read(tree, at + 1, match[at], items, inner, "a macro" if macro or blocked == "a macro" else "a block")
                 at = match[at] + 1
             elif kind == "word" and text == "mod":
@@ -316,6 +337,51 @@ class Source:
         return close + 1
 
 
+class Package:
+    """The `[package] exclude` list of the crate's manifest, as this tool reads and writes it.
+
+    One entry a line between `exclude = [` and `]`, each a whole path from
+    the crate root: a file (`/src/a_tests.rs`) or a directory (`/tests/`).
+    """
+
+    def __init__(self, config):
+        self.path = os.path.join(ROOT, config["package_manifest"])
+        self.crate = os.path.dirname(self.path)
+        self.name = os.path.relpath(self.path, ROOT)
+        with open(self.path, encoding="utf-8") as handle:
+            self.lines = handle.read().split("\n")
+        declared = (tomllib.loads("\n".join(self.lines)).get("package") or {}).get("exclude")
+        self.first = next((index for index, line in enumerate(self.lines) if line.rstrip() == "exclude = ["), None)
+        self.last = None
+        written = None
+        if self.first is not None:
+            self.last = next((index for index in range(self.first, len(self.lines)) if self.lines[index].rstrip() == "]"), None)
+        if self.last is not None:
+            rows = [re.fullmatch(r'    "([^"\\]*)",', line) for line in self.lines[self.first + 1:self.last]]
+            written = [row.group(1) for row in rows] if all(rows) else None
+        if not isinstance(declared, list) or written != declared:
+            raise SystemExit(
+                f"unit-test-parts: {self.name} `[package] exclude` is not a list this tool reads: `exclude = [`, then one "
+                'quoted path and a comma on each line (`    "/src/a_tests.rs",`), then `]`'
+            )
+        for entry in declared:
+            if not entry.startswith("/") or re.search(r"[*?\[\]!{}]", entry):
+                raise SystemExit(
+                    f"unit-test-parts: {self.name} `[package] exclude` holds {entry!r}: this tool reads a whole path "
+                    "from the crate root, a file or a directory with a closing `/`"
+                )
+        self.entries = declared
+
+    def covers(self, path):
+        """Whether the list leaves the file at this package path out."""
+        return any(path == entry or (entry.endswith("/") and path.startswith(entry)) for entry in self.entries)
+
+    def write(self, entries):
+        self.lines[self.first + 1:self.last] = [f'    "{entry}",' for entry in entries]
+        with open(self.path, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(self.lines))
+
+
 class Tree:
     def __init__(self, config):
         self.config = config
@@ -347,6 +413,7 @@ class Tree:
         self.subtrees = {}
         self.found = []
         self.nested = []
+        self.bin_loads = []
         self.walk(os.path.join(self.src, "lib.rs"), [], True, None, True)
         # The bin targets' files are no modules of the library: their test
         # modules are never gated and not counted (the first part's row runs
@@ -364,6 +431,7 @@ class Tree:
         self.words = {path: set(WORD.findall("\n".join(lines))) for path, lines in self.files.items()}
         self.settle()
         self.find_uses()
+        self.package = Package(config) if config.get("package_manifest") else None
 
     def rel(self, path):
         return os.path.relpath(path, self.src)
@@ -468,6 +536,10 @@ class Tree:
             self.loads.setdefault(path, []).append(target)
             if here is not None:
                 here["own"].add(target)
+            elif not library:
+                # A bin target's own module, outside its test modules: a
+                # build of the package reads this file.
+                self.bin_loads.append((path, item["line"], target))
             self.walk(target, [*module, item["name"]], explicit is not None or os.path.basename(target) == "mod.rs", here, library)
 
     def under(self, path):
@@ -521,6 +593,23 @@ class Tree:
             if candidate["body"][0] <= index < candidate["body"][1]:
                 return candidate
         return None
+
+    def in_test_module(self, path, index):
+        """Whether a line lies in a test module of any target, the support modules included."""
+        return any(
+            path in module["own"] or (module["body"] and module["path"] == path and module["body"][0] <= index < module["body"][1])
+            for module in self.found
+        )
+
+    def test_files(self):
+        """The files only a test build reads, by their path in the package: every file a test module of the library loads."""
+        crate = self.package.crate
+        return {
+            "/" + os.path.relpath(path, crate).replace(os.sep, "/"): module
+            for module in [*self.candidates, *self.support]
+            for path in sorted(module["own"])
+            if not os.path.relpath(path, crate).startswith("..")
+        }
 
     def uses_of(self, candidate):
         """The sites outside the module's own lines that seem to name it."""
@@ -610,6 +699,94 @@ def violations(tree):
             f"{tree.config['ungated_lines_budget']}: they compile in every part; run `scripts/unit-test-parts.py apply`"
         )
     found.extend(unread_feature_lines(tree))
+    found.extend(package_problems(tree))
+    return found
+
+
+def stated_test_files(tree):
+    """`packaged_test_files`: {package path: reason}, and what is wrong with the list."""
+    stated = {}
+    wrong = []
+    for entry in tree.config.get("packaged_test_files") or []:
+        path = entry.get("path") if isinstance(entry, dict) else None
+        reason = entry.get("reason") if isinstance(entry, dict) else None
+        if isinstance(path, str) and isinstance(reason, str) and reason.strip():
+            stated[path] = reason
+        else:
+            wrong.append(f"`packaged_test_files` holds {json.dumps(entry)}: an entry names a `path` and the `reason` the package needs that file")
+    return stated, wrong
+
+
+def package_list(tree):
+    """The `[package] exclude` list apply writes.
+
+    What this tool does not judge stays as written (a directory, a file that
+    is no Rust source of the crate); then every test module file, sorted,
+    but the ones a stated reason keeps in the package.
+    """
+    package = tree.package
+    stated, _wrong = stated_test_files(tree)
+    kept = [
+        entry for entry in package.entries
+        if entry.endswith("/") or (os.path.exists(os.path.join(package.crate, entry[1:])) and os.path.join(package.crate, entry[1:]) not in tree.files)
+    ]
+    files = sorted(
+        path for path in tree.test_files()
+        if path not in stated and not any(entry.endswith("/") and path.startswith(entry) for entry in kept)
+    )
+    return [*kept, *files]
+
+
+def package_problems(tree):
+    """Why the package would hold a test module file, or leave out a file a build of it reads.
+
+    A test module's files are read by a test build only: the compiler does
+    not look for the file of a `mod` its cfg leaves out, whatever the test
+    attribute says beside `test`. So the package leaves every one of them
+    out, and nothing a build without tests reads may be among them.
+    """
+    if tree.package is None:
+        return []
+    package = tree.package
+    stated, found = stated_test_files(tree)
+    tests = tree.test_files()
+    for path, module in tests.items():
+        if path in stated:
+            if package.covers(path):
+                found.append(f"{path} is in `packaged_test_files` and in {package.name} `[package] exclude`: the package holds a file or leaves it out")
+        elif not package.covers(path):
+            found.append(
+                f"{path} is a file of the test module {module['key']} and the package holds it: only a test build reads it. "
+                f"Run `scripts/unit-test-parts.py apply`, which adds it to {package.name} `[package] exclude`, or state in "
+                "`packaged_test_files` why the package needs it"
+            )
+    for path in stated:
+        if path not in tests:
+            found.append(f"`packaged_test_files` names {path}, which is no file of a test module")
+    for entry in package.entries:
+        absolute = os.path.join(package.crate, entry[1:])
+        if entry.endswith("/") or entry in tests:
+            continue
+        if not os.path.exists(absolute):
+            found.append(f"{package.name} `[package] exclude` names {entry}, which does not exist")
+        elif absolute in tree.files:
+            found.append(f"{package.name} `[package] exclude` names {entry}, which is no file of a test module: a build of the package would not find it")
+    # What a build without tests reads must stay in the package.
+    left_out = {os.path.join(package.crate, path[1:]): path for path in tests if path not in stated}
+    for path in sorted(tree.sources):
+        for line, written in tree.sources[path].includes:
+            target = os.path.normpath(os.path.join(os.path.dirname(path), written))
+            if target in left_out and not tree.in_test_module(path, line):
+                found.append(
+                    f"{tree.rel(path)}:{line + 1} includes {left_out[target]}, a test module file, from code outside every test "
+                    "module: a build of the package would not find it. Include it from a test module, or state the file in `packaged_test_files`"
+                )
+    for path, line, target in tree.bin_loads:
+        if target in left_out:
+            found.append(
+                f"{tree.rel(path)}:{line + 1} loads {left_out[target]}, a test module file of the library, as a module of a bin "
+                "target: a build of the package would not find it"
+            )
     return found
 
 
@@ -749,6 +926,14 @@ def summary(tree, parts_of):
         f"{len(tree.support)} support modules without tests, {sum(c['size'] for c in tree.support)} lines: "
         f"{every_part_lines(tree, parts_of)} lines (budget {tree.config['ungated_lines_budget']} lines)"
     )
+    if tree.package is not None:
+        tests = tree.test_files()
+        stated, _wrong = stated_test_files(tree)
+        left_out = sum(1 for path in tests if tree.package.covers(path))
+        lines.append(
+            f"  package: {len(tests)} test module files, {left_out} left out by `[package] exclude`, "
+            f"{sum(1 for path in tests if path in stated)} held by a stated reason"
+        )
     return lines
 
 
@@ -834,6 +1019,10 @@ def main(argv):
                     lines[index] = text
     listed = modules_by_part(tree, parts_of)
     list_changed = listed != config["modules"]
+    # The package's exclude list: every test module file, as the list stands
+    # in the manifest (the gates move no file).
+    excluded = package_list(tree) if tree.package is not None else None
+    exclude_changed = tree.package is not None and excluded != tree.package.entries
     if mode == "apply":
         for path in touched:
             with open(path, "w", encoding="utf-8") as handle:
@@ -843,9 +1032,16 @@ def main(argv):
             with open(LIST, "w", encoding="utf-8") as handle:
                 json.dump(config, handle, indent=2)
                 handle.write("\n")
-        print(f"unit-test-parts: rewrote {changed} gate line(s) in {len(touched)} file(s); list {'rewritten' if list_changed else 'unchanged'}")
+        if exclude_changed:
+            tree.package.write(excluded)
+        said = f"unit-test-parts: rewrote {changed} gate line(s) in {len(touched)} file(s); list {'rewritten' if list_changed else 'unchanged'}"
+        if tree.package is not None:
+            said += f"; package exclude {'rewritten' if exclude_changed else 'unchanged'}"
     else:
-        print(f"unit-test-parts: apply would rewrite {changed} gate line(s); list {'would change' if list_changed else 'unchanged'}")
+        said = f"unit-test-parts: apply would rewrite {changed} gate line(s); list {'would change' if list_changed else 'unchanged'}"
+        if tree.package is not None:
+            said += f"; package exclude {'would change' if exclude_changed else 'unchanged'}"
+    print(said)
     return 0
 
 

@@ -2544,6 +2544,35 @@ whose idle unload is admitted and not answered yet is answered from its
 record as well: its store is not opened and the read does not wait for the
 unload.
 
+A create that answers an error leaves no mob behind. What can refuse a
+create without the mob's store is asked before anything is written, the
+supervisor's participant name included: a create under an id whose
+supervisor name a live mob in the process still holds is refused
+(`MobError::ParticipantNameOccupied`) with nothing written, and the same
+create succeeds once that mob has ended. A create that fails after the mob's
+creation was written (the host's activation hook refuses it, for one)
+destroys the mob it created before it answers, and the set removes the store
+file it made; the caller is answered the create's own failure, and a retry
+is a create. When that destroy cannot complete, the create answers
+`MobError::MobQuarantined` with the class `resume_refused` and, as its
+cause, why the mob could not be destroyed. The create's own failure is not
+in that answer: it is in two log lines that carry the mob's id. The store is
+kept as found and the id is not free. Until the host is started again,
+nothing starts the mob on its own: an explicit retry of its restore
+(`mob/restore_retry`, `MobMcpState::mob_restore_retry`) restores it, and a
+destroy then clears it. The quarantine is not kept across a restart: the
+next start restores the kept store like any other stored mob, so with the
+default restore policy the mob is then managed and running without a retry,
+although its create answered an error, and a destroy clears it. A store file
+at the mob's place that holds no mob is removed when a create fails, whether
+or not that create made the file. A create
+whose process ends before it answered may have created the mob: the next
+start restores it, and a retry answers `MobAlreadyExists`. A Rust host that
+drives `MobBuilder` itself chooses: `MobBuilder::create` leaves a mob whose
+creation was written in the storage, where `MobBuilder::resume` starts it,
+and `MobBuilder::create_or_destroy` destroys it again and says in its
+`MobCreateFailure` whether the storage still holds the mob.
+
 A mob an operator stopped stays stopped while it is not loaded.
 `MobInventory::dormant_stopped` names the dormant mobs that are stopped
 (each is also in `dormant`): the idle unload keeps the mob's own word when

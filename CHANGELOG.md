@@ -76,6 +76,16 @@ them.
   granted: in `FencedOut` to the holder's token, or as the holder in
   `Held`.
 
+- `MobBuilder::create_or_destroy` (`meerkat-mob`): a create that destroys
+  the mob it created when it fails after it wrote the mob's creation. The
+  mob is resumed only to be torn down, with its destroy admitted before
+  anything of it starts, and the host's activation hook is not asked. The
+  failure is a `MobCreateFailure`: the create's own error, and
+  `creation_kept`, which is set when that destroy could not complete and the
+  storage still holds the mob. `MobBuilder::create` is unchanged for such a
+  failure: it leaves the mob created and not started, and a retry is
+  `MobBuilder::resume`.
+
 - `meerkat-core`: the documentation of `HostStore::acquire_fence` and the
   host store reference say that a store whose acquire takes several store
   calls may keep the progress of an unfinished acquire in its handle and go
@@ -151,6 +161,47 @@ them.
   a latent behavior of the public machine API; the runtime currently has no
   caller of this signal.
 
+- A mob create that answers an error leaves no mob behind. Through the
+  hosted mob set (the mob tools, `mob/create`, mobpack creates, a
+  session's delegation mob, temporary councils), a create that failed after
+  it wrote the mob's creation record left that mob in its store: the next
+  create under the id answered that the mob exists, or the quarantine of
+  its store, and a restart restored and ran a mob that no create had
+  answered for. Two causes were common: the supervisor's participant name
+  was still held by a live mob under the same id
+  (`ParticipantNameOccupied`), and the host's activation hook refused. Now:
+  - The supervisor's participant name is claimed before the create writes
+    anything, also for a direct `MobBuilder::create`. A create refused at
+    the name writes nothing, and the same create succeeds once the holder
+    has ended, as the refusal's text says.
+  - A create that fails later destroys the mob it created before it
+    answers, and the store file it made is removed. The caller is answered
+    the create's own failure, and a retry is a create.
+  - When that destroy cannot complete, the create answers
+    `MobError::MobQuarantined` (`resume_refused`), whose cause is why the
+    mob could not be destroyed. The create's own failure is not in that
+    answer: it is in two log lines that carry the mob's id (an error from
+    the builder, a warning from the hosted mob set). The store is kept as
+    found and the id is not free. Until the host is started again, nothing
+    starts the mob without an explicit retry of its restore. The
+    quarantine is not kept across a restart: the next start restores the
+    kept store like any other stored mob, so with the default restore
+    policy the mob is then managed and running without a retry, although
+    its create answered an error. A destroy clears it.
+  - A create that fails before it wrote a creation no longer leaves an
+    empty store file under the persistent root. A store file at the mob's
+    place that holds no mob is removed when the create fails, whether or
+    not that create made the file, as the restore sweeps an empty store.
+
+  For a Rust host that drives `MobBuilder` itself: `create` is unchanged
+  for a failure after the mob's creation was written (the mob stays in the
+  storage, and a retry is `resume`). The new `create_or_destroy` is what
+  destroys that mob again, and the hosted mob set, which calls it, is what
+  removes a refused create's store file.
+
+  A create whose process ends before it answered may still have created
+  the mob: the next start restores it, and a retry answers that it exists.
+
 - Replayed assistant transcript deltas for discarded realtime responses are
   ignored as duplicates instead of returning an ambiguous-transition error.
   **Store compatibility:** these accepted duplicate events are now persisted in
@@ -170,6 +221,20 @@ them.
   `NotExternallyAddressable` for missing external or peer-only internal
   delivery, with `StaleSessionBinding` reserved for the remaining stale-session
   cases.
+
+- The mobs guide, the built-in tools reference and the documentation of
+  `MobHandle::member_recorded_progress` said more than the mob does. They
+  said that the mob records a member's work in flight and health class when
+  the member's status is read. The mob records them when a status read
+  (`MobHandle::member_status`, `mob_check_member`) observes the member: the
+  member's session answers the read within the short time the read waits
+  for it. A member in a turn answers only when the turn ends, so a status
+  read that meets it in a turn longer than that wait is answered with the
+  run state the runtime reports and health `unknown`, and records nothing.
+  `member_recorded_progress` and the `mob_member_load` tool then answer the
+  facts of the last status read that observed the member, and no observed
+  fact for a member none has observed, however often its status was read.
+  The three places now say so. Behaviour is unchanged.
 
 - The WorkGraph reference and the stock `workgraph-workflow` skill say how a
   `blocked` item ends. It holds no claim and cannot take one, so it is closed
@@ -194,20 +259,6 @@ them.
   paid for a decode of every undecided offer of the realm. A party whose own
   order cannot be decoded is still told so, and so is a read that names no
   party. Nothing stored changes.
-
-- The mobs guide, the built-in tools reference and the documentation of
-  `MobHandle::member_recorded_progress` said more than the mob does. They
-  said that the mob records a member's work in flight and health class when
-  the member's status is read. The mob records them when a status read
-  (`MobHandle::member_status`, `mob_check_member`) observes the member: the
-  member's session answers the read within the short time the read waits
-  for it. A member in a turn answers only when the turn ends, so a status
-  read that meets it in a turn longer than that wait is answered with the
-  run state the runtime reports and health `unknown`, and records nothing.
-  `member_recorded_progress` and the `mob_member_load` tool then answer the
-  facts of the last status read that observed the member, and no observed
-  fact for a member none has observed, however often its status was read.
-  The three places now say so. Behaviour is unchanged.
 
 ### Security
 

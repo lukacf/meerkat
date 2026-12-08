@@ -134,6 +134,18 @@ them.
 
 ### Fixed
 
+- **A journal read that one row stops names the row.** When a mob's journal
+  holds a row the running build cannot decode (a later build wrote an event
+  kind this one does not know, and the deployment went back to this one),
+  the SQLite mob store fails the read, as before, and its error now ends
+  with the row's cursor: `... (journal row at cursor 41)`. The decode's own
+  text still comes first, so a reader of the start of the text reads what
+  it read. This holds for the replay a mob's load makes, for `poll`, and
+  for the store's own reads of the whole journal. A start that fails on a
+  journal, or keeps a hosted mob aside for it, carries that text as its
+  cause, so the row is found without reading the journal by hand. Nothing
+  else changes: the row is not skipped, and the mob does not start.
+
 - Image-admission guards no longer overlap when a scoped image operation is
   already active and a new request also lacks approval or has been denied.
   The 0.9.21 dispatch priority is preserved: scoped conflict precedes both

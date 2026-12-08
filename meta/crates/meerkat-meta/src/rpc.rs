@@ -3109,6 +3109,13 @@ async fn handle_unified_rpc_json_inner(
                     result["unreadable_identities_error"] = Value::String(error.to_string());
                 }
             }
+            // The trust the gateway's start found missing, as its init
+            // result carried it: present only when the start had an entry
+            // to report, and absent on a runtime no gateway start reported
+            // for.
+            if let Some(missing_trust) = runtime.start_missing_trust() {
+                missing_trust.write_into(&mut result);
+            }
             // Persisted child mobs whose stores did not restore: hosted
             // here, kept quarantined, not running. A restore that failed as
             // a whole is named instead of an empty list.

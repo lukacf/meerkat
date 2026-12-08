@@ -20910,6 +20910,16 @@ external_addressable = true
     // closes and settles before cleanup is reported (see
     // `crate::member_mcp_custody`).
     let member_mcp_custody = crate::member_mcp_custody::MemberMcpCustody::new();
+    // Whether this state directory was in use before this start: the durable
+    // mob store's file is there now, before any store opens. Read here,
+    // because every later moment finds the file this start itself made. With
+    // in-memory mob storage the question has no such answer and stays
+    // unanswered. It is read for the report of the trust this start is
+    // missing and decides nothing.
+    let mob_store_was_there = persistent_state.is_some()
+        && !gateway_options.mob.mob_storage_ephemeral
+        && storage_layout.event_log_db().exists();
+    let mut start_missing_trust = crate::unified_runtime::cross_mob::StartMissingTrust::default();
     // One Meta runtime per state directory: claim it before any store opens
     // in it. The claim lives with this run's resources, which drop after the
     // runtime is shut down.
@@ -23771,22 +23781,45 @@ external_addressable = true
     // Persistent boots keep it stable across restarts in the state dir;
     // ephemeral boots mint a per-process key.
     let gateway_peer_keys = match persistent_state.as_ref() {
-        Some(state_path) => match crate::GatewayPeerKeys::load_or_create(state_path) {
-            Ok(keys) => keys,
-            Err(error) => {
-                return Err(fail_init(
-                    &request_id,
-                    -32603,
-                    format!(
-                        "failed to load or mint the gateway peer key under {}: {error}",
-                        state_path.display()
-                    ),
-                ));
+        Some(state_path) => {
+            // Read before the load, which mints a key when it finds none.
+            let key_path = state_path.join(crate::GATEWAY_PEER_KEY_FILE);
+            let key_was_there = key_path.exists();
+            match crate::GatewayPeerKeys::load_or_create(state_path) {
+                Ok(keys) => {
+                    // A key minted over a directory that was already in use
+                    // replaces one that peers may have pinned. The mint is
+                    // as it was; the start now says that it happened.
+                    if !key_was_there && mob_store_was_there {
+                        start_missing_trust.entries.push(
+                            crate::unified_runtime::cross_mob::MissingTrust::GatewayKeyMintedOverExistingState {
+                                path: key_path.display().to_string(),
+                            },
+                        );
+                    }
+                    keys
+                }
+                Err(error) => {
+                    return Err(fail_init(
+                        &request_id,
+                        -32603,
+                        format!(
+                            "failed to load or mint the gateway peer key under {}: {error}",
+                            state_path.display()
+                        ),
+                    ));
+                }
             }
-        },
+        }
         None => crate::GatewayPeerKeys::ephemeral(),
     };
     runtime.set_gateway_peer_keys(gateway_peer_keys);
+    // The load of the paired runtime hosts' file, which installing the keys
+    // just made: a refused file leaves no pairing in force, and until now
+    // said so to nobody.
+    start_missing_trust
+        .entries
+        .extend(runtime.runtime_host_pairings_missing_trust());
     let control_listen_address = match control_listen.as_ref() {
         Some(addr) => {
             let authorizer = Arc::new(ControlAuthorizer::with_grants_for_audience(
@@ -24320,6 +24353,24 @@ external_addressable = true
             init_result["unreadable_identities_error"] = Value::String(error.to_string());
         }
     }
+    // The trust this start is missing, as `meta/status` answers it from here
+    // on: the signing key it minted over a directory in use, the paired
+    // runtime hosts' file it refused with each record that does not decode,
+    // and last the recorded cross-gateway links it cannot read, which are
+    // read here. A report only: it refuses nothing and repairs nothing.
+    // Present only when there is an entry, so a start that misses none
+    // writes the result it always wrote; links whose list could not be read
+    // are said to be unknown, never written as none. Wire-additive.
+    match crate::unified_runtime::cross_mob::unreadable_cross_gateway_links(
+        runtime.persistent_metadata(),
+    )
+    .await
+    {
+        Ok(links) => start_missing_trust.entries.extend(links),
+        Err(error) => start_missing_trust.links_error = Some(error.to_string()),
+    }
+    start_missing_trust.write_into(&mut init_result);
+    runtime.record_start_missing_trust(start_missing_trust.clone());
     // The decisions the connection tells its host of without a list are
     // read here, before Ready is published: the list of the open decisions
     // is so not made right after Ready, when another owner of the store may
@@ -24375,6 +24426,22 @@ external_addressable = true
              agent with a record this build does not read is not known \
              (`unreadable_identities_error` in the init result)"
         ),
+    }
+    // Under the same rule: kinds and counts only, no path, key or name.
+    if !start_missing_trust.entries.is_empty() {
+        tracing::warn!(
+            missing_trust_count = start_missing_trust.entries.len(),
+            kinds = %start_missing_trust.kinds_for_log(),
+            "the start found trust it is missing: nothing is refused, repaired or sent again \
+             for it (`missing_trust` in the init result and in `meta/status` names each)"
+        );
+    }
+    if let Some(error) = &start_missing_trust.links_error {
+        tracing::warn!(
+            %error,
+            "the recorded cross-gateway links could not be listed at ready: whether one of them \
+             is unreadable is not known (`missing_trust_error` in the init result)"
+        );
     }
     // The dispatch loop's one SIGINT/SIGTERM listener, registered before any
     // work is admitted and held across every admission below. A signal that

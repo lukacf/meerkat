@@ -82,6 +82,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     is then not known.
   - See [`meta/status`](docs/api/rpc.mdx#meta%2Fstatus).
 
+- A gateway start says which trust it is missing. A start that found no
+  signing key in a state directory that was already in use minted a new one
+  without a word, although every gateway and runtime host that had pinned
+  the old key refuses the new one. A file of paired runtime hosts that did
+  not load was refused whole, as it should be, and the refusal was kept
+  where nobody read it until a placement failed. A recorded link to another
+  gateway that this build cannot read was passed over with a warning that
+  named nothing. The `meta/init` result and `meta/status` now carry
+  `missing_trust`, one entry for each: the minted key by its path, the
+  pairing file with the load's own error and each record of it that does
+  not decode by its host key, and each unreadable link by its document's
+  key, with its mob, member and peer. The gateway logs one warning at ready
+  with each kind and its count.
+  - It is a report. No start is refused for an entry, and nothing is
+    repaired, paired or sent again because of one. The pairing file is
+    still refused whole and kept as it is: honouring the records of it
+    that do read is not part of this change.
+  - A start that is missing nothing reports exactly what it reported
+    before: the field is absent.
+  - A candidate launch reports the same entries.
+  - `missing_trust_error` is present when the list of the recorded links
+    could not be read: whether one of them does not read is then not
+    known.
+  - See [`meta/status`](docs/api/rpc.mdx#meta%2Fstatus).
+
 - Console: `meta/capabilities` on `/console/rpc` now lists a method that
   acts on one agent to a caller whose access rule gives its action through
   a resource selector (`agents`, `roles`, `match_labels` or `mobs`). The

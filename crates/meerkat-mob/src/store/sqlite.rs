@@ -3944,20 +3944,23 @@ fn poll_events_sync(
 }
 
 /// The whole journal in one pass: its events and its records, each in
-/// cursor order. Every row must decode.
+/// cursor order. Every row must decode; the error of one that does not
+/// names its cursor.
 fn replay_journal_sync(path: &Path) -> Result<MobJournal, MobStoreError> {
     let conn = open_existing_read_connection(path)?;
     let mut stmt = conn
-        .prepare("SELECT event_json FROM mob_events ORDER BY cursor")
+        .prepare("SELECT cursor, event_json FROM mob_events ORDER BY cursor")
         .map_err(engine_error)?;
     let rows = stmt
-        .query_map([], |row| row.get::<_, Vec<u8>>(0))
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
         .map_err(engine_error)?;
     let mut events = Vec::new();
     let mut records = Vec::new();
     for row in rows {
-        let bytes = row.map_err(engine_error)?;
-        match decode_journal_row(&bytes)? {
+        let (cursor, bytes) = row.map_err(engine_error)?;
+        match decode_journal_row_at(cursor, &bytes)? {
             StoredJournalRow::Event(event) => events.push(event),
             StoredJournalRow::Record(record) => records.push(record),
         }
@@ -3971,11 +3974,33 @@ fn decode_journal_row(bytes: &[u8]) -> Result<StoredJournalRow, MobStoreError> {
         .map_err(|error| MobStoreError::Serialization(error.to_string()))
 }
 
+/// Decode the stored journal row at `cursor`, with a store read's error
+/// that names the row: the decode's own text first, as
+/// [`decode_journal_row`] answers it, and then the row's cursor. A read of
+/// the whole journal that one row stops says which row it was, so a start
+/// that fails on a journal, or keeps a mob aside for it, carries the row in
+/// its cause.
+fn decode_journal_row_at(cursor: i64, bytes: &[u8]) -> Result<StoredJournalRow, MobStoreError> {
+    decode_stored_journal_row(bytes).map_err(|error| {
+        MobStoreError::Serialization(format!("{error} (journal row at cursor {cursor})"))
+    })
+}
+
 /// Decode one stored journal row for a read that answers events: `None`
 /// for a host's record, which is in the journal and is not an event. A row
 /// that does not decode fails the read, as before.
 fn decode_event_row(bytes: &[u8]) -> Result<Option<MobEvent>, MobStoreError> {
     Ok(match decode_journal_row(bytes)? {
+        StoredJournalRow::Event(event) => Some(event),
+        StoredJournalRow::Record(_) => None,
+    })
+}
+
+/// [`decode_event_row`] for the row at `cursor`: a row that does not decode
+/// fails the read with an error that names its cursor
+/// ([`decode_journal_row_at`]).
+fn decode_event_row_at(cursor: i64, bytes: &[u8]) -> Result<Option<MobEvent>, MobStoreError> {
+    Ok(match decode_journal_row_at(cursor, bytes)? {
         StoredJournalRow::Event(event) => Some(event),
         StoredJournalRow::Record(_) => None,
     })
@@ -4013,7 +4038,7 @@ fn poll_events_from_connection(
         let read = rows.len();
         for (cursor, bytes) in rows {
             after = cursor;
-            if let Some(event) = decode_event_row(&bytes)? {
+            if let Some(event) = decode_event_row_at(cursor, &bytes)? {
                 result.push(event);
             }
         }
@@ -6332,19 +6357,21 @@ fn query_member_binding_events(conn: &Connection) -> Result<Vec<MobEvent>, MobSt
 }
 
 /// Every journal row, in cursor order: the events and the host records.
-/// Every row must decode.
+/// Every row must decode; the error of one that does not names its cursor.
 fn query_journal(conn: &Connection) -> Result<MobJournal, MobStoreError> {
     let mut statement = conn
-        .prepare("SELECT event_json FROM mob_events ORDER BY cursor")
+        .prepare("SELECT cursor, event_json FROM mob_events ORDER BY cursor")
         .map_err(se)?;
     let rows = statement
-        .query_map([], |row| row.get::<_, Vec<u8>>(0))
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
         .map_err(se)?;
     let mut events = Vec::new();
     let mut records = Vec::new();
     for row in rows {
-        let bytes = row.map_err(se)?;
-        match decode_journal_row(&bytes)? {
+        let (cursor, bytes) = row.map_err(se)?;
+        match decode_journal_row_at(cursor, &bytes)? {
             StoredJournalRow::Event(event) => events.push(event),
             StoredJournalRow::Record(record) => records.push(record),
         }
@@ -6353,7 +6380,8 @@ fn query_journal(conn: &Connection) -> Result<MobJournal, MobStoreError> {
 }
 
 /// The journal events whose cursor is at least `from_cursor`, in cursor
-/// order, read through the cursor key; every row must decode.
+/// order, read through the cursor key; every row must decode, and the error
+/// of one that does not names its cursor.
 fn query_member_binding_events_from(
     conn: &Connection,
     from_cursor: u64,
@@ -6361,16 +6389,18 @@ fn query_member_binding_events_from(
     // A cursor past the SQLite key domain selects no row.
     let from_cursor = i64::try_from(from_cursor).unwrap_or(i64::MAX);
     let mut statement = conn
-        .prepare("SELECT event_json FROM mob_events WHERE cursor >= ?1 ORDER BY cursor")
+        .prepare("SELECT cursor, event_json FROM mob_events WHERE cursor >= ?1 ORDER BY cursor")
         .map_err(se)?;
     let rows = statement
-        .query_map(params![from_cursor], |row| row.get::<_, Vec<u8>>(0))
+        .query_map(params![from_cursor], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
         .map_err(se)?;
     let mut events = Vec::new();
     for row in rows {
-        let bytes = row.map_err(se)?;
+        let (cursor, bytes) = row.map_err(se)?;
         // A host's record is no member binding event.
-        if let Some(event) = decode_event_row(&bytes)? {
+        if let Some(event) = decode_event_row_at(cursor, &bytes)? {
             events.push(event);
         }
     }

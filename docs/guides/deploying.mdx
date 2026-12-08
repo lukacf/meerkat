@@ -115,8 +115,10 @@ repository variable `MEERKAT_RELEASE_BUILD_RUNNER` names while that is set
 and invokes `.github/actions/build-windows-cross/action.yml`.
 That action uses cargo-xwin with clang-cl, lld-link, and the Windows SDK to
 cross-compile the four surface binaries and package their ZIP archives. It
-adds an 8 GiB swap file when total swap is below 8 GiB; it does not set
-`CARGO_BUILD_JOBS=2` or inject the per-package optimization pins shown below.
+adds an 8 GiB swap file when total swap is below 8 GiB and runs one Cargo job
+per 7 GiB of the runner's memory (`--jobs`; two on the 16 GB hosted runner,
+never more than one per CPU); it does not inject the per-package optimization
+pins shown below.
 The subsequent `verify_windows_binaries` job runs on `windows-2025-vs2026`,
 extracts the archives, executes each binary's `--version`, checks
 `rkat --help`, checks the SQLite lock profile `rkat storage doctor --json`

@@ -465,10 +465,13 @@ pins whatever digests it then carries.
 
 ### Release build runner
 
-`build_binaries_windows_cross` spends nearly all of its time compiling: the
-cargo-xwin build of the four Windows binaries took 72 to 81 minutes on the
-hosted 4-vCPU, 16 GB `ubuntu-24.04` runner in the v0.9.4 to v0.9.6 prebuilds
-and 91 minutes in v0.9.20's. The repository variable
+`build_binaries_windows_cross` spends nearly all of its time compiling: at
+four Cargo jobs the cargo-xwin build of the four Windows binaries took 72 to
+81 minutes on the hosted 4-vCPU, 16 GB `ubuntu-24.04` runner in the v0.9.4 to
+v0.9.6 prebuilds and 91 minutes in v0.9.20's. It runs two jobs there now (one
+per 7 GiB of the runner's memory), with no duration measured yet. On a
+30-vCPU, 117 GiB runner the same step took 52 minutes, 51 of them in a chain
+of four single crates that more cores do not shorten. The repository variable
 `MEERKAT_RELEASE_BUILD_RUNNER` names another Linux x86_64 runner for that
 job: one JSON value, a label string or a list of labels such as
 `["self-hosted","meerkat-gcp"]`. While it is unset the job runs on

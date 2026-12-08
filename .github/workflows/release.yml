@@ -1567,7 +1567,12 @@ jobs:
     # the generated machine crates peak above 13 GB. On Linux at four jobs the
     # same build took 72 to 81 minutes on the v0.9.4 to v0.9.6 prebuilds, and
     # the v0.9.7 prebuild was cancelled at the former 90-minute cap during
-    # Build and package, so the cap is 150 minutes. The cross-compiled build
+    # Build and package, so the cap became 150 minutes. At four jobs the
+    # hosted runner was also lost twice on 2026-12-07, 41 and 65 minutes into
+    # the build, so the build now runs one job per 7 GiB of the runner's
+    # memory: two on the hosted runner (.github/actions/build-windows-cross,
+    # whose comment gives the basis). No duration at two jobs is measured
+    # yet, so the cap is 240 minutes until one is. The cross-compiled build
     # still needs verification on a real Windows runner:
     # verify_windows_binaries runs the binaries there.
     #
@@ -1575,18 +1580,19 @@ jobs:
     # runner label or a list of labels) names another Linux x86_64 runner for
     # this job; while it is unset the job runs on the hosted ubuntu-24.04
     # runner (4 vCPUs, 16 GB, the measurements above). On a 30-vCPU, 117 GiB
-    # runner the build step took 52 minutes (windows-cross-validate.yml run
-    # 47913141209): four single crates in a chain (meerkat-mob,
-    # meerkat-mob-mcp, meerkat-rpc, rkat) took 51 of them, which more cores
-    # do not shorten. Because the variable can put this job on a runner
-    # GitHub does not host, it holds no write scope, unlike the other build
-    # jobs: it mints no OIDC token and attests nothing.
-    # attest_windows_binaries attests its archives on a GitHub-hosted runner,
-    # whichever runner built them.
+    # runner the build step took 52 minutes at 30 jobs
+    # (windows-cross-validate.yml run 47913141209, before the job count
+    # followed the runner's memory; such a runner now gets 16): four single
+    # crates in a chain (meerkat-mob, meerkat-mob-mcp, meerkat-rpc, rkat)
+    # took 51 of them, which more cores do not shorten. Because the variable
+    # can put this job on a runner GitHub does not host, it holds no write
+    # scope, unlike the other build jobs: it mints no OIDC token and attests
+    # nothing. attest_windows_binaries attests its archives on a
+    # GitHub-hosted runner, whichever runner built them.
     runs-on: ${{ fromJSON(vars.MEERKAT_RELEASE_BUILD_RUNNER || '"ubuntu-24.04"') }}
     permissions:
       contents: read
-    timeout-minutes: 150
+    timeout-minutes: 240
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:

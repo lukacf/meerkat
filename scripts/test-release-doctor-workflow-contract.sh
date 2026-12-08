@@ -868,10 +868,10 @@ elif name == "windows-build-attests":
     # runner a repository variable names it would hold them there.
     replace_once(
         "    runs-on: ${{ fromJSON(vars.MEERKAT_RELEASE_BUILD_RUNNER || '\"ubuntu-24.04\"') }}\n"
-        "    permissions:\n      contents: read\n    timeout-minutes: 150\n",
+        "    permissions:\n      contents: read\n    timeout-minutes: 240\n",
         "    runs-on: ${{ fromJSON(vars.MEERKAT_RELEASE_BUILD_RUNNER || '\"ubuntu-24.04\"') }}\n"
         "    permissions:\n      contents: read\n      id-token: write\n"
-        "      attestations: write\n    timeout-minutes: 150\n",
+        "      attestations: write\n    timeout-minutes: 240\n",
     )
 elif name == "windows-verify-attests":
     # The job that runs the binaries given the scopes to attest them.

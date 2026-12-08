@@ -53,7 +53,8 @@ const WIRE_METHODS: ReadonlySet<string> = new Set(
   live/webrtc/answer
   meta/agent_definitions/list
   meta/agent_memory/forget meta/agent_memory/forget_in_scope
-  meta/agent_memory/manifest meta/agent_memory/purge meta/agent_memory/recall
+  meta/agent_memory/manifest meta/agent_memory/pending_promotions
+  meta/agent_memory/purge meta/agent_memory/recall
   meta/agent_memory/remember meta/agent_memory/update
   meta/attach_existing_session
   meta/blob/get meta/blob/upload
@@ -673,7 +674,7 @@ describe("the handle of a launch's own mob names no mob on the wire", () => {
         .filter((method) => !MULTIPART_ALWAYS.has(method))
         .sort(),
     );
-    assert.equal(WIRE_METHODS.size, 177);
+    assert.equal(WIRE_METHODS.size, 178);
     assert.equal(IDENTITY_FIRST_WIRE_METHODS.size, 31);
     for (const method of IDENTITY_FIRST_WIRE_METHODS) assert.equal(WIRE_METHODS.has(method), false);
   });
@@ -1862,7 +1863,7 @@ describe("stop, resume, redefine and destroy a mob of the host", () => {
 // of them takes a `mobId` of its own. The same agent name under two handles
 // is two agents, each with its own memory.
 
-// The seven memory calls: what each is given here, its wire method, and the
+// The eight memory calls: what each is given here, its wire method, and the
 // params that leave besides the mob.
 const MEMORY_CALLS: Readonly<Record<string, readonly [unknown[], string, Record<string, unknown>]>> = {
   rememberAgentMemory: [
@@ -1900,6 +1901,8 @@ const MEMORY_CALLS: Readonly<Record<string, readonly [unknown[], string, Record<
     "meta/agent_memory/manifest",
     { identity: "scribe", tier: "full" },
   ],
+  // The promotions that wait name no agent: the mob is all that leaves.
+  pendingAgentMemoryPromotions: [[], "meta/agent_memory/pending_promotions", {}],
 };
 const MEMORY_RECORD = {
   memory_id: "m-1",
@@ -1919,7 +1922,7 @@ const NO_IDENTITY_CONTEXT = {
 };
 
 describe("an agent's memory and the long-term agents, mob by mob", () => {
-  it("the memory calls are the handle's seven", () => {
+  it("the memory calls are the handle's eight", () => {
     assert.deepEqual(
       NAMES.filter((name) => name.includes("AgentMemory")),
       Object.keys(MEMORY_CALLS).sort(),

@@ -338,10 +338,76 @@ pub const IDENTITY_REFUSED_CODE: i64 = -32058;
 /// "rpc"}`.
 pub const HOST_RPC_SURFACE: &str = "rpc";
 
-/// The member of a plan's params that names the change it plans: `create`,
-/// `update`, `archive`, `unarchive`, `remove` or `adopt`. The other members
-/// are that change's own params.
-const PLAN_CHANGE_MEMBER: &str = "change";
+/// The member of a plan's params that names the change it plans, by its
+/// token ([`PlannedChange`]). The other members are that change's own
+/// params.
+pub(crate) const PLAN_CHANGE_MEMBER: &str = "change";
+
+/// The changes a plan plans: the one table of a plan's `change` member.
+/// The family reads a plan's change through it ([`planned_change`]), and a
+/// surface's access layer judges a plan as the method that makes the change
+/// it names ([`Self::method`]), so the two never read the member apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlannedChange {
+    Create,
+    Update,
+    Archive,
+    Unarchive,
+    Remove,
+    Adopt,
+}
+
+impl PlannedChange {
+    /// Every change a plan plans.
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Create,
+        Self::Update,
+        Self::Archive,
+        Self::Unarchive,
+        Self::Remove,
+        Self::Adopt,
+    ];
+
+    /// The change's token in a plan's `change` member: the token of the
+    /// change itself ([`IdentityChangeSpec::token`]).
+    pub(crate) const fn token(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Update => "update",
+            Self::Archive => "archive",
+            Self::Unarchive => "unarchive",
+            Self::Remove => "remove",
+            Self::Adopt => "adopt",
+        }
+    }
+
+    /// The method that makes the change.
+    pub(crate) const fn method(self) -> &'static str {
+        match self {
+            Self::Create => IDENTITY_CREATE,
+            Self::Update => IDENTITY_UPDATE,
+            Self::Archive => IDENTITY_ARCHIVE,
+            Self::Unarchive => IDENTITY_UNARCHIVE,
+            Self::Remove => IDENTITY_REMOVE,
+            Self::Adopt => IDENTITY_ADOPT,
+        }
+    }
+
+    /// The change `token` names, if it names one.
+    fn named(token: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|change| change.token() == token)
+    }
+
+    /// The change a plan's params name, read as written: `None` where
+    /// `change` is absent, is no string or names no change. The family
+    /// refuses such a plan ([`planned_change`]).
+    pub(crate) fn of_params(params: &Value) -> Option<Self> {
+        params
+            .get(PLAN_CHANGE_MEMBER)
+            .and_then(Value::as_str)
+            .and_then(Self::named)
+    }
+}
 
 /// The member of a create's agent and of an update's `set` that carries the
 /// agent's tool overrides.
@@ -838,7 +904,7 @@ fn answered_by_the_surface(
 fn named_agent(method: &str, params: &Value) -> Option<String> {
     let updates = method == IDENTITY_UPDATE
         || (method == IDENTITY_PLAN
-            && params.get("change").and_then(Value::as_str) == Some("update"));
+            && PlannedChange::of_params(params) == Some(PlannedChange::Update));
     updates
         .then(|| {
             params
@@ -1160,14 +1226,17 @@ fn planned_change(params: &Value) -> Result<IdentityChangeSpec, IdentityRefusal>
     let mut members = params.as_object().cloned().ok_or_else(unnamed)?;
     let token = members.remove(PLAN_CHANGE_MEMBER).ok_or_else(unnamed)?;
     let body = Value::Object(members);
-    Ok(match token.as_str().ok_or_else(unnamed)? {
-        "create" => IdentityChangeSpec::Create(parse::<CreateAgents>(&body)?),
-        "update" => IdentityChangeSpec::Update(parse::<UpdateAgent>(&body)?),
-        "archive" => IdentityChangeSpec::Archive(parse::<AgentRef>(&body)?),
-        "unarchive" => IdentityChangeSpec::Unarchive(parse::<AgentRef>(&body)?),
-        "remove" => IdentityChangeSpec::Remove(parse::<AgentRef>(&body)?),
-        "adopt" => IdentityChangeSpec::Adopt(parse::<AgentRef>(&body)?),
-        _ => return Err(unnamed()),
+    let change = token
+        .as_str()
+        .and_then(PlannedChange::named)
+        .ok_or_else(unnamed)?;
+    Ok(match change {
+        PlannedChange::Create => IdentityChangeSpec::Create(parse::<CreateAgents>(&body)?),
+        PlannedChange::Update => IdentityChangeSpec::Update(parse::<UpdateAgent>(&body)?),
+        PlannedChange::Archive => IdentityChangeSpec::Archive(parse::<AgentRef>(&body)?),
+        PlannedChange::Unarchive => IdentityChangeSpec::Unarchive(parse::<AgentRef>(&body)?),
+        PlannedChange::Remove => IdentityChangeSpec::Remove(parse::<AgentRef>(&body)?),
+        PlannedChange::Adopt => IdentityChangeSpec::Adopt(parse::<AgentRef>(&body)?),
     })
 }
 
@@ -2202,6 +2271,91 @@ mod tests {
             let refusal = planned_change(&params).expect_err("no change named");
             assert_eq!(refusal.kind_token(), "invalid_request", "{params}");
             assert_eq!(refusal.field.as_deref(), Some("change"), "{params}");
+        }
+    }
+
+    /// The changes a plan plans are one table. The family reads a plan of
+    /// every kind in it as that change, whose own token is the kind's, and
+    /// reads no token the table does not hold: its parser matches the kind,
+    /// so it has an arm for every kind and for nothing else. Each kind names
+    /// the method that makes its change, a writer of the family, and the
+    /// refusal of a plan that names no change spells every kind.
+    #[test]
+    fn a_plans_change_is_one_table_and_the_family_reads_every_kind_of_it() {
+        let params_of = |change: PlannedChange| {
+            let mut params = match change {
+                PlannedChange::Create => {
+                    json!({ "agents": [{ "name": "scout", "profile": "worker" }] })
+                }
+                PlannedChange::Update
+                | PlannedChange::Archive
+                | PlannedChange::Unarchive
+                | PlannedChange::Remove
+                | PlannedChange::Adopt => {
+                    json!({ "name": "scout", "expected_spec_digest": DIGEST })
+                }
+            };
+            params[PLAN_CHANGE_MEMBER] = json!(change.token());
+            params
+        };
+        for change in PlannedChange::ALL {
+            let params = params_of(change);
+            assert_eq!(PlannedChange::of_params(&params), Some(change), "{params}");
+            let planned = planned_change(&params).expect("a planned change");
+            assert_eq!(
+                planned.token(),
+                change.token(),
+                "a plan of {change:?} is read as that change"
+            );
+            assert!(
+                is_identity_family_mutating_method(change.method()),
+                "{change:?} names a writer of the family"
+            );
+        }
+        assert_eq!(
+            PlannedChange::ALL.map(|change| (change.token(), change.method())),
+            [
+                ("create", "meta/identity/create"),
+                ("update", "meta/identity/update"),
+                ("archive", "meta/identity/archive"),
+                ("unarchive", "meta/identity/unarchive"),
+                ("remove", "meta/identity/remove"),
+                ("adopt", "meta/identity/adopt"),
+            ]
+        );
+
+        let unnamed = planned_change(&json!({ "name": "scout" })).expect_err("no change named");
+        for change in PlannedChange::ALL {
+            assert!(
+                unnamed.detail().contains(change.token()),
+                "the refusal names {change:?}: {unnamed}"
+            );
+        }
+        // A token the table does not hold names no change, to the family
+        // and to a reader of the params as written alike.
+        for token in [
+            json!("reset"),
+            json!("plan"),
+            json!("Create"),
+            json!(" create"),
+            json!(""),
+            json!(7),
+            json!(null),
+            json!(["create"]),
+        ] {
+            let params =
+                json!({ "change": token, "name": "scout", "expected_spec_digest": DIGEST });
+            assert_eq!(PlannedChange::of_params(&params), None, "{params}");
+            let refusal = planned_change(&params).expect_err("no change named");
+            assert_eq!(
+                refusal.field.as_deref(),
+                Some(PLAN_CHANGE_MEMBER),
+                "{params}"
+            );
+        }
+        for params in [json!(["create"]), json!("create"), json!(null)] {
+            assert_eq!(PlannedChange::of_params(&params), None, "{params}");
+            assert!(planned_change(&params).is_err(), "{params}");
         }
     }
 

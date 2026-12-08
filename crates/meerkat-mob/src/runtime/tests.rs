@@ -6,6 +6,8 @@ mod boot_obligation_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod council_source_restriction_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod create_refusal_rows;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod created_identity_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod declared_apply_rows;
@@ -97043,16 +97045,77 @@ impl MobRuntimeParityFixture {
     }
 }
 
-fn mob_runtime_parity_report_path() -> PathBuf {
-    std::env::temp_dir().join("mob-runtime-phase-parity.json")
+/// Where one run of the parity audit writes its reports: a directory of its
+/// own, so two runs on one host never write the same file. It is removed
+/// when the test passes; a failing test keeps it and names it on stderr.
+struct MobParityReportDir(Option<tempfile::TempDir>);
+
+impl MobParityReportDir {
+    fn create() -> Self {
+        Self(Some(
+            tempfile::Builder::new()
+                .prefix("mob-runtime-parity-")
+                .tempdir()
+                .expect("create the parity audit report directory"),
+        ))
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.0
+            .as_ref()
+            .expect("the report directory lives until the test ends")
+            .path()
+            .join(name)
+    }
 }
 
-fn mob_runtime_parity_full_report_path() -> PathBuf {
-    std::env::temp_dir().join("mob-runtime-phase-full-parity.json")
+impl Drop for MobParityReportDir {
+    fn drop(&mut self) {
+        if std::thread::panicking()
+            && let Some(dir) = self.0.take()
+        {
+            eprintln!(
+                "mob runtime parity audit reports kept in {}",
+                dir.keep().display()
+            );
+        }
+    }
 }
 
-fn mob_modeled_state_report_path() -> PathBuf {
-    std::env::temp_dir().join("mob-runtime-modeled-state-parity.json")
+#[test]
+fn mob_parity_report_directory_is_per_run_removed_on_success_and_kept_on_failure() {
+    let first = MobParityReportDir::create();
+    let second = MobParityReportDir::create();
+    let first_report = first.file("report.json");
+    assert_ne!(
+        first_report,
+        second.file("report.json"),
+        "two runs of the audit must never share a report file"
+    );
+    std::fs::write(&first_report, b"{}").expect("write a report");
+    drop(first);
+    assert!(
+        !first_report.exists(),
+        "a run that passes removes its report directory"
+    );
+    drop(second);
+
+    let failed_run = std::panic::catch_unwind(|| {
+        let reports = MobParityReportDir::create();
+        let report = reports.file("report.json");
+        std::fs::write(&report, b"{}").expect("write a report");
+        std::panic::panic_any(report);
+    });
+    let kept_report = failed_run
+        .expect_err("the run above panics")
+        .downcast::<PathBuf>()
+        .expect("the panic carries the report path");
+    assert!(
+        kept_report.exists(),
+        "a run that fails keeps its reports for whoever reads the failure"
+    );
+    let kept_dir = kept_report.parent().expect("the report has a directory");
+    std::fs::remove_dir_all(kept_dir).expect("remove the kept report directory");
 }
 
 fn mob_runtime_parity_target_pairs() -> &'static [(MobRuntimeParityPhase, MobRuntimeParityPhase)] {
@@ -101070,8 +101133,11 @@ async fn mob_runtime_parity_pair_report_executes_required_probe_inventory() {
 
 #[tokio::test]
 async fn mob_runtime_parity_audit_writers_execute_required_probe_inventory() {
-    let full_report =
-        write_mob_runtime_full_parity_audit_report(mob_runtime_parity_full_report_path()).await;
+    let reports = MobParityReportDir::create();
+    let full_report = write_mob_runtime_full_parity_audit_report(
+        reports.file("mob-runtime-phase-full-parity.json"),
+    )
+    .await;
     assert_eq!(
         full_report.summary.unprobed_rows, 0,
         "full mob runtime parity audit must execute or explicitly exempt every typed input"
@@ -101081,8 +101147,10 @@ async fn mob_runtime_parity_audit_writers_execute_required_probe_inventory() {
         "full mob runtime parity audit must execute the typed probe map, not only inspect it"
     );
 
-    let modeled_report =
-        write_mob_runtime_modeled_state_audit_report(mob_modeled_state_report_path()).await;
+    let modeled_report = write_mob_runtime_modeled_state_audit_report(
+        reports.file("mob-runtime-modeled-state-parity.json"),
+    )
+    .await;
     assert_eq!(
         modeled_report.summary.unprobed_rows, 0,
         "modeled-state audit must execute or explicitly exempt every typed input"

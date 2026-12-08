@@ -535,9 +535,11 @@ from .types import (
 # Typed events
 from .events import (
     AgentEvent,
+    CumulativeUsage,
     Event,
     EventStream,
     MobEvent,
+    ProviderTokenAccounting,
     RunCompleted,
     RunFailed,
     RunStarted,
@@ -549,6 +551,7 @@ from .events import (
     ToolResultReceived,
     TurnCompleted,
     TurnStarted,
+    TurnUsage,
     UnknownEvent,
 )
 
@@ -1062,6 +1065,9 @@ __all__ = [
     "WorkGraphAttentionReassignResult",
     "WorkGraphEventEntry",
     # Typed events
+    "TurnUsage",
+    "CumulativeUsage",
+    "ProviderTokenAccounting",
     "Event",
     "MobEvent",
     "AgentEvent",

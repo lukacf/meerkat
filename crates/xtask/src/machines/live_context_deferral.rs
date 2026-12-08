@@ -1,5 +1,5 @@
-//! Reach both sides of conversation/turn deferral using original lifecycle
-//! actions. The normal CI profile never constructs this live-channel state.
+//! Reach conversation, turn, close and recovery deferrals and delivered replay
+//! using original lifecycle actions. The ordinary CI profile has no such channel.
 
 use super::{
     Context, Duration, MachineSchema, Path, Result, TlcCapture, TlcCoverageSummary, TlcRunBudget,
@@ -8,11 +8,15 @@ use super::{
 };
 
 const INVARIANT: &str = "live_provider_turn_requires_started_conversation";
+const BINDING_INVARIANT: &str = "live_execution_binding_is_complete_and_channel_scoped";
 const PHASES: &[&str] = &["Idle", "Attached", "Running"];
 const REQUIRED_FAMILIES: &[&str] = &[
     "AuthorizeLiveContextAppendDeferredByConversation",
     "ObserveLiveProviderTurnStarted",
     "AuthorizeLiveContextAppendDeferredByTurn",
+    "AuthorizeLiveContextAppendDeferredByClose",
+    "AuthorizeLiveContextAppendDeferredByRecovery",
+    "AuthorizeLiveContextAppendDeliveredReplay",
 ];
 const RUNNING_CHOICE: &str = r#" \/ Checked_PrepareAttached("sessionid_1", "run_1")"#;
 const PREFIX: &[&str] = &[
@@ -37,6 +41,7 @@ fn profile(model: &str, companion: &str, config: &str) -> Result<(String, String
     if constraint.matches("model_step_count <= 8").count() != 1
         || config.matches("  CiStateConstraint\n").count() != 1
         || config.matches(&format!("  {INVARIANT}\n")).count() != 1
+        || config.matches(&format!("  {BINDING_INVARIANT}\n")).count() != 1
         || companion.matches("\nExclusivityNext ==").count() != 1
     {
         bail!("context-deferral witness profile or invariant anchor changed");
@@ -84,10 +89,104 @@ fn profile(model: &str, companion: &str, config: &str) -> Result<(String, String
                 format!("model_step_count = {} /\\ Checked_{action}", step + 9)
             }),
         );
-        // Keep the original readiness observation enabled after the witness;
-        // the run retains deadlock checking instead of suppressing it.
+        // A voiced row starts the conversation. From there it can be held by
+        // close, or authorized, delivered and replayed, under original guards.
+        for (step, action) in [
+            (
+                9,
+                format!(
+                    r#"EnqueueLiveContextRow{phase}("channel_a", "runtime_1", 1, 1, "append_1", 1, "digest_1", "commit_1", "MirrorParentText", "Materializable", "Conversation", "User", None)"#
+                ),
+            ),
+            (
+                10,
+                format!(
+                    r#"RevokeLiveChannelCloseCustody{phase}("sessionid_1", "channel_a", None, Some("activation_a"))"#
+                ),
+            ),
+            (
+                11,
+                format!(
+                    r#"AuthorizeLiveContextAppendDeferredByClose{phase}("channel_a", "runtime_1", 1, 1, "append_1", 0, 1)"#
+                ),
+            ),
+            (
+                10,
+                format!(
+                    r#"AuthorizeLiveContextAppend{phase}("channel_a", "runtime_1", 1, 1, "append_1", 0, 1)"#
+                ),
+            ),
+            (
+                11,
+                format!(
+                    r#"ResolveLiveContextAppendDelivered{phase}("channel_a", "runtime_1", 1, 1, "append_1", 0, 1, "", 0, "Delivered")"#
+                ),
+            ),
+            (
+                12,
+                format!(
+                    r#"AuthorizeLiveContextAppendDeliveredReplay{phase}("channel_a", "runtime_1", 1, 1, "append_1", 0, 1)"#
+                ),
+            ),
+            (
+                13,
+                format!(
+                    r#"RevokeLiveChannelCloseCustody{phase}("sessionid_1", "channel_a", None, Some("activation_a"))"#
+                ),
+            ),
+            (
+                14,
+                format!(
+                    r#"AuthorizeLiveContextAppendDeliveredReplay{phase}("channel_a", "runtime_1", 1, 1, "append_1", 0, 1)"#
+                ),
+            ),
+        ] {
+            branches.push(format!("model_step_count = {step} /\\ Checked_{action}"));
+        }
+        // A result-delivery recovery can own the channel before its first
+        // context row arrives. Its seed is zero: enqueuing cursor one respects
+        // the original rule that new rows must be above every recovery seed.
+        let recovery = [
+            format!(
+                r#"AdmitLiveInteractionDelegation{phase}("sessionid_1", "channel_a", "runtime_1", 1, 1, "interaction_1", "operation_1", "turn_1", TRUE, TRUE, TRUE)"#
+            ),
+            format!(
+                r#"ReconcileLiveDelegationTranscriptConfirmed{phase}("channel_a", "runtime_1", 1, 1, "interaction_1", "operation_1", "turn_1", TRUE, TRUE)"#
+            ),
+            format!(
+                r#"AuthorizeLiveDelegationWorkerStart{phase}("channel_a", "runtime_1", 1, 1, "interaction_1", "operation_1", "turn_1", "worker_1", "ExistingMember")"#
+            ),
+            format!(
+                r#"ResolveLiveDelegationWorkerStart{phase}("channel_a", "runtime_1", 1, 1, "interaction_1", "operation_1", "worker_1", TRUE)"#
+            ),
+            format!(
+                r#"RecordLiveDelegationWorkerTerminal{phase}("channel_a", "runtime_1", 1, 1, "interaction_1", "operation_1", "worker_1", "Completed")"#
+            ),
+            format!(
+                r#"AuthorizeLiveDelegationResultRelease{phase}("channel_a", "runtime_1", 1, 1, "interaction_1", "operation_1", "turn_1")"#
+            ),
+            format!(
+                r#"AuthorizeLiveDelegationResultDelivery{phase}("channel_a", "runtime_1", 1, 1, "interaction_1", "operation_1", "turn_1", "result_1", "OpenTurn")"#
+            ),
+            format!(
+                r#"ResolveLiveDelegationResultDeliveryAmbiguous{phase}("channel_a", "runtime_1", 1, 1, "operation_1", "result_1", "channel_b", 0, "Ambiguous")"#
+            ),
+            format!(
+                r#"EnqueueLiveContextRow{phase}("channel_a", "runtime_1", 1, 1, "append_1", 1, "digest_1", "commit_1", "MirrorParentText", "Materializable", "Conversation", "User", None)"#
+            ),
+            format!(
+                r#"AuthorizeLiveContextAppendDeferredByRecovery{phase}("channel_a", "runtime_1", 1, 1, "append_1", 0, 1)"#
+            ),
+        ];
+        branches.extend(
+            recovery.iter().enumerate().map(|(step, action)| {
+                format!("model_step_count = {} /\\ Checked_{action}", step + 9)
+            }),
+        );
+        // The original readiness observation supplies a continuation for every
+        // finite branch, retaining deadlock checking and the 24-step bound.
         branches.push(format!(
-            r#"model_step_count >= 13 /\ Checked_ObserveLiveContextDeliveryReadiness{phase}("sessionid_1", "channel_a")"#
+            r#"model_step_count >= 9 /\ Checked_ObserveLiveContextDeliveryReadiness{phase}("sessionid_1", "channel_a")"#
         ));
     }
     let mut witness = companion[..start].to_owned();
@@ -172,7 +271,7 @@ pub(super) fn run(source: &Path, schema: &MachineSchema, budget: TlcRunBudget) -
             .context("context-deferral counters missing")?;
         ensure_coverage(schema, &coverage)?;
         output.push_str(
-            "context-deferral witness: all 9 required actions generated checked successors\n",
+            "context-deferral witness: all 18 required actions generated checked successors\n",
         );
         Ok(Some(coverage))
     })();
@@ -251,6 +350,14 @@ mod tests {
         assert!(profile(&model, &companion, &format!("{config}{config}")).is_err());
         assert!(
             profile(
+                &model,
+                &companion,
+                &config.replace(&format!("  {BINDING_INVARIANT}\n"), "")
+            )
+            .is_err()
+        );
+        assert!(
+            profile(
                 &model.replace("DeepStateConstraint ==", "OldConstraint =="),
                 &companion,
                 &config
@@ -272,6 +379,7 @@ mod tests {
             return;
         }
         let positive = run(&source(), &schema(), budget());
+        println!("{}", positive.output);
         assert!(
             positive.result.is_ok(),
             "{}\n{:?}",
@@ -296,6 +404,140 @@ mod tests {
                 .to_string()
                 .contains("AuthorizeLiveContextAppendDeferredByConversationRunning")
         );
+    }
+
+    #[test]
+    fn live_context_deferral_tlc_requires_delivered_replay() {
+        if std::env::var("MEERKAT_EXCLUSIVITY_TLC").as_deref() != Ok("1") {
+            return;
+        }
+        let dir = tempdir().expect("missing replay directory");
+        prepare(&source(), dir.path()).expect("witness");
+        let path = dir.path().join("exclusivity.tla");
+        let original = fs::read_to_string(&path).expect("companion");
+        let action = r#"Checked_AuthorizeLiveContextAppendDeliveredReplayRunning("channel_a", "runtime_1", 1, 1, "append_1", 0, 1)"#;
+        assert_eq!(original.matches(action).count(), 2);
+        fs::write(path, original.replace(action, "FALSE")).expect("remove replay paths");
+        let missing = capture(dir.path(), budget());
+        let coverage = missing
+            .result
+            .expect("remaining actions pass TLC")
+            .expect("counters");
+        let error = ensure_coverage(&schema(), &coverage).expect_err("replay must be covered");
+        assert!(
+            error
+                .to_string()
+                .contains("AuthorizeLiveContextAppendDeliveredReplayRunning")
+        );
+    }
+
+    fn mutate_operator(path: &Path, operator: &str, mutate: impl FnOnce(&str) -> String) {
+        let original = fs::read_to_string(path).expect("generated source");
+        let anchor = format!("\n{operator}(");
+        assert_eq!(original.matches(&anchor).count(), 1);
+        let start = original.find(&anchor).expect("operator") + 1;
+        let end = start + original[start..].find("\n\n").expect("operator boundary");
+        let body = mutate(&original[start..end]);
+        assert_ne!(body, original[start..end]);
+        fs::write(
+            path,
+            format!("{}{body}{}", &original[..start], &original[end..]),
+        )
+        .expect("write mutant");
+    }
+
+    fn assert_invariant_failure(found: TlcCapture, invariant: &str) {
+        let error = found.result.expect_err("reachable mutant must fail TLC");
+        assert!(matches!(
+            error.downcast_ref::<super::super::TlcRunError>(),
+            Some(super::super::TlcRunError::Failed { .. })
+        ));
+        assert!(
+            found
+                .output
+                .contains(&format!("Invariant {invariant} is violated")),
+            "{}",
+            found.output
+        );
+    }
+
+    #[test]
+    fn live_context_deferral_tlc_detects_unscoped_binding() {
+        if std::env::var("MEERKAT_EXCLUSIVITY_TLC").as_deref() != Ok("1") {
+            return;
+        }
+        let dir = tempdir().expect("binding mutant directory");
+        prepare(&source(), dir.path()).expect("witness");
+        mutate_operator(
+            &dir.path().join("model.tla"),
+            "RecordLiveWebrtcAnswerAcceptedAndBindExecutionAttached",
+            |body| {
+                let mut mutated = body.to_owned();
+                // Keep all three binding domains equal while adding a key
+                // without a channel session. This isolates the scope clause
+                // used by the conditional structural proof.
+                for (field, value) in [
+                    ("live_execution_runtime_id_by_channel", "runtime_id"),
+                    ("live_execution_fence_by_channel", "fence_token"),
+                    ("live_execution_generation_by_channel", "generation"),
+                ] {
+                    let rhs = format!("MapSet({field}, channel_id, {value})");
+                    let assignment = format!("    /\\ {field}' = {rhs}");
+                    assert_eq!(mutated.matches(&assignment).count(), 1);
+                    mutated = mutated.replacen(
+                        &assignment,
+                        &format!("    /\\ {field}' = MapSet({rhs}, \"channel_b\", {value})"),
+                        1,
+                    );
+                }
+                mutated
+            },
+        );
+        assert_invariant_failure(capture(dir.path(), budget()), BINDING_INVARIANT);
+    }
+
+    #[test]
+    fn live_context_deferral_tlc_detects_close_replay_overlap() {
+        if std::env::var("MEERKAT_EXCLUSIVITY_TLC").as_deref() != Ok("1") {
+            return;
+        }
+        let dir = tempdir().expect("overlap mutant directory");
+        prepare(&source(), dir.path()).expect("witness");
+        for (file, operator) in [
+            (
+                "model.tla",
+                "AuthorizeLiveContextAppendDeferredByCloseRunning",
+            ),
+            (
+                "exclusivity.tla",
+                "GuardEnabled_AuthorizeLiveContextAppendDeferredByCloseRunning",
+            ),
+        ] {
+            mutate_operator(&dir.path().join(file), operator, |body| {
+                let mut removed = 0;
+                let changed = body
+                    .lines()
+                    .filter(|line| {
+                        if line.starts_with("    /\\ ")
+                            && line.contains("live_context_queued_session_by_append")
+                            && line.contains("previous_cursor")
+                        {
+                            removed += 1;
+                            false
+                        } else {
+                            true
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert_eq!(removed, 1, "remove only the composite exact queued edge");
+                changed
+            });
+        }
+        // The original path delivers a row, closes custody, then replays it.
+        // Without the exact queued edge, close deferral also accepts that
+        // delivered row. The original replay wrapper must catch the overlap.
+        assert_invariant_failure(capture(dir.path(), budget()), "NoAmbiguousTransition");
     }
 
     #[test]

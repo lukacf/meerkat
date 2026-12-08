@@ -22,9 +22,9 @@ g add -A && g commit -qm base
 base="$(g rev-parse HEAD)"
 
 classify() {
-  local head="$1"
+  local head="$1" from="${2:-$base}"
   set +e
-  (cd "$repo" && "$classifier" "$base" "$head" >/dev/null 2>&1)
+  (cd "$repo" && "$classifier" "$from" "$head" >/dev/null 2>&1)
   local status=$?
   set -e
   echo "$status"
@@ -60,6 +60,105 @@ mkdir -p "$repo/crates/xtask/src"
 echo "pub fn live_docs_carry_no_stale_language() -> bool { true }" > "$repo/crates/xtask/src/audit.rs"
 g add -A && g commit -qm xtask
 [[ "$(classify "$(g rev-parse HEAD)")" == 1 ]] || fail "an xtask change classified live"
+
+# One changed line: a branch off the base that appends <line> to <path>; its
+# classification is left in $line_status. With "removed" the classified
+# change is the commit that takes the line out again.
+changed_line() {
+  local name="$1" path="$2" line="$3" mode="${4:-added}" from="$base"
+  g checkout -q "$base"
+  g checkout -qb "$name"
+  mkdir -p "$repo/$(dirname "$path")"
+  printf '%s\n' "$line" >> "$repo/$path"
+  g add -A
+  g commit -qm "$name"
+  if [[ "$mode" == removed ]]; then
+    from="$(g rev-parse HEAD)"
+    g revert --no-edit HEAD >/dev/null
+  fi
+  line_status="$(classify "$(g rev-parse HEAD)" "$from")"
+}
+# expect_line <status> <failure text> <branch> <path> <line> [removed]
+expect_line() {
+  local expected="$1" what="$2"
+  shift 2
+  changed_line "$@" </dev/null
+  [[ "$line_status" == "$expected" ]] || fail "${what}: $3"
+}
+
+# Each name the content rule reads as live state classifies a shared Rust
+# file live on its own, in a line that is added and in one that is removed.
+rows=0
+while IFS= read -r line; do
+  rows=$((rows + 1))
+  expect_line 0 "a Rust change naming live state classified not live" \
+    "names-live-${rows}" crates/meerkat-core/src/lib.rs "$line"
+done <<'LINES'
+pub fn g(channel: LiveChannelId) {}
+pub mod gpt_live;
+pub struct GptLive;
+pub const TRANSPORT: &str = "realtime";
+pub struct RealtimeSession;
+LINES
+expect_line 0 "a Rust change removing a line that names live state classified not live" \
+  names-live-removed crates/meerkat-core/src/lib.rs 'pub fn h(live_channel_id: u32) {}' removed
+
+# The work order store calls the slot an open order holds on its item "live":
+# the column live_slot, the identifiers built on that name and the type
+# WorkOrderLiveSlot. Inside the WorkGraph crate they name no live state, so a
+# change that names nothing else is not live (one changed line of the store's
+# test SQL started the scenarios on every push).
+rows=0
+while IFS= read -r line; do
+  rows=$((rows + 1))
+  expect_line 1 "a WorkGraph change naming only the work order slot classified live" \
+    "order-slot-${rows}" crates/meerkat-workgraph/src/order_store_sqlite.rs "$line"
+done <<'LINES'
+                (realm_id, namespace, order_id, version, state, item_id, live_slot,
+            live_slot TEXT CHECK (live_slot IS NULL OR item_id IS NOT NULL),
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_workgraph_orders_live_slot
+/// is the subject item once there is one; `live_slot` is `offered` or
+        if let Some(holder) = live_slot_holder(&tx, &realm_id, &namespace, item_id, slot, &written)?
+        release_live_slots(&tx, &realm_id, &namespace, &[&second.order.id, &order.id])?;
+    let slot = WorkOrderLiveSlot::of(order).map(|(_, slot)| slot.as_str());
+LINES
+expect_line 1 "a change to the work order store's test SQL naming only the slot classified live" \
+  order-slot-test-sql crates/meerkat-workgraph/src/order_store_tests/sqlite_rows.rs \
+  "        \"UPDATE workgraph_orders SET live_slot = NULL WHERE order_id = 'order-2'\","
+expect_line 1 "a WorkGraph change removing a line that names only the work order slot classified live" \
+  order-slot-removed crates/meerkat-workgraph/src/order_store_sqlite.rs \
+  '            WHERE live_slot IS NOT NULL;' removed
+
+# Whatever else the crate names still counts: a line that names live state
+# beside the slot, and every other line of the crate (its dispatcher forwards
+# the live bridge's effect kind).
+rows=0
+while IFS= read -r line; do
+  rows=$((rows + 1))
+  expect_line 0 "a WorkGraph change naming live state classified not live" \
+    "workgraph-live-${rows}" crates/meerkat-workgraph/src/current_session.rs "$line"
+done <<'LINES'
+    fn live_bridge_effect_kind(&self, tool_name: &str) -> meerkat_core::LiveBridgeEffectKind {
+        self.inner.live_bridge_effect_kind(tool_name)
+                .with_live_authority(0, 0)
+        let live_slot = live_channel.slot();
+    fn held(slot: WorkOrderLiveSlot, channel: LiveChannelId) {}
+LINES
+expect_line 0 "a WorkGraph change removing a line that names live state classified not live" \
+  workgraph-live-removed crates/meerkat-workgraph/src/current_session.rs \
+  '                .with_live_authority(0, 0)' removed
+
+# Outside the WorkGraph crate the same letters are read as before: the
+# runtime calls a member's live host its live slot.
+rows=0
+while IFS= read -r line; do
+  rows=$((rows + 1))
+  expect_line 0 "a change outside the WorkGraph crate naming a live slot classified not live" \
+    "member-slot-${rows}" crates/meerkat-runtime/src/comms_drain.rs "$line"
+done <<'LINES'
+    async fn absent_member_live_slot_rejects_an_absent_host() {
+        let live_slot = host.slot();
+LINES
 
 # An unknown revision is an error, never "not live".
 [[ "$(classify deadbeefdeadbeef)" == 2 ]] || fail "an unknown revision did not fail closed"

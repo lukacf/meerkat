@@ -4,6 +4,24 @@
 
 ### Added
 
+- `RunCompletedEvent` and `TurnCompletedEvent` gain an optional `usage`
+  member. On `run_completed` it is the session's total to date, not this
+  run's share: a `CumulativeUsage` (`inputTokens`, `outputTokens` and the
+  optional `cacheCreationTokens`, `cacheReadTokens` and `reasoningTokens`).
+  On `turn_completed` it is that model call's counters: a `TurnUsage`,
+  which has the same counters and `accounting`, a `ProviderTokenAccounting`
+  (`provider`, `model`, `presentedTokens`, `convention`, `aggregation`).
+  The three types are exported.
+  - The two usage types are named as on the wire. A `CumulativeUsage` has
+    no `accounting`.
+  - `usage` is absent when the event carried none, and an optional counter
+    is absent when it was not reported: neither is a zero.
+  - A supplied usage that does not fit is left out, with one
+    `console.warn` for that event; the event keeps its other members. A
+    counter above `Number.MAX_SAFE_INTEGER` does not fit: `JSON.parse` has
+    already rounded it. The SDK computes nothing.
+  - See the Meta changelog for what to add up and what not to.
+
 - `identities.launchPreview()` reads what the next start of the mob would
   do with each agent of the launch's roster, without starting anything
   (`meta/identity/launch_preview`). It resolves a `LaunchPreview`:

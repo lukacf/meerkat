@@ -522,7 +522,7 @@ pub(crate) use builder::recovered_lifecycle_quiesce_intent;
 pub use builder::{
     ControllingAcceptorConfig, LocalMemberAcceptorMaterialSource, MemberAcceptorRegistration,
 };
-pub use builder::{MobBeforeActivation, MobBuilder};
+pub use builder::{MobBeforeActivation, MobBuilder, MobCreateFailure};
 pub use builder::{
     StartAdmittedDestroyCustody, StartAdmittedDestroyCustodyWatch, start_admitted_destroy_custody,
 };

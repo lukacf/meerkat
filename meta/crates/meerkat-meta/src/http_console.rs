@@ -10940,20 +10940,14 @@ fn console_rpc_access_requirements(
         // The read of an agent's tools is judged on the agent it names; a
         // read of a profile alone names none.
         crate::rpc::identity_methods::IDENTITY_TOOLS_READ => one(ACTION_AGENT_VIEW, target),
+        // A plan is judged as the method that makes the change it names,
+        // which the family's own table of a plan's changes tells
+        // ([`crate::rpc::identity_methods::PlannedChange`]).
         crate::rpc::identity_methods::IDENTITY_PLAN => {
-            match params.get("change").and_then(Value::as_str) {
-                Some("create") => one(crate::access::ACTION_AGENT_IDENTITY_CREATE, None),
-                Some("remove") => one(crate::access::ACTION_AGENT_IDENTITY_REMOVE, target),
-                Some("update") => identity_change_requirements(
-                    crate::access::ACTION_AGENT_IDENTITY_MANAGE,
-                    target,
-                    params,
-                ),
-                Some("archive" | "unarchive" | "adopt") => {
-                    one(crate::access::ACTION_AGENT_IDENTITY_MANAGE, target)
-                }
+            match crate::rpc::identity_methods::PlannedChange::of_params(params) {
+                Some(change) => console_rpc_access_requirements(change.method(), params),
                 // A plan that names no change is refused by its handler.
-                _ => one(ACTION_AGENT_VIEW, None),
+                None => one(ACTION_AGENT_VIEW, None),
             }
         }
         crate::rpc::identity_methods::IDENTITY_LIST
@@ -11657,6 +11651,93 @@ pub(crate) fn console_method_members(method: &str, params: &Value) -> Vec<String
         member_field_values(params, field.path, &mut members);
     }
     members.into_iter().map(str::to_string).collect()
+}
+
+/// The name a probe of the method list writes where a request names an
+/// agent. No rule is asked about it: a probe only tells which of a method's
+/// access requirements are judged on an agent the request names.
+const CAPABILITY_PROBE_NAME: &str = "\u{0}cap-probe";
+
+/// `request` with `name` written where a member field at `path` names a
+/// member, the objects on the way made as needed; `*` is one entry of a
+/// list.
+fn write_member_field(request: &mut Value, path: &[&str], name: &str) {
+    let Some((head, rest)) = path.split_first() else {
+        *request = Value::String(name.to_string());
+        return;
+    };
+    if *head == "*" {
+        if !request.is_array() {
+            *request = Value::Array(vec![Value::Null]);
+        }
+        if let Some(entry) = request.get_mut(0) {
+            write_member_field(entry, rest, name);
+        }
+    } else {
+        if !request.is_object() {
+            *request = Value::Object(serde_json::Map::new());
+        }
+        if let Some(members) = request.as_object_mut() {
+            write_member_field(members.entry(*head).or_insert(Value::Null), rest, name);
+        }
+    }
+}
+
+/// The requests of `method` that name an agent: the probe name in every
+/// field of the method's entry in the member field table
+/// ([`console_method_member_fields`]), so the agent is named wherever the
+/// method reads one. A plan is judged as the change it plans, so it is one
+/// request for each change the family's table holds
+/// ([`crate::rpc::identity_methods::PlannedChange`]).
+fn console_requests_naming_an_agent(method: &str) -> Vec<Value> {
+    use crate::rpc::identity_methods::{IDENTITY_PLAN, PLAN_CHANGE_MEMBER, PlannedChange};
+    let naming_an_agent = |mut request: Value| {
+        for field in console_method_member_fields_or_subject(method) {
+            write_member_field(&mut request, field.path, CAPABILITY_PROBE_NAME);
+        }
+        request
+    };
+    if method == IDENTITY_PLAN {
+        PlannedChange::ALL
+            .into_iter()
+            .map(|change| naming_an_agent(json!({ PLAN_CHANGE_MEMBER: change.token() })))
+            .collect()
+    } else {
+        vec![naming_an_agent(json!({}))]
+    }
+}
+
+/// Whether `meta/capabilities` lists `method` to the caller of `view`, whose
+/// rules are enforced. Two questions, and the method is listed when either
+/// passes; a method with no access requirements is always listed.
+///
+/// The first is the one the list has always asked, with a request that
+/// names an agent under `identity`: a requirement judged on that agent
+/// keeps the method, whoever the caller is (its calls are judged per agent),
+/// and a requirement judged on no agent needs the action by a rule with no
+/// selector ([`AccessView::allows`]).
+///
+/// A method that reads its agent from another field has no requirement on
+/// an agent under that request, so the first question alone asked a rule
+/// with no selector of a caller whose rule names agents, roles, labels or
+/// mobs, and dropped a method the door serves that caller. The second
+/// question names the agent wherever the method reads one
+/// ([`console_requests_naming_an_agent`]): a requirement judged on no agent
+/// still needs [`AccessView::allows`], and one judged on the agent needs the
+/// action on some agent ([`AccessView::may_perform_on_some_agent`]).
+fn console_method_listed_to(view: &AccessView, method: &str) -> bool {
+    let met = |request: &Value, on_an_agent: &dyn Fn(&str) -> bool| {
+        console_rpc_access_requirements(method, request).is_none_or(|requirements| {
+            requirements.iter().all(|(action, target)| match target {
+                Some(_) => on_an_agent(action),
+                None => view.allows(action),
+            })
+        })
+    };
+    met(&json!({ "identity": CAPABILITY_PROBE_NAME }), &|_| true)
+        || console_requests_naming_an_agent(method)
+            .iter()
+            .any(|request| met(request, &|action| view.may_perform_on_some_agent(action)))
 }
 
 /// A name no member holds, spelled as `spelling` is: the identity part
@@ -19049,14 +19130,7 @@ async fn handle_console_aggregator_rpc(
                 }
             }
             if let Some(view) = access_view.filter(|view| view.enforced()) {
-                let probe = json!({"identity": "\u{0}cap-probe"});
-                methods.retain(|method| {
-                    console_rpc_access_requirements(method, &probe).is_none_or(|requirements| {
-                        requirements
-                            .iter()
-                            .all(|(action, target)| target.is_some() || view.allows(action))
-                    })
-                });
+                methods.retain(|method| console_method_listed_to(view, method));
             }
             response_value(
                 response_id,
@@ -20205,21 +20279,16 @@ async fn handle_console_runtime_rpc_with_visibility(
             }
             // Intersect the advertised methods with the caller's grants, the
             // same way `/console/experience` does, so a non-admin doesn't get
-            // a method list its panels act on only to hit `-32030`. A probe
-            // identity reveals which mapped requirements are resource-less
-            // (target `None` regardless of params): those are filtered by the
-            // action grant; agent-scoped methods stay advertised and are
-            // enforced per call.
+            // a method list its panels act on only to hit `-32030`. A method
+            // whose requirement is judged on no agent is listed to a caller
+            // who holds the action by a rule with no selector. A method
+            // judged on the agent its request names under `identity` stays
+            // listed to every caller, and one that reads its agent from
+            // another field (a change of one agent, a spawn) is listed to a
+            // caller who holds its action on some agent; both are enforced
+            // per call ([`console_method_listed_to`]).
             if let Some(view) = access_view.filter(|view| view.enforced()) {
-                let probe = serde_json::json!({ "identity": "\u{0}cap-probe" });
-                methods.retain(
-                    |method| match console_rpc_access_requirements(method, &probe) {
-                        Some(requirements) => requirements
-                            .iter()
-                            .all(|(action, target)| target.is_some() || view.allows(action)),
-                        None => true,
-                    },
-                );
+                methods.retain(|method| console_method_listed_to(view, method));
                 // The purge is irreversible: it is offered only to a caller
                 // who holds its grant somewhere.
                 methods.retain(|method| {
@@ -47620,6 +47689,405 @@ mod identity_family_console_access_tests {
             None
         );
         Ok(())
+    }
+
+    /// The Console of a host with no runtime of its own lists its methods
+    /// that act on one agent to every caller, whatever the caller's rules
+    /// give: a caller whose rule names an agent and a caller no rule names
+    /// are listed the same methods, and an administrator those and the
+    /// administration of the access rules. Each of its methods names its
+    /// agent under `identity` or names none, so a rule that gives an action
+    /// on some agents adds no method to its list.
+    #[tokio::test]
+    async fn the_console_with_no_runtime_lists_its_methods_of_one_agent_to_every_caller()
+    -> Result<(), crate::access::AccessConfigError> {
+        const ADMIN: &str = "root@example.test";
+        const READER: &str = "reader@example.test";
+        const STRANGER: &str = "stranger@example.test";
+        let controller = AccessController::new(crate::access::AccessControlConfig {
+            enabled: true,
+            admins: vec![ADMIN.to_string()],
+            rules: vec![AccessRule {
+                id: "reader-of-the-scout".to_string(),
+                subjects: vec![READER.to_string()],
+                actions: vec![ACTION_AGENT_VIEW.to_string()],
+                agents: vec!["scout".to_string()],
+                ..AccessRule::default()
+            }],
+            ..crate::access::AccessControlConfig::default()
+        })?;
+        let mut listed = BTreeMap::new();
+        for subject in [ADMIN, READER, STRANGER] {
+            let view = controller.view_for_subject(Some(subject));
+            let answer = handle_console_aggregator_rpc(
+                None,
+                JsonRpcRequest {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: Some(json!(1)),
+                    method: "meta/capabilities".to_string(),
+                    params: json!({}),
+                },
+                true,
+                false,
+                Some(&controller),
+                Some(&view),
+                &ConsoleSendScope::Anonymous,
+                None,
+            )
+            .await;
+            let methods: Vec<String> = answer["result"]["methods"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect();
+            listed.insert(subject, methods);
+        }
+        let of_every_caller = [
+            "meta/capabilities",
+            crate::rpc::CONSOLE_WHOAMI_METHOD,
+            crate::rpc::CONSOLE_SIGN_OUT_METHOD,
+            "meta/console/list_identities",
+            "meta/console/inspect_identity",
+            "meta/console/query_timeline",
+            "meta/retire",
+            "meta/console/send",
+            "meta/console/recover_send",
+            "meta/access/status",
+        ];
+        assert_eq!(
+            listed.get(STRANGER),
+            Some(&of_every_caller.map(String::from).to_vec())
+        );
+        assert_eq!(listed.get(READER), listed.get(STRANGER));
+        let to_the_administrator = listed.get(ADMIN).cloned().unwrap_or_default();
+        assert_eq!(
+            to_the_administrator
+                .iter()
+                .filter(
+                    |method| !method.starts_with("meta/access/") || *method == "meta/access/status"
+                )
+                .cloned()
+                .collect::<Vec<_>>(),
+            of_every_caller.map(String::from).to_vec(),
+            "an administrator is listed the same methods beside the access administration"
+        );
+        assert!(
+            to_the_administrator.contains(&"meta/access/rules/upsert".to_string()),
+            "{to_the_administrator:?}"
+        );
+        Ok(())
+    }
+
+    /// The methods that read their agent from a field of their own: the
+    /// family's changes and reads of one agent under `name`, and the
+    /// methods that make a member under `agent_identity`.
+    const READ_THEIR_AGENT_FROM_THEIR_OWN_FIELD: [&str; 13] = [
+        "meta/identity/update",
+        "meta/identity/archive",
+        "meta/identity/unarchive",
+        "meta/identity/adopt",
+        "meta/identity/remove",
+        "meta/identity/get",
+        "meta/identity/tools",
+        "meta/identity/plan",
+        "meta/ensure_member",
+        "meta/spawn_helper",
+        "meta/attach_existing_session",
+        "meta/fork_member",
+        "meta/fork_helper",
+    ];
+
+    /// A request that names an agent names it in every field the member
+    /// field table reads for its method, nested fields and lists included,
+    /// and the table reads the name back from each. A plan is one such
+    /// request for each change the family's table of a plan's changes holds.
+    #[test]
+    fn a_request_that_names_an_agent_names_it_in_every_field_its_method_reads() {
+        use crate::rpc::identity_methods::PlannedChange;
+        use crate::rpc::topology_methods::TOPOLOGY_PLAN_METHOD;
+        let probe = CAPABILITY_PROBE_NAME;
+        let one = |method: &str| -> Value {
+            let requests = console_requests_naming_an_agent(method);
+            assert_eq!(requests.len(), 1, "{method} is asked with one request");
+            requests.into_iter().next().unwrap_or_default()
+        };
+        assert_eq!(one("meta/identity/get"), json!({ "name": probe }));
+        assert_eq!(
+            one("meta/ensure_member"),
+            json!({ "agent_identity": probe })
+        );
+        assert_eq!(
+            one("meta/fork_member"),
+            json!({ "agent_identity": probe, "source_member_id": probe })
+        );
+        assert_eq!(
+            one("meta/identity/create"),
+            json!({ "agents": [{ "name": probe }] })
+        );
+        assert_eq!(one("meta/run_flow"), json!({ "role_targets": [[probe]] }));
+        assert_eq!(
+            one(TOPOLOGY_PLAN_METHOD),
+            json!({ "operations": [{ "edge": {
+                "a": { "identity": probe },
+                "b": { "identity": probe },
+            } }] })
+        );
+        assert_eq!(
+            one("meta/access/status"),
+            json!({}),
+            "a method that names no member"
+        );
+        assert_eq!(
+            one("a/method_the_table_does_not_list"),
+            json!({
+                "identity": probe,
+                "member_id": probe,
+                "agent_id": probe,
+                "agent_identity": probe,
+            }),
+            "the four spellings of one subject member"
+        );
+        assert_eq!(
+            console_requests_naming_an_agent("meta/identity/plan"),
+            PlannedChange::ALL
+                .map(|change| json!({ "change": change.token(), "name": probe }))
+                .to_vec()
+        );
+
+        for method in READ_THEIR_AGENT_FROM_THEIR_OWN_FIELD.into_iter().chain([
+            "meta/identity/create",
+            "meta/run_flow",
+            TOPOLOGY_PLAN_METHOD,
+            "meta/console/send",
+            "meta/retire",
+        ]) {
+            let fields = console_method_member_fields_or_subject(method);
+            for request in console_requests_naming_an_agent(method) {
+                assert_eq!(
+                    console_method_members(method, &request),
+                    vec![probe.to_string(); fields.len()],
+                    "{method} reads the name from each of its fields: {request}"
+                );
+            }
+        }
+    }
+
+    /// The two questions `meta/capabilities` asks of a method for a caller
+    /// whose rules are enforced. A method that reads its agent from a field
+    /// of its own is listed to a caller who holds its action on some agent:
+    /// by a rule with a selector, by one with none, or as an administrator;
+    /// not to a caller no rule gives the action, and not to one a deny with
+    /// no selector takes it from, while a deny with a selector is not read.
+    /// A plan is listed where one of the changes it can plan would be. A
+    /// method judged on no agent still needs its action by a rule with no
+    /// selector, and a method judged on the agent a request names under
+    /// `identity`, or on nothing, is listed to every caller as before, a
+    /// caller denied its action included.
+    #[test]
+    fn a_method_that_reads_its_agent_from_its_own_field_is_listed_by_the_action_on_some_agent()
+    -> Result<(), crate::access::AccessConfigError> {
+        use crate::access::AccessEffect::{self, Allow, Deny};
+        use crate::rpc::identity_methods::PlannedChange;
+        const ADMIN: &str = "root@example.test";
+        const BY_SELECTOR: &str = "by-selector@example.test";
+        const BY_NO_SELECTOR: &str = "by-no-selector@example.test";
+        const VIEWS_ONE: &str = "views-one@example.test";
+        const MAKER: &str = "maker@example.test";
+        const DENIED: &str = "denied@example.test";
+        const DENIED_FOR_A_ROLE: &str = "denied-for-a-role@example.test";
+        const STRANGER: &str = "stranger@example.test";
+        let rule =
+            |id: &str, effect: AccessEffect, subjects: &[&str], actions: &[&str]| AccessRule {
+                id: id.to_string(),
+                effect,
+                subjects: subjects.iter().map(ToString::to_string).collect(),
+                actions: actions.iter().map(ToString::to_string).collect(),
+                ..AccessRule::default()
+            };
+        let of_the_scout = |rule: AccessRule| AccessRule {
+            agents: vec!["scout".to_string()],
+            ..rule
+        };
+        let taken = [
+            crate::access::ACTION_AGENT_IDENTITY_MANAGE,
+            ACTION_AGENT_SPAWN,
+            ACTION_AGENT_RETIRE,
+        ];
+        let controller = AccessController::new(crate::access::AccessControlConfig {
+            enabled: true,
+            admins: vec![ADMIN.to_string()],
+            rules: vec![
+                of_the_scout(rule(
+                    "every-action-on-the-scout",
+                    Allow,
+                    &[BY_SELECTOR, DENIED, DENIED_FOR_A_ROLE],
+                    &["*"],
+                )),
+                rule("every-action", Allow, &[BY_NO_SELECTOR], &["*"]),
+                of_the_scout(rule(
+                    "views-the-scout",
+                    Allow,
+                    &[VIEWS_ONE],
+                    &[ACTION_AGENT_VIEW],
+                )),
+                rule(
+                    "creates",
+                    Allow,
+                    &[MAKER],
+                    &[crate::access::ACTION_AGENT_IDENTITY_CREATE],
+                ),
+                rule("taken-on-every-agent", Deny, &[DENIED], &taken),
+                AccessRule {
+                    roles: vec!["worker".to_string()],
+                    ..rule("taken-on-workers", Deny, &[DENIED_FOR_A_ROLE], &taken)
+                },
+            ],
+            ..crate::access::AccessControlConfig::default()
+        })?;
+        let listed = |subject: &str, methods: &[&'static str]| -> Vec<&'static str> {
+            let view = controller.view_for_subject(Some(subject));
+            methods
+                .iter()
+                .copied()
+                .filter(|method| console_method_listed_to(&view, method))
+                .collect()
+        };
+
+        let of_their_own_field = READ_THEIR_AGENT_FROM_THEIR_OWN_FIELD;
+        // The question the list has always asked finds each judged on no
+        // agent: a request that names its agent under `identity` names none
+        // to these methods.
+        for method in of_their_own_field {
+            assert!(
+                console_rpc_access_requirements(method, &json!({ "identity": "scout" }))
+                    .is_some_and(|requirements| requirements
+                        .iter()
+                        .all(|(_, target)| target.is_none())),
+                "{method}"
+            );
+        }
+        for subject in [BY_SELECTOR, BY_NO_SELECTOR, ADMIN] {
+            assert_eq!(
+                listed(subject, &of_their_own_field),
+                of_their_own_field,
+                "{subject}"
+            );
+        }
+        assert_eq!(
+            listed(DENIED_FOR_A_ROLE, &of_their_own_field),
+            of_their_own_field,
+            "a deny with a selector is not read"
+        );
+        assert_eq!(
+            listed(DENIED, &of_their_own_field),
+            [
+                "meta/identity/remove",
+                "meta/identity/get",
+                "meta/identity/tools",
+                "meta/identity/plan",
+            ],
+            "a deny with no selector takes the methods of its actions, and the plan stays for \
+             the removal it can plan"
+        );
+        assert_eq!(
+            listed(VIEWS_ONE, &of_their_own_field),
+            ["meta/identity/get", "meta/identity/tools"],
+            "a caller who views an agent is listed the reads, and no plan: it holds no change"
+        );
+        assert_eq!(
+            listed(MAKER, &of_their_own_field),
+            ["meta/identity/plan"],
+            "a caller who creates is listed the plan, for the create it can plan"
+        );
+        assert!(listed(STRANGER, &of_their_own_field).is_empty());
+
+        // Judged on no agent, whatever the request names: the action by a
+        // rule with no selector, as before.
+        let judged_on_no_agent = [
+            "meta/identity/create",
+            "meta/identity/list",
+            "meta/identity/directory",
+            "meta/identity/changes_hold",
+            "meta/run_flow",
+            "meta/flow_status",
+        ];
+        assert_eq!(
+            listed(BY_NO_SELECTOR, &judged_on_no_agent),
+            judged_on_no_agent
+        );
+        assert!(listed(BY_SELECTOR, &judged_on_no_agent).is_empty());
+        assert_eq!(listed(MAKER, &judged_on_no_agent), ["meta/identity/create"]);
+        // Judged on the agent a request names under `identity`, or on
+        // nothing: listed to every caller, as before.
+        let of_every_caller = [
+            "meta/capabilities",
+            "meta/console/send",
+            "meta/retire",
+            "meta/schedule/list",
+            "meta/member_status",
+        ];
+        for subject in [STRANGER, VIEWS_ONE, BY_SELECTOR, DENIED] {
+            assert_eq!(
+                listed(subject, &of_every_caller),
+                of_every_caller,
+                "{subject}"
+            );
+        }
+
+        // A plan is judged as the method that makes the change it names,
+        // and a plan that names no change of the family's table as a read
+        // of no agent.
+        for change in PlannedChange::ALL {
+            let params = json!({
+                "change": change.token(),
+                "name": "scout",
+                "set": { "tool_overrides": {} },
+            });
+            assert_eq!(
+                console_rpc_access_requirements("meta/identity/plan", &params),
+                console_rpc_access_requirements(change.method(), &params),
+                "{change:?}"
+            );
+        }
+        for params in [
+            json!({ "name": "scout" }),
+            json!({ "change": "reset", "name": "scout" }),
+            json!({ "change": 7, "name": "scout" }),
+        ] {
+            assert_eq!(
+                console_rpc_access_requirements("meta/identity/plan", &params),
+                Some(vec![(ACTION_AGENT_VIEW, None)]),
+                "{params}"
+            );
+        }
+        Ok(())
+    }
+
+    /// The Console judges a plan as the method that makes the change it
+    /// names, and a method the access requirements do not map is asked
+    /// nothing. So the method of every change a plan can plan is asked an
+    /// action, and so is the plan of it, whether the request names an agent
+    /// or none: a change added to the family's table cannot be planned, or
+    /// made, unjudged.
+    #[test]
+    fn the_method_of_every_change_a_plan_can_plan_is_asked_an_action() {
+        use crate::rpc::identity_methods::PlannedChange;
+        for change in PlannedChange::ALL {
+            for params in [
+                json!({ "change": change.token(), "name": "scout" }),
+                json!({ "change": change.token() }),
+            ] {
+                for method in [change.method(), "meta/identity/plan"] {
+                    assert!(
+                        console_rpc_access_requirements(method, &params)
+                            .is_some_and(|requirements| !requirements.is_empty()),
+                        "{method} of {change:?} is asked no action: {params}"
+                    );
+                }
+            }
+        }
     }
 }
 

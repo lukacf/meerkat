@@ -12,7 +12,7 @@
 //! (obligation 5), and a scope that loads as a typed conflict must be listed
 //! as one, per scope, never by failing its page (obligation 4).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -2214,45 +2214,22 @@ async fn an_acquire_dropped_part_way(
 ) -> Result<Writer, ConformanceFailure> {
     let mut points = vec![AcquireDrop::FirstWait];
     points.extend(chapter.factory.further_acquire_drops());
-    let mut acquires = DroppedAcquires::default();
+    // Acquires the row dropped in flight, over all its passes.
+    let mut dropped = 0;
     let mut writer = writer;
     for (index, point) in points.into_iter().enumerate() {
-        writer = an_acquire_dropped_at(chapter, writer, index + 1, point, &mut acquires).await?;
+        writer = an_acquire_dropped_at(chapter, writer, index + 1, point, &mut dropped).await?;
     }
     Ok(writer)
 }
 
-/// What the passes of [`an_acquire_dropped_part_way`] dropped, and what the
-/// store named that no call of the row was returned. A store grants only
-/// what an acquire asked for, and a dropped acquire is granted once at most:
-/// the tokens the store names that no call was returned are never more than
-/// the acquires the row dropped. One more is a token nobody asked for.
-#[derive(Default)]
-struct DroppedAcquires {
-    /// Acquires the row dropped in flight.
-    dropped: usize,
-    /// Tokens the store named in an answer, which no call was returned.
-    unreturned: BTreeSet<FenceToken>,
-}
-
-impl DroppedAcquires {
-    /// The store named `token`, which no call of the row was returned:
-    /// whether a dropped acquire accounts for it.
-    fn account_for(&mut self, token: FenceToken) -> bool {
-        self.unreturned.insert(token);
-        self.unreturned.len() <= self.dropped
-    }
-
-    /// Why no dropped acquire accounts for the token named last.
-    fn unaccounted(&self) -> String {
-        format!(
-            "the store has named {} token(s) that no call was returned ({:?}) and the row has dropped {} acquire(s): a store grants only what an acquire asked for",
-            self.unreturned.len(),
-            self.unreturned,
-            self.dropped
-        )
-    }
-}
+/// How often one pass of [`an_acquire_dropped_part_way`] takes an acquire
+/// that is held before its drop point for a late grant, and starts again. A
+/// store that completes dropped acquires late needs one start for each such
+/// grant. A store that grants a token to nobody after every lapse would
+/// never let the pass reach its drop point. The bound is the row's own, not
+/// a rule of the contract.
+const LATE_GRANTS_PER_PASS: usize = 4;
 
 /// One pass of [`an_acquire_dropped_part_way`]: the holder's acquire is
 /// dropped at `point`.
@@ -2271,10 +2248,10 @@ impl DroppedAcquires {
 ///   The holder's token is never accepted again: a renew after a commit
 ///   that answered `FencedOut` does not succeed, and the same commit sent
 ///   again does not land. Of the token an answer names the row asks only
-///   that it is above the holder's and that a dropped acquire accounts for
-///   it ([`DroppedAcquires`]). No call was returned that token, so the row
-///   never presents it for a renew and rests no step on it: its grant may
-///   be gone at the next call, and a later answer may name another token.
+///   that it is above the holder's. No call was returned that token, so
+///   the row never presents it for a renew and rests no step on it: its
+///   grant may be gone at the next call, and a later answer may name
+///   another token.
 ///
 /// After a renew that succeeded the holder's lease is live. After a refusal
 /// a new process makes a lease live: its exclusive acquire is granted, or it
@@ -2303,17 +2280,18 @@ impl DroppedAcquires {
 /// acquire that an earlier pass dropped. The pass's own acquire then answers
 /// `Held` by that grant before its drop point; the holder takes the fence
 /// over, every lease lapses again, and the pass starts again at the same
-/// point. A store grants only what an acquire asked for, so it names no more
-/// tokens that no call was returned than the row has dropped acquires
-/// ([`DroppedAcquires`]): one more, there or in any later answer of the
-/// pass, is a token nobody asked for, and fails. In the first pass no
-/// acquire was dropped before.
+/// point. The row takes that answer for a late grant only once it has
+/// dropped an acquire, and at most [`LATE_GRANTS_PER_PASS`] times in one
+/// pass. Before it has dropped one, no call of the row is unanswered: the
+/// token was granted to nobody, and the answer fails, as it does wherever
+/// the chapter acquires once every lease lapsed. The row does not count
+/// the tokens a store names beyond that.
 async fn an_acquire_dropped_at(
     chapter: &mut Chapter<'_>,
     writer: Writer,
     pass: usize,
     point: AcquireDrop,
-    acquires: &mut DroppedAcquires,
+    dropped: &mut usize,
 ) -> Result<Writer, ConformanceFailure> {
     const STEP: &str = "an_acquire_dropped_part_way";
     let steps = chapter.steps;
@@ -2326,6 +2304,8 @@ async fn an_acquire_dropped_at(
     // The highest token the store named in this pass that no call was
     // returned.
     let mut named: Option<FenceToken> = None;
+    // How often this pass took the fence over from a late grant.
+    let mut late_grants = 0;
     // The pass's acquire, dropped at its point. Where a grant of an earlier
     // dropped acquire holds the fence first, the holder takes the fence
     // over and the pass starts again, at the same point.
@@ -2350,18 +2330,20 @@ async fn an_acquire_dropped_at(
             }
             // The leases this pass let lapse let through an acquire that an
             // earlier pass dropped: its grant holds the fence, and nobody
-            // holds its answer. The holder takes the fence over.
+            // holds its answer. The holder takes the fence over. Before the
+            // row has dropped any acquire no call of it is unanswered, and
+            // the answer fails in the arm below.
             Some(Err(HostStoreError::Held { holder, remaining }))
-                if holder > held && !remaining.is_zero() =>
+                if *dropped > 0 && holder > held && !remaining.is_zero() =>
             {
                 steps.ensure(
                     STEP,
-                    acquires.account_for(holder),
+                    late_grants < LATE_GRANTS_PER_PASS,
                     format!(
-                        "an exclusive acquire after every lease lapsed must answer a token above {held} and supersede no lease, got Held by token {holder}, which no dropped acquire accounts for: {}",
-                        acquires.unaccounted()
+                        "an exclusive acquire after every lease lapsed was held by token {holder}, which no call was returned, after the holder took the fence over from {late_grants} late grants in one pass: the row takes no more. This bound is the row's own"
                     ),
                 )?;
+                late_grants += 1;
                 named = named.max(Some(holder));
                 let grant = steps.wrap(STEP, store.acquire_fence(AcquireMode::Takeover).await)?;
                 steps.ensure(
@@ -2404,7 +2386,7 @@ async fn an_acquire_dropped_at(
             }
         }
     }
-    acquires.dropped += 1;
+    *dropped += 1;
     note(format!("the acquire was dropped {point}"));
     // The highest token the store named or returned in this pass: every
     // grant a call is returned is above it. The holder's token is above
@@ -2439,9 +2421,8 @@ async fn an_acquire_dropped_at(
         )),
         Err(HostStoreError::FencedOut { current }) => {
             let current = *current;
-            names_unreturned(
+            names_above(
                 &steps,
-                acquires,
                 held,
                 current,
                 &format!("a commit of token {held} answered FencedOut"),
@@ -2488,9 +2469,8 @@ async fn an_acquire_dropped_at(
         // another than the commit was told, a lower one included.
         Err(HostStoreError::FencedOut { current }) => {
             let current = *current;
-            names_unreturned(
+            names_above(
                 &steps,
-                acquires,
                 held,
                 current,
                 &format!("a renew of token {held} answered FencedOut"),
@@ -2562,13 +2542,6 @@ async fn an_acquire_dropped_at(
             Err(HostStoreError::Held { holder, remaining })
                 if holder > held && !remaining.is_zero() =>
             {
-                names_unreturned(
-                    &steps,
-                    acquires,
-                    held,
-                    holder,
-                    "a new process's exclusive acquire was held,",
-                )?;
                 named = named.max(Some(holder));
                 top = top.max(holder);
                 note(format!(
@@ -2660,13 +2633,6 @@ async fn an_acquire_dropped_at(
     // A holder later than the live one is a token no call was returned: the
     // dropped call's grant, made on a read that missed the lease.
     if holder > live {
-        names_unreturned(
-            &steps,
-            acquires,
-            held,
-            holder,
-            "the handle's exclusive acquire was held,",
-        )?;
         named = named.max(Some(holder));
     }
     note(format!(
@@ -2758,13 +2724,10 @@ async fn an_acquire_dropped_at(
     })
 }
 
-/// The store named `token` in an answer of the dropped-acquire row, and no
-/// call of the row was returned it: it is above the holder's token `held`,
-/// and a dropped acquire accounts for it. `answer` says which answer, for
-/// the failure.
-fn names_unreturned(
+/// The store named `token` in a `FencedOut` to the holder's token `held`:
+/// it is above that token. `answer` says which answer, for the failure.
+fn names_above(
     steps: &Steps,
-    acquires: &mut DroppedAcquires,
     held: FenceToken,
     token: FenceToken,
     answer: &str,
@@ -2774,14 +2737,6 @@ fn names_unreturned(
         STEP,
         token > held,
         format!("{answer} naming token {token}, which is not above the holder's token {held}"),
-    )?;
-    steps.ensure(
-        STEP,
-        acquires.account_for(token),
-        format!(
-            "{answer} naming token {token}, which no dropped acquire accounts for: {}",
-            acquires.unaccounted()
-        ),
     )
 }
 

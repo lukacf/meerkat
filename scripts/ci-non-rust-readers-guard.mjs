@@ -178,14 +178,51 @@ function git(args) {
 
 // ---------------------------------------------------------------------------
 // Rust lexer: enough to separate code from comments and string literals.
+//
+// A token is { t, v }: its kind ("id", "num", "str" or "p", punctuation) and
+// its text. The line of tokens[k] is tokens.lines[k], kept beside the list.
+// The workspace's sources are tens of millions of tokens, nearly all of them
+// one of a few thousand punctuation marks and identifiers, so each of those
+// is one shared, frozen object. With an object and a line of its own for
+// every token a scan held more than three gigabytes and spent half its time
+// collecting garbage.
+const PUNCTUATION_TOKENS = new Map();
+const IDENTIFIER_TOKENS = new Map();
+function sharedToken(table, t, v) {
+  let token = table.get(v);
+  if (token === undefined) {
+    token = Object.freeze({ t, v });
+    table.set(v, token);
+  }
+  return token;
+}
+// The punctuation marks below U+0080, which is every one the lexer makes (a
+// unit above it starts an identifier), by their unit.
+const ASCII_PUNCTUATION_TOKENS = Array.from({ length: 128 }, () => null);
+function punctuationToken(c) {
+  const unit = c.charCodeAt(0);
+  if (!(unit < 128)) return sharedToken(PUNCTUATION_TOKENS, "p", c);
+  ASCII_PUNCTUATION_TOKENS[unit] ??= Object.freeze({ t: "p", v: c });
+  return ASCII_PUNCTUATION_TOKENS[unit];
+}
 
 export function lexRust(text) {
   const tokens = [];
+  const lines = [];
   const n = text.length;
   let i = 0;
   let line = 1;
-  const isIdentStart = (c) => /[A-Za-z_]/.test(c);
-  const isIdent = (c) => /[A-Za-z0-9_]/.test(c);
+  // `c` is one UTF-16 unit or the empty string: the letters, the underscore
+  // and, after the first unit, the digits, read from the unit's code (a
+  // pattern test for every unit of every source was a tenth of a scan).
+  const isIdentStart = (c) => {
+    const unit = c.charCodeAt(0);
+    return (unit >= 65 && unit <= 90) || (unit >= 97 && unit <= 122) || unit === 95;
+  };
+  const isIdent = (c) => {
+    const unit = c.charCodeAt(0);
+    return (unit >= 65 && unit <= 90) || (unit >= 97 && unit <= 122) || unit === 95 || (unit >= 48 && unit <= 57);
+  };
   const readQuoted = (start) => {
     let j = start + 1;
     let out = "";
@@ -246,8 +283,9 @@ export function lexRust(text) {
       }
       continue;
     }
-    // Raw strings: r"..", r#".."#, br#".."#, cr"..".
-    const raw = /^(?:br|cr|r)(#*)"/.exec(text.slice(i, i + 64));
+    // Raw strings: r"..", r#".."#, br#".."#, cr"..". Only a token that
+    // starts with b, c or r is tried.
+    const raw = c === "r" || c === "b" || c === "c" ? /^(?:br|cr|r)(#*)"/.exec(text.slice(i, i + 64)) : null;
     if (raw) {
       const close = `"${raw[1]}`;
       const startLine = line;
@@ -256,21 +294,24 @@ export function lexRust(text) {
       const stop = end === -1 ? n : end;
       const body = text.slice(bodyStart, stop);
       line += (body.match(/\n/g) ?? []).length;
-      tokens.push({ t: "str", v: body, line: startLine });
+      tokens.push({ t: "str", v: body });
+      lines.push(startLine);
       i = stop + close.length;
       continue;
     }
     if ((c === "b" || c === "c") && text[i + 1] === '"') {
       const startLine = line;
       const [content, end] = readQuoted(i + 1);
-      tokens.push({ t: "str", v: content, line: startLine });
+      tokens.push({ t: "str", v: content });
+      lines.push(startLine);
       i = end;
       continue;
     }
     if (c === '"') {
       const startLine = line;
       const [content, end] = readQuoted(i);
-      tokens.push({ t: "str", v: content, line: startLine });
+      tokens.push({ t: "str", v: content });
+      lines.push(startLine);
       i = end;
       continue;
     }
@@ -298,20 +339,24 @@ export function lexRust(text) {
       if (c === "r" && text[i + 1] === "#" && isIdentStart(text[i + 2] ?? "")) j += 2;
       while (j < n && (isIdent(text[j]) || text[j].charCodeAt(0) > 0x7f)) j += 1;
       if (j === i) j += 1;
-      tokens.push({ t: "id", v: text.slice(i, j).replace(/^r#/, ""), line });
+      tokens.push(sharedToken(IDENTIFIER_TOKENS, "id", text.slice(i, j).replace(/^r#/, "")));
+      lines.push(line);
       i = j;
       continue;
     }
     if (/[0-9]/.test(c)) {
       let j = i;
       while (j < n && (isIdent(text[j]) || (text[j] === "." && /[0-9]/.test(text[j + 1] ?? "")))) j += 1;
-      tokens.push({ t: "num", v: text.slice(i, j), line });
+      tokens.push({ t: "num", v: text.slice(i, j) });
+      lines.push(line);
       i = j;
       continue;
     }
-    tokens.push({ t: "p", v: c, line });
+    tokens.push(punctuationToken(c));
+    lines.push(line);
     i += 1;
   }
+  tokens.lines = Int32Array.from(lines);
   return tokens;
 }
 
@@ -626,11 +671,11 @@ function moduleChildren(file, tokens, regions, index, isRoot, crateDir, modDir =
       const includeDir = resolve(stem, ...inline);
       const cfgs = [...fileCfgs, ...inlineCfgs.flat()];
       if (arg.kind === "literal") {
-        children.push({ candidates: [resolve(base, arg.value)], testOnly, cfgs, include: { line: tok.line, form: arg.form, modDir: includeDir } });
+        children.push({ candidates: [resolve(base, arg.value)], testOnly, cfgs, include: { line: tokens.lines[k], form: arg.form, modDir: includeDir } });
       } else if (arg.kind === "manifest") {
-        children.push({ candidates: [resolve(crateDir, arg.value.replace(/^\//, ""))], testOnly, cfgs, include: { line: tok.line, form: arg.form, modDir: includeDir } });
+        children.push({ candidates: [resolve(crateDir, arg.value.replace(/^\//, ""))], testOnly, cfgs, include: { line: tokens.lines[k], form: arg.form, modDir: includeDir } });
       } else {
-        children.push({ unresolved: { line: tok.line, form: `include!(${arg.form})`, why: "the walk follows include!() of a literal or of concat!(env!(\"CARGO_MANIFEST_DIR\"), \"<literal>\") only" } });
+        children.push({ unresolved: { line: tokens.lines[k], form: `include!(${arg.form})`, why: "the walk follows include!() of a literal or of concat!(env!(\"CARGO_MANIFEST_DIR\"), \"<literal>\") only" } });
       }
       k = arg.close;
     }
@@ -1105,7 +1150,7 @@ export function scanReferences(model, index) {
           refs.push({
             testFn,
             source,
-            line: tokens[k].line,
+            line: tokens.lines[k],
             kind,
             literal,
             path: path === "" ? "./" : isDir ? `${path.replace(/\/$/, "")}/` : path,
@@ -1130,10 +1175,10 @@ export function scanReferences(model, index) {
             push(k + 3, tok.v, resolve(crateDir, arg.value.replace(/^\//, "")), arg.value);
           } else if (arg.kind === "unresolved" && tok.v !== "include") {
             // The walk refuses an unresolved include!() itself.
-            const key = `${source}:${tok.line}`;
+            const key = `${source}:${tokens.lines[k]}`;
             const entry = model.unresolved.get(key) ?? {
               source,
-              line: tok.line,
+              line: tokens.lines[k],
               form: `${tok.v}!(${arg.form})`,
               why: "the scan resolves a literal, concat!(env!(\"CARGO_MANIFEST_DIR\"), ...) or an OUT_DIR concat! only",
               readers: new Set(),

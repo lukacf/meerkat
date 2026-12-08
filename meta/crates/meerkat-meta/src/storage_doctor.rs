@@ -5909,7 +5909,7 @@ mod tests {
 mod registered_artifact_finding_tests {
     use super::*;
 
-    const DAY: std::time::Duration = std::time::Duration::from_secs(86_400);
+    const DAY: std::time::Duration = std::time::Duration::from_hours(24);
 
     /// A file of `bytes` bytes at `path`, last modified `days` days ago.
     fn artifact(path: &Path, bytes: usize, days: u32) {

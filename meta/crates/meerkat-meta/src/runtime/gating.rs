@@ -1053,6 +1053,10 @@ impl MetaRuntimeHandle {
                 .iter()
                 .filter(|entry| entry.pending_id.as_deref() == Some(pending_id))
         };
+        // The first row of an end is the request's end, by the order of the
+        // rows and not by their times: the row of a decision is stamped by
+        // a later read of the clock than the one its deadline was judged
+        // by, so a true approval can carry a time just past the deadline.
         let end = rows_of_the_request().find_map(|entry| {
             // The cause each end names in the notice it delivers.
             let (approved, cause) = match entry.event_type.as_str() {
@@ -1078,9 +1082,16 @@ impl MetaRuntimeHandle {
                 .detail
                 .get("requested_approver")
                 .and_then(Value::as_str);
-            // The owner records who made each decision: a row that does not
-            // say is not read as anybody's approval.
-            match end.detail.get("approver_id").and_then(Value::as_str) {
+            // The owner records the approver of each decision. A row that
+            // names none, or an empty or blank one (the host's Rust door
+            // takes a decision under an empty approver id), is not read as
+            // anybody's approval.
+            match end
+                .detail
+                .get("approver_id")
+                .and_then(Value::as_str)
+                .filter(|approved_as| !approved_as.trim().is_empty())
+            {
                 None => GatingRecordedApproval::ApproverNotOnRecord,
                 Some(approved_as) if named.is_none_or(|named| named == approved_as) => {
                     GatingRecordedApproval::AsRequested

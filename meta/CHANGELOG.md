@@ -101,9 +101,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the decision and the commit) is applied, once, where the gating audit
   shows who made it and that it was made as the approver the gate named,
   or of a gate that named none; an approval the audit holds after another
-  end of the same gate is not applied. Each promotion is settled once. A
-  gateway that could not read its stored gating state settles nothing: the
-  gates that state holds may still be alive.
+  end of the same gate is not applied. Every release whose gateway keeps
+  its gating state recorded the approver of a decision, so an approval a
+  gateway kept is read this way. One made under an empty approver id names
+  nobody and is not applied at a start, and its promotion waits for the
+  store's seven-day expiry: only a Rust host records such an approval
+  (`decide_gating_action`; the stdio door refuses an empty approver id,
+  and the Console decides as the signed-in person). Each promotion is
+  settled once. A gateway that could not read its stored gating state
+  settles nothing: the gates that state holds may still be alive.
 - A candidate launch settles no promotion. Its steward was told of the end
   of a gate as any launch's is, so a gate whose deadline passed while a
   candidate ran expired the promotion in the store of the launch the

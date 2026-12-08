@@ -25338,8 +25338,9 @@ async fn gate_ends_no_steward_heard(
                     pending_id = %pending_id,
                     record_id = %promotion.record_id,
                     "agent memory steward: the gating audit shows this promotion's gate \
-                     approved and does not tell by whom; the approval is not applied, and the \
-                     promotion is left pending for its own expiry"
+                     approved and does not tell by whom (its row names no approver, or an \
+                     empty one); the approval is not applied, and the promotion is left \
+                     pending for its own expiry"
                 );
                 break;
             }
@@ -25405,11 +25406,12 @@ async fn gate_ends_no_steward_heard(
 ///   that it was made as the approver the gate named, or of a gate that
 ///   named none ([`crate::runtime::GatingRecordedApproval`]): an approval
 ///   the audit shows as another approver's, one whose row names no
-///   approver, and one of a gate whose creation row the audit no longer
-///   holds commit nothing and are logged, and the promotion waits for the
-///   store's own expiry. A gate ends once: an approval the audit holds
-///   after another end of the same gate is not its end, and the promotion
-///   is settled by the first.
+///   approver or an empty one (the host's Rust door takes a decision under
+///   an empty approver id), and one of a gate whose creation row the audit
+///   no longer holds commit nothing and are logged, and the promotion
+///   waits for the store's own expiry. A gate ends once: an approval the
+///   audit holds after another end of the same gate is not its end, and
+///   the promotion is settled by the first.
 ///
 /// An approval is applied at most once. The launch's store writes an
 /// approval as one unit ([`crate::StewardStore::commit_gated_promotion`]):

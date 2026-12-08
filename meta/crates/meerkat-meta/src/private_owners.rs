@@ -5627,6 +5627,11 @@ impl PrivateOwners {
     /// admitted since `admitted_before`: the journal that was read is then
     /// an earlier mob's, whose cursors the new mob's journal starts again
     /// from.
+    ///
+    /// The larger cursor stands. Two reads on for one name can overlap (a
+    /// fire's ask and its redrive), each keeps its cursor after every page,
+    /// and the one that is behind may write last: the read that got further
+    /// has noted every row of the name up to its cursor.
     fn keep_the_read_on(&self, key: MemberKey, cursor: u64, admitted_before: &CreatesAdmitted) {
         let dates = self
             .inner
@@ -5636,11 +5641,13 @@ impl PrivateOwners {
         if dates.admitted.get(&key.0) != admitted_before.get(&key.0) {
             return;
         }
-        self.inner
+        let mut kept = self
+            .inner
             .read_on
             .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key, cursor);
+            .unwrap_or_else(PoisonError::into_inner);
+        let reached = kept.entry(key).or_insert(cursor);
+        *reached = (*reached).max(cursor);
     }
 
     /// What the record says of the member that held `name` in the mob

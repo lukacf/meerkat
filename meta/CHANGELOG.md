@@ -107,9 +107,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   launch's own reader of the journal stays behind for the whole misfire
   window and more than about 12,000 rows are to be read, the fire ends as
   misfired, with a warning, and the read goes on at the schedule's next
-  fire. The follower of a private member's end leaves a schedule created
-  after the retirement began as it is while the record has not read up to
-  the member that holds the name, and its fire is read anew.
+  fire. Where two asks for one name overlap, the next read goes on from the
+  one that got further. The follower of a private member's end leaves a
+  schedule created after the retirement began as it is while the record has
+  not read up to the member that holds the name, and its fire is read anew.
 
 - Agent memory: a contextual recall reads words with letters outside
   ASCII as whole words, which changes the records it selects for such

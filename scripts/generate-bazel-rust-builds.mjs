@@ -2281,7 +2281,7 @@ for (const pkg of localPackages.values()) {
       : crateFeaturesFor(key, pkg);
     const crateFeaturesExpr = rule === "rust_library"
       ? productionCrateFeaturesExpr(key, targetCrateFeatures, releaseRustLibraryCrateFeaturesFor(key, pkg))
-      : rule === "rust_binary"
+      : rule === "rust_binary" || rule === "rust_proc_macro"
       ? productionCrateFeaturesExpr(key, targetCrateFeatures, productionCrateFeaturesFor(key, pkg))
       : listExpr(targetCrateFeatures);
     const optionalExternal = optionalExternalDeps(pkg, targetCrateFeatures);

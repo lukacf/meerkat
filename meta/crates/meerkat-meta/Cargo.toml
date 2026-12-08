@@ -265,7 +265,7 @@ serde = { version = "1", features = ["derive"] }
 # YAML: pure Rust, no `unsafe`. A caret requirement: Cargo unifies it with
 # Meerkat Core's exact pin, and Cargo.lock holds the version.
 serde-saphyr = { version = "2.0.0", default-features = false, features = ["deserialize"] }
-serde_json = "1"
+serde_json = "1.0.157"
 uuid = { version = "1", features = ["v5"] }
 schemars = "1.2.1"
 toml = "0.8"
@@ -343,6 +343,13 @@ async-trait = "0.1"
 rusqlite = { version = "0.41.1", features = ["bundled", "fallible_uint"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# The memory recall reads words by Unicode's rules: canonical composition
+# (NFC) from icu_normalizer, the Word_Break and Script properties from
+# icu_properties. Both are in the graph already, through `url`'s IDNA
+# support, at this version and with these features; compiled data is the only
+# feature either needs here.
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
+icu_properties = { version = "2.4", default-features = false, features = ["compiled_data"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 # Safe nonblocking pipe readiness and non-reaping child-exit observation.
@@ -444,7 +451,7 @@ name = "access_control_console"
 path = "../../examples/005-access-control-pack/server.rs"
 
 [dev-dependencies]
-serde_json = "1"
+serde_json = "1.0.157"
 # Process CPU-time deltas (never wall clock) for the idle-CPU regression
 # gate (tests/idle_cpu_gate.rs); safe wrapper because unsafe_code is forbidden.
 cpu-time = "1"

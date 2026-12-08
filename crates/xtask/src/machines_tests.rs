@@ -1921,7 +1921,7 @@ fn exclusivity_census_rejects_missing_duplicate_unknown_and_stale_evidence() {
 fn exclusivity_empty_domain_ratchet_refuses_increases_on_every_machine() {
     for schema in canonical_machine_schemas() {
         let ceiling = match schema.machine.as_str() {
-            "MeerkatMachine" => 177,
+            "MeerkatMachine" => 168,
             "MobMachine" => 64,
             _ => 0,
         };
@@ -2258,7 +2258,7 @@ fn mob_kickoff_exclusivity_tlc_controls() {
         if missing.is_none() {
             actions.expect("both kickoff actions generate successors");
             assert_eq!(domains.empty, 64);
-            assert_eq!(census.neither, 85);
+            assert_eq!(census.neither, 77);
             assert_eq!(census.both, 1);
             check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &domains)
                 .expect("domain gate");
@@ -2280,7 +2280,7 @@ fn mob_kickoff_exclusivity_tlc_controls() {
                 );
             } else {
                 actions.expect("kickoff uses identity, not runtime identity");
-                assert_eq!(census.neither, 85);
+                assert_eq!(census.neither, 77);
                 assert_eq!(census.both, 1);
                 check_exclusivity_action_ratchet(&schema, &census)
                     .expect("identity still reaches kickoff");
@@ -2288,6 +2288,7 @@ fn mob_kickoff_exclusivity_tlc_controls() {
         }
     }
 }
+
 #[cfg(feature = "machine-authority")]
 #[test]
 fn meerkat_rotation_profile_preserves_guards_and_rejects_drift() {
@@ -2456,7 +2457,7 @@ fn meerkat_rotation_witness_tlc_controls() {
     let census = exclusivity_action_census(&schema, &baseline, &coverage);
     assert_eq!(census.both, 78);
     assert_eq!(
-        census.neither, 112,
+        census.neither, 103,
         "canonical sweep supplies two additional pairs"
     );
     eprintln!("Meerkat rotation positive: {census:?}");

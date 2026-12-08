@@ -34,6 +34,10 @@ pub use crate::authority_language::collect_authority_language_mismatches;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 
+mod detached_delivery;
+mod exclusivity_groups;
+mod live_context_deferral;
+
 #[derive(Debug, Clone, Args)]
 pub struct SelectionArgs {
     /// Operate on every registered machine and composition.
@@ -68,6 +72,9 @@ pub struct VerifyArgs {
     /// With --all this selects machines only; compositions have no companion.
     #[arg(long, conflicts_with = "compositions")]
     exclusivity: bool,
+    /// Run one complete, disjoint nightly companion group from nightly.yml.
+    #[arg(long, requires = "exclusivity", conflicts_with_all = ["all", "machines", "compositions"])]
+    exclusivity_group: Option<String>,
     /// TLC config profile to run.
     #[arg(long, value_enum, default_value_t = VerifyProfile::Ci)]
     profile: VerifyProfile,
@@ -139,11 +146,25 @@ pub fn machine_verify(args: VerifyArgs) -> Result<()> {
     let registry = CanonicalRegistry::load();
     registry.validate()?;
 
-    let mut selection = registry.select(&args.selection)?;
+    let root = repo_root()?;
+    let group_selection;
+    let selection_args = if let Some(group) = &args.exclusivity_group {
+        if !matches!(args.profile, VerifyProfile::Ci) {
+            bail!("nightly exclusivity groups require the CI profile");
+        }
+        group_selection = SelectionArgs {
+            all: false,
+            machines: exclusivity_groups::select_group(&root, &registry, group)?,
+            compositions: Vec::new(),
+        };
+        &group_selection
+    } else {
+        &args.selection
+    };
+    let mut selection = registry.select(selection_args)?;
     if args.exclusivity {
         selection.compositions.clear();
     }
-    let root = repo_root()?;
     let budget = TlcRunBudget::resolve(args.workers, args.tlc_run_cap_secs)?;
     let skip_tlc_compositions =
         resolve_skip_tlc_compositions(&selection, &args.skip_tlc_compositions)?;
@@ -553,10 +574,7 @@ fn run_tlc_lane(
                     || (exclusivity
                         && (has_unresolved_exclusivity_pairs(&machine.schema, &baseline)
                             || (matches!(profile, VerifyProfile::Ci)
-                                && matches!(
-                                    machine.schema.machine.as_str(),
-                                    "MobMachine" | "MeerkatMachine"
-                                )))),
+                                && machine.schema.machine.as_str() == "MobMachine"))),
             );
             if exclusivity
                 && matches!(profile, VerifyProfile::Ci)
@@ -577,6 +595,58 @@ fn run_tlc_lane(
                 }
                 capture.result = capture.result.and_then(|mut coverage| {
                     let witness_coverage = witness.result?.context("claim witness coverage")?;
+                    merge_tlc_coverage(
+                        coverage.get_or_insert_with(TlcCoverageSummary::default),
+                        Some(&witness_coverage),
+                    );
+                    Ok(coverage)
+                });
+            }
+            if exclusivity
+                && matches!(profile, VerifyProfile::Ci)
+                && machine.schema.machine.as_str() == "MeerkatMachine"
+                && capture.result.is_ok()
+            {
+                let witness = live_context_deferral::run(
+                    &machine_dir(root, &machine.slug),
+                    &machine.schema,
+                    job_budget,
+                );
+                // Keep the original payload-domain census separate from the
+                // explicit-payload witness. Only successful action hits join.
+                for line in witness.output.lines() {
+                    capture.output.push_str("[Context deferral witness] ");
+                    capture.output.push_str(line);
+                    capture.output.push('\n');
+                }
+                capture.result = capture.result.and_then(|mut coverage| {
+                    let witness_coverage = witness.result?.context("context-deferral coverage")?;
+                    merge_tlc_coverage(
+                        coverage.get_or_insert_with(TlcCoverageSummary::default),
+                        Some(&witness_coverage),
+                    );
+                    Ok(coverage)
+                });
+            }
+            if exclusivity
+                && matches!(profile, VerifyProfile::Ci)
+                && machine.schema.machine.as_str() == "DetachedJobMachine"
+                && capture.result.is_ok()
+            {
+                let witness = detached_delivery::run(
+                    &machine_dir(root, &machine.slug),
+                    &machine.schema,
+                    job_budget,
+                );
+                // Preserve the original domain census. Only successful action
+                // evidence from the additional profile joins its counters.
+                for line in witness.output.lines() {
+                    capture.output.push_str("[Detached delivery witness] ");
+                    capture.output.push_str(line);
+                    capture.output.push('\n');
+                }
+                capture.result = capture.result.and_then(|mut coverage| {
+                    let witness_coverage = witness.result?.context("delivery witness coverage")?;
                     merge_tlc_coverage(
                         coverage.get_or_insert_with(TlcCoverageSummary::default),
                         Some(&witness_coverage),
@@ -5310,7 +5380,7 @@ fn check_exclusivity_domain_ratchet(
     // Mob includes pairs whose record domains alias empty *ValuesCi
     // operators, as evaluated by TLC (not just literal {} in the config).
     let ceiling = match (profile, schema.machine.as_str()) {
-        (VerifyProfile::Ci, "MeerkatMachine") => 177,
+        (VerifyProfile::Ci, "MeerkatMachine") => 168,
         (VerifyProfile::Ci, "MobMachine") => 64,
         _ => 0,
     };
@@ -5379,8 +5449,8 @@ fn check_exclusivity_action_ratchet(
     // Initial measured CI allowance. Lower this after improving coverage.
     // Deep runs use the same ceiling: they must not lose checked pairs.
     let ceiling = match schema.machine.as_str() {
-        "MeerkatMachine" => 110,
-        "MobMachine" => 85,
+        "MeerkatMachine" => 101,
+        "MobMachine" => 77,
         _ => 0,
     };
     if census.neither > ceiling {

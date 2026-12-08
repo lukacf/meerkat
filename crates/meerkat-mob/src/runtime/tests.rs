@@ -87731,8 +87731,17 @@ async fn test_revival_failure_is_typed_terminal_without_retry_loop() {
         .await
         .expect("discard live session");
     // The durable snapshot is present (revival is authorized), but the
-    // re-materialization fails.
-    service.set_create_session_failure(&bridge_session_id).await;
+    // re-materialization fails, and with a store failure that does not
+    // clear on its own: the store cannot decode what it holds. (A store that
+    // cannot serve the build now ends the revival for a retry instead, and
+    // the member stays dormant: see `retryable_restore_rows`.)
+    service
+        .set_create_session_failure_error(&bridge_session_id, || {
+            SessionError::Store(Box::new(meerkat_core::SessionStoreError::Serialization(
+                "mock create_session failure".to_string(),
+            )))
+        })
+        .await;
 
     let error = handle
         .member(&AgentIdentity::from("w-1"))

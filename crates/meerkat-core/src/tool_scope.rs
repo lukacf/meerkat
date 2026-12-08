@@ -2545,12 +2545,14 @@ impl ToolScope {
         })
     }
 
-    /// Return whether the staged durable session filters would allow a session-plane tool name
-    /// to become visible after the next boundary.
-    pub fn staged_session_filters_allow_name(
-        &self,
-        name: &str,
-    ) -> Result<bool, ToolScopeApplyError> {
+    /// The staged durable session filters, composed: what decides whether a
+    /// session-plane tool name may become visible after the next boundary.
+    /// It is one read of the scope and of its visibility owner, whatever the
+    /// number of names the caller then asks the answer about
+    /// ([`ComposedToolFilter::allows`]): the capability base filter, the
+    /// inherited base filter, the policy base filter, the staged filter, and
+    /// the closed names of the tool grant gate.
+    pub fn staged_session_filters(&self) -> Result<ComposedToolFilter, ToolScopeApplyError> {
         #[cfg(test)]
         STAGED_SESSION_FILTER_COMPOSITIONS.with(|count| count.set(count.get() + 1));
         let state = self
@@ -2589,7 +2591,18 @@ impl ToolScope {
         if let Some(closed) = Self::closed_grant_gate_filter(&state, &visibility_state) {
             filters.push(closed);
         }
-        Ok(Self::compose(&filters).allows(name))
+        Ok(Self::compose(&filters))
+    }
+
+    /// Return whether the staged durable session filters would allow a session-plane tool name
+    /// to become visible after the next boundary. A caller that asks about
+    /// several names at once composes the filters once with
+    /// [`Self::staged_session_filters`] and asks that.
+    pub fn staged_session_filters_allow_name(
+        &self,
+        name: &str,
+    ) -> Result<bool, ToolScopeApplyError> {
+        Ok(self.staged_session_filters()?.allows(name))
     }
 
     /// Replace this build's grant gate on the generated visibility owner:

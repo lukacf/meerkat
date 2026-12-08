@@ -310,16 +310,22 @@ gate holds back, is not returned and not counted: the answer holds neither
 its name nor its description, and a load of it is refused. Such a tool used
 to be returned with the status `blocked_by_filter`, which is no longer
 produced. The filters are the session's standing ones: the tools its model
-can use, an inherited ceiling, the launch tool policy and a staged filter. A
-single turn's overlay is not consulted, so a tool that overlay hides for one
-turn can be found during it; the overlay still hides it for that turn. The
-deferred-catalog notice follows the same rule: it does not offer a tool the
-filters do not allow, and a tool that was offered, is still deferred, and is
-later disallowed is reported once as no longer available.
+can use, an inherited ceiling, the launch tool policy and a staged filter.
+The deferred-catalog notice follows the same rule: it does not offer a tool
+the filters do not allow, and a tool that was offered, is still deferred, and
+is later disallowed is reported once as no longer available.
+
+A single turn's overlay is not one of those filters, and neither the search,
+the notice nor the load consults it. In a turn whose overlay blocks a
+deferred tool, a search still finds the tool, the notice still offers it and
+a load made in that turn is accepted, while no request of that turn carries
+the tool's definition and a call of it in that turn answers `access_denied`.
 
 `pending_source` is used only as the empty-result status while a catalog
 source is pending, and `temporarily_unavailable` is the empty-result status
-of a search whose tool scope cannot be read, which returns no result.
+of a search whose tool scope cannot be read. Such a search returns no result
+and answers the same for every query, whether or not the query would have
+matched a tool.
 
 **Source:** `crates/meerkat-tools/src/control_plane.rs`
 </Accordion>

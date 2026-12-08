@@ -9289,28 +9289,38 @@ where
                                                     .collect()
                                             })
                                             .unwrap_or_default();
-                                    hidden_deferred_catalog_names(
+                                    let hidden = hidden_deferred_catalog_names(
                                         catalog.as_ref(),
                                         &visible_names_set,
                                     )
                                     .into_iter()
                                     .filter(|name| !closed_by_grant_gate.contains(name))
+                                    .collect::<BTreeSet<_>>();
                                     // The notice offers only what the
                                     // session's filters allow: a tool they
                                     // do not allow is not announced as
-                                    // available. The scope's own predicate
-                                    // decides, as it does for the search;
-                                    // when it cannot be read, nothing is
-                                    // offered. A name offered at an earlier
-                                    // boundary and no longer allowed leaves
-                                    // this set, so the delta below reports
-                                    // it once as no longer available.
-                                    .filter(|name| {
-                                        self.tool_scope
-                                            .staged_session_filters_allow_name(name.as_str())
-                                            .unwrap_or(false)
-                                    })
-                                    .collect()
+                                    // available. The scope's own filters
+                                    // decide, as they do for the search.
+                                    // They are composed once for the
+                                    // boundary, however many names it asks
+                                    // them about, and not at all when there
+                                    // is no name to ask about; when they
+                                    // cannot be read, nothing is offered. A
+                                    // name offered at an earlier boundary
+                                    // and no longer allowed leaves this set,
+                                    // so the delta below reports it once as
+                                    // no longer available.
+                                    if hidden.is_empty() {
+                                        hidden
+                                    } else {
+                                        match self.tool_scope.staged_session_filters() {
+                                            Ok(filters) => hidden
+                                                .into_iter()
+                                                .filter(|name| filters.allows(name.as_str()))
+                                                .collect(),
+                                            Err(_) => BTreeSet::new(),
+                                        }
+                                    }
                                 })
                                 .unwrap_or_default()
                         } else {

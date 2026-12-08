@@ -47,6 +47,13 @@ The example asks `rkat-rpc` to start its live WebSocket host, creates an
 isolated realm by default, creates a mob, spawns a live `voice-host` member,
 and opens an audio channel to that member.
 
+When comparing `rkat-rpc` versions, use fresh disposable state for each
+version. On `main` after [#3123](https://github.com/lukacf/meerkat/pull/3123),
+the runtime records duplicate assistant transcript events for discarded
+responses in the realtime sidecar. Once one is recorded, 0.9.21 and older
+readers cannot replay that sidecar. Do not reuse the affected store for a
+downgrade or share it between old and fixed readers.
+
 ## Try It
 
 Say:

@@ -2759,6 +2759,20 @@
           "crates/xtask/src/machines.rs",
           "crates/xtask/src/machines_test_support.rs"
         ]
+      },
+      {
+        "package": "xtask",
+        "target": "test:machines_contracts",
+        "scope": "target",
+        "features": [
+          "machine-authority"
+        ],
+        "tests": [
+          "bundled_verification_outputs_match_committed_canonical_artifacts"
+        ],
+        "sources": [
+          "crates/xtask/tests/machines_contracts.rs"
+        ]
       }
     ],
     "specs/machines/README.md": [
@@ -2810,15 +2824,23 @@
           "live_context_deferral_profile_preserves_model_and_invariants",
           "live_context_deferral_tlc_detects_missing_conversation_start",
           "live_context_deferral_tlc_requires_every_phase",
+          "image_terminal_profile_preserves_model_and_requires_all_classifications",
+          "image_terminal_tlc_controls",
           "recovery_cancellation_profile_preserves_model_and_requires_scenario_successors",
-          "recovery_cancellation_tlc_controls"
+          "recovery_cancellation_tlc_controls",
+          "image_admission_profile_preserves_model_and_requires_all_admissions",
+          "image_admission_tlc_controls"
         ],
         "features": [
           "machine-authority"
         ],
         "sources": [
           "crates/xtask/src/machines/live_context_deferral.rs",
-          "crates/xtask/src/machines/recovery_cancellation.rs"
+          "crates/xtask/src/machines/image_terminal.rs",
+          "crates/xtask/src/machines/run_start_release.rs",
+          "crates/xtask/src/machines/routing_handoff.rs",
+          "crates/xtask/src/machines/recovery_cancellation.rs",
+          "crates/xtask/src/machines/image_admission.rs"
         ]
       }
     ],
@@ -2844,15 +2866,23 @@
           "live_context_deferral_profile_preserves_model_and_invariants",
           "live_context_deferral_tlc_detects_missing_conversation_start",
           "live_context_deferral_tlc_requires_every_phase",
+          "image_terminal_profile_preserves_model_and_requires_all_classifications",
+          "image_terminal_tlc_controls",
           "recovery_cancellation_profile_preserves_model_and_requires_scenario_successors",
-          "recovery_cancellation_tlc_controls"
+          "recovery_cancellation_tlc_controls",
+          "image_admission_profile_preserves_model_and_requires_all_admissions",
+          "image_admission_tlc_controls"
         ],
         "features": [
           "machine-authority"
         ],
         "sources": [
           "crates/xtask/src/machines/live_context_deferral.rs",
-          "crates/xtask/src/machines/recovery_cancellation.rs"
+          "crates/xtask/src/machines/image_terminal.rs",
+          "crates/xtask/src/machines/run_start_release.rs",
+          "crates/xtask/src/machines/routing_handoff.rs",
+          "crates/xtask/src/machines/recovery_cancellation.rs",
+          "crates/xtask/src/machines/image_admission.rs"
         ]
       }
     ],
@@ -2865,15 +2895,23 @@
           "live_context_deferral_profile_preserves_model_and_invariants",
           "live_context_deferral_tlc_detects_missing_conversation_start",
           "live_context_deferral_tlc_requires_every_phase",
+          "image_terminal_profile_preserves_model_and_requires_all_classifications",
+          "image_terminal_tlc_controls",
           "recovery_cancellation_profile_preserves_model_and_requires_scenario_successors",
-          "recovery_cancellation_tlc_controls"
+          "recovery_cancellation_tlc_controls",
+          "image_admission_profile_preserves_model_and_requires_all_admissions",
+          "image_admission_tlc_controls"
         ],
         "features": [
           "machine-authority"
         ],
         "sources": [
           "crates/xtask/src/machines/live_context_deferral.rs",
-          "crates/xtask/src/machines/recovery_cancellation.rs"
+          "crates/xtask/src/machines/image_terminal.rs",
+          "crates/xtask/src/machines/run_start_release.rs",
+          "crates/xtask/src/machines/routing_handoff.rs",
+          "crates/xtask/src/machines/recovery_cancellation.rs",
+          "crates/xtask/src/machines/image_admission.rs"
         ]
       }
     ],
@@ -2898,13 +2936,21 @@
           "live_context_deferral_tlc_detects_missing_conversation_start",
           "live_context_deferral_tlc_requires_every_phase",
           "output_paths_land_under_canonical_specs_dirs",
+          "image_terminal_profile_preserves_model_and_requires_all_classifications",
+          "image_terminal_tlc_controls",
           "recovery_cancellation_profile_preserves_model_and_requires_scenario_successors",
-          "recovery_cancellation_tlc_controls"
+          "recovery_cancellation_tlc_controls",
+          "image_admission_profile_preserves_model_and_requires_all_admissions",
+          "image_admission_tlc_controls"
         ],
         "sources": [
           "crates/xtask/src/machines/live_context_deferral.rs",
+          "crates/xtask/src/machines/image_terminal.rs",
+          "crates/xtask/src/machines/run_start_release.rs",
+          "crates/xtask/src/machines/routing_handoff.rs",
           "crates/xtask/src/machines/recovery_cancellation.rs",
-          "crates/xtask/src/machines_tests.rs"
+          "crates/xtask/src/machines_tests.rs",
+          "crates/xtask/src/machines/image_admission.rs"
         ],
         "features": [
           "machine-authority"

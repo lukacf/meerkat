@@ -158,6 +158,7 @@
       "unified_runtime::mob_workgraph_tests",
       "unified_runtime::retired_member_hook_tests",
       "unified_runtime::second_mob_member_guards_tests",
+      "unified_runtime::tests",
       "unified_runtime::work_order_console_door_tests",
       "unified_runtime::work_order_door_tests"
     ],
@@ -232,6 +233,7 @@
       "memory::distiller::tests",
       "memory::factory_handle::tests",
       "memory::own_memory_only::tests",
+      "memory::prompt_render::tests",
       "memory::review::tests",
       "memory::set_aside::tests",
       "memory::side_chat_memory::tests",
@@ -384,6 +386,7 @@
       "memory::guards::tests",
       "memory::hygienist::tests",
       "memory::staged::tests",
+      "memory::steward::render_once_tests",
       "memory::steward::tests",
       "memory_wiring::tests",
       "mob_announcements::remote_tests",

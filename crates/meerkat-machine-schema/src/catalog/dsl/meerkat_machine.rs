@@ -16055,6 +16055,8 @@ macro_rules! meerkat_catalog_machine_dsl {
                 requires_approval, approval_available, approval_denied,
                 approval_reason, realtime_detach_allowed, requires_scoped_override
             }
+            // Nested image operations retain the existing scoped-conflict priority.
+            guard "no_operation_in_operation" { self.model_routing_operation_override_id == None }
             guard "approval_unavailable" { requires_approval && !approval_available }
             update {
                 self.model_routing_image_operation_phases.insert(operation_id, RoutingImageOperationPhase::Terminal);
@@ -16072,6 +16074,8 @@ macro_rules! meerkat_catalog_machine_dsl {
                 requires_approval, approval_available, approval_denied,
                 approval_reason, realtime_detach_allowed, requires_scoped_override
             }
+            // Nested image operations retain the existing scoped-conflict priority.
+            guard "no_operation_in_operation" { self.model_routing_operation_override_id == None }
             guard "approval_denied" { requires_approval && approval_available && approval_denied }
             guard "approval_reason_present" { approval_reason != None }
             update {

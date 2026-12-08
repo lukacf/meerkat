@@ -151,23 +151,19 @@ describe("MetaBuilder.agentMemory()", () => {
     ["hygienist", false],
   ];
 
-  it("forwards each stage's output-token ceiling under either spelling", () => {
-    for (const [stage, enabled] of MEMORY_STAGES) {
-      for (const key of ["maxOutputTokens", "max_output_tokens"]) {
+  for (const [stage, enabled] of MEMORY_STAGES) {
+    for (const key of ["maxOutputTokens", "max_output_tokens"]) {
+      it(`forwards the ${stage}'s output-token ceiling written as ${key}`, () => {
         const builder = Meta.builder();
         // The cast is a plain JavaScript caller: the stage and the spelling vary.
         builder.agentMemory({ [stage]: { enabled, [key]: 8192 } } as never);
-        assert.deepEqual(
-          builder._config.agentMemoryConfig,
-          { [stage]: { enabled, max_output_tokens: 8192 } },
-          `${stage} ${key}`,
-        );
-      }
+        assert.deepEqual(builder._config.agentMemoryConfig, {
+          [stage]: { enabled, max_output_tokens: 8192 },
+        });
+      });
     }
-  });
 
-  it("refuses a stage's two spellings of the ceiling with different values", () => {
-    for (const [stage, enabled] of MEMORY_STAGES) {
+    it(`refuses the ${stage}'s two spellings of the ceiling with different values`, () => {
       assert.throws(
         () =>
           Meta.builder().agentMemory({
@@ -176,20 +172,17 @@ describe("MetaBuilder.agentMemory()", () => {
         new RegExp(
           `agentMemory ${stage} got maxOutputTokens and max_output_tokens with different values`,
         ),
-        stage,
       );
       // The same value under both spellings is one word, and is forwarded.
       const same = Meta.builder();
       same.agentMemory({
         [stage]: { enabled, maxOutputTokens: 8192, max_output_tokens: 8192 },
       } as never);
-      assert.deepEqual(
-        same._config.agentMemoryConfig,
-        { [stage]: { enabled, max_output_tokens: 8192 } },
-        stage,
-      );
-    }
-  });
+      assert.deepEqual(same._config.agentMemoryConfig, {
+        [stage]: { enabled, max_output_tokens: 8192 },
+      });
+    });
+  }
 
   it("serializes the steward block to gateway wire keys", () => {
     const builder = Meta.builder();

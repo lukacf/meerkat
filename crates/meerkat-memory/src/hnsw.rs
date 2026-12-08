@@ -599,14 +599,19 @@ impl ScopeRowStamp {
     }
 }
 
-/// The stamp of `session_id`'s scope in the database: an index-only read of
-/// the scope's entries in `idx_memory_metadata_session_id`.
+/// Reads a scope's [`ScopeRowStamp`]. Both columns come from the scope's
+/// entries in `idx_memory_metadata_session_id` (the point ID is the row ID),
+/// so the table's rows are not visited.
+const SCOPE_ROW_STAMP_SQL: &str =
+    "SELECT COUNT(*), MAX(point_id) FROM memory_metadata WHERE session_id = ?1";
+
+/// The stamp of `session_id`'s scope in the database.
 fn read_scope_row_stamp(
     conn: &Connection,
     session_id: &SessionId,
 ) -> Result<ScopeRowStamp, MemoryStoreError> {
     conn.query_row(
-        "SELECT COUNT(*), MAX(point_id) FROM memory_metadata WHERE session_id = ?1",
+        SCOPE_ROW_STAMP_SQL,
         params![session_id.to_string()],
         |row| {
             Ok(ScopeRowStamp {
@@ -3322,6 +3327,36 @@ mod tests {
                 .len(),
             5,
             "the unmatchable entries are durable rows all the same"
+        );
+    }
+
+    /// What a publisher reads of a scope before it extends a live index
+    /// comes from the scope's index entries alone: the read does not visit
+    /// the scope's rows.
+    #[test]
+    fn the_scope_row_stamp_is_read_from_the_scope_index_alone() {
+        let dir = TempDir::new().unwrap();
+        let memory_dir = dir.path().join("memory");
+        drop(HnswMemoryStore::open(&memory_dir).unwrap());
+        let conn = Connection::open(memory_dir.join("memory.sqlite3")).unwrap();
+        let mut explain = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {SCOPE_ROW_STAMP_SQL}"))
+            .unwrap();
+        let plan = explain
+            .query_map(params![SessionId::new().to_string()], |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            plan.len(),
+            1,
+            "one step, a search of the scope's index: {plan:?}"
+        );
+        assert!(
+            plan[0].contains("USING COVERING INDEX idx_memory_metadata_session_id"),
+            "{plan:?}"
         );
     }
 

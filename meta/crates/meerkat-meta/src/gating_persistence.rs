@@ -32,6 +32,9 @@ pub(crate) struct GatingStatePersistence {
     written: tokio::sync::Mutex<Option<String>>,
     /// Ends the writer task ([`Self::spawn`]) between two writes.
     stop: tokio::sync::Notify,
+    /// Test seam ([`Self::fail_writes_for_test`]).
+    #[cfg(test)]
+    fail_writes: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for GatingStatePersistence {
@@ -89,6 +92,8 @@ impl GatingStatePersistence {
             store: Arc::clone(store),
             written: tokio::sync::Mutex::new(document),
             stop: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            fail_writes: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -105,6 +110,11 @@ impl GatingStatePersistence {
             }
         };
         if written.as_deref() == Some(document.as_str()) {
+            return;
+        }
+        #[cfg(test)]
+        if self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
+            tracing::warn!("the gating state was not written: a test made the write fail");
             return;
         }
         match self
@@ -168,5 +178,14 @@ impl GatingStatePersistence {
     #[cfg(test)]
     pub(crate) async fn hold_writes_for_test(&self) -> tokio::sync::MutexGuard<'_, Option<String>> {
         self.written.lock().await
+    }
+
+    /// Test seam: while `fail` is set, the write of a state that changed
+    /// fails as one the store refused, and the state last written stays
+    /// stored.
+    #[cfg(test)]
+    pub(crate) fn fail_writes_for_test(&self, fail: bool) {
+        self.fail_writes
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
     }
 }

@@ -35722,6 +35722,216 @@ mod steward_promotion_gate_tests {
         let _ = launch.shut_down().await;
     }
 
+    /// An approval whose record the store cannot take is not applied. While
+    /// the write of the gating state fails, an approval that was decided
+    /// publishes nothing: the promotion waits with its staged batch, and
+    /// the stored state still holds the gate as pending. Nothing tells the
+    /// steward again in that process. The gateway writes its gating state
+    /// when it shuts down, and the next start, whose stored state holds the
+    /// approval, applies it, once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_approval_whose_record_the_store_cannot_take_is_applied_at_the_next_start() {
+        let launch = Launch::first().await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        launch.gate_is_stored(&pending_id).await;
+        let writer = launch
+            .runtime
+            .gating_state_writer_for_test()
+            .await
+            .expect("the launch keeps its gating state across restarts");
+        writer.fail_writes_for_test(true);
+        let decided = launch.decide(&pending_id, OTHER, "approve").await;
+        assert!(decided["error"].is_null(), "{decided}");
+        tokio::time::sleep(A_MOMENT).await;
+        launch.nothing_applied(&pending_id, &note).await;
+        assert!(
+            launch
+                .state
+                .gating_state()
+                .await
+                .pending
+                .iter()
+                .any(|request| request.pending_id == pending_id),
+            "the stored gating state does not hold the approval"
+        );
+
+        writer.fail_writes_for_test(false);
+        let launch = launch.restart().await;
+        assert_eq!(launch.settled_at_start, 1, "the start applies the approval");
+        assert_eq!(launch.promotion(&pending_id), "committed");
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+        let launch = launch.restart().await;
+        assert_eq!(launch.settled_at_start, 0, "a later start settles nothing");
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+        let _ = launch.shut_down().await;
+    }
+
+    /// A start settles nothing while it cannot store its gating state. The
+    /// gate of a promotion is rejected in a launch whose steward does not
+    /// listen, while the write of the gating state fails: the owner of the
+    /// process holds the rejection, and the stored state still holds the
+    /// gate as pending. The steward starts to listen then, as at a start:
+    /// nothing is settled, and the promotion waits with its staged batch.
+    /// The gateway writes its gating state when it shuts down, and the next
+    /// start settles the promotion by the rejection it finds stored.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_that_cannot_store_its_gating_state_settles_nothing() {
+        let launch = Launch::start(State::new(), json!({}), Steward::NotListening).await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        launch.gate_is_stored(&pending_id).await;
+        let writer = launch
+            .runtime
+            .gating_state_writer_for_test()
+            .await
+            .expect("the launch keeps its gating state across restarts");
+        writer.fail_writes_for_test(true);
+        let rejected = launch.decide(&pending_id, OTHER, "reject").await;
+        assert!(rejected["error"].is_null(), "{rejected}");
+        assert_eq!(
+            serve_steward_promotion_gates(&launch.runtime, &launch.steward).await,
+            0,
+            "nothing is settled while the rejection is not stored"
+        );
+        launch.nothing_applied(&pending_id, &note).await;
+        assert!(
+            launch
+                .state
+                .gating_state()
+                .await
+                .pending
+                .iter()
+                .any(|request| request.pending_id == pending_id),
+            "the stored gating state does not hold the rejection"
+        );
+
+        writer.fail_writes_for_test(false);
+        let launch = launch.restart().await;
+        assert_eq!(
+            launch.settled_at_start, 1,
+            "the start settles by the rejection"
+        );
+        assert_eq!(launch.promotion(&pending_id), "denied");
+        assert!(launch.shared_titles().await.is_empty());
+        let _ = launch.shut_down().await;
+    }
+
+    /// Every observer of a runtime that keeps its gating state is told of
+    /// the end of a gate once the state that records it is stored, not only
+    /// the steward: a Rust host registers its own. While no write of the
+    /// state can go on, the observer is not told of a rejection that was
+    /// decided; once the write goes on it is told, once. While the write
+    /// fails it is not told of the next end. An observer of a runtime that
+    /// keeps its gating state in memory only is told inside the call that
+    /// ends the gate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_observer_is_told_of_the_end_of_a_gate_once_its_record_is_stored() {
+        use crate::runtime::{GatingResolutionNotice, GatingResolutionObserver};
+
+        #[derive(Default)]
+        struct Told(std::sync::Mutex<Vec<String>>);
+        impl GatingResolutionObserver for Told {
+            fn on_gating_resolution(&self, notice: &GatingResolutionNotice) {
+                self.0
+                    .lock()
+                    .expect("the ends told")
+                    .push(notice.pending_id.clone());
+            }
+        }
+        impl Told {
+            fn ends(&self) -> Vec<String> {
+                self.0.lock().expect("the ends told").clone()
+            }
+        }
+        /// A request the host must decide, asked of the launch's gating
+        /// owner: its pending id.
+        async fn ask(launch: &Launch, action: &str) -> String {
+            launch
+                .runtime
+                .evaluate_gating_action(crate::runtime::GatingEvaluateRequest {
+                    action: action.to_string(),
+                    actor_id: "requester".to_string(),
+                    risk_tier: crate::runtime::GatingRiskTier::R3,
+                    rationale: None,
+                    requested_approver: None,
+                    approval_recipient: None,
+                    approval_channel: None,
+                    approval_timeout_ms: Some(HALF_AN_HOUR_MS),
+                    entity: Some("front-desk".to_string()),
+                    topic: Some(action.to_string()),
+                })
+                .await
+                .pending_id
+                .expect("a pending request")
+        }
+
+        let launch = Launch::start(State::new(), json!({}), Steward::NotListening).await;
+        let told = Arc::new(Told::default());
+        launch
+            .runtime
+            .register_gating_resolution_observer(told.clone())
+            .await;
+        let writer = launch
+            .runtime
+            .gating_state_writer_for_test()
+            .await
+            .expect("the launch keeps its gating state across restarts");
+
+        let first = ask(&launch, "a first action").await;
+        launch.gate_is_stored(&first).await;
+        let held = writer.hold_writes_for_test().await;
+        let rejected = launch.decide(&first, OTHER, "reject").await;
+        assert!(rejected["error"].is_null(), "{rejected}");
+        tokio::time::sleep(A_MOMENT).await;
+        assert!(
+            told.ends().is_empty(),
+            "the rejection is not stored yet, and nobody is told of it"
+        );
+        drop(held);
+        crate::test_wait::poll_until(
+            "the observer is told of the rejection once it is stored",
+            crate::test_wait::STRUCTURAL_BACKSTOP,
+            async || told.ends() == vec![first.clone()],
+        )
+        .await;
+        assert!(
+            launch.state.gating_state().await.pending.is_empty(),
+            "the stored gating state holds the rejection"
+        );
+
+        let second = ask(&launch, "a second action").await;
+        launch.gate_is_stored(&second).await;
+        writer.fail_writes_for_test(true);
+        let rejected = launch.decide(&second, OTHER, "reject").await;
+        assert!(rejected["error"].is_null(), "{rejected}");
+        tokio::time::sleep(A_MOMENT).await;
+        assert_eq!(
+            told.ends(),
+            vec![first],
+            "an end that is not stored is told to nobody"
+        );
+        writer.fail_writes_for_test(false);
+        let state = launch.shut_down().await;
+
+        state.store_gating_document(Some("no gating state")).await;
+        let launch = Launch::start(state, json!({}), Steward::NotListening).await;
+        let told = Arc::new(Told::default());
+        launch
+            .runtime
+            .register_gating_resolution_observer(told.clone())
+            .await;
+        let third = ask(&launch, "a third action").await;
+        let rejected = launch.decide(&third, OTHER, "reject").await;
+        assert!(rejected["error"].is_null(), "{rejected}");
+        assert_eq!(
+            told.ends(),
+            vec![third],
+            "a runtime that keeps its gating state in memory only tells inside the call"
+        );
+        let _ = launch.shut_down().await;
+    }
+
     /// A gateway whose store failed while it applied an approval: a dream
     /// asks the promotion of a proposal, the host approves the gate, and
     /// the store's write of that approval fails after the batch, inside

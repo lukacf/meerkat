@@ -7,8 +7,145 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Python and TypeScript SDKs: token usage is typed on the two completion
+  events. `usage` on `run_completed` is the session's total to date, not
+  this run's share, and `usage` on `turn_completed` is one model call's
+  counters. A host reads both from the agent stream and the mob stream
+  (`subscribe_agent` and `subscribe_mob`, `subscribeAgent` and
+  `subscribeMob`) without the raw event; until now the typed events
+  dropped the member. Both SDKs export `TurnUsage`, `CumulativeUsage` and
+  `ProviderTokenAccounting`.
+  - The two values have a type each, named as on the wire.
+    `TurnCompleted.usage` is a `TurnUsage`: that call's counters and, in
+    `accounting`, the provider, the model and the input presented to the
+    model. A run that calls tools has one `turn_completed` for every model
+    call. `RunCompleted.usage` is a `CumulativeUsage`: the same counters
+    for the session, and no `accounting`.
+  - A session's first run: the total equals the run. Later runs: the total
+    also holds the session's earlier runs, and a member's runs share its
+    session. Take the latest value and never add two. The SDKs do not
+    make a run's share for you, because the runtime publishes none: add
+    `accounting.presented_tokens` and `output_tokens` over the run's turn
+    events. The SDK pages have a worked example.
+  - Missing is not zero. A turn whose provider reported no usage has no
+    `usage` (`None` in Python, absent in TypeScript), and an optional
+    counter that was not reported stays unreported; a reported `0` stays
+    `0`. The gateway always sends the session's total on `run_completed`,
+    so on a session with no measured call that total reads zero: missing
+    and zero are told apart on the turn events, not on the total.
+  - The SDKs compute nothing. A supplied usage that does not fit (a counter
+    that is not a non-negative integer, a required counter missing, an
+    incomplete accounting on a call, and in TypeScript a counter above
+    `Number.MAX_SAFE_INTEGER`) is left out: the event is delivered with
+    its other fields, the stream goes on, and the SDK warns once for that
+    event (the `meerkat_meta` logger in Python, `console.warn` in
+    TypeScript). Members a newer gateway adds are ignored.
+  - Nothing changes on the wire or in the gateway. In Python `usage` is
+    the last field of `RunCompleted` and `TurnCompleted`, so positional
+    construction and positional patterns keep their meaning. See
+    [Token usage on completion events](docs/sdks/python.mdx#token-usage-on-completion-events)
+    and [Token usage payload](docs/concepts/events.mdx#token-usage-payload).
+
 ### Fixed
 
+- Console: `meta/capabilities` on `/console/rpc` now lists a method that
+  acts on one agent to a caller whose access rule gives its action through
+  a resource selector (`agents`, `roles`, `match_labels` or `mobs`). The
+  methods are the changes and reads of one long-term agent
+  (`meta/identity/update`, `archive`, `unarchive`, `adopt`, `remove`, `get`,
+  `tools` and `plan`) and the methods that make a member under a name the
+  request gives it (`meta/ensure_member`, `meta/spawn_helper`,
+  `meta/attach_existing_session`, `meta/fork_member` and
+  `meta/fork_helper`). They were listed to an administrator, and to any
+  other caller only by a rule with no selector, though the gateway served
+  the call of a caller whose rule selects the agent. The stock Console
+  sends a command only when its method is listed, so for such a person a
+  change of an agent the rule selects ended in the browser with nothing
+  sent; a client that called the method without reading the list was
+  served. A mob other than the default one was affected for every person
+  who is no administrator: a rule reaches such a mob only by listing it in
+  `mobs`, which is a selector, so the list followed only what a rule with
+  no selector gave that person in the default mob. Such a method is now
+  listed to a caller an allow rule gives its action, whatever the rule
+  selects, and `meta/identity/plan` also to a caller who is listed a create
+  or a change it could plan. A caller a `deny` rule with no selector takes
+  the action from is not listed the method, since that rule refuses the
+  action on every agent. The list can still name a method to a caller who
+  is given it on no agent of the mob a call names: where a `deny` rule
+  with a selector (which the list does not read) refuses every agent an
+  allow selects, where an allow names an agent no record holds, and where
+  an allow reaches another mob only (the Console has one list for all its
+  mobs). The gateway refuses such a call as before: every call is judged
+  on the agent it names, and no method is taken from a list. A Console
+  whose access rules are not enforced, or that has no access
+  configuration, lists what it listed. `meta/identity/list`, `directory`,
+  `operation` and `withdraw` name no agent and are still listed, and
+  served, only to an administrator and to a caller who views agents by a
+  rule with no selector. So in the stock Console a person whose rule gives
+  `agent.view` and the change's action on the agents it selects can now
+  archive and remove such an agent (those dialogs read the agent and the
+  plan of the change). The edit form still does not work for that person,
+  since it reads the directory first, and neither does the list of
+  archived agents (and with it the unarchive), nor the read and the
+  withdrawal of a change that waits for a decision.
+
+- **A scheduled fire addressed to a member by name is read against the
+  member that holds the name now.** A launch reads such a fire against its
+  record of who held each member name and when, which follows the mob's
+  journal. Where that record has not yet read the journal up to the member
+  that holds the name now, it reads those rows first, and the fire is then
+  delivered or ended as before, instead of being decided from the earlier
+  state. Where the journal cannot be read at that moment, or holds more
+  rows than one read takes (2,048), or the mob does not answer within five
+  seconds, the fire is kept and asked again, as where the record has not
+  read the journal at all; a Console caller's scheduled send that comes due
+  then is not sent for that occurrence. On a long journal a member seated
+  long ago and seated again just now can be thousands of rows from the row
+  the read starts at, so more than one ask is usual there; where the
+  launch's own reader of the journal stays behind for the whole misfire
+  window and more than about 12,000 rows are to be read, the fire ends as
+  misfired, with a warning, and the read goes on at the schedule's next
+  fire. Where two asks for one name overlap, the next read goes on from the
+  one that got further. The follower of a private member's end leaves a
+  schedule created after the retirement began as it is while the record has
+  not read up to the member that holds the name, and its fire is read anew.
+
+- Console: a gateway's processor use, and with it the time its members'
+  tool rounds take, grew with every message or notice delivered to a member
+  while it was running: a peer message, request or response sent with
+  handling mode `steer`, a lifecycle notice, an external event, a flow
+  step, the record of a job's end. It did so in every release since 0.9.0.
+  Each such delivery is recorded as a boundary append and asks for a pass
+  over the member's session history, and each pass asked the runtime store
+  again about every boundary append the session had ever taken, with up to
+  four store operations for each. A pass now asks only about the appends
+  whose outcome is not final: one that a pass read on an input in a
+  terminal phase with its completion finalized is not asked about again
+  while its runtime stays registered and its member holds the session. The
+  passes that events and sweeps ask for are held apart as well: one pass of
+  a session runs at a time, at most one more is owed, and the next starts
+  no sooner than four times the last one's duration after it, five seconds
+  at most; an event that arrives inside that time is shown by the next
+  pass, at most five seconds later. A pass that fails because the Console
+  log changed under it (`retry required` in the gateway's log) is run again
+  under the same rule, after a wait that doubles for each such pass in a
+  row, thirty seconds at most. Until now every sweep ran it again, which
+  kept an idle gateway busy beside a second writer of its Console log.
+  What stands: every pass still builds the whole list of a session's
+  settled appends and writes it into each notice snapshot; a session that
+  left the cache of 16 sessions is scanned again from its stored frames;
+  the first pass of a session after a gateway start asks about each
+  recorded append once; and a commit to the Console log by a connection
+  other than the gateway's (a truncating checkpoint, ANALYZE, optimize,
+  VACUUM or a write from outside) still makes every session's pass run
+  again, now no more often than the floor allows. One change in what the
+  Console shows: a notice whose append a pass read as final stays settled
+  until its runtime is registered again or the gateway restarts, where a
+  later read that could not answer (a degraded session, a failed store
+  read, a governed input whose result may no longer be disclosed) used to
+  turn it provisional again.
 - Agent memory: a contextual recall reads words with letters outside
   ASCII as whole words, which changes the records it selects for such
   text. Until now every character outside ASCII ended a word. A query made
@@ -54,59 +191,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     this way.
   - No stored record changes, and tags are stored as before. See
     [Reading agent memory](docs/concepts/memory.mdx#reading-agent-memory).
-- **Memory stage prompts are made in one pass, and a distill call sends its
-  evidence once.** Two defects in how the distiller, the memory steward and
-  the hygienist made a prompt from their prompt bundle are fixed.
-  - The distiller's bundle opens with a comment for the people who maintain
-    it. The comment names the bundle's placeholders, and it was filled like
-    the rest of the bundle. Every extraction therefore sent the agent's
-    record list, the list of deleted records and the transcript window
-    twice, the first copy ahead of the instructions. A distill call now
-    sends each once, which is about half the input for a full transcript
-    window. The instructions, the three sections and the output contract
-    are sent as before; only the comment is no longer sent. The hygienist's
-    bundle has the same kind of comment and sent its transcript and its
-    protected spans twice.
-  - Each stage replaced one placeholder after another over the whole text
-    built so far, so text it had just put in was read again. A record whose
-    title held the name of a placeholder filled later, such as
-    `Release notes {{transcript}}`, had that name replaced by the section
-    it stands for: in the distiller by the deleted records or the
-    transcript window; in the steward's request for evidence, usage audit
-    and consolidation by the signals, the request budget, the evidence
-    windows, the usage verdicts or the gathered evidence; in the hygienist,
-    a transcript message that held `{{protected_ranges}}` by the protected
-    spans. Each placeholder is now replaced where it stands in the bundle,
-    and text from a record, a transcript or a proposal is never read as a
-    placeholder.
-
-  For text that holds no placeholder name, every request of a steward dream
-  is byte-identical to before. No bundle file changed. The calibration
-  scorecard was not rerun for this change (it needs live providers), so
-  what a model does with the shorter distiller request is not measured
-  here. The hygienist is parked: the gateway refuses every option that
-  would switch it on, so its part changes nothing for a deployment that has
-  not built that stage in through the Rust crate.
-- **A profile's own prompt bundle must hold each placeholder below the
-  comment it opens with.** This concerns a host that loads a distiller or
-  hygienist calibration profile from a file (`DistillerProfile::load`,
-  `HygienistProfile::load`, and the calibration tools when their input
-  names a `profile_path`). A gateway uses the embedded bundles and is not
-  affected. An HTML comment that such a bundle opens with, after its title,
-  is no longer sent, like the comment of the embedded bundles. The loader
-  refuses a bundle that lacks a placeholder, and that check now looks at
-  the bundle as it is sent. A bundle that names a placeholder in its
-  opening comment and nowhere else used to pass, and the comment was sent
-  filled. It is now refused at the moment the profile is loaded, with the
-  existing profile error, which names the bundle and the placeholder:
-
-  ```text
-  distiller profile error: prompt bundle 'prompts/own.md' is missing placeholder `{{recent_tombstones}}`
-  ```
-
-  The hygienist's error is the same text after `hygienist profile error:`.
-  To keep such a bundle, write the placeholder into the bundle's text below
-  the comment, at the place where its content belongs in the prompt.
 - **`meta/identity/warm` no longer waits for a member's run to end.** A
   member's session answers a read of its live tools between two of its
   commands, and a run is one command from its start to its terminal. A warm
@@ -162,6 +246,114 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   waits for a member's run, and the record of a restored member always
   lists the tools its runs are offered. A wake or a delivery that publishes
   a held member's tools writes the record the same way.
+- The documentation of `meta/mob_status` said more than the read does. It
+  said that the mob records a member's work in flight and health class
+  when the member's status is read (`meta/member_status`). The mob records
+  them when a status read observes the member: the member's session answers
+  the read within the short time the read waits for it. A member in a turn
+  answers only when the turn ends, so a status read that meets it in a turn
+  longer than that wait is answered with the run state the runtime reports
+  and `progress.health` `unknown`, and records nothing. `meta/mob_status`
+  then answers the facts of the last status read that observed the member,
+  or `never_observed` when none has, however often the member's status was
+  read. The API reference now says so. Behaviour is unchanged.
+- **Memory stage prompts are made in one pass, and a distill call sends its
+  evidence once.** Two defects in how the distiller, the memory steward and
+  the hygienist made a prompt from their prompt bundle are fixed.
+  - The distiller's bundle opens with a comment for the people who maintain
+    it. The comment names the bundle's placeholders, and it was filled like
+    the rest of the bundle. Every extraction therefore sent the agent's
+    record list, the list of deleted records and the transcript window
+    twice, the first copy ahead of the instructions. A distill call now
+    sends each once, which is about half the input for a full transcript
+    window. The instructions, the three sections and the output contract
+    are sent as before; only the comment is no longer sent. The hygienist's
+    bundle has the same kind of comment and sent its transcript and its
+    protected spans twice.
+  - Each stage replaced one placeholder after another over the whole text
+    built so far, so text it had just put in was read again. A record whose
+    title held the name of a placeholder filled later, such as
+    `Release notes {{transcript}}`, had that name replaced by the section
+    it stands for: in the distiller by the deleted records or the
+    transcript window; in the steward's request for evidence, usage audit
+    and consolidation by the signals, the request budget, the evidence
+    windows, the usage verdicts or the gathered evidence; in the hygienist,
+    a transcript message that held `{{protected_ranges}}` by the protected
+    spans. Each placeholder is now replaced where it stands in the bundle,
+    and text from a record, a transcript or a proposal is never read as a
+    placeholder.
+
+  For text that holds no placeholder name, every request of a steward dream
+  is byte-identical to before. No bundle file changed. The calibration
+  scorecard was not rerun for this change (it needs live providers), so
+  what a model does with the shorter distiller request is not measured
+  here. The hygienist is parked: the gateway refuses every option that
+  would switch it on, so its part changes nothing for a deployment that has
+  not built that stage in through the Rust crate.
+- **A profile's own prompt bundle must hold each placeholder below the
+  comment it opens with.** This concerns a host that loads a distiller or
+  hygienist calibration profile from a file (`DistillerProfile::load`,
+  `HygienistProfile::load`, and the calibration tools when their input
+  names a `profile_path`). A gateway uses the embedded bundles and is not
+  affected. An HTML comment that such a bundle opens with, after its title,
+  is no longer sent, like the comment of the embedded bundles. The loader
+  refuses a bundle that lacks a placeholder, and that check now looks at
+  the bundle as it is sent. A bundle that names a placeholder in its
+  opening comment and nowhere else used to pass, and the comment was sent
+  filled. It is now refused at the moment the profile is loaded, with the
+  existing profile error, which names the bundle and the placeholder:
+
+  ```text
+  distiller profile error: prompt bundle 'prompts/own.md' is missing placeholder `{{recent_tombstones}}`
+  ```
+
+  The hygienist's error is the same text after `hygienist profile error:`.
+  To keep such a bundle, write the placeholder into the bundle's text below
+  the comment, at the place where its content belongs in the prompt.
+- A candidate launch (`mob_composition.authority = "candidate"`) no longer
+  changes the gating state it shares with the authoritative launch.
+  - It kept that state like any launch: it wrote it as soon as it started,
+    after every change of its own gating owner and at its shutdown. So it
+    recorded in the store, in place of the launch that holds the request,
+    the timeout of every request whose deadline had passed; the
+    authoritative launch then found nothing left to time out, and told
+    nobody who waited on the request. A candidate now reads the stored
+    state and writes none of it.
+  - Its gating owner is frozen. `meta/gating/pending` and
+    `meta/gating/audit` show the stored state as it is: a request whose
+    deadline has passed is still pending there, with no timeout row, until
+    the authoritative launch applies it at its own start. One `candidate
+    launch census` warning counts the requests already past their
+    deadline as the candidate starts. The `retention` its audit reads
+    report is unchanged.
+  - It refuses `meta/gating/evaluate` in every risk tier with `-32047`
+    `candidate_launch`, before its params are read. It refused only an R3
+    action that named an approval route, and answered every other
+    evaluation: an R0 to R2 action got its answer and an audit row, and an
+    R3 action became a pending approval, both in the shared gating state,
+    where nothing on the candidate could decide it. A tool that evaluates
+    a gating action against a candidate now gets the typed refusal.
+  - An evaluation a host makes in the candidate's own process, through the
+    Rust API, answers `safe_draft` with the fallback reason
+    `candidate_launch` and is recorded nowhere.
+  - An authoritative launch behaves as before. See
+    [Pending approval](docs/concepts/gating.mdx#pending-approval).
+- A candidate launch (`mob_composition.authority = "candidate"`) no longer
+  moves the mob event cursor it shares with the authoritative launch, and
+  no longer writes idle-retire opt-ins to the metadata store.
+  - Its event pump wrote the cursor for every mob event it was shown, up
+    to the first end of a member private to a person. The authoritative
+    launch then resumed after those events and was never shown them. One
+    effect: the idle-retire opt-in of a member retired meanwhile was
+    released by the candidate, in the store, in the authoritative launch's
+    place.
+  - A candidate now writes the cursor for no event: every mob event it is
+    shown is shown again to the authoritative launch at its next start.
+    One `candidate launch census` warning names the first such event.
+  - A candidate attaches no idle-retire opt-in store: none it records,
+    releases or carries is written there, and its event pump releases
+    none.
+  - An authoritative launch behaves as before.
 
 ### Security
 
@@ -171,6 +363,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and `meta-store-conformance`) now require `serde_json` 1.0.157; they
   accepted any 1.x release, so a build that resolves `serde_json` with a
   lock of its own could keep an earlier version.
+
+### Upgrade notes
+
+- Candidate launches. A gateway launched as a candidate
+  (`mob_composition.authority = "candidate"`) refuses `meta/gating/evaluate`
+  in every risk tier with `-32047` (`candidate_launch`); it used to answer
+  every evaluation but an R3 action that named an approval route. A tool
+  that evaluates gating actions against a candidate gateway now gets that
+  refusal: send the evaluation to the authoritative launch.
 
 ## [0.9.21] - 2026-12-07
 

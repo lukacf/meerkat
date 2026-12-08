@@ -295,6 +295,25 @@ fn validate_gating_snapshot(snapshot: &GatingStateSnapshot) -> Result<(), Gating
     Ok(())
 }
 
+/// The `fallback_reason` of the safe draft a frozen owner answers an
+/// evaluation with ([`MetaRuntimeHandle::freeze_gating`]): the launch does
+/// not speak for its composition. It is the name the RPC surfaces refuse a
+/// candidate's changes under.
+const GATING_FROZEN_FALLBACK_REASON: &str = "candidate_launch";
+
+impl GatingStateSnapshot {
+    /// How many of this state's pending approvals are past their deadline
+    /// now, by the clock a gating owner judges a deadline with: the ones an
+    /// owner restored from it resolves as timed out at its restore.
+    pub(crate) fn pending_past_deadline(&self) -> usize {
+        let now_ms = gating_time_ms();
+        self.pending
+            .iter()
+            .filter(|entry| now_ms >= entry.deadline_at_ms)
+            .count()
+    }
+}
+
 impl MetaRuntimeHandle {
     /// Export canonical gating state after applying owner timeout transitions.
     pub fn gating_state_snapshot(&mut self) -> GatingStateSnapshot {
@@ -313,9 +332,29 @@ impl MetaRuntimeHandle {
         }
     }
 
+    /// Freeze this owner, for a launch that does not speak for its
+    /// composition: from here on it holds the gating state it is restored
+    /// from and changes none of it.
+    ///
+    /// It applies no deadline: an approval past its deadline stays pending
+    /// in its reads, as the stored state holds it, and no notice of a
+    /// timeout goes out. It gives no evaluation: one asked of it answers a
+    /// safe draft whose fallback reason is `candidate_launch`, and is
+    /// recorded nowhere. And it gives up its epoch, so it mints no gate
+    /// identity: a decision or a withdrawal is refused
+    /// ([`GatingIdUnavailable::EpochUnavailable`]) and leaves the request
+    /// pending. The launch that speaks for the composition resolves what a
+    /// frozen owner left.
+    pub(crate) fn freeze_gating(&mut self) {
+        self.gating_frozen = true;
+        self.gating_epoch = None;
+    }
+
     /// Restore trusted host persistence before any gating action is evaluated.
     /// Validation is atomic, and expired entries resolve through the existing
-    /// owner timeout path instead of becoming silently approved or renewed.
+    /// owner timeout path instead of becoming silently approved or renewed
+    /// (the owner of a launch that does not speak for its composition is
+    /// frozen and leaves them pending).
     /// Restored IDs stay as they are; this owner keeps minting under its own
     /// epoch and never continues the snapshot's sequence.
     pub fn restore_gating_state(
@@ -411,8 +450,12 @@ impl MetaRuntimeHandle {
 
     /// Apply expiry as of `now_ms`. A decision uses the same instant for its
     /// expiry check and its own timestamps, so an escalation successor can
-    /// never be created after the deadline it inherits.
+    /// never be created after the deadline it inherits. A frozen owner
+    /// applies none ([`Self::freeze_gating`]).
     fn refresh_gating_timeouts_at(&mut self, now_ms: u64) {
+        if self.gating_frozen {
+            return;
+        }
         let expired = self
             .gating_pending
             .iter()
@@ -566,6 +609,19 @@ impl MetaRuntimeHandle {
         let action = request.action.trim().to_string();
         let actor_id = request.actor_id.trim().to_string();
         let risk_tier = request.risk_tier.clone();
+        if self.gating_frozen {
+            // A frozen owner records no evaluation, so it gives none, and
+            // says why: the launch does not speak for its composition.
+            return GatingEvaluateResult {
+                action_id: String::new(),
+                action,
+                actor_id,
+                risk_tier,
+                outcome: GatingOutcome::SafeDraft,
+                pending_id: None,
+                fallback_reason: Some(GATING_FROZEN_FALLBACK_REASON.to_string()),
+            };
+        }
         let result = self
             .evaluate_gating_action_minting(request, origin)
             .unwrap_or_else(|unavailable| GatingEvaluateResult {
@@ -2785,6 +2841,110 @@ mod withdraw_tests {
             serde_json::to_value(&earlier).expect("written back"),
             serde_json::json!({ "identity": "alice" }),
             "written back as the default mob's alice"
+        );
+    }
+
+    /// The state an owner left with one request pending, its deadline
+    /// passed since.
+    fn state_with_a_request_past_its_deadline() -> (GatingStateSnapshot, String) {
+        let mut first = owner();
+        let pending_id = pend(&mut first);
+        let mut state = first.gating_state_snapshot();
+        for entry in &mut state.pending {
+            entry.deadline_at_ms = entry.created_at_ms;
+        }
+        (state, pending_id)
+    }
+
+    /// A frozen owner holds the state it is restored from and changes none
+    /// of it. A request past its deadline stays pending in its reads, with
+    /// no timeout row. An evaluation answers a safe draft and is recorded
+    /// nowhere. A decision and a withdrawal are refused and leave the
+    /// request pending. No observer is told anything.
+    #[test]
+    fn a_frozen_owner_holds_the_restored_state_and_changes_none_of_it() {
+        let (state, pending_id) = state_with_a_request_past_its_deadline();
+        let mut frozen = owner();
+        let notices = Arc::new(Notices::default());
+        frozen.register_gating_resolution_observer(notices.clone());
+        frozen.freeze_gating();
+        frozen
+            .restore_gating_state(state.clone())
+            .expect("a frozen owner restores");
+        let shown = |frozen: &mut MetaRuntimeHandle| {
+            (
+                frozen.list_gating_pending(),
+                frozen.gating_audit_after(None).entries,
+                frozen.gating_audit_entries(512),
+            )
+        };
+        let as_restored = (
+            state.pending.clone(),
+            state.audit.clone(),
+            state.audit.clone(),
+        );
+        assert_eq!(shown(&mut frozen), as_restored);
+
+        let evaluated = frozen.evaluate_gating_action(r3());
+        assert_eq!(
+            (
+                evaluated.outcome,
+                evaluated.pending_id,
+                evaluated.action_id.as_str(),
+                evaluated.fallback_reason.as_deref()
+            ),
+            (GatingOutcome::SafeDraft, None, "", Some("candidate_launch"))
+        );
+        assert_eq!(
+            frozen.decide_gating_action(decide(&pending_id, GatingDecision::Approve)),
+            Err(GatingDecideError::IdsUnavailable(
+                GatingIdUnavailable::EpochUnavailable
+            ))
+        );
+        assert_eq!(
+            frozen.withdraw_gating_action(withdraw(&pending_id, None)),
+            Err(GatingWithdrawError::IdsUnavailable(
+                GatingIdUnavailable::EpochUnavailable
+            ))
+        );
+
+        assert_eq!(shown(&mut frozen), as_restored);
+        let exported = frozen.gating_state_snapshot();
+        assert_eq!(
+            (exported.pending, exported.audit, exported.next_sequence),
+            (state.pending, state.audit, 0),
+            "a frozen owner's export holds what it was restored from, and no id of its own"
+        );
+        assert!(
+            notices.0.lock().unwrap().is_empty(),
+            "a frozen owner tells no observer anything"
+        );
+    }
+
+    /// Control: an owner that is not frozen resolves the same state at its
+    /// restore, as before. The request is no longer pending, the audit holds
+    /// its one timeout, and the observer registered by then is told.
+    #[test]
+    fn an_owner_that_is_not_frozen_resolves_a_restored_request_past_its_deadline() {
+        let (state, pending_id) = state_with_a_request_past_its_deadline();
+        let mut live = owner();
+        let notices = Arc::new(Notices::default());
+        live.register_gating_resolution_observer(notices.clone());
+        live.restore_gating_state(state).expect("restores");
+        assert!(live.list_gating_pending().is_empty());
+        let timeouts = live
+            .gating_audit_after(None)
+            .entries
+            .into_iter()
+            .filter(|entry| {
+                entry.event_type == "timeout_fallback"
+                    && entry.pending_id.as_deref() == Some(pending_id.as_str())
+            })
+            .count();
+        assert_eq!(timeouts, 1);
+        assert_eq!(
+            notices.0.lock().unwrap().clone(),
+            vec![(pending_id, false, "timeout_fallback".to_string())]
         );
     }
 }

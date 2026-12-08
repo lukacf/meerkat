@@ -65,6 +65,13 @@ pub const WORK_ORDER_GUIDANCE_VERSIONS: &[WorkOrderGuidanceVersion] = &[
         version: 4,
         content_sha256: "sha256:a1b5cb57ee4120546c2a733c8bad96456caadda66b52a126817d99a952ee9b36",
     },
+    // Version 5 bounds an acceptor's read of its pending offers as version
+    // 2 bounded an offerer's read of its order: once when a turn begins and
+    // when a party tells of an order, never in a loop.
+    WorkOrderGuidanceVersion {
+        version: 5,
+        content_sha256: "sha256:b3c10c649bde25824152d949aa2e1b5608288ec022080b4ae12b6a1f49ab463d",
+    },
 ];
 
 /// The version of the guidance this build holds: the last row of
@@ -387,12 +394,17 @@ mod tests {
     #[test]
     fn the_text_states_how_work_is_taken_and_closed() {
         let text = text();
+        // An offer wakes nobody: an acceptor that looks for one by reading
+        // its pending offers again and again spends its turn on reads that
+        // answer nothing. The read has its two occasions and is never made
+        // in a loop, as the offerer's read of its order is not.
+        let pending = WorkOrderToolContract::Pending.name();
         assert!(
-            text.contains(
-                "When you start work, and whenever a party tells you of an order, call \
-                 `workgraph_order_pending`."
-            ),
-            "the text says when to read the pending offers"
+            text.contains(&format!(
+                "Call `{pending}` once when your turn begins and when a party tells you of an \
+                 order, never in a loop."
+            )),
+            "the text says when to read the pending offers, and that the read is no loop"
         );
         assert!(
             text.contains("do not start ordered work before you accepted it"),

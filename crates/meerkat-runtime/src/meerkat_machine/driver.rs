@@ -4,6 +4,10 @@
 #[path = "checkpoint_completion_tests.rs"]
 mod checkpoint_completion_tests;
 
+#[cfg(all(test, feature = "sqlite-store"))]
+#[path = "live_token_recovery_tests.rs"]
+mod live_token_recovery_tests;
+
 use std::sync::Arc;
 
 use meerkat_core::lifecycle::{CoreApplyFailureCause, InputId, RunBoundaryReceipt, RunId};

@@ -35,7 +35,118 @@ them.
 
 ## [Unreleased]
 
+### Added
+
+- `meerkat-store-conformance`: the host store chapter's
+  `an_acquire_dropped_part_way` row, after
+  `reacquire_lists_another_writers_commits`. Once every lease lapsed, the
+  holder's exclusive acquire on its own handle is polled once and dropped,
+  as Core drops an acquire of its re-acquire at its timeout, and the holder
+  acquires again on that handle. The store says what the dropped call left
+  by how it answers a commit and a renew of the holder's own token: it
+  serves them, or answers `Unavailable` (an unfinished acquire stands above
+  the token, no higher token is granted, nothing of the batch was applied
+  and the renew gave its caller no lease), or answers `FencedOut` naming
+  the token it granted the dropped call, which must renew as the current
+  token does. After `Unavailable` a new process acquires exclusively, and
+  the unfinished acquire must not stand in its way: it must be granted, or
+  be held by a higher token the store granted meanwhile, so a lease is live
+  in every case; where the refused renew left a lease that other processes
+  count, it is first held by the holder's own token, and acquires again
+  once every lease lapsed again. The handle's next exclusive acquire must
+  then answer `Held` naming the live holder or a later one, never a grant,
+  and the takeover after it a token above every token the store named, with
+  the holder's remaining lease. A commit acknowledged while no higher token
+  was granted must stay visible to the end, and a refused one must show
+  nowhere. An acquire that answers at its first poll is not dropped, and the
+  row checks nothing more. A pass is necessary, not proof: Core's timeout
+  can drop an acquire at any of its waits, and the row drops it at the
+  first, so it sees what a handle keeps only as far as the acquire got by
+  then. The row can fail a store that passed the chapter before (see
+  Upgrade notes), and it calls `HostStoreFactory::lapse_fence_leases` once
+  more, four times in the chapter, and a fifth time for a store whose
+  refused renew left a lease, so a factory that waits leases out runs one
+  lease longer, or two. The crate's tests run the reference store behind a
+  handle whose acquire stops part way. Five shapes must pass: one for each
+  answer to the holder's own token, one that records the renew it refuses,
+  and one whose store grants the dropped call before the next process
+  acquires. The handles that must fail the row answer a later acquire from
+  what they kept of the dropped one (the grant it was given, the decision
+  that it may go on, the lease it read), or name a token nobody was
+  granted: in `FencedOut` to the holder's token, or as the holder in
+  `Held`.
+
+- `MobBuilder::create_or_destroy` (`meerkat-mob`): a create that destroys
+  the mob it created when it fails after it wrote the mob's creation. The
+  mob is resumed only to be torn down, with its destroy admitted before
+  anything of it starts, and the host's activation hook is not asked. The
+  failure is a `MobCreateFailure`: the create's own error, and
+  `creation_kept`, which is set when that destroy could not complete and the
+  storage still holds the mob. `MobBuilder::create` is unchanged for such a
+  failure: it leaves the mob created and not started, and a retry is
+  `MobBuilder::resume`.
+
+- `meerkat-core`: the documentation of `HostStore::acquire_fence` and the
+  host store reference say that a store whose acquire takes several store
+  calls may keep the progress of an unfinished acquire in its handle and go
+  on with it in the handle's next `acquire_fence` call, and under which
+  conditions. They also say what such a store answers while its acquire is
+  unfinished. A commit or a renew of the lower token answers `Unavailable`
+  where the store does not serve the call, and `FencedOut`, naming the
+  granted token, only once a higher token is granted. Another handle's
+  acquire is answered as any acquire is, never `Unavailable` because the
+  first one is unfinished. This spells out what `Unavailable` and
+  `FencedOut` already mean for such a store, and their own texts say it
+  now: `FencedOut` names a token the store granted, and `Unavailable` means
+  that nothing of a batch was applied and that an acquire was granted no
+  token. A renew that answers `Unavailable` gives its caller no lease; a
+  lease the store recorded before it refused the renew may still count for
+  other processes, for no longer than the declared lease.
+  `HostStore::renew_fence` names the renews a store refuses in the same
+  words.
+
+### Changed
+
+- **The self-tests that run on every CI event fit a pull request's budget
+  again.** The two jobs that run the planner's self-tests on every event
+  (`make ci-lanes-selftest`, `make path-classifier-selftest`) had grown to
+  15 to 23 minutes each on a hosted runner, past the gate's 18 minutes of
+  lane execution, so the `CI gate` failed pull requests whose every job had
+  passed. Nothing they check was dropped. Each Make target runs its
+  independent groups of scripts at once; the lane classifier's contracts
+  are shared out over worker processes (`scripts/ci-selftest-sections.mjs`,
+  each block run by exactly one worker); the planner counts a package's Rust
+  lines in bytes and keeps the count between plans, under the listing of the
+  directory's `.rs` files; the reader guard scans the sources in about half
+  the time and memory, and its contract test runs two scans at a time; and
+  the gate rows that run the TLC lane over a stand-in tlc start their
+  independent runs at once, in two groups
+  (`scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows`) that the path
+  classifier target runs side by side. CI only.
+- The work order guidance (the built-in `work-orders` skill, now version 5)
+  and the description of `workgraph_order_pending` say when an agent reads
+  the offers made to it: once when its turn begins and when a party tells it
+  of an order, never in a loop and not between tool calls. The guidance said
+  "when you start work" with no bound, which a model could read as every
+  round. A session that holds the earlier text is given the new one once, as
+  a skill-context block at its next fresh run start, and keeps the earlier
+  text beside it; a session on a governed runtime, or one built without a
+  skill engine, is not given it and keeps the earlier text. The tools answer
+  as before.
+
 ### Fixed
+
+- WebRTC and WebSocket token-admission guards now require a known token before
+  selecting the consumed-token arm. This removes twenty guard overlaps while
+  preserving the released 0.9.21 error priority, including for recovered states
+  with a consumed token but no token-map entry. No new recovery invariant, input
+  or effect is introduced; unknown tokens keep their binding/not-found errors.
+
+- Image-admission guards no longer overlap when a scoped image operation is
+  already active and a new request also lacks approval or has been denied.
+  The 0.9.21 dispatch priority is preserved: scoped conflict precedes both
+  approval refusals, so no caller is answered differently. The fix removes
+  six overlapping transition pairs across Idle, Attached and Running.
 
 - Image terminal classification guards now select exactly one outcome when
   provider HTTP status and error code imply different failures. Existing
@@ -49,6 +160,47 @@ them.
   still marks the member retiring and advances the epoch once. This corrects
   a latent behavior of the public machine API; the runtime currently has no
   caller of this signal.
+
+- A mob create that answers an error leaves no mob behind. Through the
+  hosted mob set (the mob tools, `mob/create`, mobpack creates, a
+  session's delegation mob, temporary councils), a create that failed after
+  it wrote the mob's creation record left that mob in its store: the next
+  create under the id answered that the mob exists, or the quarantine of
+  its store, and a restart restored and ran a mob that no create had
+  answered for. Two causes were common: the supervisor's participant name
+  was still held by a live mob under the same id
+  (`ParticipantNameOccupied`), and the host's activation hook refused. Now:
+  - The supervisor's participant name is claimed before the create writes
+    anything, also for a direct `MobBuilder::create`. A create refused at
+    the name writes nothing, and the same create succeeds once the holder
+    has ended, as the refusal's text says.
+  - A create that fails later destroys the mob it created before it
+    answers, and the store file it made is removed. The caller is answered
+    the create's own failure, and a retry is a create.
+  - When that destroy cannot complete, the create answers
+    `MobError::MobQuarantined` (`resume_refused`), whose cause is why the
+    mob could not be destroyed. The create's own failure is not in that
+    answer: it is in two log lines that carry the mob's id (an error from
+    the builder, a warning from the hosted mob set). The store is kept as
+    found and the id is not free. Until the host is started again, nothing
+    starts the mob without an explicit retry of its restore. The
+    quarantine is not kept across a restart: the next start restores the
+    kept store like any other stored mob, so with the default restore
+    policy the mob is then managed and running without a retry, although
+    its create answered an error. A destroy clears it.
+  - A create that fails before it wrote a creation no longer leaves an
+    empty store file under the persistent root. A store file at the mob's
+    place that holds no mob is removed when the create fails, whether or
+    not that create made the file, as the restore sweeps an empty store.
+
+  For a Rust host that drives `MobBuilder` itself: `create` is unchanged
+  for a failure after the mob's creation was written (the mob stays in the
+  storage, and a retry is `resume`). The new `create_or_destroy` is what
+  destroys that mob again, and the hosted mob set, which calls it, is what
+  removes a refused create's store file.
+
+  A create whose process ends before it answered may still have created
+  the mob: the next start restores it, and a retry answers that it exists.
 
 - Replayed assistant transcript deltas for discarded realtime responses are
   ignored as duplicates instead of returning an ambiguous-transition error.
@@ -82,6 +234,18 @@ them.
   behaviour is unchanged: an agent that loads the skill is told one more
   sentence.
 
+- A work order list that names a party (`workgraph_order_pending`,
+  `workgraph_order_list`, and the same reads of the order service) no longer
+  reads the orders of other parties in a SQLite WorkGraph store. The party is
+  now part of the store's query, as a first cut on the stored record, and the
+  comparison of the decoded parties still decides which orders are listed.
+  Before, every order of the realm and namespace in the asked states was
+  decoded and then compared: an order of another party that this build could
+  not decode failed every party's list, and a party that was offered nothing
+  paid for a decode of every undecided offer of the realm. A party whose own
+  order cannot be decoded is still told so, and so is a read that names no
+  party. Nothing stored changes.
+
 ### Security
 
 - `serde_json` is updated from 1.0.154 to 1.0.157 for RUSTSEC-2026-0649 and
@@ -110,6 +274,31 @@ them.
   the nested form at the plain line classifier: such a line is text, not a
   structured payload, and it is classified without overflowing the stack at
   the depth the advisory uses.
+
+### Upgrade notes
+
+- Host store implementers: the host store chapter has a new row,
+  `an_acquire_dropped_part_way`, and it can fail a store that passed the
+  chapter before. The row drops an exclusive acquire at its first wait and
+  judges what the store does next. It fails a store whose handle answers a
+  later acquire from what it kept of the dropped one, as far as the acquire
+  had got at that wait: the grant the dropped call was given, a decision
+  made on what it read, or the lease it read. It fails a store whose handle
+  cannot acquire again after a dropped acquire. It fails a store that
+  answers a commit or a renew of a lower token `FencedOut` naming a token
+  it has not granted: while its acquire above that token is unfinished,
+  such a store serves the call or answers `Unavailable`, and answers
+  `FencedOut` only once the higher token is granted. It fails a store whose
+  unfinished acquire stands in another process's way: once no lease is live
+  after such a renew answered `Unavailable`, that process's exclusive
+  acquire must be granted, or be held by a higher token the store granted
+  meanwhile, and an `Unavailable` there fails. And it fails a store that
+  answers `Unavailable` or `FencedOut` to a commit it applied. A pass is
+  necessary, not proof: Core's timeout can drop an acquire at any of its
+  waits, the row drops it at the first, and an acquire that first waits
+  before it has read or written anything is dropped with nothing kept. A
+  store whose acquire answers at its first poll is not dropped and is not
+  affected. Run the chapter against your store before you upgrade.
 
 ## [0.9.21] - 2026-12-07
 

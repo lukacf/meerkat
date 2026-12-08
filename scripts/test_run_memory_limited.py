@@ -8,8 +8,11 @@ whose four machine paths (the control group root, /proc/meminfo, /proc/swaps
 and the swap file) point at scratch files, beside the unchanged sampler, with
 stand-ins on PATH: a sudo that refuses or that acts as the calling user on
 those scratch files, a df that reports the free space the row names, and a ps
-that lists no process, so the sampler reads none of the host's. Nothing else
-in the copy differs from the script.
+that lists no process, so the sampler reads none of the host's. Where the
+script's next step depends on what the kernel did, the sudo stand-in does the
+same to the scratch files: a file switched on as swap joins the machine's
+total, less the page mkswap keeps, and a removed control group takes its own
+files with it. Nothing else in the copy differs from the script.
 """
 
 from pathlib import Path
@@ -32,8 +35,10 @@ RUNNER_MEMORY_KIB = 16374084
 IMAGE_SWAP_KIB = 3145724
 
 SUDO = r"""#!/usr/bin/env bash
-# Stand-in for sudo: refuses, or acts as the calling user on scratch files.
+# Stand-in for sudo: refuses, or acts as the calling user on scratch files
+# and does to them what the kernel does to the machine's.
 here="$(cd "$(dirname "$0")" && pwd)"
+machine="${here}/../machine"
 mode="$(cat "${here}/sudo-mode")"
 if [[ "${1:-}" == "-n" ]]; then
   shift
@@ -45,13 +50,33 @@ fi
 case "$1" in
   true) exit 0 ;;
   fallocate)
+    # fallocate -l <N>M FILE
     if [[ "${mode}" == fallocate-fails ]]; then exit 1; fi
-    : > "${@: -1}"
+    : > "$4"
+    printf '%s\n' "${3%M}" > "${here}/swap-file-mib"
     exit 0
     ;;
   mkswap) if [[ "${mode}" == mkswap-fails ]]; then exit 1; fi; exit 0 ;;
-  swapon) if [[ "${mode}" == swapon-fails ]]; then exit 1; fi; exit 0 ;;
-  chmod | mkdir | rmdir | tee) exec "$@" ;;
+  swapon)
+    if [[ "${mode}" == swapon-fails ]]; then exit 1; fi
+    # The file joins the machine's swap, less the one page (4 KiB) that
+    # mkswap keeps for its header, and is listed.
+    added=$(($(cat "${here}/swap-file-mib") * 1024 - 4))
+    awk -v added="${added}" '
+      $1 == "SwapTotal:" || $1 == "SwapFree:" { printf "%s %d kB\n", $1, $2 + added; next }
+      { print }
+    ' "${machine}/meminfo" > "${machine}/meminfo.next" && mv "${machine}/meminfo.next" "${machine}/meminfo"
+    printf '%s file %d 0 -3\n' "$2" "${added}" >> "${machine}/swaps"
+    exit 0
+    ;;
+  rmdir)
+    # A control group's own files go with it.
+    for name in cgroup.procs memory.max memory.events memory.stat memory.swap.current memory.pressure; do
+      if [[ -f "$2/${name}" ]]; then unlink "$2/${name}"; fi
+    done
+    exec rmdir "$2"
+    ;;
+  chmod | mkdir | tee) exec "$@" ;;
 esac
 echo "sudo stand-in: unexpected command: $*" >&2
 exit 97
@@ -99,6 +124,7 @@ class Machine:
             (self.bin / name).chmod(0o755)
         (self.bin / "sudo-mode").write_text(sudo)
         (self.bin / "sudo-calls").write_text("")
+        (self.bin / "swap-file-mib").write_text("0\n")
         (self.bin / "df-avail-kib").write_text(str(disk_free_kib))
         # The copy: the machine's four paths, and nothing else, differ.
         text = WRAPPER.read_text()
@@ -121,6 +147,13 @@ class Machine:
 
     def sudo_calls(self):
         return (self.bin / "sudo-calls").read_text().splitlines()
+
+    def swap_kib(self):
+        """The machine's swap in total, as its meminfo states it now."""
+        for line in (self.files / "meminfo").read_text().splitlines():
+            if line.startswith("SwapTotal:"):
+                return int(line.split()[1])
+        raise AssertionError("the scratch meminfo has no SwapTotal line")
 
     def limit(self):
         """The hard limit written for the build's group; None without a group."""
@@ -175,20 +208,44 @@ class RunMemoryLimitedTests(unittest.TestCase):
                 self.assertEqual(self.machine(sampler=False).run(*command).returncode, status)
 
     def test_the_swap_is_topped_up_to_sixteen_gib_and_the_build_is_limited(self):
-        machine = self.machine()
-        result = machine.run("true")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        calls = machine.sudo_calls()
-        # 16 GiB less the image's 3 GiB, rounded up to a MiB, in a file of
-        # the script's own.
-        self.assertIn(f"fallocate -l 13313M {machine.swap_file}", calls)
-        for step in (f"chmod 600 {machine.swap_file}", f"mkswap {machine.swap_file}", f"swapon {machine.swap_file}"):
-            self.assertIn(step, calls)
-        # The machine's memory less 2 GiB, and this script inside the group.
-        self.assertEqual(machine.limit(), (RUNNER_MEMORY_KIB - 2 * GIB_KIB) * 1024)
-        self.assertRegex((machine.group / "cgroup.procs").read_text(), r"^[0-9]+\n$")
-        self.assertFalse([line for line in warnings(result)
-                          if "no swap added" in line or "without a memory limit" in line], warnings(result))
+        # What is missing of 16 GiB, rounded up to a MiB, and one MiB more
+        # for the page mkswap keeps, in a file of the script's own.
+        for case, swap_kib, size in (("an image with a 3 GiB swap file", IMAGE_SWAP_KIB, "13314M"),
+                                     ("an image without swap", 0, "16385M")):
+            with self.subTest(case=case):
+                machine = self.machine(swap_kib=swap_kib)
+                result = machine.run("true")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                calls = machine.sudo_calls()
+                self.assertIn(f"fallocate -l {size} {machine.swap_file}", calls)
+                for step in (f"chmod 600 {machine.swap_file}", f"mkswap {machine.swap_file}",
+                             f"swapon {machine.swap_file}"):
+                    self.assertIn(step, calls)
+                self.assertGreaterEqual(machine.swap_kib(), 16 * GIB_KIB)
+                # The machine's memory less 2 GiB, and this script inside the
+                # group.
+                self.assertEqual(machine.limit(), (RUNNER_MEMORY_KIB - 2 * GIB_KIB) * 1024)
+                self.assertRegex((machine.group / "cgroup.procs").read_text(), r"^[0-9]+\n$")
+                self.assertFalse([line for line in warnings(result)
+                                  if "no swap added" in line or "without a memory limit" in line], warnings(result))
+
+    def test_a_second_call_on_the_machine_is_limited_like_the_first(self):
+        """mkswap keeps one page of its file, so a file of exactly the
+        missing size leaves the total a page under 16 GiB. A second call
+        would then find its own file in use and the total short, and say no
+        swap was added, of a machine whose swap is as high as it gets."""
+        for case, swap_kib in (("an image with a 3 GiB swap file", IMAGE_SWAP_KIB), ("an image without swap", 0)):
+            with self.subTest(case=case):
+                machine = self.machine(swap_kib=swap_kib)
+                self.assertEqual(machine.run("true").returncode, 0)
+                first_calls = len(machine.sudo_calls())
+                result = machine.run("sh", "-c", "exit 6")
+                self.assertEqual(result.returncode, 6)
+                again = machine.sudo_calls()[first_calls:]
+                self.assertFalse([call for call in again if call.startswith(("fallocate", "mkswap", "swapon"))], again)
+                self.assertEqual(machine.limit(), (RUNNER_MEMORY_KIB - 2 * GIB_KIB) * 1024)
+                self.assertFalse([line for line in warnings(result)
+                                  if "no swap added" in line or "without a memory limit" in line], warnings(result))
 
     def test_a_machine_that_needs_no_swap_is_limited_without_one(self):
         for case, options in (("32 GiB of memory", {"memory_kib": 34000000, "swap_kib": 0}),

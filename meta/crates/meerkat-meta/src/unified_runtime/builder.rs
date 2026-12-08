@@ -2203,6 +2203,12 @@ impl UnifiedRuntimeBuilder {
         // be composed over the memory an earlier mob of that id left. What
         // an earlier start's releases left unfinished is finished with it.
         if let Some(store) = bundled_memory_store.as_ref() {
+            // A launch that does not speak for its composition certifies and
+            // changes nothing: its store settles no usage-audit verdict at
+            // a realm's open and leaves them to the authoritative launch.
+            // Said here, before the runtime is built and a realm is opened.
+            store
+                .serve_a_candidate_launch(!mob_spec.composition_authority.speaks_for_composition());
             mob_spec.mob_memory_release.bind(Arc::new(store.clone()));
         }
         let agent_memory_provider = self

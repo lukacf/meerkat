@@ -22934,6 +22934,16 @@ external_addressable = true
                                 format!("failed to open agent memory store: {e}"),
                             )
                         })?;
+                    // A candidate launch certifies and changes nothing: its
+                    // store settles no usage-audit verdict at a realm's open
+                    // and leaves them to the authoritative launch. Said
+                    // before anything opens a realm, for this store and for
+                    // the stores it makes for the mobs the launch hosts.
+                    store.serve_a_candidate_launch(
+                        !gateway_options
+                            .composition_authority
+                            .speaks_for_composition(),
+                    );
                     // The release of a hosted mob's memory is this store's:
                     // the one directory of that mob below the store's root.
                     // It is bound as soon as the store is open, before

@@ -388,6 +388,146 @@ async fn the_open_of_a_realm_settles_the_verdicts_of_records_retired_before()
     Ok(())
 }
 
+/// A candidate launch certifies and changes nothing: the store that serves
+/// one settles no verdict when it opens a realm. It counts the verdicts an
+/// authoritative launch's open would settle and leaves every row as it is,
+/// and the stores it makes for the mobs its launch hosts are marked as it
+/// is. The authoritative launch's store then settles them at its open, and
+/// an open after that changes nothing.
+#[tokio::test]
+async fn a_candidate_launchs_store_settles_no_verdict_at_its_open() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let (forgotten, active, as_it_was_left) = {
+        let store = SqliteAgentMemoryStore::open(dir.path())?;
+        let forgotten = store
+            .remember(
+                TEAM,
+                &gardener()?,
+                note("Watering day", "The beds are watered on Tuesdays."),
+            )
+            .await?
+            .memory_id;
+        let active = store
+            .remember(
+                TEAM,
+                &gardener()?,
+                note("Seed order", "Seeds are ordered in February."),
+            )
+            .await?
+            .memory_id;
+        assert!(store.forget(TEAM, &gardener()?, &forgotten).await?.deleted);
+        left_open(&store, "dream-1", &forgotten, 1)?;
+        left_open(&store, "dream-1", &active, 1)?;
+        let as_it_was_left = rows(&store)?;
+        (forgotten, active, as_it_was_left)
+    };
+
+    // The candidate launch's store opens the realm: one verdict stands on a
+    // record that was forgotten before, and no row is changed.
+    let of_the_candidate = SqliteAgentMemoryStore::open(dir.path())?;
+    of_the_candidate.serve_a_candidate_launch(true);
+    assert_eq!(rows(&of_the_candidate)?, as_it_was_left);
+    assert_eq!(open_verdicts(&of_the_candidate).await?.len(), 2);
+    let left = of_the_candidate.with_realm_conn(TEAM, |conn| {
+        audit_verdicts::leave_retired_at_open(conn, TEAM)
+    })?;
+    assert_eq!(
+        left, 1,
+        "the one verdict an authoritative open would settle"
+    );
+    assert_eq!(rows(&of_the_candidate)?, as_it_was_left);
+    // A clone of the value, and the store it makes for a mob its launch
+    // hosts, serve the same launch.
+    assert!(
+        of_the_candidate
+            .clone()
+            .candidate_launch
+            .load(Ordering::SeqCst)
+    );
+    let of_a_hosted_mob = of_the_candidate.of_hosted_mob(
+        &meerkat_mob::MobId::from("allotment"),
+        meerkat_core::service::MobIncarnationId::mint(),
+    )?;
+    assert!(of_a_hosted_mob.candidate_launch.load(Ordering::SeqCst));
+    drop(of_a_hosted_mob);
+    drop(of_the_candidate);
+    // A store nothing marked serves an authoritative launch.
+    let elsewhere = tempfile::tempdir()?;
+    let unmarked = SqliteAgentMemoryStore::open(elsewhere.path())?;
+    assert!(!unmarked.candidate_launch.load(Ordering::SeqCst));
+    drop(unmarked);
+
+    // The authoritative launch's store settles the one at its open and
+    // leaves the verdict on the active record open.
+    let store = SqliteAgentMemoryStore::open(dir.path())?;
+    assert_eq!(
+        open_verdicts(&store).await?,
+        vec![verdict("dream-1", &active)]
+    );
+    assert_eq!(
+        ReadResolution::of_verdict(&row_of(&store, "dream-1", &forgotten)?),
+        Some(ReadResolution::Typed(VerdictResolution::Tombstoned {
+            resolved_by: None,
+        }))
+    );
+    let after_the_authoritative_open = rows(&store)?;
+    drop(store);
+
+    // An open after that changes nothing, whichever launch it serves.
+    let again = SqliteAgentMemoryStore::open(dir.path())?;
+    again.serve_a_candidate_launch(true);
+    assert_eq!(rows(&again)?, after_the_authoritative_open);
+    let left = again.with_realm_conn(TEAM, |conn| {
+        audit_verdicts::leave_retired_at_open(conn, TEAM)
+    })?;
+    assert_eq!(left, 0);
+    Ok(())
+}
+
+/// Each launch tells the store it opens whether it is a candidate, before a
+/// realm is opened: the stdio gateway where it opens its store, ahead of
+/// everything it composes over it, and the builder before its runtime is
+/// built. Read from the two launches' sources.
+#[test]
+fn each_launch_tells_its_memory_store_whether_it_is_a_candidate() {
+    let source_of = |file: &str| -> String {
+        let path = format!("{}/{file}", env!("CARGO_MANIFEST_DIR"));
+        std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect()
+    };
+
+    let gateway = source_of("src/rpc_gateway.rs");
+    let opened = gateway.find("crate::SqliteAgentMemoryStore::open(&agent_memory.path)");
+    let told = gateway.find(
+        "store.serve_a_candidate_launch(!gateway_options.composition_authority\
+         .speaks_for_composition()",
+    );
+    // The statement that follows the open: nothing is composed over the
+    // store between the two.
+    assert!(
+        matches!(
+            (opened, told),
+            (Some(opened), Some(told)) if opened < told && told - opened < 1_000
+        ),
+        "the gateway tells its store what the launch is where it opens it: opened at \
+         {opened:?}, told at {told:?}"
+    );
+
+    let builder = source_of("src/unified_runtime/builder.rs");
+    let told = builder.find(
+        "store.serve_a_candidate_launch(!mob_spec.composition_authority\
+         .speaks_for_composition()",
+    );
+    let built = builder.find("UnifiedRuntime::bootstrap_for_the_builder(");
+    assert!(
+        matches!((told, built), (Some(told), Some(built)) if told < built),
+        "the builder tells its store what the launch is before its runtime is built: told at \
+         {told:?}, built at {built:?}"
+    );
+}
+
 /// The settle of what was retired before is bounded: a call settles at most
 /// its bound, the oldest first, says that more remain, and later calls
 /// settle the rest.

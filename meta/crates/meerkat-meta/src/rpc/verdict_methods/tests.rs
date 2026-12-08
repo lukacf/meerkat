@@ -141,7 +141,7 @@ fn answered(response: JsonRpcResponse) -> Result<Value, Box<dyn Error>> {
 }
 
 /// The code and the message a call was refused with.
-fn refused(response: JsonRpcResponse) -> Result<(i32, String), Box<dyn Error>> {
+fn refused(response: JsonRpcResponse) -> Result<(i64, String), Box<dyn Error>> {
     match (response.result, response.error) {
         (None, Some(error)) => {
             assert!(error.data.is_none(), "{:?}", error.data);

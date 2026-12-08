@@ -954,6 +954,13 @@ pub struct SqliteAgentMemoryStore {
     /// §9.3 timeline sink for quarantined-write events. Shared across
     /// clones; absent, the tracing warn is the only surface.
     event_sink: Arc<Mutex<Option<Arc<dyn crate::memory::events::MemoryEventSink>>>>,
+    /// Set for a value that serves a launch which does not speak for its
+    /// composition, a candidate launch ([`Self::serve_a_candidate_launch`]).
+    /// Such a launch certifies and leaves every change to the authoritative
+    /// one: a marked value's open of a realm settles no usage-audit verdict
+    /// and says how many it left. Shared by the clones of a value and by
+    /// the stores it makes for the mobs its launch hosts.
+    candidate_launch: Arc<AtomicBool>,
 }
 
 impl HostedStores {
@@ -1002,7 +1009,20 @@ impl SqliteAgentMemoryStore {
             llm_write_gate: Arc::new(Mutex::new(None)),
             evidence_resolver: Arc::new(Mutex::new(None)),
             event_sink: Arc::new(Mutex::new(None)),
+            candidate_launch: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Say whether this store serves a launch that does not speak for its
+    /// composition (a candidate launch): one that certifies and leaves
+    /// every change to the authoritative launch. A value so marked settles
+    /// no usage-audit verdict when it opens a realm: it counts the ones an
+    /// authoritative launch's open would settle and says how many in one
+    /// log line. What composes the store says so before a realm is opened;
+    /// the mark is the launch's own fact, and it holds for every clone of
+    /// the value and for the stores it makes for the mobs its launch hosts.
+    pub(crate) fn serve_a_candidate_launch(&self, candidate: bool) {
+        self.candidate_launch.store(candidate, Ordering::SeqCst);
     }
 
     fn gate(&self) -> Option<Arc<dyn LlmWriteGate>> {
@@ -1139,6 +1159,9 @@ impl SqliteAgentMemoryStore {
             llm_write_gate: Arc::new(Mutex::new(None)),
             evidence_resolver: Arc::new(Mutex::new(None)),
             event_sink: Arc::new(Mutex::new(None)),
+            // The mob is hosted by the launch this store serves: what that
+            // launch is holds for the mob's store too.
+            candidate_launch: Arc::clone(&self.candidate_launch),
         })
     }
 
@@ -1665,8 +1688,14 @@ impl SqliteAgentMemoryStore {
         .map_err(sql_err)?;
         // Open usage-audit verdicts on revisions that were superseded or
         // tombstoned before (a writer that settled none left them) are
-        // settled from the record's status: a bounded number per open.
-        audit_verdicts::settle_retired_at_open(&mut conn, realm)?;
+        // settled from the record's status: a bounded number per open. A
+        // launch that does not speak for its composition settles none: its
+        // store counts them and leaves them to the authoritative launch.
+        if self.candidate_launch.load(Ordering::SeqCst) {
+            audit_verdicts::leave_retired_at_open(&conn, realm)?;
+        } else {
+            audit_verdicts::settle_retired_at_open(&mut conn, realm)?;
+        }
         self.import_markdown_realm(&mut conn, realm)?;
         let shared = Arc::new(Mutex::new(conn));
         connections.insert(realm.to_string(), shared.clone());

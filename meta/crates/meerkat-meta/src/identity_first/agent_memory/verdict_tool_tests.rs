@@ -769,6 +769,86 @@ async fn a_keep_names_its_record_and_its_reason() -> Result<(), Box<dyn Error>> 
     Ok(())
 }
 
+/// A write gate that holds every write an agent authors for review, as the
+/// store's gate does for a session that read untrusted content.
+struct HoldsWhatAnAgentWrites;
+
+impl crate::memory::taint::LlmWriteGate for HoldsWhatAnAgentWrites {
+    fn quarantine_reason(
+        &self,
+        author: &MemoryAuthor,
+        _kind: crate::memory::staged::StagedBatchKind,
+        _evidence: &[crate::memory::records::EvidenceRef],
+    ) -> Option<String> {
+        matches!(author, MemoryAuthor::Agent { .. })
+            .then(|| "session tainted by an untrusted page".to_string())
+    }
+}
+
+/// A keep is no record write, and the rule that holds a write of a session
+/// that read untrusted content does not cover it. Such a member's `update`
+/// is held for review and settles nothing; its `keep` is applied at once.
+/// The keep changes no record: its reason is stored with the verdict, which
+/// no agent is shown.
+#[tokio::test]
+async fn a_keep_from_a_session_that_read_untrusted_content_is_applied_at_once()
+-> Result<(), Box<dyn Error>> {
+    use crate::memory::capabilities::TaintableStore as _;
+    use crate::memory::records::RecordStatus;
+
+    let dir = tempfile::tempdir()?;
+    let store = store_in(dir.path())?;
+    let beds = written(&store, GARDENER, "Bed", 2).await?;
+    judged_dead_weight(&store, "dream-1", &beds).await?;
+    let before = stored(&store, &beds[1]).await?;
+    store.set_llm_write_gate(Arc::new(HoldsWhatAnAgentWrites));
+    let gardener = memory_tool(&store, GARDENER, true)?;
+
+    // The gate is in force for this member: its update is held, the judged
+    // revision stays the record's content and its verdict stays open.
+    let (text, is_error) = call(
+        &gardener,
+        serde_json::json!({
+            "action": "update", "memory_id": beds[0], "body": "Bed 0 is dug over in autumn.",
+        }),
+    )
+    .await?;
+    assert!(!is_error, "{text}");
+    assert!(text.contains("QUARANTINED"), "{text}");
+    assert_eq!(stored(&store, &beds[0]).await?.status, RecordStatus::Active);
+    assert_eq!(resolution_of(&store, &beds[0])?, (None, None));
+
+    // Its keep is applied at once, with its reason and its name.
+    let (text, is_error) = call(
+        &gardener,
+        serde_json::json!({
+            "action": "keep", "memory_id": beds[1], "reason": "the bed is still sown each spring",
+        }),
+    )
+    .await?;
+    assert!(!is_error, "{text}");
+    assert!(!text.contains("QUARANTINED"), "{text}");
+    let (resolution, resolved_at_ms) = resolution_of(&store, &beds[1])?;
+    assert_eq!(
+        resolution,
+        Some(ReadResolution::Typed(VerdictResolution::Kept {
+            reason: "the bed is still sown each spring".to_string(),
+            resolved_by: agent(GARDENER),
+        }))
+    );
+    assert!(resolved_at_ms.is_some());
+
+    // The record the keep is about is what it was: its content, its trust
+    // and its status. No record was written for the keep.
+    let after = stored(&store, &beds[1]).await?;
+    assert_eq!(after.status, RecordStatus::Active);
+    assert_eq!(after.title, before.title);
+    assert_eq!(after.body, before.body);
+    assert_eq!(after.trust, before.trust);
+    assert_eq!(after.updated_at_ms, before.updated_at_ms);
+    Ok(())
+}
+
 /// The two actions are operations on the member's own scope, the pinned
 /// one: `verdicts` reads it and `keep` writes it. A tool without them names
 /// no operation for either.

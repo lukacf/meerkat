@@ -218,6 +218,39 @@ pub(super) fn settle_retired_at_open(
     Ok(())
 }
 
+/// At a realm's open by a store that serves a candidate launch: count the
+/// open verdicts an authoritative launch's open would settle
+/// ([`settle_retired_at_open`]) and say how many in one log line. Nothing is
+/// written: a candidate launch certifies and leaves every change to the
+/// authoritative launch, which settles them at its own open. An open that
+/// finds none says nothing.
+pub(super) fn leave_retired_at_open(
+    conn: &Connection,
+    realm: &str,
+) -> Result<usize, AgentMemoryError> {
+    let left: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM dream_audit_verdicts AS v \
+             JOIN records AS r ON r.memory_id = v.record_id \
+             WHERE v.resolved_at_ms IS NULL \
+               AND r.status_kind IN ('superseded', 'tombstoned')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)?;
+    let left = usize::try_from(left).unwrap_or(0);
+    if left > 0 {
+        tracing::info!(
+            realm,
+            left,
+            "agent memory: a candidate launch settles no usage-audit verdict: the open verdicts \
+             of records that were already rewritten or forgotten are left to the authoritative \
+             launch"
+        );
+    }
+    Ok(left)
+}
+
 /// Blank, in the caller's transaction, the reason of every keep that settled
 /// a verdict on `revision`: a reason can quote the record it is about, and
 /// this is called where that record's content is purged. Who kept it, and

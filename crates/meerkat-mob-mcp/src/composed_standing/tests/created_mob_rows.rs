@@ -17,10 +17,11 @@
 //! mob below exists or not, before a reload and after it.
 
 use super::*;
+use crate::tests::HANG_GUARD;
 
 /// Unload passes until the host holds every one of `mobs` as not loaded.
 async fn unload(state: &Arc<MobMcpState>, mobs: &[&MobId]) {
-    let unloaded = tokio::time::timeout(Duration::from_mins(1), async {
+    let unloaded = tokio::time::timeout(HANG_GUARD, async {
         loop {
             let pass = state.unload_idle_mobs_for_tests().await;
             let dormant = state.mob_inventory().await.expect("inventory").dormant;
@@ -52,6 +53,10 @@ fn bare_idle(words: &serde_json::Value) -> bool {
 }
 
 /// Ask `ask` until `wanted` holds of the answer.
+///
+/// One ask can take as long as the product gives one answer
+/// ([`crate::MOB_STANDING_ANSWER_BOUND`]) and then say `unknown`, so the
+/// guard has to outlast a stretch in which no read gets through.
 async fn asked_until<Asked>(
     when: &str,
     mut ask: impl FnMut() -> Asked,
@@ -61,7 +66,7 @@ where
     Asked: std::future::Future<Output = serde_json::Value>,
 {
     let mut last = serde_json::Value::Null;
-    let settled = tokio::time::timeout(Duration::from_secs(30), async {
+    let settled = tokio::time::timeout(HANG_GUARD, async {
         loop {
             let words = ask().await;
             if wanted(&words) {
@@ -77,6 +82,29 @@ where
     };
     println!("ROW {when}: {words}");
     words
+}
+
+/// Whether `words` is the answer of a standing read that ran past the bound
+/// the product gives one answer ([`crate::MOB_STANDING_ANSWER_BOUND`]):
+/// `unknown` with the cause `observation_timed_out`. It is a true answer, and
+/// on a starved host a read that would have finished gets it.
+fn read_ran_out_of_time(words: &serde_json::Value) -> bool {
+    words["causes"]
+        .as_array()
+        .is_some_and(|causes| causes.contains(&json!("observation_timed_out")))
+}
+
+/// The answer of a read that finished: `ask` is asked again while its answer
+/// is that the read ran out of time ([`read_ran_out_of_time`]). A row that
+/// judges one answer judges this one, whatever it is.
+async fn answer_of_a_finished_read<Asked>(
+    when: &str,
+    ask: impl FnMut() -> Asked,
+) -> serde_json::Value
+where
+    Asked: std::future::Future<Output = serde_json::Value>,
+{
+    asked_until(when, ask, |words| !read_ran_out_of_time(words)).await
 }
 
 /// [`asked_until`] of `mob/standing` for `mob`. Every answer on the way is
@@ -1501,12 +1529,19 @@ async fn a_named_member_reads_the_same_whether_its_mob_is_loaded_or_not() {
     })
     .await;
     let nobody = [AgentIdentity::from("nobody-of-this-mob")];
-    let nobody_loaded = json!(
-        state
-            .members_standing(&launch, &nobody)
-            .await
-            .expect("the named members' standing")
-    );
+    let absent = &nobody;
+    let asked_of_nobody = || async move {
+        json!(
+            host.members_standing(mob, absent)
+                .await
+                .expect("the named members' standing")
+        )
+    };
+    let nobody_loaded = answer_of_a_finished_read(
+        "a name the roster does not hold, its mob loaded",
+        asked_of_nobody,
+    )
+    .await;
 
     unload(&state, &[&launch, &helper]).await;
     let unloaded = asked_until("the planner, its mob not loaded", asked, |words| {
@@ -1518,12 +1553,11 @@ async fn a_named_member_reads_the_same_whether_its_mob_is_loaded_or_not() {
         not_loaded(&state, &launch).await,
         "reading the named member loaded its mob"
     );
-    let nobody_unloaded = json!(
-        state
-            .members_standing(&launch, &nobody)
-            .await
-            .expect("the named members' standing")
-    );
+    let nobody_unloaded = answer_of_a_finished_read(
+        "a name the roster does not hold, its mob not loaded",
+        asked_of_nobody,
+    )
+    .await;
     println!(
         "ROW a name the roster does not hold, loaded and not: {nobody_loaded} {nobody_unloaded}"
     );
@@ -1631,8 +1665,11 @@ async fn a_named_member_with_a_kickoff_owed_reads_busy_whether_its_mob_is_loaded
         })
         .collect();
     println!("ROW the stored rows: member, kickoff owed, session: {stored:?}");
-    let cold = asked().await;
-    println!("ROW the planner, a kickoff owed, its mob not loaded: {cold}");
+    // The answer judged below is that of a read that finished. A read that
+    // ran past the product's bound for one answer says nothing of the
+    // kickoff, so the row asks again.
+    let cold =
+        answer_of_a_finished_read("the planner, a kickoff owed, its mob not loaded", asked).await;
     let still_not_loaded = not_loaded(&state, &launch).await;
 
     // The host holds the planner's run starts while it recovers it (its
@@ -1688,11 +1725,12 @@ async fn a_named_member_with_a_kickoff_owed_reads_busy_whether_its_mob_is_loaded
         )
     };
     let mut while_owed = Vec::new();
-    let held = tokio::time::timeout(Duration::from_secs(30), async {
+    let held = tokio::time::timeout(HANG_GUARD, async {
         while while_owed.len() < 3 {
             let before = owed_now().await;
             let words = asked().await;
-            if before && owed_now().await {
+            // As for the answer taken above: only a read that finished.
+            if before && owed_now().await && !read_ran_out_of_time(&words) {
                 while_owed.push(words.to_string());
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1711,7 +1749,7 @@ async fn a_named_member_with_a_kickoff_owed_reads_busy_whether_its_mob_is_loaded
     let released = handle
         .release_member_run_starts(&planner, meerkat_mob::HostRunStartHoldReason::HostRecovery)
         .await;
-    let settled = tokio::time::timeout(Duration::from_secs(30), async {
+    let settled = tokio::time::timeout(HANG_GUARD, async {
         loop {
             let words = asked().await;
             if !owed_now().await && words == read_quiet {

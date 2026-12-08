@@ -22,7 +22,13 @@ the tool:
     code in one part while no later part's row selects its tests;
   - writes, with `apply`, the part attribute under the test attribute of a
     module with an attribute over several lines, removes one from a module
-    inside a test module, and then rests: check passes, plan changes nothing.
+    inside a test module, and then rests: check passes, plan changes nothing;
+  - keeps the package free of test module files: check refuses one the
+    manifest's `[package] exclude` does not name (declared on its own line,
+    inside a test module, or behind a feature), an excluded file that a
+    build of the package reads, and an include of a test module file from
+    code outside every test module; apply writes the missing lines in order;
+    a stated reason keeps a file in the package.
 """
 import contextlib
 import importlib.util
@@ -76,16 +82,39 @@ def load():
     return module
 
 
+MANIFEST = """[package]
+name = "fixture"
+version = "0.0.0"
+edition = "2024"
+# What the package leaves out.
+exclude = [
+EXCLUDED]
+
+[dependencies]
+"""
+
+
+def manifest(excluded):
+    """The fixture crate's manifest with this `[package] exclude` list."""
+    return MANIFEST.replace("EXCLUDED", "".join(f'    "{entry}",\n' for entry in excluded))
+
+
 class Crate:
     """A fixture crate with its part list, and the tool run on it."""
 
-    def __init__(self, tool, lib, extra=None, modules=None, budget=1000):
+    def __init__(self, tool, lib, extra=None, modules=None, budget=1000, excluded=None, cargo=None, stated=None):
         self.tool = tool
         self.home = tempfile.TemporaryDirectory(prefix="unit-test-parts-selftest.")
         self.src = os.path.join(self.home.name, "crate", "src")
         files = {"lib.rs": lib, "plain.rs": "pub fn plain() {}\n", "one_tests.rs": TESTS, "two_tests.rs": TESTS, **(extra or {})}
+        # A case about the package gives the list its manifest excludes
+        # (`excluded`) or the manifest's whole text (`cargo`).
+        if excluded is not None:
+            cargo = manifest(excluded)
+        if cargo is not None:
+            files["../Cargo.toml"] = cargo
         for name, text in files.items():
-            path = os.path.join(self.src, name)
+            path = os.path.normpath(os.path.join(self.src, name))
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "w", encoding="utf-8") as handle:
                 handle.write(text)
@@ -101,6 +130,9 @@ class Crate:
             "ungated_lines_budget": budget,
             "modules": modules or {"1": ["one_tests"], "2": ["two_tests"]},
         }
+        if cargo is not None:
+            listing["package_manifest"] = "crate/Cargo.toml"
+            listing["packaged_test_files"] = stated or []
         with open(self.list, "w", encoding="utf-8") as handle:
             json.dump(listing, handle)
 
@@ -352,6 +384,121 @@ def main():
             f"exit {code}: {said}",
         )
         fixture.close()
+
+    # The package holds no test module file: only a test build reads one.
+    both = ["/src/one_tests.rs", "/src/two_tests.rs"]
+    held = "and the package holds it"
+    accepted(
+        "the package leaves every test module file out",
+        LIB,
+        says=["package: 2 test module files, 2 left out by `[package] exclude`, 0 held by a stated reason"],
+        excluded=both,
+    )
+    refused(
+        "a test module file the package holds",
+        LIB,
+        f"/src/two_tests.rs is a file of the test module lib.rs:two_tests {held}",
+        excluded=["/src/one_tests.rs"],
+    )
+    refused(
+        "a file declared inside a test module is a test module file",
+        LIB + "\n#[cfg(test)]\nmod outer_tests {\n    mod inner {\n        mod deep;\n    }\n}\n",
+        f"/src/outer_tests/inner/deep.rs is a file of the test module lib.rs:outer_tests {held}",
+        extra={"outer_tests/inner/deep.rs": TESTS},
+        excluded=both,
+    )
+    refused(
+        "a test module file behind a feature is left out like any other",
+        LIB + '\n#[cfg(all(test, feature = "extra"))]\nmod three_tests;\n',
+        f"/src/three_tests.rs is a file of the test module lib.rs:three_tests {held}",
+        excluded=both,
+        **third,
+    )
+    accepted(
+        "a directory the package leaves out covers the test module files under it",
+        LIB + '\n#[cfg(test)]\n#[path = "../tests/support/helper.rs"]\nmod helper;\n',
+        says=["package: 3 test module files, 3 left out by `[package] exclude`"],
+        extra={"../tests/support/helper.rs": "pub fn helper() {}\n"},
+        excluded=["/tests/", *both],
+    )
+    refused(
+        "an excluded file that a build of the package reads",
+        LIB,
+        "names /src/plain.rs, which is no file of a test module: a build of the package would not find it",
+        excluded=["/src/one_tests.rs", "/src/plain.rs", "/src/two_tests.rs"],
+    )
+    refused("an excluded path that does not exist", LIB, "names /src/gone_tests.rs, which does not exist", excluded=["/src/gone_tests.rs", *both])
+    reason = [{"path": "/src/two_tests.rs", "reason": "the fixture's reason"}]
+    accepted(
+        "a stated reason keeps a test module file in the package",
+        LIB,
+        says=["package: 2 test module files, 1 left out by `[package] exclude`, 1 held by a stated reason"],
+        excluded=["/src/one_tests.rs"],
+        stated=reason,
+    )
+    refused(
+        "a stated file without a reason",
+        LIB,
+        "an entry names a `path` and the `reason` the package needs that file",
+        excluded=["/src/one_tests.rs"],
+        stated=[{"path": "/src/two_tests.rs", "reason": " "}],
+    )
+    refused(
+        "a stated file the package also leaves out",
+        LIB,
+        "/src/two_tests.rs is in `packaged_test_files` and in crate/Cargo.toml `[package] exclude`",
+        excluded=both,
+        stated=reason,
+    )
+    refused(
+        "a stated file that is no test module file",
+        LIB,
+        "`packaged_test_files` names /src/plain.rs, which is no file of a test module",
+        excluded=both,
+        stated=[{"path": "/src/plain.rs", "reason": "the fixture's reason"}],
+    )
+    include = 'pub const ROWS: &str = include_str!("one_tests.rs");\n'
+    refused(
+        "an include of a test module file from code outside every test module",
+        LIB + "\n" + include,
+        f"lib.rs:{lines + 2} includes /src/one_tests.rs, a test module file, from code outside every test module",
+        excluded=both,
+    )
+    accepted("an include of a test module file from a test module", LIB, extra={"two_tests.rs": TESTS + include}, excluded=both)
+    refused(
+        "a bin target that loads a test module file of the library",
+        LIB,
+        "bin/tool.rs:2 loads /src/one_tests.rs, a test module file of the library, as a module of a bin target",
+        extra={"bin/tool.rs": '#[path = "../one_tests.rs"]\nmod rows;\n\nfn main() {}\n'},
+        excluded=both,
+    )
+    refused(
+        "an exclude entry that is no whole path",
+        LIB,
+        "holds '/src/*_tests.rs': this tool reads a whole path from the crate root",
+        excluded=["/src/*_tests.rs"],
+    )
+    refused(
+        "an exclude list on one line",
+        LIB,
+        "`[package] exclude` is not a list this tool reads",
+        cargo=MANIFEST.replace("exclude = [\nEXCLUDED]", 'exclude = ["/src/one_tests.rs", "/src/two_tests.rs"]'),
+    )
+
+    # apply: the missing lines in order, after what the tool does not judge;
+    # a file a build of the package reads leaves the list.
+    fixture = Crate(tool, LIB + "\n#[cfg(test)]\nmod three_tests;\n", excluded=["/tests/", "/src/plain.rs", "/src/two_tests.rs"], **third)
+    applied, said = fixture.run("apply")
+    rewritten = fixture.text("../Cargo.toml") == manifest(["/tests/", "/src/one_tests.rs", "/src/three_tests.rs", "/src/two_tests.rs"])
+    rechecked, check_said = fixture.run("check")
+    planned, plan_said = fixture.run("plan")
+    hold(
+        "apply writes the package's exclude list, check accepts it and apply rests",
+        applied == 0 and "package exclude rewritten" in said and rewritten and rechecked == 0 and "unit-test-parts: ok" in check_said
+        and planned == 0 and "package exclude unchanged" in plan_said,
+        f"apply, exit {applied}: {said}\n{fixture.text('../Cargo.toml')}\ncheck, exit {rechecked}: {check_said}\nplan, exit {planned}: {plan_said}",
+    )
+    fixture.close()
 
     for failure in failures:
         sys.stderr.write(f"unit-test-parts-selftest: {failure}\n")

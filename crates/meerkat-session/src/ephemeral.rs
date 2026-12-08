@@ -14800,6 +14800,147 @@ mod runtime_turn_metadata_tests {
         );
     }
 
+    /// The warnings logged on the thread that installs this subscriber that
+    /// carry a recorded member binding, each as its fields by name.
+    #[derive(Clone, Default)]
+    struct BindingWarnings(Arc<Mutex<Vec<std::collections::BTreeMap<String, String>>>>);
+
+    /// One event's fields by name, each as it is written.
+    #[derive(Default)]
+    struct EventFields(std::collections::BTreeMap<String, String>);
+
+    impl tracing::field::Visit for EventFields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name().to_owned(), format!("{value:?}"));
+        }
+    }
+
+    impl tracing::Subscriber for BindingWarnings {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.level() == &tracing::Level::WARN
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = EventFields::default();
+            event.record(&mut fields);
+            if fields.0.contains_key("recorded_member") {
+                self.0.lock().expect("the warnings lock").push(fields.0);
+            }
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    /// A build that states another mob, or another member, than the binding
+    /// the built session records is answered the recorded binding, and one
+    /// warning says so, naming the session and both bindings. A build that
+    /// states the recorded mob and member, whatever role it states, or that
+    /// states none, is answered the recorded binding without a warning.
+    #[test]
+    fn a_build_that_states_another_member_than_its_session_records_is_warned_about() {
+        const ANSWERED: &str = "the recorded binding is the one answered";
+        let id = SessionId::new();
+        let member = |mob: &str, role: &str, name: &str| meerkat_core::MobMemberBinding {
+            mob_id: mob.to_owned(),
+            role: role.to_owned(),
+            member: name.to_owned(),
+        };
+        let recorded = member("alpha", "reviewers", "recorded");
+        let mut session = meerkat_core::Session::with_id(id.clone());
+        session
+            .set_session_metadata(
+                serde_json::from_value(serde_json::json!({
+                    "schema_version": meerkat_core::session::session_metadata_schema_version(),
+                    "model": "gpt-5.5", "provider": meerkat_core::Provider::OpenAI,
+                    "max_tokens": 1024, "tooling": {},
+                    "mob_member_binding": recorded,
+                }))
+                .expect("session metadata"),
+            )
+            .expect("install metadata on the session");
+        let snapshot = Ok(session);
+
+        let warnings = BindingWarnings::default();
+        let capture = tracing::Dispatch::new(warnings.clone());
+        // A second registered dispatcher makes callsite interest come from
+        // every dispatcher, so a callsite another thread reached first under
+        // no subscriber still reaches this one.
+        let _anchor = tracing::Dispatch::new(BindingWarnings::default());
+        let _guard = tracing::dispatcher::set_default(&capture);
+
+        for (case, stated, warned) in [
+            (
+                "another member",
+                Some(member("alpha", "reviewers", "stated")),
+                true,
+            ),
+            (
+                "another mob",
+                Some(member("beta", "reviewers", "recorded")),
+                true,
+            ),
+            (
+                "another role only",
+                Some(member("alpha", "writers", "recorded")),
+                false,
+            ),
+            ("the recorded binding", Some(recorded.clone()), false),
+            ("none", None, false),
+        ] {
+            warnings.0.lock().expect("the warnings lock").clear();
+            let answer = built_as_member(&id, stated.clone(), &snapshot);
+            assert_eq!(
+                answer,
+                Ok(Some(recorded.clone())),
+                "{case}: the recorded binding is the one answered"
+            );
+            let logged = warnings.0.lock().expect("the warnings lock").clone();
+            let expected: Vec<std::collections::BTreeMap<String, String>> = stated
+                .filter(|_| warned)
+                .map(|stated| {
+                    [
+                        ("session_id", id.to_string()),
+                        ("recorded_mob_id", recorded.mob_id.clone()),
+                        ("recorded_member", recorded.member.clone()),
+                        ("stated_mob_id", stated.mob_id),
+                        ("stated_member", stated.member),
+                    ]
+                    .into_iter()
+                    .map(|(name, value)| (name.to_owned(), value))
+                    .collect()
+                })
+                .into_iter()
+                .collect();
+            let named: Vec<std::collections::BTreeMap<String, String>> = logged
+                .iter()
+                .map(|fields| {
+                    fields
+                        .iter()
+                        .filter(|(name, _)| name.as_str() != "message")
+                        .map(|(name, value)| (name.clone(), value.clone()))
+                        .collect()
+                })
+                .collect();
+            assert_eq!(named, expected, "{case}: the warnings logged");
+            assert!(
+                logged.iter().all(|fields| fields
+                    .get("message")
+                    .is_some_and(|message| message.contains(ANSWERED))),
+                "{case}: the warning says which binding is answered: {logged:?}"
+            );
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test]
     async fn export_visibility_preserves_archive_absence_and_exited_actor_faults() {

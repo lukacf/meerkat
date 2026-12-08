@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
-"""Which Rust sources a live gate target cannot have compiled.
+"""Which Rust sources are in no program a live gate scenario runs.
 
 usage: scripts/live-gate-test-only <rev> <path>...
 
 Prints, one per line, each <path> that <rev> compiles only into the test,
 bench or example targets of its own package. Exits 0 (also when it prints
-nothing) and 2 on a usage or git error; the caller treats an error as "every
-path may be compiled".
+nothing); exits 2 on a usage or git error and for a tree it cannot read (see
+below). The caller treats an error as "every path may be compiled".
 
-A live gate scenario runs the harness's `gpt_live_public_e2e` test and the
-libraries it links. Those libraries are built as dependencies, so without
-`cfg(test)`, and Cargo never builds another package's test, bench or example
-targets for a dependent. A file that is reachable only through such a target
-or through a module declared under `cfg(test)` is therefore in no scenario
-binary, and a change to it cannot change a scenario's result.
+A live gate scenario runs two Rust programs: the harness's artifact runner
+and its `gpt_live_public_e2e` test, each with the libraries it links. A
+library is built for them as a dependency: without `cfg(test)`, and without
+its package's test, bench or example targets. A file that is reachable only
+through such a target or through a module declared under `cfg(test)` is
+therefore in neither program, and a change to it cannot change a scenario's
+result. (The scenario targets also carry test binaries of other packages as
+data, for other scenarios of the same Bazel rule. The scenarios of this gate
+start none of them.)
 
 The answer is "yes" only when it can be read off the tree; every doubt is
 "no" (the path stays under the content rule of scripts/live-gate-changed).
@@ -32,9 +35,14 @@ comments directly above its `mod` item, or above an inline `mod NAME {` that
 encloses the item. Enclosure is read from indentation, which the formatter
 keeps equal to nesting. Then:
 
-- A file under `src/` of a package needs at least one place that mounts it
-  (a `mod` of its name or a `path` attribute); a file nothing mounts is
-  answered "no".
+- The root of a library, a binary or a build script is compiled: the files
+  Cargo takes for one by their place (`src/lib.rs`, `src/main.rs`,
+  `src/bin/*.rs`, `src/bin/*/main.rs`), and every `path` of a `[lib]` or
+  `[[bin]]` and every `build` that a manifest names. Nothing mounts a root,
+  so a test module of the same name says nothing about it.
+- Any other file under `src/` of a package needs at least one place that
+  mounts it (a `mod` of its name or a `path` attribute); a file nothing
+  mounts is answered "no".
 - A file under `tests/`, `benches/` or `examples/` of a package starts as a
   root or module of those targets, provided the manifest roots no library or
   binary outside `src/`.
@@ -42,11 +50,23 @@ keeps equal to nesting. Then:
   sources build the scenarios. Neither is a file of the workspace root or a
   file outside those directories (a build script, for one).
 
-What this cannot see, and would answer "yes" wrongly: a module that a macro
-declares, and an `include!` whose macro name stands more than five lines
-above its path string, when the file also has a visible place under a test
-cfg; and a `mod` item in unformatted code whose indentation puts it inside a
-test module that it is not in.
+A tree that mounts a file in a way this reading does not show is refused
+(exit 2), and the caller then reads every file as compiled:
+
+- a `path` attribute whose string names a directory, or a `mod.rs` without
+  its directory;
+- a macro that declares a module from a variable (`mod $name;`);
+- a symbolic link that is a Rust file or has `src` in its path.
+
+The self-test asks about the checkout it runs in, so a change that brings
+one of these into the tree fails there.
+
+What stays unseen, and is answered "yes" wrongly when the file also has a
+visible place under a test cfg: a module that a procedural macro declares; a
+`path` attribute written over several lines whose string names no Rust file;
+an `include!` whose macro name stands more than five lines above its path
+string; and a `mod` item in unformatted code whose indentation puts it inside
+a test module that it is not in.
 """
 import os
 import re
@@ -57,14 +77,17 @@ HARNESS = "tests/integration"
 UNBUILT = ("crates/xtask/",)
 TARGET_DIRS = ("tests", "benches", "examples")
 INCLUDE_WINDOW = 5
+NAME = r"(?:r#)?([A-Za-z_][A-Za-z0-9_]*)"
 STRING_ENDING_IN_RS = re.compile(r'"((?:[^"\\]|\\.)*\.rs)"')
 PATH_ATTRIBUTE_BEFORE = re.compile(r"path\s*=\s*$")
-ANY_MOD = re.compile(r"\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;")
-MOD_ITEM = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*;")
-INLINE_MOD = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{\s*$")
+PATH_ATTRIBUTE_LINE = re.compile(r'^#!?\[\s*(?:cfg_attr\s*\(.*,\s*)?path\s*=\s*"((?:[^"\\]|\\.)*)"')
+ANY_MOD = re.compile(r"\bmod\s+" + NAME + r"\s*;")
+MACRO_MOD = re.compile(r"\bmod\s+\$[A-Za-z_][A-Za-z0-9_]*\s*;")
+MOD_ITEM = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+" + NAME + r"\s*;")
+INLINE_MOD = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+" + NAME + r"\s*\{\s*$")
 TEST_CFG = re.compile(r"^#\[cfg\((?:test|all\(test,.*\))\)\]$")
-ROOTED_TARGET = re.compile(r'^\s*path\s*=\s*"([^"]+)"')
-SECTION = re.compile(r"^\s*\[+\s*([A-Za-z0-9_.-]+)\s*\]+")
+MANIFEST_SECTION = re.compile(r"^\s*\[\[?\s*([^\[\]]+?)\s*\]\]?\s*(?:#.*)?$")
+MANIFEST_ROOT = re.compile(r'^\s*(path|build)\s*=\s*"([^"]+)"')
 
 
 def indentation(line):
@@ -84,13 +107,34 @@ def carries_test_cfg(lines, index):
     return any(TEST_CFG.match(line.strip()) for line in lines[first:index])
 
 
+def components_of(string):
+    """The components of a path written in a Rust string, without `.` ones."""
+    return [part for part in string.replace("\\\\", "/").split("/") if part not in ("", ".")]
+
+
+def names_a_file(string):
+    """Whether a path attribute's string ends in a name that tells its file:
+    a Rust file, and for a `mod.rs` the directory it stands in."""
+    components = components_of(string)
+    if not components or not components[-1].endswith(".rs"):
+        return False
+    return components[-1] != "mod.rs" or (len(components) > 1 and components[-2] != "..")
+
+
 class Tree:
     """The Rust sources of one revision, read through git."""
 
     def __init__(self, rev):
         self.rev = rev
-        self.files = set(self.git("ls-tree", "-r", "--name-only", "-z", rev).split("\0"))
-        self.files.discard("")
+        self.files = set()
+        links = []
+        for entry in self.git("ls-tree", "-r", "-z", rev).split("\0"):
+            meta, tab, path = entry.partition("\t")
+            if not tab:
+                continue
+            self.files.add(path)
+            if meta.startswith("120000 "):
+                links.append(path)
         self.packages = sorted(
             (os.path.dirname(path) for path in self.files if os.path.basename(path) == "Cargo.toml"),
             key=len,
@@ -100,7 +144,8 @@ class Tree:
         self.strings = None
         self.declarations = {}
         self.answers = {}
-        self.manifests = {}
+        self.roots = None
+        self.refuse_unreadable(links)
 
     def git(self, *args):
         result = subprocess.run(["git", *args], capture_output=True, text=True, errors="replace")
@@ -123,6 +168,25 @@ class Tree:
             self.lines[path] = self.git("show", f"{self.rev}:{path}").split("\n")
         return self.lines[path]
 
+    def refuse_unreadable(self, links):
+        """Raise for a tree that mounts a file in a way this reading does not show."""
+        cannot = "scripts/live-gate-test-only cannot say what this tree compiles"
+        for path in sorted(links):
+            if path.endswith(".rs") or "src" in path.split("/"):
+                raise RuntimeError(f"{path} is a symbolic link among the sources; {cannot}")
+        pattern = r'path[[:space:]]*=[[:space:]]*"|mod[[:space:]]+\$'
+        for file, number, text in self.grep("-E", pattern, self.rev, "--", "*.rs"):
+            line = text.strip()
+            if file.startswith(UNBUILT) or line.startswith("//"):
+                continue
+            if MACRO_MOD.search(line):
+                raise RuntimeError(f"{file}:{number}: a macro declares a module from a variable; {cannot}")
+            attribute = PATH_ATTRIBUTE_LINE.match(line)
+            if attribute and not names_a_file(attribute.group(1)):
+                raise RuntimeError(
+                    f"{file}:{number}: a path attribute names a directory or a mod.rs without its directory; {cannot}"
+                )
+
     def package_of(self, path):
         for package in self.packages:
             if package and path.startswith(package + "/"):
@@ -135,7 +199,7 @@ class Tree:
             self.strings = {}
             for file, number, text in self.grep("-F", '.rs"', self.rev, "--", "*.rs"):
                 for match in STRING_ENDING_IN_RS.finditer(text):
-                    components = match.group(1).replace("\\\\", "/").split("/")
+                    components = components_of(match.group(1))
                     attribute = bool(PATH_ATTRIBUTE_BEFORE.search(text[: match.start()]))
                     for key in {components[-1], "/".join(components[-2:])}:
                         self.strings.setdefault(key, []).append((file, number, attribute))
@@ -156,7 +220,7 @@ class Tree:
         """Every (file, line number) in the package's src that says `mod <module>;`."""
         if package not in self.declarations:
             found = {}
-            pattern = r"mod[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]*;"
+            pattern = r"mod[[:space:]]+(r#)?[A-Za-z_][A-Za-z0-9_]*[[:space:]]*;"
             for file, number, text in self.grep("-E", pattern, self.rev, "--", package + "/src"):
                 if text.lstrip().startswith("//"):
                     continue
@@ -206,21 +270,34 @@ class Tree:
                 return True
             index = opener
 
-    def roots_targets_in_src(self, package):
-        """No `[lib]` or `[[bin]]` of the package is rooted outside `src/`."""
-        if package not in self.manifests:
-            ok = True
-            section = None
-            for line in self.read(package + "/Cargo.toml"):
-                header = SECTION.match(line)
-                if header:
-                    section = header.group(1)
+    def target_roots(self):
+        """(the files that manifests name as the root of a library, a binary
+        or a build script; the packages that root a library or a binary
+        outside their `src/`)."""
+        if self.roots is None:
+            named, outside = set(), set()
+            section = {}
+            pattern = r"^[[:space:]]*(\[|path[[:space:]]*=|build[[:space:]]*=)"
+            for file, _, text in self.grep("-E", pattern, self.rev, "--", "*Cargo.toml"):
+                if os.path.basename(file) != "Cargo.toml":
                     continue
-                rooted = ROOTED_TARGET.match(line)
-                if rooted and section in ("lib", "bin") and not rooted.group(1).startswith("src/"):
-                    ok = False
-            self.manifests[package] = ok
-        return self.manifests[package]
+                header = MANIFEST_SECTION.match(text)
+                if header:
+                    section[file] = header.group(1)
+                    continue
+                root = MANIFEST_ROOT.match(text)
+                if not root:
+                    continue
+                package = os.path.dirname(file)
+                path = os.path.normpath(os.path.join(package, root.group(2)))
+                if root.group(1) == "build" and section.get(file) == "package":
+                    named.add(path)
+                elif root.group(1) == "path" and section.get(file) in ("lib", "bin"):
+                    named.add(path)
+                    if not path.startswith(os.path.join(package, "src") + "/"):
+                        outside.add(package)
+            self.roots = (named, outside)
+        return self.roots
 
     def test_only(self, path, seen=()):
         """`seen` holds the files this question already passed through: a place
@@ -240,9 +317,14 @@ class Tree:
         package = self.package_of(path)
         if package is None or package == HARNESS or package.startswith(HARNESS + "/"):
             return False
-        if not self.roots_targets_in_src(package):
+        named_roots, rooted_outside_src = self.target_roots()
+        if package in rooted_outside_src or path in named_roots:
             return False
         inside = path[len(package) + 1:].split("/")
+        if inside in (["src", "lib.rs"], ["src", "main.rs"]):
+            return False
+        if inside[:2] == ["src", "bin"] and (len(inside) == 3 or inside[3:] == ["main.rs"]):
+            return False
         name = inside[-1]
         if name == "mod.rs" and len(inside) > 1:
             key, module = "/".join(inside[-2:]), inside[-2]

@@ -19,7 +19,7 @@ echo "pub fn a() {}" > "$repo/crates/meerkat-core/src/lib.rs"
 echo "pub fn b() {}" > "$repo/crates/meerkat-live/src/lib.rs"
 echo "doc" > "$repo/docs/guide.md"
 
-# Two packages for the rows on what a scenario target compiles (below): a
+# Two packages for the rows on what a scenario's programs hold (below): a
 # library with modules under each kind of declaration, and the harness.
 put() { mkdir -p "$(dirname "$repo/$1")"; printf '%s\n' "${@:2}" > "$repo/$1"; }
 runtime=crates/meerkat-runtime
@@ -225,12 +225,12 @@ done <<'LINES'
         let live_slot = host.slot();
 LINES
 
-# A scenario runs the harness's test and the libraries it links, built as
-# dependencies. A file that is compiled only into its own package's tests is
-# in no scenario binary, so the names on its lines decide nothing: a parity
-# audit that names the realtime and live fields of machine commands in a unit
-# test file of the runtime started the scenarios on five pushes of one
-# tests-only change.
+# A scenario runs the harness's artifact runner and its test, each with the
+# libraries it links, built as dependencies. A file that is compiled only
+# into its own package's tests is in neither program, so the names on its
+# lines decide nothing: a parity audit that names the realtime and live
+# fields of machine commands in a unit test file of the runtime started the
+# scenarios on five pushes of one tests-only change.
 rows=0
 while IFS= read -r line; do
   rows=$((rows + 1))
@@ -267,7 +267,7 @@ expect_line 1 "a change removing a line from a file that only tests compile clas
 rows=0
 while IFS= read -r path; do
   rows=$((rows + 1))
-  expect_line 0 "a change to a file a scenario target may compile classified not live (${path})" \
+  expect_line 0 "a change to a file that a scenario's programs may hold classified not live (${path})" \
     "compiled-${rows}" "$path" 'fn live_channel_rows(channel: LiveChannelId) {}'
 done <<LINES
 $runtime/src/test_support.rs
@@ -357,17 +357,19 @@ echo 'mod linked;' >> "$lib"
 unreadable linked-source "$runtime/src/rows.rs" "a Rust source is a symbolic link"
 
 # The same question asked of this checkout: the file whose names started
-# those runs is in no scenario binary; the module that declares it and the
-# scenarios' own source are.
+# those runs is in no program a scenario runs; the module that declares it
+# and the scenarios' own source are. The helper refuses a tree it cannot
+# read, so this row also fails for a change that brings into the tree one of
+# the ways of mounting a file that the rows above name.
 test_only="${ROOT}/scripts/live-gate-test-only"
 if git -C "$ROOT" rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
   out_of_build="$(cd "$ROOT" && "$test_only" HEAD \
     crates/meerkat-runtime/src/meerkat_machine_tests.rs \
     crates/meerkat-runtime/src/meerkat_machine/mod.rs \
     tests/integration/tests/gpt_live_public_e2e.rs)" \
-    || fail "scripts/live-gate-test-only failed on this checkout"
+    || fail "scripts/live-gate-test-only gave no answer for this checkout (its error is above)"
   [[ "$out_of_build" == crates/meerkat-runtime/src/meerkat_machine_tests.rs ]] \
-    || fail "of the runtime's machine tests, the module that declares them and the scenarios' source, only the first should be out of every scenario build; got: ${out_of_build}"
+    || fail "of the runtime's machine tests, the module that declares them and the scenarios' source, only the first should be in no program a scenario runs; got: ${out_of_build}"
 else
   echo "live_gate_selftest: ${ROOT} is no git checkout; the row that asks about this checkout did not run" >&2
 fi

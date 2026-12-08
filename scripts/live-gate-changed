@@ -30,14 +30,18 @@
 # the live bridge's effect kind). Outside the crate the same letters are read
 # as before: the runtime calls a member's live host its live slot.
 #
-# A Rust file that no live gate target compiles is judged by the path rule
-# alone. A scenario runs the harness's gpt_live_public_e2e test and the
-# libraries it links, and those are built as dependencies: without cfg(test)
-# and without any other package's tests, benches or examples. A module
-# declared under cfg(test) and a file of such a target are therefore in no
-# scenario binary, whatever their lines name. scripts/live-gate-test-only
-# reads that off the tree, and answers "compiled" wherever it cannot; a file
-# is left out only when it is out of the build both at the merge base and at
+# A Rust file that is in no program a scenario runs is judged by the path
+# rule alone. A scenario runs the harness's artifact runner and its
+# gpt_live_public_e2e test, each with the libraries it links, and a library
+# is built for them as a dependency: without cfg(test) and without its
+# package's tests, benches or examples. A module declared under cfg(test) and
+# a file of such a target are therefore in neither program, whatever their
+# lines name. (The Turbo S targets also carry other packages' test binaries
+# as data, for other scenarios; the scenarios of this gate start none of
+# them.) scripts/live-gate-test-only reads that off the tree and answers
+# "compiled" wherever it cannot; a tree that mounts files in a way it does
+# not read it refuses, and every file is then read as compiled. A file is
+# left out only when it is out of the build both at the merge base and at
 # the head. Renames are read as a removal and an addition, so that code which
 # moves out of a compiled file is still read where it was compiled.
 set -euo pipefail
@@ -94,7 +98,8 @@ while IFS= read -r path; do
 done <<<"$changed"
 
 # The named files that only tests compile, at the head and at the merge base.
-# If the helper fails, none is: every named file is then read as compiled.
+# If the helper fails or refuses the tree, none is: every named file is then
+# read as compiled.
 out_of_build_at_head=""
 out_of_build_at_base=""
 if [[ ${#named[@]} -gt 0 ]]; then

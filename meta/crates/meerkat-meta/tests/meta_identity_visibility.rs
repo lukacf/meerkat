@@ -2283,32 +2283,38 @@ async fn the_console_answers_no_caller_under_a_removed_or_a_worker_members_name_
     rig.shutdown().await;
 }
 
-/// The access rules of the launch preview's row: an administrator; a
-/// person who may view the agents of the profile `worker` and is denied the
-/// ones whose label `tier` is `sealed`; and a person who may view one agent
-/// by a name no agent of the roster has.
+/// The access rules of the launch preview's row: an administrator; every
+/// signed-in person may view agents; one person is denied the agents of the
+/// profile `reviewer` and the ones whose label `tier` is `sealed`; and
+/// another is denied the agents of both profiles of the roster.
 const PREVIEW_VIEWS: &str = r#"
 enabled = true
 admins = ["root@example.org"]
 
 [[rules]]
-id = "ann-views-workers"
-subjects = ["ann@example.org"]
+id = "people"
 actions = ["agent.view"]
-roles = ["worker"]
 
 [[rules]]
-id = "ann-views-nothing-sealed"
+id = "ann-no-reviewer"
+effect = "deny"
+subjects = ["ann@example.org"]
+actions = ["agent.view"]
+roles = ["reviewer"]
+
+[[rules]]
+id = "ann-nothing-sealed"
 effect = "deny"
 subjects = ["ann@example.org"]
 actions = ["agent.view"]
 match_labels = { tier = "sealed" }
 
 [[rules]]
-id = "bob-views-an-agent-the-roster-lacks"
+id = "bob-no-agent-of-the-roster"
+effect = "deny"
 subjects = ["bob@example.org"]
 actions = ["agent.view"]
-agents = ["nobody-here"]
+roles = ["worker", "reviewer"]
 "#;
 
 /// The names a launch preview lists to `subject` on the Console, and its
@@ -2327,12 +2333,13 @@ async fn console_previewed(app: &axum::Router, subject: &str) -> (Vec<String>, V
 /// The Console answers a launch preview for the agents its caller may view,
 /// by the decision its list of the mob's agents makes, and tells nothing of
 /// any other agent. An administrator reads every agent of the roster and
-/// the revision of the stored definition. A person the rules show the
-/// workers that are not sealed reads those entries alone: no entry, no
-/// count and no word of the sealed worker or of the reviewer. A person the
-/// rules show no agent of the roster reads exactly what a launch with an
-/// empty roster answers. Neither person is told the revision. Each caller
-/// is previewed the agents the Console lists to it.
+/// the revision of the stored definition. A person the rules deny the
+/// reviewers and the sealed agents reads the entry of the one worker that
+/// is not sealed: no entry, no count and no word of the sealed worker or of
+/// the reviewer. A person the rules deny every agent of the roster reads
+/// exactly what a launch with an empty roster answers. Neither person is
+/// told the revision. Each caller is previewed the agents the Console lists
+/// to it.
 ///
 /// RED: before the method existed the Console answers it `-32601`. Answer
 /// the preview without the caller's view (hand the handler no view): every

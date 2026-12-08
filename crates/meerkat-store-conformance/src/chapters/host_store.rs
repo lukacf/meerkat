@@ -60,7 +60,7 @@ pub async fn host_store(factory: &dyn HostStoreFactory) -> Result<(), Conformanc
     retry(&mut chapter, &writer).await?;
     rows_removal_listing(&mut chapter, &writer).await?;
     let writer = reacquire_lists_another_writers_commits(&mut chapter, writer).await?;
-    let writer = an_acquire_dropped_part_way(&chapter, writer).await?;
+    let writer = an_acquire_dropped_part_way(&mut chapter, writer).await?;
     #[cfg(not(target_arch = "wasm32"))]
     independence(&mut chapter, &writer).await?;
     #[cfg(not(target_arch = "wasm32"))]
@@ -2176,22 +2176,36 @@ async fn reacquire_lists_another_writers_commits(
 /// Every lease lapses first, so the acquire is exclusive with no holder in
 /// its way, and it is polled once. One that answers at that poll is an
 /// ordinary grant, and the row checks nothing more. Otherwise the call is
-/// dropped, and the store says what it left: a renew of the holder's token
-/// succeeds (no higher token exists), or it answers `FencedOut` naming a
-/// token above it, which the store granted the dropped call and which
-/// renews as the current token does. Either way a lease is live again and
-/// stays live to the end of the row, so the dropped exclusive acquire can no
-/// longer be granted. The handle's next exclusive acquire then answers
-/// `Held` naming that holder, never a grant: not the grant the dropped call
-/// was given, and not one decided on what the dropped call read. The
-/// takeover after it answers a token above every token the store named,
-/// with what remains of the live holder's lease.
+/// dropped, and the store says what it left by how it answers the holder's
+/// own token, first a commit and then a renew:
+///
+/// - served (the commit lands, the renew succeeds): no higher token is
+///   granted, and after the renew the holder's lease is live again;
+/// - `Unavailable`: the store does not serve the token while an unfinished
+///   acquire stands above it and no higher token is granted. Nothing was
+///   applied: no batch, no lease;
+/// - `FencedOut`: the store granted the dropped call. The token it names is
+///   above the holder's and is the current one, so its renew succeeds. A
+///   `FencedOut` naming a token nobody was granted fails here.
+///
+/// A lease is then live, or, after an `Unavailable` renew, a new process
+/// makes one live: its exclusive acquire is granted, or is held by the
+/// dropped call's grant if the store completed that call meanwhile. From
+/// then on a lease stays live to the end of the row, so the dropped
+/// exclusive acquire can no longer be granted. The handle's next exclusive
+/// acquire answers `Held` naming the live holder, never a grant: not the
+/// grant the dropped call was given, and not one decided on what the
+/// dropped call read. The takeover after it answers a token above every
+/// token the store named, with what remains of the live holder's lease, and
+/// the holder's first token then renews `FencedOut` naming it. A commit
+/// acknowledged while no higher token was granted stays visible through all
+/// of it, and one that was refused shows nowhere.
 ///
 /// The dropped acquire is exclusive, not a takeover: a store may complete a
 /// request its caller dropped, and a takeover completed after this row's own
 /// would supersede it.
 async fn an_acquire_dropped_part_way(
-    chapter: &Chapter<'_>,
+    chapter: &mut Chapter<'_>,
     writer: Writer,
 ) -> Result<Writer, ConformanceFailure> {
     const STEP: &str = "an_acquire_dropped_part_way";
@@ -2219,37 +2233,100 @@ async fn an_acquire_dropped_part_way(
         });
     }
 
-    // What the dropped call left, as the store says it.
-    let current = match store.renew_fence(held).await {
-        // No token above the holder's exists, and its lease is live again.
-        Ok(()) => held,
+    // What the dropped call left, as the store answers the holder's own
+    // token: a commit first, then a renew.
+    let probe = scope_ref(&steps, STEP, ScopeKind::Session, "dropped-acquire-probe")?;
+    let probe_id = chapter.mint(STEP)?;
+    let batch = steps.wrap(
+        STEP,
+        CommitBatch::try_new(
+            probe_id.clone(),
+            held,
+            vec![create(&probe, "probe", Vec::new())],
+        ),
+    )?;
+    let committed = store.commit(&batch).await;
+    let refused_naming = match &committed {
+        Ok(()) | Err(HostStoreError::Unavailable(_)) => None,
+        Err(HostStoreError::FencedOut { current }) => Some(*current),
+        Err(error) => {
+            return Err(steps.fail(
+                STEP,
+                format!(
+                    "a commit of token {held} after its holder's acquire was dropped must land, or answer Unavailable while no higher token is granted, or FencedOut naming the granted one, got {error}"
+                ),
+            ));
+        }
+    };
+    let renewed = store.renew_fence(held).await;
+    steps.ensure(
+        STEP,
+        refused_naming.is_none() || matches!(renewed, Err(HostStoreError::FencedOut { .. })),
+        format!(
+            "a commit of token {held} answered FencedOut naming token {refused_naming:?}, so a higher token is granted, yet the renew of token {held} after it answered {renewed:?}"
+        ),
+    )?;
+    // The holder whose lease the store's answers made live, if any.
+    let live = match &renewed {
+        // No token above the holder's is granted, and its lease is live.
+        Ok(()) => Some(held),
+        // No token above the holder's is granted, and no lease was recorded.
+        Err(HostStoreError::Unavailable(_)) => None,
         // The store granted the dropped call. Its token is the current one:
         // its renew succeeds, and its lease is live.
         Err(HostStoreError::FencedOut { current }) => {
+            let current = *current;
             steps.ensure(
                 STEP,
-                current > held,
+                current > held && refused_naming.is_none_or(|named| current >= named),
                 format!(
-                    "a renew of token {held} after its holder's acquire was dropped answered FencedOut naming token {current}, which is not above it"
+                    "a renew of token {held} after its holder's acquire was dropped answered FencedOut naming token {current}, which is not above token {held}, or is below the token its commit was refused for ({refused_naming:?})"
                 ),
             )?;
-            let renewed = store.renew_fence(current).await;
+            let current_renewed = store.renew_fence(current).await;
             steps.ensure(
                 STEP,
-                renewed == Ok(()),
+                current_renewed == Ok(()),
                 format!(
-                    "token {current}, which the store named current after the holder's acquire was dropped, must renew as the current token does, got {renewed:?}"
+                    "token {current}, which the store named in FencedOut after the holder's acquire was dropped, must renew as the current token does: FencedOut names a token the store granted, got {current_renewed:?}"
                 ),
             )?;
-            current
+            Some(current)
         }
         Err(error) => {
             return Err(steps.fail(
                 STEP,
                 format!(
-                    "a renew of token {held} after its holder's acquire was dropped must succeed or answer FencedOut, got {error}"
+                    "a renew of token {held} after its holder's acquire was dropped must succeed, or answer Unavailable while no higher token is granted, or FencedOut naming the granted one, got {error}"
                 ),
             ));
+        }
+    };
+
+    let current = match live {
+        Some(token) => token,
+        // Nothing above the holder's token is granted, and no lease is
+        // live: a new process acquires.
+        None => {
+            let other = chapter.factory.open().await?;
+            match other.acquire_fence(AcquireMode::Exclusive).await {
+                Ok(grant) if grant.token > held && grant.superseded_lease.is_zero() => grant.token,
+                // The store granted the dropped call meanwhile, and its
+                // token holds the fence.
+                Err(HostStoreError::Held { holder, remaining })
+                    if holder > held && !remaining.is_zero() =>
+                {
+                    holder
+                }
+                answer => {
+                    return Err(steps.fail(
+                        STEP,
+                        format!(
+                            "after every lease lapsed and a renew of token {held} answered Unavailable, a new process's exclusive acquire must be granted a token above {held} superseding no lease, or be held by a token above it with lease left, got {answer:?}"
+                        ),
+                    ));
+                }
+            }
         }
     };
 
@@ -2265,7 +2342,7 @@ async fn an_acquire_dropped_part_way(
             return Err(steps.fail(
                 STEP,
                 format!(
-                    "token {} was the current token before this call, so the call answered a grant an earlier call of the handle was given: such a grant is not answered by a later call",
+                    "token {} was granted before this call, so the call answered a grant an earlier call of the handle was given: such a grant is not answered by a later call",
                     grant.token
                 ),
             ));
@@ -2305,18 +2382,41 @@ async fn an_acquire_dropped_part_way(
             "a takeover of the live holder {holder} must answer the holder's remaining lease as the store records it in that call, got none"
         ),
     )?;
-    let renewed = store.renew_fence(held).await;
+    let renewed_after = store.renew_fence(held).await;
     steps.ensure(
         STEP,
-        renewed
+        renewed_after
             == Err(HostStoreError::FencedOut {
                 current: grant.token,
             }),
         format!(
-            "renewing token {held} after the takeover must answer FencedOut with token {}, got {renewed:?}",
+            "renewing token {held} after the takeover must answer FencedOut with token {}, got {renewed_after:?}",
             grant.token
         ),
     )?;
+
+    let shown = steps.wrap(STEP, store.load_head(&probe).await)?;
+    match (&committed, &renewed) {
+        // Acknowledged while no higher token was granted: it stays visible.
+        (Ok(()), Ok(()) | Err(HostStoreError::Unavailable(_))) => steps.ensure(
+            STEP,
+            shown
+                .as_ref()
+                .is_some_and(|head| head.commit_id == probe_id),
+            format!(
+                "a commit of token {held} acknowledged while no higher token was granted must stay visible after the acquires that followed, {probe} shows {shown:?}"
+            ),
+        )?,
+        // Acknowledged, and a higher token was granted by the renew after
+        // it: the chapter's last row holds a store to refusing a superseded
+        // token's commit.
+        (Ok(()), _) => {}
+        (Err(error), _) => steps.ensure(
+            STEP,
+            shown.is_none(),
+            format!("a commit answered {error} applies nothing, yet {probe} shows {shown:?}"),
+        )?,
+    }
     Ok(Writer {
         store,
         token: grant.token,

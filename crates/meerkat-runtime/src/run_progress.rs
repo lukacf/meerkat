@@ -1930,8 +1930,21 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn the_settlement_watchdog_names_the_session_the_run_and_its_inputs() {
+    /// Capture this thread's error lines for as long as the two guards live.
+    ///
+    /// The second dispatch keeps the capture whole where other rows share the
+    /// process. While one dispatch is registered, `tracing` takes a call
+    /// site's interest from the default of the thread that reaches the call
+    /// site first, and keeps that answer for every thread: a row of this
+    /// module that runs without a subscriber can reach the watchdog's report
+    /// first and switch it off for the row that captures it. With more than
+    /// one dispatch registered the interest is taken from every registered
+    /// dispatch, the capturing row's among them.
+    fn capture_errors() -> (
+        CapturedErrors,
+        tracing::Dispatch,
+        tracing::subscriber::DefaultGuard,
+    ) {
         let errors = CapturedErrors::default();
         let writer = errors.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -1939,7 +1952,14 @@ mod tests {
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let anchor = tracing::Dispatch::new(tracing_subscriber::Registry::default());
+        let guard = tracing::subscriber::set_default(subscriber);
+        (errors, anchor, guard)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_settlement_watchdog_names_the_session_the_run_and_its_inputs() {
+        let (errors, _anchor, _guard) = capture_errors();
 
         let session_id = meerkat_core::types::SessionId::new();
         let run = run_id();
@@ -1984,14 +2004,7 @@ mod tests {
     /// not end the task: no line, and the task keeps looking.
     #[tokio::test(start_paused = true)]
     async fn the_settlement_watchdog_reports_a_missed_read_only_while_its_loop_stands() {
-        let errors = CapturedErrors::default();
-        let writer = errors.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::ERROR)
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let (errors, _anchor, _guard) = capture_errors();
         let lines = || {
             String::from_utf8_lossy(
                 &errors

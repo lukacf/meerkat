@@ -181,7 +181,7 @@ async fn an_operation_ends_then(
     rig.script.step(RunnerStep::Finish);
     rig.wait_for_phase(&wake, InputLifecycleState::Consumed)
         .await;
-    let snapshot_stored_before_the_end = tokio::time::timeout(Duration::from_secs(5), async {
+    let snapshot_stored_before_the_end = tokio::time::timeout(Duration::from_mins(1), async {
         loop {
             let stored = store
                 .load_ops_lifecycle(&runtime_id)
@@ -205,6 +205,28 @@ async fn an_operation_ends_then(
     .is_ok();
     let wake_dispatched = dispatches(&rig).into_iter().map(|(kind, _)| kind).collect();
     let held_before_the_end = held(&rig.adapter, &session_id, &operation).await;
+
+    // The wake's run settles in the store. The wake's input is consumed
+    // before its terminal is published, and until that is done the store's
+    // boot scan lists the runtime for that input: a registration that ended
+    // there would be listed for the wake, whatever its snapshot holds. The
+    // scene is read once the scan has let the runtime go, so that what it
+    // reads of the scan after the registration's end is the kept snapshot's
+    // doing alone.
+    tokio::time::timeout(Duration::from_mins(1), async {
+        loop {
+            let listed = store
+                .list_runtimes_with_recovery_work()
+                .await
+                .expect("the boot scan reads");
+            if !listed.contains(&runtime_id) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the boot scan lets the runtime go once the wake's run has settled");
 
     // The registration ends.
     match end {

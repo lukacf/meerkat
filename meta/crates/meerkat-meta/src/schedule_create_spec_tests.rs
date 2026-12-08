@@ -16,8 +16,7 @@ use meerkat::{
     AgentFactory, Config, CreateScheduleRequest, DeliveryDispatch, DeliveryFailureReason,
     FactoryAgentBuilder, MemoryScheduleStore, Occurrence, OccurrencePhase,
     ScheduleDeliveryIdentity, ScheduleDomainError, ScheduleService, ScheduleStore,
-    ScheduleTargetDelivery, ScheduleToolDispatcher, SessionMaterializationSpec,
-    SessionTargetBinding, TargetProbeOutcome,
+    ScheduleTargetDelivery, SessionMaterializationSpec, SessionTargetBinding, TargetProbeOutcome,
 };
 use meerkat_core::AgentToolDispatcher;
 use meerkat_core::types::{SessionId, ToolCallView};
@@ -96,26 +95,84 @@ fn gateway_schedule_service(store: Arc<dyn ScheduleStore>) -> ScheduleService {
     super::attach_schedule_tools_with_store(&builder, store).service
 }
 
-/// An agent's schedule tools take no create spec that carries a label only
-/// Meta writes on a session, as a label or as a label of the session's peer
-/// metadata, in any letter case: the create is refused, the refusal names
-/// the label, and nothing is stored. A create spec with a label of the
-/// agent's own is taken.
+/// The schedule tools a gateway installs for its agents, attached over a
+/// store of their own as a launch attaches them, and the schedule service
+/// they write through. The gateway's configuration lets its agents write a
+/// schedule that creates a session (`agent_schedules_may_create_sessions`),
+/// so the writer is admitted and what is judged is the members of its
+/// create spec.
+fn gateway_agent_schedule_tools() -> (Arc<dyn AgentToolDispatcher>, ScheduleService) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut config = Config::default();
+    config.tools.agent_schedules_may_create_sessions = true;
+    let builder = FactoryAgentBuilder::new(AgentFactory::new(dir.path()), config);
+    let attached =
+        super::attach_schedule_tools_with_store(&builder, Arc::new(MemoryScheduleStore::default()));
+    let installed = builder
+        .default_schedule_tools
+        .read()
+        .expect("schedule tools slot")
+        .clone()
+        .expect("installed schedule tools");
+    (installed, attached.service)
+}
+
+/// The same agent-facing tools over a service that keeps no label: the
+/// tools a gateway composes ([`super::agent_schedule_tool_chain`]) over a
+/// bare schedule service that admits its agents' schedules that create a
+/// session.
+fn agent_schedule_tools_over_a_service_that_keeps_no_label()
+-> (Arc<dyn AgentToolDispatcher>, ScheduleService) {
+    let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+    service.allow_agent_session_creation(true);
+    let tools = super::agent_schedule_tool_chain(
+        service.clone(),
+        super::ScheduleMobTargetRegistry::default(),
+    );
+    (tools, service)
+}
+
+/// A create of a schedule whose fire builds a session from `create`, as a
+/// session's turn dispatches it through `tools`.
+async fn created_from_a_turn(
+    tools: &Arc<dyn AgentToolDispatcher>,
+    create: &Value,
+) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
+    let turn =
+        meerkat_core::ToolDispatchContext::default().with_runtime_identity(SessionId::new(), None);
+    let args = raw(&creating_a_session_from(create));
+    tools
+        .dispatch_with_context(call("meerkat_schedule_create", &args), &turn)
+        .await
+}
+
+/// An agent's schedule tools on a gateway take no create spec that carries
+/// a label only Meta writes on a session, as a label or as a label of the
+/// session's peer metadata, in any letter case: the create is refused as
+/// the other members a session's turn may not write are
+/// (`schedule_session_spec_not_allowed`), the refusal names the label, and
+/// nothing is stored. A create spec with a label of the agent's own is
+/// taken. It is the gateway's schedule service that keeps the labels: the
+/// same tools over a service that keeps none take each of the specs.
 #[tokio::test]
 async fn agent_schedule_tools_refuse_a_create_spec_with_a_label_only_meta_writes() {
-    let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
-    let gate = crate::console_schedules::ConsoleScheduleToolGate::new(
-        Arc::new(ScheduleToolDispatcher::new(service.clone())),
-        service.clone(),
-    );
+    let (tools, service) = gateway_agent_schedule_tools();
 
     for (label, create) in create_specs_with_a_label_only_meta_writes() {
-        let args = raw(&creating_a_session_from(&create));
-        match gate.dispatch(call("meerkat_schedule_create", &args)).await {
-            Err(refused) => assert!(
-                names(&refused.to_string(), label),
-                "{create}: the refusal names the label {label}: {refused}"
-            ),
+        match created_from_a_turn(&tools, &create).await {
+            Err(meerkat_core::ToolError::PolicyDenied { denial }) => {
+                assert_eq!(
+                    denial.code, "schedule_session_spec_not_allowed",
+                    "{create}: {}",
+                    denial.message
+                );
+                assert!(
+                    names(&denial.message, label),
+                    "{create}: the refusal names the label {label}: {}",
+                    denial.message
+                );
+            }
+            Err(other) => panic!("{create}: refused, but not as a member of the spec: {other}"),
             Ok(_) => panic!("{create}: an agent's create carried the label {label}"),
         }
     }
@@ -125,14 +182,20 @@ async fn agent_schedule_tools_refuse_a_create_spec_with_a_label_only_meta_writes
         "nothing is stored"
     );
 
-    let own = raw(&creating_a_session_from(&json!({
-        "model": "claude-sonnet-4-5",
-        "labels": { "team": "reports" },
-    })));
-    gate.dispatch(call("meerkat_schedule_create", &own))
+    let own = json!({ "model": "claude-sonnet-4-5", "labels": { "team": "reports" } });
+    created_from_a_turn(&tools, &own)
         .await
         .expect("a label of the agent's own is taken");
     assert_eq!(service.list().await.unwrap().len(), 1);
+
+    let (tools, service) = agent_schedule_tools_over_a_service_that_keeps_no_label();
+    let specs = create_specs_with_a_label_only_meta_writes();
+    for (label, create) in &specs {
+        if let Err(refused) = created_from_a_turn(&tools, create).await {
+            panic!("{create}: a service that keeps no label refused {label}: {refused}");
+        }
+    }
+    assert_eq!(service.list().await.unwrap().len(), specs.len());
 }
 
 /// The schedule service a gateway attaches its schedule tools over keeps

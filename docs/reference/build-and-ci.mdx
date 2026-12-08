@@ -937,8 +937,9 @@ that a build that outgrows a hosted runner pages or fails with its log and
 does not take the runner with it, and prints a memory reading into the
 step's log every 60 seconds and once more when the build has ended
 (`scripts/sample-build-memory`). Where the swap cannot be topped up it sets
-no limit either and says so in a warning: the limit takes 2 GiB of the
-runner's memory from the build, and only the swap makes up for it.
+no limit either and says so in a warning and in the step summary, with the
+reason: the limit takes 2 GiB of the runner's memory from the build, and
+only the swap makes up for it.
 `scripts/test_run_memory_limited.py` holds the script's contract and runs
 with the release doctor's contract test on every pull request.
 

@@ -565,7 +565,10 @@ failed run is judged by the release commit's first parent's copy of
 parent (a renamed path under both names); a commit that changes that script,
 the planner or a module it imports, `ci/products.json`, the non-Rust reader
 inventory or `ci.yml`, or that adds or deletes a package manifest, needs a
-green run, and so does every release whose product is Connect. Meta's gate
+green run, and so does every release whose product is Connect. A run that
+concluded cancelled is judged the same way when it has that attestation (a
+row that reached its time cap leaves such a run), while a run cancelled
+before its gate wrote none and never counts. Meta's gate
 and its candidate collection, promotion and recovery apply the same reader
 for Meta, each on the CI attempt it bound.
 A release-projection run (plan mode

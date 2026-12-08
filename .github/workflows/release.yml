@@ -307,7 +307,9 @@ jobs:
       # the tag. A failed run of that kind qualifies only when its attestation
       # shows every failure in rows Core does not depend on
       # (scripts/ci-product-evidence.mjs, the parent's copy written above;
-      # for example a Connect-only red row).
+      # for example a Connect-only red row). So does a run that concluded
+      # cancelled, when it has that attestation: a run in which a row reached
+      # its time cap has it, a run cancelled before its gate has not.
       - name: Require successful exact-main CI
         id: ci_run
         if: ${{ !(github.event_name == 'workflow_dispatch' && github.event.inputs.prebuild_release_artifacts == 'true') }}
@@ -391,10 +393,21 @@ jobs:
               core.info(`The release commit's changed paths are unknown (${error.message}); only a green run counts.`);
             }
             const verdicts = new Map();
+            // The rows an attestation records as cancelled. It does not say
+            // why: a row at its time limit is cancelled (no matrix of ci.yml
+            // cancels its other rows, each sets fail-fast: false), and so is
+            // a row of a cancelled attempt whose gate ran in a later one.
+            const cancelledRows = (attestation) => {
+              const jobs = attestation?.product_evidence?.jobs;
+              return Array.isArray(jobs)
+                ? jobs.filter((job) => job && job.conclusion === "cancelled").map((job) => String(job.name))
+                : [];
+            };
             async function coreScopedVerdict(run) {
               const key = `${run.id}/${run.run_attempt}`;
               if (!verdicts.has(key)) {
                 let verdict = { accepted: false, reasons: ["no product-scoped evidence reader"] };
+                let cancelled = [];
                 if (evidence) {
                   try {
                     const attestation = await evidence.attestationOfRun(github, {
@@ -403,11 +416,12 @@ jobs:
                     verdict = attestation
                       ? evidence.acceptance(attestation, "core", { changedPaths })
                       : { accepted: false, reasons: ["the attempt has no exact-tree attestation"] };
+                    cancelled = cancelledRows(attestation);
                   } catch (error) {
                     verdict = { accepted: false, reasons: [`unreadable attestation: ${error.message}`] };
                   }
                 }
-                verdicts.set(key, verdict);
+                verdicts.set(key, { ...verdict, cancelled });
                 core.info(
                   `CI attempt ${run.run_attempt} on ${run.head_branch} (${run.html_url}) ` +
                     `${verdict.accepted ? "is" : "is not"} enough for Core: ${verdict.reasons.join("; ")}`
@@ -446,12 +460,35 @@ jobs:
               // Anything it cannot attribute, a parent without that reader or
               // a commit that changes what decides the evidence keeps waiting
               // for a green run.
-              for (const run of runs.filter((candidate) => candidate.status === "completed" && candidate.conclusion === "failure")) {
+              // A run that concluded cancelled is judged the same way. A row
+              // that reaches its time cap is cancelled, and GitHub then
+              // concludes the run cancelled although the run itself was not:
+              // its gate ran and attested every job, the capped row as
+              // cancelled. A run cancelled before its gate (superseded by a
+              // newer main commit, or cancelled by hand) left no attestation,
+              // so nothing accepts it.
+              for (const run of runs.filter(
+                (candidate) => candidate.status === "completed" && ["failure", "cancelled"].includes(candidate.conclusion)
+              )) {
                 const verdict = await coreScopedVerdict(run);
                 if (verdict.accepted) {
+                  // The warning of a failed run, and for a run that
+                  // concluded cancelled also why it is taken: its gate ran
+                  // and attested it, and which rows the attestation records
+                  // as cancelled. Why a row was cancelled is not recorded; a
+                  // row at its time limit is.
+                  const taken =
+                    run.conclusion !== "cancelled"
+                      ? ""
+                      : ". Its gate ran and attested it; " +
+                        (verdict.cancelled.length > 0
+                          ? `cancelled in the attestation, as a row at its time limit is: ${verdict.cancelled.join(", ")}`
+                          : "the attestation records no cancelled row");
                   core.warning(
-                    `Push CI on ${run.head_branch} at ${ref} failed (${run.html_url}), only in rows Core does not depend on: ` +
-                      verdict.reasons.join("; ")
+                    `Push CI on ${run.head_branch} at ${ref} ${run.conclusion === "cancelled" ? "concluded cancelled" : "failed"} ` +
+                      `(${run.html_url}), only in rows Core does not depend on: ` +
+                      verdict.reasons.join("; ") +
+                      taken
                   );
                   core.setOutput("run_id", String(run.id));
                   core.setOutput("run_attempt", String(run.run_attempt));
@@ -463,15 +500,18 @@ jobs:
               // commit's first attempt unless the commit message names a
               // release ("chore: release v..."), and never supersedes a
               // release/** push. A re-run attempt is never superseded, so
-              // re-running the cancelled run recovers.
+              // re-running the cancelled run recovers. The same holds for a
+              // run that concluded cancelled with a capped row Core depends
+              // on.
               const superseded = runs.find(
                 (run) => run.status === "completed" && run.conclusion === "cancelled"
               );
               if (superseded && !supersededReported) {
                 supersededReported = true;
+                const refusal = verdicts.get(`${superseded.id}/${superseded.run_attempt}`);
                 core.warning(
-                  `Push CI on ${superseded.head_branch} at ${ref} was cancelled` +
-                    (superseded.head_branch === "main" ? " (superseded by a newer main commit)" : "") +
+                  `Push CI on ${superseded.head_branch} at ${ref} concluded cancelled and does not count` +
+                    (refusal ? ` (${refusal.reasons.join("; ")})` : "") +
                     `: ${superseded.html_url}. Re-run it with: gh run rerun ${superseded.id} --repo ${owner}/${repo}`
                 );
               }
@@ -560,9 +600,11 @@ jobs:
                .component_results.fmt_governance == "success" and
                .component_results.ratchets == "success"))' \
             "${attestation}"
-          # A failed run counts only when every failure sits in rows Core
-          # does not depend on (the lookup above selected it for that), judged
-          # again by the release commit's parent's copy of the reader.
+          # A run that did not succeed (it failed, or concluded cancelled
+          # after its gate attested it) counts only when every failure sits in
+          # rows Core does not depend on (the lookup above selected it for
+          # that), judged again by the release commit's parent's copy of the
+          # reader.
           if jq -e '.schema_version == 4 and .validation_result == "failure"' "${attestation}" >/dev/null; then
             parent_reader="${RUNNER_TEMP}/ci-evidence-parent"
             node "${parent_reader}/ci-product-evidence.mjs" accepts --product core \

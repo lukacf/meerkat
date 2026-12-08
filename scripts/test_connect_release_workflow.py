@@ -185,11 +185,26 @@ class ConnectJobGraphTests(unittest.TestCase):
         self.assertEqual(order, sorted(order))
 
     def test_the_floor_job_timeout_covers_the_wait_and_the_build(self):
+        """The wait for Core's and Meta's crates, and 180 minutes for the
+        build: it took 56 to 69 minutes before it ran inside a memory limit,
+        where a build that pages is slow."""
         timeout = int(re.search(r"(?m)^    timeout-minutes: ([0-9]+)$", job_block("floor_check")).group(1))
         wait = indented_body("Wait until every Core and Meta crate is on crates.io at the declared versions",
                              "floor_check", "run", 10)
         deadline_seconds = int(re.search(r"deadline=\$\(\( \$\(date \+%s\) \+ ([0-9]+) \)\)", wait).group(1))
-        self.assertGreaterEqual(timeout, deadline_seconds // 60 + 90)
+        self.assertGreaterEqual(timeout, deadline_seconds // 60 + 180)
+
+    def test_the_floor_build_runs_inside_the_memory_limit(self):
+        """The same crates as Meta's floor build, which once took its
+        runner's memory and the runner with it: the build runs through
+        scripts/run-memory-limited, which wraps the whole build command."""
+        block = job_block("floor_check")
+        self.assertIn('          bash scripts/run-memory-limited "Connect floor check"\n'
+                      "          python3 scripts/published_crates_standalone.py floor --product connect --mode release ",
+                      block)
+        builds = [line for line in block.splitlines()
+                  if "published_crates_standalone.py floor " in line and "--no-build" not in line]
+        self.assertEqual(len(builds), 1, builds)
 
 
 # Runs a github-script body as actions/github-script does against a stub runs

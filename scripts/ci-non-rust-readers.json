@@ -3107,6 +3107,17 @@
         "sources": [
           "crates/meerkat-cli/tests/slim_feature_graph.rs"
         ]
+      },
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "target",
+        "tests": [
+          "cargo_backed_steps_pass_each_packages_test_features"
+        ],
+        "sources": [
+          "crates/xtask/src/machines_tests.rs"
+        ]
       }
     ],
     "tests/live_smoke/README.md": [

@@ -5957,11 +5957,20 @@ pub fn parse_tlc_coverage_line(line: &str) -> Option<(String, TlcCoverageCounts)
     ))
 }
 
+/// The test features of `meerkat-machine-kernels` (the list of its
+/// `[package.metadata.meerkat.standalone-tests]`). No dev-dependency turns
+/// them on, and the crate's library tests stop on its test-feature canary
+/// without them. `cargo_backed_steps_pass_each_packages_test_features` holds
+/// this list to the manifest.
+const KERNEL_TEST_FEATURES: &[&str] = &["test-oracle", "transition-exclusivity-checks"];
+
 fn run_generated_kernel_tests(root: &Path) -> Result<()> {
     let mut cmd = repo_cargo_command(root);
     cmd.arg("test")
         .arg("-p")
         .arg("meerkat-machine-kernels")
+        .arg("--features")
+        .arg(KERNEL_TEST_FEATURES.join(","))
         .arg("--lib")
         .arg("--")
         .arg("--test-threads=1")
@@ -6020,7 +6029,7 @@ fn owner_test_specs_for_machine(slug: &str) -> &'static [OwnerTestSpec] {
     ];
     const MOB: &[OwnerTestSpec] = &[OwnerTestSpec {
         package: "meerkat-mob",
-        features: &["test-support"],
+        features: &["transition-exclusivity-checks", "test-support"],
         target: "lib",
         filter: "runtime::tests::test_cancel_fallback_uses_direct_pending_to_terminal_cas_attempts",
     }];

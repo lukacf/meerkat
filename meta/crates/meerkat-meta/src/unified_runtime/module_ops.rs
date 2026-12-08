@@ -286,7 +286,7 @@ impl UnifiedRuntime {
             .keep_gating_state(std::sync::Arc::clone(&persistence));
         // From here on an observer of this runtime is told of the end of a
         // gate once the state that records it is written
-        // ([`crate::gating_persistence::ToldOnceStored`]). Not in a launch
+        // ([`crate::gating_persistence::EndsToldOnceStored`]). Not in a launch
         // that does not speak for its composition (a candidate): the
         // stored state is the state of the launch that speaks, so a
         // candidate hands its observers no writer, and no write is made or

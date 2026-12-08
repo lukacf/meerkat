@@ -64,8 +64,7 @@ struct WaitingEnd {
 /// The ends that wait, and whether their task runs.
 #[derive(Default)]
 struct WaitingEnds {
-    /// Oldest first: the order the gating owner told them in, which is the
-    /// order they were decided in.
+    /// Oldest first: the order the gating owner decided them in.
     ends: std::collections::VecDeque<WaitingEnd>,
     /// Whether the one task that writes the state and tells the ends runs.
     /// It ends when no end waits; the next end starts it again.
@@ -81,20 +80,25 @@ struct WaitingEnds {
 /// ([`GatingStatePersistence::spawn`]). An observer told at once could act
 /// on an approval before that write, and a process that ended between the
 /// two would start again with the gate waiting, the effect made, and
-/// nothing stored of who approved. So a runtime tells each observer through
-/// [`ToldOnceStored`]: where it keeps its gating state across restarts,
-/// the end is put here, the state is written first, on a task of the
-/// runtime, and the observer is told after it. A process that ends after
-/// the write starts again with the end on record; one that ends before it
-/// starts again with the gate as it was, and nothing done.
+/// nothing stored of who approved. So where a runtime keeps its gating
+/// state across restarts, its gating owner hands the ends of an operation
+/// over here instead of telling them ([`Self::take_in_order`]): the state
+/// is written first, on a task of the runtime, and the observers are told
+/// after it. A process that ends after the write starts again with the end
+/// on record; one that ends before it starts again with the gate as it
+/// was, and nothing done.
 ///
-/// One task tells every end, of every observer, in the order the ends were
-/// decided. An escalation is told before the approval of the gate it
-/// escalated to, whatever became of the write in between: an observer that
-/// follows gates (the memory steward re-keys a promotion to the successor
-/// of its gate) is never told of the end of a gate before it was told how
-/// the gate came to be. One write records every end that waits when the
-/// state is read, and those are told after it.
+/// One task tells every end, to every observer, in the order the ends were
+/// decided. The owner hands the ends over while it is held, by whichever
+/// door the decision came, so an end has its place before the door lets go
+/// of the owner: the Console's door, which hands its ends on after it has
+/// released the owner, cannot hand two decisions over the wrong way round.
+/// An escalation is told before the approval of the gate it escalated to,
+/// whatever became of the write in between, so an observer that follows
+/// gates (the memory steward re-keys a promotion to the successor of its
+/// gate) is never told of the end of a gate before it was told how the
+/// gate came to be. One write records every end that waits when the state
+/// is read, and those are told after it.
 ///
 /// While the state as it is now is not stored (the write fails) nobody is
 /// told, whatever the end. The write is tried again, after a second at
@@ -106,22 +110,56 @@ struct WaitingEnds {
 /// succeeds in this process is told to nobody here: what waits on it waits
 /// for a start whose stored state holds it.
 ///
+/// An observer that panics while it is told costs its own telling of that
+/// end and nothing else: the other observers are told of it, and every
+/// observer of the ends after it.
+///
 /// A runtime that keeps its gating state in memory only has no stored
-/// state to write, and its observers are told inside the call that ends
-/// the gate, as they always were. So are the observers of a launch that
-/// does not speak for its composition (a candidate): the stored state is
-/// the state of the launch that speaks, a candidate has no writer here,
-/// and nothing is written or tried again there.
+/// state to write: nothing is handed over here, and its observers are told
+/// by the door that ended the gate, as they always were. So are the
+/// observers of a launch that does not speak for its composition (a
+/// candidate): the stored state is the state of the launch that speaks, a
+/// candidate has no writer here, and nothing is written or tried again
+/// there.
 pub(crate) struct EndsToldOnceStored {
-    /// Held weakly: the owner holds the observers that hold this.
+    /// Held weakly: the owner holds this.
     owner: Weak<tokio::sync::Mutex<MetaRuntimeHandle>>,
     writer: GatingStateWriter,
+    /// The owner hands its ends over synchronously, while it is held; the
+    /// write runs on the runtime this was made in. `None` without a tokio
+    /// runtime, where nothing writes the state after a change either
+    /// ([`GatingStatePersistence::spawn`]): nothing is handed over here
+    /// then.
+    handle: Option<tokio::runtime::Handle>,
     waiting: std::sync::Mutex<WaitingEnds>,
+}
+
+impl std::fmt::Debug for EndsToldOnceStored {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EndsToldOnceStored").finish_non_exhaustive()
+    }
+}
+
+/// Lowers the mark that the task runs where the task ends in a way it did
+/// not choose (it is dropped with its runtime, or something in it panics):
+/// the ends that wait are kept, and the next end starts a task again.
+struct TaskRuns<'a> {
+    ends: &'a EndsToldOnceStored,
+    /// The task lowered the mark itself, under the lock of the ends.
+    lowered: bool,
+}
+
+impl Drop for TaskRuns<'_> {
+    fn drop(&mut self) {
+        if !self.lowered {
+            self.ends.waiting().told_by_a_task = false;
+        }
+    }
 }
 
 impl EndsToldOnceStored {
     /// The ends of the gates of `owner`, told once `writer` has stored
-    /// them.
+    /// them. Called inside the runtime whose task makes the writes.
     pub(crate) fn new(
         owner: Weak<tokio::sync::Mutex<MetaRuntimeHandle>>,
         writer: GatingStateWriter,
@@ -129,6 +167,7 @@ impl EndsToldOnceStored {
         Self {
             owner,
             writer,
+            handle: tokio::runtime::Handle::try_current().ok(),
             waiting: std::sync::Mutex::new(WaitingEnds::default()),
         }
     }
@@ -139,30 +178,48 @@ impl EndsToldOnceStored {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Put the end `notice` behind the ends that wait: `observer` is told
-    /// of it once `writer` has stored it, after every end decided before
-    /// it. Starts the task that writes and tells, on `handle`, where it
-    /// does not run.
-    fn tell_once_stored(
+    /// Take the ends `notices` of one operation of the gating owner, for
+    /// `observers`, behind the ends that wait: each observer is told of
+    /// each once the writer has stored it, after every end taken before.
+    /// Called by the owner while it is held, so the ends are taken in the
+    /// order they were decided. Starts the task that writes and tells where
+    /// it does not run.
+    ///
+    /// False where this runtime has no writer of its gating state: nothing
+    /// is taken, and the ends are told by the door that ended the gate.
+    pub(crate) fn take_in_order(
         self: &Arc<Self>,
-        notice: GatingResolutionNotice,
-        observer: Arc<dyn GatingResolutionObserver>,
-        writer: Arc<GatingStatePersistence>,
-        handle: &tokio::runtime::Handle,
-    ) {
+        notices: &[GatingResolutionNotice],
+        observers: &[Arc<dyn GatingResolutionObserver>],
+    ) -> bool {
+        let (Some(writer), Some(handle)) = (self.writer.get(), self.handle.as_ref()) else {
+            return false;
+        };
+        if notices.is_empty() || observers.is_empty() {
+            return true;
+        }
         let starts_the_task = {
             let mut waiting = self.waiting();
-            waiting.ends.push_back(WaitingEnd { notice, observer });
+            for notice in notices {
+                for observer in observers {
+                    waiting.ends.push_back(WaitingEnd {
+                        notice: notice.clone(),
+                        observer: Arc::clone(observer),
+                    });
+                }
+            }
             !std::mem::replace(&mut waiting.told_by_a_task, true)
         };
         if starts_the_task {
             let ends = Arc::clone(self);
+            let writer = Arc::clone(writer);
             handle.spawn(async move { ends.write_and_tell(writer).await });
         }
+        true
     }
 
-    /// Leave the ends that wait untold, and end the task: the owner is
-    /// gone, or the runtime has made its last write.
+    /// Leave the ends that wait untold, and lower the mark that the task
+    /// runs: the owner is gone, or the runtime has made its last write.
     fn leave_untold(&self, why: &str) {
         let untold = {
             let mut waiting = self.waiting();
@@ -182,10 +239,14 @@ impl EndsToldOnceStored {
     /// The task: write the state, tell the ends it records in their order,
     /// until no end waits.
     async fn write_and_tell(self: Arc<Self>, writer: Arc<GatingStatePersistence>) {
+        let mut runs = TaskRuns {
+            ends: &self,
+            lowered: false,
+        };
         let mut tried_again_after = WRITE_TRIED_AGAIN_AFTER;
         let mut failed_before = false;
         loop {
-            // An end is put here after the owner's state holds it, so the
+            // An end is taken here after the owner's state holds it, so the
             // state read by the write below records every end that waits
             // now. The ends that come while the write is made wait for the
             // next one.
@@ -193,16 +254,19 @@ impl EndsToldOnceStored {
                 let mut waiting = self.waiting();
                 if waiting.ends.is_empty() {
                     waiting.told_by_a_task = false;
+                    runs.lowered = true;
                     return;
                 }
                 waiting.ends.len()
             };
             if writer.has_made_its_last_write() {
                 self.leave_untold("the runtime has made its last write of the gating state");
+                runs.lowered = true;
                 return;
             }
             let Some(owner) = self.owner.upgrade() else {
                 self.leave_untold("the gating owner is gone");
+                runs.lowered = true;
                 return;
             };
             let stored = writer.persist(&owner).await;
@@ -214,12 +278,26 @@ impl EndsToldOnceStored {
                     let Some(end) = self.waiting().ends.pop_front() else {
                         break;
                     };
-                    end.observer.on_gating_resolution(&end.notice);
+                    // An observer that panics costs its own telling of this
+                    // end: the ends that wait are told to the others.
+                    let told = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        end.observer.on_gating_resolution(&end.notice);
+                    }));
+                    if told.is_err() {
+                        tracing::error!(
+                            pending_id = %end.notice.pending_id,
+                            cause = %end.notice.cause,
+                            "an observer of the ends of gating requests panicked while it was \
+                             told of this end; the other observers, and the ends after it, are \
+                             told as usual"
+                        );
+                    }
                 }
                 continue;
             }
             if writer.has_made_its_last_write() {
                 self.leave_untold("the runtime has made its last write of the gating state");
+                runs.lowered = true;
                 return;
             }
             if !failed_before {
@@ -250,53 +328,6 @@ impl EndsToldOnceStored {
             tokio::time::sleep(tried_again_after).await;
             tried_again_after = (tried_again_after * 2).min(WRITE_TRIED_AGAIN_AT_MOST_AFTER);
         }
-    }
-}
-
-/// An observer of the ends of gates that is told of an end once the store
-/// holds the record of it, after every end decided before it
-/// ([`EndsToldOnceStored`]). Where the runtime has no writer of its gating
-/// state (it keeps that state in memory only, or does not speak for its
-/// composition) the observer is told at once, inside the call that ends
-/// the gate.
-pub(crate) struct ToldOnceStored {
-    observer: Arc<dyn GatingResolutionObserver>,
-    ends: Arc<EndsToldOnceStored>,
-    /// The owner tells of an end synchronously, inside its lock; the write
-    /// runs on the runtime this observer was registered in. `None` without
-    /// a tokio runtime, where nothing writes the state after a change
-    /// either ([`GatingStatePersistence::spawn`]): the observer is then
-    /// told at once.
-    handle: Option<tokio::runtime::Handle>,
-}
-
-impl ToldOnceStored {
-    /// `observer`, told of the ends of gates through `ends`. Called inside
-    /// the runtime whose task makes the writes.
-    pub(crate) fn new(
-        observer: Arc<dyn GatingResolutionObserver>,
-        ends: Arc<EndsToldOnceStored>,
-    ) -> Self {
-        Self {
-            observer,
-            ends,
-            handle: tokio::runtime::Handle::try_current().ok(),
-        }
-    }
-}
-
-impl GatingResolutionObserver for ToldOnceStored {
-    fn on_gating_resolution(&self, notice: &GatingResolutionNotice) {
-        let (Some(writer), Some(handle)) = (self.ends.writer.get(), self.handle.as_ref()) else {
-            self.observer.on_gating_resolution(notice);
-            return;
-        };
-        self.ends.tell_once_stored(
-            notice.clone(),
-            Arc::clone(&self.observer),
-            Arc::clone(writer),
-            handle,
-        );
     }
 }
 

@@ -16,11 +16,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `UnifiedRuntimeBuilder::keep_gating_state`). The observer is told of an
   end from a task of the runtime, after the gating state that records the
   end is written, and no longer inside the call that ended the request.
-  One task tells every observer, in the order the ends were decided.
-  While that write fails nobody is told; the write is tried again, and
-  each end is told once, in that order, after the write that succeeds.
-  Once the runtime has made its last write of the gating state, at its
-  shutdown, no write is tried and nobody is told.
+  One task tells every observer, in the order the ends were decided, by
+  whichever door they were decided. While that write fails nobody is
+  told; the write is tried again, and each end is told once, in that
+  order, after the write that succeeds. Once the runtime has made its last
+  write of the gating state, at its shutdown, no write is tried and nobody
+  is told. A panic of an observer is caught and logged, and costs that
+  observer's telling of that end only; it reached the call that ended the
+  request before.
   A host that expects to have been told when `decide_gating_action`,
   `withdraw_gating_action` or a read that applies a deadline returns must
   wait for the observer's call, or read the request's state

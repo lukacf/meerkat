@@ -1223,11 +1223,39 @@ impl MetaRuntimeHandle {
         self.take_gating_notices().deliver();
     }
 
+    /// Hand the ends of this owner's operations to `ends` from now on,
+    /// where the runtime has a writer of its gating state
+    /// ([`crate::gating_persistence::EndsToldOnceStored`]). Set once, by
+    /// the runtime that holds this owner.
+    pub(crate) fn tell_gating_ends_once_stored(
+        &mut self,
+        ends: std::sync::Arc<crate::gating_persistence::EndsToldOnceStored>,
+    ) {
+        self.gating_ends_told_once_stored = Some(ends);
+    }
+
+    /// The ends of the operation that finishes, with the observers they
+    /// are told to. Every door of this owner comes here while the owner is
+    /// held, whether it tells the ends itself right away
+    /// ([`Self::flush_gating_notices`]) or gives them to its caller to tell
+    /// later (the Console's door).
+    ///
+    /// Where the runtime keeps this owner's state across restarts, the
+    /// ends are handed over here, in the order they were decided, to be
+    /// told once the state that records them is written, and the batch
+    /// that goes back to the door holds none.
     fn take_gating_notices(&mut self) -> GatingNoticeBatch {
-        GatingNoticeBatch {
-            notices: std::mem::take(&mut self.gating_notice_queue),
-            observers: self.gating_resolution_observers.observers(),
+        let notices = std::mem::take(&mut self.gating_notice_queue);
+        let observers = self.gating_resolution_observers.observers();
+        if let Some(ends) = self.gating_ends_told_once_stored.as_ref()
+            && ends.take_in_order(&notices, &observers)
+        {
+            return GatingNoticeBatch {
+                notices: Vec::new(),
+                observers,
+            };
         }
+        GatingNoticeBatch { notices, observers }
     }
 
     fn decide_gating_action_as(

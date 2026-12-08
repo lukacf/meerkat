@@ -1563,6 +1563,13 @@ pub struct MetaRuntimeHandle {
     gating_pending_order: Vec<String>,
     gating_audit: Vec<GatingAuditEntry>,
     gating_resolution_observers: GatingResolutionObservers,
+    /// Where this owner hands the ends of its operations over instead of
+    /// telling them, in a runtime that keeps its gating state across
+    /// restarts: they are told once the state that records them is
+    /// written, in the order they were decided
+    /// ([`crate::gating_persistence::EndsToldOnceStored`]). `None` for an
+    /// owner no runtime set it for.
+    gating_ends_told_once_stored: Option<Arc<crate::gating_persistence::EndsToldOnceStored>>,
     /// Notices queued by the current operation; delivered when it finishes.
     gating_notice_queue: Vec<GatingResolutionNotice>,
     gating_escalation_routes: GatingEscalationRoutes,

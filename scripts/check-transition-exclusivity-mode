@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Compile the consumer in one deliberate no-op mode, then run its real tests.
+set -euo pipefail
+
+case "${1:-}" in
+  feature-off)
+    features=()
+    debug_assertions=yes
+    ;;
+  debug-assertions-off)
+    features=(--features transition-exclusivity-checks)
+    debug_assertions=no
+    ;;
+  *)
+    echo "usage: $0 feature-off|debug-assertions-off" >&2
+    exit 2
+    ;;
+esac
+
+probe_output="$(mktemp "${TMPDIR:-/tmp}/meerkat-exclusivity-mode.XXXXXX")"
+trap 'rm -f -- "${probe_output}"' EXIT
+if ! ./scripts/repo-cargo rustc -p machine-dsl-tests --test transition_exclusivity \
+  --no-default-features "${features[@]}" --message-format=json \
+  -- -C "debug-assertions=${debug_assertions}" >"${probe_output}"; then
+  cat "${probe_output}" >&2
+  exit 1
+fi
+probe_binary="$(python3 - "${probe_output}" <<'PY'
+import json
+import sys
+
+executables = set()
+with open(sys.argv[1]) as stream:
+    for line in stream:
+        row = json.loads(line)
+        if (row.get("reason") == "compiler-artifact"
+                and row.get("target", {}).get("name") == "transition_exclusivity"
+                and row.get("profile", {}).get("test")
+                and row.get("executable")):
+            executables.add(row["executable"])
+if len(executables) != 1:
+    raise SystemExit(f"expected exactly one fixture test binary, got {len(executables)}")
+print(executables.pop())
+PY
+)"
+
+# A successful run of zero tests, or one whose cfg compiled the no-op control
+# out, cannot qualify this mode. The full fixture then checks all refusals and
+# the strict/block-guard cases as well as lazy first-match dispatch.
+"${probe_binary}" --list >"${probe_output}"
+if ! grep -Fxq 'ordinary_and_release_builds_do_not_evaluate_later_guards: test' "${probe_output}"; then
+  cat "${probe_output}" >&2
+  echo "the no-op guard control was not compiled for ${1}" >&2
+  exit 1
+fi
+"${probe_binary}" --test-threads=1

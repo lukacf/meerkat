@@ -23,9 +23,9 @@
     "integration-real-tests",
     "test-mcp-oauth-fixtures",
     "test-oracle",
-    "transition-exclusivity-checks",
     "test-realtime-fixtures",
     "test-support",
+    "transition-exclusivity-checks",
     "workspace-tests"
   ],
   "external_crate_features": {

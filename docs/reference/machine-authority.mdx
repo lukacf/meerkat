@@ -966,11 +966,27 @@ unrelated parser error or failed process does not count as detecting it.
 
 The non-default `transition-exclusivity-checks` Cargo feature also checks
 generated Rust dispatch when debug assertions are enabled. It is forwarded by
-`meerkat-machine-kernels`, `meerkat-machine-schema`, and `meerkat-machine-dsl`
-to the DSL generator. The workspace's machine test selections enable it through
-their `standalone-tests` metadata. Ordinary downstream builds leave it off.
-Builds with debug assertions disabled (including the release profile) retain
-the original dispatch even when the feature is enabled.
+`meerkat-machine-kernels`, `meerkat-machine-schema`, `meerkat-machine-dsl`,
+`meerkat-runtime`, `meerkat-mob`, and `meerkat-authorization` to the DSL
+generator. The switch is build-wide per Cargo invocation: if one selected
+package enables it, every machine expanded by that emitter is checked.
+
+Core's metadata-driven unit, feature, integration and closure-test selections,
+and the nightly workspace tests, enable it for these packages. In particular,
+the runtime's own unit rows check `MeerkatMachine` and `AuthMachine`, the mob
+row checks `MobMachine`, and the authorization row checks `GrantAuthority`.
+Their `standalone-tests` metadata requests the feature explicitly, so coverage
+does not depend on another package sharing the invocation. Kernels' standalone
+test features also include `test-oracle`; its ordinary unit row runs those
+library tests, without a duplicate feature-suite row.
+
+Meta's and Connect's own lanes do not request the switch. Ordinary downstream
+builds leave it off, and every release build retains the original dispatch:
+builds with debug assertions disabled omit the checks even when the feature is
+enabled. An emitter change also selects two dedicated CI fixture rows: feature
+off, and feature on with debug assertions disabled in the consuming crate.
+Both require the lazy-guard no-op control to be present in the test binary and
+run it, independently of the ordinary feature-enabled fixture row.
 
 In this verification mode, dispatch evaluates each arm's guard against the
 same pre-state before selecting an arm. Multiple enabled arms panic with the

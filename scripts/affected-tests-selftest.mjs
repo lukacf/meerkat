@@ -882,7 +882,7 @@ check("end to end: a narrowed target carries its package's test features", () =>
 
 check("end to end: every feature-bearing integration suite keeps its features for a narrowed target", () => {
   const packages = new Map(workspacePackages(readMetadata()).map((pkg) => [pkg.name, pkg]));
-  for (const suite of INTEGRATION_SUITES.filter((entry) => entry.features?.length > 0)) {
+  for (const suite of INTEGRATION_SUITES.filter((entry) => entry.features?.length > 0 && !entry.transition_exclusivity_mode)) {
     const pkg = packages.get(suite.package);
     const target = pkg.targets.find((candidate) => {
       if (!candidate.kind.includes("test") || !candidate.src_path.endsWith(`${sep}tests${sep}${candidate.name}.rs`) || candidate.name.startsWith("e2e_")) return false;
@@ -899,6 +899,14 @@ check("end to end: every feature-bearing integration suite keeps its features fo
     const out = cli("--", path);
     assert.equal(out.status, 0, out.stderr);
     assert.ok(runsWithFeatures(out.stdout, suite.package, target.name, suite.features), `${name}: ${path}\n${out.stdout.join("\n")}`);
+  }
+});
+
+check("end to end: an emitter change runs both isolated no-op fixture modes", () => {
+  const out = cli("--", "crates/meerkat-machine-dsl-core/src/gen_dispatch.rs");
+  assert.equal(out.status, 0, out.stderr);
+  for (const mode of ["feature-off", "debug-assertions-off"]) {
+    assert.ok(out.stdout.includes(`bash scripts/check-transition-exclusivity-mode ${mode}`), out.stdout.join("\n"));
   }
 });
 

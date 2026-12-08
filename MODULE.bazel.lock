@@ -529,8 +529,8 @@
           "FILE:@@//crates/meerkat-workgraph/Cargo.toml b5669a102a58ae0c0f960b928dd9894ca58f216c16ff98701abc35b84ee40c91",
           "FILE:@@//crates/meerkat-sqlite/Cargo.toml ba1ba3fc2dfe0cd5a23a5348fd4a5d29091f25fa597ef342b5ca49f8a08584cc",
           "FILE:@@//crates/meerkat-models/Cargo.toml 14d4e6ac2bad1cfac2888eafe411ecf93e613bcbd576fd2a452dcb0971ff0589",
-          "FILE:@@//crates/meerkat-runtime/Cargo.toml ad983f955e10648bdf2c58dd4a5f89fe8285827e5475d8067d0523dc10d24637",
-          "FILE:@@//crates/meerkat-authorization/Cargo.toml 54aaa6c1fc661024a19a360eb6fe3d4112f65249ee70cbb4f632205cb440652a",
+          "FILE:@@//crates/meerkat-runtime/Cargo.toml 20b2abe2f0dd27e20bae321e8cd42708997bcbb1688eb31abd8a1f16310a93f6",
+          "FILE:@@//crates/meerkat-authorization/Cargo.toml 8ebb3f59ad92958de50db989c0933867ca8edd61c622701971f3c1c98653b3fd",
           "FILE:@@//crates/meerkat-mcp/Cargo.toml 0f3ed7d2c5f0c998c1abda033353a02bc03a5ebeefa825639b91fdeae31612da",
           "FILE:@@//crates/meerkat-sandbox/Cargo.toml dccdf0aa409bc3add04b2ee1d78c0bb438086571eff0c156c093c3ea51830f88",
           "FILE:@@//tests/fixtures/mcp-test-server/Cargo.toml 824210baa68949d7a4f27c1a9ea2b77914778f577bfb63a9ff8a2aa3c91784c3",
@@ -552,7 +552,7 @@
           "FILE:@@//crates/meerkat-providers/Cargo.toml 915dd74bf31a725925a9866f771c48d51593d9dd720fb67ce41b6b4b8bce3783",
           "FILE:@@//crates/meerkat-agent-build-authority/Cargo.toml 60ea4aff0eab73a475d3e58856bde5eb49f855fa2068df3f9cdda23768f68261",
           "FILE:@@//crates/meerkat-cli/Cargo.toml 39e11ccbea262b584277c309fd952109c7a867403207090ef624e8838f01efb3",
-          "FILE:@@//crates/meerkat-mob/Cargo.toml 6ff45105aefe772d3c027e74137d2224309ea9ced4698c9495bf4b8a66dc5ad9",
+          "FILE:@@//crates/meerkat-mob/Cargo.toml 0936697be242adb259c482a144bcfdee58d56c01a4d46ed398f6c0032930dfa5",
           "FILE:@@//crates/meerkat-mob-mcp/Cargo.toml 7fbca50dc5eefa359288d0c376b16f2525be5a35b0ac0e3bf37e968b74bd7a8c",
           "FILE:@@//crates/meerkat-mob-pack/Cargo.toml 9ac2462d05c859e5b4ab523d6bebe65fe1940f619796a2356b6cd7d00ef68965",
           "FILE:@@//crates/meerkat-rpc/Cargo.toml b032eeb59031792e1a0dec47acb0e4bbf7f4dee54af338bcdf0cb576890c2e0c",
@@ -574,7 +574,7 @@
           "FILE:@@//connect/crates/toolkit-package/Cargo.toml f888a2a2ade12943b93ef8b786b969fd723ea41eb07f8beac314909940d10718",
           "FILE:@@//connect/crates/toolkit-store/Cargo.toml f21b49bb805c1b145e7b8a5a557ccd710fb998939871060a37eeb7f5f6e63d76",
           "FILE:@@//connect/crates/toolkit-mobkit/Cargo.toml 3b275ef960c387d22df2ed4ab1f87ce468472880c0c201fed9f7df47b3c7f4c4",
-          "FILE:@@//scripts/non-shipping-features.json c2e8b4f4c4e4b564c1d1b90fea3ac803f4a1c04c6b9114f2cf67cdd8aacb94b6",
+          "FILE:@@//scripts/non-shipping-features.json 7d3de7190a719179b15465a750766e8499ba74b62ac5d62b9600ce11d2b8f702",
           "FILE:@@//tools/bazel/meerkat_live_crates.Cargo.lock 3604f6d5ec5ca570305f2ac4b82695c39ab0df79d8634949652461eea33d1800"
         ],
         "generatedRepoSpecs": {

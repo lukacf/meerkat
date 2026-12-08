@@ -1799,7 +1799,10 @@ const PACKAGE_TEST_FEATURES: &[(&str, &[&str])] = &[
         ],
     ),
     ("meerkat-auth-core", &["workspace-tests"]),
-    ("meerkat-authorization", &["workspace-tests"]),
+    (
+        "meerkat-authorization",
+        &["transition-exclusivity-checks", "workspace-tests"],
+    ),
     ("meerkat-comms", &["workspace-tests"]),
     ("meerkat-core", &["workspace-tests"]),
     ("meerkat-llm-core", &["workspace-tests"]),
@@ -1813,12 +1816,16 @@ const PACKAGE_TEST_FEATURES: &[(&str, &[&str])] = &[
     ),
     ("meerkat-machine-schema", &["transition-exclusivity-checks"]),
     ("meerkat-mcp", &["workspace-tests"]),
-    ("meerkat-mob", &["test-support"]),
+    (
+        "meerkat-mob",
+        &["transition-exclusivity-checks", "test-support"],
+    ),
     ("meerkat-openai", &["workspace-tests"]),
     ("meerkat-rpc", &["workspace-tests"]),
     (
         "meerkat-runtime",
         &[
+            "transition-exclusivity-checks",
             "test-support",
             "sqlite-store",
             "live",

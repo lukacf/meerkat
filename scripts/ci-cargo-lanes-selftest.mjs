@@ -5326,4 +5326,34 @@ for (const path of [
   assert.notEqual(result.status, 0, "invalid format is an error");
 }
 
+// Checking a machine in its own crate's row must not depend on a different
+// selected package happening to enable the shared emitter feature.
+{
+  const push = planFor(["crates/meerkat-machine-dsl-core/src/gen_dispatch.rs"], ["--event", "push"]);
+  for (const pkg of ["meerkat-runtime", "meerkat-mob", "meerkat-authorization"]) {
+    const rows = [
+      ...push.main_unit_shards.filter((row) => row.packages.includes(pkg)),
+      ...push.main_archive_builds.filter((row) => row.package_flags.startsWith(`-p ${pkg} `) && !row.name.includes("[")),
+    ];
+    assert.ok(rows.length > 0, `${pkg}: own unit rows exist`);
+    for (const row of rows) assert.ok(row.package_flags.includes("transition-exclusivity-checks"), `${pkg}: own row enables the check`);
+  }
+  assert.ok(!FEATURE_UNIT_SUITES.some((suite) => suite.package === "meerkat-machine-kernels" && suite.id === "test-oracle"), "kernels' metadata-enabled lib tests are not duplicated by a feature suite");
+
+  const paths = ["crates/meerkat-machine-dsl-core/src/gen_dispatch.rs"];
+  const pr = planFor(paths, ["--event", "pull_request"]);
+  const probes = pr.integration_suites.filter((suite) => suite.transition_exclusivity_mode);
+  assert.deepEqual(probes.map((suite) => suite.transition_exclusivity_mode).sort(), ["debug-assertions-off", "feature-off"]);
+  for (const probe of probes) {
+    assert.equal(probe.test_flags, "--test transition_exclusivity");
+    assert.equal(probe.package_flags.includes("--features"), probe.transition_exclusivity_mode === "debug-assertions-off", "no-op rows bypass normal metadata feature unification");
+  }
+  const github = run(["--format", "github", "--event", "pull_request", "--", ...paths]);
+  assert.equal(github.status, 0, github.stderr);
+  for (const mode of ["feature-off", "debug-assertions-off"]) {
+    assert.ok(github.stdout.includes(`"transition_exclusivity_mode":"${mode}"`), `GitHub matrix carries ${mode}`);
+  }
+  assert.ok(readFileSync(join(here, "../.github/workflows/ci.yml"), "utf8").includes('scripts/check-transition-exclusivity-mode "${TRANSITION_EXCLUSIVITY_MODE}"'), "workflow executes the isolated mode probe");
+}
+
 console.log("ci-cargo-lanes fail-closed contracts hold");

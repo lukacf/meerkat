@@ -1,7 +1,7 @@
 name: Builder check
 
 # The required check on a pull request: the workflow files pass the workflow
-# lint and the code is formatted. It takes about a minute and a half. A pull
+# lint and the code is formatted. It takes under two minutes. A pull
 # request compiles nothing here, because a whole-product compile does not
 # fit a required check: on the hosted runners
 # it took 32 minutes for Core, 34 for Meta and over 45 for Connect (run
@@ -16,7 +16,7 @@ name: Builder check
 # run.
 #
 # Jobs:
-#   format   - every event: the workflow lint (make workflow-lint, a few
+#   format   - every event: the workflow lint (make workflow-lint, about ten
 #              seconds), then cargo fmt --check over the workspace
 #   compile  - push to main only: cargo check of the library and binary
 #              targets, one job per product (Core, Meta, Connect), each in

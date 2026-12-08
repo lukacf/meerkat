@@ -388,8 +388,8 @@ need the unbounded verification set.
 
 Every pull request and every push to `main` also runs
 `.github/workflows/builder-check.yml`. On a pull request it lints the workflow
-files (the [workflow lint](#workflow-lint), a few seconds) and checks
-formatting, and nothing else, in about a minute and a half. On a push to `main` it also
+files (the [workflow lint](#workflow-lint), about ten seconds) and checks
+formatting, and nothing else, in under two minutes. On a push to `main` it also
 compiles the library and binary targets of each product (Core, Meta, Connect)
 with `cargo check`, one job per product, so a change that breaks the build
 shows as a failed run on `main` after its merge. That compile takes 30 to 50

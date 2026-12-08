@@ -2806,9 +2806,10 @@ const REFUSED_INPUT_MARKER: &str = "SENT-TO-THE-CANDIDATE";
 /// params: a gate decision and a gating evaluation in any tier, every way
 /// of creating a session, and the member declaration mutations, which write
 /// durable member intent.
-const CANDIDATE_REFUSED_CHANGES: [&str; 9] = [
+const CANDIDATE_REFUSED_CHANGES: [&str; 10] = [
     "meta/gating/decide",
     "meta/gating/evaluate",
+    "meta/routing/resolve",
     "meta/spawn_member",
     "meta/ensure_member",
     "meta/spawn_helper",
@@ -4862,5 +4863,274 @@ fn a_candidate_launch_changes_the_state_directory_only_as_documented() {
         "the documented list holds entries for writes the candidate no longer makes; remove \
          them:\n{}",
         unused.join("\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// What a candidate launch sends to nobody
+// ---------------------------------------------------------------------------
+
+/// The file of a gateway's pairings with runtime hosts, in its state
+/// directory.
+const HOST_PAIRING_FILE: &str = "runtime-host-pairings.json";
+
+/// The endpoint of a paired runtime host: it counts the connections it is
+/// offered and answers none of them.
+struct CountingHost {
+    address: String,
+    connections: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl CountingHost {
+    fn start() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+        let address = format!(
+            "tcp://{}",
+            listener.local_addr().expect("the listener's address")
+        );
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&connections);
+        thread::spawn(move || {
+            for connection in listener.incoming() {
+                if connection.is_ok() {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        });
+        Self {
+            address,
+            connections,
+        }
+    }
+
+    fn connections(&self) -> usize {
+        self.connections.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Write the pairing file of `state` as a gateway paired with one runtime
+/// host at `host`'s endpoint leaves it. Returns the file's bytes.
+fn pair_with(state: &Path, host: &CountingHost) -> Vec<u8> {
+    let mut hosts = serde_json::Map::new();
+    hosts.insert(
+        meerkat_meta::GatewayPeerKeys::ephemeral().pubkey_b64(),
+        json!({
+            "endpoint": host.address,
+            "host_label": "paired-host",
+            "paired_at_unix_secs": 1,
+            "pairing_generation": 1
+        }),
+    );
+    let bytes =
+        serde_json::to_vec_pretty(&json!({ "hosts": hosts })).expect("encode the pairing file");
+    std::fs::write(state.join(HOST_PAIRING_FILE), &bytes).expect("write the pairing file");
+    bytes
+}
+
+/// The `meta/init` params of a candidate launch over `state`.
+fn candidate_params(state: &Path, host_config: &Path) -> Value {
+    let mut params = init_params(state, host_config, "eager_materialize", 0);
+    params["runtime_options"]["mob_composition"] = json!({ "authority": "candidate" });
+    params
+}
+
+/// A candidate launch contacts no runtime host its gateway is paired with,
+/// and leaves the pairing file as it found it. The state directory holds
+/// the gateway's signing key and a pairing with one host, whose endpoint
+/// counts the connections it is offered. A candidate over it is watched
+/// for ten seconds and stopped: the host was offered no connection and the
+/// pairing file holds the bytes it held. The authoritative launch that
+/// follows probes the host, as every launch did.
+#[test]
+fn a_candidate_launch_probes_no_paired_runtime_host() {
+    let state = tempfile::tempdir().expect("state dir");
+    let config_dir = tempfile::tempdir().expect("config dir");
+    let log = Arc::new(Mutex::new(ModelLog::default()));
+    let base_url = start_model(Arc::clone(&log));
+    let host_config = config_dir.path().join("config.toml");
+    std::fs::write(&host_config, host_config_text(&base_url)).expect("write host config");
+
+    // Launch 1, authoritative: the directory gets its stores and the
+    // gateway's signing key.
+    let mut first = boot("paired-host-1", state.path(), &host_config, None);
+    first.shutdown_and_reap();
+    drop(first);
+    let host = CountingHost::start();
+    let pairings = pair_with(state.path(), &host);
+
+    // Launch 2, a candidate.
+    let mut candidate = boot_with_params(
+        "paired-host-2",
+        None,
+        vec![roster_spec()],
+        candidate_params(state.path(), &host_config),
+    );
+    candidate.call(
+        "meta/wait_identity_bootstrap",
+        json!({ "timeout_ms": 60_000 }),
+    );
+    assert_candidate_runs_nothing(&mut candidate, &log);
+    let offered_by_the_candidate = host.connections();
+    candidate.shutdown_and_reap();
+    drop(candidate);
+    let left = std::fs::read(state.path().join(HOST_PAIRING_FILE)).expect("read the pairing file");
+
+    // Launch 3, authoritative: it probes the host it is paired with.
+    let mut third = boot("paired-host-3", state.path(), &host_config, None);
+    wait_until(
+        "the authoritative launch to probe its paired host",
+        SETTLE_TIMEOUT,
+        || {
+            third.pump();
+            host.connections() > offered_by_the_candidate
+        },
+    );
+    third.shutdown_and_reap();
+
+    assert_eq!(
+        offered_by_the_candidate, 0,
+        "a candidate launch connected to a runtime host its gateway is paired with"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&left),
+        String::from_utf8_lossy(&pairings),
+        "a candidate launch rewrote the pairing file"
+    );
+}
+
+/// A candidate launch mints no signing key for its gateway. The state
+/// directory is one the authoritative launch left, with its key file taken
+/// away. A candidate over it starts, answers a read, and is stopped: the
+/// directory still holds no key. The authoritative launch that follows
+/// mints one, as every launch did.
+#[test]
+fn a_candidate_launch_mints_no_gateway_signing_key() {
+    let state = tempfile::tempdir().expect("state dir");
+    let config_dir = tempfile::tempdir().expect("config dir");
+    let log = Arc::new(Mutex::new(ModelLog::default()));
+    let base_url = start_model(Arc::clone(&log));
+    let host_config = config_dir.path().join("config.toml");
+    std::fs::write(&host_config, host_config_text(&base_url)).expect("write host config");
+    let key = state.path().join(meerkat_meta::GATEWAY_PEER_KEY_FILE);
+
+    // Launch 1, authoritative: the directory gets its stores and a key.
+    let mut first = boot("no-key-1", state.path(), &host_config, None);
+    first.shutdown_and_reap();
+    drop(first);
+    assert!(key.exists(), "the authoritative launch mints the key");
+    std::fs::remove_file(&key).expect("take the key file away");
+
+    // Launch 2, a candidate over the directory without a key.
+    let mut candidate = boot_with_params(
+        "no-key-2",
+        None,
+        vec![roster_spec()],
+        candidate_params(state.path(), &host_config),
+    );
+    let status = candidate.request(
+        "meta/status_identity",
+        json!({ "identity": IDENTITY }),
+        RPC_TIMEOUT,
+    );
+    let minted_while_it_ran = key.exists();
+    candidate.shutdown_and_reap();
+    drop(candidate);
+    let left_by_the_candidate = key.exists();
+
+    // Launch 3, authoritative: it mints the key.
+    let mut third = boot("no-key-3", state.path(), &host_config, None);
+    let minted_by_the_authoritative_launch = key.exists();
+    third.shutdown_and_reap();
+
+    assert!(
+        status.get("error").is_none(),
+        "a candidate without a signing key still answers its reads: {status}"
+    );
+    assert!(
+        !minted_while_it_ran && !left_by_the_candidate,
+        "a candidate launch minted the gateway's signing key"
+    );
+    assert!(
+        minted_by_the_authoritative_launch,
+        "the authoritative launch mints the gateway's signing key"
+    );
+}
+
+/// The router and delivery modules of a gateway: the module fixture, which
+/// appends one line to `calls` for every tool call it answers.
+fn routing_modules(calls: &Path) -> Value {
+    let module = |id: &str| {
+        json!({
+            "id": id,
+            "command": env!("CARGO_BIN_EXE_mcp_fixture"),
+            "args": ["--module", id],
+            "boundary": "mcp",
+            "env": { "META_PHASE_C_LOG_PATH": calls }
+        })
+    };
+    json!([module("router"), module("delivery")])
+}
+
+/// How many calls the router module answered, by the lines it appended to
+/// `calls`.
+fn router_calls(calls: &Path) -> usize {
+    std::fs::read_to_string(calls)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.starts_with("router:call:"))
+        .count()
+}
+
+/// A candidate launch resolves no route: `meta/routing/resolve` runs the
+/// host's router module, so a candidate refuses it typed and calls no
+/// module for it. The authoritative launch resolves the same request with
+/// one call to its router.
+#[test]
+fn a_candidate_launch_resolves_no_route_and_calls_no_router_module() {
+    let state = tempfile::tempdir().expect("state dir");
+    let config_dir = tempfile::tempdir().expect("config dir");
+    let log = Arc::new(Mutex::new(ModelLog::default()));
+    let base_url = start_model(Arc::clone(&log));
+    let host_config = config_dir.path().join("config.toml");
+    std::fs::write(&host_config, host_config_text(&base_url)).expect("write host config");
+    let calls = config_dir.path().join("module-calls.log");
+    let resolve = json!({ "recipient": "ops@example.test", "channel": "notification" });
+
+    // Launch 1, authoritative: its router answers the resolution.
+    let mut params = init_params(state.path(), &host_config, "eager_materialize", 0);
+    params["modules"] = routing_modules(&calls);
+    let mut first = boot_with_params("resolve-1", None, vec![roster_spec()], params);
+    let resolved = first.request("meta/routing/resolve", resolve.clone(), RPC_TIMEOUT);
+    let called_by_the_authoritative_launch = router_calls(&calls);
+    first.shutdown_and_reap();
+    drop(first);
+    assert!(
+        resolved.get("error").is_none(),
+        "the authoritative launch resolves the route: {resolved}"
+    );
+    assert_eq!(
+        called_by_the_authoritative_launch, 1,
+        "the authoritative launch's resolution is one call to its router module"
+    );
+
+    // Launch 2, a candidate with the same modules.
+    let mut params = candidate_params(state.path(), &host_config);
+    params["modules"] = routing_modules(&calls);
+    let mut candidate = boot_with_params("resolve-2", None, vec![roster_spec()], params);
+    let refused = candidate.request("meta/routing/resolve", resolve, RPC_TIMEOUT);
+    let called_after_the_candidate = router_calls(&calls);
+    candidate.shutdown_and_reap();
+
+    assert_eq!(
+        (
+            refused["error"]["code"].clone(),
+            refused["error"]["data"]["kind"].clone()
+        ),
+        (json!(-32047), json!("candidate_launch")),
+        "a candidate refuses meta/routing/resolve: {refused}"
+    );
+    assert_eq!(
+        called_after_the_candidate, called_by_the_authoritative_launch,
+        "a candidate launch called the router module"
     );
 }

@@ -3031,6 +3031,54 @@ mod tests {
         Ok(())
     }
 
+    /// An observer of gating resolutions is told of the timeout a launch
+    /// applied as it restored its gating state, although it registers after
+    /// the restore. A launch restores that state before any observer
+    /// exists, so the notices of the restore are held for the first one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_first_gating_observer_is_told_of_the_timeouts_applied_at_restore()
+    -> Result<(), Box<dyn std::error::Error>> {
+        #[derive(Default)]
+        struct Told(std::sync::Mutex<Vec<(String, String)>>);
+        impl crate::runtime::GatingResolutionObserver for Told {
+            fn on_gating_resolution(&self, notice: &crate::runtime::GatingResolutionNotice) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((notice.pending_id.clone(), notice.cause.clone()));
+            }
+        }
+
+        let profile = GatewayCompatibilityProfile::StdioRpc;
+        let directory = tempfile::tempdir()?;
+        let state = stored_gating_state(&directory, profile, Duration::from_hours(1)).await?;
+        let launch = console_drain_test_composition_over(
+            &directory,
+            profile,
+            None,
+            Arc::clone(&state.metadata),
+        )
+        .await?;
+        let told = Arc::new(Told::default());
+        launch
+            .runtime()
+            .register_gating_resolution_observer(told.clone())
+            .await;
+        let heard = told
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let _ = launch.runtime().shutdown().await;
+        assert_eq!(
+            heard,
+            vec![(state.overdue.clone(), "timeout_fallback".to_string())],
+            "the observer that registers after the restore is told of the one timeout the \
+             restore applied"
+        );
+        Ok(())
+    }
+
     /// A candidate launch says, in one `candidate launch census` warning,
     /// how many stored approvals are past their deadline as it starts: the
     /// ones whose timeout it leaves to the launch that speaks.

@@ -2947,4 +2947,25 @@ mod withdraw_tests {
             vec![(pending_id, false, "timeout_fallback".to_string())]
         );
     }
+
+    /// The timeout an owner applies as it restores is told to the observer
+    /// that registers after the restore. A launch restores its gating state
+    /// before any observer exists, so the notice of a request that timed
+    /// out while no launch ran is held for the first observer, which is
+    /// told with the owner's next notices.
+    #[test]
+    fn a_timeout_applied_at_restore_is_told_to_the_observer_that_registers_after_it() {
+        let (state, pending_id) = state_with_a_request_past_its_deadline();
+        let mut live = owner();
+        live.restore_gating_state(state).expect("restores");
+        assert!(live.list_gating_pending().is_empty());
+        let notices = Arc::new(Notices::default());
+        live.register_gating_resolution_observer(notices.clone());
+        // The owner's next operation carries the notice it held.
+        let _ = live.list_gating_pending();
+        assert_eq!(
+            notices.0.lock().unwrap().clone(),
+            vec![(pending_id, false, "timeout_fallback".to_string())]
+        );
+    }
 }

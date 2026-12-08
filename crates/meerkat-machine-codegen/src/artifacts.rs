@@ -1509,11 +1509,9 @@ pub fn render_machine_ci_cfg(
             .expect("write to string");
         }
     }
-    if !schema.invariants.is_empty() {
-        pushln!(&mut out, "INVARIANTS");
-        for invariant in &schema.invariants {
-            pushln!(&mut out, "  {}", invariant.name);
-        }
+    pushln!(&mut out, "INVARIANTS");
+    for invariant in &schema.invariants {
+        pushln!(&mut out, "  {}", invariant.name);
     }
     pushln!(&mut out, "CONSTRAINTS");
     writeln!(
@@ -3187,6 +3185,60 @@ pub fn render_machine_semantic_model(
     compiler.render()
 }
 
+/// Companion TLC model that checks competing guards without changing the audit model.
+pub fn render_machine_exclusivity_model(
+    schema: &MachineSchema,
+) -> Result<String, CompositionTlaError> {
+    check_canonical_named_bindings(schema)?;
+    if schema.tlc_model.is_some() {
+        validate_machine_model(schema)?;
+    }
+    MachineTlaCompiler::new(schema).render_exclusivity()
+}
+
+/// The same profile bounds and original invariants, plus transition exclusivity.
+pub fn render_machine_exclusivity_cfg(
+    schema: &MachineSchema,
+    deep: bool,
+) -> Result<String, CompositionTlaError> {
+    let names = ExclusivityNames::new(schema, &render_machine_semantic_model(schema)?);
+    let cfg = render_machine_ci_cfg(schema, deep)?;
+    instrument_exclusivity_cfg(schema, &cfg, &names)
+}
+
+fn instrument_exclusivity_cfg(
+    schema: &MachineSchema,
+    cfg: &str,
+    names: &ExclusivityNames,
+) -> Result<String, CompositionTlaError> {
+    for anchor in ["SPECIFICATION Spec\n", "INVARIANTS\n"] {
+        if cfg.matches(anchor).count() != 1 {
+            return Err(CompositionTlaError::InvalidTlcModel {
+                machine: schema.machine.to_string(),
+                reason: format!("exclusivity config requires exactly one {anchor:?} anchor"),
+            });
+        }
+    }
+    Ok(cfg
+        .replacen(
+            "SPECIFICATION Spec\n",
+            &format!("SPECIFICATION {}\n", names.spec),
+            1,
+        )
+        .replacen(
+            "INVARIANTS\n",
+            &format!("INVARIANTS\n  {}\n", names.invariant),
+            1,
+        ))
+}
+
+/// Map companion coverage back to the schema's transition identities.
+pub fn machine_exclusivity_transition_names(
+    schema: &MachineSchema,
+) -> Result<BTreeMap<String, String>, CompositionTlaError> {
+    Ok(ExclusivityNames::new(schema, &render_machine_semantic_model(schema)?).actions)
+}
+
 fn render_state_markdown(out: &mut String, schema: &MachineSchema) {
     pushln!(out, "## State");
     writeln!(
@@ -3309,10 +3361,10 @@ fn collect_binding_domains(schema: &MachineSchema) -> BTreeMap<String, TypeRef> 
 
     for transition in &schema.transitions {
         if let Some(variant) = transition_trigger_variant(schema, transition) {
-            for binding in transition.on.bindings() {
-                if let Some(field) = variant.fields.iter().find(|field| field.name == *binding) {
-                    collect_type_domains(&field.ty, &mut domains);
-                }
+            // The exclusivity check also needs the domains of unbound
+            // fields to establish that a complete shared payload exists.
+            for field in &variant.fields {
+                collect_type_domains(&field.ty, &mut domains);
             }
         }
     }
@@ -5613,6 +5665,42 @@ fn collect_composition_named_bindings<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exclusivity_config_rejects_missing_or_duplicate_instrumentation_anchors() {
+        let schema = meerkat_machine_schema::catalog::dsl::dsl_schedule_lifecycle_machine();
+        let names = ExclusivityNames::new(
+            &schema,
+            &render_machine_semantic_model(&schema).expect("model"),
+        );
+        let cfg = render_machine_ci_cfg(&schema, false).expect("config");
+        assert!(instrument_exclusivity_cfg(&schema, &cfg, &names).is_ok());
+        for anchor in ["SPECIFICATION Spec\n", "INVARIANTS\n"] {
+            assert!(instrument_exclusivity_cfg(&schema, &cfg.replace(anchor, ""), &names).is_err());
+            assert!(
+                instrument_exclusivity_cfg(&schema, &format!("{cfg}{anchor}"), &names).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn exclusivity_next_rejects_a_binding_without_a_payload_type() {
+        let mut schema = meerkat_machine_schema::catalog::dsl::dsl_schedule_lifecycle_machine();
+        let bindings = match &mut schema.transitions[0].on {
+            TriggerMatch::Input { bindings, .. } => Some(bindings),
+            _ => None,
+        }
+        .expect("input fixture");
+        bindings.push(
+            meerkat_machine_schema::identity::FieldId::parse("missing_payload_type").expect("id"),
+        );
+        let compiler = MachineTlaCompiler::new(&schema);
+        assert!(
+            compiler
+                .render_next(&mut String::new(), "Next", None, "TerminalStutter")
+                .is_err()
+        );
+    }
 
     /// A populated witness map literal renders as a TLC function in both the
     /// witness-literal path and the expression path, never as the `None`
@@ -7916,6 +8004,7 @@ impl<'a> CompositionTlaCompiler<'a> {
             pushln!(&mut out, "    /\\ {} = {{}}", var);
         }
         pushln!(&mut out, "    /\\ model_step_count = 0");
+
         pushln!(&mut out, "    /\\ pending_routes = <<>>");
         pushln!(&mut out, "    /\\ delivered_routes = {{}}");
         pushln!(&mut out, "    /\\ emitted_effects = {{}}");
@@ -10717,6 +10806,319 @@ enum OrderingOperator {
     Gte,
 }
 
+/// Free occurrence of an input binding. Quantifier locals may shadow an
+/// input name; helper arguments are included even when the helper ignores one.
+fn expr_uses_binding(expr: &Expr, name: &str) -> bool {
+    let uses = |expr: &Expr| expr_uses_binding(expr, name);
+    match expr {
+        Expr::Binding(binding) => binding == name,
+        Expr::FieldAccess { base, .. }
+        | Expr::EnumVariantIs { value: base, .. }
+        | Expr::EnumStringSetPayload { value: base, .. }
+        | Expr::Not(base)
+        | Expr::Some(base)
+        | Expr::Len(base)
+        | Expr::Head(base)
+        | Expr::MapKeys(base)
+        | Expr::SeqElements(base) => uses(base),
+        Expr::Eq(a, b)
+        | Expr::Neq(a, b)
+        | Expr::Lt(a, b)
+        | Expr::Lte(a, b)
+        | Expr::Gt(a, b)
+        | Expr::Gte(a, b)
+        | Expr::Add(a, b)
+        | Expr::Sub(a, b)
+        | Expr::MapGet { map: a, key: b }
+        | Expr::MapValue { map: a, key: b }
+        | Expr::MapContainsKey { map: a, key: b }
+        | Expr::Contains {
+            collection: a,
+            value: b,
+        }
+        | Expr::Count {
+            collection: a,
+            value: b,
+        }
+        | Expr::SeqStartsWith { seq: a, prefix: b } => uses(a) || uses(b),
+        Expr::And(terms)
+        | Expr::Or(terms)
+        | Expr::SeqLiteral(terms)
+        | Expr::Call { args: terms, .. } => terms.iter().any(uses),
+        Expr::IfElse {
+            condition,
+            then_expr,
+            else_expr,
+        } => uses(condition) || uses(then_expr) || uses(else_expr),
+        Expr::MapLiteral(entries) => entries.iter().any(|(key, value)| uses(key) || uses(value)),
+        Expr::Quantified {
+            binding,
+            over,
+            body,
+            ..
+        } => uses(over) || (binding != name && uses(body)),
+        Expr::Bool(_)
+        | Expr::U64(_)
+        | Expr::U64Max
+        | Expr::String(_)
+        | Expr::NamedVariant { .. }
+        | Expr::EmptySet
+        | Expr::EmptyMap
+        | Expr::CurrentPhase
+        | Expr::Phase(_)
+        | Expr::Field(_)
+        | Expr::Variant(_)
+        | Expr::None => false,
+    }
+}
+
+/// New global operators and diagnostic variables must also avoid local
+/// quantifier/loop binders: TLA rejects a binder that shadows a global name.
+fn reserve_expr_bindings(expr: &Expr, names: &mut BTreeSet<String>) {
+    match expr {
+        Expr::Binding(name) => {
+            names.insert(tla_ident(name));
+        }
+        Expr::FieldAccess { base, .. }
+        | Expr::EnumVariantIs { value: base, .. }
+        | Expr::EnumStringSetPayload { value: base, .. }
+        | Expr::Not(base)
+        | Expr::Some(base)
+        | Expr::Len(base)
+        | Expr::Head(base)
+        | Expr::MapKeys(base)
+        | Expr::SeqElements(base) => reserve_expr_bindings(base, names),
+        Expr::Eq(a, b)
+        | Expr::Neq(a, b)
+        | Expr::Lt(a, b)
+        | Expr::Lte(a, b)
+        | Expr::Gt(a, b)
+        | Expr::Gte(a, b)
+        | Expr::Add(a, b)
+        | Expr::Sub(a, b)
+        | Expr::MapGet { map: a, key: b }
+        | Expr::MapValue { map: a, key: b }
+        | Expr::MapContainsKey { map: a, key: b }
+        | Expr::Contains {
+            collection: a,
+            value: b,
+        }
+        | Expr::Count {
+            collection: a,
+            value: b,
+        }
+        | Expr::SeqStartsWith { seq: a, prefix: b } => {
+            reserve_expr_bindings(a, names);
+            reserve_expr_bindings(b, names);
+        }
+        Expr::And(terms)
+        | Expr::Or(terms)
+        | Expr::SeqLiteral(terms)
+        | Expr::Call { args: terms, .. } => {
+            for term in terms {
+                reserve_expr_bindings(term, names);
+            }
+        }
+        Expr::IfElse {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            for term in [condition, then_expr, else_expr] {
+                reserve_expr_bindings(term, names);
+            }
+        }
+        Expr::MapLiteral(entries) => {
+            for (key, value) in entries {
+                reserve_expr_bindings(key, names);
+                reserve_expr_bindings(value, names);
+            }
+        }
+        Expr::Quantified {
+            binding,
+            over,
+            body,
+            ..
+        } => {
+            names.insert(tla_ident(binding));
+            reserve_expr_bindings(over, names);
+            reserve_expr_bindings(body, names);
+        }
+        Expr::Bool(_)
+        | Expr::U64(_)
+        | Expr::U64Max
+        | Expr::String(_)
+        | Expr::NamedVariant { .. }
+        | Expr::EmptySet
+        | Expr::EmptyMap
+        | Expr::CurrentPhase
+        | Expr::Phase(_)
+        | Expr::Field(_)
+        | Expr::Variant(_)
+        | Expr::None => {}
+    }
+}
+
+fn reserve_update_bindings(update: &Update, names: &mut BTreeSet<String>) {
+    match update {
+        Update::Assign { expr, .. }
+        | Update::MapIncrement { key: expr, .. }
+        | Update::MapDecrement { key: expr, .. }
+        | Update::MapRemove { key: expr, .. }
+        | Update::SetInsert { value: expr, .. }
+        | Update::SetRemove { value: expr, .. }
+        | Update::SeqAppend { value: expr, .. }
+        | Update::SeqPrepend { values: expr, .. }
+        | Update::SeqRemoveValue { value: expr, .. }
+        | Update::SeqRemoveAll { values: expr, .. } => reserve_expr_bindings(expr, names),
+        Update::MapInsert { key, value, .. } => {
+            reserve_expr_bindings(key, names);
+            reserve_expr_bindings(value, names);
+        }
+        Update::Conditional {
+            condition,
+            then_updates,
+            else_updates,
+        } => {
+            reserve_expr_bindings(condition, names);
+            for update in then_updates.iter().chain(else_updates) {
+                reserve_update_bindings(update, names);
+            }
+        }
+        Update::ForEach {
+            binding,
+            over,
+            updates,
+        } => {
+            names.insert(tla_ident(binding));
+            reserve_expr_bindings(over, names);
+            for update in updates {
+                reserve_update_bindings(update, names);
+            }
+        }
+        Update::Increment { .. } | Update::Decrement { .. } | Update::SeqPopFront { .. } => {}
+    }
+}
+
+/// Allocate the new proof operators away from schema-defined global and local
+/// names. The same allocation is used by the module and both TLC profiles.
+struct ExclusivityNames {
+    invariant: String,
+    ambiguity_flag: String,
+    guards: BTreeMap<String, String>,
+    occupied: BTreeSet<String>,
+    actions: BTreeMap<String, String>,
+    init: String,
+    next: String,
+    vars: String,
+    spec: String,
+    terminal: String,
+}
+
+fn fresh_tla_name(occupied: &mut BTreeSet<String>, base: &str) -> String {
+    let mut candidate = base.to_owned();
+    let mut suffix = 0;
+    while !occupied.insert(candidate.clone()) {
+        suffix += 1;
+        candidate = format!("{base}_{suffix}");
+    }
+    candidate
+}
+
+impl ExclusivityNames {
+    fn new(schema: &MachineSchema, original_model: &str) -> Self {
+        let mut occupied = collect_binding_domains(schema)
+            .into_keys()
+            .collect::<BTreeSet<_>>();
+        // EXTENDS imports generated operators too (notably ForEach folds),
+        // whose names need not occur anywhere in the schema. Reserve the
+        // actual module's top-level names before allocating companion names.
+        for line in original_model.lines() {
+            if line.starts_with(|c: char| c.is_ascii_alphabetic()) {
+                let name = line
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .next()
+                    .unwrap_or_default();
+                occupied.insert(name.to_owned());
+            }
+        }
+        for field in &schema.state.fields {
+            occupied.insert(tla_ident(field.name.as_str()));
+        }
+        for helper in schema.helpers.iter().chain(&schema.derived) {
+            occupied.insert(tla_ident(&helper.name));
+            reserve_expr_bindings(&helper.body, &mut occupied);
+            for field in &helper.params {
+                occupied.insert(tla_ident(field.name.as_str()));
+            }
+        }
+        for invariant in &schema.invariants {
+            occupied.insert(tla_ident(&invariant.name));
+            reserve_expr_bindings(&invariant.expr, &mut occupied);
+        }
+        for field in &schema.state.init.fields {
+            reserve_expr_bindings(&field.expr, &mut occupied);
+        }
+        for arm in &schema.transitions {
+            occupied.insert(tla_ident(arm.name.as_str()));
+            for guard in &arm.guards {
+                reserve_expr_bindings(&guard.expr, &mut occupied);
+            }
+            for update in &arm.updates {
+                reserve_update_bindings(update, &mut occupied);
+            }
+            for effect in &arm.emit {
+                for expr in effect.fields.values() {
+                    reserve_expr_bindings(expr, &mut occupied);
+                }
+            }
+            for binding in arm.on.bindings() {
+                occupied.insert(tla_ident(binding.as_str()));
+                occupied.insert(format!("arg_{}", tla_ident(binding.as_str())));
+            }
+        }
+        let invariant = fresh_tla_name(&mut occupied, "NoAmbiguousTransition");
+        let ambiguity_flag = fresh_tla_name(&mut occupied, "ambiguous_transition");
+        let guards = schema
+            .transitions
+            .iter()
+            .map(|arm| {
+                (
+                    arm.name.as_str().to_owned(),
+                    fresh_tla_name(&mut occupied, &format!("GuardEnabled_{}", arm.name)),
+                )
+            })
+            .collect();
+        let actions = schema
+            .transitions
+            .iter()
+            .map(|arm| {
+                (
+                    arm.name.as_str().to_owned(),
+                    fresh_tla_name(&mut occupied, &format!("Checked_{}", arm.name)),
+                )
+            })
+            .collect();
+        let init = fresh_tla_name(&mut occupied, "ExclusivityInit");
+        let next = fresh_tla_name(&mut occupied, "ExclusivityNext");
+        let vars = fresh_tla_name(&mut occupied, "exclusivity_vars");
+        let spec = fresh_tla_name(&mut occupied, "ExclusivitySpec");
+        let terminal = fresh_tla_name(&mut occupied, "ExclusivityTerminalStutter");
+        Self {
+            invariant,
+            ambiguity_flag,
+            guards,
+            occupied,
+            actions,
+            init,
+            next,
+            vars,
+            spec,
+            terminal,
+        }
+    }
+}
+
 struct MachineTlaCompiler<'a> {
     schema: &'a MachineSchema,
     named_bindings: BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
@@ -11083,91 +11485,7 @@ impl<'a> MachineTlaCompiler<'a> {
             pushln!(&mut out);
         }
 
-        pushln!(&mut out, "Next ==");
-        for transition in &self.schema.transitions {
-            let call = if transition.on.bindings().is_empty() {
-                transition.name.as_str().to_owned()
-            } else {
-                let binding_types = self.binding_type_map(transition);
-                let forced_bool_literals =
-                    transition_forced_bool_literals(transition, &binding_types);
-                let binding_env = transition
-                    .on
-                    .bindings()
-                    .iter()
-                    .map(|binding| {
-                        (
-                            binding.as_str().to_owned(),
-                            self.local_binding_name(binding.as_str()),
-                        )
-                    })
-                    .collect::<BTreeMap<_, _>>();
-                let mut prefix = String::new();
-                for binding in transition.on.bindings() {
-                    if forced_bool_literals.contains_key(binding.as_str()) {
-                        continue;
-                    }
-                    let Some(ty) = binding_types.get(binding.as_str()) else {
-                        return Ok(String::new());
-                    };
-                    let domain = self.binding_domain_for_binding(
-                        trigger_input_variant(transition),
-                        binding.as_str(),
-                        ty,
-                    );
-                    let domain =
-                        if transition_uses_tlc_representative_payload(self.schema, transition) {
-                            tlc_representative_domain(domain)
-                        } else {
-                            domain
-                        };
-                    let local = binding_env
-                        .get(binding.as_str())
-                        .cloned()
-                        .unwrap_or_else(|| binding.as_str().to_owned());
-                    prefix.push_str(&format!("\\E {local} \\in {domain} : "));
-                }
-                let args = transition
-                    .on
-                    .bindings()
-                    .iter()
-                    .map(|binding| {
-                        forced_bool_literals
-                            .get(binding.as_str())
-                            .map(|value| tla_bool_literal(*value).to_owned())
-                            .unwrap_or_else(|| {
-                                binding_env
-                                    .get(binding.as_str())
-                                    .cloned()
-                                    .unwrap_or_else(|| binding.as_str().to_owned())
-                            })
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                // Hoist the source-phase guard ahead of the parameter
-                // quantifiers. The guard is the first conjunct of the action
-                // body too, so the disjunct is unchanged in meaning, but TLC
-                // no longer splits it into one action per parameter tuple
-                // that it must enumerate in every state: states outside the
-                // source phase reject the whole disjunct at once.
-                let from_guard = transition
-                    .from
-                    .iter()
-                    .map(|phase| format!("phase = {}", tla_string(phase)))
-                    .collect::<Vec<_>>()
-                    .join(" \\/ ");
-                if prefix.is_empty() || from_guard.is_empty() {
-                    format!("{prefix}{}({})", transition.name, args)
-                } else {
-                    format!("({from_guard}) /\\ {prefix}{}({})", transition.name, args)
-                }
-            };
-            pushln!(&mut out, "    \\/ {}", call);
-        }
-        if !self.schema.state.terminal_phases.is_empty() {
-            pushln!(&mut out, "    \\/ TerminalStutter");
-        }
-        pushln!(&mut out);
+        self.render_next(&mut out, "Next", None, "TerminalStutter")?;
 
         for invariant in &self.schema.invariants {
             writeln!(
@@ -11210,6 +11528,379 @@ impl<'a> MachineTlaCompiler<'a> {
             out.insert_str(option_order_anchor, TLA_OPTION_ORDER_DEFINITIONS);
         }
         Ok(out)
+    }
+
+    fn render_next(
+        &self,
+        out: &mut String,
+        next_name: &str,
+        actions: Option<&BTreeMap<String, String>>,
+        terminal_name: &str,
+    ) -> Result<(), CompositionTlaError> {
+        pushln!(out, "{next_name} ==");
+        for transition in &self.schema.transitions {
+            let action_name = actions
+                .and_then(|names| names.get(transition.name.as_str()))
+                .map(String::as_str)
+                .unwrap_or(transition.name.as_str());
+            let call = if transition.on.bindings().is_empty() {
+                action_name.to_owned()
+            } else {
+                let binding_types = self.binding_type_map(transition);
+                let forced_bool_literals =
+                    transition_forced_bool_literals(transition, &binding_types);
+                let binding_env = transition
+                    .on
+                    .bindings()
+                    .iter()
+                    .map(|binding| {
+                        (
+                            binding.as_str().to_owned(),
+                            self.local_binding_name(binding.as_str()),
+                        )
+                    })
+                    .collect::<BTreeMap<_, _>>();
+                let mut prefix = String::new();
+                let mut forced_domains = Vec::new();
+                for binding in transition.on.bindings() {
+                    let ty = binding_types.get(binding.as_str()).ok_or_else(|| {
+                        CompositionTlaError::InvalidTlcModel {
+                            machine: self.schema.machine.to_string(),
+                            reason: format!(
+                                "transition {} binding {binding} has no payload type",
+                                transition.name
+                            ),
+                        }
+                    })?;
+                    let domain = self.binding_domain_for_binding(
+                        trigger_input_variant(transition),
+                        binding.as_str(),
+                        ty,
+                    );
+                    if let Some(value) = forced_bool_literals.get(binding.as_str()) {
+                        // Constant propagation must not bypass an explicit
+                        // finite sample domain for this input field.
+                        if domain != "BOOLEAN" {
+                            forced_domains
+                                .push(format!("{} \\in {domain}", tla_bool_literal(*value)));
+                        }
+                        continue;
+                    }
+                    let domain =
+                        if transition_uses_tlc_representative_payload(self.schema, transition) {
+                            tlc_representative_domain(domain)
+                        } else {
+                            domain
+                        };
+                    let local = binding_env
+                        .get(binding.as_str())
+                        .cloned()
+                        .unwrap_or_else(|| binding.as_str().to_owned());
+                    prefix.push_str(&format!("\\E {local} \\in {domain} : "));
+                }
+                if !forced_domains.is_empty() {
+                    prefix.push_str(&format!("({}) /\\ ", forced_domains.join(" /\\ ")));
+                }
+                let args = transition
+                    .on
+                    .bindings()
+                    .iter()
+                    .map(|binding| {
+                        forced_bool_literals
+                            .get(binding.as_str())
+                            .map(|value| tla_bool_literal(*value).to_owned())
+                            .unwrap_or_else(|| {
+                                binding_env
+                                    .get(binding.as_str())
+                                    .cloned()
+                                    .unwrap_or_else(|| binding.as_str().to_owned())
+                            })
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                // Hoist the source-phase guard ahead of the parameter
+                // quantifiers. The guard is the first conjunct of the action
+                // body too, so the disjunct is unchanged in meaning, but TLC
+                // no longer splits it into one action per parameter tuple
+                // that it must enumerate in every state: states outside the
+                // source phase reject the whole disjunct at once.
+                let from_guard = transition
+                    .from
+                    .iter()
+                    .map(|phase| format!("phase = {}", tla_string(phase)))
+                    .collect::<Vec<_>>()
+                    .join(" \\/ ");
+                if prefix.is_empty() || from_guard.is_empty() {
+                    format!("{prefix}{}({})", action_name, args)
+                } else {
+                    format!("({from_guard}) /\\ {prefix}{}({})", action_name, args)
+                }
+            };
+            pushln!(out, "    \\/ {}", call);
+        }
+        if !self.schema.state.terminal_phases.is_empty() {
+            pushln!(out, "    \\/ {terminal_name}");
+        }
+        pushln!(out);
+
+        Ok(())
+    }
+
+    fn render_exclusivity(&self) -> Result<String, CompositionTlaError> {
+        let names =
+            &ExclusivityNames::new(self.schema, &render_machine_semantic_model(self.schema)?);
+        let mut out = String::new();
+        pushln!(&mut out, "---- MODULE exclusivity ----");
+        pushln!(&mut out, "EXTENDS model");
+        pushln!(
+            &mut out,
+            "\\* Generated companion: preserve the original model and its audit actions."
+        );
+        // Evaluate the actual configured domains in TLC, including typed sample
+        // operators and composite types. A nonempty domain only makes a check
+        // eligible; it does not establish that its source state is reachable.
+        for (namespace, variants) in [
+            ("input", &self.schema.inputs.variants),
+            ("signal", &self.schema.signals.variants),
+        ] {
+            for variant in variants {
+                if !self.schema.transitions.iter().any(|arm| {
+                    arm.on.variant_str() == variant.name.as_str()
+                        && matches!(arm.on, TriggerMatch::Signal { .. }) == (namespace == "signal")
+                }) {
+                    continue;
+                }
+                let domains = variant
+                    .fields
+                    .iter()
+                    .filter_map(|field| {
+                        if !self.schema.transitions.iter().any(|arm| {
+                            arm.on.variant_str() == variant.name.as_str()
+                                && matches!(arm.on, TriggerMatch::Signal { .. })
+                                    == (namespace == "signal")
+                                && arm.on.bindings().contains(&field.name)
+                        }) {
+                            return None;
+                        }
+                        let input = (namespace == "input").then_some(variant.name.as_str());
+                        if input.is_some_and(|input| {
+                            matches!(
+                                self.schema.input_field_domain(input, field.name.as_str()),
+                                Some(meerkat_machine_schema::InputFieldDomainKind::StateField(_))
+                            )
+                        }) {
+                            // A state-field payload domain is always a singleton,
+                            // even when the value in it is an empty collection.
+                            return None;
+                        }
+                        let domain =
+                            self.binding_domain_for_binding(input, field.name.as_str(), &field.ty);
+                        Some(format!("({domain}) # {{}}"))
+                    })
+                    .collect::<BTreeSet<_>>();
+                let predicate = if domains.is_empty() {
+                    "TRUE".to_owned()
+                } else {
+                    domains.into_iter().collect::<Vec<_>>().join(" /\\ ")
+                };
+                pushln!(
+                    &mut out,
+                    "ASSUME PrintT(\"MEERKAT_EXCLUSIVITY_DOMAIN {namespace}:{} \" \\o IF ({predicate}) THEN \"eligible\" ELSE \"empty\")",
+                    variant.name
+                );
+            }
+        }
+        pushln!(&mut out);
+        pushln!(&mut out, "VARIABLE {}", names.ambiguity_flag);
+        pushln!(
+            &mut out,
+            "{} == <<vars, {}>>",
+            names.vars,
+            names.ambiguity_flag
+        );
+        pushln!(
+            &mut out,
+            "{} == Init /\\ {} = FALSE",
+            names.init,
+            names.ambiguity_flag
+        );
+        pushln!(&mut out);
+        for transition in &self.schema.transitions {
+            self.render_transition_guard(&mut out, transition, names);
+        }
+        for transition in &self.schema.transitions {
+            let bindings = transition
+                .on
+                .bindings()
+                .iter()
+                .map(|binding| {
+                    (
+                        binding.as_str().to_owned(),
+                        self.local_binding_name(binding.as_str()),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            let params = transition
+                .on
+                .bindings()
+                .iter()
+                .map(|binding| bindings[binding.as_str()].as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let suffix = if params.is_empty() {
+                String::new()
+            } else {
+                format!("({params})")
+            };
+            pushln!(
+                &mut out,
+                "{}{suffix} ==",
+                names.actions[transition.name.as_str()]
+            );
+            let competing = self.competing_transition_guard(transition, &bindings, names);
+            if competing != "FALSE" {
+                pushln!(
+                    &mut out,
+                    "    /\\ {}",
+                    self.transition_guard_call(transition, &bindings, names)
+                );
+                pushln!(&mut out, "    /\\ IF {competing}");
+                pushln!(&mut out, "       THEN /\\ {}' = TRUE", names.ambiguity_flag);
+                pushln!(&mut out, "            /\\ UNCHANGED vars");
+                pushln!(&mut out, "       ELSE /\\ {}{suffix}", transition.name);
+                pushln!(
+                    &mut out,
+                    "            /\\ {}' = FALSE",
+                    names.ambiguity_flag
+                );
+            } else {
+                pushln!(&mut out, "    /\\ {}{suffix}", transition.name);
+                pushln!(&mut out, "    /\\ {}' = FALSE", names.ambiguity_flag);
+            }
+            pushln!(&mut out);
+        }
+        if !self.schema.state.terminal_phases.is_empty() {
+            pushln!(
+                &mut out,
+                "{} == TerminalStutter /\\ UNCHANGED {}",
+                names.terminal,
+                names.ambiguity_flag
+            );
+            pushln!(&mut out);
+        }
+        self.render_next(&mut out, &names.next, Some(&names.actions), &names.terminal)?;
+        self.render_exclusivity_invariant(&mut out, names);
+        pushln!(
+            &mut out,
+            "{} == {} /\\ [][{}]_{}",
+            names.spec,
+            names.init,
+            names.next,
+            names.vars
+        );
+        pushln!(&mut out, "THEOREM {} => []{}", names.spec, names.invariant);
+        pushln!(
+            &mut out,
+            "============================================================================="
+        );
+        Ok(out)
+    }
+
+    /// The diagnostic successor preserves every original state variable, so
+    /// the existing state/step bounds cannot discard an ambiguity witness.
+    fn render_exclusivity_invariant(&self, out: &mut String, names: &ExclusivityNames) {
+        pushln!(
+            out,
+            "\\* Every explored input is checked against its sibling guards."
+        );
+        pushln!(out, "{} == ~{}", names.invariant, names.ambiguity_flag);
+        pushln!(out);
+    }
+
+    fn transition_guard_call(
+        &self,
+        transition: &TransitionSchema,
+        bindings: &BTreeMap<String, String>,
+        names: &ExclusivityNames,
+    ) -> String {
+        let args = transition
+            .on
+            .bindings()
+            .iter()
+            .filter(|name| {
+                transition
+                    .guards
+                    .iter()
+                    .any(|guard| expr_uses_binding(&guard.expr, name.as_str()))
+            })
+            .map(|name| bindings[name.as_str()].clone())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let operator = &names.guards[transition.name.as_str()];
+        if args.is_empty() {
+            operator.clone()
+        } else {
+            format!("{operator}({args})")
+        }
+    }
+
+    /// Check competing arms with this action's input tuple, not independent
+    /// existential payloads. A schema may bind only some fields of an input;
+    /// only missing sibling guard inputs require another bounded quantifier.
+    fn competing_transition_guard(
+        &self,
+        transition: &TransitionSchema,
+        bindings: &BTreeMap<String, String>,
+        names: &ExclusivityNames,
+    ) -> String {
+        let mut competitors = Vec::new();
+        for sibling in &self.schema.transitions {
+            if sibling.name == transition.name
+                || sibling.on.variant_str() != transition.on.variant_str()
+                || matches!(sibling.on, TriggerMatch::Signal { .. })
+                    != matches!(transition.on, TriggerMatch::Signal { .. })
+                || !sibling
+                    .from
+                    .iter()
+                    .any(|phase| transition.from.contains(phase))
+            {
+                continue;
+            }
+            let mut locals = bindings.clone();
+            let mut occupied = None;
+            let mut prefix = String::new();
+            for (index, (name, ty)) in self.binding_type_map(sibling).iter().enumerate() {
+                if locals.contains_key(name)
+                    || !sibling
+                        .guards
+                        .iter()
+                        .any(|guard| expr_uses_binding(&guard.expr, name))
+                {
+                    continue;
+                }
+                let occupied = occupied.get_or_insert_with(|| {
+                    let mut names = names.occupied.clone();
+                    names.extend(bindings.values().cloned());
+                    names
+                });
+                let local = fresh_tla_name(occupied, &format!("exclusivity_payload_{index}"));
+                let domain =
+                    self.binding_domain_for_binding(trigger_input_variant(sibling), name, ty);
+                prefix.push_str(&format!("\\E {local} \\in {domain} : "));
+                locals.insert(name.clone(), local);
+            }
+            competitors.push(format!(
+                "({prefix}{})",
+                self.transition_guard_call(sibling, &locals, names)
+            ));
+        }
+        if competitors.is_empty() {
+            return "FALSE".into();
+        }
+        // A field omitted by both guards must not veto an overlap just
+        // because its unused sample domain is empty. The modeled action can
+        // still fire; only sibling guard bindings need extra quantifiers.
+        format!("({})", competitors.join(" \\/ "))
     }
 
     fn render_helper(&self, out: &mut String, helper: &HelperSchema) {
@@ -12901,6 +13592,82 @@ impl<'a> MachineTlaCompiler<'a> {
             prefix("mob_machine_instruction_widest_snapshot_active_bytes")
         )
         .expect("write to string");
+    }
+
+    fn render_transition_guard(
+        &self,
+        out: &mut String,
+        transition: &TransitionSchema,
+        names: &ExclusivityNames,
+    ) {
+        let binding_types = self.binding_type_map(transition);
+        let binding_env = transition
+            .on
+            .bindings()
+            .iter()
+            .map(|binding| {
+                (
+                    binding.as_str().to_owned(),
+                    self.local_binding_name(binding.as_str()),
+                )
+            })
+            .collect::<BTreeMap<String, _>>();
+        let guard_args = transition
+            .on
+            .bindings()
+            .iter()
+            .filter(|name| {
+                transition
+                    .guards
+                    .iter()
+                    .any(|guard| expr_uses_binding(&guard.expr, name.as_str()))
+            })
+            .map(|name| self.local_binding_name(name.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let operator = &names.guards[transition.name.as_str()];
+        let guard_call = if guard_args.is_empty() {
+            operator.clone()
+        } else {
+            format!("{operator}({guard_args})")
+        };
+        pushln!(out, "{guard_call} ==");
+
+        let from_guard = if transition.from.len() == 1 {
+            format!("phase = {}", tla_string(&transition.from[0]))
+        } else {
+            transition
+                .from
+                .iter()
+                .map(|phase| format!("phase = {}", tla_string(phase)))
+                .collect::<Vec<_>>()
+                .join(" \\/ ")
+        };
+        pushln!(out, "    /\\ {}", from_guard);
+
+        let env = self
+            .schema
+            .state
+            .fields
+            .iter()
+            .map(|field| {
+                (
+                    field.name.as_str().to_owned(),
+                    field.name.as_str().to_owned(),
+                )
+            })
+            .collect::<BTreeMap<String, _>>();
+
+        for guard in &transition.guards {
+            writeln!(
+                out,
+                "    /\\ {}",
+                self.render_guard(guard, &env, &binding_env, &binding_types)
+            )
+            .expect("write to string");
+        }
+
+        pushln!(out);
     }
 
     fn render_transition(&mut self, out: &mut String, transition: &TransitionSchema) {

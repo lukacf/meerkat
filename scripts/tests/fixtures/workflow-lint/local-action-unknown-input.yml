@@ -1,0 +1,15 @@
+# Workflow lint fixture: a step passes a local action an input the action
+# does not declare (`componet` beside the declared `component`).
+# Expected finding: input "componet" is not defined in action.
+name: Unknown input to a local action
+on:
+  workflow_dispatch: {}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Use the fixture action
+        uses: ./scripts/tests/fixtures/workflow-lint/support/one-input-action
+        with:
+          component: clippy
+          componet: rustfmt

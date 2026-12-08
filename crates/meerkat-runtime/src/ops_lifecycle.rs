@@ -263,6 +263,43 @@ impl OpsLifecyclePersistenceRequest {
     }
 }
 
+/// A snapshot handed to the persistence worker, whose answer is still to
+/// come.
+#[derive(Debug)]
+struct PendingPersist {
+    result_rx: std::sync::mpsc::Receiver<Result<(), OpsLifecycleError>>,
+}
+
+impl PendingPersist {
+    /// Wait for the worker's durable-store result. Returning success only
+    /// means the snapshot write itself succeeded.
+    ///
+    /// The caller holds its turn among the registry's writers and has let
+    /// the registry's state go ([`StateWrite::into_turn`]): a reader is
+    /// answered during this wait, and no other writer changes the registry
+    /// meanwhile. The wait is made without keeping a runtime worker's queue
+    /// behind it ([`crate::worker_wait::wait_for_a_store_write`]).
+    fn wait(self) -> Result<(), OpsLifecycleError> {
+        crate::worker_wait::wait_for_a_store_write(|| self.result_rx.recv()).map_err(|_| {
+            OpsLifecycleError::Internal(
+                "ops lifecycle persistence worker dropped terminal snapshot before confirming durability"
+                    .into(),
+            )
+        })?
+    }
+}
+
+/// A terminal transition between its two holds of the registry's state: it
+/// was applied, its snapshot was captured and handed to the persistence
+/// worker, and the state was put back as it was before.
+struct StagedTerminalTransition {
+    /// The authority's state with the transition applied: the state the
+    /// snapshot handed to the worker was captured from. It becomes the
+    /// registry's once the store has answered for that snapshot.
+    applied: mm_dsl::MeerkatMachineAuthoritySnapshot,
+    pending: PendingPersist,
+}
+
 // ---------------------------------------------------------------------------
 // Concrete completion feed buffer
 // ---------------------------------------------------------------------------
@@ -2224,13 +2261,16 @@ impl ShellState {
         Ok(())
     }
 
-    /// Persist a terminal snapshot if a persistence channel is wired.
-    ///
-    /// Called after terminal transitions. Captures authority + entries + cursors under the write
-    /// lock (caller already holds it), submits a persistence request, and waits for the worker's
-    /// durable-store result. Returning success only means the snapshot write itself succeeded.
-    fn maybe_persist(&self) -> Result<(), OpsLifecycleError> {
-        self.persist_in_form(StoredForm::Whole)
+    /// Put the authority's state back to `snapshot`: the state before a
+    /// transition that is waiting for, or was refused, its durable write, or
+    /// the state with a transition applied once the store has answered for
+    /// it. Counted on the session's quiescence counter.
+    fn restore_authority(&mut self, snapshot: mm_dsl::MeerkatMachineAuthoritySnapshot) {
+        crate::session_quiescence::doors::counted_restore_snapshot_under_other_lock(
+            &mut self.dsl.0,
+            &self.quiescence,
+            snapshot,
+        );
     }
 
     /// Whether an end is still untold, asked of the generated machine
@@ -2260,16 +2300,23 @@ impl ShellState {
         })
     }
 
-    /// Persist a snapshot in `form` if a persistence channel is wired, and
-    /// wait for the worker's durable-store result, as `maybe_persist` does.
-    fn persist_in_form(&self, form: StoredForm) -> Result<(), OpsLifecycleError> {
+    /// Hand a snapshot of the current state, in `form`, to the persistence
+    /// worker, if a persistence channel is wired: `None` when none is, and
+    /// nothing is written.
+    ///
+    /// The snapshot (authority, entries and cursors) is captured under the
+    /// state's lock, which the caller holds. The caller then lets the state
+    /// go, keeps its turn among the registry's writers and waits for the
+    /// store's answer ([`PendingPersist::wait`]): the state's lock is never
+    /// held across that wait.
+    fn begin_persist(&self, form: StoredForm) -> Result<Option<PendingPersist>, OpsLifecycleError> {
         let (tx, epoch_id, cursor_state) = match (
             &self.persist_tx,
             &self.persist_epoch_id,
             &self.persist_cursor_state,
         ) {
             (Some(tx), Some(epoch_id), Some(cs)) => (tx, epoch_id, cs),
-            _ => return Ok(()),
+            _ => return Ok(None),
         };
 
         let snapshot = self.capture_snapshot(epoch_id.clone(), cursor_state, form)?;
@@ -2285,12 +2332,7 @@ impl ShellState {
                     .into(),
             )
         })?;
-        result_rx.recv().map_err(|_| {
-            OpsLifecycleError::Internal(
-                "ops lifecycle persistence worker dropped terminal snapshot before confirming durability"
-                    .into(),
-            )
-        })?
+        Ok(Some(PendingPersist { result_rx }))
     }
 
     /// The operations the generated machine holds as told from a durable
@@ -2577,10 +2619,69 @@ impl Default for OpsLifecycleConfig {
 /// embedded in the shell. This struct manages I/O concerns: watcher
 /// channels, timestamps, peer handles, snapshot assembly, FIFO eviction,
 /// and the completion feed buffer.
+///
+/// TWO LOCKS. A call that changes the registry is a writer. Writers take
+/// turns: one runs at a time, for the whole of its call. Inside its turn a
+/// writer holds the state's lock only while it reads and changes the state.
+/// A write that waits for the store (the end of an operation, the two
+/// cursor writes) hands its snapshot to the persistence worker and waits
+/// for the store's answer with the state's lock let go and its turn kept.
+/// So a reader, which takes the state's lock alone, never waits for a store
+/// write: it is answered during the wait. What it is told depends on the
+/// write. An operation's end is shown to no reader before it is durable:
+/// until the store has answered, the registry is as it was before the end.
+/// A cursor write is applied before its snapshot is handed over and is
+/// shown at once, whatever the store answers later. A second writer waits
+/// for the first one's turn, as it would wait for its own write: the
+/// snapshots are whole images, written in the order of the turns, each
+/// holding everything the ones before it held. An export of the registry
+/// for persistence takes a turn too, so it is never older than a snapshot
+/// that is with the store.
 #[derive(Debug)]
 pub struct RuntimeOpsLifecycleRegistry {
     state: Arc<RwLock<ShellState>>,
+    /// The writers' turn. It guards no data: the state is under its own
+    /// lock, taken inside the turn.
+    writer_turn: std::sync::Mutex<()>,
     job_end_delivery_ledger: InstalledJobEndDeliveryLedger,
+}
+
+/// A writer's turn among the registry's writers, with the state let go.
+struct WriterTurn<'a> {
+    /// Held for the length of the turn. It guards no data.
+    _held: std::sync::MutexGuard<'a, ()>,
+}
+
+/// A writer's hold of the registry: its turn and, inside it, the state
+/// locked for writing.
+struct StateWrite<'a> {
+    // Declared first, so let go first: the state before the turn.
+    state: RwLockWriteGuard<'a, ShellState>,
+    turn: WriterTurn<'a>,
+}
+
+impl<'a> StateWrite<'a> {
+    /// Let the state go and keep the turn: readers are answered, and no
+    /// other writer changes the registry.
+    fn into_turn(self) -> WriterTurn<'a> {
+        let Self { state, turn } = self;
+        drop(state);
+        turn
+    }
+}
+
+impl std::ops::Deref for StateWrite<'_> {
+    type Target = ShellState;
+
+    fn deref(&self) -> &ShellState {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for StateWrite<'_> {
+    fn deref_mut(&mut self) -> &mut ShellState {
+        &mut self.state
+    }
 }
 
 /// The ledgers of job end delivery installed on a registry, one per record
@@ -2726,6 +2827,7 @@ impl Default for RuntimeOpsLifecycleRegistry {
     fn default() -> Self {
         Self {
             state: Arc::new(RwLock::new(ShellState::default())),
+            writer_turn: std::sync::Mutex::new(()),
             job_end_delivery_ledger: InstalledJobEndDeliveryLedger::default(),
         }
     }
@@ -2754,6 +2856,7 @@ impl RuntimeOpsLifecycleRegistry {
                 owner_retired: false,
                 quiescence: crate::session_quiescence::SessionQuiescenceCounter::new(),
             })),
+            writer_turn: std::sync::Mutex::new(()),
             job_end_delivery_ledger: InstalledJobEndDeliveryLedger::default(),
         }
     }
@@ -2764,6 +2867,7 @@ impl RuntimeOpsLifecycleRegistry {
                 config.max_completed,
                 config.max_concurrent,
             ))),
+            writer_turn: std::sync::Mutex::new(()),
             job_end_delivery_ledger: InstalledJobEndDeliveryLedger::default(),
         }
     }
@@ -2831,6 +2935,7 @@ impl RuntimeOpsLifecycleRegistry {
         // A poisoned lock still binds: the counter is plain observation state
         // and a registry left on its private counter would hide its changes
         // from the entry's quiescence read.
+        let _turn = self.take_turn();
         let mut state = self
             .state
             .write()
@@ -2840,10 +2945,11 @@ impl RuntimeOpsLifecycleRegistry {
 
     /// The open operations and the standing member operations of this
     /// registry, from ONE hold of its lock taken without waiting: `None`
-    /// when the lock is write-held. A terminal transition holds that lock
-    /// across its persist, so a reader that waited would wait behind a store
-    /// write. Everything is read from the registry authority's own state
-    /// (`op_statuses`, `op_kinds`, `op_sources`). Observation only.
+    /// when the lock is write-held. A writer holds that lock while it
+    /// applies a transition and captures its snapshot, and again while it
+    /// commits; it does not hold it while the store writes. Everything is
+    /// read from the registry authority's own state (`op_statuses`,
+    /// `op_kinds`, `op_sources`). Observation only.
     ///
     /// OPEN: every operation whose status is `Provisioning`, `Running` or
     /// `Retiring`, except an operation of kind `MobMemberChild` in `Running`.
@@ -2930,6 +3036,7 @@ impl RuntimeOpsLifecycleRegistry {
         epoch_id: meerkat_core::RuntimeEpochId,
         cursor_state: Arc<meerkat_core::EpochCursorState>,
     ) {
+        let _turn = self.take_turn();
         if let Ok(mut state) = self.state.write() {
             if state.owner_retired || state.persistence_sealed {
                 tracing::warn!(
@@ -2946,21 +3053,23 @@ impl RuntimeOpsLifecycleRegistry {
     /// Terminalize every live operation, persist those generated transitions,
     /// then close both lifecycle admission and the persistence producer.
     ///
-    /// The write lock excludes every callback that retained this registry.
-    /// Each terminal transition waits for its durable worker acknowledgement;
-    /// taking the sender afterward therefore leaves no queued write behind.
-    /// The unregister coordinator must join the owned worker before publishing
-    /// final lifecycle deletion in the RuntimeStore.
+    /// The writers' turn, held for the whole call, excludes every callback
+    /// that retained this registry and would change it; a reader is answered
+    /// between the transitions. Each terminal transition waits for its
+    /// durable worker acknowledgement; taking the sender afterward therefore
+    /// leaves no queued write behind. The unregister coordinator must join
+    /// the owned worker before publishing final lifecycle deletion in the
+    /// RuntimeStore.
     pub(crate) fn retire_owner_for_unregister(
         &self,
         reason: String,
     ) -> Result<(), OpsLifecycleError> {
         let closed_sender = {
-            let mut state = self.write_state()?;
+            let state = self.write_state()?;
             if state.owner_retired {
                 return Ok(());
             }
-            terminate_owner_locked(&mut state, &reason)?;
+            let mut state = self.terminate_owner_in_turn(state, &reason)?;
             // An end is untold: the unregister's verdict will keep this
             // registry's snapshot for the next registration. It is written
             // once more here, while the persistence is still open, in the
@@ -2968,8 +3077,12 @@ impl RuntimeOpsLifecycleRegistry {
             // tells. The machine answers whether an end is untold and holds
             // the set of such operations; nothing is decided here. A
             // registry with no untold end writes nothing more.
-            if state.completion_notice_owed()? {
-                state.persist_in_form(StoredForm::KeptForAnUntoldEnd)?;
+            if state.completion_notice_owed()?
+                && let Some(pending) = state.begin_persist(StoredForm::KeptForAnUntoldEnd)?
+            {
+                let turn = state.into_turn();
+                pending.wait()?;
+                state = self.write_state_in(turn)?;
             }
             state.owner_retired = true;
             state.persistence_sealed = true;
@@ -3365,6 +3478,7 @@ impl RuntimeOpsLifecycleRegistry {
 
         Ok(Self {
             state: Arc::new(RwLock::new(shell)),
+            writer_turn: std::sync::Mutex::new(()),
             job_end_delivery_ledger: InstalledJobEndDeliveryLedger::default(),
         })
     }
@@ -3373,11 +3487,18 @@ impl RuntimeOpsLifecycleRegistry {
     ///
     /// Includes authority state, operation specs, completion entries, and
     /// generated completion-consumer cursor values.
+    ///
+    /// The export takes the writers' turn. While the snapshot of an
+    /// operation's end is with the store, the end is not in the state; an
+    /// export captured then, and written by its caller after that snapshot,
+    /// would take the end back out of the stored state. So an export is
+    /// never older than a snapshot already handed to the persistence worker.
     pub fn capture_persistence_snapshot(
         &self,
         epoch_id: meerkat_core::RuntimeEpochId,
         cursor_state: &meerkat_core::EpochCursorState,
     ) -> Result<PersistedOpsSnapshot, OpsLifecycleError> {
+        let _turn = self.take_turn();
         let state = self
             .state
             .read()
@@ -3606,11 +3727,12 @@ impl RuntimeOpsLifecycleRegistry {
         })
     }
 
-    /// Run `body` while this registry's lock is write-held, as a terminal
-    /// transition holds it across its persist. Test seam of the quiescence
-    /// read's rows.
+    /// Run `body` while this registry's lock is write-held, as a writer
+    /// holds it while it applies or commits a transition. Test seam of the
+    /// quiescence read's rows.
     #[cfg(test)]
     pub(crate) fn with_write_lock_held_for_test<R>(&self, body: impl FnOnce() -> R) -> R {
+        let _turn = self.take_turn();
         let _held = self
             .state
             .write()
@@ -3655,10 +3777,134 @@ impl RuntimeOpsLifecycleRegistry {
             .map_err(|_| OpsLifecycleError::Internal("ops lifecycle registry poisoned".into()))
     }
 
-    fn write_state(&self) -> Result<RwLockWriteGuard<'_, ShellState>, OpsLifecycleError> {
+    /// Take the writers' turn. A turn can last as long as a store write (a
+    /// writer keeps it while it waits for its durable write), so a turn
+    /// that is taken is waited for without keeping a runtime worker's queue
+    /// behind the wait.
+    fn take_turn(&self) -> WriterTurn<'_> {
+        let held = match self.writer_turn.try_lock() {
+            Ok(turn) => turn,
+            // The turn guards no data: a writer that panicked in its turn
+            // left nothing of the turn's behind.
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let turn = || {
+                    self.writer_turn
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                };
+                if self.turns_last_as_long_as_a_store_write() {
+                    crate::worker_wait::wait_for_a_store_write(turn)
+                } else {
+                    crate::worker_wait::wait_for_another_thread(turn)
+                }
+            }
+        };
+        WriterTurn { _held: held }
+    }
+
+    /// Whether a writer's turn in this registry can last as long as a store
+    /// write: whether the registry hands its snapshots to a persistence
+    /// worker now. Without one a turn is a section in memory, and the wait
+    /// for it is no wait for a store.
+    fn turns_last_as_long_as_a_store_write(&self) -> bool {
         self.state
+            .read()
+            .is_ok_and(|state| state.persist_tx.is_some())
+    }
+
+    /// Take the writers' turn and, inside it, the state for writing.
+    fn write_state(&self) -> Result<StateWrite<'_>, OpsLifecycleError> {
+        self.write_state_in(self.take_turn())
+    }
+
+    /// Take the state for writing inside a turn the caller holds: the turn
+    /// of a writer that let the state go while the store wrote its snapshot.
+    fn write_state_in<'a>(
+        &'a self,
+        turn: WriterTurn<'a>,
+    ) -> Result<StateWrite<'a>, OpsLifecycleError> {
+        let state = self
+            .state
             .write()
-            .map_err(|_| OpsLifecycleError::Internal("ops lifecycle registry poisoned".into()))
+            .map_err(|_| OpsLifecycleError::Internal("ops lifecycle registry poisoned".into()))?;
+        Ok(StateWrite { state, turn })
+    }
+
+    /// Apply the terminal transition `input` of operation `id` and answer
+    /// once it stands: at once when no persistence channel is wired,
+    /// otherwise once the store has answered for its snapshot. A transition
+    /// the machine refuses, or whose write fails, leaves the registry as it
+    /// was and is the error.
+    ///
+    /// The state is let go while the store writes, and the caller's turn
+    /// among the writers is kept: the state the transition was staged on is
+    /// the state it is committed on.
+    fn apply_terminal_op_transition_durably<'a>(
+        &'a self,
+        mut state: StateWrite<'a>,
+        id: &OperationId,
+        input: mm_dsl::MeerkatMachineInput,
+        action: mm_dsl::OpLifecycleActionKind,
+    ) -> Result<StateWrite<'a>, OpsLifecycleError> {
+        let Some(staged) = stage_terminal_op_transition(&mut state, id, input, action)? else {
+            return Ok(state);
+        };
+        let turn = state.into_turn();
+        staged.pending.wait()?;
+        let mut state = self.write_state_in(turn)?;
+        state.restore_authority(staged.applied);
+        Ok(state)
+    }
+
+    /// End operation `id` through the terminal transition `input`: the
+    /// transition, durable where persistence is wired, then the shell's
+    /// mechanics of an end (watchers, retention, the completion feed).
+    fn end_operation(
+        &self,
+        id: &OperationId,
+        input: mm_dsl::MeerkatMachineInput,
+        action: mm_dsl::OpLifecycleActionKind,
+    ) -> Result<(), OpsLifecycleError> {
+        let state = self.write_state()?;
+        let mut state = self.apply_terminal_op_transition_durably(state, id, input, action)?;
+        let completion_entry = state.finalize_terminal(id)?;
+        state.publish_completion_entry(completion_entry);
+        Ok(())
+    }
+
+    /// End every live operation of the owner, each in its own durable
+    /// write, inside the turn the caller holds.
+    fn terminate_owner_in_turn<'a>(
+        &'a self,
+        mut state: StateWrite<'a>,
+        reason: &str,
+    ) -> Result<StateWrite<'a>, OpsLifecycleError> {
+        state.ensure_owner_active()?;
+        let to_terminate = state.owner_termination_targets()?;
+
+        for (op_id, _status) in &to_terminate {
+            let terminal_outcome = OperationTerminalOutcome::Terminated {
+                reason: reason.to_owned(),
+            };
+            let outcome_kind = mm_dsl::OperationTerminalOutcomeKind::from(&terminal_outcome);
+
+            state = self.apply_terminal_op_transition_durably(
+                state,
+                op_id,
+                mm_dsl::MeerkatMachineInput::TerminateOp {
+                    operation_id: mm_dsl::OperationId::from_domain(op_id).0,
+                    outcome: outcome_kind,
+                    payload: terminal_outcome,
+                },
+                mm_dsl::OpLifecycleActionKind::Terminate,
+            )?;
+
+            if let Some(entry) = state.finalize_terminal(op_id)? {
+                state.publish_completion_entry(Some(entry));
+            }
+        }
+        Ok(state)
     }
 
     fn cancel_wait_all_internal(
@@ -3904,51 +4150,37 @@ fn apply_op_transition(
         .map_err(|err| classify_generated_op_rejection(state, err, id, action))
 }
 
-fn apply_terminal_op_transition_and_persist(
+/// Apply the terminal transition `input` under the state's lock and hand
+/// its snapshot to the persistence worker.
+///
+/// With no persistence channel wired the transition stands as applied, and
+/// `None` is answered. With one, the snapshot is captured from the state
+/// with the transition applied, and the state is put back as it was before:
+/// until the store has answered, a reader is told the registry without the
+/// transition. The caller lets the state go, waits for that answer, and
+/// either makes the transition stand ([`ShellState::restore_authority`] with
+/// the staged state) or leaves the registry as it is. A failed capture or
+/// hand-over leaves the registry as it was and is the error.
+fn stage_terminal_op_transition(
     state: &mut ShellState,
     id: &OperationId,
     input: mm_dsl::MeerkatMachineInput,
     action: mm_dsl::OpLifecycleActionKind,
-) -> Result<(), OpsLifecycleError> {
-    let previous_snapshot = state.dsl.0.snapshot();
+) -> Result<Option<StagedTerminalTransition>, OpsLifecycleError> {
+    let previous = state.dsl.0.snapshot();
     apply_op_transition(state, id, input, action)?;
-    if let Err(err) = state.maybe_persist() {
-        crate::session_quiescence::doors::counted_restore_snapshot_under_other_lock(
-            &mut state.dsl.0,
-            &state.quiescence,
-            previous_snapshot,
-        );
-        return Err(err);
-    }
-    Ok(())
-}
-
-fn terminate_owner_locked(state: &mut ShellState, reason: &str) -> Result<(), OpsLifecycleError> {
-    state.ensure_owner_active()?;
-    let to_terminate = state.owner_termination_targets()?;
-
-    for (op_id, _status) in &to_terminate {
-        let terminal_outcome = OperationTerminalOutcome::Terminated {
-            reason: reason.to_owned(),
-        };
-        let outcome_kind = mm_dsl::OperationTerminalOutcomeKind::from(&terminal_outcome);
-
-        apply_terminal_op_transition_and_persist(
-            state,
-            op_id,
-            mm_dsl::MeerkatMachineInput::TerminateOp {
-                operation_id: mm_dsl::OperationId::from_domain(op_id).0,
-                outcome: outcome_kind,
-                payload: terminal_outcome,
-            },
-            mm_dsl::OpLifecycleActionKind::Terminate,
-        )?;
-
-        if let Some(entry) = state.finalize_terminal(op_id)? {
-            state.publish_completion_entry(Some(entry));
+    match state.begin_persist(StoredForm::Whole) {
+        Ok(None) => Ok(None),
+        Ok(Some(pending)) => {
+            let applied = state.dsl.0.snapshot();
+            state.restore_authority(previous);
+            Ok(Some(StagedTerminalTransition { applied, pending }))
+        }
+        Err(err) => {
+            state.restore_authority(previous);
+            Err(err)
         }
     }
-    Ok(())
 }
 
 fn op_registration_error_from_effects(
@@ -4090,13 +4322,10 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
         id: &OperationId,
         error: String,
     ) -> Result<(), OpsLifecycleError> {
-        let mut state = self.write_state()?;
-
         let terminal_outcome = OperationTerminalOutcome::Failed { error };
         let outcome_kind = mm_dsl::OperationTerminalOutcomeKind::from(&terminal_outcome);
 
-        apply_terminal_op_transition_and_persist(
-            &mut state,
+        self.end_operation(
             id,
             mm_dsl::MeerkatMachineInput::FailOp {
                 operation_id: mm_dsl::OperationId::from_domain(id).0,
@@ -4104,11 +4333,7 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
                 payload: terminal_outcome,
             },
             mm_dsl::OpLifecycleActionKind::Fail,
-        )?;
-
-        let completion_entry = state.finalize_terminal(id)?;
-        state.publish_completion_entry(completion_entry);
-        Ok(())
+        )
     }
 
     fn peer_ready(
@@ -4180,13 +4405,10 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
         id: &OperationId,
         result: OperationResult,
     ) -> Result<(), OpsLifecycleError> {
-        let mut state = self.write_state()?;
-
         let terminal_outcome = OperationTerminalOutcome::Completed(result);
         let outcome_kind = mm_dsl::OperationTerminalOutcomeKind::from(&terminal_outcome);
 
-        apply_terminal_op_transition_and_persist(
-            &mut state,
+        self.end_operation(
             id,
             mm_dsl::MeerkatMachineInput::CompleteOp {
                 operation_id: mm_dsl::OperationId::from_domain(id).0,
@@ -4194,21 +4416,14 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
                 payload: terminal_outcome,
             },
             mm_dsl::OpLifecycleActionKind::Complete,
-        )?;
-
-        let completion_entry = state.finalize_terminal(id)?;
-        state.publish_completion_entry(completion_entry);
-        Ok(())
+        )
     }
 
     fn fail_operation(&self, id: &OperationId, error: String) -> Result<(), OpsLifecycleError> {
-        let mut state = self.write_state()?;
-
         let terminal_outcome = OperationTerminalOutcome::Failed { error };
         let outcome_kind = mm_dsl::OperationTerminalOutcomeKind::from(&terminal_outcome);
 
-        apply_terminal_op_transition_and_persist(
-            &mut state,
+        self.end_operation(
             id,
             mm_dsl::MeerkatMachineInput::FailOp {
                 operation_id: mm_dsl::OperationId::from_domain(id).0,
@@ -4216,11 +4431,7 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
                 payload: terminal_outcome,
             },
             mm_dsl::OpLifecycleActionKind::Fail,
-        )?;
-
-        let completion_entry = state.finalize_terminal(id)?;
-        state.publish_completion_entry(completion_entry);
-        Ok(())
+        )
     }
 
     fn abort_provisioning(
@@ -4228,13 +4439,10 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
         id: &OperationId,
         reason: Option<String>,
     ) -> Result<(), OpsLifecycleError> {
-        let mut state = self.write_state()?;
-
         let terminal_outcome = OperationTerminalOutcome::Aborted { reason };
         let outcome_kind = mm_dsl::OperationTerminalOutcomeKind::from(&terminal_outcome);
 
-        apply_terminal_op_transition_and_persist(
-            &mut state,
+        self.end_operation(
             id,
             mm_dsl::MeerkatMachineInput::AbortOp {
                 operation_id: mm_dsl::OperationId::from_domain(id).0,
@@ -4242,11 +4450,7 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
                 payload: terminal_outcome,
             },
             mm_dsl::OpLifecycleActionKind::Abort,
-        )?;
-
-        let completion_entry = state.finalize_terminal(id)?;
-        state.publish_completion_entry(completion_entry);
-        Ok(())
+        )
     }
 
     fn rollback_unreturned_operation(&self, id: &OperationId) -> Result<(), OpsLifecycleError> {
@@ -4293,13 +4497,10 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
         id: &OperationId,
         reason: Option<String>,
     ) -> Result<(), OpsLifecycleError> {
-        let mut state = self.write_state()?;
-
         let terminal_outcome = OperationTerminalOutcome::Cancelled { reason };
         let outcome_kind = mm_dsl::OperationTerminalOutcomeKind::from(&terminal_outcome);
 
-        apply_terminal_op_transition_and_persist(
-            &mut state,
+        self.end_operation(
             id,
             mm_dsl::MeerkatMachineInput::CancelOp {
                 operation_id: mm_dsl::OperationId::from_domain(id).0,
@@ -4307,11 +4508,7 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
                 payload: terminal_outcome,
             },
             mm_dsl::OpLifecycleActionKind::Cancel,
-        )?;
-
-        let completion_entry = state.finalize_terminal(id)?;
-        state.publish_completion_entry(completion_entry);
-        Ok(())
+        )
     }
 
     fn request_retire(&self, id: &OperationId) -> Result<(), OpsLifecycleError> {
@@ -4329,13 +4526,10 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
     }
 
     fn mark_retired(&self, id: &OperationId) -> Result<(), OpsLifecycleError> {
-        let mut state = self.write_state()?;
-
         let terminal_outcome = OperationTerminalOutcome::Retired;
         let outcome_kind = mm_dsl::OperationTerminalOutcomeKind::from(&terminal_outcome);
 
-        apply_terminal_op_transition_and_persist(
-            &mut state,
+        self.end_operation(
             id,
             mm_dsl::MeerkatMachineInput::RetireCompletedOp {
                 operation_id: mm_dsl::OperationId::from_domain(id).0,
@@ -4343,11 +4537,7 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
                 payload: terminal_outcome,
             },
             mm_dsl::OpLifecycleActionKind::RetireCompleted,
-        )?;
-
-        let completion_entry = state.finalize_terminal(id)?;
-        state.publish_completion_entry(completion_entry);
-        Ok(())
+        )
     }
 
     fn snapshot(
@@ -4500,11 +4690,12 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
     }
 
     fn terminate_owner(&self, reason: String) -> Result<(), OpsLifecycleError> {
-        let mut state = self.write_state()?;
+        let state = self.write_state()?;
         if state.owner_retired {
             return Ok(());
         }
-        terminate_owner_locked(&mut state, &reason)
+        self.terminate_owner_in_turn(state, &reason)
+            .map(|_state| ())
     }
 
     fn collect_completed(
@@ -4647,9 +4838,17 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
         // start: one extra wake and one repeated notice, never a loss. A
         // failed write leaves the stored cursor behind, which at worst wakes
         // the owner at its next start: it does not fail the advance.
-        if advanced > previous
-            && consumer == CompletionCursorConsumer::RuntimeInjected
-            && let Err(error) = state.maybe_persist()
+        let written =
+            if advanced > previous && consumer == CompletionCursorConsumer::RuntimeInjected {
+                state.begin_persist(StoredForm::Whole)
+            } else {
+                Ok(None)
+            };
+        // The advance stands whatever the store answers, so the state is let
+        // go before the wait for that answer. The turn is kept until it has
+        // come: the next writer's snapshot is written after this one.
+        let turn = state.into_turn();
+        if let Err(error) = written.and_then(|pending| pending.map_or(Ok(()), PendingPersist::wait))
         {
             tracing::warn!(
                 ?consumer,
@@ -4657,6 +4856,7 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
                 "the advanced completion cursor was not persisted; the next start reads the completion as owed"
             );
         }
+        drop(turn);
         Ok(advanced)
     }
 
@@ -4767,14 +4967,23 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
         // writes nothing. A failed write leaves the stored cursor behind,
         // which at worst tells the ends once more at the next start: it does
         // not fail the commit.
-        if advanced.is_some()
-            && let Err(error) = state.maybe_persist()
+        let written = if advanced.is_some() {
+            state.begin_persist(StoredForm::Whole)
+        } else {
+            Ok(None)
+        };
+        // The take stands whatever the store answers, so the state is let go
+        // before the wait for that answer. The turn is kept until it has
+        // come: the next writer's snapshot is written after this one.
+        let turn = state.into_turn();
+        if let Err(error) = written.and_then(|pending| pending.map_or(Ok(()), PendingPersist::wait))
         {
             tracing::warn!(
                 %error,
                 "the cursor a completed run's commit raised was not persisted; the next start tells the ends it took again"
             );
         }
+        drop(turn);
         Ok(advanced)
     }
 
@@ -7191,18 +7400,1099 @@ mod tests {
         );
     }
 
-    /// How long a terminal transition holds the registry's lock, measured:
-    /// the transition's own duration, with a persistence worker on its own
-    /// thread writing every snapshot through `store`, as in production. The
-    /// transition takes the lock, captures the snapshot, hands it to the
-    /// worker and waits for the store's answer before it lets the lock go.
-    /// The snapshot grows with every round (ended operations are kept), so
-    /// the later rounds are the longer ones.
+    /// How long a row waits for an answer that must come at once.
+    const ROW_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// A persistence worker a row answers for: it takes each snapshot the
+    /// registry hands over, tells the row which one it holds, and answers it
+    /// with what the row sends. A row that ends without sending an answer (a
+    /// failed assertion) has every held and later snapshot answered as
+    /// written, so no thread of the row stays behind.
+    struct HeldPersistence {
+        took: std::sync::mpsc::Receiver<PersistedOpsSnapshot>,
+        answers: std::sync::mpsc::Sender<Result<(), OpsLifecycleError>>,
+    }
+
+    impl HeldPersistence {
+        fn wire(registry: &RuntimeOpsLifecycleRegistry) -> Self {
+            let (tx, mut rx) =
+                crate::tokio::sync::mpsc::unbounded_channel::<OpsLifecyclePersistenceRequest>();
+            registry.set_persistence_channel(
+                tx,
+                meerkat_core::RuntimeEpochId::new(),
+                Arc::new(meerkat_core::EpochCursorState::new()),
+            );
+            let (took_tx, took) = std::sync::mpsc::channel();
+            let (answers, answered) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                while let Some(request) = rx.blocking_recv() {
+                    let _ = took_tx.send(request.snapshot().clone());
+                    request.complete(answered.recv().unwrap_or(Ok(())));
+                }
+            });
+            Self { took, answers }
+        }
+
+        /// The snapshot the worker holds, once it holds one.
+        fn held(&self) -> PersistedOpsSnapshot {
+            self.took
+                .recv_timeout(ROW_BOUND)
+                .expect("the persistence worker takes the snapshot handed to it")
+        }
+
+        /// Answer the snapshot the worker holds, or the next one it takes.
+        fn answer(&self, result: Result<(), OpsLifecycleError>) {
+            let _ = self.answers.send(result);
+        }
+
+        /// Run a transition of the row's setup: its one snapshot is answered
+        /// as written.
+        fn written<R>(&self, transition: impl FnOnce() -> R) -> R {
+            self.answer(Ok(()));
+            let result = transition();
+            self.held();
+            result
+        }
+    }
+
+    /// Run `transition` on a thread of its own and answer once the
+    /// persistence worker holds its snapshot: the transition is then waiting
+    /// for its durable write.
+    fn waiting_for_its_durable_write<R: Send + 'static>(
+        held: &HeldPersistence,
+        transition: impl FnOnce() -> R + Send + 'static,
+    ) -> (std::thread::JoinHandle<R>, PersistedOpsSnapshot) {
+        let waiting = std::thread::spawn(transition);
+        let snapshot = held.held();
+        (waiting, snapshot)
+    }
+
+    /// How long a row gives a writer's thread to reach the writers' turn
+    /// that another writer holds.
+    const TURN_REACH: std::time::Duration = std::time::Duration::from_millis(200);
+
+    /// Run `transition` on a thread of its own and answer once it has had
+    /// time to reach the writers' turn, which the caller's first writer
+    /// holds: its thread has started and [`TURN_REACH`] has passed. A row
+    /// that answers the first writer's store write at once could see the
+    /// second writer start only after the first had ended, and would then
+    /// say nothing about the turn.
+    fn waiting_for_its_turn<R: Send + 'static>(
+        transition: impl FnOnce() -> R + Send + 'static,
+    ) -> std::thread::JoinHandle<R> {
+        let (asking_tx, asking_rx) = std::sync::mpsc::channel();
+        let waiting = std::thread::spawn(move || {
+            let _ = asking_tx.send(());
+            transition()
+        });
+        asking_rx
+            .recv_timeout(ROW_BOUND)
+            .expect("the writer's thread starts");
+        std::thread::sleep(TURN_REACH);
+        waiting
+    }
+
+    /// Run `reads` on a thread of its own and take its answer within the
+    /// row's bound. A read that waits for a store write does not answer.
+    fn read_within_the_bound<R: Send + 'static>(
+        what: &str,
+        reads: impl FnOnce() -> R + Send + 'static,
+    ) -> R {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(reads());
+        });
+        rx.recv_timeout(ROW_BOUND).unwrap_or_else(|_| {
+            panic!(
+                "{what} did not answer within {ROW_BOUND:?}: it waited for the store's answer to another caller's write"
+            )
+        })
+    }
+
+    /// What a reader of the registry is told.
+    #[derive(Debug, PartialEq)]
+    struct Read {
+        /// The status of every operation, in display name order.
+        listed: Vec<OperationStatus>,
+        admission: OpsOwnerAdmission,
+        feed_rows: usize,
+        /// The open operations, as the quiescence read takes them.
+        open: Option<usize>,
+        agent_applied: Option<CompletionSeq>,
+        runtime_injected: Option<CompletionSeq>,
+    }
+
+    fn read(registry: &RuntimeOpsLifecycleRegistry) -> Read {
+        let cursor = |consumer| {
+            registry
+                .completion_cursor(consumer)
+                .expect("the registry answers a completion cursor")
+        };
+        Read {
+            listed: registry
+                .list_operations()
+                .expect("the registry lists its operations")
+                .into_iter()
+                .map(|operation| operation.status)
+                .collect(),
+            admission: registry
+                .owner_admission()
+                .expect("the registry answers its owner admission"),
+            feed_rows: registry
+                .completion_feed_handle()
+                .list_since(0)
+                .entries
+                .len(),
+            open: registry
+                .try_open_and_standing_member_operations()
+                .map(|operations| operations.open),
+            agent_applied: cursor(CompletionCursorConsumer::AgentApplied),
+            runtime_injected: cursor(CompletionCursorConsumer::RuntimeInjected),
+        }
+    }
+
+    /// The read of a registry shared with the thread that reads it.
+    fn read_of(registry: &Arc<RuntimeOpsLifecycleRegistry>) -> impl FnOnce() -> Read + use<> {
+        let registry = Arc::clone(registry);
+        move || read(&registry)
+    }
+
+    /// An operation's end waits for the store's answer to its snapshot. A
+    /// reader that asks meanwhile is answered at once, with the registry as
+    /// it was before the end: the end is shown to no reader until it is
+    /// durable. Once the store has answered, the end is there, with its feed
+    /// row.
+    #[test]
+    fn a_read_answers_while_an_operations_end_waits_for_its_durable_write() {
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let held = HeldPersistence::wire(&registry);
+        let op_id = running(&registry, "ends-while-read");
+        let before = read(&registry);
+        assert_eq!(before.listed, vec![OperationStatus::Running]);
+
+        let (ending, snapshot) = waiting_for_its_durable_write(&held, {
+            let registry = Arc::clone(&registry);
+            let op_id = op_id.clone();
+            move || registry.complete_operation(&op_id, done(&op_id))
+        });
+        assert_eq!(
+            snapshot
+                .authority_state
+                .operations
+                .get(&op_id)
+                .map(|operation| operation.status),
+            Some(OperationStatus::Completed),
+            "the snapshot handed to the store holds the end"
+        );
+
+        let during = read_within_the_bound(
+            "a read of the registry while an operation's end waits for its durable write",
+            read_of(&registry),
+        );
+        assert_eq!(
+            during, before,
+            "until the store has answered, a reader is told the registry as it was"
+        );
+
+        held.answer(Ok(()));
+        ending
+            .join()
+            .expect("the ending thread")
+            .expect("the end is durable");
+        let after = read(&registry);
+        assert_eq!(after.listed, vec![OperationStatus::Completed]);
+        assert_eq!(after.feed_rows, 1);
+        assert_eq!(after.open, Some(0));
+    }
+
+    /// An end whose durable write fails is refused, as before, and no reader
+    /// was told it at any time: not while its write was in flight, and not
+    /// after.
+    #[test]
+    fn an_end_whose_durable_write_fails_is_shown_to_no_reader() {
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let held = HeldPersistence::wire(&registry);
+        let op_id = running(&registry, "end-not-written");
+        let before = read(&registry);
+
+        let (ending, _) = waiting_for_its_durable_write(&held, {
+            let registry = Arc::clone(&registry);
+            let op_id = op_id.clone();
+            move || registry.fail_operation(&op_id, "the row ends it".into())
+        });
+        let during = read_within_the_bound(
+            "a read of the registry while an operation's end waits for a write that will fail",
+            read_of(&registry),
+        );
+        assert_eq!(during, before);
+
+        held.answer(Err(OpsLifecycleError::Internal(
+            "injected persistence failure".into(),
+        )));
+        let refused = ending
+            .join()
+            .expect("the ending thread")
+            .expect_err("the failed write refuses the end");
+        assert!(
+            matches!(&refused, OpsLifecycleError::Internal(message) if message.contains("injected persistence failure")),
+            "unexpected refusal: {refused:?}"
+        );
+        assert_eq!(read(&registry), before);
+    }
+
+    /// The advance of the runtime-injected completion cursor writes a
+    /// snapshot and waits for the store's answer. A reader that asks
+    /// meanwhile is answered at once. The advance stands whatever the store
+    /// answers, so the reader is told the advanced cursor.
+    #[test]
+    fn a_read_answers_while_the_injected_cursor_waits_for_its_durable_write() {
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let held = HeldPersistence::wire(&registry);
+        let op_id = running(&registry, "injected");
+        held.written(|| registry.complete_operation(&op_id, done(&op_id)))
+            .expect("the end is durable");
+        let seq = registry.completion_feed_handle().list_since(0).entries[0].seq;
+
+        let (advancing, snapshot) = waiting_for_its_durable_write(&held, {
+            let registry = Arc::clone(&registry);
+            move || {
+                registry.advance_completion_cursor(
+                    CompletionCursorConsumer::RuntimeInjected,
+                    seq,
+                    None,
+                )
+            }
+        });
+        assert_eq!(snapshot.cursors.runtime_last_injected_seq, seq);
+
+        let during = read_within_the_bound(
+            "a read of the registry while the injected cursor waits for its durable write",
+            read_of(&registry),
+        );
+        assert_eq!(during.listed, vec![OperationStatus::Completed]);
+        assert_eq!(during.runtime_injected, Some(seq));
+
+        held.answer(Ok(()));
+        assert_eq!(
+            advancing.join().expect("the advancing thread"),
+            Ok(seq),
+            "the advance answers the cursor it reached"
+        );
+    }
+
+    /// A completed run's commit takes the ends the run carried, writes a
+    /// snapshot and waits for the store's answer (the runtime loop's commit
+    /// of a completed run does this for every run that was told an end). A
+    /// reader that asks meanwhile, as a mob does for the operations of the
+    /// members that report to that session, is answered at once.
+    #[test]
+    fn a_read_answers_while_a_completed_runs_carried_ends_wait_for_their_durable_write() {
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let held = HeldPersistence::wire(&registry);
+        let op_id = running(&registry, "told-in-the-run");
+        held.written(|| registry.complete_operation(&op_id, done(&op_id)))
+            .expect("the end is durable");
+        let told = registry.completion_feed_handle().list_since(0).entries[0].seq;
+        let run = RunId::new();
+        registry
+            .carry_completion_cursor(&run, told)
+            .expect("the run's boundary carries the end");
+
+        let (committing, snapshot) = waiting_for_its_durable_write(&held, {
+            let registry = Arc::clone(&registry);
+            let run = run.clone();
+            move || registry.commit_carried_completions(&run, None)
+        });
+        assert_eq!(snapshot.cursors.agent_applied_cursor, told);
+
+        let during = read_within_the_bound(
+            "a read of the registry while a completed run's carried ends wait for their durable write",
+            read_of(&registry),
+        );
+        assert_eq!(during.listed, vec![OperationStatus::Completed]);
+        assert_eq!(during.agent_applied, Some(told));
+
+        held.answer(Ok(()));
+        assert_eq!(
+            committing.join().expect("the committing thread"),
+            Ok(Some(told)),
+            "the commit answers the cursor it raised"
+        );
+    }
+
+    /// The two cursor writes answer their caller only once the store has
+    /// answered for their snapshot, although the cursor itself is shown at
+    /// once. Their caller relies on that order: it writes its own record of
+    /// the job ends a completed run took after the registry's commit has
+    /// answered. Each write here is held at the store, and its call has not
+    /// answered when [`TURN_REACH`] has passed; it answers when the store
+    /// does.
+    #[test]
+    fn a_cursor_write_answers_only_after_its_durable_write() {
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let held = HeldPersistence::wire(&registry);
+        let op_id = running(&registry, "told");
+        held.written(|| registry.complete_operation(&op_id, done(&op_id)))
+            .expect("the end is durable");
+        let seq = registry.completion_feed_handle().list_since(0).entries[0].seq;
+
+        let (advancing, _) = waiting_for_its_durable_write(&held, {
+            let registry = Arc::clone(&registry);
+            move || {
+                registry.advance_completion_cursor(
+                    CompletionCursorConsumer::RuntimeInjected,
+                    seq,
+                    None,
+                )
+            }
+        });
+        std::thread::sleep(TURN_REACH);
+        assert!(
+            !advancing.is_finished(),
+            "the advance of the injected cursor answered before the store answered for its snapshot"
+        );
+        held.answer(Ok(()));
+        assert_eq!(advancing.join().expect("the advancing thread"), Ok(seq));
+
+        let run = RunId::new();
+        registry
+            .carry_completion_cursor(&run, seq)
+            .expect("the run's boundary carries the end");
+        let (committing, _) = waiting_for_its_durable_write(&held, {
+            let registry = Arc::clone(&registry);
+            let run = run.clone();
+            move || registry.commit_carried_completions(&run, None)
+        });
+        std::thread::sleep(TURN_REACH);
+        assert!(
+            !committing.is_finished(),
+            "the commit of a completed run's carried ends answered before the store answered for its snapshot"
+        );
+        held.answer(Ok(()));
+        assert_eq!(
+            committing.join().expect("the committing thread"),
+            Ok(Some(seq))
+        );
+    }
+
+    /// An owner's teardown ends each live operation in its own durable
+    /// write. A reader is answered while each of them is in flight, and is
+    /// told the operations whose end the store has answered for as ended and
+    /// the others as they were.
+    #[test]
+    fn a_read_answers_between_the_durable_writes_of_an_owners_teardown() {
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let held = HeldPersistence::wire(&registry);
+        running(&registry, "a-first");
+        running(&registry, "b-second");
+        let ended = |read: &Read| {
+            read.listed
+                .iter()
+                .filter(|status| **status == OperationStatus::Terminated)
+                .count()
+        };
+
+        let (ending, _) = waiting_for_its_durable_write(&held, {
+            let registry = Arc::clone(&registry);
+            move || registry.terminate_owner("the owner ends".into())
+        });
+        let during_the_first = read_within_the_bound(
+            "a read of the registry during the first write of an owner's teardown",
+            read_of(&registry),
+        );
+        assert_eq!(ended(&during_the_first), 0);
+        assert_eq!(during_the_first.open, Some(2));
+
+        held.answer(Ok(()));
+        held.held();
+        let during_the_second = read_within_the_bound(
+            "a read of the registry during the second write of an owner's teardown",
+            read_of(&registry),
+        );
+        assert_eq!(ended(&during_the_second), 1);
+        assert_eq!(during_the_second.open, Some(1));
+
+        held.answer(Ok(()));
+        ending
+            .join()
+            .expect("the ending thread")
+            .expect("the teardown ends both operations");
+        let after = read(&registry);
+        assert_eq!(ended(&after), 2);
+        assert_eq!(after.feed_rows, 2);
+    }
+
+    /// Two ends of one registry are written one after the other: the second
+    /// one's snapshot is taken once the first is durable and holds it, so no
+    /// snapshot written later lacks an end answered for earlier. The second
+    /// end has reached the writers' turn before the first one's write is
+    /// answered: a second end that did not wait for its turn would be staged
+    /// on the registry as it was before the first, and its snapshot would
+    /// lack the first end.
+    #[test]
+    fn an_end_that_follows_another_is_written_after_it_and_holds_it() {
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let held = HeldPersistence::wire(&registry);
+        let first = running(&registry, "a-first");
+        let second = running(&registry, "b-second");
+        let end = |op_id: &OperationId| {
+            let registry = Arc::clone(&registry);
+            let op_id = op_id.clone();
+            move || registry.complete_operation(&op_id, done(&op_id))
+        };
+        let status_in = |snapshot: &PersistedOpsSnapshot, op_id: &OperationId| {
+            snapshot
+                .authority_state
+                .operations
+                .get(op_id)
+                .map(|operation| operation.status)
+        };
+
+        let (ending_first, first_snapshot) = waiting_for_its_durable_write(&held, end(&first));
+        assert_eq!(
+            status_in(&first_snapshot, &second),
+            Some(OperationStatus::Running)
+        );
+        let ending_second = waiting_for_its_turn(end(&second));
+
+        held.answer(Ok(()));
+        let second_snapshot = held.held();
+        assert_eq!(
+            status_in(&second_snapshot, &first),
+            Some(OperationStatus::Completed),
+            "the second end's snapshot holds the first end"
+        );
+        assert_eq!(
+            status_in(&second_snapshot, &second),
+            Some(OperationStatus::Completed)
+        );
+        held.answer(Ok(()));
+        for ending in [ending_first, ending_second] {
+            ending
+                .join()
+                .expect("the ending thread")
+                .expect("the end is durable");
+        }
+        assert_eq!(read(&registry).feed_rows, 2);
+    }
+
+    /// An end whose write the store refuses is put back, and the end that
+    /// waited for its turn behind it is written without it: a refused end
+    /// does not become durable through a later snapshot.
+    #[test]
+    fn an_end_that_follows_a_refused_one_is_written_without_it() {
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let held = HeldPersistence::wire(&registry);
+        let first = running(&registry, "a-first");
+        let second = running(&registry, "b-second");
+        let end = |op_id: &OperationId| {
+            let registry = Arc::clone(&registry);
+            let op_id = op_id.clone();
+            move || registry.complete_operation(&op_id, done(&op_id))
+        };
+        let status_in = |snapshot: &PersistedOpsSnapshot, op_id: &OperationId| {
+            snapshot
+                .authority_state
+                .operations
+                .get(op_id)
+                .map(|operation| operation.status)
+        };
+
+        let (ending_first, _) = waiting_for_its_durable_write(&held, end(&first));
+        let ending_second = waiting_for_its_turn(end(&second));
+
+        held.answer(Err(OpsLifecycleError::Internal(
+            "injected persistence failure".into(),
+        )));
+        let second_snapshot = held.held();
+        assert_eq!(
+            status_in(&second_snapshot, &first),
+            Some(OperationStatus::Running),
+            "the second end's snapshot does not hold the refused end"
+        );
+        assert_eq!(
+            status_in(&second_snapshot, &second),
+            Some(OperationStatus::Completed)
+        );
+        held.answer(Ok(()));
+        ending_first
+            .join()
+            .expect("the ending thread")
+            .expect_err("the refused write refuses the first end");
+        ending_second
+            .join()
+            .expect("the ending thread")
+            .expect("the second end is durable");
+        let after = read(&registry);
+        assert_eq!(
+            after.listed,
+            vec![OperationStatus::Running, OperationStatus::Completed]
+        );
+        assert_eq!(after.feed_rows, 1);
+    }
+
+    /// An export of the registry for persistence takes the writers' turn:
+    /// it is not answered while an end waits for its durable write, and once
+    /// that write is answered it holds the end. An export captured in
+    /// between, and written by its caller after the end's snapshot, would
+    /// take the end back out of the stored state.
+    #[test]
+    fn an_export_for_persistence_waits_for_the_write_in_flight() {
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let held = HeldPersistence::wire(&registry);
+        let op_id = running(&registry, "ends-before-the-export");
+        let (ending, _) = waiting_for_its_durable_write(&held, {
+            let registry = Arc::clone(&registry);
+            let op_id = op_id.clone();
+            move || registry.complete_operation(&op_id, done(&op_id))
+        });
+
+        let (asking_tx, asking_rx) = std::sync::mpsc::channel();
+        let (exported_tx, exported_rx) = std::sync::mpsc::channel();
+        let exporting = std::thread::spawn({
+            let registry = Arc::clone(&registry);
+            move || {
+                let _ = asking_tx.send(());
+                let _ = exported_tx.send(registry.capture_persistence_snapshot(
+                    meerkat_core::RuntimeEpochId::new(),
+                    &meerkat_core::EpochCursorState::new(),
+                ));
+            }
+        });
+        asking_rx
+            .recv_timeout(ROW_BOUND)
+            .expect("the exporting thread asks");
+        assert!(
+            exported_rx
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "the export must wait for the end whose write is in flight"
+        );
+
+        held.answer(Ok(()));
+        ending
+            .join()
+            .expect("the ending thread")
+            .expect("the end is durable");
+        let exported = exported_rx
+            .recv_timeout(ROW_BOUND)
+            .expect("the export answers once the write is answered")
+            .expect("the export");
+        exporting.join().expect("the exporting thread");
+        assert_eq!(
+            exported
+                .authority_state
+                .operations
+                .get(&op_id)
+                .map(|operation| operation.status),
+            Some(OperationStatus::Completed),
+            "the export holds the end whose write was in flight"
+        );
+    }
+
+    /// A persistence worker that goes away while an end waits for it: it
+    /// took the end's snapshot and ended without an answer. The end is
+    /// refused and the registry is as it was. So is an end asked for after
+    /// the worker is gone, whose snapshot cannot be handed over at all. The
+    /// writers' turn is free after each: the next writer is not kept
+    /// waiting.
+    #[test]
+    fn an_end_whose_persistence_worker_goes_away_is_refused_and_frees_the_turn() {
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let (tx, mut rx) =
+            crate::tokio::sync::mpsc::unbounded_channel::<OpsLifecyclePersistenceRequest>();
+        registry.set_persistence_channel(
+            tx,
+            meerkat_core::RuntimeEpochId::new(),
+            Arc::new(meerkat_core::EpochCursorState::new()),
+        );
+        let op_id = running(&registry, "its-worker-goes");
+        let before = read(&registry);
+        let worker = std::thread::spawn(move || {
+            // The end's snapshot, the only one that waits for an answer:
+            // taken and let go unanswered, and the channel with it.
+            let unanswered = loop {
+                let request = rx.blocking_recv().expect("the end's snapshot");
+                let ends = request
+                    .snapshot()
+                    .authority_state
+                    .operations
+                    .values()
+                    .any(|operation| operation.status == OperationStatus::Completed);
+                if ends {
+                    break request;
+                }
+                request.complete(Ok(()));
+            };
+            drop(unanswered);
+        });
+
+        let refused = registry
+            .complete_operation(&op_id, done(&op_id))
+            .expect_err("an end whose snapshot is never answered is refused");
+        worker.join().expect("the worker");
+        assert!(
+            matches!(&refused, OpsLifecycleError::Internal(message) if message.contains("dropped terminal snapshot")),
+            "{refused:?}"
+        );
+        assert_eq!(read(&registry), before, "the registry is as it was");
+
+        let refused = registry
+            .complete_operation(&op_id, done(&op_id))
+            .expect_err("an end whose snapshot cannot be handed over is refused");
+        assert!(
+            matches!(&refused, OpsLifecycleError::Internal(message) if message.contains("channel closed")),
+            "{refused:?}"
+        );
+        assert_eq!(read(&registry), before, "the registry is as it was");
+
+        let after_a_later_writer = read_within_the_bound("a writer that follows both refusals", {
+            let registry = Arc::clone(&registry);
+            move || {
+                running(&registry, "registered-after");
+                read(&registry)
+            }
+        });
+        assert_eq!(
+            after_a_later_writer.listed.len(),
+            2,
+            "the writers' turn is free: a later writer registered its operation"
+        );
+    }
+
+    /// A transition that waits for its durable write on a worker of a
+    /// multi-thread runtime must not keep, behind that worker, the task the
+    /// store's answer waits for.
     ///
-    /// The quiescence read waits for this lock up to a bound
-    /// (`OPERATIONS_REGISTRY_READ_WAIT`); the figures printed here are what
-    /// that bound was chosen from. Nothing is asserted on them: a slow host
-    /// makes a read answer "could not be read", never a wrong word.
+    /// The store is the host store adapter. Its snapshot write takes the
+    /// runtime's scope, as every call of that runtime does, and a scope is
+    /// handed to the call that queued for it at the moment its holder lets
+    /// go. Here the task that ends the operation lets go of the scope as its
+    /// last act before the end (its own store call of the runtime ends), and
+    /// another store call of the same runtime, made from a task of the same
+    /// tokio runtime, was queued for it. That task is woken on the worker
+    /// that then waits for the durable write. A task woken on a worker goes
+    /// to that worker's LIFO slot, which no other worker takes from: with the
+    /// worker held by the wait, the scope's new holder never runs, the
+    /// persistence worker waits for the scope, and the wait never ends,
+    /// while the runtime's other worker is idle.
+    #[test]
+    fn a_durable_write_waited_for_on_a_runtime_worker_lets_the_queued_store_call_run() {
+        use crate::store::RuntimeStore;
+        use crate::store::spi::{
+            RUNTIME_FAMILY, ScopeId, SpiRealm, SpiRealmConfig, SpiRuntimeStore,
+        };
+
+        let runtime = crate::tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("caller runtime");
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        runtime.spawn(async move {
+            let host = Arc::new(crate::store::spi::test_host::TestHost::new());
+            let realm = SpiRealm::open(Arc::clone(&host) as _, SpiRealmConfig::default())
+                .await
+                .expect("realm opens");
+            let store = Arc::new(
+                SpiRuntimeStore::open(Arc::clone(&realm))
+                    .await
+                    .expect("store opens"),
+            );
+            let runtime_id = crate::identifiers::LogicalRuntimeId::for_session(&SessionId::new());
+
+            // The registry and its persistence worker, as production wires
+            // them: the worker on a thread and a runtime of its own, writing
+            // every snapshot through the store.
+            let registry = RuntimeOpsLifecycleRegistry::new();
+            let (tx, mut rx) =
+                crate::tokio::sync::mpsc::unbounded_channel::<OpsLifecyclePersistenceRequest>();
+            registry.set_persistence_channel(
+                tx,
+                meerkat_core::RuntimeEpochId::new(),
+                Arc::new(meerkat_core::EpochCursorState::new()),
+            );
+            std::thread::spawn({
+                let store = Arc::clone(&store);
+                let runtime_id = runtime_id.clone();
+                move || {
+                    let worker = crate::tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("worker runtime");
+                    worker.block_on(async move {
+                        while let Some(request) = rx.recv().await {
+                            let result = RuntimeStore::persist_ops_lifecycle(
+                                store.as_ref(),
+                                &runtime_id,
+                                request.snapshot(),
+                            )
+                            .await
+                            .map_err(|error| OpsLifecycleError::Internal(error.to_string()));
+                            request.complete(result);
+                        }
+                    });
+                }
+            });
+            let op_id = running(&registry, "ends-behind-a-queued-store-call");
+
+            // From a poll of its own, whatever the setup above did: a worker
+            // stops using its LIFO slot after a few tasks in a row from it,
+            // and a task that yields is polled next from the run queue.
+            crate::tokio::task::yield_now().await;
+
+            // This task's own store call of the runtime, about to end: it
+            // holds the runtime's scope.
+            let scope = ScopeId::new(RUNTIME_FAMILY, runtime_id.0.clone());
+            let own_call = realm.lock_scopes(std::slice::from_ref(&scope)).await;
+            // Another store call of the same runtime, from a task of this
+            // tokio runtime. It tells this task that it started and, in the
+            // same poll, queues for the scope: when this task runs again,
+            // the call is queued.
+            let record = crate::input_state::InputStatePersistenceRecord::from_machine_snapshot(
+                crate::input_state::StoredInputState::new_accepted(
+                    meerkat_core::lifecycle::InputId::new(),
+                ),
+            )
+            .expect("machine snapshot");
+            let (started_tx, started_rx) = crate::tokio::sync::oneshot::channel();
+            let queued = crate::tokio::spawn({
+                let store = Arc::clone(&store);
+                let runtime_id = runtime_id.clone();
+                async move {
+                    let _ = started_tx.send(());
+                    RuntimeStore::persist_input_state(store.as_ref(), &runtime_id, &record).await
+                }
+            });
+            started_rx.await.expect("the queued store call starts");
+
+            // The own call ends: the scope is handed to the queued call and
+            // its task is woken on this worker. This task goes on to the
+            // operation's end without yielding.
+            drop(own_call);
+            registry
+                .complete_operation(&op_id, done(&op_id))
+                .expect("the end is durable");
+            queued
+                .await
+                .expect("the queued store call's task")
+                .expect("the queued store call lands");
+            let _ = done_tx.send(());
+        });
+        let ended = done_rx.recv_timeout(ROW_BOUND);
+        // A worker still held by the wait would hold a plain drop for good.
+        runtime.shutdown_background();
+        ended.expect(
+            "the operation's end must not wait for a store call whose task is queued behind the worker that waits",
+        );
+    }
+
+    /// A writer that finds the writers' turn taken waits for it as it would
+    /// wait for its own write: on a worker of a runtime this crate builds
+    /// the worker is handed back. Here the turn is held by an end that
+    /// waits for its durable write, and the store's answers come from a
+    /// task of the waiting writer's own runtime, which has one worker.
+    #[test]
+    fn a_writer_that_waits_for_its_turn_on_a_runtime_worker_hands_the_worker_back() {
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let held = HeldPersistence::wire(&registry);
+        let first = running(&registry, "holds-the-turn");
+        let second = running(&registry, "waits-for-the-turn");
+        let (ending_first, _) = waiting_for_its_durable_write(&held, {
+            let registry = Arc::clone(&registry);
+            let first = first.clone();
+            move || registry.complete_operation(&first, done(&first))
+        });
+
+        let runtime = crate::tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .on_thread_start(crate::worker_wait::mark_own_runtime_thread)
+            .enable_all()
+            .build()
+            .expect("caller runtime");
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        runtime.spawn({
+            let registry = Arc::clone(&registry);
+            async move {
+                // The store's answers to both writes. This task runs only
+                // once the task below has let the runtime's one worker go.
+                drop(crate::tokio::spawn(async move {
+                    held.answer(Ok(()));
+                    held.answer(Ok(()));
+                }));
+                let _ = done_tx.send(registry.complete_operation(&second, done(&second)));
+            }
+        });
+        let ended = done_rx.recv_timeout(ROW_BOUND);
+        // A worker still held by the wait would hold a plain drop for good.
+        runtime.shutdown_background();
+        ended
+            .expect("a writer that waits for its turn must not keep its runtime's worker")
+            .expect("the second end is durable");
+        ending_first
+            .join()
+            .expect("the ending thread")
+            .expect("the first end is durable");
+        assert_eq!(read(&registry).feed_rows, 2);
+    }
+
+    /// The same wait on a runtime whose threads carry no mark, with a task
+    /// in the waiting worker's slot. An operation's end holds the writers'
+    /// turn while it waits for its durable write. A task wakes another task
+    /// on its own worker, which puts that task in the worker's slot, and
+    /// goes on in the same poll to advance the agent-applied cursor, as an
+    /// agent does at a model-call boundary: it waits for its turn on the
+    /// worker. The task in the slot runs meanwhile, on the runtime's other
+    /// worker, before the turn is given.
+    #[test]
+    fn a_cursor_advance_that_waits_for_its_turn_on_an_unmarked_worker_lets_the_slots_task_run() {
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let held = HeldPersistence::wire(&registry);
+        // An end that is durable already: what the cursor advances to.
+        let told = running(&registry, "told");
+        held.written(|| registry.complete_operation(&told, done(&told)))
+            .expect("the end is durable");
+        let seq = registry.completion_feed_handle().list_since(0).entries[0].seq;
+        // The end that holds the turn.
+        let holds = running(&registry, "holds-the-turn");
+        let (ending, _) = waiting_for_its_durable_write(&held, {
+            let registry = Arc::clone(&registry);
+            let holds = holds.clone();
+            move || registry.complete_operation(&holds, done(&holds))
+        });
+
+        let runtime = crate::tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("caller runtime");
+        let (slot_ran_tx, slot_ran) = std::sync::mpsc::channel();
+        let (advanced_tx, advanced) = std::sync::mpsc::channel();
+        runtime.spawn({
+            let registry = Arc::clone(&registry);
+            async move {
+                // From a poll of its own: a task that yields is polled next
+                // from the run queue, and its worker uses its slot again.
+                crate::tokio::task::yield_now().await;
+                // Woken on this worker: it takes this worker's slot.
+                drop(crate::tokio::spawn(async move {
+                    let _ = slot_ran_tx.send(());
+                }));
+                // The same poll goes on to the cursor. The turn is taken.
+                let _ = advanced_tx.send(registry.advance_completion_cursor(
+                    CompletionCursorConsumer::AgentApplied,
+                    seq,
+                    None,
+                ));
+            }
+        });
+        let slots_task = slot_ran.recv_timeout(ROW_BOUND);
+        let advanced_meanwhile = advanced.try_recv().is_ok();
+        held.answer(Ok(()));
+        let advance = advanced.recv_timeout(ROW_BOUND);
+        // A worker still held by the wait would hold a plain drop for good.
+        runtime.shutdown_background();
+        slots_task.expect(
+            "the task in the slot of a worker that waits for the writers' turn must run while it waits",
+        );
+        assert!(
+            !advanced_meanwhile,
+            "the advance was given the turn while the end in front of it waited for the store"
+        );
+        assert_eq!(
+            advance.expect("the advance answers once the turn is free"),
+            Ok(seq)
+        );
+        ending
+            .join()
+            .expect("the ending thread")
+            .expect("the end is durable");
+    }
+
+    /// A writer's turn lasts as long as a store write only in a registry
+    /// that hands its snapshots to a persistence worker: from the moment a
+    /// channel is installed until the owner's retirement takes it away. A
+    /// wait for the turn of a registry without one is a wait for a section
+    /// in memory, and is not told as a wait for a store write on a runtime
+    /// that cannot hand a worker back.
+    #[test]
+    fn a_turn_lasts_as_long_as_a_store_write_only_while_the_registry_persists() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        assert!(!registry.turns_last_as_long_as_a_store_write());
+
+        let _held = HeldPersistence::wire(&registry);
+        assert!(registry.turns_last_as_long_as_a_store_write());
+
+        // No operation is live, so the retirement writes nothing.
+        registry
+            .retire_owner_for_unregister("the owner unregisters".into())
+            .expect("the owner retires");
+        assert!(!registry.turns_last_as_long_as_a_store_write());
+    }
+
+    /// A host that builds its own multi-thread runtime passes
+    /// `host_stack::mark_runtime_thread` as the runtime's thread-start hook,
+    /// and a wait on that runtime then hands its worker back as on a runtime
+    /// of this crate. The runtime here has one worker, and the store's
+    /// answer comes from a task of that runtime: without the mark the wait
+    /// keeps the one worker and the answer never comes.
+    #[test]
+    fn an_end_made_on_a_host_built_runtime_with_the_exported_mark_hands_the_worker_back() {
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let held = HeldPersistence::wire(&registry);
+        let op_id = running(&registry, "ends-on-a-host-runtime");
+
+        let runtime = crate::tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .on_thread_start(crate::host_stack::mark_runtime_thread)
+            .enable_all()
+            .build()
+            .expect("host runtime");
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        runtime.spawn({
+            let registry = Arc::clone(&registry);
+            async move {
+                // The store's answer. This task runs only once the task
+                // below has let the runtime's one worker go.
+                drop(crate::tokio::spawn(async move {
+                    held.answer(Ok(()));
+                }));
+                let _ = done_tx.send(registry.complete_operation(&op_id, done(&op_id)));
+            }
+        });
+        let ended = done_rx.recv_timeout(ROW_BOUND);
+        // A worker still held by the wait would hold a plain drop for good.
+        runtime.shutdown_background();
+        ended
+            .expect("an end made on a marked host runtime must not keep that runtime's worker")
+            .expect("the end is durable");
+        assert_eq!(read(&registry).feed_rows, 1);
+    }
+
+    /// The same on a host-built runtime with ONE worker and the real host
+    /// store adapter: a host with one CPU that builds its own runtime. One
+    /// durable wait is made on the worker, and what the snapshot write waits
+    /// for is the runtime's scope, held by a store call that a task of this
+    /// runtime made and that is handed the scope as the waiting task lets go
+    /// of it. Only this runtime can run that store call's tasks. With the
+    /// exported mark the wait hands the worker back and they run; without it
+    /// the one worker stays in the wait and the store never answers.
+    #[test]
+    fn a_durable_write_waited_for_on_a_one_worker_host_runtime_lets_its_store_task_complete() {
+        use crate::store::RuntimeStore;
+        use crate::store::spi::{
+            RUNTIME_FAMILY, ScopeId, SpiRealm, SpiRealmConfig, SpiRuntimeStore,
+        };
+
+        let runtime = crate::tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .on_thread_start(crate::host_stack::mark_runtime_thread)
+            .enable_all()
+            .build()
+            .expect("host runtime");
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        runtime.spawn(async move {
+            let host = Arc::new(crate::store::spi::test_host::TestHost::new());
+            let realm = SpiRealm::open(Arc::clone(&host) as _, SpiRealmConfig::default())
+                .await
+                .expect("realm opens");
+            let store = Arc::new(
+                SpiRuntimeStore::open(Arc::clone(&realm))
+                    .await
+                    .expect("store opens"),
+            );
+            let runtime_id = crate::identifiers::LogicalRuntimeId::for_session(&SessionId::new());
+
+            // The registry and its persistence worker, as production wires
+            // them: the worker on a thread and a runtime of its own, writing
+            // every snapshot through the store.
+            let registry = RuntimeOpsLifecycleRegistry::new();
+            let (tx, mut rx) =
+                crate::tokio::sync::mpsc::unbounded_channel::<OpsLifecyclePersistenceRequest>();
+            registry.set_persistence_channel(
+                tx,
+                meerkat_core::RuntimeEpochId::new(),
+                Arc::new(meerkat_core::EpochCursorState::new()),
+            );
+            std::thread::spawn({
+                let store = Arc::clone(&store);
+                let runtime_id = runtime_id.clone();
+                move || {
+                    let worker = crate::tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("worker runtime");
+                    worker.block_on(async move {
+                        while let Some(request) = rx.recv().await {
+                            let result = RuntimeStore::persist_ops_lifecycle(
+                                store.as_ref(),
+                                &runtime_id,
+                                request.snapshot(),
+                            )
+                            .await
+                            .map_err(|error| OpsLifecycleError::Internal(error.to_string()));
+                            request.complete(result);
+                        }
+                    });
+                }
+            });
+            let op_id = running(&registry, "ends-on-a-one-worker-host-runtime");
+
+            // This task's own store call of the runtime, about to end: it
+            // holds the runtime's scope. Another store call of the same
+            // runtime, from a task of this runtime, queues for it.
+            let scope = ScopeId::new(RUNTIME_FAMILY, runtime_id.0.clone());
+            let own_call = realm.lock_scopes(std::slice::from_ref(&scope)).await;
+            let record = crate::input_state::InputStatePersistenceRecord::from_machine_snapshot(
+                crate::input_state::StoredInputState::new_accepted(
+                    meerkat_core::lifecycle::InputId::new(),
+                ),
+            )
+            .expect("machine snapshot");
+            let (started_tx, started_rx) = crate::tokio::sync::oneshot::channel();
+            let queued = crate::tokio::spawn({
+                let store = Arc::clone(&store);
+                let runtime_id = runtime_id.clone();
+                async move {
+                    let _ = started_tx.send(());
+                    RuntimeStore::persist_input_state(store.as_ref(), &runtime_id, &record).await
+                }
+            });
+            started_rx.await.expect("the queued store call starts");
+
+            // The own call ends: the scope is handed to the queued call.
+            // This task goes on to the operation's end without yielding.
+            drop(own_call);
+            registry
+                .complete_operation(&op_id, done(&op_id))
+                .expect("the end is durable");
+            queued
+                .await
+                .expect("the queued store call's task")
+                .expect("the queued store call lands");
+            let _ = done_tx.send(());
+        });
+        let ended = done_rx.recv_timeout(ROW_BOUND);
+        // A worker still held by the wait would hold a plain drop for good.
+        runtime.shutdown_background();
+        ended.expect(
+            "a durable wait on a one-worker host runtime that carries the mark must let that runtime's store task complete",
+        );
+    }
+
+    /// How long a terminal transition takes, measured: the transition's own
+    /// duration, with a persistence worker on its own thread writing every
+    /// snapshot through `store`, as in production. The transition takes the
+    /// registry's lock, captures the snapshot and hands it to the worker,
+    /// lets the lock go while it waits for the store's answer, and takes
+    /// the lock again to commit. The snapshot grows with every round (ended
+    /// operations are kept), so the later rounds are the longer ones.
+    ///
+    /// The quiescence read waits for the registry's lock up to a bound
+    /// (`OPERATIONS_REGISTRY_READ_WAIT`); the figures printed here, which
+    /// include the store's write, are what that bound was chosen from.
+    /// Nothing is asserted on them: a slow host makes a read answer "could
+    /// not be read", never a wrong word.
     fn measure_terminal_persist_hold<S>(label: &str, make_store: impl FnOnce() -> S)
     where
         S: crate::store::RuntimeStore + 'static,
@@ -10151,10 +11441,11 @@ mod tests {
     }
 
     /// The quiescence counter at the registry's restore
-    /// (`apply_terminal_op_transition_and_persist`): a terminal transition
-    /// whose persist fails restores the registry's authority. The registry's
-    /// authority is under the registry's own lock, so the apply and the
-    /// restore each bump before and after.
+    /// (`stage_terminal_op_transition`): a terminal transition whose
+    /// snapshot is handed to the persistence worker puts the registry's
+    /// authority back until the store has answered, and a refused write
+    /// leaves it there. The registry's authority is under the registry's own
+    /// lock, so the apply and the restore each bump before and after.
     #[tokio::test]
     async fn the_quiescence_counter_moves_twice_at_the_restore_after_a_failed_persist() {
         let registry = RuntimeOpsLifecycleRegistry::new();

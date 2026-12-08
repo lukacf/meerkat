@@ -3470,6 +3470,11 @@
     },
     {
       "source": "crates/xtask/tests/ci_gate_requires_rmat.rs",
+      "literal": "scripts/install-actionlint.sh",
+      "why": "Compared with the `run:` value of a ci.yml step; the test reads ci.yml, not the installer."
+    },
+    {
+      "source": "crates/xtask/tests/ci_gate_requires_rmat.rs",
       "literal": "./.github/actions/setup-cargo-tool-ci",
       "why": "Compared with the `uses:` value of a nightly.yml step; the test reads nightly.yml, not the setup action contents."
     },

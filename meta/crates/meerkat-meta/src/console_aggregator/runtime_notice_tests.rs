@@ -3303,8 +3303,9 @@ async fn the_passes_events_ask_of_one_session_share_one_slot() -> ConsoleLogResu
 
 /// The pass an event asks of a session after another waits out a floor:
 /// four times as long as the pass before it took, counted from that pass's
-/// end. A session whose events keep asking is read a fifth of the time at
-/// most, however long its passes take.
+/// end and never longer than the discovery interval. While a pass takes no
+/// more than a quarter of that interval, a session whose events keep asking
+/// is read a fifth of the time at most.
 #[tokio::test]
 async fn a_sessions_next_event_pass_waits_four_times_the_last_ones_duration() -> ConsoleLogResult<()>
 {

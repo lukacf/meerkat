@@ -212,7 +212,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   tool rounds take, grew with every message or notice delivered to a member
   while it was running: a peer message, request or response sent with
   handling mode `steer`, a lifecycle notice, an external event, a flow
-  step, the record of a job's end. It did so in every release since 0.9.0.
+  step, the record of a job's end. It has done so since 0.9.0, the release
+  whose notes below first list runtime notices reconciled against saved
+  history.
   Each such delivery is recorded as a boundary append and asks for a pass
   over the member's session history, and each pass asked the runtime store
   again about every boundary append the session had ever taken, with up to
@@ -220,15 +222,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   whose outcome is not final: one that a pass read on an input in a
   terminal phase with its completion finalized is not asked about again
   while its runtime stays registered and its member holds the session. The
-  passes that events and sweeps ask for are held apart as well: one pass of
-  a session runs at a time, at most one more is owed, and the next starts
-  no sooner than four times the last one's duration after it, five seconds
-  at most; an event that arrives inside that time is shown by the next
-  pass, at most five seconds later. A pass that fails because the Console
-  log changed under it (`retry required` in the gateway's log) is run again
-  under the same rule, after a wait that doubles for each such pass in a
-  row, thirty seconds at most. Until now every sweep ran it again, which
-  kept an idle gateway busy beside a second writer of its Console log.
+  passes that events, sweeps and reads of a member's newest timeline page
+  ask for are held apart as well: one pass of a session runs at a time, at
+  most one more is owed, and the next starts no sooner than four times the
+  last one's duration after it, five seconds at most. That duration counts
+  from the moment the pass takes the session's slot, so it holds the wait
+  for a pass permit and for the session's projection lock; the rule spaces
+  a session's passes and promises neither a share of a processor nor a
+  time by which a pass ends. An event's own frame is shown at once, and a
+  timeline read is answered at once from the stored frames, as before.
+  What a pass adds (history lines restored from the session, a notice's
+  settlement, the assistant history snapshot) is shown by the next pass,
+  after that wait.
+  Two cases wait longer than five seconds. A pass that fails because the
+  Console log changed under it (`retry required` in the gateway's log) is
+  run again under the same rule, after a wait that doubles for each such
+  pass in a row, thirty seconds at most; until now every sweep ran it
+  again, which kept an idle gateway busy beside a second writer of its
+  Console log. And a session that changes without an event is read by the
+  first five-second sweep that finds its slot free: a sweep that meets a
+  pass of the session in flight, or the wait after one, asks nothing of it,
+  so such a change can wait one sweep more, about ten seconds after the
+  pass before it ended.
   What stands: every pass still builds the whole list of a session's
   settled appends and writes it into each notice snapshot; a session that
   left the cache of 16 sessions is scanned again from its stored frames;
@@ -287,6 +302,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     this way.
   - No stored record changes, and tags are stored as before. See
     [Reading agent memory](docs/concepts/memory.mdx#reading-agent-memory).
+- Meta's gateways mark their runtime threads, so a wait for a durable
+  registry write hands its worker back to the runtime (see the Core entry
+  on a durable host that stopped making progress). See
+  [Worker threads and thread limits](docs/guides/deployment.mdx#worker-threads-and-thread-limits).
 - The documentation of `meta/mob_status` said more than the read does. It
   said that the mob records a member's work in flight and health class
   when the member's status is read (`meta/member_status`). The mob records

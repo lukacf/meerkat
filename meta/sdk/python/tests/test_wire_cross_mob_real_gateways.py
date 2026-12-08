@@ -29,16 +29,17 @@ from .gateway_lookup import find_gateway, report
 
 
 def _resolve_gateway_bin() -> str:
-    """The gateway the real-gateway rows run against: the one
-    ``META_GATEWAY_BIN`` names, or else the one this tree built, with either
-    Cargo wrapper (see ``gateway_lookup``). Empty where there is none."""
+    """The gateway the rows of this file, and of the files that share this
+    lookup, run against: the one ``META_GATEWAY_BIN`` names, or else the one
+    this tree built, with either Cargo wrapper (see ``gateway_lookup``).
+    Empty where there is none."""
     return find_gateway().path
 
 
 _GATEWAY = report(find_gateway())
 _GATEWAY_BIN = _GATEWAY.path
-# Why a real-gateway row is skipped where there is no gateway: every path
-# that was looked at, and the command that builds one.
+# Why a row that runs against ``_GATEWAY_BIN`` is skipped where there is no
+# gateway: every path that was looked at, and the command that builds one.
 _NO_GATEWAY = _GATEWAY.missing_reason()
 
 pytestmark = pytest.mark.skipif(not _GATEWAY.found, reason=_NO_GATEWAY)

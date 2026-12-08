@@ -2,10 +2,11 @@
 
 Two Cargo wrappers build this tree, each into a target root of its own:
 Meta's (``meta/scripts/repo-cargo``, what ``make -C meta`` runs) and the
-repository's (``scripts/repo-cargo`` at the checkout's root). The real-gateway
-rows resolve their binary once, at import, through ``gateway_lookup``;
+repository's (``scripts/repo-cargo`` at the checkout's root). The files whose
+rows look for a built gateway resolve it through ``gateway_lookup``, most of
+them once, when the file is imported;
 ``test_wire_cross_mob_real_gateways._resolve_gateway_bin`` is that lookup as
-most of the files share it.
+most of those files share it.
 
 These rows run that lookup with both wrappers' cache root under a temporary
 home, so each wrapper's lane is an empty place of the row's own: a gateway is
@@ -141,7 +142,7 @@ def test_a_quiet_run_ends_by_saying_where_it_looked(temporary_home: Path) -> Non
         cwd=_SDK, capture_output=True, text=True, check=False,
     )
     assert run.returncode == 0, run.stdout + run.stderr
-    said = [line for line in run.stdout.splitlines() if line.startswith("rpc_gateway of the real-gateway rows: ")]
+    said = [line for line in run.stdout.splitlines() if line.startswith("rpc_gateway for the rows that look for one: ")]
     assert len(said) == 1, run.stdout
     for lane in lanes:
         assert str(lane) in said[0], said[0]
@@ -151,7 +152,7 @@ def test_a_quiet_run_ends_by_saying_where_it_looked(temporary_home: Path) -> Non
 def test_the_last_line_names_the_gateway_and_the_wrapper_that_built_it(temporary_home: Path) -> None:
     built = _built(_lane_gateway(_ROOT_WRAPPER))
     assert gateway_lookup.find_gateway().report_line() == (
-        f"rpc_gateway of the real-gateway rows: {built} (built with the repository's wrapper)"
+        f"rpc_gateway for the rows that look for one: {built} (built with the repository's wrapper)"
     )
 
 

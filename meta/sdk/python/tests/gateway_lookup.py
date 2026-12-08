@@ -1,4 +1,4 @@
-"""Where the real-gateway rows of this suite find a built ``rpc_gateway``.
+"""Where the rows of this suite that look for a built ``rpc_gateway`` find it.
 
 Two Cargo wrappers build this tree, and each keeps a target root of its own:
 
@@ -12,13 +12,18 @@ at, also when the path it names is wrong. Without it the lookup asks each
 wrapper for its target root (``--print-env``) and takes the first
 ``debug/rpc_gateway`` that is a file, Meta's lane before the repository's. A
 tree with a gateway in each lane therefore runs Meta's, whichever is newer;
-the last lines of a run name the gateway its rows ran against.
+the last lines of a run name the gateway that was found.
 
 The repository's wrapper is asked only when Meta's lane holds no gateway. Its
 ``--print-env`` creates its lane directory; Meta's creates nothing.
 
 A lookup that finds nothing says every path it looked at and the command that
 builds a gateway, so that a skipped row says why it was skipped.
+
+Not every real-gateway file of the suite calls this lookup: some take a
+gateway from the variable alone, or from the variable and one fixed path, and
+skip their rows without it, each with a reason of its own. The lookup and the
+run's last lines speak for the files that call it.
 """
 from __future__ import annotations
 
@@ -74,11 +79,12 @@ class GatewayLookup:
         return ", ".join(parts) + f". Build one from the repository's root with: {BUILD_COMMAND}"
 
     def report_line(self) -> str:
-        """One line for the end of a run: the gateway its rows ran against."""
+        """One line for the end of a run: the gateway found for the rows
+        that look for one, or where the lookup looked."""
         if self.found:
             how = f"named by {VARIABLE}" if self.source == VARIABLE else f"built with {self.source}"
-            return f"rpc_gateway of the real-gateway rows: {self.path} ({how})"
-        return f"rpc_gateway of the real-gateway rows: none. {self.missing_reason()}"
+            return f"rpc_gateway for the rows that look for one: {self.path} ({how})"
+        return f"rpc_gateway for the rows that look for one: none. {self.missing_reason()}"
 
 
 # A wrapper's answer depends on its environment alone, and several files ask

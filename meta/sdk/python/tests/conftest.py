@@ -84,9 +84,10 @@ def pytest_configure(config):
 
 
 def pytest_terminal_summary(terminalreporter):
-    # A run that collected real-gateway rows ends by naming the gateway they
-    # ran against, or where it looked for one: a row skipped for want of a
-    # gateway is otherwise skipped without a word unless -rs is passed.
+    # A run that collected rows which look for a built gateway ends by naming
+    # the one that was found, or where the lookup looked: a row skipped for
+    # want of a gateway is otherwise skipped without a word unless -rs is
+    # passed.
     from . import gateway_lookup
 
     for lookup in gateway_lookup.reported():

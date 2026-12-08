@@ -1,7 +1,10 @@
 //! Saves of a long session over a host that declares segmented session
 //! documents ([`SessionDocumentLayout::Segmented`]): a save sends the host
 //! what it changed, not the document; every restart reads the documents back
-//! byte for byte; and a host that declares nothing keeps the whole form.
+//! byte for byte; a document that does not hold together on the host is
+//! refused, never put together; a host that declares nothing keeps the whole
+//! form; and a release that knows only whole documents reads the store again
+//! once the declaration is withdrawn and every session was saved.
 
 use meerkat_core::Session;
 use meerkat_core::host_store::{HostStore, SessionDocumentLayout};
@@ -9,9 +12,12 @@ use meerkat_core::lifecycle::run_primitive::RunApplyBoundary;
 use meerkat_core::lifecycle::{RunBoundaryReceipt, RunId};
 use meerkat_core::types::{Message, UserMessage};
 
+use super::super::segments::SegmentedDocuments;
 use super::*;
+use crate::store::memory::journal::TouchScope;
+use crate::store::memory::journal_image::ScopeExport;
 use crate::store::{
-    PreparedRuntimeSessionCommit, PreparedWholeBlobProvisionalPromotion,
+    InMemoryRuntimeStore, PreparedRuntimeSessionCommit, PreparedWholeBlobProvisionalPromotion,
     PreparedWholeBlobProvisionalTail, SerializedSessionSnapshot, WholeBlobProvisionalTailAuthority,
     WholeBlobStoreAuthority,
 };
@@ -715,10 +721,536 @@ async fn the_large_document_check_passes_with_segmented_documents() {
         .strip_prefix("rt:r")
         .and_then(|rest| rest.split('~').next())
         .expect("a runtime scope's name holds its id");
+    // The check's last step may commit the run it read back, so the host is
+    // asked for the committed document only.
     let form = stored_form(&opener.host, &LogicalRuntimeId::new(key));
     assert!(
-        form.session_manifest && form.candidate_manifest && form.segments > 0,
+        form.session_manifest && form.segments > 0,
         "the check's documents are on the host as segments: {form:?}"
     );
     assert!(!form.whole_session && !form.whole_candidate, "{form:?}");
+}
+
+/// Rewrite the journal operations of `runtime`'s rows on the host behind
+/// Core's back, as a fault inside the store would: `alter` gets each row's
+/// operations and answers whether it changed them. Answers how many rows
+/// changed.
+fn alter_operations(
+    host: &TestHost,
+    runtime: &LogicalRuntimeId,
+    mut alter: impl FnMut(&mut Vec<RowOp>) -> bool,
+) -> usize {
+    let mut changed = 0;
+    host.alter_rows(
+        ScopeKind::Session,
+        &runtime_scope_prefix(runtime),
+        |_, row| {
+            let mut operations = codec::decode_row(row).expect("the row decodes");
+            if alter(&mut operations) {
+                let rows = codec::encode_rows(&operations).expect("the row encodes");
+                let [encoded] = rows.as_slice() else {
+                    unreachable!("the altered operations fit their row");
+                };
+                *row = encoded.as_bytes().to_vec();
+                changed += 1;
+            }
+        },
+    )
+    .expect("the runtime's scope is on the host");
+    changed
+}
+
+/// Alter the first segment a row writes: `with` gets its key and its bytes
+/// and answers the operation that takes its place.
+fn alter_first_segment(
+    host: &TestHost,
+    runtime: &LogicalRuntimeId,
+    with: impl Fn(String, Arc<Vec<u8>>) -> RowOp,
+) {
+    let mut done = false;
+    let rows = alter_operations(host, runtime, |operations| {
+        if done {
+            return false;
+        }
+        let Some(operation) = operations
+            .iter_mut()
+            .find(|operation| matches!(operation, RowOp::Put(key, _) if key.starts_with("sg/")))
+        else {
+            return false;
+        };
+        let RowOp::Put(key, bytes) = operation.clone() else {
+            unreachable!("the operation found is a put");
+        };
+        *operation = with(key, bytes);
+        done = true;
+        true
+    });
+    assert_eq!(rows, 1, "one row was altered");
+}
+
+/// Alter the committed document's manifest.
+fn alter_manifest(host: &TestHost, runtime: &LogicalRuntimeId, with: impl Fn(&mut Vec<u8>)) {
+    let rows = alter_operations(host, runtime, |operations| {
+        let Some(RowOp::Put(_, manifest)) = operations
+            .iter_mut()
+            .find(|operation| matches!(operation, RowOp::Put(key, _) if key == "ssm"))
+        else {
+            return false;
+        };
+        let mut bytes = manifest.to_vec();
+        with(&mut bytes);
+        *manifest = Arc::new(bytes);
+        true
+    });
+    assert_eq!(rows, 1, "one row was altered");
+}
+
+/// A session is saved as segments and its process ends; then `alter` changes
+/// its rows on the host. The next process opens the realm (nothing of an idle
+/// session is read at open) and reads the session: the answer is typed, the
+/// stored data is corrupt, and no document reaches the caller. The session
+/// then refuses every call until the realm is reopened, and another session
+/// of the realm is served. Answers the refusal's text.
+async fn refused_after(alter: impl FnOnce(&TestHost, &LogicalRuntimeId)) -> String {
+    let host = segmented_host();
+    let opened = open(&host).await;
+    let session = long_session(6, 64 * 1024);
+    let runtime_id = LogicalRuntimeId::for_session(session.id());
+    commit_base(&opened.1, &runtime_id, &session).await;
+    let other = long_session(2, 64 * 1024);
+    let other_id = LogicalRuntimeId::for_session(other.id());
+    commit_base(&opened.1, &other_id, &other).await;
+    drop(opened);
+    alter(&host, &runtime_id);
+
+    host.expire_lease();
+    let reopened = open(&host).await;
+    let read = reopened
+        .1
+        .load_committed_whole_blob_snapshot(&runtime_id)
+        .await
+        .map(|document| document.is_some());
+    let refusal = match read {
+        Err(RuntimeStoreError::Corrupt(refusal)) => refusal,
+        other => unreachable!("the altered session reads as corrupt data, not as {other:?}"),
+    };
+    let again = reopened
+        .1
+        .load_committed_whole_blob_snapshot(&runtime_id)
+        .await
+        .map(|document| document.is_some());
+    assert!(
+        matches!(again, Err(RuntimeStoreError::ScopeRefused { .. })),
+        "the session refuses until the realm is reopened: {again:?}"
+    );
+    assert!(
+        committed_document(&reopened.1, &other_id).await == document(&other),
+        "another session of the realm is served"
+    );
+    refusal
+}
+
+// A manifest that names a segment the scope does not hold: the load refuses
+// the session and puts nothing together.
+#[tokio::test]
+async fn a_manifest_that_names_a_segment_the_scope_lacks_is_refused() {
+    let refusal = refused_after(|host, runtime| {
+        alter_first_segment(host, runtime, |key, _| RowOp::Delete(key));
+    })
+    .await;
+    assert!(
+        refusal.contains("that its scope does not hold"),
+        "{refusal}"
+    );
+}
+
+// A segment whose bytes do not hash to its name: the load refuses the
+// session and puts nothing together.
+#[tokio::test]
+async fn a_segment_whose_bytes_do_not_match_its_digest_is_refused() {
+    let refusal = refused_after(|host, runtime| {
+        alter_first_segment(host, runtime, |key, bytes| {
+            let mut altered = Vec::clone(&bytes);
+            altered[0] ^= 1;
+            RowOp::Put(key, Arc::new(altered))
+        });
+    })
+    .await;
+    assert!(refusal.contains("differs from its digest"), "{refusal}");
+}
+
+// A manifest whose length does not match its segments: the load refuses the
+// session and puts nothing together.
+#[tokio::test]
+async fn a_manifest_whose_length_does_not_match_its_segments_is_refused() {
+    let refusal = refused_after(|host, runtime| {
+        // The document's length follows the manifest's four byte magic.
+        alter_manifest(host, runtime, |manifest| manifest[4] ^= 1);
+    })
+    .await;
+    assert!(
+        refusal.contains("do not add up to the document's length"),
+        "{refusal}"
+    );
+}
+
+// A manifest of a form this build does not know (a later release's): the
+// load refuses the session typed, as it refuses any stored format it does
+// not read.
+#[tokio::test]
+async fn a_manifest_of_a_later_form_is_refused() {
+    let refusal = refused_after(|host, runtime| {
+        alter_manifest(host, runtime, |manifest| manifest[3] = b'2');
+    })
+    .await;
+    assert!(
+        refusal.contains("its format is not one this build reads"),
+        "{refusal}"
+    );
+}
+
+// A session that recovery must act on is read when the realm opens. One
+// whose segmented candidate does not hold together fails the open, as a body
+// that does not import always has: the realm serves nothing rather than a
+// document it could not verify.
+#[tokio::test]
+async fn a_segmented_session_that_does_not_hold_together_fails_the_open_that_reads_it() {
+    let host = segmented_host();
+    let opened = open(&host).await;
+    let mut session = long_session(6, 64 * 1024);
+    let runtime_id = LogicalRuntimeId::for_session(session.id());
+    commit_base(&opened.1, &runtime_id, &session).await;
+    let mut run = Run::start(&opened.1, &runtime_id).await;
+    append_round(&mut session, 0);
+    run.round(&opened.1, &runtime_id, &session)
+        .await
+        .expect("the round commits");
+    drop(opened);
+    alter_first_segment(&host, &runtime_id, |key, _| RowOp::Delete(key));
+
+    host.expire_lease();
+    let realm = SpiRealm::open(Arc::clone(&host) as _, SpiRealmConfig::default())
+        .await
+        .expect("the realm opens");
+    let refused = SpiRuntimeStore::open(realm).await.map(|_| ());
+    assert!(
+        matches!(
+            &refused,
+            Err(SpiError::Corrupt(detail)) if detail.contains("that its scope does not hold")
+        ),
+        "{refused:?}"
+    );
+}
+
+// With nothing declared the adapter hands the journal exactly what a call
+// exported, and the importer exactly what a load read: the same entries, in
+// the same order, as the same allocations. Everything after that seam is the
+// code a host store ran before this declaration existed.
+#[tokio::test]
+async fn nothing_declared_passes_a_calls_entries_through_untouched() {
+    fn same(left: &[(String, Option<Arc<Vec<u8>>>)], right: &[(String, Option<Arc<Vec<u8>>>)]) {
+        assert_eq!(left.len(), right.len());
+        for ((key, value), (expected_key, expected)) in left.iter().zip(right) {
+            assert_eq!(key, expected_key);
+            match (value, expected) {
+                (Some(value), Some(expected)) => {
+                    assert!(Arc::ptr_eq(value, expected), "{key} is the same value");
+                }
+                (None, None) => {}
+                _ => unreachable!("{key} is set on one side and removed on the other"),
+            }
+        }
+    }
+    fn listed(image: &BTreeMap<String, Arc<Vec<u8>>>) -> Vec<(String, Option<Arc<Vec<u8>>>)> {
+        image
+            .iter()
+            .map(|(key, value)| (key.clone(), Some(Arc::clone(value))))
+            .collect()
+    }
+
+    let host = Arc::new(TestHost::new());
+    let (realm, _store) = open(&host).await;
+    let cell = realm.cell(&ScopeId::new(super::super::RUNTIME_FAMILY, "untouched"));
+    let state = cell.lock().await;
+    let documents = SegmentedDocuments::new(SessionDocumentLayout::Whole);
+    let session = Arc::new(unique_text(1, 300_000).into_bytes());
+    let candidate = Arc::new(unique_text(2, 300_000).into_bytes());
+    let small = Arc::new(b"a small entry".to_vec());
+
+    // A call that changed both documents and other entries.
+    let export = ScopeExport {
+        whole: vec![
+            ("ss", vec![("ss".to_string(), Arc::clone(&session))]),
+            ("wpt", vec![("wpt".to_string(), Arc::clone(&small))]),
+            ("wptb", vec![("wptb".to_string(), Arc::clone(&candidate))]),
+        ],
+        entries: vec![("is/one".to_string(), Some(Arc::clone(&small)))],
+    };
+    let changes = vec![
+        ("is/one".to_string(), Some(Arc::clone(&small))),
+        ("rc/gone".to_string(), None),
+        ("ss".to_string(), Some(Arc::clone(&session))),
+        ("wpt".to_string(), Some(Arc::clone(&small))),
+        ("wptb".to_string(), Some(Arc::clone(&candidate))),
+    ];
+    let exported = documents
+        .export_changes("untouched", &state, &export, changes.clone())
+        .expect("the changes export");
+    same(&exported, &changes);
+
+    // A scope's complete image, and a body as a load read it.
+    let image: BTreeMap<String, Arc<Vec<u8>>> = [
+        ("cat", &small),
+        ("is/one", &small),
+        ("ss", &session),
+        ("wpt", &small),
+        ("wptb", &candidate),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_string(), Arc::clone(value)))
+    .collect();
+    let exported = documents
+        .export_image("untouched", image.clone())
+        .expect("the image exports");
+    same(&listed(&exported), &listed(&image));
+    let imported = documents
+        .import_body("untouched", image.clone())
+        .expect("the body imports");
+    same(&listed(&imported), &listed(&image));
+}
+
+/// Read `runtime_id`'s documents from the host the way a release that knows
+/// only whole documents does: the realm's body load and the in-memory
+/// store's importer, without the step that puts segmented documents
+/// together. This change touches neither, so what they answer here is what
+/// such a release answers. Answers the committed document and the
+/// candidate, or the refusal's text.
+async fn read_without_segments(
+    host: &Arc<TestHost>,
+    runtime_id: &LogicalRuntimeId,
+) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>), String> {
+    host.expire_lease();
+    let realm = SpiRealm::open(Arc::clone(host) as _, SpiRealmConfig::default())
+        .await
+        .expect("the realm opens");
+    let memory = InMemoryRuntimeStore::new_journaled();
+    let scope = TouchScope::Runtime(runtime_id.0.clone());
+    for cell in realm
+        .claim(super::super::RUNTIME_FAMILY)
+        .expect("the runtimes are claimed")
+    {
+        let mut state = cell.lock().await;
+        if state.id().key != runtime_id.0 {
+            continue;
+        }
+        let pinned = realm
+            .pinned_values(&mut state)
+            .await
+            .map_err(|error| error.to_string())?;
+        let body = realm
+            .load_body(&mut state)
+            .await
+            .map_err(|error| error.to_string())?;
+        for entries in [&pinned, &body] {
+            memory
+                .journal_import(&scope, entries)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    let committed = RuntimeStore::load_committed_whole_blob_snapshot(&memory, runtime_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .map(|snapshot| snapshot.bytes().to_vec());
+    let candidate = RuntimeStore::load_whole_blob_provisional_tail(&memory, runtime_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .map(|tail| tail.candidate_bytes().to_vec());
+    Ok((committed, candidate))
+}
+
+// The way back to a release that knows only whole documents. Two sessions
+// are saved as segments, one of them in the middle of a run: such a release
+// refuses both, naming the entry group it does not know. The declaration is
+// withdrawn and the first session is saved again (a round commit and its
+// run's boundary): the release reads that session, and still refuses the
+// one that was not saved since. Once that one is saved again too, the
+// release reads every session of the store.
+#[tokio::test]
+async fn a_release_without_segments_reads_the_store_once_every_session_was_saved_whole_again() {
+    fn refused(read: Result<(Option<Vec<u8>>, Option<Vec<u8>>), String>) {
+        let refusal = read
+            .map(|_| ())
+            .expect_err("a segmented session is refused");
+        assert!(
+            refusal.contains("entry group sg is unknown"),
+            "the refusal names the entry group: {refusal}"
+        );
+    }
+    fn read(read: Result<(Option<Vec<u8>>, Option<Vec<u8>>), String>, session: &Session) {
+        let (committed, candidate) = read.expect("a whole session is read");
+        assert!(
+            committed == Some(document(session)),
+            "the committed document is the session's"
+        );
+        assert!(candidate.is_none(), "no run is in flight");
+    }
+
+    let host = segmented_host();
+    let opened = open(&host).await;
+    let mut first = long_session(6, 64 * 1024);
+    let first_id = LogicalRuntimeId::for_session(first.id());
+    let mut second = long_session(4, 64 * 1024);
+    let second_id = LogicalRuntimeId::for_session(second.id());
+    commit_base(&opened.1, &first_id, &first).await;
+    commit_base(&opened.1, &second_id, &second).await;
+    let mut run = Run::start(&opened.1, &first_id).await;
+    append_round(&mut first, 0);
+    run.round(&opened.1, &first_id, &first)
+        .await
+        .expect("the round commits");
+    drop(opened);
+    refused(read_without_segments(&host, &first_id).await);
+    refused(read_without_segments(&host, &second_id).await);
+
+    // The declaration is withdrawn; the first session is saved again.
+    host.declare_segmented_documents(false);
+    host.expire_lease();
+    let opened = open(&host).await;
+    append_round(&mut first, 1);
+    run.round(&opened.1, &first_id, &first)
+        .await
+        .expect("the round commits");
+    run.promote(&opened.1, &first_id).await;
+    drop(opened);
+    read(read_without_segments(&host, &first_id).await, &first);
+    refused(read_without_segments(&host, &second_id).await);
+
+    // The second session is saved again too.
+    host.expire_lease();
+    let opened = open(&host).await;
+    let mut run = Run::start(&opened.1, &second_id).await;
+    append_round(&mut second, 0);
+    run.round(&opened.1, &second_id, &second)
+        .await
+        .expect("the round commits");
+    run.promote(&opened.1, &second_id).await;
+    drop(opened);
+    read(read_without_segments(&host, &first_id).await, &first);
+    read(read_without_segments(&host, &second_id).await, &second);
+}
+
+// Measurements for a change's description, not a check. For sessions of 4, 8
+// and 16 MiB, in both forms: the head and row bytes, and the batches, of the
+// first save, of three rounds that append about 1 KiB, of the run's boundary
+// and of the next run's first round; and the row bytes a restart reads with
+// that run in flight. For the segmented form then: how many more rounds pass
+// until the journal's next commit is a checkpoint, what a restart reads just
+// before it, what the checkpoint's own save sends, and what a restart reads
+// just after it.
+#[tokio::test]
+#[ignore = "prints measurements for a change's description; takes minutes"]
+async fn measure_the_saves_and_loads_of_long_sessions() {
+    for mebibytes in [4_u64, 8, 16] {
+        for segmented in [false, true] {
+            let form = if segmented { "segmented" } else { "whole" };
+            let label = format!("{form:>9} {mebibytes:>2} MiB");
+            let host = Arc::new(TestHost::new());
+            host.declare_segmented_documents(segmented);
+            let mut opened = open(&host).await;
+            let mut session = long_session(mebibytes * 16, 64 * 1024);
+            let runtime_id = LogicalRuntimeId::for_session(session.id());
+            let length = document(&session).len();
+            let ((), bytes, batches) =
+                sent_by(&host, commit_base(&opened.1, &runtime_id, &session)).await;
+            println!("{label}: document {length} bytes");
+            println!("{label}: first save {bytes} bytes in {batches} batches");
+            let mut run = Run::start(&opened.1, &runtime_id).await;
+            for round in 0..3 {
+                append_round(&mut session, round);
+                let (saved, bytes, batches) =
+                    sent_by(&host, run.round(&opened.1, &runtime_id, &session)).await;
+                saved.expect("the round commits");
+                println!("{label}: round {round} {bytes} bytes in {batches} batches");
+            }
+            let ((), bytes, batches) = sent_by(&host, run.promote(&opened.1, &runtime_id)).await;
+            println!("{label}: boundary {bytes} bytes in {batches} batches");
+            let mut run = Run::start(&opened.1, &runtime_id).await;
+            let mut round = 3_u64;
+            append_round(&mut session, round);
+            let (saved, bytes, batches) =
+                sent_by(&host, run.round(&opened.1, &runtime_id, &session)).await;
+            saved.expect("the round commits");
+            round += 1;
+            println!("{label}: next run's first round {bytes} bytes in {batches} batches");
+
+            let read = host.rows_read_bytes();
+            opened = reopen(&host, opened).await;
+            assert!(
+                candidate_document(&opened.1, &runtime_id).await == Some(document(&session)),
+                "the candidate reads back"
+            );
+            println!(
+                "{label}: a restart with the run in flight reads {} row bytes",
+                host.rows_read_bytes() - read
+            );
+            if !segmented {
+                continue;
+            }
+
+            // Rounds until the scope's next commit is a checkpoint.
+            let rounds_before = round;
+            let bytes_before = host.committed_bytes();
+            loop {
+                let window = host_window(&host, &runtime_id);
+                if window.bytes > (CHECKPOINT_FACTOR * window.live).max(CHECKPOINT_MIN_BYTES) {
+                    println!(
+                        "{label}: the scope holds {} row bytes for {} live bytes",
+                        window.bytes, window.live
+                    );
+                    break;
+                }
+                append_round(&mut session, round);
+                run.round(&opened.1, &runtime_id, &session)
+                    .await
+                    .expect("the round commits");
+                round += 1;
+            }
+            let rounds = round - rounds_before;
+            println!(
+                "{label}: {rounds} more rounds until a checkpoint is due, {} bytes a round on \
+                 average",
+                (host.committed_bytes() - bytes_before) / rounds.max(1)
+            );
+            let read = host.rows_read_bytes();
+            opened = reopen(&host, opened).await;
+            assert!(
+                candidate_document(&opened.1, &runtime_id).await == Some(document(&session)),
+                "the candidate reads back"
+            );
+            println!(
+                "{label}: a restart just before the checkpoint reads {} row bytes",
+                host.rows_read_bytes() - read
+            );
+            append_round(&mut session, round);
+            let (saved, bytes, batches) =
+                sent_by(&host, run.round(&opened.1, &runtime_id, &session)).await;
+            saved.expect("the round commits");
+            assert!(
+                host_window(&host, &runtime_id).start > 0,
+                "that round was the checkpoint"
+            );
+            println!("{label}: the checkpoint's round {bytes} bytes in {batches} batches");
+            let read = host.rows_read_bytes();
+            opened = reopen(&host, opened).await;
+            assert!(
+                candidate_document(&opened.1, &runtime_id).await == Some(document(&session)),
+                "the candidate reads back"
+            );
+            println!(
+                "{label}: a restart just after the checkpoint reads {} row bytes",
+                host.rows_read_bytes() - read
+            );
+        }
+    }
 }

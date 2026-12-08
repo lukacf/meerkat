@@ -163,6 +163,7 @@ use meerkat_core::host_store::{
     AcquireMode, CommitBatch, CommitId, FenceGrant, FenceTiming, FenceToken, HeadPage, HostStore,
     HostStoreError, MAX_BATCH_BYTES, MAX_ROW_BYTES, Row, RowIndex, ScopeConflict, ScopeHead,
     ScopeKind, ScopeName, ScopeRef, ScopeUpdate, ScopeVersion, SelfFence, SelfFenceWindow,
+    SessionDocumentLayout,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -231,7 +232,7 @@ pub(crate) const LIST_PAGE_HEADS: usize = 2048;
 
 /// Values at least this large keep their allocation in the stamp, so an
 /// unchanged value (the same allocation) is recognized without hashing.
-const SHARED_STAMP_MIN: usize = 64 * 1024;
+pub(crate) const SHARED_STAMP_MIN: usize = 64 * 1024;
 
 /// The scope kinds a boot lists.
 const LISTED_KINDS: [ScopeKind; 4] = [
@@ -1293,6 +1294,13 @@ impl SpiRealm {
     #[must_use]
     pub fn timing(&self) -> FenceTiming {
         self.timing
+    }
+
+    /// How the host asked for session documents to be kept
+    /// ([`HostStore::session_document_layout`]).
+    #[must_use]
+    pub fn session_document_layout(&self) -> SessionDocumentLayout {
+        self.host.session_document_layout()
     }
 
     /// How long a dispatch waits, at most, for this writer's re-acquire once

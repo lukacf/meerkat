@@ -161,6 +161,8 @@ pub(crate) struct TestHost {
     pub(crate) commits_started: std::sync::atomic::AtomicU64,
     /// Reads of the host's scopes: head loads, head listings and row reads.
     reads: std::sync::atomic::AtomicU64,
+    /// The bytes of the rows `read_rows` answered, together.
+    rows_read_bytes: std::sync::atomic::AtomicU64,
     /// Row reads of session scopes waiting at `Faults::session_read_delay`
     /// now, and the most that waited at once.
     session_reads_waiting: std::sync::atomic::AtomicUsize,
@@ -206,6 +208,7 @@ impl TestHost {
             commit_gate: Mutex::new(None),
             commits_started: std::sync::atomic::AtomicU64::new(0),
             reads: std::sync::atomic::AtomicU64::new(0),
+            rows_read_bytes: std::sync::atomic::AtomicU64::new(0),
             session_reads_waiting: std::sync::atomic::AtomicUsize::new(0),
             session_reads_peak: std::sync::atomic::AtomicUsize::new(0),
             calls: Mutex::new(Vec::new()),
@@ -295,6 +298,41 @@ impl TestHost {
     /// row reads) the host answered or refused.
     pub(crate) fn read_count(&self) -> u64 {
         self.reads.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The bytes of every row the host answered to a row read, together:
+    /// what a load took from the host's rows, chunk rows included.
+    pub(crate) fn rows_read_bytes(&self) -> u64 {
+        self.rows_read_bytes
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Change the rows of the one visible scope of `kind` whose name starts
+    /// with `prefix`, behind Core's back: `alter` gets each visible row by
+    /// its index and may rewrite it. The scope's version and head stay as
+    /// they are, as after a fault inside the store. Answers the scope's
+    /// name, or `None` when no scope, or more than one, matches.
+    pub(crate) fn alter_rows(
+        &self,
+        kind: ScopeKind,
+        prefix: &str,
+        mut alter: impl FnMut(u64, &mut Vec<u8>),
+    ) -> Option<String> {
+        let mut state = self.state();
+        let matching: Vec<String> = state
+            .scopes
+            .keys()
+            .filter(|(scope_kind, name)| *scope_kind == kind && name.starts_with(prefix))
+            .map(|(_, name)| name.clone())
+            .collect();
+        let [name] = matching.as_slice() else {
+            return None;
+        };
+        let stored = state.scopes.get_mut(&(kind, name.clone()))?;
+        for (index, row) in &mut stored.rows {
+            alter(*index, row);
+        }
+        Some(name.clone())
     }
 
     /// The most row reads of session scopes that waited at
@@ -786,12 +824,17 @@ impl HostStore for TestHost {
                 "{scope}: row {from} was dropped"
             )));
         }
-        stored
+        let rows: Vec<Row> = stored
             .rows
             .range(from.get()..)
             .take(limit)
             .map(|(_, row)| Row::try_new(row.clone()))
-            .collect()
+            .collect::<Result<_, _>>()?;
+        self.rows_read_bytes.fetch_add(
+            rows.iter().map(|row| row.len() as u64).sum(),
+            std::sync::atomic::Ordering::AcqRel,
+        );
+        Ok(rows)
     }
 
     async fn commit(&self, batch: &CommitBatch) -> Result<(), HostStoreError> {

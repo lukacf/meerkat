@@ -78,6 +78,7 @@ use super::SpiError;
 use super::realm::{
     ArmedScopes, ScopeCell, ScopeDelta, ScopeFamily, ScopeGuard, ScopeId, ScopeState, SpiRealm,
 };
+use super::segments::SegmentedDocuments;
 use super::writer_fence::ScopePoisonCause;
 use crate::identifiers::{IdempotencyKey, LogicalRuntimeId};
 use crate::input_state::{InputStatePersistenceRecord, StoredInputState};
@@ -389,6 +390,11 @@ pub struct SpiRuntimeStore {
     /// obligation scan lists them as holding work until their body loads or
     /// their next commit pins the folded form.
     unfolded_heads: Arc<StdMutex<HashSet<String>>>,
+    /// How the host asked for session documents to be kept, and the
+    /// documents the resident runtimes hold as segments
+    /// ([`SegmentedDocuments`]). A runtime's part is read and written under
+    /// that runtime's scope lock.
+    documents: Arc<SegmentedDocuments>,
     /// Test support: the scopes of the mutating calls whose caller waits for
     /// the call's task ([`Self::armed_callers_for_test`]).
     #[cfg(any(test, feature = "test-support"))]
@@ -556,6 +562,7 @@ impl SpiRuntimeStore {
     pub async fn open(realm: Arc<SpiRealm>) -> Result<Self, SpiError> {
         realm.check_realm()?;
         let memory = InMemoryRuntimeStore::new_journaled();
+        let documents = SegmentedDocuments::new(realm.session_document_layout());
         for cell in realm.claim(KEY_BINDING_FAMILY)? {
             let mut state = cell.lock().await;
             let Some(pinned) = record_at_boot(&realm, &mut state).await? else {
@@ -660,6 +667,9 @@ impl SpiRuntimeStore {
                 .await
                 .map_err(memory_error)?;
             if let Some(body) = body {
+                // A document the host holds as segments is whole again
+                // before the importer sees it.
+                let body = documents.import_body(&state.id().key, body)?;
                 memory
                     .journal_import(&scope, &body)
                     .await
@@ -676,6 +686,7 @@ impl SpiRuntimeStore {
             mob_host: Arc::new(StdMutex::new(records)),
             tool_grants: Arc::new(StdMutex::new(tool_grants)),
             unfolded_heads: Arc::new(StdMutex::new(unfolded_heads)),
+            documents: Arc::new(documents),
             #[cfg(any(test, feature = "test-support"))]
             armed_callers: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
@@ -736,6 +747,7 @@ impl SpiRuntimeStore {
             mob_host: Arc::clone(&self.mob_host),
             tool_grants: Arc::clone(&self.tool_grants),
             unfolded_heads: Arc::clone(&self.unfolded_heads),
+            documents: Arc::clone(&self.documents),
             #[cfg(any(test, feature = "test-support"))]
             armed_callers: Arc::clone(&self.armed_callers),
             #[cfg(any(test, feature = "test-support"))]
@@ -906,6 +918,7 @@ impl SpiRuntimeStore {
                 && self.memory.journal_archived_idle(&runtime_id).await
             {
                 self.memory.journal_evict_body(&runtime_id).await;
+                self.documents.forget(&runtime_id);
                 state.unload();
             }
         }
@@ -1029,6 +1042,21 @@ impl SpiRuntimeStore {
             return Ok(());
         };
         let body = self.realm.load_body(state).await?;
+        // A document the host holds as segments is whole again before the
+        // importer sees it. One that does not hold together (a segment
+        // missing or altered) refuses like a body that does not import.
+        let body = match &scope {
+            TouchScope::Runtime(runtime_id) => match self.documents.import_body(runtime_id, body) {
+                Ok(body) => body,
+                Err(error) => {
+                    let cause = format!("its body did not import: {error}");
+                    self.realm
+                        .poison_scope(state, ScopePoisonCause::ImportFailed, &cause);
+                    return Err(error);
+                }
+            },
+            TouchScope::KeyBinding { .. } | TouchScope::MemberHighWater(_) => body,
+        };
         // The import holds the in-memory lock without awaiting: it lands
         // whole or not at all, so a dropped call leaves the scope unloaded.
         if let Err(error) = self.memory.journal_import(&scope, &body).await {
@@ -1101,15 +1129,29 @@ impl SpiRuntimeStore {
             let Some(export) = exports.get(&scope) else {
                 continue;
             };
+            // A runtime's session documents go to the host in the form the
+            // host declared ([`SegmentedDocuments`]); every other entry, and
+            // every other scope, as the call exported it.
             let delta = if guard.wants_full_image() {
-                ScopeDelta::Full(
-                    self.memory
-                        .journal_export_full(&scope)
-                        .await
-                        .map_err(memory_error)?,
-                )
+                let image = self
+                    .memory
+                    .journal_export_full(&scope)
+                    .await
+                    .map_err(memory_error)?;
+                ScopeDelta::Full(match &scope {
+                    TouchScope::Runtime(runtime_id) => {
+                        self.documents.export_image(runtime_id, image)?
+                    }
+                    TouchScope::KeyBinding { .. } | TouchScope::MemberHighWater(_) => image,
+                })
             } else {
-                ScopeDelta::Changes(changes_of(guard, export))
+                let changes = changes_of(guard, export);
+                ScopeDelta::Changes(match &scope {
+                    TouchScope::Runtime(runtime_id) => self
+                        .documents
+                        .export_changes(runtime_id, guard, export, changes)?,
+                    TouchScope::KeyBinding { .. } | TouchScope::MemberHighWater(_) => changes,
+                })
             };
             if let TouchScope::Runtime(runtime_id) = &scope {
                 runtimes.push(runtime_id.clone());

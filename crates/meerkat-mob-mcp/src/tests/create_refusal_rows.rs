@@ -1,7 +1,8 @@
 //! A create that answers an error leaves no mob behind: nothing of it
 //! comes up at the next ask or at a restart, and the id is free again. A
 //! create whose mob could not be destroyed again says so: its store is kept
-//! as found and quarantined, and the id is not free.
+//! as found and quarantined, and the id is not free. A create that meets a
+//! store holding a mob it did not write leaves that store as it found it.
 
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -496,6 +497,118 @@ async fn a_create_whose_mob_could_not_be_destroyed_keeps_the_store_quarantined()
         matches!(&created, Ok(created) if created == &mob_id),
         "the id is free again after the destroy: {created:?}"
     );
+    end_process(&state).await;
+}
+
+/// A create that meets a store holding a mob it did not write leaves that
+/// store as it found it. The set looks for a store under the id when it
+/// takes the id, and opens its store afterwards; the host's create hook
+/// runs between the two. Here the hook plays another writer: it builds a
+/// mob under the same id over a store file at the create's place and ends
+/// that mob's actor again. The create then opens a store that holds a mob,
+/// and the store refuses a second creation. The file is neither destroyed
+/// nor removed: it is listed under its id in the same step, so the id is
+/// not free, and a lookup loads the mob the other writer made.
+#[tokio::test]
+async fn a_create_over_a_store_another_writer_filled_keeps_that_store_as_found() {
+    const MOB: &str = row_id!("refused-other-writer");
+    let svc = Arc::new(MockSessionSvc::new());
+    let root = tempfile::tempdir().expect("tempdir");
+    let state = restored_state(&svc, root.path());
+    let mob_id = MobId::from(MOB);
+    let store = MobMcpState::persistent_storage_path(
+        &MobMcpState::persistent_mob_root(root.path()),
+        &mob_id,
+    );
+    let placed = Arc::new(std::sync::Mutex::new(None));
+    let asked = Arc::new(AtomicBool::new(false));
+
+    let hook_svc = svc.clone();
+    let hook_placed = Arc::clone(&placed);
+    let hook_asked = Arc::clone(&asked);
+    let hook: MobBeforeCreate = Arc::new(move |_request| {
+        let svc = hook_svc.clone();
+        let store = store.clone();
+        let placed = Arc::clone(&hook_placed);
+        let first = !hook_asked.swap(true, Ordering::SeqCst);
+        Box::pin(async move {
+            if !first {
+                return Ok(());
+            }
+            if let Some(directory) = store.parent() {
+                std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+            }
+            let storage = MobStorage::persistent(&store).map_err(|error| error.to_string())?;
+            let other = MobBuilder::new(explicit_definition(MOB), storage)
+                .with_session_service(svc)
+                .allow_ephemeral_sessions(true)
+                .create()
+                .await
+                .map_err(|error| error.to_string())?;
+            let incarnation = other.incarnation();
+            other.shutdown().await.map_err(|error| error.to_string())?;
+            *placed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(incarnation);
+            Ok(())
+        })
+    });
+    state.set_before_create(hook).expect("bind the create hook");
+
+    let refused = state.mob_create_definition(explicit_definition(MOB)).await;
+    assert!(
+        matches!(
+            &refused,
+            Err(MobError::StorageError(source))
+                if matches!(
+                    source.downcast_ref::<meerkat_mob::MobStoreError>(),
+                    Some(meerkat_mob::MobStoreError::MobDefinitionAlreadyCreated {
+                        mob_id: created,
+                    }) if created == &mob_id
+                )
+        ),
+        "the store refuses a second creation over the mob it holds: {refused:?}"
+    );
+    let placed = placed
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .expect("the hook put the other writer's mob at the place");
+    assert_eq!(
+        store_files(root.path()),
+        1,
+        "the store the other writer filled is kept"
+    );
+    let inventory = state.mob_inventory().await.expect("the inventory");
+    assert!(
+        inventory.dormant.iter().any(|id| id == &mob_id),
+        "the store is listed under its id, known and not loaded: {:?}",
+        inventory.dormant
+    );
+    assert!(
+        inventory.quarantined.iter().all(|row| row.mob_id != mob_id),
+        "the store is not quarantined: the create did not write its mob"
+    );
+    assert!(
+        inventory.managed.iter().all(|(id, _)| id != &mob_id),
+        "nothing of the create runs under the id"
+    );
+
+    let again = state.mob_create_definition(explicit_definition(MOB)).await;
+    assert!(
+        matches!(&again, Err(MobError::MobAlreadyExists(id)) if id == &mob_id),
+        "the id is not free: {again:?}"
+    );
+    let handle = state
+        .handle_for(&mob_id)
+        .await
+        .expect("a lookup loads the mob the other writer made");
+    assert_eq!(
+        handle.incarnation(),
+        placed,
+        "the mob at the place is the other writer's own: neither destroyed nor replaced"
+    );
+    drop(handle);
     end_process(&state).await;
 }
 

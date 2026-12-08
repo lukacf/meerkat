@@ -106,6 +106,17 @@ printf '%s\n' "$*" >> "$(dirname "$0")/pkill-calls"
 exec "@PKILL@" "$@"
 """
 
+SLOW_PKILL = r"""#!/usr/bin/env bash
+# Stand-in for pkill: notes what it was asked for and is pkill, and then
+# takes two seconds to return, in which a sampler that was left running
+# would go on to its sleep.
+printf '%s\n' "$*" >> "$(dirname "$0")/pkill-calls"
+"@PKILL@" "$@"
+status=$?
+sleep 2
+exit "${status}"
+"""
+
 SAMPLER_RUN = r"""#!/usr/bin/env bash
 # Stand-in for the sampler in a row about a sampler that is not at work when
 # the build ends: `run` does what the row names, and every other mode is the
@@ -164,11 +175,12 @@ class Machine:
     """A scratch machine: its memory and swap, what its tasks waited for
     memory, its control group root, the free space on its disk, and what its
     sudo does. With `sampler_run`, the sampler's `run` is that line of shell
-    and its other modes are the sampler's own."""
+    and its other modes are the sampler's own. With `slow_units` a reading
+    takes most of a second, with `slow_pkill` pkill takes two to return."""
 
     def __init__(self, root, *, memory_kib=RUNNER_MEMORY_KIB, swap_kib=IMAGE_SWAP_KIB, sudo="act",
                  disk_free_kib=100 * GIB_KIB, own_swap_file_in_use=False, sampler=True, slow_units=False,
-                 sampler_run=None):
+                 sampler_run=None, slow_pkill=False):
         self.root = Path(root)
         self.files = self.root / "machine"
         self.bin = self.root / "bin"
@@ -198,7 +210,7 @@ class Machine:
         if pkill is None:
             raise AssertionError("pkill is not installed; the script ends the sampler's sleep with it")
         for name, text in (("sudo", SUDO), ("df", DF), ("ps", NOTHING), ("free", NOTHING),
-                           ("pkill", PKILL.replace("@PKILL@", pkill))):
+                           ("pkill", (SLOW_PKILL if slow_pkill else PKILL).replace("@PKILL@", pkill))):
             (self.bin / name).write_text(text)
             (self.bin / name).chmod(0o755)
         if slow_units:
@@ -379,7 +391,7 @@ class RunMemoryLimitedTests(unittest.TestCase):
         result = machine.run("sh", "-c", f"{UNTIL_THE_SAMPLER_SLEEPS}; exit 3")
         self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
         self.assertEqual(len(readings(result)), 2, result.stdout)
-        self.assertNotIn("No such file or directory", result.stderr)
+        self.assertEqual(result.stderr, "")
         self.assertIn("No sample was taken.", machine.summary.read_text())
 
     def test_the_swap_is_topped_up_to_sixteen_gib_and_the_build_is_limited(self):
@@ -602,12 +614,16 @@ class RunMemoryLimitedTests(unittest.TestCase):
 
     def test_the_sampler_handles_no_signal_and_ends_at_once_when_terminated(self):
         """The script that stops the sampler waits for it, so the sampler
-        must end whenever it is told to. bash can lose a trap handler (see
-        the next row), so the sampler has none."""
+        must end whenever it is told to. bash can lose a trap handler (the
+        row on a script that ends with the build, whatever the sampler is
+        doing, says how), so the sampler has none."""
         self.assertNotRegex(SAMPLER.read_text(), r"(?m)^\s*trap\b")
         machine = self.machine(sudo="refuse")
+        # Called by itself, the sampler begins with an empty file as well.
+        samples = machine.temp / "direct.tsv"
+        samples.write_text(EARLIER_SAMPLE)
         process = subprocess.Popen(["bash", str(machine.scripts / "sample-build-memory"), "run", LABEL,
-                                    str(machine.temp / "direct.tsv"), "60"], env=machine.environment(),
+                                    str(samples), "60"], env=machine.environment(),
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
         try:
             self.assertIn("available", process.stdout.readline())
@@ -617,6 +633,7 @@ class RunMemoryLimitedTests(unittest.TestCase):
             # The sleep it was in, or the sampler itself if it did not end.
             end_group(process.pid)
             process.communicate()
+        self.assertNotIn("08:00:00Z", samples.read_text())
 
     def test_a_sampler_that_has_ended_is_sent_nothing(self):
         """The script stops the sampler as its job, %1, the one job it
@@ -651,17 +668,30 @@ class RunMemoryLimitedTests(unittest.TestCase):
             self.assertRegex(calls[0], r"^-KILL -P [0-9]+ -x sleep$")
             self.assertEqual(len(readings(result)), 2, result.stdout)
 
+    def test_the_sampler_is_stopped_before_its_sleep_is_looked_for(self):
+        """Between the look for the sampler's sleep and the sampler's end, a
+        sampler that was left running could finish its reading and begin a
+        sleep that nothing would end. The script stops it first. Here a
+        reading takes most of a second, the build ends inside the first one,
+        and pkill takes two seconds to return: a sampler that was not
+        stopped is in its sleep by then, and that sleep is left behind."""
+        machine = self.machine(sudo="refuse", slow_units=True, slow_pkill=True)
+        result = machine.run("true", timeout=20)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(machine.pkill_calls()), 1, machine.pkill_calls())
+
     def test_the_script_ends_with_the_build_whatever_the_sampler_is_doing(self):
         """The sampler used to stop through a trap handler. bash 5.2.21 loses
         a handler when the signal arrives while one command substitution of
         a command runs and another follows in it: the handler runs inside the
         parse of the next one, where its own text does not parse. A reading
-        is made of such commands. The sampler then ran on, and the script
-        waited for it without end: in 3 of 49 calls whose build ended at
-        once. Here a reading spends a tenth of a second in each such
-        substitution, and builds of 0.1 to 0.8 s end one in each tenth, so
-        some end inside one. None may hold the script, leave a process
-        behind, or make the sampler print a syntax error."""
+        is made of such commands. Mostly the sampler then ended with a
+        syntax error in the command it was in. Now and then it ran on, and
+        the script waited for it without end: 3 of 49 calls whose build
+        ended at once never returned. Here a reading spends a tenth of a
+        second in each such substitution, and builds of 0.1 to 0.8 s end one
+        in each tenth, so some end inside one. None may hold the script,
+        leave a process behind, or make the sampler print a syntax error."""
         machine = self.machine(sudo="refuse", slow_units=True)
         for tenths in range(1, 9):
             with self.subTest(tenths=tenths):

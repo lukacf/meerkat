@@ -21394,6 +21394,24 @@ external_addressable = true
             .with_shell_limits(shell_limits.clone())
             .comms(true)
             .mcp_apps(gateway_options.console_ui.mcp_apps_sandbox_url.is_some());
+        // The state directory is the members' runtime root: Meerkat keeps
+        // the record of each process a member's tool starts under it, so a
+        // start that follows a kill stops what the killed process left
+        // running and answers a shell call that was in flight as
+        // interrupted, in place of running it again. The root's two other
+        // readers (the skill repositories' root and the realm scope root)
+        // fell back to this same directory before.
+        //
+        // A candidate launch takes no root. Giving one starts the sweep that
+        // stops and records the processes of every session under it, and a
+        // candidate acts nowhere; it builds no member, so it has no call of
+        // its own to record.
+        if gateway_options
+            .composition_authority
+            .speaks_for_composition()
+        {
+            factory = factory.runtime_root(state_path);
+        }
         // This launch's provider credential store replaces the process
         // default before the host composes the factory (its host auth service
         // and realm MCP installation read it) and before the factory is

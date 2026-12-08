@@ -577,20 +577,45 @@ schema and runs one transaction. The store hands that work to a blocking
 thread and the caller awaits the answer, as the session, runtime and mob
 stores do with theirs. A call that waits for the file's write lock, or reads
 many rows, therefore holds no worker thread of the runtime and none of the
-other calls of its tool batch.
+other calls of its tool batch: the time recorded for a tool call
+(`duration_ms` of `tool_execution_completed`) holds none of the store work
+of the calls beside it.
 
 - A transaction is not interrupted. A caller that is dropped while its call
   runs (a tool call past its deadline, an aborted task) does not stop it:
-  the transaction runs to its end, so a write whose caller was told of a
-  timeout may still have been made. A host that drops such tasks can wait
-  for their store work with a store work owner
-  (`meerkat_core::store_work::with_store_work_owner`).
+  the transaction runs to its end on its blocking thread.
 - A call that carries a callback of the host's runs on the thread the host
   called from: a keyed create under an admission fence, and an order step
   committed under a hold.
 - With no tokio runtime in its context, a call runs on the caller's thread.
 - The calls of the responsibility register's store and of the attention
   ledger are not handed over.
+
+What each side holds when the caller of a write is dropped while the write's
+transaction runs:
+
+- The store holds the write whole, or nothing of it. The transaction runs
+  to its end and is one commit: an item with its event, and for an order
+  step the order, its ledger entry and its item part.
+- The caller holds no answer, as after a crash right after a commit: a
+  claim is held and an order step is recorded although nobody read the
+  answer. A tool call past its deadline is answered to the model as a
+  timeout, whether or not its write was made by then.
+- A repeat meets what the first write recorded. A write that names the
+  revision it read (an update, a claim, a release, a close, added evidence)
+  is refused as stale. An order step repeated under its input key writes
+  nothing and answers the receipt recorded first. A create repeated under
+  its key writes nothing and answers the item the key admitted. A create
+  with no key makes a second item.
+- The host can wait for the write. The store work of a task is counted by
+  the store work owner the task chose
+  (`meerkat_core::store_work::with_store_work_owner`) until the transaction
+  has returned, so a host that dropped the task awaits the owner's
+  `settled()` before it removes, restores or reopens the file.
+- When the runtime shuts down, a transaction that has begun runs to its end
+  where the runtime waits for its blocking threads. A call whose work no
+  blocking thread had begun is not run, and a caller still there is answered
+  `WorkGraphError::BackingStoreUnavailable`.
 
 A call that took one second or longer writes one WARN line to the host's log
 once it has ended, `workgraph store call was slow`. It carries `call` (`read`

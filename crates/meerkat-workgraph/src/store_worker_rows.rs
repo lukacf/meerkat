@@ -276,6 +276,12 @@ fn polled_once<F: Future>(future: F) -> Poll<F::Output> {
 /// An operation of the store, as it runs on the thread it was handed to,
 /// is answered at its first poll: nothing awaits inside its transaction,
 /// so no caller that leaves can leave a transaction open half way.
+///
+/// The row polls six operations once each. Every other store call of this
+/// library's rows is held to the same by the driver of the hand-over: in a
+/// test build it fails a call whose operation is not answered at its first
+/// poll, where the product build parks until the operation's wake
+/// (`store/sqlite_hand_over.rs`, with a row of its own).
 #[test]
 fn an_operation_of_the_store_is_answered_in_one_poll() {
     use crate::WorkGraphStore as _;
@@ -335,30 +341,21 @@ fn an_operation_of_the_store_is_answered_in_one_poll() {
     );
 }
 
-/// A caller that is dropped while its store call runs does not stop the
-/// call: the transaction runs to its end on its blocking thread, and the
-/// caller's store work owner counts it until then.
-#[test]
-fn a_store_call_whose_caller_is_dropped_runs_to_its_end_and_is_counted_until_then() {
+/// Starts `write` on `runtime` under a store work owner while the row holds
+/// the write lock of the file at `path`, and drops its caller once the
+/// write waits on its blocking thread. The write is counted for the caller
+/// that left; the row then gives the lock back and waits until the store
+/// work that caller started has ended.
+fn cut_while_its_write_waits<W>(runtime: &tokio::runtime::Runtime, path: &Path, write: W)
+where
+    W: Future + Send + 'static,
+    W::Output: Send + 'static,
+{
     use meerkat_core::store_work::{StoreWorkOwner, with_store_work_owner};
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .expect("a runtime of two workers");
-    let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("workgraph.sqlite3");
-    let store = opened(&path);
-    let held = HeldWriteLock::take(&path);
-
+    let held = HeldWriteLock::take(path);
     let owner = StoreWorkOwner::new();
-    let service = service_over(&store);
-    let caller = runtime.spawn(with_store_work_owner(owner.clone(), async move {
-        service
-            .create(titled("written for a caller that left"))
-            .await
-    }));
+    let caller = runtime.spawn(with_store_work_owner(owner.clone(), write));
     let began = std::time::Instant::now();
     while owner.in_flight() == 0 {
         assert!(
@@ -367,8 +364,8 @@ fn a_store_call_whose_caller_is_dropped_runs_to_its_end_and_is_counted_until_the
         );
         std::thread::sleep(Duration::from_millis(5));
     }
-    // What the create reads before it writes is done by now; the write
-    // waits for the lock.
+    // What a call reads before it writes is done by now; the write waits
+    // for the lock.
     std::thread::sleep(SETTLE);
     assert_eq!(
         owner.in_flight(),
@@ -393,17 +390,141 @@ fn a_store_call_whose_caller_is_dropped_runs_to_its_end_and_is_counted_until_the
     runtime
         .block_on(async { tokio::time::timeout(HANG_GUARD, owner.settled()).await })
         .expect("the write ends once the lock is free");
-    let titles: Vec<String> = runtime
+}
+
+/// A caller that is dropped while its store call runs does not stop the
+/// call: the transaction runs to its end on its blocking thread, and the
+/// caller's store work owner counts it until then. The write is then in
+/// the store, whole and once, although nobody read its answer: what a
+/// caller holds after a crash right after a commit. The row cuts a create,
+/// a claim and an order step, and for the claim and the step it makes the
+/// repeat of a caller that does not know whether its write was made.
+#[test]
+fn a_store_call_whose_caller_is_dropped_runs_to_its_end_and_is_counted_until_then() {
+    use crate::WorkGraphEventKind::{Claimed, Created};
+    use crate::WorkGraphStore as _;
+    use crate::order_store_tests::{offer_step, offered, proposed};
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("a runtime of two workers");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("workgraph.sqlite3");
+    let store = opened(&path);
+    let events_of = |item: &crate::WorkItemId| -> Vec<crate::WorkGraphEventKind> {
+        runtime
+            .block_on(store.list_events(crate::WorkGraphEventFilter::default()))
+            .expect("the events")
+            .into_iter()
+            .filter(|event| event.item_id.as_ref() == Some(item))
+            .map(|event| event.kind)
+            .collect()
+    };
+
+    // A create.
+    let service = service_over(&store);
+    cut_while_its_write_waits(&runtime, &path, async move {
+        service
+            .create(titled("written for a caller that left"))
+            .await
+    });
+    let mut items = runtime
         .block_on(service_over(&store).list(crate::WorkItemFilter::default()))
-        .expect("the list")
-        .into_iter()
-        .map(|item| item.title)
-        .collect();
+        .expect("the list");
+    let titles: Vec<&str> = items.iter().map(|item| item.title.as_str()).collect();
     assert_eq!(
         titles,
         ["written for a caller that left"],
-        "the write was made"
+        "the create was made"
     );
+    let created = items.pop().expect("the item");
+    // The whole write is there, and nothing of it twice: the item and the
+    // event of its creation are one commit.
+    assert_eq!(
+        events_of(&created.id),
+        [Created],
+        "with the one event of its creation"
+    );
+
+    // A claim, at the revision its caller read.
+    let claim: crate::ClaimWorkItemRequest = serde_json::from_value(serde_json::json!({
+        "id": created.id,
+        "expected_revision": created.revision,
+        "owner": { "key": { "kind": "label", "id": "a-worker" } },
+    }))
+    .expect("a claim request");
+    {
+        let store = store.clone();
+        let claim = claim.clone();
+        let (realm_id, namespace) = (created.realm_id.clone(), created.namespace.clone());
+        cut_while_its_write_waits(&runtime, &path, async move {
+            store
+                .claim_item_atomically(&realm_id, &namespace, claim, chrono::Utc::now())
+                .await
+        });
+    }
+    let claimed = runtime
+        .block_on(service_over(&store).get(None, None, created.id.clone()))
+        .expect("the claimed item");
+    assert!(
+        claimed
+            .claim
+            .as_ref()
+            .is_some_and(|held| held.owner.key == claim.owner.key),
+        "the claim was made: {claimed:?}"
+    );
+    let its_events = events_of(&created.id);
+    assert_eq!(
+        (
+            its_events.iter().filter(|kind| **kind == Created).count(),
+            its_events.iter().filter(|kind| **kind == Claimed).count(),
+        ),
+        (1, 1),
+        "the claim is recorded once: {its_events:?}"
+    );
+    // The caller that left does not know that its claim was made. Its
+    // repeat names the revision it read and is refused as stale.
+    let repeated = runtime.block_on(service_over(&store).claim(claim));
+    assert!(
+        matches!(
+            repeated,
+            Err(crate::WorkGraphError::StaleRevision { expected, actual, .. })
+                if expected == created.revision && actual == claimed.revision
+        ),
+        "{repeated:?}"
+    );
+
+    // An order step.
+    let order = offered("order-1", "key-1", proposed(), 5);
+    let orders_stored = || {
+        runtime
+            .block_on(store.list_orders(crate::WorkOrderQuery::new(
+                order.realm_id.clone(),
+                order.namespace.clone(),
+            )))
+            .expect("the orders")
+            .len()
+    };
+    {
+        let store = store.clone();
+        let step = offer_step(&order);
+        cut_while_its_write_waits(&runtime, &path, async move {
+            store.commit_order_step(step).await
+        });
+    }
+    assert_eq!(orders_stored(), 1, "the step was made");
+    // The repeat under the step's key writes nothing and is answered the
+    // receipt recorded first.
+    let repeated = runtime
+        .block_on(store.commit_order_step(offer_step(&order)))
+        .expect("the repeat of the step");
+    assert!(
+        matches!(repeated, crate::WorkOrderStepOutcome::KeyRecorded(_)),
+        "{repeated:?}"
+    );
+    assert_eq!(orders_stored(), 1, "and the order is stored once");
 }
 
 /// A fence that records the thread it was run on.
@@ -442,6 +563,49 @@ async fn a_fence_of_the_host_runs_on_the_thread_the_host_called_from() {
         .expect("the fenced create");
     assert_eq!(
         *fence.ran_on.lock().expect("the fence's record"),
+        Some(std::thread::current().id())
+    );
+}
+
+/// A hold that records the thread it was asked on and lets the step run.
+#[derive(Default)]
+struct HoldOnItsThread {
+    asked_on: std::sync::Mutex<Option<std::thread::ThreadId>>,
+}
+
+impl crate::WorkOrderCommitHold for HoldOnItsThread {
+    fn commit_if_current(&self, commit: &mut dyn FnMut()) -> bool {
+        *self.asked_on.lock().expect("the hold's record") = Some(std::thread::current().id());
+        commit();
+        true
+    }
+}
+
+/// An order step committed under a hold runs on the thread the host called
+/// from, as before: the hold is the host's answer, borrowed for the step,
+/// and it is asked where the host stands.
+#[tokio::test]
+async fn an_order_step_under_a_hold_runs_on_the_thread_the_host_called_from() {
+    use crate::WorkGraphStore as _;
+    use crate::order_store_tests::{offer_step, offered, proposed};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = opened(&dir.path().join("workgraph.sqlite3"));
+    let hold = HoldOnItsThread::default();
+    let order = offered("order-1", "key-1", proposed(), 5);
+    let outcome = store
+        .commit_order_step_while(offer_step(&order), &hold)
+        .await
+        .expect("the held step");
+    assert!(
+        matches!(
+            outcome,
+            crate::WorkOrderHeldStepOutcome::Step(crate::WorkOrderStepOutcome::Committed(_))
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        *hold.asked_on.lock().expect("the hold's record"),
         Some(std::thread::current().id())
     );
 }

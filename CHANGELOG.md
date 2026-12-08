@@ -141,18 +141,35 @@ them.
   stores do with theirs. A call that waits for the file's write lock, or
   reads a large realm, no longer holds a worker thread of the runtime, so
   the host's other tasks go on, and it no longer holds the other calls of
-  its tool batch. What changes for a caller: a deadline or an abort can now
-  end the caller while its transaction is still running. The transaction is
-  not interrupted and runs to its end, so a write whose caller was told of a
-  timeout may still have been made; before, such a call could not be cut and
-  overran its deadline instead. A host that drops such tasks can wait for
-  their store work with a store work owner
+  its tool batch: the time recorded for a tool call (`duration_ms` of
+  `tool_execution_completed`) holds none of the store work of the calls
+  beside it. What changes for a caller: a deadline or an abort can now end
+  the caller while its transaction is still running; before, such a call
+  could not be cut and overran its deadline instead. The transaction is not
+  interrupted. It runs to its end and is one commit, so the store holds the
+  write whole or nothing of it, and the caller that was cut holds no answer:
+  a claim is held and an order step is recorded although nobody read the
+  answer, as after a crash right after a commit. A tool call past its
+  deadline is answered to the model as a timeout, whether or not its write
+  was made by then. A repeat meets what the first write recorded, as it did
+  before: a write that names the revision it read (an update, a claim, a
+  release, a close, added evidence) is refused as stale, an order step
+  repeated under its input key writes nothing and answers the receipt
+  recorded first, a create repeated under its key writes nothing and
+  answers the item the key admitted, and a create with no key makes a
+  second item. A host that drops such tasks can wait for their store work
+  with a store work owner
   (`meerkat_core::store_work::with_store_work_owner`), which now counts
-  WorkGraph calls too. A call that carries a callback of the host's (a keyed
-  create under an admission fence, an order step committed under a hold)
-  runs on the caller's thread as before, and so does a call made with no
-  tokio runtime. The calls of the responsibility register's store and of the
-  attention ledger are not handed over. Nothing stored changes.
+  WorkGraph calls too, before it removes, restores or reopens the file.
+  When the runtime shuts down, a transaction that has begun runs to its end
+  where the runtime waits for its blocking threads; a call whose work no
+  blocking thread had begun is not run, and a caller still there is
+  answered `WorkGraphError::BackingStoreUnavailable`. A call that carries a
+  callback of the host's (a keyed create under an admission fence, an order
+  step committed under a hold) runs on the caller's thread as before, and
+  so does a call made with no tokio runtime. The calls of the
+  responsibility register's store and of the attention ledger are not
+  handed over. Nothing stored changes.
 - The work order guidance (the built-in `work-orders` skill, now version 5)
   and the description of `workgraph_order_pending` say when an agent reads
   the offers made to it: once when its turn begins and when a party tells it

@@ -111,7 +111,10 @@ impl<T> NotRun for Result<T, AttentionMarkedWriteError> {
 
 /// Drive `operation` of the view to its answer on this thread. An
 /// operation of the view is answered at its first poll; were one ever to
-/// wait for a wake, this thread parks until the wake comes.
+/// wait for a wake, this thread parks until the wake comes. In a test
+/// build of this library such an operation fails the row that made the
+/// call instead, so every store call of the library's own rows holds its
+/// operation to one poll.
 pub(super) fn answered<F: Future>(operation: F) -> F::Output {
     struct Unpark(std::thread::Thread);
     impl Wake for Unpark {
@@ -125,9 +128,25 @@ pub(super) fn answered<F: Future>(operation: F) -> F::Output {
     loop {
         match operation.as_mut().poll(&mut context) {
             Poll::Ready(answer) => return answer,
-            Poll::Pending => std::thread::park(),
+            Poll::Pending => not_answered_at_once(),
         }
     }
+}
+
+/// An operation of the view was not answered at the poll just made: the
+/// thread parks until the operation's wake.
+#[cfg(not(test))]
+fn not_answered_at_once() {
+    std::thread::park();
+}
+
+/// In a test build of this library an operation of the view that is not
+/// answered at its first poll fails the row that made the call: something
+/// awaits inside a transaction.
+#[cfg(test)]
+#[allow(clippy::panic)]
+fn not_answered_at_once() {
+    panic!("an operation of the SQLite WorkGraph store was not answered at its first poll");
 }
 
 /// Run `work` over the store's view on a blocking thread and await its
@@ -1460,5 +1479,18 @@ impl WorkGraphStore for SqliteWorkGraphStore {
 
     fn attributed(&self) -> Option<&dyn WorkGraphAttributedStore> {
         Some(self)
+    }
+}
+
+#[cfg(test)]
+mod rows {
+    /// What holds every operation of the view to its first poll in the
+    /// rows of this library: where the product build parks its thread until
+    /// the operation's wake, a test build fails the row that made the call.
+    /// Every call those rows make on a SQLite store is driven through it.
+    #[test]
+    fn an_operation_that_is_not_answered_at_its_first_poll_fails_the_row_that_made_the_call() {
+        let driven = std::panic::catch_unwind(|| super::answered(std::future::pending::<()>()));
+        assert!(driven.is_err(), "the operation waited and its row went on");
     }
 }

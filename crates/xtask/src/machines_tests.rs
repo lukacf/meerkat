@@ -146,10 +146,6 @@ fn owner_tests_are_registered_only_for_remaining_canonical_surfaces() {
     let mob = owner_test_specs_for_machine("mob_machine");
     assert_eq!(mob.len(), 1);
     assert!(mob.iter().all(|spec| spec.package == "meerkat-mob"));
-    // meerkat-mob's test features: its lib test stops on the test-feature
-    // canary without them, and meerkat-integration-tests declares none.
-    assert!(mob.iter().all(|spec| spec.features == ["test-support"]));
-    assert!(meerkat.iter().all(|spec| spec.features.is_empty()));
 }
 
 /// The test features of the package whose manifest is at `manifest` (a path
@@ -229,6 +225,16 @@ fn cargo_backed_steps_pass_each_packages_test_features() {
             );
         }
     }
+    // The generated kernel tests are a step of machines.rs alone.
+    #[cfg(feature = "machine-authority")]
+    assert_eq!(
+        KERNEL_TEST_FEATURES,
+        manifest_test_features(
+            "meerkat-machine-kernels",
+            "crates/meerkat-machine-kernels/Cargo.toml"
+        ),
+        "the generated kernel tests must pass the test features of meerkat-machine-kernels"
+    );
 }
 
 /// A repository root whose `scripts/repo-cargo` is a stand-in that prints

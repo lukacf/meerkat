@@ -54,6 +54,13 @@ printf '%s\n' "$*" >> "${here}/sudo-calls"
 if [[ "${mode}" == refuse ]]; then
   exit 1
 fi
+if [[ "${mode}" == act-when-alone ]]; then
+  # Acts once the script that called it has no other child: by then bash has
+  # seen every other process the script started end.
+  while (($(pgrep -c -P "${PPID}") > 1)); do
+    sleep 0.05
+  done
+fi
 case "$1" in
   true) exit 0 ;;
   fallocate)
@@ -269,6 +276,15 @@ class Machine:
             raise AssertionError(f"a process of the script was still there 5 s after it ended; it printed:\n"
                                  f"{stdout}{stderr}")
         return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
+
+    def start(self, *command, output, summary=True, label=LABEL):
+        """Starts the script in a process group of its own, both of its
+        output streams in the open file `output`, and returns the process:
+        for a row that ends the script while its build runs. The build keeps
+        the script's streams, so they cannot be pipes the row waits on."""
+        return subprocess.Popen(["bash", str(self.scripts / "run-memory-limited"), label, *command],
+                                env=self.environment(summary), stdout=output, stderr=subprocess.STDOUT,
+                                start_new_session=True)
 
     def sudo_calls(self):
         return (self.bin / "sudo-calls").read_text().splitlines()
@@ -679,6 +695,78 @@ class RunMemoryLimitedTests(unittest.TestCase):
         result = machine.run("true", timeout=20)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(len(machine.pkill_calls()), 1, machine.pkill_calls())
+
+    def end_the_script_while_the_build_runs(self, machine, number, before=""):
+        """Starts the script with a build that runs `before` (shell), writes
+        its own process number to a file and sleeps on, and sends the script
+        alone the signal `number` once the file is written. Returns the
+        script's status, the state of the build's process when the script
+        had ended (the letter of /proc/PID/stat, or "gone"), whether
+        anything of the script but the build was left 5 s later, and what
+        the script printed. Nothing of the script is left when it returns."""
+        marker = machine.root / "build-process"
+        printed = machine.root / "script.out"
+        with open(printed, "w", encoding="utf-8") as out:
+            process = machine.start("sh", "-c", f'{before}echo "$$" > {marker}; exec sleep 60', output=out)
+            try:
+                deadline = time.monotonic() + 30
+                while not (marker.exists() and marker.read_text().strip()):
+                    if process.poll() is not None or time.monotonic() >= deadline:
+                        raise AssertionError(f"the build did not begin; the script printed:\n{printed.read_text()}")
+                    time.sleep(0.05)
+                build = int(marker.read_text())
+                process.send_signal(number)
+                try:
+                    status = process.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    raise AssertionError(f"the script had not ended 30 s after the signal; it printed:\n"
+                                         f"{printed.read_text()}") from None
+                try:
+                    state = Path(f"/proc/{build}/stat").read_text().rsplit(")", 1)[1].split()[0]
+                except (FileNotFoundError, ProcessLookupError):
+                    state = "gone"
+                try:
+                    os.kill(build, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                left = group_outlives(process.pid, seconds=5)
+            finally:
+                end_group(process.pid)
+                process.wait()
+        return status, state, left, printed.read_text()
+
+    def test_a_script_ended_while_its_build_runs_stops_its_sampler_and_not_the_build(self):
+        """The script can be ended while its build still runs: bash runs the
+        EXIT trap as soon as SIGTERM or SIGHUP reaches it. The build is then
+        a running job of the shell beside the sampler. The sampler is
+        stopped and the sleep it is in ended all the same, and the build is
+        sent nothing."""
+        for name in ("SIGTERM", "SIGHUP"):
+            with self.subTest(signal=name):
+                number = getattr(signal, name)
+                machine = self.machine(sudo="refuse")
+                status, state, left, printed = self.end_the_script_while_the_build_runs(
+                    machine, number, before=f"{UNTIL_THE_SAMPLER_SLEEPS}; ")
+                self.assertIn(status, (-number, 128 + number), printed)
+                self.assertIn(state, ("S", "R"), f"the build was stopped or ended; the script printed:\n{printed}")
+                calls = machine.pkill_calls()
+                self.assertEqual(len(calls), 1, calls)
+                self.assertRegex(calls[0], r"^-KILL -P [0-9]+ -x sleep$")
+                self.assertFalse(left, f"something of the script but the build was left; it printed:\n{printed}")
+
+    def test_a_script_ended_while_its_build_runs_stops_no_build_in_a_dead_samplers_place(self):
+        """bash takes the job of a sampler that a signal killed out of its
+        list once it has reported it, and the build that starts after that
+        is the shell's job 1. A script ended while that build runs has no
+        sampler to stop, and stops nothing in its place. Here the sampler
+        kills itself as it starts, and the script goes on to its build only
+        when bash has seen it end."""
+        machine = self.machine(sudo="act-when-alone", sampler_run="kill -KILL $$")
+        status, state, left, printed = self.end_the_script_while_the_build_runs(machine, signal.SIGTERM)
+        self.assertIn(status, (-signal.SIGTERM, 128 + signal.SIGTERM), printed)
+        self.assertIn(state, ("S", "R"), f"the build was stopped or ended; the script printed:\n{printed}")
+        self.assertEqual(machine.pkill_calls(), [])
+        self.assertFalse(left, f"something of the script but the build was left; it printed:\n{printed}")
 
     def test_the_script_ends_with_the_build_whatever_the_sampler_is_doing(self):
         """The sampler used to stop through a trap handler. bash 5.2.21 loses

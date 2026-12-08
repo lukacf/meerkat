@@ -2277,6 +2277,9 @@ pub(crate) const CANDIDATE_LAUNCH_REFUSED_METHODS: &[&str] = &[
     "meta/call_tool",
     "meta/routing/routes/add",
     "meta/routing/routes/delete",
+    // A resolution is one call to the host's router module, which is the
+    // host's own program and can act.
+    "meta/routing/resolve",
     "meta/memory/index",
     "meta/memory/quarantine/decide",
     "meta/agent_memory/purge",

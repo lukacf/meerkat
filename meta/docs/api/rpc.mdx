@@ -5894,6 +5894,8 @@ Blank the content of one retired (tombstoned) record, for good. The record must 
 
 Resolve a logical destination to a physical route.
 
+A resolution is one call to the host's router module. A candidate launch (`runtime_options.mob_composition.authority = "candidate"`) calls no module and refuses the method with `-32047` (`data.kind = "candidate_launch"`); `meta/routing/routes/list` still answers there.
+
 <Accordion title="Parameters">
 | Param | Type | Required | Description |
 |-------|------|----------|-------------|

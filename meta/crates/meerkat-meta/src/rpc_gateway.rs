@@ -23769,10 +23769,37 @@ external_addressable = true
     // The gateway keypair signs cross-mob control responses (peers with
     // this gateway's pubkey pinned verify them) and backs meta/peer_pubkey.
     // Persistent boots keep it stable across restarts in the state dir;
-    // ephemeral boots mint a per-process key.
+    // ephemeral boots mint a per-process key. A candidate launch mints
+    // none: it writes nothing to the state directory it shares with the
+    // authoritative launch, so over a directory without a key it goes on
+    // with no signing identity and signs nothing.
     let gateway_peer_keys = match persistent_state.as_ref() {
+        Some(state_path) if !runtime.speaks_for_composition() => {
+            match crate::GatewayPeerKeys::load_if_present(state_path) {
+                Ok(Some(keys)) => Some(keys),
+                Ok(None) => {
+                    tracing::warn!(
+                        state_dir = %state_path.display(),
+                        "candidate launch census: the state directory holds no gateway signing \
+                         key and none is minted; this launch signs nothing, and the \
+                         authoritative launch mints the key at its next start"
+                    );
+                    None
+                }
+                Err(error) => {
+                    return Err(fail_init(
+                        &request_id,
+                        -32603,
+                        format!(
+                            "failed to load the gateway peer key under {}: {error}",
+                            state_path.display()
+                        ),
+                    ));
+                }
+            }
+        }
         Some(state_path) => match crate::GatewayPeerKeys::load_or_create(state_path) {
-            Ok(keys) => keys,
+            Ok(keys) => Some(keys),
             Err(error) => {
                 return Err(fail_init(
                     &request_id,
@@ -23784,9 +23811,11 @@ external_addressable = true
                 ));
             }
         },
-        None => crate::GatewayPeerKeys::ephemeral(),
+        None => Some(crate::GatewayPeerKeys::ephemeral()),
     };
-    runtime.set_gateway_peer_keys(gateway_peer_keys);
+    if let Some(gateway_peer_keys) = gateway_peer_keys {
+        runtime.set_gateway_peer_keys(gateway_peer_keys);
+    }
     let control_listen_address = match control_listen.as_ref() {
         Some(addr) => {
             let authorizer = Arc::new(ControlAuthorizer::with_grants_for_audience(

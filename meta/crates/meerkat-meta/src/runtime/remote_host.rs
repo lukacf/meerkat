@@ -1487,7 +1487,18 @@ pub struct RemoteHostLifecycle {
     store: tokio::sync::Mutex<HostPairingStore>,
     reconnect: tokio::sync::Mutex<BTreeMap<String, HostReconnectState>>,
     policy: HostReconnectPolicy,
+    /// How many hosts the pairing file held when it was loaded.
+    paired_at_load: usize,
+    /// Set for the lifecycle of a launch that does not speak for its
+    /// composition: the pairing file is the authoritative launch's, so
+    /// this lifecycle reads it, contacts no host and saves nothing.
+    read_only: bool,
 }
+
+/// Why a read-only lifecycle refuses to pair or probe.
+const READ_ONLY_LIFECYCLE: &str = "this launch does not speak for its composition: it contacts no \
+                                   runtime host and leaves the pairing file to the authoritative \
+                                   launch";
 
 impl RemoteHostLifecycle {
     pub fn load(
@@ -1495,15 +1506,45 @@ impl RemoteHostLifecycle {
         policy: HostReconnectPolicy,
     ) -> Result<Self, HostPairingError> {
         let store = HostPairingStore::load(path)?;
-        let reconnect = store
+        let reconnect: BTreeMap<String, HostReconnectState> = store
             .hosts()
             .map(|(key, _)| (key.to_string(), HostReconnectState::new(policy)))
             .collect();
         Ok(Self {
             store: tokio::sync::Mutex::new(store),
+            paired_at_load: reconnect.len(),
             reconnect: tokio::sync::Mutex::new(reconnect),
             policy,
+            read_only: false,
         })
+    }
+
+    /// [`Self::load`] for a launch that does not speak for its composition
+    /// (a candidate): the pairings are read and answer placements, and
+    /// nothing probes a host or saves the file.
+    pub(crate) fn load_read_only(
+        path: impl Into<PathBuf>,
+        policy: HostReconnectPolicy,
+    ) -> Result<Self, HostPairingError> {
+        let mut lifecycle = Self::load(path, policy)?;
+        lifecycle.read_only = true;
+        Ok(lifecycle)
+    }
+
+    /// How many hosts the pairing file held when it was loaded.
+    pub(crate) fn paired_at_load(&self) -> usize {
+        self.paired_at_load
+    }
+
+    /// The refusal of a read-only lifecycle, when this is one.
+    fn refuse_when_read_only(&self) -> Result<(), RemoteHostLifecycleError> {
+        if self.read_only {
+            return Err(RemoteHostLifecycleError::Pairing(HostPairingError::Io {
+                path: HOST_PAIRING_FILE_NAME.to_string(),
+                reason: READ_ONLY_LIFECYCLE.to_string(),
+            }));
+        }
+        Ok(())
     }
 
     pub async fn contains(&self, host_key_b64: &str) -> Result<bool, HostPairingError> {
@@ -1517,6 +1558,7 @@ impl RemoteHostLifecycle {
         caller_keys: Option<std::sync::Arc<crate::auth::peer_keys::GatewayPeerKeys>>,
         now_unix_secs: u64,
     ) -> Result<RuntimeHostPlacement, RemoteHostLifecycleError> {
+        self.refuse_when_read_only()?;
         let host_key =
             contact
                 .pubkey
@@ -1567,6 +1609,7 @@ impl RemoteHostLifecycle {
         caller_keys: Option<std::sync::Arc<crate::auth::peer_keys::GatewayPeerKeys>>,
         now_unix_secs: u64,
     ) -> Result<RuntimeHostHealthStatus, RemoteHostLifecycleError> {
+        self.refuse_when_read_only()?;
         let canonical = canonical_host_key(host_key_b64)?;
         let record = self
             .store
@@ -1629,6 +1672,10 @@ impl RemoteHostLifecycle {
         caller_keys: Option<std::sync::Arc<crate::auth::peer_keys::GatewayPeerKeys>>,
         now_unix_secs: u64,
     ) -> Vec<RuntimeHostProbeOutcome> {
+        // A read-only lifecycle probes no host.
+        if self.read_only {
+            return Vec::new();
+        }
         let due: Vec<String> = self
             .reconnect
             .lock()

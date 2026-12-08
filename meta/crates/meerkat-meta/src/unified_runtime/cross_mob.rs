@@ -2857,11 +2857,20 @@ impl UnifiedRuntime {
             return;
         };
         let path = state_root.join(crate::runtime::remote_host::HOST_PAIRING_FILE_NAME);
-        match crate::runtime::remote_host::RemoteHostLifecycle::load(
-            path,
-            crate::runtime::remote_host::HostReconnectPolicy::default(),
-        ) {
+        // A launch that does not speak for its composition (a candidate)
+        // sends nothing and writes nothing: it reads the pairings, probes
+        // no paired host and never saves the pairing file, which is the
+        // authoritative launch's.
+        let speaks = self.speaks_for_composition();
+        let policy = crate::runtime::remote_host::HostReconnectPolicy::default();
+        let loaded = if speaks {
+            crate::runtime::remote_host::RemoteHostLifecycle::load(path, policy)
+        } else {
+            crate::runtime::remote_host::RemoteHostLifecycle::load_read_only(path, policy)
+        };
+        match loaded {
             Ok(lifecycle) => {
+                let paired_hosts = lifecycle.paired_at_load();
                 let lifecycle = std::sync::Arc::new(lifecycle);
                 *self
                     .remote_host_lifecycle
@@ -2872,7 +2881,16 @@ impl UnifiedRuntime {
                     .remote_host_lifecycle_error
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-                self.start_remote_host_reconnect_task(lifecycle);
+                if speaks {
+                    self.start_remote_host_reconnect_task(lifecycle);
+                } else if paired_hosts > 0 {
+                    tracing::warn!(
+                        paired_hosts,
+                        "candidate launch census: the runtime-host pairings are read and not \
+                         written, and no paired host is probed; the authoritative launch probes \
+                         them at its next start"
+                    );
+                }
             }
             Err(error) => {
                 *self

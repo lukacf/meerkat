@@ -783,6 +783,28 @@ def main():
     )
     fixture.close()
 
+    # apply rests after one run. Where it has to move a module (a module of
+    # part 2 names a gated module of part 1), a module it would have left in
+    # every part because both parts named it is looked at again: after the
+    # move one part names it, so it joins that part in the same run.
+    both_call = "use super::given_tests::given;\nuse super::shared_tests::helper;\n\n#[test]\nfn runs() {\n    helper();\n    given();\n}\n"
+    fixture = Crate(
+        tool,
+        shared + "\n#[cfg(test)]\n" + GATE.replace("unit-part-2", "unit-part-1") + "\nmod given_tests;\n",
+        extra={"shared_tests.rs": helper, "given_tests.rs": "pub fn given() {}\n\n#[test]\nfn runs() {}\n", "one_tests.rs": both_call, "two_tests.rs": both_call},
+        modules={"1": ["given_tests", "one_tests"], "2": ["two_tests"]},
+    )
+    applied, said = fixture.run("apply")
+    planned, plan_said = fixture.run("plan")
+    rechecked, check_said = fixture.run("check")
+    hold(
+        "apply rests after one run where it moves a module that named a module of every part",
+        applied == 0 and fixture.modules() == {"1": ["given_tests", "one_tests", "shared_tests", "two_tests"], "2": []}
+        and planned == 0 and "apply would rewrite 0 gate line(s); list unchanged" in plan_said and rechecked == 0,
+        f"apply, exit {applied}: {said}\n{fixture.modules()}\nplan, exit {planned}: {plan_said}\ncheck, exit {rechecked}: {check_said}",
+    )
+    fixture.close()
+
     for failure in failures:
         sys.stderr.write(f"unit-test-parts-selftest: {failure}\n")
     if failures:

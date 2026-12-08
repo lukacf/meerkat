@@ -123,6 +123,7 @@ WIRE_METHODS = frozenset(
     meta/mob_announcements/subscriptions/put
     meta/mob_announcements/subscriptions/resume
     meta/mob_events/query meta/mob_events/subscribe
+    meta/mob_hosts/bind meta/mob_hosts/list meta/mob_hosts/revoke
     meta/mob_labels/delete meta/mob_labels/get meta/mob_labels/set
     meta/mobpacks/apply_operation meta/mobpacks/catalogs meta/mobpacks/create
     meta/mobpacks/delete meta/mobpacks/deploy meta/mobpacks/deploy_command
@@ -667,7 +668,7 @@ async def test_every_wire_method_leaves_through_the_one_seam(
 
     assert by_multipart == MULTIPART_ALWAYS | MULTIPART_WITH_ATTACHMENTS
     assert through_seam == (WIRE_METHODS | IDENTITY_FIRST_WIRE_METHODS) - MULTIPART_ALWAYS
-    assert len(WIRE_METHODS) == 177
+    assert len(WIRE_METHODS) == 180
     assert len(IDENTITY_FIRST_WIRE_METHODS) == 30
     assert not WIRE_METHODS & IDENTITY_FIRST_WIRE_METHODS
 

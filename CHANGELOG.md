@@ -58,26 +58,35 @@ them.
   `n` wakes of the acquire) or `AcquireDrop::After(duration)` (after a time,
   as Core's timeout drops it; native targets only). In each pass the store
   says what the dropped call left by how it answers a commit and a renew of
-  the holder's own token: it serves them, or answers `Unavailable` (an
-  unfinished acquire stands above the token, no higher token is granted,
-  nothing of the batch was applied and the renew gave its caller no lease),
-  or answers `FencedOut` naming the token it granted the dropped call, which
-  must renew as the current token does. After `Unavailable` a new process
-  acquires exclusively, and the unfinished acquire must not stand in its
-  way: it must be granted, or be held by a higher token the store granted
-  meanwhile, so a lease is live in every case; where the refused renew left
-  a lease that other processes count, it is first held by the holder's own
-  token, and acquires again once every lease lapsed again. The handle's next
-  exclusive acquire must then answer `Held` naming the live holder or a
-  later one, never a grant, and the takeover after it a token above every
-  token the store named, with the holder's remaining lease. A commit
+  the holder's own token: it serves them, or answers `Unavailable`
+  (nothing of the batch was applied and the renew gave its caller no
+  lease), or answers `FencedOut` naming a token above the holder's. A
+  token that was answered `FencedOut` must never be accepted again: a
+  renew after a commit that answered it must not succeed, and the same
+  commit sent again must not land. The row was not returned the token
+  such an answer names, so it never presents that token for a renew and
+  rests no step on it, and the commit and the renew may name different
+  tokens. After a refusal a new process acquires exclusively, and the
+  unfinished acquire must not stand in its way: it must be granted, or be
+  held by a token above the holder's, the dropped call's grant, and it
+  then takes the fence over, so the lease of a token a call was returned
+  is live in every case; where the refused renew left a lease that other
+  processes count, the new process is first held by the holder's own
+  token, and acquires again once every lease lapsed again. The handle's
+  next exclusive acquire must then answer `Held` naming that live holder
+  or a later one, never a grant, and the takeover after it a token above
+  every token the store named or returned, with the live holder's
+  remaining lease. A commit that carries a token the store named and no
+  call was returned must not land after that takeover. A commit
   acknowledged while no higher token was granted must stay visible to the
   end, and a refused one must show nowhere. An acquire that answers before
-  its drop point is not dropped, and that pass checks nothing more. In a
-  pass after the first, the leases the pass lets lapse may let through an
-  acquire that an earlier pass dropped: the pass's acquire is then held by
-  that grant, which must renew as the current token does, and the holder
-  takes the fence over. A pass is necessary, not proof: Core's timeout can
+  its drop point is not dropped, and that pass checks nothing more. The
+  leases a pass lets lapse may let through an acquire that an earlier pass
+  dropped: the pass's acquire is then held by that grant before its drop
+  point, the holder takes the fence over, every lease lapses again, and
+  the pass starts again at the same point. A store grants only what an
+  acquire asked for: the row fails a store that names more tokens that no
+  call was returned than the row has dropped acquires. A pass is necessary, not proof: Core's timeout can
   drop an acquire at any of its waits, and each pass sees what a handle
   keeps only as far as the acquire got by its drop point. Dropped at its
   first wait, an acquire that first waits before it has read or written
@@ -95,9 +104,13 @@ them.
   refuses, and one whose store grants the dropped call before the next
   process acquires. The handles that must fail the row answer a later
   acquire from what they kept of the dropped one (the grant it was given,
-  the decision that it may go on, the lease it read), or name a token
-  nobody was granted: in `FencedOut` to the holder's token, or as the holder
-  in `Held`. Where the handle's acquire waits before its read, as an acquire
+  the decision that it may go on, the lease it read), name a token nobody
+  was granted (in `FencedOut` to the holder's token, or as the holder in
+  `Held`), accept a token again that was answered `FencedOut`, land a
+  commit that was refused or one under a token no call was returned, or
+  grant a token nobody asked for. Handles that serve only the tokens their
+  own acquires returned must pass, and so must handles that void the
+  grant of an acquire their caller dropped, whenever they void it. Where the handle's acquire waits before its read, as an acquire
   behind a network does, those handles pass at the first wait and fail at a
   further drop point, and a drop after a time reaches the `Unavailable`
   branch.
@@ -345,14 +358,17 @@ them.
   had got at that wait: the grant the dropped call was given, a decision
   made on what it read, or the lease it read. It fails a store whose handle
   cannot acquire again after a dropped acquire. It fails a store that
-  answers a commit or a renew of a lower token `FencedOut` naming a token
-  it has not granted: while its acquire above that token is unfinished,
-  such a store serves the call or answers `Unavailable`, and answers
-  `FencedOut` only once the higher token is granted. It fails a store whose
-  unfinished acquire stands in another process's way: once no lease is live
-  after such a renew answered `Unavailable`, that process's exclusive
-  acquire must be granted, or be held by a higher token the store granted
-  meanwhile, and an `Unavailable` there fails. And it fails a store that
+  accepts a token again after it answered that token `FencedOut`: the
+  renew after a commit that answered `FencedOut` must not succeed, and the
+  same commit sent again must not land. While its acquire above a token is
+  unfinished, a store serves that token or answers `Unavailable`, and
+  answers `FencedOut` only once a higher token is granted. It fails a store
+  whose grant is not above every token it named or returned before, and a
+  store that names more tokens that no call was returned than acquires
+  were dropped. It fails a store whose unfinished acquire stands in
+  another process's way: once no lease is live after the holder's token
+  was refused, that process's exclusive acquire must be granted, or be
+  held by a token above the holder's, and an `Unavailable` there fails. And it fails a store that
   answers `Unavailable` or `FencedOut` to a commit it applied. A pass is
   necessary, not proof: Core's timeout can drop an acquire at any of its
   waits, the row drops it at the first unless your factory names further

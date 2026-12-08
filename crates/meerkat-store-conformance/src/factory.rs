@@ -125,7 +125,8 @@ pub trait HostStoreFactory: Send + Sync {
     /// first wait ([`AcquireDrop::FirstWait`]). The row runs once more for
     /// each point, in order, and each run lets every lease lapse once more
     /// (twice for a store whose refused renew leaves a lease that other
-    /// processes count).
+    /// processes count, and once more where a grant of an earlier dropped
+    /// acquire holds the fence before the drop point).
     ///
     /// The default names none, and the row then costs a store what it did:
     /// one pass, at the acquire's first wait. But an acquire that first

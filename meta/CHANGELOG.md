@@ -49,6 +49,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     this way.
   - No stored record changes, and tags are stored as before. See
     [Reading agent memory](docs/concepts/memory.mdx#reading-agent-memory).
+- A gateway start names the agents whose stored record it cannot read.
+  When a mob's store holds an agent's record in a form the running build
+  does not know (a later build wrote it, and the deployment went back to
+  this one), or a damaged one, Meerkat reads the record as unreadable for
+  that agent alone: the mob starts, its other agents are restored, and the
+  agent's name stays reserved with nothing acting on it. The gateway took
+  no notice of such an agent. It was absent from the identity bootstrap,
+  from the ready report, from `meta/status` and from the log, so it was
+  found only by a call that named it. The `meta/init` result and
+  `meta/status` now carry `unreadable_identities`: each such agent by name,
+  with what its record says of why it does not read. The gateway logs one
+  warning at ready with their count and up to 8 names, and the `/healthz`
+  JSON summary reads `degraded` and carries `unreadable_identity_count`
+  while there is one, naming none.
+  - A start that reads every record reports exactly what it reported
+    before: the fields are absent, and `/healthz` answers as it did.
+  - A readiness check that requires `ok` in the `/healthz` JSON summary
+    now fails while the mob holds such an agent, as it does for a broken
+    member. The plain-text answer stays `ok`.
+  - Nothing else changes for the agent. Its record is kept as stored and
+    reads again under a build that knows its form, and reading the list
+    builds no member and wakes none.
+  - `unreadable_identities_error` replaces the list when the read of the
+    mob's identity entries is refused: whether the mob holds such an agent
+    is then not known.
+  - See [`meta/status`](docs/api/rpc.mdx#meta%2Fstatus).
 
 ### Security
 

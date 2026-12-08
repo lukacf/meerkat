@@ -2223,21 +2223,10 @@ impl SharedScheduleTargetAdapter {
                         None,
                     ));
                 }
-                // The session stands in the schedule's own realm. A spec
-                // that names none is handed to the session host naming that
-                // realm, so no host's own default decides where a
-                // schedule's session is built. Where the service states no
-                // realm the spec is handed on as it is.
-                let in_own_realm;
-                let create = match (&create.realm_id, own_realm) {
-                    (None, Some(own_realm)) => {
-                        let mut named = create.clone();
-                        named.realm_id = Some(own_realm.as_str().to_string());
-                        in_own_realm = named;
-                        &in_own_realm
-                    }
-                    (Some(_), _) | (None, None) => create,
-                };
+                // The spec is handed to the session host as it is stored. A
+                // realm it names is the schedule's own, or the fire was
+                // refused above; where it names none, the session host
+                // places the session.
                 match self
                     .session_host
                     .materialize_session(occurrence, create)

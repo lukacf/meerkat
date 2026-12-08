@@ -653,15 +653,17 @@ impl ScheduleService {
     }
 
     /// Say which realm this service's schedules stand in: the realm of the
-    /// host that fires them, which is the realm a session the host creates
-    /// for a fire stands in when its create spec names none. A host states
-    /// it from its own persistence, never from a request. A create spec
-    /// that names another realm is refused when it is written through this
-    /// service or through the schedule tools over it
+    /// host that fires them. A host states it from its own persistence,
+    /// never from a request. A create spec that names another realm is
+    /// refused when it is written through this service or through the
+    /// schedule tools over it
     /// ([`crate::SessionMaterializationSpec::realm_refusal`]), and one
     /// stored before is not built at the fire
     /// ([`crate::SessionMaterializationSpec::fire_refusal`]); where a host
     /// states none, a spec that names any realm is refused and not built.
+    /// A spec that names no realm is not judged by it: the fire hands the
+    /// spec to the host's session host as it is stored, and that host
+    /// places the session.
     pub fn stand_in_realm(&self, realm: Option<meerkat_core::RealmId>) {
         *self
             .realm

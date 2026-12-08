@@ -3018,8 +3018,9 @@ mod tests {
         );
         assert_eq!(
             model.take_embedded(),
-            221,
-            "the first search embeds its query and every row of the scope once"
+            222,
+            "the first search embeds every row of the scope once, and its query in each of its \
+             two passes: the one that finds the scope unloaded and the one that loads it"
         );
         assert_eq!(store.hnsw_point_count(), 220);
         assert_eq!(

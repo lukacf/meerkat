@@ -880,6 +880,23 @@ pub fn start_admitted_destroy_custody() -> (
     )
 }
 
+/// How a create that destroys what it created ended without a mob
+/// ([`MobBuilder::create_or_destroy`]).
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct MobCreateFailure {
+    /// Why the create failed.
+    pub error: MobError,
+    /// `None`: the storage holds no mob of this create. Either the create
+    /// failed before it wrote the mob's creation, or it destroyed the mob it
+    /// had created. `Some`: the create wrote the mob's creation and could
+    /// not destroy the mob again, for the reason given. The storage then
+    /// still holds the mob, exactly as after a failed
+    /// [`MobBuilder::create`]: [`MobBuilder::resume`] starts it, and it
+    /// resumes at the next start of a host that restores its stores.
+    pub creation_kept: Option<MobError>,
+}
+
 /// Builder for creating or resuming a mob.
 pub struct MobBuilder {
     mode: BuilderMode,
@@ -9768,6 +9785,31 @@ impl MobBuilder {
         #[cfg(test)]
         self.bind_member_comms_identity_root_for_test();
         Self::create_boxed(self).await
+    }
+
+    /// [`Self::create`], except that a create which fails after it wrote
+    /// the mob's creation destroys that mob again before it answers: the
+    /// mob is resumed only to be torn down, with its destroy admitted before
+    /// anything of it starts, through the same destroy a running mob takes.
+    /// The host's activation hook is not asked for that teardown. Afterwards
+    /// the storage holds no mob, a later create over it succeeds, and
+    /// nothing resumes from it.
+    ///
+    /// The failure says which of the two it left
+    /// ([`MobCreateFailure::creation_kept`]). When the destroy itself could
+    /// not complete, the mob is still in the storage, as after a failed
+    /// [`Self::create`], and the caller decides what to do with that
+    /// storage.
+    ///
+    /// A process that ends between the write of the creation and the answer
+    /// destroys nothing: the mob is in the storage, as it is for
+    /// [`Self::create`].
+    #[cfg(feature = "runtime-adapter")]
+    pub async fn create_or_destroy(self) -> Result<MobHandle, MobCreateFailure> {
+        self.create().await.map_err(|error| MobCreateFailure {
+            error,
+            creation_kept: None,
+        })
     }
 
     /// Test seam: hand the members' session-scoped comms identity root to

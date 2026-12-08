@@ -22135,6 +22135,10 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     mod lineage_rows;
 
+    // What a create that answers an error leaves behind.
+    #[cfg(not(target_arch = "wasm32"))]
+    mod create_refusal_rows;
+
     /// What a conditioned release does with each answer of its read of the
     /// seat and of the roster (`MobMcpState::conditioned_release_scope`).
     /// The answers are given as the reads type them: a machine state with a

@@ -307,7 +307,9 @@ What you receive when the wait ends:
   on work item work_prepare_visit_reminder ended: the item closed.`
 - **The deadline passed first.** You get one turn that starts with `Your
   wait on work item work_prepare_visit_reminder ended: its deadline passed
-  and the item is still open.` If somebody holds a claim on the item at
+  and the item was still open then.` The words say how the item stood at
+  the deadline, so read the item before you act on a wake that comes
+  late. If somebody holds a claim on the item at
   that moment, WorkGraph also owes that holder one wake, and the host wakes
   a holder that is a session or a mob member. A member is woken whether
   the claim names it by its member owner key

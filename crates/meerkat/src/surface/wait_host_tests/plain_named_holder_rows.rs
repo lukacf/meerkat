@@ -204,7 +204,9 @@ async fn a_holder_named_by_its_plain_name_in_its_mobs_realm_is_woken_once_at_the
     assert_eq!(delivered[0].key, holders_key(&wait_id));
     assert!(
         delivered[0].prompt.starts_with("A wait on work item ")
-            && delivered[0].prompt.contains(", which you hold, ended: "),
+            && delivered[0]
+                .prompt
+                .contains(", which you held then, ended: "),
         "the words of a holder's wake: {:?}",
         delivered[0].prompt
     );

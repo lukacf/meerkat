@@ -916,7 +916,9 @@ async fn wait_opened_for_the_session(
 /// What the turn of a wait that ended at its deadline tells its waiter of
 /// the item `id`.
 fn told_the_deadline_passed(id: &str) -> String {
-    format!("Your wait on work item {id} ended: its deadline passed and the item is still open.")
+    format!(
+        "Your wait on work item {id} ended: its deadline passed and the item was still open then."
+    )
 }
 
 /// The schedule firing host ends a wait of any realm of its launch's store,
@@ -3665,8 +3667,8 @@ const HOLDERS_NAME: &str = "clerk:north";
 /// the item `id`.
 fn told_the_holder_the_deadline_passed(id: &str) -> String {
     format!(
-        "A wait on work item {id}, which you hold, ended: its deadline passed and the item is \
-         still open."
+        "A wait on work item {id}, which you held then, ended: its deadline passed and the \
+         item was still open then."
     )
 }
 

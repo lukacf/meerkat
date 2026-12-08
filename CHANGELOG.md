@@ -130,6 +130,21 @@ them.
     second reader and only ever withholds more. The description of the
     `workgraph_wait` tool, the `workgraph-workflow` skill and the WorkGraph
     guide and reference say which holders are woken.
+- The words of a wait's deadline wake say how the item stood when the
+  deadline passed. A wake is delivered after its deadline, sometimes long
+  after (a member of a stopped mob gets it when the mob runs again), and
+  nothing reads the item again then, so words in the present tense could be
+  untrue when they were read. A deadline wake now ends `its deadline passed
+  and the item was still open then` (it read `and the item is still open`),
+  and the holder's wake begins `A wait on work item <id>, which you held
+  then, ended:` (it read `which you hold`). The endings of a wait for
+  evidence and of a wait on a checklist follow: `the item had no new
+  evidence then`, `the checklist was not complete then`, `no entry had
+  gained evidence then`. The other endings, the wake's typed facts and what
+  ends a wait are unchanged. A host, a prompt or a test that matches the
+  earlier words needs the new ones; the reference says that a wake reports
+  the state at the deadline and that its reader reads the item before it
+  acts.
 
 - The WorkGraph reference and the stock `workgraph-workflow` skill say how a
   `blocked` item ends. It holds no claim and cannot take one, so it is closed

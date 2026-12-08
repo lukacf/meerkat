@@ -39,6 +39,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     is no more than seven days past, and an older wake ends as
     undeliverable and wakes nobody. A candidate launch runs no schedule
     host and so no pass: it delivers and ends none of these wakes.
+  - The words of a deadline wake are in the past tense, for the waiter and
+    for the holder alike: `its deadline passed and the item was still open
+    then`, and for the holder `which you held then`. They say how the item
+    stood at the deadline, which a wake delivered late (after a gateway was
+    down, or to a mob that was not running) would otherwise state as the
+    present. Core's changelog has the wording of every ending.
 - Agent memory: a contextual recall reads words with letters outside
   ASCII as whole words, which changes the records it selects for such
   text. Until now every character outside ASCII ended a word. A query made

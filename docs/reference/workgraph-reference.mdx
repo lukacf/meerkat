@@ -791,18 +791,23 @@ delivered, so the woken member reads the item before it acts on it.
 ### What a woken turn receives
 
 A wake is a prompt: `Your wait on work item <id> ended: the item closed.`,
-`Your wait on work item <id> ended: its deadline passed and the item is
-still open.`, or for the owner `A wait on work item <id>, which you hold,
-ended: <the same ending>.` A wait on a checklist reads `the checklist of
-work item <id>` in place of `work item <id>`. The ending is worded from the
-wake's reason and from what the wait waited for:
+`Your wait on work item <id> ended: its deadline passed and the item was
+still open then.`, or for the owner `A wait on work item <id>, which you
+held then, ended: <the same ending>.` A wait on a checklist reads `the
+checklist of work item <id>` in place of `work item <id>`. The ending is
+worded from the wake's reason and from what the wait waited for:
 
 | Wait | `condition_met` | `item_closed_first` | `deadline_passed` |
 |------|-----------------|---------------------|-------------------|
-| `closed` on the item | the item closed | (never) | its deadline passed and the item is still open |
-| `evidence` on the item | new evidence was added to the item | no new evidence was added before the item was closed | its deadline passed and the item has no new evidence |
-| `closed` on a checklist | the checklist is complete | the item itself was closed before the checklist was complete | its deadline passed and the checklist is not complete |
-| `evidence` on a checklist | an entry gained evidence | no entry gained evidence before the item itself was closed | its deadline passed and no entry gained evidence |
+| `closed` on the item | the item closed | (never) | its deadline passed and the item was still open then |
+| `evidence` on the item | new evidence was added to the item | no new evidence was added before the item was closed | its deadline passed and the item had no new evidence then |
+| `closed` on a checklist | the checklist is complete | the item itself was closed before the checklist was complete | its deadline passed and the checklist was not complete then |
+| `evidence` on a checklist | an entry gained evidence | no entry gained evidence before the item itself was closed | its deadline passed and no entry had gained evidence then |
+
+A deadline's ending is in the past tense: it says how the item stood when
+the deadline passed, and `which you held then` says who held it at that
+time. A wake can be delivered long after its deadline, and its words do not
+change with what happened to the item since.
 
 `the item closed` is said only to a wait for the close of the item itself.
 The prompt of a wait for evidence, and of a wait on a checklist, ends with

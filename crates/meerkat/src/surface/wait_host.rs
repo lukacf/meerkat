@@ -3426,8 +3426,13 @@ fn wake_not_written(error: &ScheduleDomainError) -> WakeOutcome {
 ///
 /// The words state no evidence count, no number of entries and no entry:
 /// they name the wait's item, and a wait for evidence or on a checklist is
-/// told to read it. The prompt of a wait for the close of the item itself
-/// is the words it had.
+/// told to read it.
+///
+/// A deadline's words are in the past tense. A wake is delivered after
+/// the deadline, sometimes long after, and nothing reads the item again
+/// when it is: the words say how the item stood when the deadline passed
+/// (still open then, held then by the owner that is told), not how it
+/// stands when they are read.
 fn wake_prompt(owed: &WorkWaitOwedWake) -> String {
     let wake = &owed.wake;
     // Both reduced forms omit the cause. The item itself can be readable
@@ -3464,19 +3469,19 @@ fn wake_prompt(owed: &WorkWaitOwedWake) -> String {
             WorkWaitOn::Checklist,
         ) => "no entry gained evidence before the item itself was closed",
         (WorkWaitWakeReason::DeadlinePassed, WorkWaitCondition::Closed, WorkWaitOn::Item) => {
-            "its deadline passed and the item is still open"
+            "its deadline passed and the item was still open then"
         }
         (WorkWaitWakeReason::DeadlinePassed, WorkWaitCondition::Closed, WorkWaitOn::Checklist) => {
-            "its deadline passed and the checklist is not complete"
+            "its deadline passed and the checklist was not complete then"
         }
         (WorkWaitWakeReason::DeadlinePassed, WorkWaitCondition::Evidence, WorkWaitOn::Item) => {
-            "its deadline passed and the item has no new evidence"
+            "its deadline passed and the item had no new evidence then"
         }
         (
             WorkWaitWakeReason::DeadlinePassed,
             WorkWaitCondition::Evidence,
             WorkWaitOn::Checklist,
-        ) => "its deadline passed and no entry gained evidence",
+        ) => "its deadline passed and no entry had gained evidence then",
         // A reason, condition or subject this build does not know, and a
         // close-first wake of a wait for the close of the item itself,
         // which no wait owes.
@@ -3492,7 +3497,7 @@ fn wake_prompt(owed: &WorkWaitOwedWake) -> String {
     };
     match wake.recipient.kind() {
         WorkWaitWakeRecipientKind::Owner => {
-            format!("A wait on {subject}, which you hold, ended: {ended}.{read_the_item}")
+            format!("A wait on {subject}, which you held then, ended: {ended}.{read_the_item}")
         }
         _ => format!("Your wait on {subject} ended: {ended}.{read_the_item}"),
     }
@@ -4053,10 +4058,10 @@ mod wake_prompt_rows {
         }
     }
 
-    /// A wait for the close of an item keeps the words it had: the close,
-    /// and the deadline with the item still open.
+    /// The words of a wait for the close of an item: the close, and the
+    /// deadline with the item still open then.
     #[tokio::test]
-    async fn the_prompt_of_a_wait_for_a_close_keeps_its_words() {
+    async fn the_words_of_a_wait_for_a_close() {
         let rows = Rows::new();
 
         let closed = rows.held_item("report closed in time").await;
@@ -4076,13 +4081,13 @@ mod wake_prompt_rows {
         let late = rows.held_item("report that ran late").await;
         let wait = rows.wait(&late, "closed", None).await;
         rows.time_out(&wait).await;
-        let ended = "its deadline passed and the item is still open";
+        let ended = "its deadline passed and the item was still open then";
         assert_eq!(
             rows.prompts(&wait).await,
             (
                 format!("Your wait on work item {} ended: {ended}.", late.id),
                 Some(format!(
-                    "A wait on work item {}, which you hold, ended: {ended}.",
+                    "A wait on work item {}, which you held then, ended: {ended}.",
                     late.id
                 )),
             )
@@ -4294,7 +4299,9 @@ mod wake_prompt_rows {
                     assert_eq!(facts["reason"], json!("deadline_passed"));
                     assert_eq!(facts["ended_at"], json!(owed.ended_at));
                     assert!(
-                        prompt.contains("its deadline passed and the checklist is not complete")
+                        prompt.contains(
+                            "its deadline passed and the checklist was not complete then"
+                        )
                     );
                 } else {
                     assert_eq!(facts["reason"], json!("details_not_readable"));
@@ -4352,7 +4359,7 @@ mod wake_prompt_rows {
         let late = rows.held_item("report whose source never came").await;
         let wait = rows.wait(&late, "evidence", None).await;
         rows.time_out(&wait).await;
-        let ended = "its deadline passed and the item has no new evidence";
+        let ended = "its deadline passed and the item had no new evidence then";
         assert_eq!(
             rows.prompts(&wait).await,
             (
@@ -4361,7 +4368,7 @@ mod wake_prompt_rows {
                     late.id
                 ),
                 Some(format!(
-                    "A wait on work item {}, which you hold, ended: {ended}.{READ_THE_ITEM}",
+                    "A wait on work item {}, which you held then, ended: {ended}.{READ_THE_ITEM}",
                     late.id
                 )),
             )
@@ -4384,7 +4391,7 @@ mod wake_prompt_rows {
         };
         let owners = |item: &WorkItem, ended: &str| {
             format!(
-                "A wait on the checklist of work item {}, which you hold, ended: {ended}.{READ_THE_ITEM}",
+                "A wait on the checklist of work item {}, which you held then, ended: {ended}.{READ_THE_ITEM}",
                 item.id
             )
         };
@@ -4416,7 +4423,7 @@ mod wake_prompt_rows {
         let (parent, _entry) = rows.held_checklist("checklist that runs late").await;
         let wait = rows.wait(&parent, "closed", checklist).await;
         rows.time_out(&wait).await;
-        let ended = "its deadline passed and the checklist is not complete";
+        let ended = "its deadline passed and the checklist was not complete then";
         assert_eq!(
             rows.prompts(&wait).await,
             (waiters(&parent, ended), Some(owners(&parent, ended)))
@@ -4451,7 +4458,7 @@ mod wake_prompt_rows {
             .await;
         let wait = rows.wait(&parent, "evidence", checklist).await;
         rows.time_out(&wait).await;
-        let ended = "its deadline passed and no entry gained evidence";
+        let ended = "its deadline passed and no entry had gained evidence then";
         assert_eq!(
             rows.prompts(&wait).await,
             (waiters(&parent, ended), Some(owners(&parent, ended)))

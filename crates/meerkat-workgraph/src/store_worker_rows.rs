@@ -902,3 +902,249 @@ mod why_the_work_is_not_blocked_in_place {
         );
     }
 }
+
+/// The store's own implementation of its trait, read as text.
+///
+/// Each of its methods hands the same method of the view to a blocking
+/// thread, or calls it on the caller's thread. The compiler holds a
+/// forwarder to its signature and to nothing else: a forwarder that calls
+/// another method of the same shape, or passes two arguments of one type in
+/// the other order, compiles. So the row reads the file: every method names
+/// its own operation, passes its parameters in the order they are declared,
+/// and is handed over unless it is one of the methods listed here.
+mod the_forwarders_of_the_store {
+    /// `store/sqlite_hand_over.rs`, as written.
+    const SOURCE: &str = include_str!("store/sqlite_hand_over.rs");
+
+    /// The methods that run on the caller's thread: the synchronous ones,
+    /// the calls that carry a callback of the host's, the host's own start,
+    /// opt-in and reconciliation, and the store's clock. Every other method
+    /// is handed over.
+    const ON_THE_CALLERS_THREAD: [&str; 16] = [
+        "attention_ledger_host_start",
+        "attention_ledger_host_stated",
+        "attention_weighing_ledger",
+        "attributed",
+        "audience_keeping",
+        "commit_order_step_while",
+        "get_store_time_utc",
+        "holds_order_steps",
+        "insert_item_admitted_with_fence",
+        "keeps_audiences",
+        "keeps_item_targets",
+        "kind",
+        "opt_into_named_audiences",
+        "reads_items_with_their_targets_at_once",
+        "reconcile_attention_ledger_record_for_host",
+        "wait_timer_slot",
+    ];
+
+    /// One method of the implementation: its name, the names of its
+    /// parameters in the order declared, and its body.
+    struct Method<'a> {
+        name: &'a str,
+        parameters: Vec<&'a str>,
+        body: &'a str,
+    }
+
+    /// The index just past the bracket that closes the round bracket
+    /// opened at `open`.
+    fn closed(text: &str, open: usize) -> usize {
+        let mut depth = 0usize;
+        for (at, byte) in text.bytes().enumerate().skip(open) {
+            match byte {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return at + 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("a round bracket that is never closed: {}", &text[open..]);
+    }
+
+    /// The parts of a list between its commas, where a comma inside any
+    /// bracket does not divide.
+    fn parts(list: &str) -> Vec<&str> {
+        let mut parts = Vec::new();
+        let (mut depth, mut from, mut before) = (0usize, 0usize, b' ');
+        for (at, byte) in list.bytes().enumerate() {
+            match byte {
+                b'(' | b'[' | b'{' | b'<' => depth += 1,
+                // The `>` of an arrow closes nothing.
+                b')' | b']' | b'}' => depth -= 1,
+                b'>' if before != b'-' => depth -= 1,
+                b',' if depth == 0 => {
+                    parts.push(&list[from..at]);
+                    from = at + 1;
+                }
+                _ => {}
+            }
+            before = byte;
+        }
+        parts.push(&list[from..]);
+        parts
+            .into_iter()
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .collect()
+    }
+
+    /// The name a part of an argument list begins with: `&name`,
+    /// `name.as_ref()` and `name` all begin with `name`.
+    fn begins_with(argument: &str) -> &str {
+        let argument = argument
+            .trim_start_matches('&')
+            .trim_start()
+            .trim_start_matches("mut ");
+        let end = argument
+            .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+            .unwrap_or(argument.len());
+        &argument[..end]
+    }
+
+    /// The methods of `impl WorkGraphStore for SqliteWorkGraphStore`.
+    fn methods() -> Vec<Method<'static>> {
+        let block = &SOURCE[SOURCE
+            .find("impl WorkGraphStore for SqliteWorkGraphStore {")
+            .expect("the store's implementation of its trait")..];
+        let block = &block[..block.find("\n}\n").expect("the end of the implementation")];
+        let mut methods = Vec::new();
+        // A method ends at a closing bracket of its own indentation.
+        for text in block.split("\n    }") {
+            let Some(start) = ["\n    async fn ", "\n    fn "]
+                .iter()
+                .filter_map(|opening| text.find(opening).map(|at| at + opening.len()))
+                .min()
+            else {
+                continue;
+            };
+            let text = &text[start..];
+            let open = text.find('(').expect("a parameter list");
+            let name = &text[..open];
+            let close = closed(text, open);
+            let parameters = parts(&text[open + 1..close - 1])
+                .into_iter()
+                .filter(|parameter| {
+                    !parameter
+                        .trim_start_matches("&mut ")
+                        .trim_start_matches('&')
+                        .starts_with("self")
+                })
+                .map(|parameter| {
+                    let name = parameter.split(':').next().expect("a parameter's name");
+                    name.trim().trim_start_matches("mut ")
+                })
+                .collect();
+            let body_starts = close + text[close..].find("{\n").expect("a body") + 2;
+            methods.push(Method {
+                name,
+                parameters,
+                body: &text[body_starts..],
+            });
+        }
+        methods
+    }
+
+    /// The calls of the view's operations in `body`: for each, the name of
+    /// the operation and what each argument begins with. `opening` is what
+    /// stands in front of the operation's name, in parts that white space
+    /// may separate.
+    fn operations<'a>(body: &'a str, opening: &[&str]) -> Vec<(&'a str, Vec<&'a str>)> {
+        let mut found = Vec::new();
+        let mut rest = body;
+        'calls: while let Some(at) = rest.find(opening[0]) {
+            rest = &rest[at + opening[0].len()..];
+            let mut call = rest;
+            for part in &opening[1..] {
+                match call.trim_start().strip_prefix(part) {
+                    Some(after) => call = after,
+                    None => continue 'calls,
+                }
+            }
+            let Some(after_the_dot) = call.trim_start().strip_prefix('.') else {
+                continue;
+            };
+            let open = after_the_dot.find('(').expect("an argument list");
+            let close = closed(after_the_dot, open);
+            found.push((
+                &after_the_dot[..open],
+                parts(&after_the_dot[open + 1..close - 1])
+                    .into_iter()
+                    .map(begins_with)
+                    .collect(),
+            ));
+            rest = &after_the_dot[close..];
+        }
+        found
+    }
+
+    /// Every method of the store's implementation goes to its own
+    /// operation of the view, with its own parameters in their order, and
+    /// off the caller's thread unless it is listed.
+    #[test]
+    fn every_method_of_the_store_goes_to_its_own_operation_in_its_declared_form() {
+        let methods = methods();
+        assert_eq!(
+            methods.len(),
+            96,
+            "the methods of the trait this store implements"
+        );
+
+        let mut on_the_callers_thread = Vec::new();
+        for method in &methods {
+            let handed_over = operations(method.body, &["answered(", "store"]);
+            let on_this_thread = operations(method.body, &["OnThisThread(self)"]);
+            for (operation, arguments) in handed_over.iter().chain(&on_this_thread) {
+                assert_eq!(
+                    operation, &method.name,
+                    "`{}` goes to another operation",
+                    method.name
+                );
+                assert_eq!(
+                    arguments, &method.parameters,
+                    "`{}` passes its parameters in another order, or others",
+                    method.name
+                );
+            }
+            // A method that is handed over hands over once, inside the
+            // hand-over; the fenced branch of the keyed create with targets
+            // is the one call that stays on the caller's thread beside it.
+            let hands_over = method.body.matches("hand_over(self, move |store|").count();
+            assert_eq!(
+                hands_over,
+                handed_over.len(),
+                "`{}` drives an operation outside a hand-over",
+                method.name
+            );
+            match (hands_over, on_this_thread.len()) {
+                (1, 0) => {}
+                (1, 1) if method.name == "insert_item_admitted_with_targets" => {
+                    let fenced = method
+                        .body
+                        .find("if fence.is_some()")
+                        .expect("the fenced branch");
+                    let inline = method
+                        .body
+                        .find("OnThisThread(self)")
+                        .expect("the inline call");
+                    let handed = method.body.find("hand_over(").expect("the hand-over");
+                    assert!(
+                        fenced < inline && inline < handed,
+                        "a keyed create that carries a fence stays on the caller's thread"
+                    );
+                }
+                (0, _) => on_the_callers_thread.push(method.name),
+                other => panic!("`{}` is in neither form: {other:?}", method.name),
+            }
+        }
+        on_the_callers_thread.sort_unstable();
+        assert_eq!(
+            on_the_callers_thread, ON_THE_CALLERS_THREAD,
+            "the methods that are not handed over"
+        );
+    }
+}

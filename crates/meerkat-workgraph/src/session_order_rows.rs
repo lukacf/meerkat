@@ -21,21 +21,27 @@ use std::time::Duration;
 
 use meerkat_core::store_work::{StoreWorkOwner, with_store_work_owner};
 use meerkat_core::types::{SessionId, ToolCallView};
-use meerkat_core::{AgentToolDispatcher, ToolError};
+use meerkat_core::{AgentToolDispatcher, ToolDispatchContext, ToolError};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 use crate::store_worker_rows::{HANG_GUARD, HeldWriteLock, PROMPTLY, SETTLE, opened, service_over};
 use crate::{CurrentSessionWorkGraphToolDispatcher, SqliteWorkGraphStore, WorkGraphToolSurface};
 
-/// The WorkGraph tools of one session over `store`, as a session is given
-/// them: the tool surface inside the session's adapter.
+/// The WorkGraph tools a host installs over `store`: one tool surface. A
+/// host hands the same surface to every session it builds.
+fn installed_over(store: &Arc<SqliteWorkGraphStore>) -> Arc<dyn AgentToolDispatcher> {
+    Arc::new(WorkGraphToolSurface::new(service_over(store)))
+}
+
+/// The WorkGraph tools of one session, as a session is given them: the
+/// installed surface inside the session's own adapter.
 fn tools_of_a_session(
-    store: &Arc<SqliteWorkGraphStore>,
+    installed: &Arc<dyn AgentToolDispatcher>,
     session: &str,
 ) -> Arc<CurrentSessionWorkGraphToolDispatcher> {
     Arc::new(CurrentSessionWorkGraphToolDispatcher::new(
-        Arc::new(WorkGraphToolSurface::new(service_over(store))),
+        installed.clone(),
         SessionId::parse(session).expect("a session id"),
     ))
 }
@@ -49,14 +55,54 @@ async fn call(
     name: &str,
     args: Value,
 ) -> Result<Value, ToolError> {
+    call_by(Entry::Plain, tools, name, args).await
+}
+
+/// The three ways into a dispatcher. The agent loop resolves a call's
+/// execution plan and dispatches it resolved; the other two are what a host
+/// calls directly. Each of them takes the session's place.
+#[derive(Debug, Clone, Copy)]
+enum Entry {
+    Plain,
+    WithContext,
+    Resolved,
+}
+
+/// One call through `tools` by `entry`, answered as the tool's JSON result.
+async fn call_by(
+    entry: Entry,
+    tools: &dyn AgentToolDispatcher,
+    name: &str,
+    args: Value,
+) -> Result<Value, ToolError> {
     let args = RawValue::from_string(args.to_string()).expect("raw tool arguments");
-    let outcome = tools
-        .dispatch(ToolCallView {
-            id: "call-of-an-order-row",
-            name,
-            args: &args,
-        })
-        .await?;
+    let view = ToolCallView {
+        id: "call-of-an-order-row",
+        name,
+        args: &args,
+    };
+    let context = ToolDispatchContext::default();
+    let outcome = match entry {
+        Entry::Plain => tools.dispatch(view).await?,
+        Entry::WithContext => tools.dispatch_with_context(view, &context).await?,
+        Entry::Resolved => {
+            let resolution = meerkat_core::ToolExecutionResolutionContext::new(
+                meerkat_core::ToolDeadlineChain::new(vec![
+                    meerkat_core::ToolDeadlineContributor::finite(
+                        meerkat_core::ToolDeadlineOwner::CoreToolDispatch,
+                        Duration::from_mins(10),
+                    ),
+                ])
+                .expect("a deadline chain"),
+            );
+            let plan = tools
+                .resolve_execution_plan(view, &context, &resolution)
+                .map_err(ToolError::from)?;
+            tools
+                .dispatch_resolved_with_context(view, &context, &plan)
+                .await?
+        }
+    };
     Ok(serde_json::from_str(&outcome.result.text_content()).expect("tool result as JSON"))
 }
 
@@ -124,27 +170,36 @@ async fn until_its_write_waits(owner: &StoreWorkOwner) {
 async fn the_calls_one_task_makes_through_a_sessions_tools_are_applied_in_their_order() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = opened(&dir.path().join("workgraph.sqlite3"));
-    let tools = tools_of_a_session(&store, ONE_SESSION);
+    let tools = tools_of_a_session(&installed_over(&store), ONE_SESSION);
     let tools: &dyn AgentToolDispatcher = tools.as_ref();
 
     // Two writes of one item, the second naming the revision the first
-    // leaves, as one response of a model makes them.
+    // leaves, as one response of a model makes them: seven times by each
+    // of the dispatcher's three entries.
     let (id, mut revision) = created(tools, "made").await;
-    for round in 0..20 {
+    let entries = [Entry::Plain, Entry::WithContext, Entry::Resolved];
+    for (round, entry) in entries.into_iter().cycle().take(21).enumerate() {
         let (first, second) = tokio::join!(
-            call(
+            call_by(
+                entry,
                 tools,
                 "workgraph_update",
                 retitled(&id, revision, &format!("first of round {round}")),
             ),
-            call(
+            call_by(
+                entry,
                 tools,
                 "workgraph_update",
                 retitled(&id, revision + 1, &format!("second of round {round}")),
             ),
         );
-        first.expect("the first write");
-        second.expect("the second write, which names the revision the first leaves");
+        first.unwrap_or_else(|refused| panic!("the first write by {entry:?}: {refused:?}"));
+        second.unwrap_or_else(|refused| {
+            panic!(
+                "the second write by {entry:?}, which names the revision the first leaves: \
+                 {refused:?}"
+            )
+        });
         revision += 2;
         let item = read(tools, &id).await;
         assert_eq!(item["title"], json!(format!("second of round {round}")));
@@ -196,7 +251,7 @@ async fn a_call_that_is_cut_does_not_hold_the_calls_behind_it() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("workgraph.sqlite3");
     let store = opened(&path);
-    let tools = tools_of_a_session(&store, ONE_SESSION);
+    let tools = tools_of_a_session(&installed_over(&store), ONE_SESSION);
     let (id, revision) = created(tools.as_ref(), "before the cut write").await;
 
     // A write that has the place and waits for the file's write lock.
@@ -277,8 +332,11 @@ async fn the_calls_of_two_sessions_do_not_wait_for_each_other() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("workgraph.sqlite3");
     let store = opened(&path);
-    let one = tools_of_a_session(&store, ONE_SESSION);
-    let another = tools_of_a_session(&store, ANOTHER_SESSION);
+    // One installed surface, and an adapter of its own for each session:
+    // a place kept by the surface would make the two wait for each other.
+    let installed = installed_over(&store);
+    let one = tools_of_a_session(&installed, ONE_SESSION);
+    let another = tools_of_a_session(&installed, ANOTHER_SESSION);
     let (id, revision) = created(one.as_ref(), "before the write").await;
 
     let held = HeldWriteLock::take(&path);

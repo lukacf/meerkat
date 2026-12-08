@@ -49,6 +49,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     this way.
   - No stored record changes, and tags are stored as before. See
     [Reading agent memory](docs/concepts/memory.mdx#reading-agent-memory).
+- A candidate launch (`mob_composition.authority = "candidate"`) no longer
+  moves the mob event cursor it shares with the authoritative launch, and
+  no longer writes idle-retire opt-ins to the metadata store.
+  - Its event pump wrote the cursor for every mob event it was shown, up
+    to the first end of a member private to a person. The authoritative
+    launch then resumed after those events and was never shown them. One
+    effect: the idle-retire opt-in of a member retired meanwhile was
+    released by the candidate, in the store, in the authoritative launch's
+    place.
+  - A candidate now writes the cursor for no event: every mob event it is
+    shown is shown again to the authoritative launch at its next start.
+    One `candidate launch census` warning names the first such event.
+  - A candidate attaches no idle-retire opt-in store: none it records,
+    releases or carries is written there, and its event pump releases
+    none.
+  - An authoritative launch behaves as before.
 
 ### Security
 

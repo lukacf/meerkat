@@ -12090,6 +12090,10 @@ impl MobMcpState {
             Ok(opening) => (Some(opening), None),
             Err(refusal) => (None, Some(refusal)),
         };
+        // What the create opened and what it left there, for the resolution
+        // of a create that fails ([`Self::resolve_failed_create`]).
+        let mut opened_store = None;
+        let mut creation_kept = None;
         let built = async {
             if let Some(refusal) = workgraph_refusal {
                 return Err(refusal);
@@ -12108,6 +12112,7 @@ impl MobMcpState {
             )
             .await?;
             let (storage, storage_path, fresh_file) = self.storage_for_new_mob(&mob_id).await?;
+            opened_store.clone_from(&storage_path);
             // A mobpack create is the host's own: its composition builds
             // it, when it installed one.
             let (builder, on_managed) = self
@@ -12119,24 +12124,37 @@ impl MobMcpState {
                     None,
                 )
                 .await?;
-            let handle = builder
+            // A create that fails after it wrote the mob's creation
+            // destroys that mob again before it answers.
+            let handle = match builder
                 .with_provenance(meerkat_mob::MobProvenance::Host)
-                .create()
-                .await?;
+                .create_or_destroy()
+                .await
+            {
+                Ok(handle) => handle,
+                Err(failure) => {
+                    creation_kept = failure.creation_kept;
+                    return Err(failure.error);
+                }
+            };
             Ok::<_, MobError>((handle, storage_path, on_managed))
         }
         .await;
         let (handle, storage_path, on_managed) = match built {
             Ok(built) => built,
             Err(error) => {
-                // The create ended without a mob: the id is free again in
-                // this step, and a create that waited for this one takes
-                // it.
-                self.hosted
-                    .write()
-                    .await
-                    .resolve_create_failed(&mob_id, &attempt);
-                return Err(error);
+                // The create ended without a mob of its own: its record is
+                // resolved over what it left, and a create that waited for
+                // this one takes the id when it is free.
+                return Err(self
+                    .resolve_failed_create(
+                        &mob_id,
+                        &attempt,
+                        opened_store.as_deref(),
+                        creation_kept,
+                        error,
+                    )
+                    .await);
             }
         };
         if !self
@@ -12387,6 +12405,10 @@ impl MobMcpState {
             Ok(opening) => (Some(opening), None),
             Err(refusal) => (None, Some(refusal)),
         };
+        // What the create opened and what it left there, for the resolution
+        // of a create that fails ([`Self::resolve_failed_create`]).
+        let mut opened_store = None;
+        let mut creation_kept = None;
         let built = async {
             if let Some(refusal) = workgraph_refusal {
                 return Err(refusal);
@@ -12439,6 +12461,7 @@ impl MobMcpState {
                 .await?;
             }
             let (storage, storage_path, fresh_file) = self.storage_for_new_mob(&mob_id).await?;
+            opened_store.clone_from(&storage_path);
             let child = owner_bridge_session_authority.as_ref().is_some_and(
                 |(_, destroy_on_owner_archive, _, _)| {
                     child_tool_policy::is_child_mob(*destroy_on_owner_archive)
@@ -12497,20 +12520,36 @@ impl MobMcpState {
                 builder = builder.with_callback_claim_verifier(claim_verifier);
             }
             let creation = provenance.clone();
-            let handle = builder.with_provenance(provenance).create().await?;
+            // A create that fails after it wrote the mob's creation
+            // destroys that mob again before it answers.
+            let handle = match builder
+                .with_provenance(provenance)
+                .create_or_destroy()
+                .await
+            {
+                Ok(handle) => handle,
+                Err(failure) => {
+                    creation_kept = failure.creation_kept;
+                    return Err(failure.error);
+                }
+            };
             Ok::<_, MobError>((handle, storage_path, on_managed, creation))
         }
         .await;
         let (handle, storage_path, on_managed, creation) = match built {
             Ok(built) => built,
             Err(error) => {
-                // The create ended without a mob: the id is free again in
-                // this step.
-                self.hosted
-                    .write()
-                    .await
-                    .resolve_create_failed(&mob_id, &attempt);
-                return Err(error);
+                // The create ended without a mob of its own: its record is
+                // resolved over what it left.
+                return Err(self
+                    .resolve_failed_create(
+                        &mob_id,
+                        &attempt,
+                        opened_store.as_deref(),
+                        creation_kept,
+                        error,
+                    )
+                    .await);
             }
         };
         let incarnation = handle.live_incarnation();
@@ -13552,8 +13591,9 @@ impl MobMcpState {
     /// default mob's store is its declaration's and is never looked for.
     /// Only a regular file is a store here, as in the census.
     /// A store that holds no mob (its event log is empty and no creation
-    /// record names a mob: what a create of this state leaves when it
-    /// fails before it wrote a creation) is not listed, and the create
+    /// record names a mob: what a create leaves whose process ended before
+    /// it wrote a creation; a create that fails removes the store it made)
+    /// is not listed, and the create
     /// takes the file over; the look opens the store once to read that. A
     /// store whose empty log lost the creation its record names is listed,
     /// and its load quarantines it. One window stays: a file placed between
@@ -13583,8 +13623,8 @@ impl MobMcpState {
             // No store file is there for a census to list.
             _ => return,
         }
-        // A store that holds no mob is no stored mob's. A create of this
-        // state that failed before it wrote a creation leaves one, and the
+        // A store that holds no mob is no stored mob's. A create whose
+        // process ended before it wrote a creation leaves one, and the
         // next create under the id takes that file over, as it did before
         // this look existed. A store whose log is empty while its creation
         // record still names a mob has lost its creation: it is listed,
@@ -13659,6 +13699,129 @@ impl MobMcpState {
         drop(hosted);
         self.workgraph_host_start(mob_id).await;
         true
+    }
+
+    /// The create that holds `attempt` ended without a mob of its own:
+    /// resolve its record over what the create left at `store`, the store
+    /// file it opened (`None`: a mob in memory), and answer the caller.
+    ///
+    /// The record is resolved as failed, which frees the id, only over a
+    /// place that holds no mob:
+    ///
+    /// - The file holds no mob (the create wrote none, or it destroyed the
+    ///   mob it had written): the file is removed and the id is free again
+    ///   in this step. The caller is answered the create's own failure, and
+    ///   a retry is a create.
+    /// - The file still holds the mob the create wrote and could not destroy
+    ///   again (`creation_kept`, the reason): the store is kept as found.
+    ///   In one step under the hosted set's lock the create's record is
+    ///   released and the file is listed and quarantined, so the id is never
+    ///   free while the file holds a mob, and nothing starts that mob on its
+    ///   own: only an explicit retry of the store's restore does
+    ///   ([`Self::mob_restore_retry`]). The caller is answered the
+    ///   quarantine, whose cause is why the mob could not be destroyed; the
+    ///   create's own failure is logged with the mob's id.
+    /// - The file holds a mob this create did not write (a store put at the
+    ///   place between the create's look and its open): the create's record
+    ///   is released and the file is listed in the same step, as the census
+    ///   lists a store it missed. The caller is answered the create's own
+    ///   failure.
+    ///
+    /// The declared store of the host's default mob is its launch's: it is
+    /// never removed, listed or quarantined here, and its record goes back
+    /// to waiting for the launch's next serve.
+    async fn resolve_failed_create(
+        &self,
+        mob_id: &MobId,
+        attempt: &Arc<hosted_set::AttemptToken>,
+        store: Option<&Path>,
+        creation_kept: Option<MobError>,
+        error: MobError,
+    ) -> MobError {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(path) = store.filter(|path| !self.hosted.is_default_store(path))
+            && self.failed_create_left_a_mob_at(path).await
+        {
+            let listed_under = self.census_mob_id(path).await;
+            let Some(kept) = creation_kept else {
+                let mut hosted = self.hosted.write().await;
+                hosted.resolve_create_failed(mob_id, attempt);
+                hosted.list(path, &listed_under);
+                return error;
+            };
+            tracing::warn!(
+                mob_id = %mob_id,
+                store = %path.display(),
+                error = %error,
+                "a mob create failed and the mob it had created could not be destroyed again: \
+                 its store is kept as found and quarantined"
+            );
+            let quarantine = StoreQuarantine {
+                mob_id: Some(mob_id.clone()),
+                class: meerkat_mob::MobQuarantineClass::ResumeRefused,
+                cause: kept,
+            };
+            let mut hosted = self.hosted.write().await;
+            hosted.resolve_create_failed(mob_id, attempt);
+            if hosted.list(path, &listed_under)
+                && let hosted_set::LoadAdmission::Admitted { attempt: load, .. } =
+                    hosted.admit_load_at(path)
+            {
+                let quarantined = hosted.resolve_attempt(path, Err(quarantine));
+                drop(load);
+                if let Err(quarantined) = quarantined {
+                    return quarantined;
+                }
+            }
+            return error;
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = store;
+        if let Some(kept) = creation_kept {
+            tracing::warn!(
+                mob_id = %mob_id,
+                error = %kept,
+                "a failed mob create could not destroy the mob it had created"
+            );
+        }
+        self.hosted
+            .write()
+            .await
+            .resolve_create_failed(mob_id, attempt);
+        error
+    }
+
+    /// Whether the store file at `path`, which a create that failed had
+    /// opened, still holds a mob. A file that holds none (an empty event
+    /// log and no live creation record: the create wrote no creation, or
+    /// the mob it wrote was destroyed again) is removed here, as the census
+    /// sweeps an empty store; a file that is not there holds none either.
+    /// A store that cannot be read is answered as holding a mob: it is kept.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn failed_create_left_a_mob_at(&self, path: &Path) -> bool {
+        match tokio::fs::symlink_metadata(path).await {
+            Ok(metadata) if metadata.file_type().is_file() => {}
+            // No store file is there: nothing holds a mob.
+            _ => return false,
+        }
+        let holds_no_mob = match self.open_mob_store(path) {
+            Ok(storage) => {
+                matches!(storage.is_event_log_empty().await, Ok(true))
+                    && matches!(storage.unfinalized_creation_mob().await, Ok(None))
+            }
+            Err(_) => false,
+        };
+        if !holds_no_mob {
+            return true;
+        }
+        if let Err(error) = Self::remove_storage_files(Some(path)).await {
+            tracing::error!(
+                store = %path.display(),
+                error = %error,
+                "the store file of a failed create holds no mob and was not removed"
+            );
+        }
+        false
     }
 
     /// A create built a mob and its record no longer holds the create:
@@ -57603,11 +57766,10 @@ mod tests {
         }
 
         /// A create of this state that fails after it made its store, and
-        /// before it wrote a creation, leaves a store that holds no mob
-        /// (here: a definition without a profile, which the mob's own
-        /// create refuses). The same id is free for the next create: the
-        /// store a failed create left is no stored mob's, under the
-        /// on-demand policy as under the eager one.
+        /// before it wrote a creation, removes that store again: it holds
+        /// no mob (here: a definition without a profile, which the mob's
+        /// own create refuses). The same id is free for the next create,
+        /// under the on-demand policy as under the eager one.
         async fn a_failed_create_leaves_its_id_free(policy: MobRestorePolicy, id: &str) {
             let svc = Arc::new(MockSessionSvc::new());
             let root = tempfile::tempdir().expect("tempdir");
@@ -57627,8 +57789,8 @@ mod tests {
             );
             assert_eq!(
                 mob_store_files(root.path()),
-                1,
-                "the failed create left the store it made under the root"
+                0,
+                "the failed create removed the store it made under the root"
             );
 
             let created = state

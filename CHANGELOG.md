@@ -35,7 +35,46 @@ them.
 
 ## [Unreleased]
 
+### Added
+
+- `MobBuilder::create_or_destroy` (`meerkat-mob`): a create that destroys
+  the mob it created when it fails after it wrote the mob's creation. The
+  mob is resumed only to be torn down, with its destroy admitted before
+  anything of it starts, and the host's activation hook is not asked. The
+  failure is a `MobCreateFailure`: the create's own error, and
+  `creation_kept`, which is set when that destroy could not complete and the
+  storage still holds the mob. `MobBuilder::create` is unchanged for such a
+  failure: it leaves the mob created and not started, and a retry is
+  `MobBuilder::resume`.
+
 ### Fixed
+
+- A mob create that answers an error leaves no mob behind. Through the
+  hosted mob set (the mob tools, `mob/create`, mobpack creates, a
+  session's delegation mob, temporary councils), a create that failed after
+  it wrote the mob's creation record left that mob in its store: the next
+  create under the id answered that the mob exists, or the quarantine of
+  its store, and a restart restored and ran a mob that no create had
+  answered for. Two causes were common: the supervisor's participant name
+  was still held by a live mob under the same id
+  (`ParticipantNameOccupied`), and the host's activation hook refused. Now:
+  - The supervisor's participant name is claimed before the create writes
+    anything, also for a direct `MobBuilder::create`. A create refused at
+    the name writes nothing, and the same create succeeds once the holder
+    has ended, as the refusal's text says.
+  - A create that fails later destroys the mob it created before it
+    answers, and the store file it made is removed. The caller is answered
+    the create's own failure, and a retry is a create.
+  - When that destroy cannot complete, the create answers
+    `MobError::MobQuarantined` (`resume_refused`), whose cause is why the
+    mob could not be destroyed: the store is kept as found, the id is not
+    free, and nothing starts the mob without an explicit retry of its
+    restore.
+  - A create that fails before it wrote a creation no longer leaves an
+    empty store file under the persistent root.
+
+  A create whose process ends before it answered may still have created
+  the mob: the next start restores it, and a retry answers that it exists.
 
 - Replaying the same `RecoverRosterMemberRetiring` signal now leaves the
   complete member state and topology epoch unchanged. The first recovery

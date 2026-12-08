@@ -382,6 +382,12 @@ async fn a_refused_mobpack_create_leaves_nothing_for_its_retry_to_adopt() {
 /// store is kept as found and quarantined, the id is not free, and nothing
 /// starts the mob on its own. An explicit retry of the store's restore and
 /// a destroy then clear it.
+///
+/// The teardown is kept from completing without any timing: the hook that
+/// refuses the create parks the next read of the mob's store, which is the
+/// teardown's first step. While it is parked the create's own supervisor
+/// route is already given up, so a mob built outside the set takes the
+/// supervisor name, and the teardown's resume is then refused at that name.
 #[tokio::test]
 async fn a_create_whose_mob_could_not_be_destroyed_keeps_the_store_quarantined() {
     const MOB: &str = row_id!("refused-kept");
@@ -389,15 +395,17 @@ async fn a_create_whose_mob_could_not_be_destroyed_keeps_the_store_quarantined()
     let root = tempfile::tempdir().expect("tempdir");
     let state = restored_state(&svc, root.path());
     let mob_id = MobId::from(MOB);
-    // The hook refuses the create, and makes the session store answer that
-    // it cannot serve the one listing the mob's teardown needs.
+    let store = MobMcpState::persistent_storage_path(
+        &MobMcpState::persistent_mob_root(root.path()),
+        &mob_id,
+    );
     let refuse = Arc::new(AtomicBool::new(true));
     let hook_refuse = Arc::clone(&refuse);
-    let hook_svc = Arc::clone(&svc);
+    let (parked_tx, mut parked_rx) = tokio::sync::mpsc::unbounded_channel();
     let hook: meerkat_mob::MobBeforeActivation = Arc::new(move |_handle| {
         let refused = hook_refuse.load(Ordering::SeqCst);
         if refused {
-            hook_svc.fail_next_lists(1);
+            let _ = parked_tx.send(meerkat_mob::park_next_store_read_for_test(&store));
         }
         Box::pin(async move {
             if refused {
@@ -413,17 +421,39 @@ async fn a_create_whose_mob_could_not_be_destroyed_keeps_the_store_quarantined()
         .set_before_activation(hook)
         .expect("bind the activation hook");
 
-    let refused = state.mob_create_definition(explicit_definition(MOB)).await;
+    let take_the_name = async {
+        let mut parked = parked_rx
+            .recv()
+            .await
+            .expect("the hook parked the next read of the store");
+        assert!(
+            parked.opened().await,
+            "the teardown's first read of the store is parked"
+        );
+        let holder = hold_supervisor_name(&svc, MOB).await;
+        parked.release();
+        holder
+    };
+    let (refused, holder) = tokio::join!(
+        state.mob_create_definition(explicit_definition(MOB)),
+        take_the_name
+    );
+    // The caller sees the quarantine of the kept store. Its cause is why
+    // the mob could not be destroyed again; the create's own failure (the
+    // hook's refusal) is in the host's log.
+    let Err(MobError::MobQuarantined {
+        mob_id: quarantined,
+        class,
+        cause,
+    }) = &refused
+    else {
+        panic!("the create answers that its store is kept and quarantined: {refused:?}");
+    };
+    assert_eq!(quarantined, &mob_id);
+    assert_eq!(*class, meerkat_mob::MobQuarantineClass::ResumeRefused);
     assert!(
-        matches!(
-            &refused,
-            Err(MobError::MobQuarantined {
-                mob_id: quarantined,
-                class: meerkat_mob::MobQuarantineClass::ResumeRefused,
-                ..
-            }) if quarantined == &mob_id
-        ),
-        "the create answers that its store is kept and quarantined: {refused:?}"
+        matches!(cause.as_ref(), MobError::ParticipantNameOccupied { .. }),
+        "the cause is why the mob could not be destroyed again: {cause:?}"
     );
     assert_eq!(store_files(root.path()), 1, "the store is kept as found");
     let inventory = state.mob_inventory().await.expect("the inventory");
@@ -438,6 +468,7 @@ async fn a_create_whose_mob_could_not_be_destroyed_keeps_the_store_quarantined()
     );
 
     refuse.store(false, Ordering::SeqCst);
+    end_holder(holder).await;
     let again = state.mob_create_definition(explicit_definition(MOB)).await;
     assert!(
         matches!(&again, Err(MobError::MobQuarantined { .. })),

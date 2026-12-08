@@ -612,6 +612,48 @@ def main():
     ):
         refused(f"an exclude entry in a form this tool does not read: {what}", LIB, f"holds {entry!r}: {forms}", excluded=[entry])
 
+    # What the tool cannot answer for, it does not pass. Cargo drops white
+    # space at the end of an entry: read with it, a name would match no
+    # file here and a source a build reads in the package Cargo makes.
+    review = {"extra": {"later_review.rs": "pub fn later() {}\n"}}
+    for entry, what in (("/src/**/*_review.rs ", "at its end"), (" /src/**/*_review.rs", "at its start")):
+        refused(
+            f"an exclude entry with white space {what}",
+            LIB + "\npub mod later_review;\n",
+            f"holds {entry!r}: an entry begins and ends without white space",
+            excluded=[*both, entry],
+            **review,
+        )
+    # With `include` set, Cargo does not read `exclude` at all.
+    refused(
+        "a manifest that sets `[package] include`",
+        LIB,
+        "sets `[package] include`: Cargo then does not read `exclude`",
+        cargo=manifest(both).replace("# What the package leaves out.\n", 'include = ["/src/"]\n# What the package leaves out.\n'),
+    )
+    # An include is read wherever it stands and however it is laid out, and
+    # one whose path is not written out stops check where a build reads it.
+    refused(
+        "an include laid out over several lines, with the comma that closes its path",
+        LIB + '\npub const ROWS: &str = include_str!(\n    "one_tests.rs",\n);\n',
+        f"lib.rs:{lines + 2} includes /src/one_tests.rs, a test module file, from code outside every test module",
+        excluded=both,
+    )
+    refused(
+        "an include in an attribute",
+        LIB + '\n#[doc = include_str!("one_tests.rs")]\npub fn documented() {}\n',
+        f"lib.rs:{lines + 2} includes /src/one_tests.rs, a test module file, from code outside every test module",
+        excluded=both,
+    )
+    built = 'pub const ROWS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/one_tests.rs"));\n'
+    refused(
+        "an include whose path is not one string written out, in code a build reads",
+        LIB + "\n" + built,
+        f"lib.rs:{lines + 2} includes a path that is not one string written out, from code outside every test module",
+        excluded=both,
+    )
+    accepted("an include whose path is not one string written out, in a test module", LIB, extra={"two_tests.rs": TESTS + built}, excluded=both)
+
     # apply: the missing lines in order, after what the tool does not judge;
     # a file a build of the package reads leaves the list.
     fixture = Crate(tool, LIB + "\n#[cfg(test)]\nmod three_tests;\n", excluded=["/tests/", "/src/plain.rs", "/src/two_tests.rs"], **third)

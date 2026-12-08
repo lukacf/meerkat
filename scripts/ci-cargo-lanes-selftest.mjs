@@ -5,7 +5,7 @@
 // BuildBuddy mode violated: a build-relevant change always yields lanes.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { basename, dirname, join, relative, resolve } from "node:path";
@@ -62,6 +62,7 @@ import {
   readerEntryParts,
   readerLibraryParts,
   readerRows,
+  rustLineCounts,
   touchesGuardLane,
   withTestFeatures,
 } from "./ci-cargo-lanes.mjs";
@@ -5317,6 +5318,106 @@ for (const path of [
     "Core's own rustdoc rows are no downstream rows",
   );
   assert.deepEqual(meta.row_products.rustdoc.filter((row) => row.downstream), [], "without a Core change no rustdoc row is downstream");
+}
+
+// The cost model's line counts. A count is one more than a file's line
+// feeds, summed over every `.rs` file under the directory outside `target`,
+// `node_modules` and dot entries: what splitting each file's text at "\n"
+// gives, which is how the planner counted before it counted bytes. The
+// counts are kept by each directory's listing, so an unchanged directory is
+// not read again and the kept count is the one a plan uses; a file that
+// changes, whatever its size and modification time say, is counted again;
+// and a cache that does not parse, or cannot be written, costs a recount and
+// nothing else. On this checkout every package's count in a plan is the
+// split count of its directory.
+{
+  const splitCount = (dir) => {
+    let lines = 0;
+    const stack = [dir];
+    while (stack.length) {
+      const current = stack.pop();
+      if (!existsSync(current)) continue;
+      for (const entry of readdirSync(current, { withFileTypes: true })) {
+        if (entry.name === "target" || entry.name === "node_modules" || entry.name.startsWith(".")) continue;
+        const full = join(current, entry.name);
+        if (entry.isDirectory()) stack.push(full);
+        else if (entry.isFile() && entry.name.endsWith(".rs")) lines += readFileSync(full, "utf8").split("\n").length;
+      }
+    }
+    return lines;
+  };
+  const scratch = mkdtempSync(join(tmpdir(), "ci-lanes-line-counts-"));
+  try {
+    const tree = join(scratch, "tree");
+    const write = (path, content) => {
+      mkdirSync(dirname(join(tree, path)), { recursive: true });
+      writeFileSync(join(tree, path), content);
+    };
+    write("a/src/lib.rs", "fn a() {}\n\nfn b() {}\n");
+    write("a/src/empty.rs", "");
+    write("a/src/no_final_line_feed.rs", "fn c() {}");
+    write("a/src/crlf.rs", "one\r\ntwo\r\n");
+    // Bytes that are no UTF-8 around line feeds: a lone 0xff, a lead byte
+    // without its continuation, and a three-byte character cut short.
+    write("a/src/not_utf8.rs", Buffer.from([0x66, 0x6e, 0xff, 0x0a, 0xc3, 0x0a, 0xe2, 0x82, 0x0a]));
+    write("a/src/nested/deep.rs", "x\ny\n");
+    write("a/target/skipped.rs", "1\n2\n3\n");
+    write("a/node_modules/skipped.rs", "1\n2\n");
+    write("a/.hidden/skipped.rs", "1\n");
+    write("a/src/.hidden.rs", "1\n");
+    write("a/src/notes.txt", "1\n2\n");
+    write("b/lib.rs", "only\n");
+    // A whole-second modification time, so the rewrite below can restore it
+    // exactly.
+    const lib = join(tree, "a/src/lib.rs");
+    const modified = new Date("2020-01-01T00:00:00Z");
+    utimesSync(lib, modified, modified);
+    const dirs = [["a", join(tree, "a")], ["b", join(tree, "b")], ["absent", join(tree, "absent")]];
+    const expected = [["a", 4 + 1 + 1 + 3 + 4 + 3], ["b", 2], ["absent", 0]];
+    assert.deepEqual(dirs.map(([name, dir]) => [name, splitCount(dir)]), expected, "the fixture's split counts");
+    const cache = join(scratch, "cache", "counts.json");
+    assert.deepEqual([...rustLineCounts(dirs, cache)], expected, "counted bytes give the split counts");
+    const stored = statSync(cache).ino;
+    assert.deepEqual([...rustLineCounts(dirs, cache)], expected, "and so does the kept count");
+    assert.equal(statSync(cache).ino, stored, "an unchanged tree leaves the cache as it is");
+    // The kept count is what an unchanged directory gets.
+    const kept = JSON.parse(readFileSync(cache, "utf8"));
+    assert.deepEqual(Object.keys(kept.directories).sort(), dirs.map(([, dir]) => dir).sort(), "one entry per directory");
+    kept.directories[join(tree, "a")].lines = 999;
+    writeFileSync(cache, JSON.stringify(kept));
+    assert.deepEqual([...rustLineCounts(dirs, cache)], [["a", 999], ["b", 2], ["absent", 0]], "a directory whose listing is unchanged is not read again");
+    // A file rewritten with the same size and its old modification time, but
+    // another number of lines: its change time differs, so it is counted.
+    const before = statSync(lib);
+    writeFileSync(lib, "fn a() {} fn b() {}\n\n");
+    utimesSync(lib, modified, modified);
+    assert.deepEqual([statSync(lib).size, statSync(lib).mtimeMs], [before.size, before.mtimeMs], "the rewritten file has its old size and modification time");
+    assert.deepEqual([...rustLineCounts(dirs, cache)], [["a", 15], ["b", 2], ["absent", 0]], "a changed file is counted again");
+    // A new file, and a directory that appears.
+    write("b/more.rs", "1\n2\n3\n");
+    write("absent/lib.rs", "now here\n");
+    assert.deepEqual([...rustLineCounts(dirs, cache)], [["a", 15], ["b", 6], ["absent", 2]]);
+    assert.deepEqual(dirs.map(([name, dir]) => [name, splitCount(dir)]), [["a", 15], ["b", 6], ["absent", 2]], "the split counts agree after the changes");
+    // A cache that does not parse, one of another version, and one that
+    // cannot be written.
+    writeFileSync(cache, "not json");
+    assert.deepEqual([...rustLineCounts(dirs, cache)], [["a", 15], ["b", 6], ["absent", 2]], "a cache that does not parse is counted over");
+    assert.equal(JSON.parse(readFileSync(cache, "utf8")).version, 1, "and written anew");
+    const other = JSON.parse(readFileSync(cache, "utf8"));
+    for (const entry of Object.values(other.directories)) entry.lines = 1;
+    writeFileSync(cache, JSON.stringify({ ...other, version: 2 }));
+    assert.deepEqual([...rustLineCounts(dirs, cache)], [["a", 15], ["b", 6], ["absent", 2]], "a cache of another version is not read");
+    writeFileSync(join(scratch, "file"), "");
+    assert.deepEqual([...rustLineCounts(dirs, join(scratch, "file", "counts.json"))], [["a", 15], ["b", 6], ["absent", 2]], "a cache that cannot be written costs only the counting");
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+  const plan = planFor(["docs/reference/build-and-ci.mdx"]);
+  const unlike = [...WORKSPACE_BY_NAME.values()]
+    .map((pkg) => [pkg.name, plan.package_model[pkg.name]?.lines, splitCount(dirname(pkg.manifest_path))])
+    .filter(([, planned, split]) => planned !== split);
+  assert.deepEqual(unlike, [], "every package's planned line count is the split count of its directory");
+  assert.ok(Object.keys(plan.package_model).length === WORKSPACE_BY_NAME.size && WORKSPACE_BY_NAME.size > 0, "the plan models every workspace package");
 }
 
 // Bad arguments fail loudly.

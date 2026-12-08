@@ -253,6 +253,30 @@ else
   bad "sync-meerkat-dogma-skill-docs Makefile target missing"
 fi
 
+# The lane rows' two groups are both run.
+# --lane-rows selects one group of the rows that run the TLC lane, and a
+# group no target ran would drop its rows with every check green. The
+# Makefile runs `witness` in path-classifier-selftest-gates and `parts` in
+# tlc-lane-selftest; path-classifier-selftest runs both of those targets;
+# `make ci` and `make ci-smoke` run path-classifier-selftest; and CI runs it
+# in a job.
+echo "lane row groups are both run:"
+# make_recipe <target>: the recipe lines of that Makefile target.
+make_recipe() {
+  awk -v target="$1:" '$0 == target || index($0, target " ") == 1 { on = 1; next } on && /^\t/ { print; next } on { exit }' Makefile
+}
+if make_recipe path-classifier-selftest-gates | grep -Fq 'scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows witness' \
+  && make_recipe tlc-lane-selftest | grep -Fq 'scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows parts' \
+  && make_recipe path-classifier-selftest | grep -Eq '(^| )path-classifier-selftest-gates( |$)' \
+  && make_recipe path-classifier-selftest | grep -Eq '(^| )tlc-lane-selftest( |$)' \
+  && grep -E '^ci:' Makefile | grep -Eq ' path-classifier-selftest( |$)' \
+  && grep -E '^ci-smoke:' Makefile | grep -Eq ' path-classifier-selftest( |$)' \
+  && grep -Fxq '        run: make path-classifier-selftest' .github/workflows/ci.yml; then
+  ok "the witness and parts groups of the lane rows each have a Make target, path-classifier-selftest runs both, and make ci, make ci-smoke and CI run it"
+else
+  bad "a group of the lane rows has no Make target, is left out of path-classifier-selftest, or that target is left out of make ci, make ci-smoke or CI"
+fi
+
 # ── #221: TLC lane fails closed when tlc is absent ───────────────────────────
 echo "#221 machine-verify TLC lane fails closed without tlc:"
 if grep -Fq 'tlc not on PATH but this lane advertises TLC-backed verification' \

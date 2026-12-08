@@ -1258,11 +1258,12 @@ jobs:
     # pull-request execution budget (CI_MAX_EXEC_SECONDS) either way, but a
     # budget failure is reported while a cancelled row is a failed lane.
     # One kind of row is not sized by its event: a row that names
-    # meerkat-meta and lints every target runs ONE build job (see the swap
-    # step below), so its two long checks, the library and the library
-    # test target, run one after the other on one processor. Where such a
-    # row ended, its lint took 80m 59s on a pull request (run 45369560555,
-    # second attempt) and 109m 35s on a push (run 45267846643). Its first
+    # meerkat-meta and lints every target runs ONE build job on a hosted
+    # runner (see the swap step and the lint step below), so its two long
+    # checks, the library and the library test target, run one after the
+    # other on one processor. Where such a row ended, its lint took 80m 59s
+    # on a pull request (run 45369560555, second attempt) and 109m 35s on a
+    # push (run 45267846643). Its first
     # six executions on a pull request, in four runs, were that one result
     # and five cut at 90 minutes, two of them in the row's last targets.
     # Cold, after a release version bump, the old 150 minutes cut it on
@@ -1271,7 +1272,9 @@ jobs:
     # finished 78 minutes later, so about 175-230 minutes.
     # That row gets 300 minutes on every event: an estimate from those job
     # logs and results, not a guarantee. The limit selects the
-    # row by the swap step's condition.
+    # row by the swap step's condition. On a runner with 48 GiB of memory
+    # or more the row runs eight build jobs (the lint step), and keeps the
+    # same limit until such a run has been measured.
     timeout-minutes: ${{ contains(matrix.packages, '-p meerkat-meta') && contains(matrix.targets, '--all-targets') && 300 || (github.event_name == 'pull_request' && 90 || 120) }}
     strategy:
       fail-fast: false
@@ -1331,6 +1334,20 @@ jobs:
       # with one more condition, and ONE build job in the lint step, so that
       # the two checks cannot overlap. The lint command is unchanged, and
       # neither added step can fail a lane or pass one.
+      #
+      # One job is for a runner of that size. On main push 48078938837 the
+      # meta+2 row ran on a runner with 30 processors and 117.9 GiB, and the
+      # one job made its 258 units of meerkat-meta (the library, its test
+      # target, ten bins twice, 13 examples and 223 test targets) run one
+      # after another: the lint step took 11,232 s, 2,900 s of it the
+      # library alone, with 16.12 GiB in use at the most. So the lint step
+      # reads the runner's memory: below 48 GiB one job, as before; from
+      # 48 GiB on eight, a first value chosen with care, since the memory
+      # of the small units side by side is not measured yet (the step
+      # after the lint prints the most that was in use). With eight jobs
+      # the library and its test target are checked side by side and the
+      # small units behind the library seven at a time: an estimate of 60
+      # to 100 minutes for the row, not a measurement.
       #
       # The condition below selects two kinds of rows. The row names here
       # are examples; the planner (scripts/ci-cargo-lanes.mjs) plans them.
@@ -1397,11 +1414,14 @@ jobs:
           # their lib and bin targets (--lib --bins), since their tests run
           # on the push, which lints every target.
           TARGETS: ${{ matrix.targets }}
-          # One build job for the row that names meerkat-meta and lints every
-          # target (see the swap step above): its library and its library
-          # test target are then checked one after the other, never side by
-          # side.
+          # The row that names meerkat-meta and lints every target (see the
+          # swap step above) gets its build-job count from the runner's
+          # memory. Below 48 GiB it is one, so that the row's library and
+          # its library test target are checked one after the other, never
+          # side by side. From 48 GiB on it is eight.
           META_ROW: ${{ contains(matrix.packages, '-p meerkat-meta') && contains(matrix.targets, '--all-targets') }}
+          # The file the step reads the runner's memory from.
+          MEMINFO: /proc/meminfo
         run: |
           set -euo pipefail
           [[ -n "${PACKAGES}" ]] || { echo "::error::empty package list in a clippy lane"; exit 1; }
@@ -1410,7 +1430,13 @@ jobs:
             *) echo "::error::unexpected clippy targets '${TARGETS}'"; exit 1 ;;
           esac
           if [[ "${META_ROW}" == "true" ]]; then
-            export CARGO_BUILD_JOBS=1
+            mem_kib="$(awk '/^MemTotal:/ { print $2; exit }' "${MEMINFO}" 2>/dev/null || true)"
+            if [[ "${mem_kib}" =~ ^[0-9]+$ ]] && ((10#${mem_kib} >= 48 * 1024 * 1024)); then
+              export CARGO_BUILD_JOBS=8
+            else
+              export CARGO_BUILD_JOBS=1
+            fi
+            echo "meerkat-meta row: ${CARGO_BUILD_JOBS} build job(s), by the runner's memory (${mem_kib:-not read} KiB)"
           fi
           # shellcheck disable=SC2086
           ./scripts/repo-cargo clippy ${PACKAGES} --no-deps ${TARGETS} --all-features -- -D warnings
@@ -1587,11 +1613,14 @@ jobs:
         env:
           PACKAGES: ${{ matrix.packages }}
           TARGETS: ${{ matrix.targets }}
-          # One build job for the row that names meerkat-meta and lints every
-          # target (see the swap step above): its library and its library
-          # test target are then checked one after the other, never side by
-          # side.
+          # The row that names meerkat-meta and lints every target (see the
+          # swap step above) gets its build-job count from the runner's
+          # memory. Below 48 GiB it is one, so that the row's library and
+          # its library test target are checked one after the other, never
+          # side by side. From 48 GiB on it is eight.
           META_ROW: ${{ contains(matrix.packages, '-p meerkat-meta') && contains(matrix.targets, '--all-targets') }}
+          # The file the step reads the runner's memory from.
+          MEMINFO: /proc/meminfo
         run: |
           set -euo pipefail
           [[ -n "${PACKAGES}" ]] || { echo "::error::empty package list in a clippy lane"; exit 1; }
@@ -1600,7 +1629,13 @@ jobs:
             *) echo "::error::unexpected clippy targets '${TARGETS}'"; exit 1 ;;
           esac
           if [[ "${META_ROW}" == "true" ]]; then
-            export CARGO_BUILD_JOBS=1
+            mem_kib="$(awk '/^MemTotal:/ { print $2; exit }' "${MEMINFO}" 2>/dev/null || true)"
+            if [[ "${mem_kib}" =~ ^[0-9]+$ ]] && ((10#${mem_kib} >= 48 * 1024 * 1024)); then
+              export CARGO_BUILD_JOBS=8
+            else
+              export CARGO_BUILD_JOBS=1
+            fi
+            echo "meerkat-meta row: ${CARGO_BUILD_JOBS} build job(s), by the runner's memory (${mem_kib:-not read} KiB)"
           fi
           # shellcheck disable=SC2086
           ./scripts/repo-cargo clippy ${PACKAGES} --no-deps ${TARGETS} --all-features -- -D warnings

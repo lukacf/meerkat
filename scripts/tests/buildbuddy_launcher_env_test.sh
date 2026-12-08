@@ -1,13 +1,26 @@
 #!/usr/bin/env bash
-# The BuildBuddy launchers must not leak their environment to the Bazel/bb
-# client: Bazel records every client environment variable as
-# `--client_env=NAME=value` (and its command line) in the build event stream
-# it sends to BuildBuddy. This test needs no BuildBuddy and no network: it
-# points the launcher at a fake `bb` that records its own environment, argv
-# and the bazelrc files it was given, then checks them. The real client
-# starts a sidecar unless BB_DISABLE_SIDECAR is set and points Bazel's build
-# event backend at it, so the fake also records whether it would have
-# started one.
+# The BuildBuddy launchers must not leak their environment or their remote
+# headers to the Bazel/bb client: Bazel records every client environment
+# variable as `--client_env=NAME=value` (and its command line) in the build
+# event stream it sends to BuildBuddy, and a process argument is readable in
+# `ps`. This test needs no BuildBuddy and no network: it points the launcher
+# at a fake `bb` that records its own environment and argv, and then does
+# with them what the real client and Bazel do:
+#
+#   - the real client reads every bazelrc it is given and starts Bazel with
+#     the options of those files as arguments, so the fake records the Bazel
+#     argument list: its own arguments plus every option of every bazelrc
+#     other than the repository's;
+#   - Bazel runs a credential helper with `get` and a request on stdin that
+#     names the endpoint service of the call, and sends the headers it prints,
+#     so the fake runs each helper it is given, as for an execution request
+#     and as for a cache and a build event request, and records the answers,
+#     the host the helper is named for, and the modes of the helper and of the
+#     files beside it;
+#   - the real client starts a sidecar unless BB_DISABLE_SIDECAR is set and
+#     points Bazel's build event backend at it; the sidecar connects for
+#     itself and sends none of the credential helper's headers, so the fake
+#     records whether it would have started one.
 #
 # Every input below is a fake, generated per run, and the launcher runs under
 # `env -i` with only these values, so no real secret is ever in play. Values
@@ -35,12 +48,13 @@ canary="meerkat-canary-${nonce}"
 fake_openai="fake-openai-${nonce}"
 fake_bb_key="fake-bb-key-${nonce}"
 fake_explicit="fake-explicit-${nonce}"
+fake_base64="$(printf 'EXTRA_KEY=fake-base64-%s' "${nonce}" | base64 | tr -d '\n')"
 
-# The fake client: records env, argv and every --bazelrc file (content and
-# mode) under an output directory baked in at creation, because the launcher
-# hands the client a sanitized environment. It fails the first main run with
-# a corrupt-fetch signature when asked to, so the clean --expunge repair path
-# also runs through the launcher's client helper.
+# The fake client (see the header). It writes under an output directory baked
+# in at creation, because the launcher hands the client a sanitized
+# environment. It fails the first main run with a corrupt-fetch signature
+# when asked to, so the clean --expunge repair path also runs through the
+# launcher's client helper.
 shim="${work}/bb"
 cat >"${shim}" <<EOF
 #!/usr/bin/env bash
@@ -49,17 +63,50 @@ n=\$(ls "\${out}" | grep -c '^env\.' || true)
 n=\$((n + 1))
 env >"\${out}/env.\${n}"
 printf '%s\n' "\$@" >"\${out}/argv.\${n}"
+: >"\${out}/bazelargv.\${n}"
 if [[ "\${BB_DISABLE_SIDECAR:-}" != "1" ]]; then
   : >"\${out}/sidecar.\${n}"
 fi
+helpers=0
 for arg in "\$@"; do
   case "\${arg}" in
     --bazelrc=*)
       rc="\${arg#--bazelrc=}"
       if [[ "\${rc}" == "${ROOT}/.bazelrc" ]]; then continue; fi
-      cp "\${rc}" "\${out}/rc.\${n}"
-      stat -c '%a' "\${rc}" >"\${out}/rcmode.\${n}"
-      printf '%s\n' "\${rc}" >"\${out}/rcpath.\${n}"
+      printf '%s\n' "\${rc}" >>"\${out}/rcpaths.\${n}"
+      while IFS= read -r line || [[ -n "\${line}" ]]; do
+        case "\${line}" in
+          "" | "#"*) continue ;;
+        esac
+        read -r -a tokens <<<"\${line}"
+        if [[ "\${#tokens[@]}" -gt 1 ]]; then
+          printf '%s\n' "\${tokens[@]:1}" >>"\${out}/bazelargv.\${n}"
+        fi
+      done <"\${rc}"
+      ;;
+    --credential_helper=*)
+      printf '%s\n' "\${arg}" >>"\${out}/bazelargv.\${n}"
+      helpers=\$((helpers + 1))
+      spec="\${arg#--credential_helper=}"
+      helper="\${spec#*=}"
+      host=""
+      if [[ "\${spec}" == *=* ]]; then host="\${spec%%=*}"; fi
+      printf '%s\n' "\${host}" >"\${out}/helperhost.\${n}.\${helpers}"
+      printf '%s\n' "\${helper}" >"\${out}/helperpath.\${n}.\${helpers}"
+      printf '{"uri":"https://%s/build.bazel.remote.execution.v2.Execution"}' "\${host}" |
+        "\${helper}" get >"\${out}/helperanswer.\${n}.\${helpers}" 2>/dev/null
+      printf '%s\n' "\$?" >"\${out}/helperstatus.\${n}.\${helpers}"
+      for service in build.bazel.remote.execution.v2.ActionCache google.devtools.build.v1.PublishBuildEvent; do
+        printf '{"uri":"https://%s/%s"}' "\${host}" "\${service}" | "\${helper}" get 2>/dev/null
+        printf '%s\n' "\$?" >>"\${out}/helperstatus.\${n}.\${helpers}"
+      done >"\${out}/helperotheranswers.\${n}.\${helpers}"
+      stat -c '%a' "\${helper}" >"\${out}/helpermode.\${n}.\${helpers}"
+      stat -c '%a' "\$(dirname "\${helper}")" >"\${out}/helperdirmode.\${n}.\${helpers}"
+      find "\$(dirname "\${helper}")" -mindepth 1 -maxdepth 1 ! -name "\$(basename "\${helper}")" \\
+        -exec stat -c '%a' {} + | sort -u >"\${out}/helperfilemodes.\${n}.\${helpers}"
+      ;;
+    *)
+      printf '%s\n' "\${arg}" >>"\${out}/bazelargv.\${n}"
       ;;
   esac
 done
@@ -71,6 +118,17 @@ fi
 exit 0
 EOF
 chmod 700 "${shim}"
+
+# A client from before the sidecar switch: it would run, and its sidecar with
+# it, whatever the launcher put in its environment.
+shim_without_switch="${work}/bb-without-switch"
+cat >"${shim_without_switch}" <<EOF
+#!/usr/bin/env bash
+env >"${work}/out/env.1"
+: >"${work}/out/sidecar.1"
+exit 0
+EOF
+chmod 700 "${shim_without_switch}"
 
 # Run a launcher under env -i with only fake inputs plus the given extras.
 run_launcher() {
@@ -101,17 +159,22 @@ contains() { grep -Fq -- "$2" "$1"; }
 check_client_env() {
   local label="$1" n="$2"
   local env_file="${work}/out/env.${n}" argv_file="${work}/out/argv.${n}"
+  local bazel_argv_file="${work}/out/bazelargv.${n}"
   if [[ ! -f "${env_file}" ]]; then
     bad "${label}: the fake client was not invoked"
     return
   fi
-  for secret in "${canary}" "${fake_openai}" "${fake_bb_key}" "${fake_explicit}"; do
+  for secret in "${canary}" "${fake_openai}" "${fake_bb_key}" "${fake_explicit}" "${fake_base64}"; do
     if contains "${env_file}" "${secret}" || contains "${argv_file}" "${secret}"; then
       bad "${label}: a secret value reached the client env or argv"
       return
     fi
+    if contains "${bazel_argv_file}" "${secret}"; then
+      bad "${label}: a secret value reached the Bazel argument list (an option of a bazelrc handed to the client)"
+      return
+    fi
   done
-  ok "${label}: no canary, provider key, API key or explicit override in client env/argv"
+  ok "${label}: no canary, provider key, API key or explicit override in client env/argv or the Bazel argument list"
   for name in MEERKAT_CANARY_SECRET OPENAI_API_KEY BUILDBUDDY_API_KEY GITHUB_TOKEN MEERKAT_SECRETS_ENV; do
     if grep -q "^${name}=" "${env_file}"; then
       bad "${label}: ${name} is present in the client env"
@@ -129,45 +192,92 @@ check_client_env() {
   done
   ok "${label}: allowlisted PATH, HOME, TMPDIR, TEST, SMOKE_MODEL, LC_*, CI metadata reach the client"
   if [[ -e "${work}/out/sidecar.${n}" ]]; then
-    bad "${label}: the client's sidecar is on (the build events would go through it)"
+    bad "${label}: the client's sidecar is on (the build events would go through it, without the credential helper's headers)"
   else
     ok "${label}: the client's sidecar is off, so Bazel makes every remote call itself"
   fi
 }
 
-check_secret_rc() {
+# The remote headers of client invocation N reach Bazel only as the answers of
+# a credential helper: one named for the hosted endpoint, private to this
+# user, and gone after the run. The API key is in its answer for every
+# endpoint service, a platform header only in its answer to an execution
+# request.
+check_remote_headers() {
   local label="$1" n="$2" want_provider="$3"
-  local rc="${work}/out/rc.${n}"
-  if [[ ! -f "${rc}" ]]; then
-    bad "${label}: no secret bazelrc handed to the client"
+  local out="${work}/out"
+  if [[ -e "${out}/rcpaths.${n}" ]]; then
+    bad "${label}: a private bazelrc was handed to the client"
+  else
+    ok "${label}: no private bazelrc is handed to the client"
+  fi
+  if [[ ! -f "${out}/helperanswer.${n}.1" ]]; then
+    bad "${label}: no credential helper was handed to the client"
     return
   fi
-  if [[ "$(cat "${work}/out/rcmode.${n}")" != "600" ]]; then
-    bad "${label}: the secret bazelrc is not mode 0600"
+  local answer others index helper_path
+  local key_header="\"x-buildbuddy-api-key\":[\"${fake_bb_key}\"]"
+  local scoped=1 private=1 answered=1 keyed=1 provided=1 forwarded=0 widened=0 removed=1
+  for answer in "${out}/helperanswer.${n}".*; do
+    index="${answer##*.}"
+    others="${out}/helperotheranswers.${n}.${index}"
+    [[ "$(cat "${out}/helperhost.${n}.${index}")" == "remote.buildbuddy.io" ]] || scoped=0
+    [[ "$(cat "${out}/helpermode.${n}.${index}")" == "700" &&
+      "$(cat "${out}/helperdirmode.${n}.${index}")" == "700" &&
+      "$(cat "${out}/helperfilemodes.${n}.${index}")" == "600" ]] || private=0
+    [[ "$(tr '\n' ' ' <"${out}/helperstatus.${n}.${index}")" == "0 0 0 " ]] || answered=0
+    contains "${answer}" "${key_header}" || keyed=0
+    [[ "$(grep -cF -- "${key_header}" "${others}")" == "2" ]] || keyed=0
+    if ! contains "${answer}" "\"x-buildbuddy-platform.secret-env-overrides\":[\"" ||
+      ! contains "${answer}" "OPENAI_API_KEY=${fake_openai}"; then
+      provided=0
+    fi
+    if contains "${answer}" "${fake_openai}" || contains "${others}" "${fake_openai}"; then
+      forwarded=1
+    fi
+    if contains "${others}" "x-buildbuddy-platform."; then
+      widened=1
+    fi
+    helper_path="$(cat "${out}/helperpath.${n}.${index}")"
+    if [[ -e "${helper_path}" || -e "$(dirname "${helper_path}")" ]]; then
+      removed=0
+    fi
+  done
+  if [[ "${scoped}" == "1" ]]; then
+    ok "${label}: every credential helper is named for the hosted endpoint's host"
   else
-    ok "${label}: the secret bazelrc is mode 0600"
+    bad "${label}: a credential helper is not named for the hosted endpoint's host"
   fi
-  if contains "${rc}" "--remote_header=x-buildbuddy-api-key=${fake_bb_key}"; then
-    ok "${label}: the API key travels only in the secret bazelrc"
+  if [[ "${private}" == "1" ]]; then
+    ok "${label}: the helper and its directory are mode 0700 and the files beside it 0600"
   else
-    bad "${label}: the API key header is missing from the secret bazelrc"
+    bad "${label}: the helper, its directory or a file beside it is not private to the user"
+  fi
+  if [[ "${answered}" == "1" && "${keyed}" == "1" ]]; then
+    ok "${label}: the API key travels only in the credential helper's answers, for every endpoint service"
+  else
+    bad "${label}: the credential helper does not answer every endpoint service with the API key header"
   fi
   if [[ "${want_provider}" == "1" ]]; then
-    if contains "${rc}" "x-buildbuddy-platform.secret-env-overrides=" \
-      && contains "${rc}" "OPENAI_API_KEY=${fake_openai}"; then
-      ok "${label}: the provider key travels only as secret-env-overrides in the secret bazelrc"
+    if [[ "${provided}" == "1" ]]; then
+      ok "${label}: the provider key travels only as secret-env-overrides in the helper's answer to an execution request"
     else
-      bad "${label}: the provider key is not in the secret-env-overrides header"
+      bad "${label}: the provider key is not in the secret-env-overrides header of an execution request"
     fi
-  elif contains "${rc}" "${fake_openai}"; then
+  elif [[ "${forwarded}" == "1" ]]; then
     bad "${label}: a non-live lane forwarded the provider key"
   else
     ok "${label}: a non-live lane forwards no provider key"
   fi
-  if [[ -e "$(cat "${work}/out/rcpath.${n}")" ]]; then
-    bad "${label}: the secret bazelrc was not removed after the run"
+  if [[ "${widened}" == "1" ]]; then
+    bad "${label}: the helper gives a platform header to a cache or build event request"
   else
-    ok "${label}: the secret bazelrc is removed after the run"
+    ok "${label}: the helper gives a cache or build event request no platform header"
+  fi
+  if [[ "${removed}" == "1" ]]; then
+    ok "${label}: the helper and its directory are removed after the run"
+  else
+    bad "${label}: the helper or its directory was not removed after the run"
   fi
 }
 
@@ -178,7 +288,7 @@ reset_out
 if run_launcher BUILDBUDDY_BAZEL_COMMAND=e2e-live-rbe BUILDBUDDY_NO_CACHE_REPAIR=1 \
   scripts/buildbuddy-bazel-poc >"${work}/run.log" 2>&1; then
   check_client_env "poc live" 1
-  check_secret_rc "poc live" 1 1
+  check_remote_headers "poc live" 1 1
 else
   bad "poc live: launcher exited non-zero (log withheld: it may echo inputs)"
 fi
@@ -189,14 +299,46 @@ if run_launcher BUILDBUDDY_BAZEL_COMMAND=e2e-live-rbe BUILDBUDDY_NO_CACHE_REPAIR
   MEERKAT_BUILDBUDDY_SECRET_ENV_OVERRIDES="EXTRA_KEY=${fake_explicit}" \
   scripts/buildbuddy-bazel-poc >"${work}/run.log" 2>&1; then
   check_client_env "poc explicit overrides" 1
-  if contains "${work}/out/rc.1" "EXTRA_KEY=${fake_explicit}" \
-    && contains "${work}/out/rc.1" "OPENAI_API_KEY=${fake_openai}"; then
-    ok "poc explicit overrides: explicit and auto entries are both in the secret bazelrc"
+  if [[ -f "${work}/out/helperanswer.1.1" ]] &&
+    contains "${work}/out/helperanswer.1.1" "EXTRA_KEY=${fake_explicit}" &&
+    contains "${work}/out/helperanswer.1.1" "OPENAI_API_KEY=${fake_openai}"; then
+    ok "poc explicit overrides: explicit and auto entries are both in the helper's answer to an execution request"
   else
-    bad "poc explicit overrides: the merged overrides are missing from the secret bazelrc"
+    bad "poc explicit overrides: the merged overrides are missing from the helper's answer to an execution request"
+  fi
+  if [[ -f "${work}/out/helperotheranswers.1.1" ]] &&
+    ! contains "${work}/out/helperotheranswers.1.1" "${fake_explicit}" &&
+    ! contains "${work}/out/helperotheranswers.1.1" "${fake_openai}"; then
+    ok "poc explicit overrides: neither entry is in the helper's answer to a cache or build event request"
+  else
+    bad "poc explicit overrides: an override is in the helper's answer to a cache or build event request"
   fi
 else
   bad "poc explicit overrides: launcher exited non-zero"
+fi
+
+echo "buildbuddy-bazel-poc, base64 overrides stay out of argv:"
+reset_out
+if run_launcher BUILDBUDDY_BAZEL_COMMAND=e2e-live-rbe BUILDBUDDY_NO_CACHE_REPAIR=1 \
+  MEERKAT_BUILDBUDDY_SECRET_ENV_OVERRIDES_BASE64="${fake_base64}" \
+  scripts/buildbuddy-bazel-poc >"${work}/run.log" 2>&1; then
+  check_client_env "poc base64 overrides" 1
+  if [[ -f "${work}/out/helperanswer.1.1" ]] &&
+    contains "${work}/out/helperanswer.1.1" "\"x-buildbuddy-platform.secret-env-overrides-base64\":[\"${fake_base64}\"]" &&
+    contains "${work}/out/helperanswer.1.1" "OPENAI_API_KEY=${fake_openai}"; then
+    ok "poc base64 overrides: the base64 and the auto entries are both in the helper's answer to an execution request"
+  else
+    bad "poc base64 overrides: the base64 overrides are missing from the helper's answer to an execution request"
+  fi
+  if [[ -f "${work}/out/helperotheranswers.1.1" ]] &&
+    ! contains "${work}/out/helperotheranswers.1.1" "${fake_base64}" &&
+    ! contains "${work}/out/helperotheranswers.1.1" "${fake_openai}"; then
+    ok "poc base64 overrides: neither entry is in the helper's answer to a cache or build event request"
+  else
+    bad "poc base64 overrides: an override is in the helper's answer to a cache or build event request"
+  fi
+else
+  bad "poc base64 overrides: launcher exited non-zero"
 fi
 
 echo "buildbuddy-bazel-poc, non-live lane (build):"
@@ -204,7 +346,7 @@ reset_out
 if run_launcher BUILDBUDDY_BAZEL_COMMAND=build BUILDBUDDY_NO_CACHE_REPAIR=1 \
   scripts/buildbuddy-bazel-poc //crates/meerkat-core:meerkat_core >"${work}/run.log" 2>&1; then
   check_client_env "poc build" 1
-  check_secret_rc "poc build" 1 0
+  check_remote_headers "poc build" 1 0
 else
   bad "poc build: launcher exited non-zero"
 fi
@@ -218,6 +360,7 @@ if run_launcher BUILDBUDDY_BAZEL_COMMAND=e2e-live-rbe \
     ok "repair: the launcher ran failed run, clean --expunge, retry"
     check_client_env "repair clean --expunge" 2
     check_client_env "repair retry" 3
+    check_remote_headers "repair retry" 3 1
   else
     bad "repair: expected three client invocations with clean in the second"
   fi
@@ -254,11 +397,49 @@ else
   bad "unencodable: refused without the expected error"
 fi
 
+echo "buildbuddy-bazel-poc, an API key a header cannot carry is refused:"
+reset_out
+if run_launcher BUILDBUDDY_BAZEL_COMMAND=build BUILDBUDDY_NO_CACHE_REPAIR=1 \
+  BUILDBUDDY_API_KEY="fake \"quoted\" ${nonce}" \
+  scripts/buildbuddy-bazel-poc //crates/meerkat-core:meerkat_core >"${work}/run.log" 2>&1; then
+  bad "unencodable API key: a value with a space and quotes was forwarded"
+elif ls "${work}/out" | grep -q '^env\.'; then
+  bad "unencodable API key: the client was invoked"
+elif grep -q "the x-buildbuddy-api-key remote header value is empty or contains" "${work}/run.log" \
+  && ! contains "${work}/run.log" "${nonce}"; then
+  ok "unencodable API key: typed refusal naming the header, without its value, and no client run"
+else
+  bad "unencodable API key: refused without the expected error"
+fi
+if ls "${work}/tmp" | grep -q 'meerkat-buildbuddy-auth'; then
+  bad "unencodable API key: the private directory was left behind"
+else
+  ok "unencodable API key: nothing private is left behind"
+fi
+
+echo "buildbuddy-bazel-poc, a client without the sidecar switch is refused:"
+reset_out
+if run_launcher BUILDBUDDY_BB="${shim_without_switch}" BUILDBUDDY_BAZEL_COMMAND=build BUILDBUDDY_NO_CACHE_REPAIR=1 \
+  scripts/buildbuddy-bazel-poc //crates/meerkat-core:meerkat_core >"${work}/run.log" 2>&1; then
+  bad "client without the switch: the run went ahead"
+elif ls "${work}/out" | grep -q '^env\.'; then
+  bad "client without the switch: the client was invoked"
+elif grep -q "does not name BB_DISABLE_SIDECAR" "${work}/run.log"; then
+  ok "client without the switch: typed refusal before any client run"
+else
+  bad "client without the switch: refused without the expected error"
+fi
+if ls "${work}/tmp" | grep -q 'meerkat-buildbuddy-auth'; then
+  bad "client without the switch: the private directory was left behind"
+else
+  ok "client without the switch: nothing private is left behind"
+fi
+
 echo "buildbuddy-dev, live lane through the developer facade:"
 reset_out
 if run_launcher scripts/buildbuddy-dev e2e-live >"${work}/run.log" 2>&1; then
   check_client_env "buildbuddy-dev e2e-live" 1
-  check_secret_rc "buildbuddy-dev e2e-live" 1 1
+  check_remote_headers "buildbuddy-dev e2e-live" 1 1
 else
   bad "buildbuddy-dev e2e-live: launcher exited non-zero"
 fi
@@ -273,7 +454,7 @@ if run_launcher env -u OPENAI_API_KEY \
   MEERKAT_BUILDBUDDY_SECRET_ENV_OVERRIDES="OPENAI_API_KEY=${fake_openai}" \
   scripts/buildbuddy-dev e2e-smoke-turbo-s //:e2e_smoke_turbo_s_s97 >"${work}/run.log" 2>&1; then
   check_client_env "live gate turbo-s" 1
-  check_secret_rc "live gate turbo-s" 1 1
+  check_remote_headers "live gate turbo-s" 1 1
   if grep -qxF -- "//:e2e_smoke_turbo_s_s97" "${work}/out/argv.1"; then
     ok "live gate turbo-s: the caller's shard label reaches the client"
   else

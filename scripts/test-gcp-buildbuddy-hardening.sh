@@ -21,11 +21,15 @@
 #       derived template names, refusing a drifted template or stale
 #       instances.
 #   Bazel wrapper (scripts/buildbuddy-bazel-poc)
-#     - never sends the API key to a non-TLS endpoint, keeps it out of argv,
-#       keeps the client's sidecar out of the run (it reaches no endpoint
-#       behind the control plane CA), and for gcp-buildbuddy refuses a client
-#       without that switch, trusts the control plane CA and pins the action
-#       image by digest.
+#     - never sends the API key to a non-TLS endpoint, keeps it out of the
+#       client's and of Bazel's arguments (a credential helper named for the
+#       run's endpoint hosts answers with it; a repository that holds a bb
+#       login key, which the client would put on Bazel's command line, is
+#       refused), keeps the client's sidecar out of the run (it reaches no
+#       endpoint behind the control plane CA and sends no credential helper
+#       header) and refuses a client without that switch, and for
+#       gcp-buildbuddy trusts the control plane CA and pins the action image
+#       by digest.
 #   workflow wiring (buildbuddy.yml and the lane batch action)
 
 set -euo pipefail
@@ -204,21 +208,52 @@ PY
 chmod +x "${FAKE_BIN}/gcloud"
 
 # --- fake bb: the wrapper runs it under `env -i`, so it writes next to the
-# allowlisted TMPDIR: its argv, then the contents of every --bazelrc file.
-# Unless BB_DISABLE_SIDECAR is set the real client starts a sidecar and
-# points Bazel's build event backend at it; the fake records whether it
-# would have (fake-bb.sidecar).
+# allowlisted TMPDIR. It records its argv and then does what the real client
+# and Bazel do with it: the real client starts Bazel with its own arguments
+# plus every option of every bazelrc file (fake-bazel.argv), Bazel asks each
+# credential helper for the headers of a request to the host the helper is
+# named for, naming the endpoint service (fake-bb.credentials for an execution
+# request, fake-bb.cache-credentials for a cache request: host, then the
+# helper's answer), and unless BB_DISABLE_SIDECAR is set the real client
+# starts a sidecar and points Bazel's build event backend at it
+# (fake-bb.sidecar).
 cat >"${FAKE_BIN}/bb" <<'SH'
 #!/usr/bin/env bash
 printf '%s\n' "$@" >"${TMPDIR}/fake-bb.argv"
-: >"${TMPDIR}/fake-bb.rc"
+: >"${TMPDIR}/fake-bazel.argv"
+: >"${TMPDIR}/fake-bb.credentials"
+: >"${TMPDIR}/fake-bb.cache-credentials"
 rm -f "${TMPDIR}/fake-bb.sidecar"
 if [[ "${BB_DISABLE_SIDECAR:-}" != "1" ]]; then
   : >"${TMPDIR}/fake-bb.sidecar"
 fi
 for arg in "$@"; do
   case "${arg}" in
-    --bazelrc=*) [[ -f "${arg#--bazelrc=}" ]] && cat "${arg#--bazelrc=}" >>"${TMPDIR}/fake-bb.rc" ;;
+    --bazelrc=*)
+      rc="${arg#--bazelrc=}"
+      [[ -f "${rc}" ]] || continue
+      while IFS= read -r line || [[ -n "${line}" ]]; do
+        case "${line}" in
+          "" | "#"*) continue ;;
+        esac
+        read -r -a tokens <<<"${line}"
+        if [[ "${#tokens[@]}" -gt 1 ]]; then
+          printf '%s\n' "${tokens[@]:1}" >>"${TMPDIR}/fake-bazel.argv"
+        fi
+      done <"${rc}"
+      ;;
+    --credential_helper=*)
+      printf '%s\n' "${arg}" >>"${TMPDIR}/fake-bazel.argv"
+      spec="${arg#--credential_helper=}"
+      host="${spec%%=*}"
+      answer="$(printf '{"uri":"https://%s/build.bazel.remote.execution.v2.Execution"}' "${host}" | "${spec#*=}" get)"
+      printf '%s %s\n' "${host}" "${answer}" >>"${TMPDIR}/fake-bb.credentials"
+      answer="$(printf '{"uri":"https://%s/build.bazel.remote.execution.v2.ActionCache"}' "${host}" | "${spec#*=}" get)"
+      printf '%s %s\n' "${host}" "${answer}" >>"${TMPDIR}/fake-bb.cache-credentials"
+      ;;
+    *)
+      printf '%s\n' "${arg}" >>"${TMPDIR}/fake-bazel.argv"
+      ;;
   esac
 done
 echo "INFO: Elapsed time: 0.1s" >&2
@@ -298,12 +333,29 @@ expect_ran() {
   done
   if grep -qF -- "${FAKE_API_KEY}" "${wrapper_work}/tmp/fake-bb.argv"; then
     fail "the API key is in the client argv (${label})"
-  elif ! grep -qxF -- "build --remote_header=x-buildbuddy-api-key=${FAKE_API_KEY}" "${wrapper_work}/tmp/fake-bb.rc"; then
-    fail "the API key is not in the private bazelrc (${label})"
+  elif grep -qF -- "${FAKE_API_KEY}" "${wrapper_work}/tmp/fake-bazel.argv"; then
+    fail "the API key is in the Bazel argument list (${label})"
+  elif ! grep -qF -- "\"x-buildbuddy-api-key\":[\"${FAKE_API_KEY}\"]" "${wrapper_work}/tmp/fake-bb.credentials" ||
+    ! grep -qF -- "\"x-buildbuddy-api-key\":[\"${FAKE_API_KEY}\"]" "${wrapper_work}/tmp/fake-bb.cache-credentials"; then
+    fail "the credential helper does not answer an execution and a cache request with the API key (${label})"
   elif [[ -e "${wrapper_work}/tmp/fake-bb.sidecar" ]]; then
-    fail "the client's sidecar is on: the build events would go through it (${label})"
+    fail "the client's sidecar is on: the build events would go through it, without the credential helper's headers (${label})"
   else
-    pass "wrapper runs ${label} with the key only in its private bazelrc and the client's sidecar off"
+    pass "wrapper runs ${label} with the key only in its credential helper's answer and the client's sidecar off"
+  fi
+}
+
+# The hosts the credential helper of the last run answers for: exactly these.
+expect_helper_hosts() {
+  local label="$1"
+  shift
+  local want got
+  want="$(printf '%s\n' "$@" | sort)"
+  got="$(cut -d' ' -f1 "${wrapper_work}/tmp/fake-bb.credentials" | sort)"
+  if [[ "${got}" == "${want}" ]]; then
+    pass "the credential helper answers for ${*} and no other host (${label})"
+  else
+    fail "the credential helper is named for '$(printf '%s' "${got}" | tr '\n' ' ')', not exactly for '${*}' (${label})"
   fi
 }
 
@@ -325,6 +377,10 @@ expect_refused "the API key for an explicit two-token --bes_backend grpc:// flag
 
 run_wrapper hosted --
 expect_ran "the hosted default (grpcs:// from .bazelrc)" "--config=buildbuddy"
+expect_helper_hosts "the hosted default" remote.buildbuddy.io
+
+run_wrapper client-without-switch BUILDBUDDY_BB="${FAKE_BIN}/bb-without-switch" --
+expect_refused "a bb client without the sidecar switch" "does not name BB_DISABLE_SIDECAR"
 
 # A scratch copy of the repository whose .bazelrc gets one extra line.
 scratch_workspace() {
@@ -353,6 +409,12 @@ expect_refused "a .bazelrc line with a quoted endpoint flag" "quoted endpoint fl
 scratch_workspace tls-line "build:buildbuddy --remote_cache=grpcs://a.example.invalid --bes_backend=grpcs://b.example.invalid"
 run_wrapper rc-tls-line --
 expect_ran "a .bazelrc line with only TLS endpoints" "--config=buildbuddy"
+# What `bb login` stores: the real client would append it to Bazel's
+# arguments as a --remote_header option.
+scratch_workspace stored-login-key "# no endpoint line added"
+git config --file "${wrapper_root}/.git/config" buildbuddy.api-key "fake-stored-login-key-0123456789"
+run_wrapper stored-login-key --
+expect_refused "a repository whose git config holds a bb login key" "git config holds buildbuddy.api-key"
 wrapper_root="${REPO_ROOT}"
 
 run_wrapper gcp-no-ca "${GCP[@]}" BUILDBUDDY_GRPC_URL=grpcs://127.0.0.1:1986 \
@@ -371,6 +433,9 @@ expect_ran "gcp-buildbuddy over its IAP tunnel" "--remote_cache=grpcs://127.0.0.
   "--tls_certificate=${TEST_ROOT}/control-ca.pem" \
   "--remote_default_exec_properties=container-image=docker://${FAKE_CI_IMAGE}" \
   "--remote_exec_header=x-buildbuddy-platform.use-self-hosted-executors=true"
+# The self-hosted key is offered to the tunnel endpoint only, never to the
+# hosted endpoints the repository .bazelrc names.
+expect_helper_hosts "gcp-buildbuddy over its IAP tunnel" 127.0.0.1
 
 if grep -qF -- "x-buildbuddy-platform.container-image" "${wrapper_work}/tmp/fake-bb.argv"; then
   fail "gcp-buildbuddy still sends the container image as a header; the platform property is its one source"

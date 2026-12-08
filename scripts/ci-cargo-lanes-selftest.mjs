@@ -3636,17 +3636,16 @@ for (const path of [
     [["reader meta:lib part 3 of 3", partFlags(3), named(["embedded_prompt_matches_calibration_bundle"])]],
     "a reader whose source holds a module of part 3 builds part 3",
   );
-  // A source with no listed module at or under it, or over it, holds only
-  // ungated tests: every part compiles them and the first part's rows run
-  // them.
-  assert.ok(
-    !Object.values(list.modules).flat().some((module) => module === "memory::steward" || module.startsWith("memory::steward::")),
-    "fixture: memory::steward holds no listed module",
-  );
+  // A test module under an attribute over several lines is a listed module
+  // like any other: the steward's reader builds the part of the steward's
+  // tests. (A source with no listed module at, under or over it builds part
+  // 1: see the placement of such a file below.)
+  const stewardPart = Object.entries(list.modules).find(([, modules]) => modules.includes("memory::steward::tests"))?.[0];
+  assert.ok(stewardPart, "fixture: memory::steward::tests is a listed module");
   assert.deepEqual(
     libraryRows(push(["meta/tests/memory-evals/prompts/steward-v0.md"])),
-    [["reader meta:lib part 1 of 3", partFlags(1), named(["embedded_prompt_matches_calibration_bundle"])]],
-    "a reader whose source holds only ungated tests builds part 1",
+    [[`reader meta:lib part ${stewardPart} of 3`, partFlags(stewardPart), named(["embedded_prompt_matches_calibration_bundle"])]],
+    "a reader whose source holds one listed module builds that module's part",
   );
   // Readers of several parts are one row per part, each with the tests of
   // the entries placed there: no row names a test its part compiles out.

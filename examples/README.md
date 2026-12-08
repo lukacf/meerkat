@@ -122,6 +122,12 @@ applications, and audio/transport lifecycle tests. Browser runtime tests require
 the current `sdks/web/wasm` artifact; build it using the Web SDK instructions
 before running those lanes.
 
+The two standalone Rust applications (034 and 035) are Cargo workspaces of
+their own, which the root manifest's profiles do not reach. Their manifests
+repeat the root's dev and test profiles, so their tests build without debug
+information and without incremental state, as the workspace's do;
+`scripts/test_example_locks.py` fails when they differ.
+
 These checks deliberately distinguish real example execution against local
 synthetic transports from external provider validation. A successful compile,
 mock response, browser bootstrap, or missing-credential error does **not** prove

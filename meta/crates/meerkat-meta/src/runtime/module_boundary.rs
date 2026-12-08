@@ -354,6 +354,7 @@ fn attach_mcp_close_failure(
 }
 
 #[cfg(all(test, target_os = "linux"))]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;

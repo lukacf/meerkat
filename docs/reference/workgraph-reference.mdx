@@ -215,7 +215,7 @@ The Meta SDKs carry the target on their own `WorkGraphItem` (`finish_by`,
 |--------|---------|
 | `open` | Created and not currently claimed |
 | `in_progress` | Claimed or actively being worked |
-| `blocked` | Set by `workgraph_block`. Not ready and not claimable. There is currently no transition back to `open`: an update keeps the item `blocked`. It leaves `blocked` only by closing: through `workgraph_close`, or automatically when it is a parent whose `failed_child_join_policy` or `cancelled_child_join_policy` is `propagate` and a child has failed or been cancelled. Then the next claim attempt or trusted readiness observation on the parent closes it as `failed` or `cancelled` (child-join propagation). A dependency (a `blocks` edge) does not set this status; see below |
+| `blocked` | Set by `workgraph_block`, or at creation with `status: "blocked"`. Not ready and not claimable. There is currently no transition back to `open`: an update keeps the item `blocked`. It leaves `blocked` only by closing: through `workgraph_close` (see [Closing a blocked item](#closing-a-blocked-item)), or automatically when it is a parent whose `failed_child_join_policy` or `cancelled_child_join_policy` is `propagate` and a child has failed or been cancelled. Then the next claim attempt or trusted readiness observation on the parent closes it as `failed` or `cancelled` (child-join propagation). A dependency (a `blocks` edge) does not set this status; see below |
 | `completed` | Terminal success |
 | `cancelled` | Terminal cancellation |
 | `failed` | Terminal failure |
@@ -225,7 +225,8 @@ Terminal items cannot be claimed. A claim is admitted only from `open`, or from
 
 A dependency and the `blocked` status are different things. An item that a
 `blocks` edge points at stays `open`; it is simply not ready until its blocker is
-`completed`. Only `workgraph_block` sets the `blocked` status. Readiness is decided
+`completed`. Only `workgraph_block`, or a create with `status: "blocked"`, sets
+the `blocked` status. Readiness is decided
 by the machine (`workgraph_ready`): having zero edges or a past due date does not by
 itself make an item ready.
 
@@ -237,15 +238,55 @@ and `terminal_items_cannot_be_claimed` in `crates/meerkat-workgraph/src/machine.
 `ClaimExpiredInProgress` guards in
 `crates/meerkat-machine-schema/src/catalog/dsl/workgraph_lifecycle.rs`.
 
+### Closing a blocked item
+
+A `blocked` item holds no claim and cannot take one: blocking an item releases
+its claim, and a claim is admitted only from `open`, or from `in_progress`
+whose lease has expired. It is closed directly from `blocked`, with
+`workgraph_close` and any terminal status. No claim and no reopen step comes
+first. Three separate things decide the call:
+
+- **The lifecycle.** The item is `blocked` and `expected_revision` is its
+  current revision.
+- **The caller.** Any caller that has `workgraph_close` and is given the item
+  may close it: its granted realm and namespace are the item's and, on a store
+  that keeps named audiences, it reads the item's audience (see
+  [Named Audiences And Stores](#named-audiences-and-stores)). A turn under an
+  attention binding closes only its bound item, and only where the binding's
+  authority allows a close. Holding a claim is no condition of a close, for a
+  blocked item or for any other.
+- **The evidence.** `cancelled` and `failed` need none. `completed` needs the
+  item's [completion policy](#completion-policies) satisfied, which the
+  lifecycle machine decides from typed confirmation evidence. `self_attest`,
+  the policy of every item made with `workgraph_create`, needs none; a goal
+  with a stronger policy needs its confirmation from a trusted host first.
+
+WorkGraph does not judge whether an outcome is true or what an evidence
+reference says. Add evidence to the blocked item before closing it, so that
+the record shows why it ended.
+
+Contract tests:
+`a_blocked_item_closes_from_blocked_with_each_terminal_status_and_no_claim` and
+`a_blocked_goal_under_host_confirmed_is_refused_completed_and_admitted_failed`
+in `crates/meerkat-workgraph/src/blocked_close_rows.rs`; the
+`CloseBlockedCompleted`, `CloseBlockedCancelled` and `CloseBlockedFailed`
+transitions in
+`crates/meerkat-machine-schema/src/catalog/dsl/workgraph_lifecycle.rs`.
+
 ## Completion Policies
 
 | JSON shape | Meaning |
 |------------|---------|
-| `{"kind":"self_attest"}` | The assigned attention target can request closure directly |
+| `{"kind":"self_attest"}` | No confirmation evidence is needed to close as `completed`; a goal's attention target can request closure directly |
 | `{"kind":"host_confirmed"}` | Typed host confirmation evidence is required |
 | `{"kind":"principal_confirmed"}` | Typed principal confirmation evidence is required |
 | `{"kind":"supervisor","owner_key":{...}}` | The exact supervisor owner key must confirm |
 | `{"kind":"reviewer_quorum","threshold":N}` | `N` distinct reviewer owners must confirm; `N` is 1-64 |
+
+A completion policy decides a close as `completed` only. A close as
+`cancelled` or `failed` is not gated by it and needs no evidence, whatever the
+policy, from `open`, `in_progress` and `blocked` alike. An item made with
+`workgraph_create` is always `self_attest`.
 
 General public goal creation exposes `self_attest`. Stronger policies and their
 typed confirmation evidence require trusted host authority. An attention-bound
@@ -1317,7 +1358,7 @@ and nobody declared it, declare it.
 **A store written past the ledger.** The ledger's head records how far the
 store's event sequence had come when a writer that holds the witness last
 wrote. Every write of an item, an attention binding, an edge or an execution
-binding appends an event in its own transaction, in 0.9.19 as on main, so a
+binding appends an event in its own transaction, in 0.9.19 as in 0.9.20, so a
 store whose event sequence is not level with that record was written by a
 writer that knows no ledger: a 0.9.19 build run on the store, or a store
 object that holds no witness, such as a host that did not opt in. Such a
@@ -1340,7 +1381,7 @@ calls); neither moves an item or a revision. Writes made while the ledger's
 head does not read are not recorded by the ledger; after the head is mended
 in place, a declared restore is required before any turn starts again.
 
-A build from main does not write past its own ledger where its host stated
+A build from 0.9.20 on does not write past its own ledger where its host stated
 the opt-in. Some hosts open a realm's store more than once in one process,
 and only the store object the host's start step ran on holds the witness. A
 store object that was built for a host that opted in and holds no witness
@@ -1348,7 +1389,7 @@ makes no write that appends an event over a store that holds a ledger (a
 prune of ended bindings appends none and is made): the write is refused before
 anything is committed (the tool error `attention_mark_not_made`), and the
 ledger stays open. A host that did not opt in is not touched by this, and
-neither is a write over a store that holds no ledger yet. On main this
+neither is a write over a store that holds no ledger yet. From 0.9.20 this
 refuses, on an opted-in realm whose store holds a ledger, the WorkGraph tool
 writes of a command-line run's own session (`rkat run`, `rkat resume`; the
 members of a mob that run's mob host hosts write through the store object

@@ -1084,7 +1084,7 @@ async fn an_undone_placed_spawn_asks_for_the_quiesce_before_it_cleans_its_peers_
             let members = controlling.handle.list_members().await;
             if !scripted.received_release_payloads().is_empty()
                 && members.len() == 1
-                && members[0].agent_identity == AgentIdentity::from("c3")
+                && members[0].agent_identity.as_str() == "c3"
             {
                 break;
             }
@@ -1175,7 +1175,7 @@ async fn an_undone_placed_spawn_whose_host_does_not_answer_ends_incomplete_and_a
     scripted.script_quiesce_outcome(None);
     let before = scripted.received_command_kinds().len();
     let count = |kinds: &[String], kind: &str| kinds.iter().filter(|k| *k == kind).count();
-    let long = Duration::from_secs(60);
+    let long = Duration::from_mins(1);
 
     let spec = placed_spawn_spec("worker", "td-silent", &report.host_id)
         .with_runtime_mode(meerkat_mob::MobRuntimeMode::TurnDriven)
@@ -1220,7 +1220,7 @@ async fn an_undone_placed_spawn_whose_host_does_not_answer_ends_incomplete_and_a
             let members = controlling.handle.list_members().await;
             if !scripted.received_release_payloads().is_empty()
                 && members.len() == 1
-                && members[0].agent_identity == AgentIdentity::from("c3")
+                && members[0].agent_identity.as_str() == "c3"
             {
                 break;
             }
@@ -1284,7 +1284,7 @@ async fn a_destroy_of_a_mob_with_a_placed_member_retiring_without_an_outcome_com
         HOST_FEATURE_RETIREMENT_QUIESCE.to_string(),
     ]));
     scripted.script_quiesce_outcome(None);
-    let long = Duration::from_secs(60);
+    let long = Duration::from_mins(1);
     let spec = placed_spawn_spec("worker", "td-held", &report.host_id)
         .with_runtime_mode(meerkat_mob::MobRuntimeMode::TurnDriven)
         .with_initial_message("PLACED_INITIAL_MESSAGE token-chi".to_string());

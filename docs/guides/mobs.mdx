@@ -388,6 +388,11 @@ mob = true
 deny = ["mob_wire", "mob_unwire", "mob_spawn_member"]
 ```
 
+One entry form is no tool name: `council outside <mob> ...` keeps the profile's
+members to councils over the named source mobs. See
+[Restricting the sources of a convener](/guides/temporary-councils#restricting-the-sources-of-a-convener),
+which also says how a release that does not know the form treats it.
+
 Unlike `read_only`, a deny list works by name, so denied tools are hidden from
 the member's tool catalog (the tool list sent to the model) on every build, a
 resume included. A call to a denied name is still refused with an ordinary
@@ -3346,7 +3351,7 @@ The observation does not cover due schedules, deliveries held by another
 owner, or mobs that members created. The counts and `is_idle()` do not
 follow a peer message between the actor handing it off and the member
 accepting it as input; `standing()`, below, accounts for an item the mob
-hands to a member it hosts. On main (not in 0.9.19) one read of
+hands to a member it hosts. From 0.9.20 (not in 0.9.19) one read of
 the observation may wait, under a fixed bound: it asks a store about a
 member whose session the runtime does not hold, for two seconds at most in
 one observation.

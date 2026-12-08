@@ -55,29 +55,175 @@ Meerkat is pre-1.0, and patch releases can carry declared breaking changes.
 - `rkat storage doctor` reports no new problems.
 - An SDK `connect()` succeeds.
 
-## Upgrading from 0.9.19 to main
+## Upgrading to 0.9.21
 
-What is said here is on main and in no published release.
+### A changed operator instruction and a rollback
+
+A changed operator instruction takes effect at the session's next fresh
+run if its model binding can carry an additional System row. A binding
+that accepts such rows only before the conversation now gets the change
+there, in the model request. The stored entries keep their order and
+format. A change that was waiting for compaction on such a binding applies
+at the first fresh run after upgrade, not when an interrupted run resumes.
+Meta reports `applies_at_next_run` for either supported placement. If the
+wire carries no additional System row, or Meta cannot determine the
+placement, it reports `applies_at_next_session` with `lowering_unavailable`.
+
+**Rolling back with the same state.** The stored instruction entry uses a
+format Core 0.9.19 understands. That does not mean 0.9.19 can open every
+realm written by 0.9.21. If the older binary refuses the store before it
+reads the session, keep the newer state intact. To roll back, restore a
+backup taken with the writers stopped that the target version can open;
+it will not contain later work. Do not lower a schema version.
+
+If 0.9.19 opens the store and a resume reaches the model binding, it
+refuses to build a request when the session's own instruction entry stands
+after a conversation row and the binding carries additional System rows
+only before the conversation. A switch to such a binding can matter even if
+nobody edited the instructions under 0.9.21. Look for the following diagnostic
+from agent construction. A surface can wrap it in a turn failure; it is not
+an error from the model provider:
+
+```text
+model '<model>' cannot represent the operator-instruction entries already applied in session <id>: an entry row stands after a conversation row, and the target carries System rows only before the first one
+```
+
+On Core 0.9.19, if JSON-RPC `turn/start` admits a cold turn and agent
+construction then refuses this placement, the reply is `-32603` with a
+`turn abandoned:` message. Look for the full diagnostic above in
+`error.data.error.detail`; `-32603` by itself does not identify this case.
+
+**Before going back, count candidates.** For each on-disk database,
+`rkat storage doctor` reports `operator-instruction-entry-after-conversation`
+when it finds a session's own instruction entry after a conversation row.
+The current count uses the committed boundary where one exists, not a
+later physical write. A separate count covers provisional WholeBlob bodies
+and installed HeadCanonical checkpoints: these matter only if recovery
+adopts them. A session can appear in both groups under different models.
+An unapplied intent has no new transcript to count. For each group the
+doctor counts every match by recorded model, but lists only the first 50
+session IDs in order. Missing or unreadable model metadata is labeled, not
+guessed. Unverifiable transcript data is reported as unmeasured, not zero.
+The disk census does not cover host stores. Check what the target model
+binding supports, not just the model name. If no binding is named, the
+resume check uses the weakest placement supported by its candidate bindings.
+
+This after-conversation refusal does not apply when the binding accepts
+System rows anywhere, or when no entry belonging to the session remains
+after a conversation row. Other binding limits still apply. If the rollback
+hits this refusal, upgrade again to keep the session's history. Alternatively,
+start a new session with the current instructions (for a Meerkat Meta
+agent, `meta/reset`).
+
+**Mixed versions.** Upgrade a gateway and its member hosts together, as
+"How to upgrade" says. A mob member whose host still runs an earlier
+release applies a change as that release does: on such a model the change
+waits for a compaction, also when a gateway of this release answered the
+update `applies_at_next_run`.
+
+### Work orders: a work graph's SQLite file gains order tables with its first order input
+
+Work orders do not advance the `workgraph` schema version in
+`workgraph.sqlite3`. The base version is 4. If a host opts into named
+audiences, the `workgraph` version becomes 5 independently of orders or
+registers. Core 0.9.20 knows that step; Core 0.9.19 refuses version 5
+even when the file has no orders. Before upgrading, stop all writers and
+back up the complete realm. Never lower a ledger version to make it open.
+
+The first work order input that reaches the store creates the order storage
+in that file: three tables (`workgraph_orders`, `workgraph_order_keys`,
+`workgraph_order_events`) under a schema domain of their own,
+`workgraph-orders`, at version 1. Reading orders never creates it. The
+storage is created when the input reaches the store, also when the store
+then refuses that input, so a realm can hold the three tables, empty, with
+no order committed. Empty tables contain no order history, but an earlier
+release's `rkat storage doctor` can still report the domain.
+
+If the earlier release can open the realm and its `workgraph` version but
+does not implement work orders:
+
+- It reads and writes ordinary work items and leaves the order tables alone.
+- It sees the items and their claims as the orders' commits left them: an
+  item an accepted transfer moved is claimed by its acceptor, an item an
+  accepted assignment created exists and is claimed by its acceptor, and an
+  item a closed order completed is completed.
+- It sees no orders at all. Offers, acceptances, receipts and the order
+  ledger are not readable there, and nothing it does to an item is recorded
+  on an order.
+- Its `rkat storage doctor` reports the `workgraph-orders` domain under
+  `unknown-ledger-domain`, a warning: it cannot certify a domain it does not
+  know. This release knows the name.
+
+To return to the state before those orders, restore a backup of the whole
+realm taken with writers stopped before the first order was committed.
+Restoring it also discards later work unrelated to orders.
+
+### Responsibility register: a work graph's SQLite file gains register tables with its first register step
+
+The responsibility register is kept in `workgraph.sqlite3` too, under a
+schema domain of its own, `workgraph-register`, at version 1: five tables
+(`workgraph_register_responsibilities`, `workgraph_register_proposals`,
+`workgraph_register_rulings`, `workgraph_register_keys`,
+`workgraph_register_events`). The first register input that reaches the
+store creates it, also where that input then writes nothing (the work it
+stands on is no longer held at the commit, for one); an input the register
+refuses before that reaches no store. Opening the store, reading the
+register or writing an ordinary work item does not create register tables.
+The register does not advance the `workgraph` version. The named-audience
+downgrade limit above applies even if the register was never used.
+
+If the earlier release can open the realm and its `workgraph` version but
+does not implement the register:
+
+- It reads and writes ordinary work items and leaves the register tables alone.
+- A register step writes no work item, so the items and their claims are
+  the same with and without the register.
+- It sees no responsibilities, proposals or rulings. What was recorded stays
+  in the file and is read again by a release that knows the register.
+  Nothing the earlier release does to an item is recorded there: a
+  responsibility recorded for a piece of work stands as it was, also when
+  the earlier release released that item or gave it to another owner.
+- Its `rkat storage doctor` reports the `workgraph-register` domain under
+  `unknown-ledger-domain`, a warning: it cannot certify a domain it does not
+  know. This release knows the name.
+
+To return to the state before the register was used, restore a backup of
+the whole realm taken with writers stopped before that first use. Later
+changes to the realm are not in that backup.
+
+The ten register tools (`workgraph_register_open`, `_delegate`, `_name`,
+`_bind_decider`, `_propose`, `_answer`, `_rule`, `_take_over`,
+`_succession`, `_read`) are new names of the WorkGraph tool family. No stock
+binary offers them, and nothing writes one of these names unless you do: in
+a profile's or a member's tool restriction (a `tools.deny` list, for one).
+An earlier release does not know them: it refuses to build an agent whose
+deny list names one, as it refuses any tool name it does not know (unless a
+declared MCP server without a tool list defers that check). Before you step
+back, take these names out of the restrictions you added them to; the
+refusal goes away with them.
+
+## Upgrading to 0.9.20
 
 This section is for systems running 0.9.19. The full list of changes is in
-the CHANGELOG under `## [Unreleased]`.
+the CHANGELOG under `## [0.9.20]`.
 
 ### WorkGraph waits: what to know before you roll back
 
-Main adds the `workgraph_wait` tool
-([WorkGraph guide](/guides/workgraph#wait-with-a-deadline)). No stored form
-changes until the first wait is opened, and nothing needs migrating:
+0.9.20 adds the `workgraph_wait` tool
+([WorkGraph guide](/guides/workgraph#wait-with-a-deadline)).
 
-- A WorkGraph store that never opened a wait keeps the schema 0.9.19 wrote.
-  The first wait adds one schema domain of its own, `workgraph-waits`, with
-  one table, to the WorkGraph store's file. The `workgraph` domain and its
-  tables are not touched.
+- Opening the store does not create a wait table. Recording a wait provisions
+  `workgraph-waits`, a separate schema domain with one table. It does not
+  change the `workgraph` domain or its tables.
 - Each wait arms one schedule, named `workgraph wait <wait id>`, on the host
   runnable `meerkat.workgraph.wait.v1`. It is a row of the schedule store
-  and the host's own schedule: the schedule tools of a host built from main
+  and the host's own schedule: the schedule tools of a 0.9.20 host
   do not list it.
 
-If you roll back to 0.9.19 while waits are open:
+Before rolling back, check whether 0.9.19 can open the realm. Independently
+of waits, opting into named audiences advances `workgraph` to version 5,
+which 0.9.19 refuses. If the realm and its base schema are compatible,
+rolling back to 0.9.19 while waits are open has these effects:
 
 - **0.9.19 does not serve waits.** It offers no `workgraph_wait`, fires no
   wait deadline and delivers no wake. A wait's timer is, to 0.9.19, a
@@ -91,7 +237,7 @@ If you roll back to 0.9.19 while waits are open:
   domain was stamped by a newer binary and 0.9.19 cannot certify its
   version. 0.9.19 neither reads nor writes that domain's rows; the warning
   is expected and nothing needs repair.
-- **Nothing is lost.** When a host built from main serves the store again,
+- **The wait records remain.** When a 0.9.20 host serves the store again,
   it observes every wait whose deadline has passed once at start: a wait on
   an item that closed meanwhile ends as satisfied and wakes its waiter, and
   a wait whose deadline passed with the item open times out and wakes its
@@ -104,7 +250,7 @@ If you roll back to 0.9.19 while waits are open:
   otherwise as ended by the close of the item, `item_closed` for a wait for
   evidence.
 
-A host built from main does not list the timer schedules, one per open
+A 0.9.20 host does not list the timer schedules, one per open
 wait; a host of 0.9.19 over the same store lists them as ordinary schedules
 (read from its source, not from a run of a released binary). Do not delete
 them as unknown; deleting one does not cancel its wait, and the host then
@@ -182,11 +328,12 @@ unchanged.
 
 ### Rolling back to 0.9.19: members admitted after the upgrade
 
-From main, on an installed Connect host. This is by reading the released
-source of 0.9.19 and main's tool list. No step back and forward was run,
-and it is not a qualification of the two side by side. It covers the step
-back, and only members admitted after the upgrade; it says nothing about
-what a step back does to members admitted before it.
+From 0.9.20, on an installed Connect host. This is by reading the released
+source of 0.9.19 and the tool list on main before 0.9.20 was released. No
+step back and forward was run, and it is not a qualification of the two side
+by side. It covers the step back, and only members admitted after the
+upgrade; it says nothing about what a step back does to members admitted
+before it.
 
 A member the host admitted dynamically after the upgrade records
 `send_status` among its native tools. A 0.9.19 host builds no such tool and
@@ -195,7 +342,7 @@ refuses that member's registration at its wake
 member reads Broken there, with `registration_refusal` in its status. By
 this read the Broken mark was found only in the running host's state, and
 no store file was found to hold it; a 0.9.19 host that is started again
-refuses the member again. That a host built from main then takes the member
+refuses the member again. That a 0.9.20 host then takes the member
 at its next wake was not run.
 
 By this read a refusal that completes leaves the member in its mob, with

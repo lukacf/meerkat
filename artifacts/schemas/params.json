@@ -47804,6 +47804,21 @@
     "title": "ScheduleToolCallParams",
     "type": "object"
   },
+  "SessionGuidanceStatusParams": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "Request payload for `session/guidance_status`.",
+    "properties": {
+      "session_id": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "session_id"
+    ],
+    "title": "SessionGuidanceStatusParams",
+    "type": "object"
+  },
   "SessionInputStateParams": {
     "$defs": {
       "SessionInputStateSelector": {
@@ -54446,6 +54461,334 @@
       }
     },
     "title": "WorkItemFilter",
+    "type": "object"
+  },
+  "WorkOrderFilter": {
+    "$defs": {
+      "WorkCounterpartOrderRef": {
+        "description": "The other side's order in a declared exchange, as an opaque reference.\n\nIt names a record in another mob's graph. Core stores it for lookup\nand never reads that graph.",
+        "type": "string"
+      },
+      "WorkCounterpartPartyRef": {
+        "description": "The other side's party in a declared exchange, as an opaque reference.\n\nCore never resolves it, never treats it as a local owner and never\nderives a permission from it. The host supplies it from its\ndeclaration.",
+        "type": "string"
+      },
+      "WorkExchangeId": {
+        "description": "Name of one host-declared exchange between two mobs.\n\nThe host declares exchanges; this id only selects a declared row and\ngrants nothing by itself. An agent may name one; whether the bound\nactor may use it is the host's check. Limited to ASCII letters,\ndigits, `.`, `_` and `-`, so a party's canonical key stays\nunambiguous.",
+        "type": "string"
+      },
+      "WorkOrderDesignation": {
+        "description": "How a request names a party: by what the caller knows, with nothing the\nhost binds.\n\nA designation selects a target and grants nothing. It has no seat and no\ndeclaration generation: the commit pins those from host facts when it\nmakes the [`WorkOrderParty`] of the record, so neither appears in any\nrequest shape and a caller cannot supply one.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "An owner in the order's own realm and namespace, by its owner key.",
+            "properties": {
+              "key": {
+                "$ref": "#/$defs/WorkOwnerKey",
+                "description": "The owner key."
+              },
+              "kind": {
+                "const": "local",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "key"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "The declared other side of a host-declared exchange.",
+            "properties": {
+              "exchange": {
+                "$ref": "#/$defs/WorkExchangeId",
+                "description": "The exchange. The host checks that the bound actor may use it."
+              },
+              "kind": {
+                "const": "counterpart",
+                "type": "string"
+              },
+              "party_ref": {
+                "$ref": "#/$defs/WorkCounterpartPartyRef",
+                "description": "The other side's party, opaque to Core."
+              }
+            },
+            "required": [
+              "kind",
+              "exchange",
+              "party_ref"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WorkOrderRole": {
+        "description": "The part the bound actor plays in an order, for a read of its own\norders.",
+        "oneOf": [
+          {
+            "const": "acceptor",
+            "description": "The actor is the order's intended acceptor.",
+            "type": "string"
+          },
+          {
+            "const": "offerer",
+            "description": "The actor offered the order.",
+            "type": "string"
+          },
+          {
+            "const": "holder",
+            "description": "The actor holds the order: it accepted it and the order is accepted.",
+            "type": "string"
+          }
+        ]
+      },
+      "WorkOrderState": {
+        "description": "Lifecycle state of an order.\n\nThe transitions are owned by the order's lifecycle machine; this is the\nprojected vocabulary.",
+        "oneOf": [
+          {
+            "const": "offered",
+            "description": "Offered; the intended acceptor has not decided.",
+            "type": "string"
+          },
+          {
+            "const": "accepted",
+            "description": "Accepted; the acceptor holds the subject until closure.",
+            "type": "string"
+          },
+          {
+            "const": "declined",
+            "description": "The intended acceptor declined. Terminal.",
+            "type": "string"
+          },
+          {
+            "const": "withdrawn",
+            "description": "The offer was withdrawn before a decision: by its offerer, or,\nwhere its acceptor is on the other side of an exchange, by that\nside, honouring the offerer's request to take the offer back.\nTerminal.",
+            "type": "string"
+          },
+          {
+            "const": "superseded",
+            "description": "The offerer replaced it with a newer order before a decision.\nTerminal.",
+            "type": "string"
+          },
+          {
+            "const": "expired",
+            "description": "The offer ran out before a decision. Terminal.",
+            "type": "string"
+          },
+          {
+            "const": "closed",
+            "description": "Closed by the acceptor, or handed on. Terminal.",
+            "type": "string"
+          },
+          {
+            "const": "lapsed",
+            "description": "The holder's hold on the subject ended without closure. Terminal.",
+            "type": "string"
+          },
+          {
+            "const": "severed",
+            "description": "The host cut this half of the order: the exchange that carried it\nwas withdrawn, a party's seat ended, or the exchange's protocol was\nclosed. No party decided it. Terminal.",
+            "type": "string"
+          }
+        ]
+      },
+      "WorkOwnerKey": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/$defs/WorkOwnerKind"
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "WorkOwnerKind": {
+        "enum": [
+          "principal",
+          "agent",
+          "session",
+          "mob",
+          "label"
+        ],
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "Selects orders for a read.\n\nA read grants nothing and writes nothing. Like every request shape it\nholds no seat and no declaration generation: `mine` selects by the BOUND\nACTOR'S own party, which the service takes from the actor and compares\nseat included, so `mine` = acceptor with `states` = offered is \"what is\npending for me\" and never lists an order of an earlier seat of the same\nname. `acceptor` and `offerer` select by designation, whatever seat the\nrecord pinned.\n\nStart from [`WorkOrderFilter::default`].",
+    "properties": {
+      "acceptor": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WorkOrderDesignation"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Orders whose intended acceptor has this designation, in any seat."
+      },
+      "counterpart_order": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WorkCounterpartOrderRef"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "The order that is the receiving half of this order of the other side."
+      },
+      "cursor": {
+        "description": "Continue after this cursor of an earlier page.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "exchange": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WorkExchangeId"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Orders that are a half of this exchange."
+      },
+      "item_id": {
+        "description": "Orders about this item.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "limit": {
+        "description": "At most this many orders.",
+        "format": "uint",
+        "minimum": 0,
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "mine": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WorkOrderRole"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Orders in which the bound actor itself plays this part."
+      },
+      "namespace": {
+        "description": "Namespace; the service's own when absent.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "offerer": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WorkOrderDesignation"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Orders offered under this designation, in any seat."
+      },
+      "parent_item_id": {
+        "description": "Orders delegated under this parent item.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "realm_id": {
+        "description": "Realm; the service's own when absent.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "states": {
+        "description": "Orders in one of these states; every state when empty.",
+        "items": {
+          "$ref": "#/$defs/WorkOrderState"
+        },
+        "type": "array",
+        "uniqueItems": true
+      }
+    },
+    "title": "WorkOrderFilter",
+    "type": "object"
+  },
+  "WorkOrderIdParams": {
+    "$defs": {
+      "WorkOrderId": {
+        "description": "Identity of one work order within its realm and namespace.\n\nMinted by the service with [`WorkOrderId::generated`] when an offer\ncommits. A caller never chooses it: an offer request has no id field,\nand a later input names the id the offer's receipt returned.",
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "Parameters of `workgraph/orders/get`: the order to read.\n\nThe request names no party: the read is made for the party the host\nbound on the server's WorkGraph service, in that service's own scope.",
+    "properties": {
+      "order_id": {
+        "$ref": "#/$defs/WorkOrderId",
+        "description": "The order's id, as an offer's receipt or a page of\n`workgraph/orders/list` returned it."
+      }
+    },
+    "required": [
+      "order_id"
+    ],
+    "title": "WorkOrderIdParams",
+    "type": "object"
+  },
+  "WorkRegisterReadParams": {
+    "$defs": {
+      "WorkResponsibilityId": {
+        "description": "Identity of one responsibility within its realm and namespace.\nMinted by the service when the responsibility is opened or\ndelegated; a caller never chooses it.",
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "Parameters of `workgraph/register/read`: the responsibility to read, by\nits id or by the work item it stands for. Exactly one of the two is\ngiven.\n\nThe request names no party: the read is made for the party the host\nbound on the server's register service, in that service's own scope.",
+    "properties": {
+      "responsibility_id": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WorkResponsibilityId"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "The responsibility, by its id."
+      },
+      "work_id": {
+        "description": "The responsibility, by the work item it stands for.",
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "title": "WorkRegisterReadParams",
     "type": "object"
   }
 }

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 """Generated wire types for Meerkat SDK.
 
-Contract version: 0.9.19
+Contract version: 0.9.21
 """
 
 import sys
@@ -17,7 +17,7 @@ else:
 from .errors import MeerkatError
 
 
-CONTRACT_VERSION = "0.9.19"
+CONTRACT_VERSION = "0.9.21"
 
 
 Value = Any
@@ -1400,6 +1400,16 @@ class WireInstructionEffectiveReadUnreadable(TypedDict, total=False):
 
 WireInstructionEffectiveRead = WireInstructionEffectiveReadOk | WireInstructionEffectiveReadUnreadable
 
+# Where a session stands with one guidance.
+WireGuidanceStatus = Literal['given', 'deferred', 'unavailable', 'not_applicable']
+
+# How a session was given a guidance.
+WireGuidanceRoad = Literal['birth', 'run_start']
+
+# Why a guidance that is due has not been given (`deferred`) or cannot be
+# given (`unavailable`).
+WireGuidanceReason = Literal['awaiting_run_start', 'folded', 'governed_host', 'skills_unavailable', 'unresolved', 'awaiting_first_run']
+
 # Who a presenter showed a rendering to. Closed.
 class DecisionAudienceApprover(TypedDict, total=False):
     approver_id: Required[str]
@@ -2758,6 +2768,34 @@ class SessionNoActionRecordParams:
 class SessionNoActionRecordResult:
     """Response payload for `session/no_action_record`."""
     record: Optional[WireNoActionRecord] = None
+
+
+@dataclass
+class WireSessionGuidance:
+    """One guidance of a session: the version and digest its status speaks of,
+and the status."""
+    content_sha256: str
+    guidance: str
+    status: WireGuidanceStatus
+    version: int
+    reason: Optional[WireGuidanceReason] = None
+    road: Optional[WireGuidanceRoad] = None
+
+
+@dataclass
+class SessionGuidanceStatusParams:
+    """Request payload for `session/guidance_status`."""
+    session_id: str
+
+
+@dataclass
+class SessionGuidanceStatusResult:
+    """Response payload for `session/guidance_status`: the session's committed
+guidance state, read without materializing it. One record per guidance a
+build of the session observed, sorted by guidance name; empty for a
+session no build matched a guidance to."""
+    guidance: list[WireSessionGuidance]
+    session_id: str
 
 
 @dataclass
@@ -6002,6 +6040,132 @@ item members and, beside them, each target that is set."""
 
 
 @dataclass
+class WorkOrderErrorData:
+    """The `data` of a JSON-RPC error that refuses a work order call: the
+refusal as a caller may see it, whose `code` is the stable error code
+string."""
+    work_order_refusal: WireWorkOrderRefusal
+
+
+@dataclass
+class WorkOrderFilter:
+    """Selects orders for a read.
+
+A read grants nothing and writes nothing. Like every request shape it
+holds no seat and no declaration generation: `mine` selects by the BOUND
+ACTOR'S own party, which the service takes from the actor and compares
+seat included, so `mine` = acceptor with `states` = offered is "what is
+pending for me" and never lists an order of an earlier seat of the same
+name. `acceptor` and `offerer` select by designation, whatever seat the
+record pinned.
+
+Start from [`WorkOrderFilter::default`]."""
+    acceptor: Optional[WorkOrderDesignation] = None
+    counterpart_order: Optional[str] = None
+    cursor: Optional[str] = None
+    exchange: Optional[WorkExchangeId] = None
+    item_id: Optional[str] = None
+    limit: Optional[int] = None
+    mine: Optional[WorkOrderRole] = None
+    namespace: Optional[str] = None
+    offerer: Optional[WorkOrderDesignation] = None
+    parent_item_id: Optional[str] = None
+    realm_id: Optional[str] = None
+    states: Optional[list[WorkOrderState]] = None
+
+
+@dataclass
+class WorkOrderIdParams:
+    """Parameters of `workgraph/orders/get`: the order to read.
+
+The request names no party: the read is made for the party the host
+bound on the server's WorkGraph service, in that service's own scope."""
+    order_id: str
+
+
+@dataclass
+class WorkOrderRead:
+    """What a party reads of an order: the order's own fields, made for one
+reader.
+
+The fields are the record's ([`WorkOrder`]), by the same names and with
+the same wire form, with two differences: `decisions` holds the key and
+digest of an input only where the reader made it, and `standing` says
+how the order stood when it was read. One member is no field of the
+record: `carried`, what the host answered the offerer of an order sent
+to the other side of an exchange. A read made for an observer of an
+exchange differs in more: its parties, subject, terms, closure and
+decisions are cut down to what the other side of the exchange is told
+([`WorkOrderObservation`])."""
+    acceptor: WorkOrderParty
+    created_at: str
+    id: str
+    kind: WorkOrderKind
+    namespace: str
+    offerer: WorkOrderParty
+    protocol: int
+    realm_id: str
+    standing: WorkOrderStanding
+    state: WorkOrderState
+    subject: dict[str, dict[str, Any]] | dict[str, ProposedWorkItem]
+    updated_at: str
+    version: int
+    carried: Optional[WorkOrderCarried] = None
+    closure: Optional[dict[str, Any]] = None
+    counterpart_order: Optional[str] = None
+    decisions: Optional[list[dict[str, Any]]] = None
+    parent: Optional[dict[str, Any]] = None
+    superseded_by: Optional[str] = None
+    supersedes: Optional[str] = None
+    terminal_at: Optional[str] = None
+    terms: Optional[dict[str, Any]] = None
+
+
+@dataclass
+class WorkOrdersResult:
+    """Result envelope of `workgraph/orders/list`: one page of the reader's
+orders, newest first, each as that reader may have it."""
+    orders: list[WorkOrderRead]
+    next_cursor: Optional[str] = None
+
+
+@dataclass
+class WorkRegisterErrorData:
+    """The `data` of a JSON-RPC error that refuses a register call: the
+refusal as a caller may see it, whose `code` is the stable error code
+string."""
+    work_register_refusal: WireWorkRegisterRefusal
+
+
+@dataclass
+class WorkRegisterReadParams:
+    """Parameters of `workgraph/register/read`: the responsibility to read, by
+its id or by the work item it stands for. Exactly one of the two is
+given.
+
+The request names no party: the read is made for the party the host
+bound on the server's register service, in that service's own scope."""
+    responsibility_id: Optional[WorkResponsibilityId] = None
+    work_id: Optional[str] = None
+
+
+@dataclass
+class WorkRegisterReadback:
+    """What a party that takes part in a responsibility reads of it: the whole
+of what stands, from the register alone.
+
+A member that took the responsibility over reads exactly this: who took
+part, what was delegated, every operative ruling with its exceptions,
+and every superseded ruling with the one that replaced it."""
+    reader_role: WorkRegisterRole
+    responsibility: WorkResponsibility
+    delegated: Optional[list[WorkDelegationRead]] = None
+    operative: Optional[list[WorkRulingRead]] = None
+    proposals: Optional[list[WorkProposal]] = None
+    superseded: Optional[list[WorkRulingRead]] = None
+
+
+@dataclass
 class WorkWaitStatusPage:
     """The answer of a status read: the waits, newest first.
 
@@ -6114,6 +6278,56 @@ known or safe."""
             reconciled_from=_expect_wire_str(_require_wire_field(data, 'reconciled_from', 'AttentionReconciliationView'), 'AttentionReconciliationView.reconciled_from'),
             starts=_expect_wire_int(_require_wire_field(data, 'starts', 'AttentionReconciliationView'), 'AttentionReconciliationView.starts'),
         )
+
+
+@dataclass
+class ProposedWorkItem:
+    """The item an assign offer proposes.
+
+It is content only. No item exists for it until the offer is accepted:
+an offer that is declined, withdrawn, superseded or runs out leaves
+nothing behind in the graph.
+
+Build one with [`ProposedWorkItem::new`]."""
+    title: str
+    description: Optional[str] = None
+
+
+@dataclass
+class WorkActorRecord:
+    """What a record keeps of the actor that made a decision.
+
+Provenance only: it grants nothing, and no constructor turns it back into
+a [`WorkActor`]."""
+    party: WorkOrderParty
+    source: WorkActorSource
+
+
+@dataclass
+class WorkDeciderBinding:
+    """The authorized scoped decider of a responsibility."""
+    at: str
+    bound_by: WorkActorRecord
+    grant: WorkDecisionGrant
+    party: WorkOrderParty
+    scope: WorkDecisionScope
+
+
+@dataclass
+class WorkDecisionGrant:
+    """The grant a decision right rests on, with its source. Only a host
+answer produces one ([`WorkDecisionGrantAnswer::Granted`]); no request
+carries it."""
+    reference: WorkGrantRef
+    source: WorkGrantSource
+
+
+@dataclass
+class WorkDelegationRead:
+    """A piece of work delegated under a responsibility."""
+    responsibility: WorkResponsibilityId
+    responsible: WorkOrderParty
+    work: str
 
 
 @dataclass
@@ -6248,6 +6462,27 @@ each left out when it is not recorded."""
 
 
 @dataclass
+class WorkMemberSeat:
+    """The seat a local mob member is pinned to: one incarnation of the member
+inside one incarnation of its mob.
+
+Both values are minted by the mob runtime and set by the host on the
+member's build; neither is ever taken from a request. `mob_incarnation`
+changes when the mob is created again under the same id.
+`member_generation` is the member's own incarnation counter within that
+mob incarnation: a restart and a wake keep it, as does the replacement of
+a placed member's carrier binding on its host; a reset or respawn of the
+member, and a later member spawned under the same name, get the next one,
+and no value repeats within a mob incarnation.
+
+Two seats of the same owner key are different parties: a member of the
+same name in another seat is neither the intended acceptor of an order
+pinned to this one nor its holder."""
+    member_generation: int
+    mob_incarnation: str
+
+
+@dataclass
 class WorkOwnerKey:
     """Wire payload for WorkOwnerKey."""
     id: str
@@ -6263,6 +6498,100 @@ class WorkOwnerKey:
             id=_expect_wire_str(_require_wire_field(data, 'id', 'WorkOwnerKey'), 'WorkOwnerKey.id'),
             kind=parse_work_owner_kind(_require_wire_field(data, 'kind', 'WorkOwnerKey')),
         )
+
+
+@dataclass
+class WorkParticipant:
+    """A consulted or informed participant of a responsibility."""
+    at: str
+    named_by: WorkActorRecord
+    party: WorkOrderParty
+    role: WorkParticipantRole
+
+
+@dataclass
+class WorkProposal:
+    """A question put to the decider of a responsibility."""
+    affects: list[str]
+    created_at: str
+    id: WorkProposalId
+    proposer: WorkActorRecord
+    proposer_role: WorkRegisterRole
+    question: str
+    responsibility: WorkResponsibilityId
+    scope: WorkDecisionScope
+    state: WorkProposalState
+    answers: Optional[list[WorkProposalAnswer]] = None
+    ruling: Optional[WorkRulingId] = None
+
+
+@dataclass
+class WorkProposalAnswer:
+    """What a participant said about a proposal. It tells; it decides nothing."""
+    at: str
+    by: WorkActorRecord
+    role: WorkRegisterRole
+    text: str
+
+
+@dataclass
+class WorkResponsibility:
+    """Who answers for one piece of work, and who else takes part."""
+    created_at: str
+    id: WorkResponsibilityId
+    namespace: str
+    realm_id: str
+    responsible: WorkOrderParty
+    state: WorkResponsibilityState
+    updated_at: str
+    version: int
+    work: str
+    decider: Optional[WorkDeciderBinding] = None
+    delegated_by: Optional[WorkActorRecord] = None
+    parent: Optional[WorkResponsibilityId] = None
+    participants: Optional[list[WorkParticipant]] = None
+    predecessors: Optional[list[WorkResponsibilityTenure]] = None
+
+
+@dataclass
+class WorkResponsibilityTenure:
+    """An earlier responsible party of a responsibility."""
+    party: WorkOrderParty
+    until: str
+    succession_generation: Optional[int] = None
+
+
+@dataclass
+class WorkRuling:
+    """The decider's verdict on one proposal."""
+    affects: list[str]
+    decider: WorkActorRecord
+    grant: WorkDecisionGrant
+    id: WorkRulingId
+    proposal: WorkProposalId
+    responsibility: WorkResponsibilityId
+    ruled_at: str
+    scope: WorkDecisionScope
+    state: WorkRulingState
+    statement: str
+    verdict: WorkVerdict
+    exceptions: Optional[list[WorkRulingException]] = None
+    superseded_by: Optional[WorkRulingId] = None
+    supersedes: Optional[WorkRulingId] = None
+
+
+@dataclass
+class WorkRulingException:
+    """Something a ruling does not cover, stated by its decider."""
+    text: str
+    work: Optional[str] = None
+
+
+@dataclass
+class WorkRulingRead:
+    """A ruling as a reader of one responsibility finds it."""
+    ruling: WorkRuling
+    inherited_from: Optional[WorkResponsibilityId] = None
 
 
 @dataclass
@@ -9817,6 +10146,13 @@ class WorkCompletionPolicyReviewerQuorum(TypedDict, total=False):
 
 WorkCompletionPolicy = WorkCompletionPolicySelfAttest | WorkCompletionPolicyHostConfirmed | WorkCompletionPolicyPrincipalConfirmed | WorkCompletionPolicySupervisor | WorkCompletionPolicyReviewerQuorum
 
+# The other side's party in a declared exchange, as an opaque reference.
+#
+# Core never resolves it, never treats it as a local owner and never
+# derives a permission from it. The host supplies it from its
+# declaration.
+WorkCounterpartPartyRef = str
+
 # WorkGraph RPC helper wire type for WorkEdgeKind.
 WorkEdgeKind = Literal['blocks', 'parent', 'related', 'supersedes', 'derived_from']
 
@@ -9829,14 +10165,366 @@ WorkEdgeKind = Literal['blocks', 'parent', 'related', 'supersedes', 'derived_fro
 # and is never re-read to classify evidence for the satisfaction decision.
 WorkEvidenceKind = Literal['host_confirmation', 'principal_confirmation', 'supervisor_confirmation', 'reviewer_confirmation'] | Literal['self_attest']
 
+# Name of one host-declared exchange between two mobs.
+#
+# The host declares exchanges; this id only selects a declared row and
+# grants nothing by itself. An agent may name one; whether the bound
+# actor may use it is the host's check. Limited to ASCII letters,
+# digits, `.`, `_` and `-`, so a party's canonical key stays
+# unambiguous.
+WorkExchangeId = str
+
 # WorkGraph RPC helper wire type for WorkGraphEventKind.
 WorkGraphEventKind = Literal['created', 'updated', 'readiness_observed', 'claimed', 'released', 'blocked', 'closed', 'linked', 'evidence_added', 'attention_created', 'attention_updated', 'execution_bound', 'execution_transitioned']
+
+# A work order refusal as a caller may see it: `code` is the stable error
+# code string and the fields beside it are that refusal's own.
+#
+# The code set is closed: an SDK rejects a code it does not know and never
+# reads it as another.
+class WireWorkOrderRefusalActorRequired(TypedDict, total=False):
+    code: Required[Literal['actor_required']]
+
+class WireWorkOrderRefusalNotIntendedAcceptor(TypedDict, total=False):
+    code: Required[Literal['not_intended_acceptor']]
+
+class WireWorkOrderRefusalNotOfferer(TypedDict, total=False):
+    code: Required[Literal['not_offerer']]
+
+class WireWorkOrderRefusalNotHolder(TypedDict, total=False):
+    code: Required[Literal['not_holder']]
+    holder: Required[WorkOrderParty]
+    order_id: Required[str]
+
+class WireWorkOrderRefusalStaleOrderVersion(TypedDict, total=False):
+    code: Required[Literal['stale_order_version']]
+    current: Required[int]
+    expected: Required[int]
+    order_id: Required[str]
+
+class WireWorkOrderRefusalOrderStateMismatch(TypedDict, total=False):
+    code: Required[Literal['order_state_mismatch']]
+    holder: NotRequired[Optional[WorkOrderParty]]
+    order_id: Required[str]
+    state: Required[WorkOrderState]
+    version: Required[int]
+
+class WireWorkOrderRefusalOfferExpired(TypedDict, total=False):
+    code: Required[Literal['offer_expired']]
+    expired_at: Required[str]
+    order_id: Required[str]
+
+class WireWorkOrderRefusalItemRevisionMoved(TypedDict, total=False):
+    code: Required[Literal['item_revision_moved']]
+    current: Required[int]
+    item_id: Required[str]
+    pinned: Required[int]
+
+class WireWorkOrderRefusalOldOwnerMismatch(TypedDict, total=False):
+    code: Required[Literal['old_owner_mismatch']]
+    item_id: Required[str]
+
+class WireWorkOrderRefusalOldOwnerLeaseExpired(TypedDict, total=False):
+    code: Required[Literal['old_owner_lease_expired']]
+    item_id: Required[str]
+
+class WireWorkOrderRefusalItemNotTransferable(TypedDict, total=False):
+    code: Required[Literal['item_not_transferable']]
+    item_id: Required[str]
+    status: Required[WorkStatus]
+
+class WireWorkOrderRefusalAcceptorNotSeated(TypedDict, total=False):
+    code: Required[Literal['acceptor_not_seated']]
+
+class WireWorkOrderRefusalParentNotHeld(TypedDict, total=False):
+    code: Required[Literal['parent_not_held']]
+    item_id: Required[str]
+
+class WireWorkOrderRefusalOrderPending(TypedDict, total=False):
+    code: Required[Literal['order_pending']]
+    item_id: Required[str]
+    order_id: Required[str]
+
+class WireWorkOrderRefusalOrderHeld(TypedDict, total=False):
+    code: Required[Literal['order_held']]
+    item_id: Required[str]
+    order_id: Required[str]
+
+class WireWorkOrderRefusalOrderCloseRequired(TypedDict, total=False):
+    code: Required[Literal['order_close_required']]
+    item_id: Required[str]
+    order_id: Required[str]
+
+class WireWorkOrderRefusalEvidenceRequired(TypedDict, total=False):
+    code: Required[Literal['evidence_required']]
+
+class WireWorkOrderRefusalEvidenceUnknown(TypedDict, total=False):
+    code: Required[Literal['evidence_unknown']]
+    evidence_id: Required[str]
+
+class WireWorkOrderRefusalAttentionTargetOccupied(TypedDict, total=False):
+    code: Required[Literal['attention_target_occupied']]
+
+class WireWorkOrderRefusalAuthorityNotLive(TypedDict, total=False):
+    code: Required[Literal['authority_not_live']]
+
+class WireWorkOrderRefusalAuthorityFenceUnsupported(TypedDict, total=False):
+    code: Required[Literal['authority_fence_unsupported']]
+
+class WireWorkOrderRefusalProtocolUnsupported(TypedDict, total=False):
+    code: Required[Literal['protocol_unsupported']]
+    offered: Required[int]
+    supported: Required[int]
+
+class WireWorkOrderRefusalCustodyStaysLocal(TypedDict, total=False):
+    code: Required[Literal['custody_stays_local']]
+
+class WireWorkOrderRefusalCounterpartDecides(TypedDict, total=False):
+    code: Required[Literal['counterpart_decides']]
+    order_id: Required[str]
+
+class WireWorkOrderRefusalOrderNotFound(TypedDict, total=False):
+    code: Required[Literal['order_not_found']]
+    order_id: Required[str]
+
+class WireWorkOrderRefusalOperationNotServed(TypedDict, total=False):
+    code: Required[Literal['operation_not_served']]
+    operation: Required[Literal['offer_transfer', 'offer_assign', 'accept', 'decline', 'withdraw', 'close', 'sever']]
+
+class WireWorkOrderRefusalAuthorityNotKnown(TypedDict, total=False):
+    code: Required[Literal['authority_not_known']]
+
+WireWorkOrderRefusal = WireWorkOrderRefusalActorRequired | WireWorkOrderRefusalNotIntendedAcceptor | WireWorkOrderRefusalNotOfferer | WireWorkOrderRefusalNotHolder | WireWorkOrderRefusalStaleOrderVersion | WireWorkOrderRefusalOrderStateMismatch | WireWorkOrderRefusalOfferExpired | WireWorkOrderRefusalItemRevisionMoved | WireWorkOrderRefusalOldOwnerMismatch | WireWorkOrderRefusalOldOwnerLeaseExpired | WireWorkOrderRefusalItemNotTransferable | WireWorkOrderRefusalAcceptorNotSeated | WireWorkOrderRefusalParentNotHeld | WireWorkOrderRefusalOrderPending | WireWorkOrderRefusalOrderHeld | WireWorkOrderRefusalOrderCloseRequired | WireWorkOrderRefusalEvidenceRequired | WireWorkOrderRefusalEvidenceUnknown | WireWorkOrderRefusalAttentionTargetOccupied | WireWorkOrderRefusalAuthorityNotLive | WireWorkOrderRefusalAuthorityFenceUnsupported | WireWorkOrderRefusalProtocolUnsupported | WireWorkOrderRefusalCustodyStaysLocal | WireWorkOrderRefusalCounterpartDecides | WireWorkOrderRefusalOrderNotFound | WireWorkOrderRefusalOperationNotServed | WireWorkOrderRefusalAuthorityNotKnown
+
+# Whether the other side of an exchange has an offer this graph sent it,
+# as the host answers at the time of a read
+# ([`WorkOrderHostFacts::sending_half_carried`](crate::WorkOrderHostFacts::sending_half_carried)).
+#
+# An offer to the other side of an exchange is committed in the offerer's
+# graph first, and the host then writes its receiving half in the other
+# graph. Between the two the order is `offered` here while nobody on the
+# other side can decide it yet. The offerer is told so on its read of the
+# order ([`WorkOrderRead::carried`](crate::WorkOrderRead::carried)), as is
+# an operator the host marked, on its one read of an order by its id.
+# Nobody else is told.
+#
+# Three answers, and no cause: why a half is not written yet is the
+# host's and its operator's, and the answer is the same whatever stands
+# on the other side. "Not known" is the absence of an answer, never
+# "carried" in its place. It decides nothing: no input stands on it, it is
+# held across no commit and it is stored nowhere.
+WorkOrderCarried = Literal['carried', 'not_yet', 'not_known']
+
+# How a request names a party: by what the caller knows, with nothing the
+# host binds.
+#
+# A designation selects a target and grants nothing. It has no seat and no
+# declaration generation: the commit pins those from host facts when it
+# makes the [`WorkOrderParty`] of the record, so neither appears in any
+# request shape and a caller cannot supply one.
+class WorkOrderDesignationLocal(TypedDict, total=False):
+    key: Required[WorkOwnerKey]
+    kind: Required[Literal['local']]
+
+class WorkOrderDesignationCounterpart(TypedDict, total=False):
+    exchange: Required[WorkExchangeId]
+    kind: Required[Literal['counterpart']]
+    party_ref: Required[WorkCounterpartPartyRef]
+
+WorkOrderDesignation = WorkOrderDesignationLocal | WorkOrderDesignationCounterpart
+
+# What happened, on the order ledger.
+#
+# On the wire this vocabulary is declared tolerant from its first release:
+# an SDK reader shows the kinds it knows and skips the rest, so a later
+# kind is not a break for a client. THIS type is closed on purpose: a
+# ledger entry whose kind this build does not know was written by a later
+# build, and reading the ledger must fail on it, never drop it, because a
+# projection rebuilt from a ledger with an entry left out would be wrong
+# without saying so.
+WorkOrderEventKind = Literal['offered', 'accepted', 'declined', 'withdrawn', 'superseded', 'expired', 'closed', 'lapsed', 'severed', 'take_back_requested']
+
+# What an order is about.
+WorkOrderKind = Literal['transfer', 'assign']
+
+# One side of an order, as a record holds it.
+#
+# A local mob member is pinned to the seat the commit bound it in; a
+# counterpart is pinned to the generation of the host declaration it was
+# admitted under. A request never carries a party: it carries a
+# [`WorkOrderDesignation`].
+#
+# A stored party is decoded through the same checks its constructors make,
+# so a record cannot hold what no constructor builds: a mob member with no
+# seat, or a seat on another kind of owner. The decode passes over a key it
+# does not know at the party's own level, so a record a later release wrote
+# still reads here; a designation, which comes from a request, refuses one.
+class WorkOrderPartyLocal(TypedDict, total=False):
+    key: Required[WorkOwnerKey]
+    kind: Required[Literal['local']]
+    seat: NotRequired[Optional[WorkMemberSeat]]
+
+class WorkOrderPartyCounterpart(TypedDict, total=False):
+    exchange: Required[WorkExchangeId]
+    generation: Required[int]
+    kind: Required[Literal['counterpart']]
+    party_ref: Required[WorkCounterpartPartyRef]
+
+WorkOrderParty = WorkOrderPartyLocal | WorkOrderPartyCounterpart
+
+# The part the bound actor plays in an order, for a read of its own
+# orders.
+WorkOrderRole = Literal['acceptor', 'offerer', 'holder']
+
+# How a read classifies an order against the present, without writing.
+#
+# A commit that ends a holder's claim also ends its order. A write made by
+# an older release, which knows no orders, does not; until an input
+# observes what such a write did, a read reports it here, so an order is
+# never listed as pending or held when it no longer is.
+WorkOrderStanding = Literal['current', 'offer_expired_unobserved', 'holder_lapsed_unobserved', 'item_ended_unobserved', 'not_classified']
+
+# Lifecycle state of an order.
+#
+# The transitions are owned by the order's lifecycle machine; this is the
+# projected vocabulary.
+WorkOrderState = Literal['offered', 'accepted', 'declined', 'withdrawn', 'superseded', 'expired', 'closed', 'lapsed', 'severed']
 
 # WorkGraph RPC helper wire type for WorkOwnerKind.
 WorkOwnerKind = Literal['principal', 'agent', 'session', 'mob', 'label']
 
 # WorkGraph RPC helper wire type for WorkStatus.
 WorkStatus = Literal['open', 'in_progress', 'blocked', 'completed', 'cancelled', 'failed']
+
+# A refusal of the responsibility register as a caller may see it: `code`
+# is the stable error code string, and the one refusal that names
+# versions carries them beside it.
+#
+# The code set is closed: an SDK rejects a code it does not know and never
+# reads it as another. `workgraph/register/read` answers three of them:
+# `actor_required`, `responsibility_not_found` and `authority_not_known`
+# (the host could not read its roster; it says nothing about any
+# responsibility).
+class WireWorkRegisterRefusalActorRequired(TypedDict, total=False):
+    code: Required[Literal['actor_required']]
+
+class WireWorkRegisterRefusalResponsibilityNotFound(TypedDict, total=False):
+    code: Required[Literal['responsibility_not_found']]
+
+class WireWorkRegisterRefusalResponsibilityExists(TypedDict, total=False):
+    code: Required[Literal['responsibility_exists']]
+
+class WireWorkRegisterRefusalWorkNotHeld(TypedDict, total=False):
+    code: Required[Literal['work_not_held']]
+
+class WireWorkRegisterRefusalNotAChild(TypedDict, total=False):
+    code: Required[Literal['not_a_child']]
+
+class WireWorkRegisterRefusalNotResponsible(TypedDict, total=False):
+    code: Required[Literal['not_responsible']]
+
+class WireWorkRegisterRefusalParticipantNotSeated(TypedDict, total=False):
+    code: Required[Literal['participant_not_seated']]
+
+class WireWorkRegisterRefusalParticipantExists(TypedDict, total=False):
+    code: Required[Literal['participant_exists']]
+
+class WireWorkRegisterRefusalProposalNotFound(TypedDict, total=False):
+    code: Required[Literal['proposal_not_found']]
+
+class WireWorkRegisterRefusalProposalNotOpen(TypedDict, total=False):
+    code: Required[Literal['proposal_not_open']]
+
+class WireWorkRegisterRefusalNotTheDecider(TypedDict, total=False):
+    code: Required[Literal['not_the_decider']]
+
+class WireWorkRegisterRefusalOutsideDeciderScope(TypedDict, total=False):
+    code: Required[Literal['outside_decider_scope']]
+
+class WireWorkRegisterRefusalWorkNotUnderResponsibility(TypedDict, total=False):
+    code: Required[Literal['work_not_under_responsibility']]
+
+class WireWorkRegisterRefusalRulingNotOperative(TypedDict, total=False):
+    code: Required[Literal['ruling_not_operative']]
+
+class WireWorkRegisterRefusalStaleRegisterVersion(TypedDict, total=False):
+    code: Required[Literal['stale_register_version']]
+    current: Required[int]
+    expected: Required[int]
+
+class WireWorkRegisterRefusalNotTheSuccessor(TypedDict, total=False):
+    code: Required[Literal['not_the_successor']]
+
+class WireWorkRegisterRefusalAuthorityNotLive(TypedDict, total=False):
+    code: Required[Literal['authority_not_live']]
+
+class WireWorkRegisterRefusalAuthorityNotKnown(TypedDict, total=False):
+    code: Required[Literal['authority_not_known']]
+
+class WireWorkRegisterRefusalReplacementTooNarrow(TypedDict, total=False):
+    code: Required[Literal['replacement_too_narrow']]
+
+WireWorkRegisterRefusal = WireWorkRegisterRefusalActorRequired | WireWorkRegisterRefusalResponsibilityNotFound | WireWorkRegisterRefusalResponsibilityExists | WireWorkRegisterRefusalWorkNotHeld | WireWorkRegisterRefusalNotAChild | WireWorkRegisterRefusalNotResponsible | WireWorkRegisterRefusalParticipantNotSeated | WireWorkRegisterRefusalParticipantExists | WireWorkRegisterRefusalProposalNotFound | WireWorkRegisterRefusalProposalNotOpen | WireWorkRegisterRefusalNotTheDecider | WireWorkRegisterRefusalOutsideDeciderScope | WireWorkRegisterRefusalWorkNotUnderResponsibility | WireWorkRegisterRefusalRulingNotOperative | WireWorkRegisterRefusalStaleRegisterVersion | WireWorkRegisterRefusalNotTheSuccessor | WireWorkRegisterRefusalAuthorityNotLive | WireWorkRegisterRefusalAuthorityNotKnown | WireWorkRegisterRefusalReplacementTooNarrow
+
+# How the host established who an actor is.
+WorkActorSource = Literal['mob_member', 'host_principal', 'counterpart']
+
+# Where a decision grant comes from, as the host states it.
+class WorkGrantSourceHostDeclaration(TypedDict, total=False):
+    kind: Required[Literal['host_declaration']]
+    reference: Required[str]
+
+class WorkGrantSourcePrincipal(TypedDict, total=False):
+    key: Required[WorkOwnerKey]
+    kind: Required[Literal['principal']]
+
+WorkGrantSource = WorkGrantSourceHostDeclaration | WorkGrantSourcePrincipal
+
+# The two roles a responsible party can name a participant in.
+WorkParticipantRole = Literal['consulted', 'informed']
+
+# The state of a proposal.
+WorkProposalState = Literal['open', 'ruled']
+
+# How a party takes part in a responsibility.
+WorkRegisterRole = Literal['responsible', 'decider', 'consulted', 'informed']
+
+# The state of a responsibility.
+WorkResponsibilityState = Literal['held']
+
+# The state of a ruling.
+WorkRulingState = Literal['operative', 'superseded']
+
+# What a ruling says to its proposal.
+WorkVerdict = Literal['approved', 'rejected']
+
+# One topic a decision can be about, as the host names it. Core
+# compares topics for equality and never reads a meaning from one.
+WorkDecisionTopic = str
+
+# What a decision may be about: a set of topics.
+#
+# A decider is bound with a scope and a proposal states one; the decider
+# may rule on a proposal only where its bound scope covers the proposal's,
+# which is set inclusion and nothing else.
+WorkDecisionScope = list[WorkDecisionTopic]
+
+# The host's own name for a decision grant. Core records it and never
+# interprets it.
+WorkGrantRef = str
+
+# Identity of one proposal within its realm and namespace. Minted by
+# the service when the proposal commits.
+WorkProposalId = str
+
+# Identity of one responsibility within its realm and namespace.
+# Minted by the service when the responsibility is opened or
+# delegated; a caller never chooses it.
+WorkResponsibilityId = str
+
+# Identity of one ruling within its realm and namespace. Minted by the
+# service when the ruling commits.
+WorkRulingId = str
 
 # What a wait is waiting for.
 # A status word: the values listed are the ones this version knows, and a
@@ -9867,6 +10555,10 @@ WorkWaitWakeState = Literal['not_owed', 'owed', 'delivered', 'undeliverable', 'o
 WorkGraphStatus = Literal["open", "in_progress", "blocked", "completed", "cancelled", "failed"]
 
 WorkGraphPriority = Literal["low", "medium", "high"]
+
+WorkOrderRefusalCode = Literal["actor_required", "not_intended_acceptor", "not_offerer", "not_holder", "stale_order_version", "order_state_mismatch", "offer_expired", "item_revision_moved", "old_owner_mismatch", "old_owner_lease_expired", "item_not_transferable", "acceptor_not_seated", "parent_not_held", "order_pending", "order_held", "order_close_required", "evidence_required", "evidence_unknown", "attention_target_occupied", "authority_not_live", "authority_fence_unsupported", "protocol_unsupported", "custody_stays_local", "counterpart_decides", "order_not_found", "operation_not_served", "authority_not_known"]
+
+WorkRegisterRefusalCode = Literal["actor_required", "responsibility_not_found", "responsibility_exists", "work_not_held", "not_a_child", "not_responsible", "participant_not_seated", "participant_exists", "proposal_not_found", "proposal_not_open", "not_the_decider", "outside_decider_scope", "work_not_under_responsibility", "ruling_not_operative", "stale_register_version", "not_the_successor", "authority_not_live", "authority_not_known", "replacement_too_narrow"]
 
 # Shared operation kind for live MCP operations.
 McpLiveOperation = Literal['add', 'remove', 'reload']

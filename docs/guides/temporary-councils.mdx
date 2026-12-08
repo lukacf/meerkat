@@ -353,6 +353,133 @@ The tool schema advertises the bounds the tool enforces: `max_rounds` 1 to 16,
 The tool is available only when the calling agent's generated mob authority can
 create a temporary mob and manage every source mob in the participant list.
 
+## Restricting The Sources Of A Convener
+
+A mob's author can keep the members of one profile to councils over named
+source mobs. The restriction is one entry of that profile's `tools.deny` list:
+
+```toml
+[profiles.lead.tools]
+comms = true
+mob = true
+deny = ["council outside research review"]
+```
+
+`council outside <mob> <mob> ...` denies the `council` tool to a member of the
+profile for every council that takes a participant from a mob the entry does
+not name. Here a `lead` may convene over members of `research` and `review`,
+alone or together, and a council with a participant from any other mob is
+refused before anything is created.
+
+- **It only takes away.** Naming a mob grants nothing: the convener still
+  needs manage authority over every source mob, as above. A council the
+  restriction refuses is answered `access_denied`, the same answer the
+  authority check gives, and the host's log names the mob, the profile and
+  the sources.
+- **One spelling.** The words are separated by single spaces, with none before
+  or after; at least one mob is named, none twice, and none of the form
+  reserved for a council's own mob (`council--...`). A profile holds at most
+  one restriction. Anything else that starts with `council ` is refused as a
+  definition error (`malformed_tool_deny`) that says what is wrong. To deny
+  every council, use the plain `council` entry; it also wins when both are
+  present.
+- **It is the profile's own.** It binds the members whose role is that
+  profile, in the mob whose definition holds it. Another profile of the same
+  mob is not affected, nor is a session that is no member of a mob. A helper
+  a restricted member delegates to, and a member of a mob it creates, are
+  members of other mobs: the restriction does not go with them, and they
+  hold only the source authority that is their own.
+- **It is read at each council**, from the mob's current definition. If the
+  tool-serving host cannot resolve a member's current seat, it refuses the
+  council; not finding the member on that host does not make the session
+  standalone. A definition update that changes or removes the entry applies
+  to the next council; a council already admitted keeps running.
+- **Only an inline profile of a mob definition holds it.** A realm profile and
+  a spawn's own profile are refused with it (a member build refuses a realm
+  profile that holds one). A member's recorded profile never carries a copy.
+  Where a profile leaves its mob's definition, the restriction goes with it
+  as the plain `council` deny: the fork of a member that a council seats
+  convenes nothing, and a member can be seated as a participant whatever its
+  own profile restricts. A member placed on another host carries that deny
+  when it is placed after the restriction was declared; one placed before it
+  keeps the profile it was placed with until it is placed again. On the
+  member host this repository ships that changes nothing for councils: a
+  placed member's mob tools there are the operator tools it reaches through
+  the controlling host, and `council` is not one of them.
+
+### Standalone sessions and Rust hosts
+
+A standalone agent has no member profile, but the host must still establish
+who is making the call. The bundled session services recognize a freshly
+created standalone session while its original actor is running. Resuming a
+session after a process restart does not restore that evidence. If the host
+can establish neither a current member seat nor a standalone caller, it
+refuses the new council before creating it. This does not cancel a council
+that was already admitted.
+
+For Rust hosts that need a session ID before creation,
+`SessionBuildOptions::mint_fresh_session()` allocates the ID and keeps its
+original session in the build options. `mint_session_with_id(id)` uses a
+caller-supplied ID; it does not establish that the caller is standalone.
+A `MobSessionService` decorator should forward `standalone_tool_caller_actor`
+to its inner service. The default supplies no evidence: an existing service
+can leave the method unimplemented, but that does not preserve standalone
+council admission. No form of caller identification grants authority over a
+participant's mob.
+
+### Releases that do not know the restriction
+
+0.9.18 and 0.9.19 reject the entry as a malformed tool name because it
+contains spaces. The checks below covered the mob builder and storage of
+those two releases and the 0.9.18 gateway. Do not rely on this refusal in
+an earlier release: a reader that ignores `tools.deny` can ignore both the
+restriction and a plain `council` deny. The checks establish the following:
+
+- creating a mob from such a definition, and updating a mob to one, is refused
+  with `definition error: malformed_tool_deny: profiles.<name> tools.deny[<i>]
+  "council outside ..." is not a tool name`;
+- resuming a mob whose **current** definition holds the entry is refused with
+  the same error. The mob is not served by that release while the restriction
+  stands. A gateway whose launch mob it is does not start: its init answers
+  that the mob is quarantined (`resume_refused`) with the error above. A
+  gateway that hosts several mobs starts and serves the others; the
+  restricted mob alone is quarantined (`resume_refused`, its content
+  retained), and every request for it answers the quarantine.
+
+The mob's store itself stays readable. The entry is a string in a list of
+strings, and only the current definition is validated, so earlier definitions
+that hold a restriction do not keep an older release from the mob. This is
+about the mob's store (its definitions, members and events) and nothing wider:
+it does not say that the rest of a gateway's state directory, or the identity
+key files a host keeps, are left as they were by an older release that
+started on them.
+
+The refusal ends when the entry is no longer in the mob's current definition.
+How to get there depends on where the mob runs:
+
+- **Before stepping back, under this release.** Remove the entry from the
+  current definition. To prevent all councils on 0.9.18 or 0.9.19, replace
+  it with the plain `council` deny instead. Those releases can then resume
+  the mob with the earlier definitions in its history. For a different
+  destination release, verify its deny-list support before relying on it.
+- **A gateway's launch mob, under the older release.** Launch the older
+  `rpc_gateway` with the definition file without the entry and a declared
+  update (`declare_spec_update` with the stored revision): it commits the
+  next revision and starts. Launching with that file alone is refused as a
+  divergence from the stored definition.
+- **A hosted mob, under the older release: not by its own verbs.** Once an
+  older gateway has quarantined a hosted mob for the entry, its redefine and
+  its lifecycle resume for that mob are refused with the same error, and its
+  reference says a quarantined mob cannot be destroyed through `meta/mobs`
+  either. The mob stays unreachable on that release, with its content
+  retained, until the entry is removed under this release.
+
+A host program that holds the mob's storage can also call the storage-level
+update (`MobStorage::update_definition`) on an older release, for a mob that
+is not running: it validates only the incoming definition. Moving forward
+again needs nothing: this release resumes the mob from the same store, and
+the restriction can be declared again.
+
 ## Errors
 
 Malformed input, missing mob authority, and an unknown source member are

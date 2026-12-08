@@ -28,6 +28,8 @@ name: Nightly
 #                       Then the AuthMachine source-credential publication
 #                       audit over the whole domains of the inputs its CI
 #                       profile samples, which ci.yml's audit runs sampled
+#   machine-verify-exclusivity - standalone transition companions, real TLC
+#                       controls, and payload-domain/action coverage ratchets
 #   sdk-host          - Python + TypeScript SDK suites, unconditional
 #   nushell-rows      - the shell tool's ignored real-shell rows (which no
 #                       other lane runs) against the one Nushell release the
@@ -77,7 +79,8 @@ name: Nightly
 #          measured yet) > workspace-int-aggregate
 #        release-stack-budget (86-148) > minimal-and-modularity (13-72) >
 #          e2e-fast (3-34) > sdk-host (3-52) > nushell-rows (not measured
-#          yet)
+#          yet) > machine-verify-exclusivity (five groups, at most two at once) >
+#          machine-verify-exclusivity-aggregate
 #        machine-verify (40-50) > workspace-unit (117-173) > clippy-full
 #          (30-63) > dense-topology (24-70) > wasm-contract (4-26)
 # Minutes are the range over the 2026-11-01 to 11-07 runs, a job that ran
@@ -846,6 +849,191 @@ jobs:
       # job's 90-minute limit every night from 2026-11-04.
       - name: Adaptive witness and machine-verify --all sweep
         run: make machine-verify MACHINE_VERIFY_PART=machine-verify
+
+  machine-verify-exclusivity:
+    name: Transition exclusivity TLC (${{ matrix.group }})
+    needs: nushell-rows
+    if: ${{ !cancelled() && !inputs.graph_only }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.timeout_minutes }}
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      # This is the group registry. xtask checks that it partitions every
+      # canonical companion exactly once before it runs a selected group.
+      matrix:
+        include:
+          - group: meerkat
+            timeout_minutes: 70
+            machines:
+              - meerkat_machine
+          - group: mob
+            timeout_minutes: 50
+            machines:
+              - mob_machine
+          - group: workgraph
+            timeout_minutes: 100
+            machines:
+              - work_graph_lifecycle
+          - group: session_document
+            timeout_minutes: 80
+            machines:
+              - session_document
+          - group: remaining
+            timeout_minutes: 135
+            machines:
+              - approval_lifecycle
+              - auth
+              - detached_job
+              - durable_decision
+              - forked_participant_lifecycle
+              - grant_authority
+              - host_store_writer_fence
+              - mob_hosted_set_lifecycle
+              - mob_store_restore_lifecycle
+              - occurrence_lifecycle
+              - runtime_delivery
+              - schedule_lifecycle
+              - session_turn_admission
+              - temporary_council_lifecycle
+              - tool_grant_lifecycle
+              - work_attention_continuity_witness
+              - work_attention_lifecycle
+              - work_declared_rows_lifecycle
+              - work_exchange_lifecycle
+              - work_execution_lifecycle
+              - work_item_admission
+              - work_order_lifecycle
+              - work_responsibility_lifecycle
+              - work_ruling_lifecycle
+              - work_wait_lifecycle
+    env:
+      MACHINE_EXCLUSIVITY_GROUP: ${{ matrix.group }}
+      RUSTC_WRAPPER: sccache
+      # A dedicated runner has no Cargo lock contention, so keep xtask under
+      # the standard cached target root instead of the local /tmp isolation.
+      XTASK_TARGET_DIR: ${{ github.workspace }}/target
+      # Coverage trees are long-lived: with the default young generation,
+      # MeerkatMachine exhausts 8-10 GiB. Reserving 512 MiB for young objects
+      # completes at 10 GiB in 19.9 s, close to a roomy 12-GiB run (19.4 s),
+      # with 9.22 GiB peak RSS. One JVM + 1.15 GiB driving xtask + a 1-GiB
+      # OS/runner reserve leaves 4.23 GiB of the hosted runner's 15.6 GiB.
+      TLC_WORKERS: "4"
+      JAVA_TOOL_OPTIONS: -Xmx10g -Xmn512m -XX:ParallelGCThreads=4
+      # Separate from canonical verification. Same-host 4-worker/8-GiB
+      # companion runs summed to 2889.36 s; SessionDocument took 914.33 s
+      # versus 519.49 s original (1.760x). Scaling the earlier hosted 846 s
+      # and slow-host 1180 s estimates projects 1489/2077 s, not measured
+      # hosted timings. 1.5 * 2077 rounded up to 300 s gives this 3300 s cap.
+      # Limits project the measured group sum at the slow hosted factor 2.13,
+      # add 30 minutes for setup, then reserve at least 1.3x that whole figure
+      # (rounded up to five minutes). SessionDocument includes 145 seconds
+      # for the generic semantic and OOM controls; they run only in that group.
+      # Local model seconds: Meerkat 19.85, Mob 19.25, WorkGraph 889.06,
+      # SessionDocument 709.41, remaining 25 machines 2012.59.
+      # Mob reserves 100 more local seconds for its sampled-profile sweep
+      # and kickoff controls, plus another 100 local seconds for member-removal
+      # coverage and eight TLC cases, within the 50-minute group budget.
+      # WorkGraph reserves 300 more local seconds for its 117-second claim
+      # witness and 166-second controls, within the 100-minute group budget.
+      # Meerkat reserves 100 additional local seconds for the context-deferral
+      # witness and its real reachability/invariant controls.
+      # The remaining group reserves another 10 local seconds for the
+      # DetachedJob delivery witness (initially 1.27 s) and controls (5.14 s).
+      # Another 15 local seconds cover the four declared-rows release cases.
+      # Its rounded 135-minute limit still exceeds 1.3x the slow projection.
+      # Meerkat reserves 400 more local seconds for its six-phase rotation
+      # witness and six controls, within the 70-minute group budget.
+      # Another 100 local seconds cover recovery cancellation and its six cases.
+      # These remain projections until the grouped jobs run hosted.
+      # A job timeout is cancellation, never a pass; a TLC cap is INCOMPLETE.
+      TLC_RUN_CAP_SECS: "3300"
+      MEERKAT_EXCLUSIVITY_TLC: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust-ci
+
+      - name: Setup Java
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup sccache
+        id: sccache
+        continue-on-error: true
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.18.0
+
+      - name: Compile without sccache when its install failed
+        if: ${{ steps.sccache.outcome == 'failure' }}
+        shell: bash
+        run: |
+          echo "::warning::sccache-action did not install sccache (see its Setup sccache step); this job compiles without sccache"
+          echo "RUSTC_WRAPPER=" >> "${GITHUB_ENV}"
+
+      - name: Setup mold linker
+        uses: ./.github/actions/setup-mold-ci
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: nightly-machine-exclusivity
+          # Registry only: compiled objects come from sccache. Per-job target
+          # caches would exceed the repository's 10 GB cache limit and evict the
+          # pull-request lanes' sccache objects every night.
+          cache-targets: "false"
+          cache-on-failure: true
+
+      - name: Install nextest
+        uses: ./.github/actions/setup-cargo-tool-ci
+        with:
+          tool: nextest
+        env:
+          HOME: ${{ runner.temp }}/install-action-home-${{ github.job }}
+
+      - name: Setup TLC
+        uses: ./.github/actions/setup-tlc-ci
+        with:
+          setup-java: "false"
+
+      - name: Real TLC controls, structural baseline, companion sweep and domain ratchet
+        # Java ignores TMPDIR; runner.temp is available in step env, not job env.
+        env:
+          JAVA_TOOL_OPTIONS: ${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}
+        run: make machine-verify-exclusivity
+
+      - name: Live context deferral witness controls
+        if: ${{ matrix.group == 'meerkat' }}
+        env:
+          JAVA_TOOL_OPTIONS: ${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}
+        run: >-
+          ./scripts/repo-cargo nextest run -p xtask --features machine-authority
+          --lib live_context_deferral_ --no-tests=fail --test-threads=1
+
+      - name: Detached delivery witness controls
+        if: ${{ matrix.group == 'remaining' }}
+        env:
+          JAVA_TOOL_OPTIONS: ${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}
+        run: >-
+          ./scripts/repo-cargo nextest run -p xtask --features machine-authority
+          --lib detached_delivery_ --no-tests=fail --test-threads=1
+
+  machine-verify-exclusivity-aggregate:
+    name: Transition exclusivity TLC gate
+    needs: machine-verify-exclusivity
+    if: ${{ !cancelled() && !inputs.graph_only }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every exclusivity group
+        env:
+          GROUPS_RESULT: ${{ needs.machine-verify-exclusivity.result }}
+        run: test "$GROUPS_RESULT" = success
 
   machine-verify-deep:
     name: Deep TLC composition verification

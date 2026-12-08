@@ -8,7 +8,7 @@ icon: "book"
 
 ```python
 from meerkat import CONTRACT_VERSION
-print(CONTRACT_VERSION)  # "0.9.19"
+print(CONTRACT_VERSION)  # "0.9.21"
 ```
 
 ## Primary handles
@@ -184,6 +184,40 @@ the method `list_workgraph_events` reads and answers a `WorkGraphFeedPage`:
 each event with the `actor` and the `previous_labels` the store recorded
 beside it (both `None` where nothing was recorded, and on a server that
 predates them).
+
+`get_workgraph_order(order_id)` and `list_workgraph_orders(filter=None)` read
+the work orders of the party the host bound on the server's WorkGraph
+service; no request names the party, and no order input (offer, accept,
+decline, withdraw, close) is an RPC method. They return orders where a host
+binds a party (a gateway's own authenticated door, a mob host); a plain
+`rkat-rpc` binds none and refuses both `actor_required`. They return the
+generated `WorkOrderRead` and `WorkOrdersResult`, checked on read: an order's
+`state` and `kind` and a party's `kind` are closed, and a decision carries
+the key and digest of its input only where the reader made it.
+`work_order_refusal(error)` reads the typed refusal of a refused call (its
+`code` is closed: a code the SDK does not know raises `INVALID_RESPONSE`),
+and `parse_work_order_event_kind` reads the kind of an order ledger entry,
+keeping one the SDK does not know as `{"unknown": <the kind>}`.
+
+`read_workgraph_register(responsibility_id=None, work_id=None)` reads one
+responsibility of the
+[responsibility register](/reference/workgraph-reference#responsibility-register)
+for the party the host bound on the server; no request names the party, and
+no register input (open, delegate, name a participant, propose, answer, rule,
+take over) is an RPC method. Name the responsibility by exactly one of its id
+and the work item it stands for (`ValueError` otherwise, and nothing is
+sent). A plain `rkat-rpc` binds no party and refuses `actor_required`; a
+responsibility the party takes no part in is refused
+`responsibility_not_found`, exactly as one that does not exist. It returns
+the generated `WorkRegisterReadback`, checked on read: the reader's role and
+every other role, the states of the responsibility, the proposals and the
+rulings, a ruling's `verdict` and a party's `kind` are closed, an entry of
+`operative` is an operative ruling and an entry of `superseded` a superseded
+one that names what replaced it; the source of a decision grant is kept as
+the server sent it. `work_register_refusal(error)` reads the typed refusal of
+a refused call (its `code` is closed: a code the SDK does not know raises
+`INVALID_RESPONSE`). The register is unstable: its names and shapes may
+change in any release.
 
 ## Session runtime input helpers
 
@@ -712,6 +746,25 @@ blocked `reason`, `residency`, `lowering`) reads as
 example `stale_revision`, `owned_by_mob` or
 `prepared_authorization_required`), `None` for any other error. See
 [RPC operator instructions](/api/rpc#operator-instructions).
+
+### Product guidance status
+
+A session whose tools include the work order tools is told how to use them
+by the product (the builtin skill `work-orders`). `guidance_status` reads
+where a session stands with it:
+
+```python
+status = await session.guidance_status()
+for record in status["guidance"]:
+    print(record["guidance"], record["version"], record["status"])
+```
+
+The client method is `session_guidance_status(session_id)`. The result is a
+dict in the wire shape: per guidance its `version`, `content_sha256` and
+`status` (`given` with a `road`, `deferred` or `unavailable` with a
+`reason`, or `not_applicable`). A status, road or reason this SDK does not
+know reads as `{"unknown": <the value>}` and never fails the read. See
+[session/guidance_status](/api/rpc#product-guidance-status).
 
 When projection is enabled, use cursor replay or a snapshot after reconnect or
 a typed live-stream lag marker. A live subscriber is an observation surface,

@@ -559,10 +559,12 @@ pub use fork_build::{ForkBuildInheritance, ForkOverlayOrigin};
 pub use forked_participant_routing::{
     AttachedForkedParticipantLease, AttachedForkedParticipantSpawn, ForkedParticipantCreateRequest,
 };
+pub use handle::MemberGenerationEnd;
 pub use handle::MemberReleaseDetail;
 pub use handle::OwnerArchiveCleanupClear;
 pub use handle::OwnerBridgeSessionLifecycle;
 pub use handle::OwnerBridgeSessionLifecycleAuthority;
+pub use handle::RosterGuard;
 pub use handle::{
     AdaptiveDriverCapability, AdaptiveLayerAdmission, AdaptiveLayerAdmissionRequest,
     AdaptiveLayerAttempt, AdaptiveLayerDisposition, AdaptiveLayerPhaseView,
@@ -613,10 +615,10 @@ pub use identity_entry::{
     EntryStanding, HistoryUnavailable, HostPreparationCause, IDENTITY_ENTRY_PAGE_MAX,
     IdentityCensus, IdentityEntryOrigin, IdentityEntryPage, IdentityEntryRead, IdentityEntryView,
     IdentityLife, IdentityRecordCensus, IdentityRecordRows, IdentityRecordRowsReadError,
-    IdentityTombstonePage, LegacyIdentityEntryAdoption, MemberBrokenFact, MemberLifecycleEvent,
-    MemberLifecyclePage, MemberLifecycleRecord, MemberRetirementCause, MobJournalCursor,
-    RetiredRotation, SeatRotation, SeatedMember, UnseatedEntryCause, UnseatedEntryCounts,
-    WorkerMember,
+    IdentityStoreRowCensus, IdentityTombstonePage, LegacyIdentityEntryAdoption, MemberBrokenFact,
+    MemberLifecycleEvent, MemberLifecyclePage, MemberLifecycleRecord, MemberRetirementCause,
+    MobJournalCursor, RetiredRotation, SeatRotation, SeatedMember, UnseatedEntryCause,
+    UnseatedEntryCounts, WorkerMember,
 };
 pub use identity_local_services::{
     IdentityLocalExternalToolsError, IdentityLocalExternalToolsProvider,

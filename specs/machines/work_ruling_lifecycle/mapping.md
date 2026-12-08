@@ -1,0 +1,247 @@
+# WorkRulingLifecycleMachine Mapping Note
+
+<!-- GENERATED_COVERAGE_START -->
+## Generated Coverage
+This section is generated from the Rust machine catalog. Do not edit it by hand.
+
+### Machine
+- `WorkRulingLifecycleMachine`
+
+### Code Anchors
+- `work_ruling_lifecycle` (machine `WorkRulingLifecycleMachine`): `crates/meerkat-workgraph/src/machines/work_ruling_lifecycle.rs` — WorkRulingLifecycleMachine owns one proposal of the responsibility register and the ruling on it: who may propose and answer (every party that takes part), who may rule (the decider the host bound, and nobody else), at which version of the responsibility and in which phase; that a ruling needs the proposal within the decider's bound scope, its exceptions within the affected work, a replaced ruling that is operative and covered, and the host's answer about the decider's grant, asked last and by name; and that a replaced ruling moves to superseded and stays in the register. Every input carries what the shell read as raw facts
+
+### Scenarios
+- `work_ruling_propose_and_answer` — work_ruling_lifecycle_machine.rs::a_party_that_takes_part_proposes_and_answers_and_an_answer_decides_nothing lets the responsible party, the decider, a consulted and an informed participant propose and answer at the responsibility's version; refuses an unbound service, a party that takes no part (as if there were no responsibility) and another version, in that order and in every phase; refuses a proposal about work that is not under the responsibility; answers a proposal on an existing record as no input; refuses an answer where no proposal stands and where it was ruled on; and leaves the proposal as it is at every answer
+- `work_ruling_rule` — work_ruling_lifecycle_machine.rs::only_the_decider_rules_within_its_scope_on_the_hosts_grant refuses the responsible party and a consulted or an informed participant as not the decider in every phase and whatever the other facts are, before the version, the proposal and the host; then refuses another version, a missing proposal and one that was ruled on; then a proposal outside the decider's bound scope, an exception about work the proposal does not affect, a replaced ruling that is not operative and one the proposal does not cover in scope and affected work (replacement_too_narrow), in that order; asks for the host's grant by name only when all of that holds and a host answers; refuses on no host, on a grant not given and on a grant not known; and moves a proposal to ruled only on a grant given, recording whether the ruling replaced another; every_input_in_every_phase_is_total_and_only_moves_where_intended checks the same for every input in every admitted state
+- `work_ruling_supersede` — work_ruling_lifecycle_machine.rs::a_replaced_ruling_moves_to_superseded_and_nowhere_else moves an operative ruling of the same responsibility to superseded, keeping what the record holds; refuses the replacement of a record that is absent, only proposed, already superseded or of another responsibility as a ruling that is not operative; and a superseded record takes no proposal, no answer and no ruling
+
+### Transitions
+- `ProposeUnboundAbsent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `ProposeUnboundProposed`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `ProposeUnboundRuled`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `ProposeUnboundSuperseded`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `ProposeNoPartAbsent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `ProposeNoPartProposed`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `ProposeNoPartRuled`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `ProposeNoPartSuperseded`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `ProposeStaleAbsent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `ProposeStaleProposed`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `ProposeStaleRuled`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `ProposeStaleSuperseded`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `ProposeOnExistingProposed`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `ProposeOnExistingRuled`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `ProposeOnExistingSuperseded`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `ProposeWorkNotUnder`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `Propose`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `AnswerUnboundAbsent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `AnswerUnboundProposed`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `AnswerUnboundRuled`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `AnswerUnboundSuperseded`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `AnswerNoPartAbsent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `AnswerNoPartProposed`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `AnswerNoPartRuled`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `AnswerNoPartSuperseded`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `AnswerStaleAbsent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `AnswerStaleProposed`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `AnswerStaleRuled`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `AnswerStaleSuperseded`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `AnswerNoProposal`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `AnswerNotOpenRuled`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `AnswerNotOpenSuperseded`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `Answer`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `RuleUnboundAbsent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleUnboundProposed`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleUnboundRuled`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleUnboundSuperseded`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleNoPartAbsent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleNoPartProposed`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleNoPartRuled`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleNoPartSuperseded`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleNotDeciderAbsent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleNotDeciderProposed`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleNotDeciderRuled`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleNotDeciderSuperseded`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleStaleAbsent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleStaleProposed`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleStaleRuled`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleStaleSuperseded`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleNoProposal`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleNotOpenRuled`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleNotOpenSuperseded`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleOutsideScope`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleExceptionOutside`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleReplacedNotOperative`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleReplacementTooNarrow`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleNoHost`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleNeedsGrant`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleNotGranted`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleGrantNotKnown`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleFirst`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleReplacing`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `SupersedeNotOperativeAbsent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_supersede`
+- `SupersedeNotOperativeProposed`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_supersede`
+- `SupersedeNotOperativeSuperseded`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_supersede`
+- `SupersedeOfAnotherResponsibility`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_supersede`
+- `Supersede`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_supersede`
+
+### Effects
+- `RulingMoved`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `AnswerRecorded`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `ReplacedRulingSuperseded`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `InputRefused`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `InputInvalid`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `FactsRequired`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+
+### Invariants
+- `only_a_ruling_replaces`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+
+
+<!-- GENERATED_COVERAGE_END -->

@@ -29,9 +29,11 @@ from meerkat_meta.errors import RpcError
 
 
 def _resolve_gateway_bin() -> str:
-    override = os.environ.get("META_GATEWAY_BIN", "").strip()
-    if override:
-        return override
+    override = os.environ.get("META_GATEWAY_BIN")
+    if override is not None:
+        # Never discover a different binary for an explicitly invalid path.
+        # An absolute path also prevents Popen from searching PATH for a bare name.
+        return os.path.realpath(override) if override.strip() else ""
     repo_root = Path(__file__).resolve().parents[3]
     try:
         result = subprocess.run(
@@ -59,6 +61,11 @@ pytestmark = pytest.mark.skipif(
 )
 
 _MODEL = "wire-cross-mob-fake"
+_LOCAL_MODEL_FIELDS = (
+    f'model = "{_MODEL}"\n'
+    'provider = "self_hosted"\n'
+    'self_hosted_server_id = "local"'
+)
 _TRIGGER = re.compile(r"SCRIPTED-SEND peer_id=([0-9a-f-]+) body=([a-z0-9-]+)")
 
 
@@ -68,9 +75,7 @@ def _mob_toml(mob_id: str) -> str:
 id = "{mob_id}"
 
 [profiles.worker]
-model = "{_MODEL}"
-provider = "self_hosted"
-self_hosted_server_id = "local"
+{_LOCAL_MODEL_FIELDS}
 external_addressable = true
 
 [profiles.worker.tools]
@@ -144,13 +149,20 @@ class _FakeModel:
                 self.wfile.write(payload)
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.base_url = f"http://127.0.0.1:{self._server.server_address[1]}"
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        self._thread.start()
+        try:
+            self.base_url = f"http://127.0.0.1:{self._server.server_address[1]}"
+            self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+            self._thread.start()
+        except Exception:
+            # shutdown() waits for serve_forever(); a failed thread start has no loop.
+            self._server.server_close()
+            raise
 
     def close(self) -> None:
-        self._server.shutdown()
-        self._server.server_close()
+        try:
+            self._server.shutdown()
+        finally:
+            self._server.server_close()
 
     def answer(self, body: dict) -> list[dict]:
         text = json.dumps(body.get("messages", []))

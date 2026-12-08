@@ -3772,10 +3772,9 @@ async fn stored_desk_reports_through(
         loop {
             desk.drain_mob_agent_events().await.unwrap();
             let mut rows = store.query(query.clone()).await.unwrap();
-            if rows.last().is_some_and(|row| {
+            if let Some(marker) = rows.pop_if(|row| {
                 matches!(&row.event, crate::UnifiedEvent::Agent { event_type, .. } if event_type == marker_type)
             }) {
-                let marker = rows.pop().expect("the end marker");
                 break (marker.seq, rows);
             }
             tokio::task::yield_now().await;

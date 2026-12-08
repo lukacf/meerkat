@@ -260,7 +260,7 @@ The extraction turn logic:
 
 ### Attempt flow
 
-1. **Max attempts** = `structured_output_retries + 1` (default: 2 + 1 = 3 attempts).
+1. If the main reply validates, it is returned without an extraction request. Otherwise the maximum number of extraction attempts is `structured_output_retries + 1` (default: 3). Setting retries to `0` still allows the first extraction request; it is not an option to inspect the reply before repair.
 2. **First attempt prompt**: `"Provide the final output as valid JSON matching the required schema. Output ONLY the JSON, no additional text or markdown formatting."` (a realm's `[agent] extraction_prompt` replaces it)
 3. **Retry prompt** (on validation failure): `"The previous output was invalid: {error}. Please provide valid JSON matching the schema. Output ONLY the JSON, no additional text."`
 4. LLM is called with **no tools**. Core requests **temperature 0.0**; provider
@@ -269,6 +269,8 @@ The extraction turn logic:
 5. Response text is trimmed, then markdown code fences are stripped (handles `` ```json `` and `` ``` `` wrappers).
 6. Parsed as JSON via `serde_json::from_str`.
 7. Validated against the compiled schema via `jsonschema::Validator`.
+
+If your application must inspect the original reply *before* deciding whether to spend a request on repair, leave `output_schema` unset for the first turn. Read `RunResult.text` and validate it against your application schema. For example, if the reply must identify a particular work item, check that identifier in the original reply. A later repair is a separate request with its own budget; it cannot establish what the first reply identified.
 
 <Note>
 If Meerkat is built without the `jsonschema` feature, configuring an `output_schema` fails closed: extraction surfaces a typed `InvalidOutputSchema` error rather than returning unvalidated JSON as if it had passed.
@@ -306,11 +308,11 @@ The `AgentLlmClient` trait includes a `compile_schema()` method:
 fn compile_schema(&self, output_schema: &OutputSchema) -> Result<CompiledSchema, SchemaError>;
 ```
 
-The default implementation passes through the normalized schema without provider-specific lowering. Provider adapters override this to apply transformations:
+The **application schema** is what Meerkat uses to validate a reply. A provider may need a different schema in its native extraction request. With `strict: false`, Anthropic, Gemini, OpenAI Responses and OpenAI-compatible Chat preserve the application's `additionalProperties` policy: omitting it leaves the object open, `false` forbids extra fields, and a schema validates each extra field. This applies to nested objects too. A property named `properties` is still a property name; objects inside `const`, `enum`, `default` or `examples` are data, not schemas to rewrite.
 
-- **Anthropic**: adds `additionalProperties: false` to object nodes that leave it open. The native `output_config.format` slot then gets a lowered copy: keywords Anthropic's slot rejects (numeric bounds such as `minimum`/`maximum`/`multipleOf`, `maxItems`, `uniqueItems`, `minItems` above 1, `contains`, object-size and property-name rules, `not`, and the OpenAPI `discriminator` annotation) are removed and restated in the field's `description`, and `oneOf` becomes `anyOf`. A keyword is lowered only when its removal widens what the slot accepts and local validation, which still runs against the full compiled schema, enforces it for the schema's draft, so those constraints are enforced by validation and retry. String formats outside Anthropic's list are not lowered: extraction-phase validation treats `format` as an annotation (validate-first asserts known formats on the final reply only), so such a schema still fails loudly with HTTP 400. The `<structured_output>` section shows the full compiled schema, bounds included, never the lowered slot copy. The lowering adds no `SchemaWarning`, and `Strict` compat does not reject the lowered keywords
-- **Gemini**: may strip unsupported JSON Schema keywords
-- **OpenAI**: may apply strict-mode transformations
+- **Anthropic**: with `strict: true`, compilation supplies `additionalProperties: false` on objects where the keyword is omitted. With `strict: false`, only the native `output_config.format` copy gets that default. A valid first reply with an extra field can therefore pass local validation even if the native grammar could not generate that reply. The native copy also restates unsupported constraints (including numeric bounds, array-size and uniqueness rules, `contains`, object-size and property-name rules, and `not`) in descriptions, removes the OpenAPI `discriminator` annotation, and changes `oneOf` to `anyOf`. Meerkat validates against the full compiled schema, not this copy. Unsupported string formats are not lowered: validation of the first reply asserts known formats, but extraction treats `format` as an annotation. The `<structured_output>` instructions retain the full compiled schema. These native transformations do not add a `SchemaWarning`.
+- **Gemini**: compilation retains the schema and checks it for unsupported features. With strict compatibility, warnings refuse the schema; otherwise the compiled result carries the warnings.
+- **OpenAI Responses and compatible Chat**: strict mode supplies `additionalProperties: false` where it is omitted. Non-strict mode does not close an open application object.
 
 Schema warnings are collected during compilation and included in `RunResult.schema_warnings`.
 

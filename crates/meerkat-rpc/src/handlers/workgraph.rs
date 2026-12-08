@@ -5,7 +5,12 @@ use std::sync::Arc;
 use meerkat::{
     AttentionListRequest, GoalStatusRequest, ReadyWorkFilter, WorkGraphError, WorkGraphEventFilter,
     WorkGraphIdParams, WorkGraphPublicErrorClass, WorkGraphSnapshotFilter, WorkItemFilter,
+    WorkOrderError, WorkOrderFilter, WorkOrderRefusal, WorkRegisterError, WorkRegisterRefusal,
     WorkWaitStatusRequest,
+};
+use meerkat_contracts::{
+    WireWorkOrderRefusal, WireWorkRegisterRefusal, WorkOrderErrorData, WorkOrderIdParams,
+    WorkOrdersResult, WorkRegisterErrorData, WorkRegisterReadParams,
 };
 use serde_json::value::RawValue;
 
@@ -337,6 +342,295 @@ pub async fn handle_waits(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Work orders: `workgraph/orders/get` and `workgraph/orders/list`.
+//
+// READS ONLY, made for the party the HOST bound on the WorkGraph service.
+// An order read answers a party about its own orders and nobody else, so
+// the service needs a bound party (`WorkGraphService::bound_to`), and no
+// request field can name one. This handler binds none and invents none: it
+// calls `get_order` / `orders_page` on the service the runtime hands it, and
+// answers what the service answers. That holds for the one read that is
+// wider than a party's, too: an operator the host marked on its binding
+// (`WorkGraphService::as_order_operator`) reads one order by its id through
+// `get_order`, so it reaches this RPC through the same call and the same
+// binding, and nothing here widens it.
+//
+// This server builds its WorkGraph service bound to no party
+// (`SessionRuntime::workgraph_service`: a realm and a namespace, nothing
+// else; its other `workgraph/*` methods are reads that need no party, and
+// item writes are tool-owned). So on this server both order reads answer
+// the typed refusal `actor_required` and read nothing. They are served
+// where a host serves these methods over a service it bound to a party (a
+// gateway's own authenticated door, a mob host for its members).
+//
+// No order input (offer, accept, decline, withdraw, close, sever) is an RPC
+// method: those go through the agent tools and a host's own authenticated
+// door.
+// ---------------------------------------------------------------------------
+
+/// The response to a refused work order call: JSON-RPC invalid params, the
+/// refusal's own sentence as the message, and the refusal as `data`
+/// ([`WorkOrderErrorData`]), whose `work_order_refusal.code` is the stable
+/// error code string.
+///
+/// A refusal no caller may see (a host that is not set up) has no wire form:
+/// it is answered as this server's fault, with no code, no data and no word
+/// of the reason.
+fn work_order_refusal_response(id: Option<RpcId>, refusal: WorkOrderRefusal) -> RpcResponse {
+    let message = refusal.to_string();
+    let Ok(work_order_refusal) = WireWorkOrderRefusal::try_from(refusal) else {
+        return RpcResponse::error(
+            id,
+            error::INTERNAL_ERROR,
+            "the work order service could not answer this call",
+        );
+    };
+    match serde_json::to_value(WorkOrderErrorData::new(work_order_refusal)) {
+        Ok(data) => RpcResponse::error_with_data(id, error::INVALID_PARAMS, message, data),
+        Err(serialize_error) => RpcResponse::error(
+            id,
+            error::INTERNAL_ERROR,
+            format!("failed to serialize work order error data: {serialize_error}"),
+        ),
+    }
+}
+
+/// The response to a failed work order call. A refusal is typed (see
+/// [`work_order_refusal_response`]); a WorkGraph error keeps the mapping of
+/// every other `workgraph/*` method; anything else is the server's fault.
+fn map_work_order_error(id: Option<RpcId>, error: WorkOrderError) -> RpcResponse {
+    match error {
+        WorkOrderError::Refused(refusal) => work_order_refusal_response(id, refusal),
+        WorkOrderError::Graph(error) => map_workgraph_error(id, error),
+        // A stored input digest this build cannot read, and whatever a
+        // later release adds.
+        other => RpcResponse::error(id, error::INTERNAL_ERROR, other.to_string()),
+    }
+}
+
+/// `workgraph/orders/get`: what the bound party reads of one of its orders.
+///
+/// The read is made for the party the host bound on the service (see the
+/// section comment); a service bound to none refuses `actor_required`. An
+/// order the party is no party of answers exactly as one that does not
+/// exist (`order_not_found`), unless the host marked the party as an
+/// operator of work orders: the service then reads it any one order by its
+/// id.
+pub async fn handle_order_get(
+    id: Option<RpcId>,
+    params: Option<&RawValue>,
+    runtime: Arc<SessionRuntime>,
+) -> RpcResponse {
+    let params: WorkOrderIdParams = match parse_params(params) {
+        Ok(params) => params,
+        Err(response) => return response.with_id(id),
+    };
+    let service = match workgraph_service_or_error(&id, &runtime) {
+        Ok(service) => service,
+        Err(response) => return response,
+    };
+    order_get_response(id, &service, &params.order_id).await
+}
+
+/// The answer of `workgraph/orders/get` from `service`: the read the
+/// service makes for the party bound on it, or its refusal. The handler has
+/// no other way to an order.
+async fn order_get_response(
+    id: Option<RpcId>,
+    service: &meerkat::WorkGraphService,
+    order_id: &meerkat::WorkOrderId,
+) -> RpcResponse {
+    match service.get_order(order_id).await {
+        Ok(order) => RpcResponse::success(id, order),
+        Err(error) => map_work_order_error(id, error),
+    }
+}
+
+/// `workgraph/orders/list`: one page of the bound party's orders that the
+/// filter selects, newest first, each as that party may have it.
+///
+/// The read is made for the party the host bound on the service (see the
+/// section comment); a service bound to none refuses `actor_required`.
+/// `limit` defaults to and is capped at the RPC collection bounds, like
+/// every other list.
+pub async fn handle_order_list(
+    id: Option<RpcId>,
+    params: Option<&RawValue>,
+    runtime: Arc<SessionRuntime>,
+) -> RpcResponse {
+    let mut filter: WorkOrderFilter = match params {
+        Some(raw) => match serde_json::from_str(raw.get()) {
+            Ok(filter) => filter,
+            Err(error) => {
+                return RpcResponse::error(
+                    id,
+                    error::INVALID_PARAMS,
+                    format!("invalid params: {error}"),
+                );
+            }
+        },
+        None => WorkOrderFilter::default(),
+    };
+    filter.limit = match bounded_collection_limit(filter.limit) {
+        Ok(limit) => Some(limit),
+        Err(message) => return RpcResponse::error(id, error::INVALID_PARAMS, message),
+    };
+    let service = match workgraph_service_or_error(&id, &runtime) {
+        Ok(service) => service,
+        Err(response) => return response,
+    };
+    order_list_response(id, &service, filter).await
+}
+
+/// The answer of `workgraph/orders/list` from `service`: the page the
+/// service makes for the party bound on it, in the named envelope, or its
+/// refusal.
+async fn order_list_response(
+    id: Option<RpcId>,
+    service: &meerkat::WorkGraphService,
+    filter: WorkOrderFilter,
+) -> RpcResponse {
+    match service.orders_page(filter).await {
+        Ok((orders, next_cursor)) => {
+            RpcResponse::success(id, WorkOrdersResult::new(orders, next_cursor))
+        }
+        Err(error) => map_work_order_error(id, error),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The responsibility register: `workgraph/register/read`.
+//
+// ONE READ, made for the party the HOST bound on the register service. A
+// readback answers a party that takes part in a responsibility and nobody
+// else, so the service needs a bound party
+// (`WorkRegisterService::bound_to`), and no request field can name one.
+// This handler binds none and invents none: it reads through the register
+// service the host bound on the runtime
+// (`SessionRuntime::set_work_register_service`) and answers what that
+// service answers, in the tool's own encoding, so the result is the
+// document `workgraph_register_read` answers the same party.
+//
+// The server keeps one bound service across calls, so the binding must not
+// outlive the seat it was made for: the handler reads through the
+// service's in-seat forms, which judge a bound member's seat against the
+// seat the host answers NOW, at each call and before any record is read.
+// A member the host moved or seats nowhere reads exactly as a party with
+// no part (`responsibility_not_found`); a host that cannot read its roster
+// answers `authority_not_known`, which says nothing of any responsibility.
+//
+// A server whose host bound no register service has no register store and
+// no party: it answers the refusal the service itself gives an unbound
+// caller, `actor_required`, and reads nothing. No stock host binds one.
+//
+// Nothing else of the register is an RPC method: no input (open, delegate,
+// name, bind a decider, propose, answer, rule, take over), no list and no
+// succession read. Those go through the agent tools.
+// ---------------------------------------------------------------------------
+
+/// The response to a refused register call: JSON-RPC invalid params, the
+/// refusal's own sentence as the message, and the refusal as `data`
+/// ([`WorkRegisterErrorData`]), whose `work_register_refusal.code` is the
+/// stable error code string.
+///
+/// A refusal the wire mirror does not name yet is answered as this
+/// server's fault, with no code and no data.
+fn work_register_refusal_response(id: Option<RpcId>, refusal: WorkRegisterRefusal) -> RpcResponse {
+    let message = refusal.to_string();
+    let Ok(refusal) = WireWorkRegisterRefusal::try_from(refusal) else {
+        return RpcResponse::error(
+            id,
+            error::INTERNAL_ERROR,
+            "the register service could not answer this call",
+        );
+    };
+    match serde_json::to_value(WorkRegisterErrorData::new(refusal)) {
+        Ok(data) => RpcResponse::error_with_data(id, error::INVALID_PARAMS, message, data),
+        Err(serialize_error) => RpcResponse::error(
+            id,
+            error::INTERNAL_ERROR,
+            format!("failed to serialize register error data: {serialize_error}"),
+        ),
+    }
+}
+
+/// The response to a failed register call. A refusal is typed (see
+/// [`work_register_refusal_response`]); a WorkGraph error keeps the mapping
+/// of every other `workgraph/*` method; anything else is the server's
+/// fault.
+fn map_work_register_error(id: Option<RpcId>, error: WorkRegisterError) -> RpcResponse {
+    match error {
+        WorkRegisterError::Refused(refusal) => work_register_refusal_response(id, refusal),
+        WorkRegisterError::Graph(error) => map_workgraph_error(id, error),
+        // Whatever a later release adds.
+        other => RpcResponse::error(id, error::INTERNAL_ERROR, other.to_string()),
+    }
+}
+
+/// `workgraph/register/read`: what the bound party reads of one
+/// responsibility, named by its id or by the work item it stands for.
+///
+/// The read is made for the party the host bound on the register service
+/// (see the section comment); a server with none refuses `actor_required`.
+/// A responsibility the party takes no part in answers exactly as one that
+/// does not exist (`responsibility_not_found`), and so does every read of a
+/// server bound for a seat its member no longer sits in. While the host
+/// cannot read its roster the read answers `authority_not_known`.
+pub async fn handle_register_read(
+    id: Option<RpcId>,
+    params: Option<&RawValue>,
+    runtime: Arc<SessionRuntime>,
+) -> RpcResponse {
+    let params: WorkRegisterReadParams = match parse_params(params) {
+        Ok(params) => params,
+        Err(response) => return response.with_id(id),
+    };
+    let service = runtime.work_register_service();
+    register_read_response(id, service.as_ref(), params).await
+}
+
+/// The answer of `workgraph/register/read` from the register service the
+/// host bound, or the refusal of a server whose host bound none. The
+/// handler has no other way to a responsibility.
+async fn register_read_response(
+    id: Option<RpcId>,
+    service: Option<&meerkat::WorkRegisterService>,
+    params: WorkRegisterReadParams,
+) -> RpcResponse {
+    let (by_id, for_work) = (params.responsibility_id, params.work_id);
+    if by_id.is_some() == for_work.is_some() {
+        return RpcResponse::error(
+            id,
+            error::INVALID_PARAMS,
+            "invalid params: pass exactly one of `responsibility_id` and `work_id`",
+        );
+    }
+    let Some(service) = service else {
+        return work_register_refusal_response(id, WorkRegisterRefusal::ActorRequired);
+    };
+    let readback = match (by_id, for_work) {
+        (Some(responsibility), _) => service.readback_in_seat(&responsibility).await,
+        (None, Some(work)) => service.readback_for_work_in_seat(&work).await,
+        // Excluded above: exactly one of the two is given.
+        (None, None) => Err(WorkRegisterRefusal::ResponsibilityNotFound.into()),
+    };
+    // The tool's own encoding of the readback, so the result is the same
+    // document in the same bytes.
+    match readback.map(|readback| serde_json::to_value(&readback)) {
+        Ok(Ok(document)) => RpcResponse::success(id, document),
+        Ok(Err(serialize_error)) => RpcResponse::error(
+            id,
+            error::INTERNAL_ERROR,
+            format!("failed to serialize the register readback: {serialize_error}"),
+        ),
+        Err(error) => map_work_register_error(id, error),
+    }
+}
+
+#[cfg(test)]
+mod register_read_rows;
+
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
@@ -345,9 +639,11 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        handle_events, handle_get, handle_goal_status, handle_list, handle_snapshot,
-        work_items_response,
+        handle_events, handle_get, handle_goal_status, handle_list, handle_order_get,
+        handle_order_list, handle_snapshot, map_work_order_error, order_get_response,
+        order_list_response, work_items_response, work_order_refusal_response,
     };
+    use crate::error;
     use crate::protocol::{RpcId, RpcResponse};
     use crate::session_runtime::SessionRuntime;
 
@@ -886,5 +1182,358 @@ mod tests {
             serde_json::to_value(&plain).expect("the released item"),
             "an item with no target is answered as its released members: {raw}"
         );
+    }
+
+    fn error_parts(response: &RpcResponse) -> (i32, Option<Value>) {
+        assert!(response.result.is_none(), "an error carries no result");
+        let error = response.error.as_ref().expect("error");
+        (error.code, error.data.clone())
+    }
+
+    async fn order_get(runtime: &Arc<SessionRuntime>, params: Option<Value>) -> RpcResponse {
+        let params = params.map(raw_params);
+        handle_order_get(Some(RpcId::Num(1)), params.as_deref(), Arc::clone(runtime)).await
+    }
+
+    async fn order_list(runtime: &Arc<SessionRuntime>, params: Option<Value>) -> RpcResponse {
+        let params = params.map(raw_params);
+        handle_order_list(Some(RpcId::Num(1)), params.as_deref(), Arc::clone(runtime)).await
+    }
+
+    /// The service's own refusal of the JSON form `refusal`.
+    fn refusal_of(refusal: Value) -> meerkat::WorkOrderRefusal {
+        serde_json::from_value(refusal).expect("a refusal of the service")
+    }
+
+    /// A refused order call answers invalid params with the refusal as
+    /// `data`: `work_order_refusal.code` is the refusal's stable code and
+    /// its fields ride beside it.
+    #[test]
+    fn a_refused_order_call_carries_the_refusal_as_typed_data() {
+        let unbound = meerkat::WorkOrderRefusal::ActorRequired;
+        let code = unbound.code();
+        let (rpc_code, data) = error_parts(&map_work_order_error(
+            Some(RpcId::Num(1)),
+            meerkat::WorkOrderError::from(unbound),
+        ));
+        assert_eq!(rpc_code, error::INVALID_PARAMS);
+        assert_eq!(data, Some(json!({"work_order_refusal": {"code": code}})));
+        assert_eq!(code, "actor_required");
+
+        let missing = json!({"code": "order_not_found", "order_id": "order_0001"});
+        let response =
+            work_order_refusal_response(Some(RpcId::Num(2)), refusal_of(missing.clone()));
+        let (rpc_code, data) = error_parts(&response);
+        assert_eq!(rpc_code, error::INVALID_PARAMS);
+        assert_eq!(data, Some(json!({"work_order_refusal": missing})));
+        assert_eq!(
+            response.error.as_ref().expect("error").message,
+            "work order order_0001 not found"
+        );
+
+        // The data is the contracts envelope, and reads back as it.
+        let read: meerkat_contracts::WorkOrderErrorData =
+            serde_json::from_value(data.expect("data")).expect("the data is the wire envelope");
+        assert_eq!(read.work_order_refusal.code(), "order_not_found");
+    }
+
+    /// The one refusal that is the host's alone never reaches a caller: no
+    /// code, no data, and no word of the reason in the message.
+    #[test]
+    fn a_refusal_no_caller_may_see_is_answered_as_the_servers_fault() {
+        let hidden = refusal_of(json!({"code": "authority_not_installed"}));
+        let reason = hidden.to_string();
+        let response =
+            map_work_order_error(Some(RpcId::Num(1)), meerkat::WorkOrderError::from(hidden));
+        assert_eq!(error_parts(&response), (error::INTERNAL_ERROR, None));
+        let shown = serde_json::to_string(&response).expect("the response writes");
+        for word in ["authority_not_installed", "installed", "governed"] {
+            assert!(!shown.contains(word), "{word}: {shown}");
+        }
+        assert!(!shown.contains(&reason), "{shown}");
+    }
+
+    /// An order call that fails without a refusal keeps the mapping of the
+    /// other `workgraph/*` methods, and a fault that is neither is the
+    /// server's.
+    #[test]
+    fn an_order_call_error_that_is_no_refusal_keeps_the_workgraph_mapping() {
+        let unsupported = meerkat::WorkOrderError::from(
+            meerkat::WorkGraphError::UnsupportedBackend("memory".to_string()),
+        );
+        assert_eq!(
+            error_parts(&map_work_order_error(Some(RpcId::Num(1)), unsupported)),
+            (
+                meerkat_contracts::ErrorCode::CapabilityUnavailable.jsonrpc_code(),
+                None
+            )
+        );
+        let invalid = meerkat::WorkOrderError::from(meerkat::WorkGraphError::InvalidInput(
+            "cursor".to_string(),
+        ));
+        assert_eq!(
+            error_parts(&map_work_order_error(Some(RpcId::Num(2)), invalid)),
+            (error::INVALID_PARAMS, None)
+        );
+        assert_eq!(
+            error_parts(&map_work_order_error(
+                Some(RpcId::Num(3)),
+                meerkat::WorkOrderError::DigestMalformed
+            )),
+            (error::INTERNAL_ERROR, None)
+        );
+    }
+
+    /// Both order reads refuse malformed params before the service is
+    /// asked: no field of either request names a party, and a list is
+    /// bounded like every other.
+    #[tokio::test]
+    async fn order_reads_refuse_malformed_params() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let runtime = workgraph_runtime(&temp);
+
+        for params in [
+            None,
+            Some(json!({})),
+            Some(json!({"order_id": ""})),
+            Some(json!({"order_id": "order_0001", "actor": {"kind": "local"}})),
+            Some(json!({"order_id": "order_0001", "mine": "holder"})),
+        ] {
+            let shown = format!("{params:?}");
+            assert_eq!(
+                error_parts(&order_get(&runtime, params).await),
+                (error::INVALID_PARAMS, None),
+                "workgraph/orders/get {shown}"
+            );
+        }
+
+        for params in [
+            json!({"limit": 1001}),
+            json!({"offered_by": "liaison"}),
+            json!({"states": ["levitating"]}),
+            json!({"actor": {"kind": "local"}}),
+        ] {
+            let shown = params.to_string();
+            assert_eq!(
+                error_parts(&order_list(&runtime, Some(params)).await),
+                (error::INVALID_PARAMS, None),
+                "workgraph/orders/list {shown}"
+            );
+        }
+    }
+
+    /// This server binds no party on its WorkGraph service, and the handler
+    /// invents none: both order reads answer the typed refusal
+    /// `actor_required` and read nothing, whatever the request selects and
+    /// whatever the store holds. No request field changes that.
+    #[tokio::test]
+    async fn the_plain_server_answers_actor_required_and_reads_nothing() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let runtime = workgraph_runtime(&temp);
+        assert!(
+            runtime
+                .workgraph_service()
+                .expect("realm-scoped WorkGraph")
+                .bound_actor()
+                .is_none(),
+            "the runtime's WorkGraph service is bound to no party"
+        );
+        let actor_required = (
+            error::INVALID_PARAMS,
+            Some(json!({"work_order_refusal": {"code": "actor_required"}})),
+        );
+
+        let get = order_get(&runtime, Some(json!({"order_id": "order_0001"}))).await;
+        assert_eq!(error_parts(&get), actor_required, "workgraph/orders/get");
+
+        for params in [
+            None,
+            Some(json!({})),
+            Some(json!({"states": ["offered"]})),
+            Some(json!({"mine": "acceptor"})),
+            Some(json!({"mine": "holder", "limit": 5})),
+            Some(json!({"realm_id": "realm-a", "namespace": "default"})),
+        ] {
+            let shown = format!("{params:?}");
+            let list = order_list(&runtime, params).await;
+            assert_eq!(
+                error_parts(&list),
+                actor_required,
+                "workgraph/orders/list {shown}"
+            );
+        }
+    }
+
+    /// Where a host serves these methods over a service it bound to a
+    /// party, the handler's own body answers that party's read: the read
+    /// the service makes for it (how the order stood, and the key of an
+    /// input only where the reader made it), an order it is no party of as
+    /// one that does not exist, and nothing without a bound party.
+    #[tokio::test]
+    async fn a_service_a_host_bound_answers_the_read_made_for_that_party() {
+        let service = meerkat::WorkGraphService::with_scope(
+            Arc::new(meerkat::MemoryWorkGraphStore::new()),
+            "realm-a",
+            meerkat::WorkNamespace::default(),
+        );
+        let principal = |name: &str| meerkat::WorkOwnerKey::principal(name).expect("owner key");
+        let bound = |name: &str| {
+            service
+                .clone()
+                .bound_to(meerkat::WorkActor::host_principal(principal(name)).expect("actor"))
+        };
+        let (liaison, reviewer, outsider) =
+            (bound("liaison"), bound("reviewer"), bound("outsider"));
+
+        liaison
+            .offer_order(
+                meerkat::OfferWorkOrderRequest::assign(
+                    meerkat::WorkOrderDesignation::local(principal("reviewer")),
+                    meerkat::ProposedWorkItem::new("Write the release notes"),
+                ),
+                meerkat::WorkAdmissionKey::new("liaison-offer-key").expect("key"),
+            )
+            .await
+            .expect("the offer commits");
+
+        let everything = meerkat::WorkOrderFilter::default;
+        let page =
+            result_json(&order_list_response(Some(RpcId::Num(1)), &reviewer, everything()).await);
+        assert_eq!(page["orders"].as_array().map(Vec::len), Some(1), "{page}");
+        assert!(page.get("next_cursor").is_none(), "{page}");
+        let read = &page["orders"][0];
+        assert_eq!(read["state"], json!("offered"), "{page}");
+        assert_eq!(read["standing"], json!("current"), "{page}");
+        assert_eq!(read["decisions"][0]["step"], json!("offer"), "{page}");
+        assert!(
+            read["decisions"][0].get("identity").is_none(),
+            "the acceptor does not read the key of the offerer's input: {page}"
+        );
+        let order_id = read["id"].as_str().expect("order id").to_string();
+        let id = meerkat::WorkOrderId::new(order_id.clone()).expect("order id");
+
+        let as_liaison = result_json(&order_get_response(Some(RpcId::Num(2)), &liaison, &id).await);
+        assert_eq!(as_liaison["id"], json!(order_id), "{as_liaison}");
+        assert_eq!(
+            as_liaison["decisions"][0]["identity"]["key"],
+            json!("liaison-offer-key"),
+            "the offerer reads the key of its own input: {as_liaison}"
+        );
+
+        // A party of no order: the order answers as one that does not
+        // exist, and its page is empty.
+        let hidden = order_get_response(Some(RpcId::Num(3)), &outsider, &id).await;
+        assert_eq!(
+            error_parts(&hidden),
+            (
+                error::INVALID_PARAMS,
+                Some(json!({
+                    "work_order_refusal": {"code": "order_not_found", "order_id": order_id}
+                }))
+            )
+        );
+        assert_eq!(
+            result_json(&order_list_response(Some(RpcId::Num(4)), &outsider, everything()).await),
+            json!({"orders": []})
+        );
+
+        // The same store through a service bound to no party: nothing.
+        let actor_required = (
+            error::INVALID_PARAMS,
+            Some(json!({"work_order_refusal": {"code": "actor_required"}})),
+        );
+        assert_eq!(
+            error_parts(&order_get_response(Some(RpcId::Num(5)), &service, &id).await),
+            actor_required
+        );
+        assert_eq!(
+            error_parts(&order_list_response(Some(RpcId::Num(6)), &service, everything()).await),
+            actor_required
+        );
+    }
+
+    /// The operator's read reaches this RPC through the host's binding and
+    /// nothing wider: a service the host bound to a principal AND marked as
+    /// an operator answers `workgraph/orders/get` for one order it is no
+    /// party of, by its id; the same principal without the mark gets
+    /// `order_not_found`; and the mark lists nothing (`workgraph/orders/list`
+    /// stays the party's own). No request field sets the mark.
+    #[tokio::test]
+    async fn an_operator_the_host_marked_reads_one_order_by_id_and_lists_none() {
+        let service = meerkat::WorkGraphService::with_scope(
+            Arc::new(meerkat::MemoryWorkGraphStore::new()),
+            "realm-a",
+            meerkat::WorkNamespace::default(),
+        );
+        let principal = |name: &str| meerkat::WorkOwnerKey::principal(name).expect("owner key");
+        let bound = |name: &str| {
+            service
+                .clone()
+                .bound_to(meerkat::WorkActor::host_principal(principal(name)).expect("actor"))
+        };
+        let liaison = bound("liaison");
+        liaison
+            .offer_order(
+                meerkat::OfferWorkOrderRequest::assign(
+                    meerkat::WorkOrderDesignation::local(principal("reviewer")),
+                    meerkat::ProposedWorkItem::new("Write the release notes"),
+                ),
+                meerkat::WorkAdmissionKey::new("liaison-offer-key").expect("key"),
+            )
+            .await
+            .expect("the offer commits");
+        let everything = meerkat::WorkOrderFilter::default;
+        let page =
+            result_json(&order_list_response(Some(RpcId::Num(1)), &liaison, everything()).await);
+        let order_id = page["orders"][0]["id"]
+            .as_str()
+            .expect("order id")
+            .to_string();
+        let id = meerkat::WorkOrderId::new(order_id.clone()).expect("order id");
+
+        // "ops" is no party of the order. Unmarked, it is nobody.
+        let ops = bound("ops");
+        assert_eq!(
+            error_parts(&order_get_response(Some(RpcId::Num(2)), &ops, &id).await),
+            (
+                error::INVALID_PARAMS,
+                Some(json!({
+                    "work_order_refusal": {"code": "order_not_found", "order_id": order_id}
+                }))
+            )
+        );
+
+        // Marked by the host at binding: the one order by its id, as a
+        // party reads it (no key of another party's input), and no list.
+        let operator = bound("ops").as_order_operator();
+        let read = result_json(&order_get_response(Some(RpcId::Num(3)), &operator, &id).await);
+        assert_eq!(read["id"], json!(order_id), "{read}");
+        assert_eq!(read["standing"], json!("current"), "{read}");
+        assert!(
+            read["decisions"][0].get("identity").is_none(),
+            "the operator made no input on this order: {read}"
+        );
+        assert_eq!(
+            result_json(&order_list_response(Some(RpcId::Num(4)), &operator, everything()).await),
+            json!({"orders": []}),
+            "an operator lists nothing it is no party of"
+        );
+
+        // The plain server's service carries no mark, and a request that
+        // tries to name one is refused before the service is asked.
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let runtime = workgraph_runtime(&temp);
+        assert!(
+            !runtime
+                .workgraph_service()
+                .expect("realm-scoped WorkGraph")
+                .is_order_operator()
+        );
+        let named = order_get(
+            &runtime,
+            Some(json!({"order_id": order_id, "operator": true})),
+        )
+        .await;
+        assert_eq!(error_parts(&named), (error::INVALID_PARAMS, None));
     }
 }

@@ -126,8 +126,12 @@ pub(crate) const LEGACY_IDENTITY_LABEL: &str = "agent_identity";
 /// custody of its desired record (see the module docs). Custody decides only
 /// where that record lives, which recovery and writer use it, and the name
 /// guards and reservations that follow; never the member's profile, labels,
-/// tools, grants or wiring. A created entry may be hosted on its first use or
-/// held for its host's held protocol, as a declared one may.
+/// grants or wiring. Its tools are its profile's too, except that a created
+/// entry's row may hold tool overrides
+/// ([`crate::identity::IdentityToolOverrides`]), which every build of its
+/// member applies to the profile it resolved; no other custody holds them.
+/// A created entry may be hosted on its first use or held for its host's
+/// held protocol, as a declared one may.
 ///
 /// The handle's entry reads and the journal's rows answer with this type.
 /// MobMachine's own state holds the generated machine enum of the same name
@@ -679,6 +683,34 @@ impl std::iter::Sum for IdentityRecordRows {
     fn sum<I: Iterator<Item = Self>>(rows: I) -> Self {
         rows.fold(Self::default(), |mut total, rows| {
             total += rows;
+            total
+        })
+    }
+}
+
+/// The ordinary identity row counts and the saved tool choices observed in
+/// the same store snapshot. A row can hold several choices but counts once.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct IdentityStoreRowCensus {
+    /// Counts under the same rule as the running mob's identity census.
+    pub rows: IdentityRecordRows,
+    /// Readable rows with nonempty tool overrides, including archived rows.
+    /// For `rows.unreadable` other rows the presence of a choice is unknown.
+    pub tool_choices: usize,
+}
+
+impl std::ops::AddAssign for IdentityStoreRowCensus {
+    fn add_assign(&mut self, other: Self) {
+        self.rows += other.rows;
+        self.tool_choices += other.tool_choices;
+    }
+}
+
+impl std::iter::Sum for IdentityStoreRowCensus {
+    fn sum<I: Iterator<Item = Self>>(counts: I) -> Self {
+        counts.fold(Self::default(), |mut total, counts| {
+            total += counts;
             total
         })
     }

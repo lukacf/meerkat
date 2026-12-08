@@ -10,7 +10,7 @@ const identity = "history-keeper";
 const session = "keeper-session";
 const runtime = "default";
 const evidence = process.env.META_BROWSER_EVIDENCE || path.join(__dirname, "../../output/playwright/console-acceptance");
-const assetDirectory = path.join(__dirname, "../../crates/meerkat-meta/console-dist");
+const { browserFixtureAssetPath } = require("../generated-assets.cjs");
 const now = Date.parse("2026-09-28T00:59:40Z");
 
 function frame(cursor, kind, payload, extra = {}) {
@@ -51,7 +51,7 @@ async function startServer(initialFrames) {
   for (const [url, name, type] of [["/console", "index.html", "text/html"],
     ["/console/assets/console-app.js", "console-app.js", "application/javascript"],
     ["/console/assets/console-app.css", "console-app.css", "text/css"]]) {
-    assets.set(url, { name, type, bytes: await fs.readFile(path.join(assetDirectory, name)) });
+    assets.set(url, { name, type, bytes: await fs.readFile(browserFixtureAssetPath(name)) });
   }
   const frames = [...initialFrames], requests = [], streams = new Set();
   const agent = { identity, member_id: identity, agent_id: identity, session_id: session,

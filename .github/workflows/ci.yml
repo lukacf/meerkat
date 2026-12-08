@@ -32,7 +32,7 @@ name: CI
 #                     when machine authority or a dogma document changed
 #   governance-docs-gate - the machine-authority docs gate, on the same
 #                     changes, in parallel with governance-gates
-#   tlc-audits      - (x49) the hand-written TLC audit shards on a
+#   tlc-audits      - (x53) the hand-written TLC audit shards on a
 #                     machine-authority change
 #   clippy (xN)     - one lane per shard of directly changed packages:
 #                     clippy --no-deps --all-features over every target; in a
@@ -1107,7 +1107,7 @@ jobs:
   # in `ratchets` only proves the artifacts match the DSL). Each shard of
   # the canonical TLC lane needs only a JDK and the TLC jar
   # (setup-tlc-ci; the audit parts never run xtask), runs in parallel, and
-  # fits the PR budget: forty-nine shards. Those of the 0.9.9 release pushes
+  # fits the PR budget: fifty-three shards. Those of the 0.9.9 release pushes
   # took 146-751 s each on the hosted runners and up to 776 s on its pull
   # requests, audits-f aside (1020 s, then its 20-minute timeout, before
   # two of its audits moved out). machine_verify_all_tlc_test.sh lists
@@ -1158,13 +1158,17 @@ jobs:
   # quiet-world run and the first group of its witnesses; audits-aj the
   # second group; audits-ak, audits-al and audits-am its seeded defects),
   # none measured on a hosted runner yet.
+  # Three more (audits-au, audits-ao and audits-ap) run the parts of the
+  # work order lifecycle audit's plain run, which no shard ran before; they
+  # have not run on a hosted runner, and their times in the lane's sizing
+  # notes are estimates from local runs.
   # The `machine-verify --all` sweep stays on nightly, the release gate and
   # the release-tag graph.
   tlc-audits:
     name: Bounded TLC audits (${{ matrix.part }})
     needs: changes
     if: ${{ needs.changes.outputs.machine_authority == 'true' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # On a pull request a shard past about 17.5 minutes fails the execution
     # budget anyway (CI_MAX_EXEC_SECONDS, 1080 s, less about 30 s of change
     # classification), but a budget failure is reported while a cancelled
@@ -1186,7 +1190,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [audits-a, audits-b, audits-c, audits-d, audits-e, audits-f, audits-g, audits-h, audits-i, audits-j, audits-k, audits-l, audits-m, audits-n, audits-o, audits-q, audits-r, audits-s, audits-t, audits-u, audits-v, audits-w, audits-x, audits-y, audits-z, audits-aa, audits-ab, audits-ac, audits-ad, audits-ae, audits-af, audits-ag, audits-ah, audits-ai, audits-aj, audits-ak, audits-al, audits-am, audits-an, audits-as, audits-at, audits-av, audits-ax, audits-ay, audits-az, audits-ba, audits-bb, audits-bc, audits-bd]
+        part: [audits-a, audits-b, audits-c, audits-d, audits-e, audits-f, audits-g, audits-h, audits-i, audits-j, audits-k, audits-l, audits-m, audits-n, audits-o, audits-q, audits-r, audits-s, audits-t, audits-u, audits-v, audits-w, audits-x, audits-y, audits-z, audits-aa, audits-ab, audits-ac, audits-ad, audits-ae, audits-af, audits-ag, audits-ah, audits-ai, audits-aj, audits-ak, audits-al, audits-am, audits-an, audits-ao, audits-ap, audits-aq, audits-as, audits-at, audits-au, audits-av, audits-ax, audits-ay, audits-az, audits-ba, audits-bb, audits-bc, audits-bd]
     env:
       # A 4-vCPU runner: four TLC workers, and a heap that leaves room for
       # the runner.
@@ -1211,7 +1215,24 @@ jobs:
     name: Clippy (${{ matrix.name }})
     needs: changes
     if: ${{ needs.changes.outputs.rust_changed == 'true' && needs.changes.outputs.shard_first_count != '0' }}
-    runs-on: ubuntu-24.04
+    # The push runner. The heavy Cargo lanes (this job, its rest wave, the
+    # unit lanes of a push, the closure tests and check, the feature checks,
+    # rustdoc, the integration suites, the governed JSONL lane and the TLC
+    # audits) carry this line: on a push or a dispatch they run on the runner
+    # the repository variable MEERKAT_CI_PUSH_RUNNER names, one JSON value (a
+    # label string or a list of labels), and on ubuntu-24.04 while it is
+    # unset. A pull request never reads it: its jobs run on ubuntu-24.04
+    # whatever the variable holds, so code from a fork never reaches a runner
+    # the variable names. Setting it is the repository owner's decision; the
+    # runner must be x64 Linux with the tools these jobs do not install
+    # themselves (a C toolchain, git, curl, tar, sudo without a password).
+    # The hosted account runs 40 jobs at a time on 4 vCPUs each, which made a
+    # whole-workspace push take three to four and a half hours; the lanes left
+    # on ubuntu-24.04 (format and governance, the self-tests, the ratchets,
+    # confinement, wasm, the SDK and web suites, the floors, Connect's checks
+    # and the gate) fit inside that limit. The attestation names the variable's
+    # value as cargo_lane_runner when one is set.
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # A push lints every target of a whole product or chain head, and
     # splitting such a row saves little: every split row lints the library
     # first. Meta's row lints meerkat-meta's library (14-16 minutes) before
@@ -1244,10 +1265,14 @@ jobs:
     # second attempt) and 109m 35s on a push (run 45267846643). Its first
     # six executions on a pull request, in four runs, were that one result
     # and five cut at 90 minutes, two of them in the row's last targets.
-    # That row gets 150 minutes on every event: an estimate from eight job
-    # logs and those two results, not a guarantee. The limit selects the
+    # Cold, after a release version bump, the old 150 minutes cut it on
+    # main push 47526839753: its dependencies took 26 minutes and the Meta
+    # library 47, and the library test target and the test targets had not
+    # finished 78 minutes later, so about 175-230 minutes.
+    # That row gets 300 minutes on every event: an estimate from those job
+    # logs and results, not a guarantee. The limit selects the
     # row by the swap step's condition.
-    timeout-minutes: ${{ contains(matrix.packages, '-p meerkat-meta') && contains(matrix.targets, '--all-targets') && 150 || (github.event_name == 'pull_request' && 90 || 120) }}
+    timeout-minutes: ${{ contains(matrix.packages, '-p meerkat-meta') && contains(matrix.targets, '--all-targets') && 300 || (github.event_name == 'pull_request' && 90 || 120) }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.shard_matrix) }}
@@ -1313,13 +1338,13 @@ jobs:
       # gives every Clippy row of a push all targets. For example meta+2 in
       # the whole-workspace plan, meta when only meerkat-meta changed, and
       # meta+1 when meerkat-meta changed together with meta-extension-state.
-      # Such a row's bound is 150 minutes (the job's limit above).
+      # Such a row's bound is 300 minutes (the job's limit above).
       # Kind B: a pull request's downstream row that names meerkat-meta,
       # because the planner gives a downstream row all targets. For example
       # downstream meta+1 (meerkat-meta and meta-store-conformance), planned
       # when a pull request changes meerkat-mob-mcp,
       # meerkat-store-conformance or mcp-test-server and no Meta crate. Such
-      # a row's bound is 150 minutes too.
+      # a row's bound is 300 minutes too.
       # Not selected: a pull request's own Meta row, which lints only the
       # library and binaries (for example meta, or meta+1 when meerkat-meta
       # and meta-store-conformance changed). It has no library test target
@@ -1463,8 +1488,8 @@ jobs:
     # The rest wave of `clippy` (long rows first, scripts/ci-cargo-lanes.mjs):
     # a copy of that job, which scripts/ci-cargo-lanes-selftest.mjs checks.
     if: ${{ needs.changes.outputs.rust_changed == 'true' && needs.changes.outputs.shard_rest_count != '0' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: ${{ contains(matrix.packages, '-p meerkat-meta') && contains(matrix.targets, '--all-targets') && 150 || (github.event_name == 'pull_request' && 90 || 120) }}
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
+    timeout-minutes: ${{ contains(matrix.packages, '-p meerkat-meta') && contains(matrix.targets, '--all-targets') && 300 || (github.event_name == 'pull_request' && 90 || 120) }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.shard_rest_matrix) }}
@@ -1506,13 +1531,13 @@ jobs:
       # gives every Clippy row of a push all targets. For example meta+2 in
       # the whole-workspace plan, meta when only meerkat-meta changed, and
       # meta+1 when meerkat-meta changed together with meta-extension-state.
-      # Such a row's bound is 150 minutes (the job's limit above).
+      # Such a row's bound is 300 minutes (the job's limit above).
       # Kind B: a pull request's downstream row that names meerkat-meta,
       # because the planner gives a downstream row all targets. For example
       # downstream meta+1 (meerkat-meta and meta-store-conformance), planned
       # when a pull request changes meerkat-mob-mcp,
       # meerkat-store-conformance or mcp-test-server and no Meta crate. Such
-      # a row's bound is 150 minutes too.
+      # a row's bound is 300 minutes too.
       # Not selected: a pull request's own Meta row, which lints only the
       # library and binaries (for example meta, or meta+1 when meerkat-meta
       # and meta-store-conformance changed). It has no library test target
@@ -1654,7 +1679,7 @@ jobs:
     # The runner of a row that builds meerkat-meta can be named by a
     # repository variable (see main-unit); unset, every row runs on
     # ubuntu-24.04.
-    runs-on: ${{ contains(matrix.packages, '-p meerkat-meta') && fromJSON(vars.MEERKAT_CI_META_UNIT_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name != 'pull_request' && vars.MEERKAT_CI_PUSH_RUNNER != '' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || (contains(matrix.packages, '-p meerkat-meta') && fromJSON(vars.MEERKAT_CI_META_UNIT_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04') }}
     timeout-minutes: 40
     strategy:
       fail-fast: false
@@ -1913,7 +1938,7 @@ jobs:
     # definition (GUARD_LANE_INPUTS, GUARD_LANE_DEFINITIONS in
     # scripts/ci-cargo-lanes.mjs).
     if: ${{ needs.changes.outputs.governed_jsonl == 'true' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     timeout-minutes: 40
     env:
       RUSTC_WRAPPER: sccache
@@ -2180,7 +2205,7 @@ jobs:
     # selected by changed paths in a plan with no Rust change (xtask's
     # workflow pins, a docs edit).
     if: ${{ needs.changes.result == 'success' && needs.changes.outputs.integration_count != '0' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # A suite whose package compiles meerkat-mob runs on the push only, and
     # the first build of a tree that changes meerkat-core compiles that chain
     # cold. On dispatch 39211283488, whose cache is read-only so every lane
@@ -2293,11 +2318,16 @@ jobs:
           PACKAGES: ${{ matrix.packages }}
           # A suite may name its test targets; otherwise every tests/*.rs one.
           TESTS: ${{ matrix.tests }}
+          TRANSITION_EXCLUSIVITY_MODE: ${{ matrix.transition_exclusivity_mode }}
           # One build job for a row whose packages name meerkat-meta (see main-unit).
           META_ROW: ${{ contains(matrix.packages, '-p meerkat-meta') }}
         run: |
           set -euo pipefail
           [[ -n "${PACKAGES}" ]] || { echo "::error::empty package list in an integration lane"; exit 1; }
+          if [[ -n "${TRANSITION_EXCLUSIVITY_MODE}" ]]; then
+            scripts/check-transition-exclusivity-mode "${TRANSITION_EXCLUSIVITY_MODE}"
+            exit
+          fi
           if [[ "${META_ROW}" == "true" ]]; then
             export CARGO_BUILD_JOBS=1
           fi
@@ -2428,7 +2458,7 @@ jobs:
     # 38859112297 the 17 rows took 315-1779 s). Selected by the row count
     # alone.
     if: ${{ needs.changes.result == 'success' && needs.changes.outputs.closure_test_first_count != '0' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # A cold row (no reusable units, as after a release version bump) builds
     # for about 22 min before its tests run; Connect's rows build longer:
     # tests connect 1/2 took 54m17s on main push 42497143053, and both
@@ -2559,7 +2589,7 @@ jobs:
     # The rest wave of `closure-tests` (long rows first, scripts/ci-cargo-lanes.mjs):
     # a copy of that job, which scripts/ci-cargo-lanes-selftest.mjs checks.
     if: ${{ needs.changes.result == 'success' && needs.changes.outputs.closure_test_rest_count != '0' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -2662,17 +2692,19 @@ jobs:
     # exactly as on a pull request. A manual dispatch runs them too, so a
     # branch can measure the main lanes before it merges.
     if: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.changes.outputs.rust_changed == 'true' && needs.changes.outputs.main_unit_first_count != '0' }}
-    # A row that builds meerkat-meta runs on the label the repository
-    # variable MEERKAT_CI_META_UNIT_RUNNER names: one JSON string, read the
-    # way release.yml reads MEERKAT_CI_RUNNER. Every other row, and every
-    # row while the variable is unset, runs on ubuntu-24.04: unset, this
-    # line changes nothing. Setting it is the repository owner's decision.
-    # The label must be a GitHub-hosted x64 Linux one, such as a larger
-    # runner of the account: these jobs' sccache key prefix is linux-x64 and
-    # the attestation records the backend github-hosted-cargo. Nothing
-    # checks the value. The unit and main-unit-rest jobs carry the same
-    # line, which the lanes self-test compares.
-    runs-on: ${{ contains(matrix.packages, '-p meerkat-meta') && fromJSON(vars.MEERKAT_CI_META_UNIT_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
+    # On a push or a dispatch every row runs on the push runner while
+    # MEERKAT_CI_PUSH_RUNNER names one (see the clippy job). Otherwise a row
+    # that builds meerkat-meta runs on the label the repository variable
+    # MEERKAT_CI_META_UNIT_RUNNER names: one JSON string, read the way
+    # release.yml reads MEERKAT_CI_RUNNER. Every other row, and every row
+    # while both variables are unset, runs on ubuntu-24.04: unset, this line
+    # changes nothing. Setting either is the repository owner's decision.
+    # MEERKAT_CI_META_UNIT_RUNNER is read on a pull request too, so its label
+    # must be a GitHub-hosted x64 Linux one, such as a larger runner of the
+    # account: these jobs' sccache key prefix is linux-x64. Nothing checks
+    # the values. The unit and main-unit-rest jobs carry the same line, which
+    # the lanes self-test compares.
+    runs-on: ${{ github.event_name != 'pull_request' && vars.MEERKAT_CI_PUSH_RUNNER != '' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || (contains(matrix.packages, '-p meerkat-meta') && fromJSON(vars.MEERKAT_CI_META_UNIT_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04') }}
     # Connect's rows compile the longest: cold, as after a release version
     # bump, the connect[console] and toolkit-mobkit[native-host] rows were
     # cancelled at the old 60 minutes on main push 42497143053 and
@@ -2680,9 +2712,15 @@ jobs:
     # meerkat-connect after 50 minutes (native-host), and meerkat-connect's
     # test build alone took 42-44 minutes with every dependency cached (the
     # second attempt of 42321043843: 47m40s and 52m49s for the rows' steps),
-    # so about 100-105 minutes cold. The hung-test kill of the ci-pr nextest
-    # profile bounds the test run; this cap bounds the build.
-    timeout-minutes: 150
+    # so about 100-105 minutes cold, which gave the rows 150 minutes. After
+    # the next version bump, on main push 47526839753, the connect[console]
+    # row was cancelled at those 150: it reached meerkat-meta after 26
+    # minutes, toolkit-mobkit after 68 and meerkat-connect after 95, and
+    # meerkat-connect's test build was still compiling 55 minutes later, with
+    # the tests still to run. The rows get 300 minutes, twice the old cap.
+    # The hung-test kill of the ci-pr nextest profile bounds the test run;
+    # this cap bounds the build.
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.main_unit_shard_matrix) }}
@@ -2966,8 +3004,8 @@ jobs:
     # a copy of that job, which scripts/ci-cargo-lanes-selftest.mjs checks.
     if: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.changes.outputs.rust_changed == 'true' && needs.changes.outputs.main_unit_rest_count != '0' }}
     # The runner variable of the rows that build meerkat-meta (see main-unit).
-    runs-on: ${{ contains(matrix.packages, '-p meerkat-meta') && fromJSON(vars.MEERKAT_CI_META_UNIT_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
-    timeout-minutes: 150
+    runs-on: ${{ github.event_name != 'pull_request' && vars.MEERKAT_CI_PUSH_RUNNER != '' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || (contains(matrix.packages, '-p meerkat-meta') && fromJSON(vars.MEERKAT_CI_META_UNIT_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04') }}
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.main_unit_rest_shard_matrix) }}
@@ -3200,7 +3238,7 @@ jobs:
     # lib-test binary once here into a nextest archive; main-unit-archive-run
     # fans its execution out over partitions. Same trigger as main-unit.
     if: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.changes.outputs.rust_changed == 'true' && needs.changes.outputs.main_archive_build_count != '0' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # The mob[openai-live] row reached the old 60 minutes twice on the
     # 0.9.16 release tree, in the build step; before that it took 29m11s.
     timeout-minutes: 120
@@ -3370,7 +3408,7 @@ jobs:
     name: Main unit tests (${{ matrix.name }})
     needs: [changes, main-unit-archive-build]
     if: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.changes.outputs.rust_changed == 'true' && needs.changes.outputs.main_archive_run_count != '0' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -3432,7 +3470,7 @@ jobs:
     # checks that part again with the product's default features (the row's
     # `features`), which --all-features never compiles.
     if: ${{ needs.changes.outputs.closure_check == 'true' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     timeout-minutes: ${{ matrix.targets == 'all' && 120 || 90 }}
     strategy:
       fail-fast: false
@@ -3549,7 +3587,7 @@ jobs:
     # documents meerkat-mob and every crate built on it, which does not fit
     # the pull-request budget.
     if: ${{ needs.changes.outputs.rustdoc == 'true' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # A product's row compiles the product's whole dependency graph under
     # its own features, as the closure check's part does (60 minutes).
     timeout-minutes: 60
@@ -3632,15 +3670,18 @@ jobs:
     # Push only: a pull request plans no rows (on run 38859112297 the 16 jobs
     # of a whole-workspace plan took 119-1303 s).
     if: ${{ needs.changes.outputs.rust_changed == 'true' && needs.changes.outputs.feature_check_first_count != '0' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # A row whose objects are not in sccache yet runs long: the rkat+6 matrix
     # row (402-1054 s warm) hit a 30-minute timeout on main push run
     # 39186529346 and on release-branch dispatches. Cold after a change to
     # meerkat-core it took 41m23s on dispatch 39211283488, and on main push
     # 39213218053 its eight commands took 44m29s, so the 45-minute cap
-    # cancelled it after the last one finished. 60 minutes is about a third
-    # above that.
-    timeout-minutes: 60
+    # cancelled it after the last one finished. That gave the rows 60
+    # minutes. Cold after a release version bump, on main push 47526839753,
+    # the rkat+5 matrix row was cancelled at those 60: seven of its eight
+    # commands took 51m27s and the eighth was 8 minutes in. The rows get 120
+    # minutes, twice the old cap.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.feature_check_matrix) }}
@@ -3712,8 +3753,8 @@ jobs:
     # The rest wave of `feature-check` (long rows first, scripts/ci-cargo-lanes.mjs):
     # a copy of that job, which scripts/ci-cargo-lanes-selftest.mjs checks.
     if: ${{ needs.changes.outputs.rust_changed == 'true' && needs.changes.outputs.feature_check_rest_count != '0' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.feature_check_rest_matrix) }}
@@ -3963,7 +4004,12 @@ jobs:
     # 39209102985's 1329 s lane, over the 1080 s lane budget. The push runs
     # the wasm build and the browser suites (deferred_to_push names them).
     if: ${{ (github.event_name == 'push' && needs.changes.outputs.release_projection != 'true' && needs.changes.outputs.core_paths_changed == 'true') || needs.changes.outputs.example_web == 'true' }}
-    runs-on: ubuntu-24.04
+    # A push or a dispatch can run the job on the push runner (the clippy
+    # job's comment). On a hosted runner the cold wasm build after a release
+    # version bump had run 49 minutes when the old cap cancelled the job
+    # (main push 47526839753), and the job failed 52 minutes in with that
+    # step unfinished and no log (dispatch 47868667867).
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # Sized from measurement (2026-09-29). Warm (sccache 100% hits, e.g. job
     # 109577859270): 4.5 min, 2 min of it the wasm build. Cold, a pull request
     # that changes meerkat-core, so all 27 workspace crates of the wasm graph
@@ -3979,9 +4025,11 @@ jobs:
     # dispatch builds the wasm cold after a change below the runtime: 22m15s
     # on dispatch 39211283488 and 22m23s on main push 39213218053 (wasm build
     # 19m21s), and 29m07s and 30m24s on main pushes 42497143053 and
-    # 42463179911 (wasm build 25m54s and 27m13s), so they get 50 minutes,
-    # about 65% above those.
-    timeout-minutes: ${{ github.event_name == 'pull_request' && 25 || 50 }}
+    # 42463179911 (wasm build 25m54s and 27m13s), which gave them 50 minutes.
+    # Cold after a release version bump, on main push 47526839753, the wasm
+    # build alone had run 49 minutes when those 50 cancelled the job. A push
+    # or a dispatch gets 100 minutes, twice the old cap.
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 25 || 100 }}
     env:
       RUSTC_WRAPPER: sccache
       # The suites need a working runtime, not a size-optimized one: skip
@@ -5643,6 +5691,10 @@ jobs:
           REUSED_ARTIFACT: ${{ steps.release_evidence.outputs.attestation_artifact }}
           REUSED_FROM_VERSION: ${{ steps.release_evidence.outputs.from_version }}
           REUSED_TO_VERSION: ${{ steps.release_evidence.outputs.to_version }}
+          # The runner the heavy Cargo lanes of this push ran on, when the
+          # repository variable names one (see the clippy job); empty while
+          # they ran on ubuntu-24.04.
+          CARGO_LANE_RUNNER: ${{ vars.MEERKAT_CI_PUSH_RUNNER }}
         run: |
           set -euo pipefail
           destination="${RUNNER_TEMP}/meerkat-ci-attestation"
@@ -5730,6 +5782,7 @@ jobs:
             --argjson reused "${reused}" \
             --arg validation_result "${validation_result}" \
             --argjson product_evidence "${product_evidence}" \
+            --arg cargo_lane_runner "${CARGO_LANE_RUNNER:-}" \
             '{
               schema_version: 4,
               repository: $repository,
@@ -5772,7 +5825,8 @@ jobs:
                 bazel_graph: $bazel_graph
               }
             } + (if $reused == null then {} else {reused_test_evidence: $reused} end)
-              + (if $product_evidence == null then {} else {product_evidence: $product_evidence} end)' > "${destination}/attestation.json"
+              + (if $product_evidence == null then {} else {product_evidence: $product_evidence} end)
+              + (if $cargo_lane_runner == "" then {} else {cargo_lane_runner: $cargo_lane_runner} end)' > "${destination}/attestation.json"
           echo "tree_sha=${tree_sha} validation_result=${validation_result}"
           echo "path=${destination}" >> "${GITHUB_OUTPUT}"
 

@@ -2592,18 +2592,42 @@ for (const path of [
       assert.fail(`${job}: the rest wave differs from the job in ${JSON.stringify(line)} / ${JSON.stringify(twin)}`);
     });
   }
+  // The push runner: a runs-on line that reads MEERKAT_CI_PUSH_RUNNER is one
+  // of two exact lines. A pull request evaluates either to ubuntu-24.04 or
+  // to the Meta unit runner, never to the push runner, so code from a fork
+  // never reaches a runner that variable names. The only other read is the
+  // record the attestation keeps of it.
+  const pushRunnerLines = new Set([
+    "    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '\"ubuntu-24.04\"') || 'ubuntu-24.04' }}",
+    "    runs-on: ${{ github.event_name != 'pull_request' && vars.MEERKAT_CI_PUSH_RUNNER != '' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '\"ubuntu-24.04\"') || (contains(matrix.packages, '-p meerkat-meta') && fromJSON(vars.MEERKAT_CI_META_UNIT_RUNNER || '\"ubuntu-24.04\"') || 'ubuntu-24.04') }}",
+  ]);
+  const pushRunnerReads = workflow
+    .split("\n")
+    .filter((line) => line.includes("vars.MEERKAT_CI_PUSH_RUNNER") && !line.trim().startsWith("#"));
+  const pushRunnerJobs = pushRunnerReads.filter((line) => line.startsWith("    runs-on: "));
+  assert.equal(pushRunnerJobs.length, 17, "seventeen jobs choose the push runner");
+  for (const line of pushRunnerJobs) {
+    assert.ok(pushRunnerLines.has(line), `a runs-on line reads the push runner outside its two bound forms: ${line}`);
+  }
+  assert.deepEqual(
+    pushRunnerReads.filter((line) => !line.startsWith("    runs-on: ")),
+    ["          CARGO_LANE_RUNNER: ${{ vars.MEERKAT_CI_PUSH_RUNNER }}"],
+    "the only other read of the push runner is the attestation's record of it",
+  );
   // The feature-check rows are compile-only, but a row whose objects are not
   // in sccache yet runs long: the rkat+6 matrix row took 41m23s cold on
   // dispatch 39211283488 and was cancelled at the old 45-minute cap on main
-  // push 39213218053 after its commands had run 44m29s. Both waves allow
-  // exactly 60 minutes: room for a cold row, and no more, so a hung row still
-  // fails early.
+  // push 39213218053 after its commands had run 44m29s, and after a release
+  // version bump the rkat+5 matrix row was cancelled at the next cap, 60
+  // minutes, on main push 47526839753 with seven of its eight commands done
+  // in 51m27s. Both waves allow exactly 120 minutes: room for such a row,
+  // and no more, so a hung row still fails.
   for (const job of ["feature-check", "feature-check-rest"]) {
     const timeout = jobLines(workflow, job).find((line) => /^    timeout-minutes: \d+$/.test(line));
     assert.equal(
       timeout,
-      "    timeout-minutes: 60",
-      `${job}: ${timeout?.trim() ?? "no timeout-minutes"}, not 60 (a cold feature row takes up to 45 minutes, and a longer cap only delays a hung row)`,
+      "    timeout-minutes: 120",
+      `${job}: ${timeout?.trim() ?? "no timeout-minutes"}, not 120 (a feature row that is cold after a version bump takes over 60 minutes, and a longer cap only delays a hung row)`,
     );
   }
   // The integration suites, the example web suites and the confinement lane
@@ -2612,7 +2636,7 @@ for (const path of [
   // caps sized from the cold runs (the comments beside each job).
   for (const [job, pullRequest, push] of [
     ["integration", 30, 110],
-    ["example-web", 25, 50],
+    ["example-web", 25, 100],
     ["mcp-confinement-positive", 40, 50],
   ]) {
     const timeout = jobLines(workflow, job).find((line) => /^    timeout-minutes: /.test(line));
@@ -2626,7 +2650,7 @@ for (const path of [
   // meerkat-meta and lints every target runs one build job (the swap step
   // and the lint step's META_ROW select it), so its two long checks, the
   // library and the library test target, run one after the other; that row
-  // gets 150 minutes on every event. Every other row keeps a pull request's
+  // gets 300 minutes on every event. Every other row keeps a pull request's
   // 90 minutes and a push's or a dispatch's 120. The rows are the planner's
   // own, and both waves carry the same line.
   {
@@ -2641,8 +2665,8 @@ for (const path of [
     };
     const cases = [
       // Selected: a pull request's downstream row, and a push's own row.
-      ["pull_request", matrixRow(["--event", "pull_request", "--", "crates/meerkat-mob-mcp/src/lib.rs"], "downstream meta+1"), 150],
-      ["push", matrixRow(["--event", "push", "--", "meta/crates/meerkat-meta/src/lib.rs"], "meta"), 150],
+      ["pull_request", matrixRow(["--event", "pull_request", "--", "crates/meerkat-mob-mcp/src/lib.rs"], "downstream meta+1"), 300],
+      ["push", matrixRow(["--event", "push", "--", "meta/crates/meerkat-meta/src/lib.rs"], "meta"), 300],
       // Not selected: a pull request's own Meta row (library and binaries),
       // and a push's row that does not name meerkat-meta.
       ["pull_request", matrixRow(["--event", "pull_request", "--", "meta/crates/meerkat-meta/src/lib.rs"], "meta"), 90],
@@ -2667,7 +2691,7 @@ for (const path of [
       assert.deepEqual(
         cases.filter(([event, row, minutes]) => limit(event, row) !== minutes).map(([event, row, minutes]) => `${row.name} (${row.packages}, ${row.targets}) on a ${event}: ${limit(event, row)} minutes, not ${minutes}`),
         [],
-        `${job}: a row that names meerkat-meta and lints every target gets 150 minutes, every other row 90 on a pull request and 120 on a push`,
+        `${job}: a row that names meerkat-meta and lints every target gets 300 minutes, every other row 90 on a pull request and 120 on a push`,
       );
       assert.equal(perRow?.[1], selects, `${job}: the limit selects its row by the condition of the swap step and of the lint step`);
       assert.ok(lines.includes(`        if: \${{ ${selects} }}`), `${job}: the swap step runs for the rows the limit selects`);
@@ -3386,7 +3410,7 @@ for (const path of [
   assert.ok(consolePr.deferred_to_push.integration_suites.includes("connect-console-composition"));
   assert.deepEqual(
     names(planFor(["Cargo.toml"])),
-    ["meerkat-runtime", "meerkat-machine-codegen", "xtask", "meerkat-machine-kernels", "meerkat", "meerkat", "meerkat", "meerkat-rpc", "meerkat-integration-tests", "meerkat-authorization", "meerkat-connect"],
+    ["machine-dsl-tests", "machine-dsl-tests", "meerkat-runtime", "meerkat-machine-codegen", "xtask", "meerkat-machine-kernels", "meerkat", "meerkat", "meerkat", "meerkat-rpc", "meerkat-integration-tests", "meerkat-authorization", "meerkat-connect"],
     "workspace mode runs every suite",
   );
   // Config layering, core construction and facade changes must execute both
@@ -3612,17 +3636,16 @@ for (const path of [
     [["reader meta:lib part 3 of 3", partFlags(3), named(["embedded_prompt_matches_calibration_bundle"])]],
     "a reader whose source holds a module of part 3 builds part 3",
   );
-  // A source with no listed module at or under it, or over it, holds only
-  // ungated tests: every part compiles them and the first part's rows run
-  // them.
-  assert.ok(
-    !Object.values(list.modules).flat().some((module) => module === "memory::steward" || module.startsWith("memory::steward::")),
-    "fixture: memory::steward holds no listed module",
-  );
+  // A test module under an attribute over several lines is a listed module
+  // like any other: the steward's reader builds the part of the steward's
+  // tests. (A source with no listed module at, under or over it builds part
+  // 1: see the placement of such a file below.)
+  const stewardPart = Object.entries(list.modules).find(([, modules]) => modules.includes("memory::steward::tests"))?.[0];
+  assert.ok(stewardPart, "fixture: memory::steward::tests is a listed module");
   assert.deepEqual(
     libraryRows(push(["meta/tests/memory-evals/prompts/steward-v0.md"])),
-    [["reader meta:lib part 1 of 3", partFlags(1), named(["embedded_prompt_matches_calibration_bundle"])]],
-    "a reader whose source holds only ungated tests builds part 1",
+    [[`reader meta:lib part ${stewardPart} of 3`, partFlags(stewardPart), named(["embedded_prompt_matches_calibration_bundle"])]],
+    "a reader whose source holds one listed module builds that module's part",
   );
   // Readers of several parts are one row per part, each with the tests of
   // the entries placed there: no row names a test its part compiles out.
@@ -4154,7 +4177,7 @@ for (const path of [
     "reader xtask:test:buildbuddy_static_lanes | -p xtask | --test buildbuddy_static_lanes -E test(/(^|::)(deprecated_backend_references_stay_rejected_only|generated_header_truthfulness_is_clean|retired_public_surface_tokens_stay_out_of_unowned_paths|retired_session_control_names_are_absent)$/)";
   const pullRequest = planFor(["docs/index.mdx"], ["--event", "pull_request"]);
   assert.deepEqual(rowsOf(pullRequest), [
-    "reader machine-schema:test:docs_machine_authority_alignment | -p meerkat-machine-schema | --test docs_machine_authority_alignment -E test(/(^|::)(doctrine_count_claims_match_canonical_registry)$/)",
+    `reader machine-schema:test:docs_machine_authority_alignment | ${testRowFlags("-p meerkat-machine-schema")} | --test docs_machine_authority_alignment -E test(/(^|::)(doctrine_count_claims_match_canonical_registry)$/)`,
     "reader xtask:package | -p xtask | --lib --bins",
     staticLanes,
   ]);
@@ -4165,7 +4188,7 @@ for (const path of [
   assert.deepEqual(JSON.parse(prLines.integration_matrix).include.map((row) => [row.name, row.packages, row.tests]), [
     [
       "reader machine-schema:test:docs_machine_authority_alignment",
-      "-p meerkat-machine-schema",
+      testRowFlags("-p meerkat-machine-schema"),
       "--test docs_machine_authority_alignment -E test(/(^|::)(doctrine_count_claims_match_canonical_registry)$/)",
     ],
     ["reader xtask:package", "-p xtask", "--lib --bins"],
@@ -4510,11 +4533,20 @@ for (const path of [
     "      matrix: ${{ fromJSON(needs.changes.outputs.closure_test_matrix) }}\n",
   );
   assert.ok(wrongRestMatrix.some((error) => error.includes("job closure-tests-rest: its matrix is not")), "the rest wave runs the rest matrix");
+  const runsOn =
+    "    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '\"ubuntu-24.04\"') || 'ubuntu-24.04' }}\n";
   const otherRunner = mutated(
-    "    if: ${{ needs.changes.result == 'success' && needs.changes.outputs.closure_test_first_count != '0' }}\n    runs-on: ubuntu-24.04\n",
+    `    if: \${{ needs.changes.result == 'success' && needs.changes.outputs.closure_test_first_count != '0' }}\n${runsOn}`,
     "    if: ${{ needs.changes.result == 'success' && needs.changes.outputs.closure_test_first_count != '0' }}\n    runs-on: ubuntu-22.04\n",
   );
   assert.ok(otherRunner.some((error) => error.includes("job closure-tests: it does not run on ubuntu-24.04")), "the job's runner is bound");
+  // The line is bound whole: one that reads the push runner on a pull
+  // request too would send a fork's code to it.
+  const everyEvent = mutated(
+    `    if: \${{ needs.changes.result == 'success' && needs.changes.outputs.closure_test_first_count != '0' }}\n${runsOn}`,
+    "    if: ${{ needs.changes.result == 'success' && needs.changes.outputs.closure_test_first_count != '0' }}\n    runs-on: ${{ fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '\"ubuntu-24.04\"') }}\n",
+  );
+  assert.ok(everyEvent.some((error) => error.includes("job closure-tests: it does not run on ubuntu-24.04")), "a runner line that a pull request reads is refused");
   const rewired = mutated(
     "          TESTS: ${{ matrix.tests }}\n          PROFILE: ${{ matrix.profile }}\n",
     "          TESTS: ${{ matrix.packages }}\n          PROFILE: ${{ matrix.profile }}\n",
@@ -5059,8 +5091,8 @@ for (const path of [
     /must not include workspace-tests/,
   );
 
-  // Every test row of a whole-workspace push passes its members' test
-  // features, and Core's rows Core's selection with them.
+  // Ordinary test rows pass their members' test features. The two isolated
+  // no-op probes intentionally override them and are pinned separately below.
   const whole = run(["--format", "json", "--event", "push"]);
   assert.equal(whole.status, 0, whole.stderr);
   const plan = JSON.parse(whole.stdout);
@@ -5069,7 +5101,7 @@ for (const path of [
     ...plan.main_unit_shards,
     ...plan.main_feature_unit_shards,
     ...plan.main_archive_builds,
-    ...plan.integration_suites,
+    ...plan.integration_suites.filter((row) => !row.transition_exclusivity_mode),
     ...plan.reader_rows,
   ];
   assert.ok(withFeatures.length > 0, "the push has package-scoped test rows");
@@ -5291,6 +5323,40 @@ for (const path of [
 {
   const result = run(["--format", "yaml", "--", "crates/meerkat-core/src/lib.rs"]);
   assert.notEqual(result.status, 0, "invalid format is an error");
+}
+
+// Checking a machine in its own crate's row must not depend on a different
+// selected package happening to enable the shared emitter feature.
+{
+  const push = planFor(["crates/meerkat-machine-dsl-core/src/gen_dispatch.rs"], ["--event", "push"]);
+  for (const pkg of ["meerkat-runtime", "meerkat-mob", "meerkat-authorization"]) {
+    assert.ok(WORKSPACE_BY_NAME.get(pkg).metadata.meerkat["standalone-tests"].features.includes("transition-exclusivity-checks"), `${pkg}: explicitly requests the check in its own test metadata`);
+    const rows = [
+      ...push.main_unit_shards.filter((row) => row.packages.includes(pkg)),
+      ...push.main_archive_builds.filter((row) => row.package_flags.startsWith(`-p ${pkg} `) && !row.name.includes("[")),
+    ];
+    assert.ok(rows.length > 0, `${pkg}: own unit rows exist`);
+    for (const row of rows) assert.ok(row.package_flags.includes("transition-exclusivity-checks"), `${pkg}: own row enables the check`);
+  }
+  assert.ok(!FEATURE_UNIT_SUITES.some((suite) => suite.package === "meerkat-machine-kernels" && suite.id === "test-oracle"), "kernels' metadata-enabled lib tests are not duplicated by a feature suite");
+
+  const paths = ["crates/meerkat-machine-dsl-core/src/gen_dispatch.rs"];
+  const pr = planFor(paths, ["--event", "pull_request"]);
+  const probes = pr.integration_suites.filter((suite) => suite.transition_exclusivity_mode);
+  assert.deepEqual(probes.map((suite) => suite.transition_exclusivity_mode).sort(), ["debug-assertions-off", "feature-off"]);
+  for (const probe of probes) {
+    assert.equal(probe.test_flags, "--test transition_exclusivity");
+    assert.equal(probe.package_flags.includes("--features"), probe.transition_exclusivity_mode === "debug-assertions-off", "no-op rows bypass normal metadata feature unification");
+  }
+  const github = run(["--format", "github", "--event", "pull_request", "--", ...paths]);
+  assert.equal(github.status, 0, github.stderr);
+  for (const mode of ["feature-off", "debug-assertions-off"]) {
+    assert.ok(github.stdout.includes(`"transition_exclusivity_mode":"${mode}"`), `GitHub matrix carries ${mode}`);
+  }
+  assert.ok(readFileSync(join(here, "../.github/workflows/ci.yml"), "utf8").includes('scripts/check-transition-exclusivity-mode "${TRANSITION_EXCLUSIVITY_MODE}"'), "workflow executes the isolated mode probe");
+  const fixture = planFor(["tests/fixtures/machine-dsl-tests/tests/transition_exclusivity.rs"], ["--event", "pull_request"]);
+  assert.equal(fixture.integration_suites.filter((suite) => suite.transition_exclusivity_mode).length, 2,
+    "the fixture package trigger retains both probes for ordinary source changes; release projections are covered separately");
 }
 
 console.log("ci-cargo-lanes fail-closed contracts hold");

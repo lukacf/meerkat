@@ -97,6 +97,29 @@ pub enum LlmProviderErrorKind {
     IncompleteResponse,
 }
 
+/// A known cause in a provider error's details, more specific than its
+/// [`LlmProviderErrorKind`]. An absent or unrecognized cause is not inferred.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum LlmProviderErrorCause {
+    /// A normally stopped response yielded no usable assistant output.
+    EmptyProviderResponse,
+}
+
+impl LlmProviderErrorCause {
+    pub(crate) fn from_details(
+        kind: LlmProviderErrorKind,
+        details: &serde_json::Value,
+    ) -> Option<Self> {
+        let code = details.get("cause")?;
+        if kind != LlmProviderErrorKind::IncompleteResponse || !code.is_string() {
+            return None;
+        }
+        Self::deserialize(code).ok()
+    }
+}
+
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -139,6 +162,11 @@ impl LlmProviderError {
 
     pub fn non_retryable(kind: LlmProviderErrorKind, details: serde_json::Value) -> Self {
         Self::new(kind, LlmProviderErrorRetryability::NonRetryable, details)
+    }
+
+    /// Read a known producer-supplied cause without interpreting the diagnostic text.
+    pub fn cause(&self) -> Option<LlmProviderErrorCause> {
+        LlmProviderErrorCause::from_details(self.kind, &self.details)
     }
 
     pub fn is_retryable(&self) -> bool {
@@ -913,6 +941,16 @@ pub enum AgentError {
     /// `AgentError` small.
     #[error("{0}")]
     ReasoningEffortRefused(Box<crate::ReasoningEffortRefusal>),
+
+    /// The final provider attempt completed normally without usable output.
+    /// The source is the original machine terminal, not a replacement for it.
+    /// [`Self::primary_error`] exposes that terminal; display is unchanged.
+    #[non_exhaustive]
+    #[error("{error}")]
+    EmptyProviderResponse {
+        #[source]
+        error: Box<AgentError>,
+    },
 }
 
 impl From<crate::OperationAuthorizationError> for AgentError {
@@ -936,24 +974,49 @@ impl From<crate::authorization::OperationObservationError> for AgentError {
 }
 
 impl AgentError {
-    /// The original agent failure, independent of admission settlement.
+    fn wrapped_primary(&self) -> Option<&Self> {
+        match self {
+            Self::WithSettlementFailures { error, .. } | Self::EmptyProviderResponse { error } => {
+                Some(error)
+            }
+            _ => None,
+        }
+    }
+
+    /// The original agent failure, independent of admission settlement or
+    /// a more specific diagnosis of the provider's last attempt.
     #[must_use]
     pub fn primary_error(&self) -> &Self {
+        let mut current = self;
+        while let Some(primary) = current.wrapped_primary() {
+            current = primary;
+        }
+        current
+    }
+
+    /// A known, explicit provider cause on this failure, also through
+    /// settlement diagnostics. An unmarked incomplete response has no cause.
+    pub fn provider_error_cause(&self) -> Option<LlmProviderErrorCause> {
         let mut current = self;
         while let Self::WithSettlementFailures { error, .. } = current {
             current = error;
         }
-        current
+        match current {
+            Self::EmptyProviderResponse { .. } => {
+                Some(LlmProviderErrorCause::EmptyProviderResponse)
+            }
+            Self::Llm {
+                reason: LlmFailureReason::ProviderError(error),
+                ..
+            } => error.cause(),
+            _ => None,
+        }
     }
 
     pub fn settlement_failures(
         &self,
     ) -> impl Iterator<Item = &crate::ops::ToolDispatchSettlementFailure> {
-        std::iter::successors(Some(self), |error| match error {
-            Self::WithSettlementFailures { error, .. } => Some(error.as_ref()),
-            _ => None,
-        })
-        .flat_map(|error| {
+        std::iter::successors(Some(self), |&error| error.wrapped_primary()).flat_map(|error| {
             let failures = match error {
                 Self::WithSettlementFailures { failures, .. }
                 | Self::PolicyIndeterminate {
@@ -1132,14 +1195,37 @@ impl AgentError {
         }
     }
 
+    /// A normally completed provider response with no usable assistant output.
     pub fn llm_empty_response(provider: &'static str) -> Self {
+        Self::llm_empty_response_at_stop(provider, crate::types::StopReason::EndTurn, &[])
+    }
+
+    /// The output gate has already found no usable answer. A native tool
+    /// record alone is not a final answer, but it is not an empty response.
+    pub(crate) fn llm_empty_response_at_stop(
+        provider: &'static str,
+        stop: crate::types::StopReason,
+        blocks: &[crate::types::AssistantBlock],
+    ) -> Self {
+        use crate::types::{AssistantBlock, StopReason};
+        let mut details = serde_json::json!({
+            "reason": "provider completed without user-visible text, images, or tool calls"
+        });
+        // The existing empty-output retry also handles abnormal stops without
+        // actionable blocks. Do not label a cancellation, exhausted limit or
+        // missing tool call as a normally completed empty response.
+        if matches!(stop, StopReason::EndTurn | StopReason::StopSequence)
+            && !blocks
+                .iter()
+                .any(|block| matches!(block, AssistantBlock::ServerToolContent { .. }))
+        {
+            details["cause"] = serde_json::json!(LlmProviderErrorCause::EmptyProviderResponse);
+        }
         Self::llm(
             provider,
             LlmFailureReason::ProviderError(LlmProviderError::retryable(
                 LlmProviderErrorKind::IncompleteResponse,
-                serde_json::json!({
-                    "reason": "provider completed without user-visible text, images, or tool calls"
-                }),
+                details,
             )),
             "LLM completed without user-visible text, images, or tool calls",
         )

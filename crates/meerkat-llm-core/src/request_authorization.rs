@@ -221,6 +221,10 @@ impl LlmClient for SelectedTargetClient {
         self.inner.stream(request)
     }
 
+    fn counts_model_requests(&self, request: &PreparedLlmRequest) -> bool {
+        self.inner.counts_model_requests(request)
+    }
+
     fn stream_prepared<'a>(&'a self, request: &'a PreparedLlmRequest) -> LlmStream<'a> {
         if request.authorization().is_none() {
             return self.inner.stream_prepared(request);

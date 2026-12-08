@@ -644,9 +644,11 @@ def valid_tag(tag):
 def binary_member_name(binary, target):
     require(binary in BINARY_NAMES.values() and target in dict(assets.TARGET_ARCHIVES),
             "unknown binary/target")
-    # The Windows 7z producer retains this build-tree path, the directory of
-    # the release-meta profile meta-release.yml builds with; Unix tar
-    # explicitly changes directory and stores only the executable basename.
+    # The Windows archive keeps this build-tree path, which 7z stored and the
+    # published archives hold: the directory of the release-meta profile
+    # meta-release.yml builds with. A tar archive holds only the executable's
+    # basename. The Package step gives exactly these names to
+    # scripts/package-release-archive.py.
     if dict(assets.TARGET_ARCHIVES)[target] == "zip":
         return f"target/{target}/release-meta/{binary}.exe"
     return binary
@@ -856,6 +858,14 @@ def resolve():
         require(sha == os.environ.get("GITHUB_SHA"), "source checkout/event SHA mismatch")
     version = version_at(sha)
     require(not tag or tag == TAG_PREFIX + version, "tag does not match the Meta version")
+    # The release commit's committer time: the one time the build legs pack
+    # into every archive (scripts/package-release-archive.py), so that a
+    # rebuilt candidate's archives are the same bytes. Read from the commit
+    # here, never from a clock, and not by the legs: the Linux ones build in
+    # a container where git refuses a checkout it does not own.
+    commit_time = git("show", "-s", "--format=%ct", sha)
+    require(commit_time.isascii() and commit_time.isdigit() and 315532800 <= int(commit_time) < 4102444800,
+            f"the release commit's commit time is no time between 1980 and 2100: {commit_time!r}")
     result = {
         "mode": mode, "sha": sha, "version": version,
         "tag": TAG_PREFIX + version if mode == "candidate" else tag,
@@ -865,6 +875,7 @@ def resolve():
         # build_binaries skips outside candidate mode before reading its
         # matrix; it still receives a valid one.
         "build_matrix": json.dumps(build_matrix(tier or "core"), separators=(",", ":"), sort_keys=True),
+        "source_date_epoch": commit_time,
     }
     if os.environ.get("GITHUB_OUTPUT"):
         with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as handle:
@@ -904,9 +915,13 @@ def verify_run(run_id, attempt, sha, *, ci=False, collecting=False, legacy_tag=N
     if collecting:
         if value["status"] != "in_progress":
             raise RunNotInProgress("collection requires its in-progress candidate run", value["status"])
-    elif ci and value["status"] == "completed" and value["conclusion"] == "failure":
+    elif ci and value["status"] == "completed" and value["conclusion"] in ("failure", "cancelled"):
         # A red main CI run counts when it counted for meta-release.yml's
         # gate: the same reader and rule, re-checked wherever the bound run is.
+        # So does a run that concluded cancelled: a row that reaches its time
+        # cap is cancelled, and GitHub then concludes the run cancelled
+        # although its gate ran and attested every job. A run cancelled before
+        # its gate has no attestation and is refused for that.
         require_meta_scoped(value, sha)
     else:
         require(value["status"] == "completed" and value["conclusion"] == "success",
@@ -914,11 +929,12 @@ def verify_run(run_id, attempt, sha, *, ci=False, collecting=False, legacy_tag=N
     return value
 
 
-# The root's product-scoped CI evidence reader. A failed exact-main CI run
-# counts for Meta only when the release commit's FIRST PARENT's copy of it,
-# told the commit's changes against that parent, accepts the run's
-# exact-tree attestation for Meta: the rule and job-to-product table that
-# meta-release.yml's gate applied, never the commit's own copy.
+# The root's product-scoped CI evidence reader. An exact-main CI run that
+# concluded failure or cancelled counts for Meta only when the release
+# commit's FIRST PARENT's copy of it, told the commit's changes against that
+# parent, accepts the run's exact-tree attestation for Meta: the rule and
+# job-to-product table that meta-release.yml's gate applied, never the
+# commit's own copy.
 EVIDENCE_READER = "scripts/ci-product-evidence.mjs"
 
 
@@ -950,8 +966,9 @@ def ci_attestation(value, sha):
 
 
 def require_meta_scoped(value, sha):
-    """Refuse the failed ci.yml run attempt `value` unless the release
-    commit's first parent's evidence reader accepts it for Meta."""
+    """Refuse the ci.yml run attempt `value`, which concluded failure or
+    cancelled, unless the release commit's first parent's evidence reader
+    accepts its attestation for Meta."""
     record = ci_attestation(value, sha)
     parent = git("rev-parse", "--verify", f"{sha}^1")
     try:
@@ -971,9 +988,22 @@ def require_meta_scoped(value, sha):
              "--changed-paths", str(work / "changed-paths.txt"), str(work / "attestation.json")],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
     verdict = " ".join((result.stdout + result.stderr).decode(errors="replace").split())
-    require(result.returncode == 0, f"failed CI run {value['id']} attempt {value['run_attempt']} does not count "
-                                    f"for Meta: {verdict}")
-    print(f"failed CI run {value['id']} attempt {value['run_attempt']} counts for Meta: {verdict}", file=sys.stderr)
+    which = f"CI run {value['id']} attempt {value['run_attempt']}, which concluded {value['conclusion']},"
+    require(result.returncode == 0, f"{which} does not count for Meta: {verdict}")
+    # Why a run that concluded cancelled is taken, as meta-release.yml's gate
+    # says it: its gate ran and attested it, and which rows the record names
+    # as cancelled. Why a row was cancelled is not recorded; a row at its
+    # time limit is.
+    taken = ""
+    if value["conclusion"] == "cancelled":
+        evidence = record.get("product_evidence")
+        jobs = evidence.get("jobs") if isinstance(evidence, dict) else None
+        rows = [str(job.get("name")) for job in (jobs if isinstance(jobs, list) else [])
+                if isinstance(job, dict) and job.get("conclusion") == "cancelled"]
+        taken = ". Its gate ran and attested it; " + (
+            f"cancelled in the attestation, as a row at its time limit is: {', '.join(rows)}" if rows
+            else "the attestation records no cancelled row")
+    print(f"{which} counts for Meta: {verdict}{taken}", file=sys.stderr)
 
 
 def reread(label, read):
@@ -1464,8 +1494,8 @@ def verify_present_trailing(folder, inventory, sha, version, tag, work):
     it names. The manifest comes from the release when present, otherwise
     from that artifact, the way stage_candidate reads it: it must match the
     receipt and the release's source, version and tag, carry a valid
-    attestation, and name a CI run that counts for Meta (green, or red only
-    in rows Meta does not depend on; see require_meta_scoped). Every present
+    attestation, and name a CI run that counts for Meta (green, or unsuccessful
+    only in rows Meta does not depend on; see require_meta_scoped). Every present
     attestation bundle
     must be the one the candidate retained (the manifest's verifies the
     manifest; a target's verifies its archives, or equals the target

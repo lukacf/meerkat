@@ -17,6 +17,10 @@ export interface ConsoleNavControlsInput {
   emptyPanelRegistry: boolean;
   /** The gateway lists console schedules (`meta/schedule/list`). */
   schedulesListed: boolean;
+  /** The gateway serves work orders to this caller (the feature
+   * `work_orders.v1` of `meta/capabilities`, with its list reads). Only
+   * `true` offers the view. */
+  workOrdersOffered?: boolean;
 }
 
 /**
@@ -29,9 +33,11 @@ export interface ConsoleNavControlsInput {
  *   memory store as a "not set up" entry, so the view explains how to get
  *   memory instead of being missing;
  * - WorkGraph when the caller may view it;
+ * - Work orders, beside it, when the gateway serves them to the caller;
  * - Schedules when the gateway lists schedules.
  * An empty shared panel registry keeps Memory and WorkGraph as setup
- * explanations. `hidden_controls` hides Memory and Schedules too.
+ * explanations. `hidden_controls` hides Memory, Work orders and Schedules
+ * too.
  */
 export function consoleNavControls(input: ConsoleNavControlsInput): NavKind[] {
   const runtimeControls: NavKind[] = input.hasMobControlSurface
@@ -56,6 +62,7 @@ export function consoleNavControls(input: ConsoleNavControlsInput): NavKind[] {
   if (input.emptyPanelRegistry || (input.workgraph?.available === true && input.workgraph?.can_view === true)) {
     extras.push("workgraph");
   }
+  if (input.workOrdersOffered === true && !hidden.has("workorders")) extras.push("workorders");
   if (input.schedulesListed && !hidden.has("schedules")) extras.push("schedules");
   const stock = configuredVisible.length > 0 ? configuredVisible : runtimeControls.filter((kind) => !hidden.has(kind));
   return [...stock, ...extras];

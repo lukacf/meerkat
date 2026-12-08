@@ -10,6 +10,9 @@ import {
   sendConsole,
   sendConsoleMultipart,
   subscribeTimelineEvents,
+  TOOL_REASON_TOKENS,
+  toolReasonSentence,
+  toolReasonTokenOf,
   uploadConsoleBlobMultipart,
 } from "./network";
 import { mapFramesToTimelineEntries } from "./adapters";
@@ -1205,4 +1208,36 @@ test("ordinary console interaction code -32004 retains its existing send disposi
       return true;
     });
   } finally { globalThis.fetch = originalFetch; }
+});
+
+// The reasons of an agent's tools: the gateway's closed set, each with its
+// one sentence. A token a row names is the gateway's; the sentence is what
+// a person reads, and the token never is.
+const TOOL_REASON_SENTENCES: Record<string, string> = {
+  tool_choices_not_taken_by_this_build: "This host takes no tool choices for an agent in this build.",
+  access_denied: "The host's access settings do not allow you to do this.",
+  no_access_configuration: "No administrator is listed in this host's access settings, so tools cannot be added or handed back here.",
+  tool_grant_required: "The host's access settings give you no grant for this tool.",
+  tool_family_has_no_table: "The tools of this family cannot be added one by one in this version.",
+  tool_given_by_profile: "The agent's profile already gives this tool.",
+  tool_not_offered_by_host: "This host does not offer this tool.",
+  tool_held_by_a_member: "This tool cannot be handed back while a running helper of this agent still holds it. Try again when it has finished.",
+  tool_overrides_of_a_placed_agent: "This agent is placed by its host's configuration (on another host or an outside runtime). Tool choices are not kept for such an agent.",
+  tool_overrides_by_an_agent: "An agent's tool choices are made by people and by the host's operator, not by an agent.",
+};
+
+for (const [token, sentence] of Object.entries(TOOL_REASON_SENTENCES)) {
+  test(`the tool reason ${token} is of the closed set and has its one sentence`, () => {
+    assert.equal(toolReasonTokenOf(token), token);
+    assert.equal(toolReasonSentence(toolReasonTokenOf(token)!), sentence);
+  });
+}
+
+test("the tool reasons are exactly the closed set, and nothing else is read as one", () => {
+  assert.deepEqual([...TOOL_REASON_TOKENS], Object.keys(TOOL_REASON_SENTENCES));
+  for (const other of ["", "tool_family_always_on", "not_offered_by_host", "constructor", 7, null, undefined]) {
+    assert.equal(toolReasonTokenOf(other), null);
+  }
+  // The sentence of a caller who is refused promises nothing of anyone else.
+  assert.doesNotMatch(toolReasonSentence("access_denied"), /someone|admin/i);
 });

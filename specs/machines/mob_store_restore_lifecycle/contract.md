@@ -2,7 +2,7 @@
 
 _Generated from the Rust machine catalog. Do not edit by hand._
 
-- Version: `7`
+- Version: `8`
 - Rust owner: `self` / `catalog::dsl::mob_store_restore_lifecycle`
 
 ## State
@@ -15,21 +15,22 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `vacant`: `Bool`
 - `stop`: `MobStoreStop`
 - `known`: `Bool`
+- `begin`: `u64`
 
 ## Inputs
-- `Census`
-- `Register`(holder_ended: Bool)
-- `Declare`(vacant: Bool)
+- `Census`(begin: u64)
+- `Register`(holder_ended: Bool, begin: u64)
+- `Declare`(vacant: Bool, begin: u64)
 - `EndLaunchWait`
-- `RequestLoad`(trigger: MobStoreLoadTrigger)
+- `RequestLoad`(trigger: MobStoreLoadTrigger, begin: u64)
 - `ResolveLoad`(outcome: MobStoreRestoreOutcome, class: MobQuarantineClass)
-- `RequestRetry`(trigger: MobStoreRetryTrigger)
+- `RequestRetry`(trigger: MobStoreRetryTrigger, begin: u64)
 - `ResolveRetry`(outcome: MobStoreRestoreOutcome, class: MobQuarantineClass)
 - `RequestUnload`
 - `ResolveUnload`(outcome: MobStoreUnloadOutcome, stop: MobStoreStop)
-- `ReleaseHeld`(outcome: MobStoreRestoreOutcome)
+- `ReleaseHeld`(outcome: MobStoreRestoreOutcome, begin: u64)
 - `Destroy`
-- `RequestCreate`(launch: Bool)
+- `RequestCreate`(launch: Bool, begin: u64)
 - `ResolveCreate`(outcome: MobStoreCreateOutcome, in_memory: Bool)
 - `ReadStop`(stopped: Bool)
 
@@ -67,73 +68,94 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `only_a_store_that_is_not_loaded_knows_its_mobs_stop`
 - `a_mob_is_handed_out_exactly_while_managed`
 - `a_record_that_stands_for_nothing_is_as_it_was_filed`
+- `a_record_that_began_holds_its_number`
 
 ## Transitions
 ### `CensusDormant`
 - From: `Dormant`
-- On: `Census`()
+- On: `Census`(begin)
+- Guards:
+  - `numbered`
 - Emits: `StoreListed`
+- To: `Dormant`
+
+### `CensusDormantBeginNotAhead`
+- From: `Dormant`
+- On: `Census`(begin)
+- Guards:
+  - `no_number`
+- Emits: `RequestRefused`
 - To: `Dormant`
 
 ### `CensusQuarantined`
 - From: `Quarantined`
-- On: `Census`()
+- On: `Census`(begin)
 - Emits: `StoreListed`
 - To: `Dormant`
 
 ### `CensusLoading`
 - From: `Loading`
-- On: `Census`()
+- On: `Census`(begin)
 - Emits: `RequestRefused`
 - To: `Loading`
 
 ### `CensusManaged`
 - From: `Managed`
-- On: `Census`()
+- On: `Census`(begin)
 - Emits: `RequestRefused`
 - To: `Managed`
 
 ### `CensusHeld`
 - From: `Held`
-- On: `Census`()
+- On: `Census`(begin)
 - Emits: `RequestRefused`
 - To: `Held`
 
 ### `CensusRetrying`
 - From: `Retrying`
-- On: `Census`()
+- On: `Census`(begin)
 - Emits: `RequestRefused`
 - To: `Retrying`
 
 ### `CensusUnloading`
 - From: `Unloading`
-- On: `Census`()
+- On: `Census`(begin)
 - Emits: `RequestRefused`
 - To: `Unloading`
 
 ### `CensusGone`
 - From: `Gone`
-- On: `Census`()
+- On: `Census`(begin)
 - Emits: `RequestRefused`
 - To: `Gone`
 
 ### `CensusCreating`
 - From: `Creating`
-- On: `Census`()
+- On: `Census`(begin)
 - Emits: `RequestRefused`
 - To: `Creating`
 
 ### `RegisterDormant`
 - From: `Dormant`
-- On: `Register`(holder_ended)
+- On: `Register`(holder_ended, begin)
 - Guards:
   - `not_declared`
+  - `begin_rises`
 - Emits: `StoreRegistered`
 - To: `Managed`
 
+### `RegisterDormantBeginNotAhead`
+- From: `Dormant`
+- On: `Register`(holder_ended, begin)
+- Guards:
+  - `not_declared`
+  - `begin_not_ahead`
+- Emits: `RequestRefused`
+- To: `Dormant`
+
 ### `RegisterDormantLaunchOwned`
 - From: `Dormant`
-- On: `Register`(holder_ended)
+- On: `Register`(holder_ended, begin)
 - Guards:
   - `declared`
 - Emits: `RequestRefused`
@@ -141,15 +163,25 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `RegisterManagedHostHandle`
 - From: `Managed`
-- On: `Register`(holder_ended)
+- On: `Register`(holder_ended, begin)
 - Guards:
   - `a_hosts_own_mob`
+  - `begin_rises`
 - Emits: `StoreRegistered`
+- To: `Managed`
+
+### `RegisterManagedHostHandleBeginNotAhead`
+- From: `Managed`
+- On: `Register`(holder_ended, begin)
+- Guards:
+  - `a_hosts_own_mob`
+  - `begin_not_ahead`
+- Emits: `RequestRefused`
 - To: `Managed`
 
 ### `RegisterManagedHostHandleSetRun`
 - From: `Managed`
-- On: `Register`(holder_ended)
+- On: `Register`(holder_ended, begin)
 - Guards:
   - `run_by_the_set`
   - `its_mob_runs`
@@ -158,16 +190,27 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `RegisterManagedHostHandleOverEnded`
 - From: `Managed`
-- On: `Register`(holder_ended)
+- On: `Register`(holder_ended, begin)
 - Guards:
   - `run_by_the_set`
   - `its_mob_has_ended`
+  - `begin_rises`
 - Emits: `StoreRegistered`
+- To: `Managed`
+
+### `RegisterManagedHostHandleOverEndedBeginNotAhead`
+- From: `Managed`
+- On: `Register`(holder_ended, begin)
+- Guards:
+  - `run_by_the_set`
+  - `its_mob_has_ended`
+  - `begin_not_ahead`
+- Emits: `RequestRefused`
 - To: `Managed`
 
 ### `RegisterManagedLaunchOwned`
 - From: `Managed`
-- On: `Register`(holder_ended)
+- On: `Register`(holder_ended, begin)
 - Guards:
   - `declared`
 - Emits: `RequestRefused`
@@ -175,57 +218,67 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `RegisterLoading`
 - From: `Loading`
-- On: `Register`(holder_ended)
+- On: `Register`(holder_ended, begin)
 - Emits: `RequestRefused`
 - To: `Loading`
 
 ### `RegisterHeld`
 - From: `Held`
-- On: `Register`(holder_ended)
+- On: `Register`(holder_ended, begin)
 - Emits: `RequestRefused`
 - To: `Held`
 
 ### `RegisterQuarantined`
 - From: `Quarantined`
-- On: `Register`(holder_ended)
+- On: `Register`(holder_ended, begin)
 - Emits: `RequestRefused`
 - To: `Quarantined`
 
 ### `RegisterRetrying`
 - From: `Retrying`
-- On: `Register`(holder_ended)
+- On: `Register`(holder_ended, begin)
 - Emits: `RequestRefused`
 - To: `Retrying`
 
 ### `RegisterUnloading`
 - From: `Unloading`
-- On: `Register`(holder_ended)
+- On: `Register`(holder_ended, begin)
 - Emits: `RequestRefused`
 - To: `Unloading`
 
 ### `RegisterGone`
 - From: `Gone`
-- On: `Register`(holder_ended)
+- On: `Register`(holder_ended, begin)
 - Emits: `RequestRefused`
 - To: `Gone`
 
 ### `RegisterCreating`
 - From: `Creating`
-- On: `Register`(holder_ended)
+- On: `Register`(holder_ended, begin)
 - Emits: `RequestRefused`
 - To: `Creating`
 
 ### `DeclareDormant`
 - From: `Dormant`
-- On: `Declare`(vacant)
+- On: `Declare`(vacant, begin)
 - Guards:
   - `not_declared`
+  - `numbered`
 - Emits: `LaunchDeclared`
+- To: `Dormant`
+
+### `DeclareDormantBeginNotAhead`
+- From: `Dormant`
+- On: `Declare`(vacant, begin)
+- Guards:
+  - `not_declared`
+  - `no_number`
+- Emits: `RequestRefused`
 - To: `Dormant`
 
 ### `DeclareDormantDeclared`
 - From: `Dormant`
-- On: `Declare`(vacant)
+- On: `Declare`(vacant, begin)
 - Guards:
   - `declared`
 - Emits: `RequestRefused`
@@ -233,49 +286,49 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `DeclareLoading`
 - From: `Loading`
-- On: `Declare`(vacant)
+- On: `Declare`(vacant, begin)
 - Emits: `RequestRefused`
 - To: `Loading`
 
 ### `DeclareManaged`
 - From: `Managed`
-- On: `Declare`(vacant)
+- On: `Declare`(vacant, begin)
 - Emits: `RequestRefused`
 - To: `Managed`
 
 ### `DeclareUnloading`
 - From: `Unloading`
-- On: `Declare`(vacant)
+- On: `Declare`(vacant, begin)
 - Emits: `RequestRefused`
 - To: `Unloading`
 
 ### `DeclareHeld`
 - From: `Held`
-- On: `Declare`(vacant)
+- On: `Declare`(vacant, begin)
 - Emits: `RequestRefused`
 - To: `Held`
 
 ### `DeclareQuarantined`
 - From: `Quarantined`
-- On: `Declare`(vacant)
+- On: `Declare`(vacant, begin)
 - Emits: `RequestRefused`
 - To: `Quarantined`
 
 ### `DeclareRetrying`
 - From: `Retrying`
-- On: `Declare`(vacant)
+- On: `Declare`(vacant, begin)
 - Emits: `RequestRefused`
 - To: `Retrying`
 
 ### `DeclareGone`
 - From: `Gone`
-- On: `Declare`(vacant)
+- On: `Declare`(vacant, begin)
 - Emits: `RequestRefused`
 - To: `Gone`
 
 ### `DeclareCreating`
 - From: `Creating`
-- On: `Declare`(vacant)
+- On: `Declare`(vacant, begin)
 - Emits: `RequestRefused`
 - To: `Creating`
 
@@ -405,16 +458,27 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `RequestLoadDormant`
 - From: `Dormant`
-- On: `RequestLoad`(trigger)
+- On: `RequestLoad`(trigger, begin)
 - Guards:
   - `admitted`
   - `not_a_demand`
+  - `begin_rises`
 - Emits: `LoadAdmitted`
 - To: `Loading`
 
+### `RequestLoadDormantBeginNotAhead`
+- From: `Dormant`
+- On: `RequestLoad`(trigger, begin)
+- Guards:
+  - `admitted`
+  - `not_a_demand`
+  - `begin_not_ahead`
+- Emits: `RequestRefused`
+- To: `Dormant`
+
 ### `RequestLoadDormantAwaitsLaunch`
 - From: `Dormant`
-- On: `RequestLoad`(trigger)
+- On: `RequestLoad`(trigger, begin)
 - Guards:
   - `declared`
   - `lookup`
@@ -424,7 +488,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `RequestLoadDormantVacant`
 - From: `Dormant`
-- On: `RequestLoad`(trigger)
+- On: `RequestLoad`(trigger, begin)
 - Guards:
   - `declared`
   - `lookup`
@@ -435,7 +499,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `RequestLoadDormantLaunchOwned`
 - From: `Dormant`
-- On: `RequestLoad`(trigger)
+- On: `RequestLoad`(trigger, begin)
 - Guards:
   - `declared`
   - `pass`
@@ -444,17 +508,29 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `RequestLoadDormantDemand`
 - From: `Dormant`
-- On: `RequestLoad`(trigger)
+- On: `RequestLoad`(trigger, begin)
 - Guards:
   - `demand`
   - `serves_a_lookup`
   - `not_stopped`
+  - `begin_rises`
 - Emits: `LoadAdmitted`
 - To: `Loading`
 
+### `RequestLoadDormantDemandBeginNotAhead`
+- From: `Dormant`
+- On: `RequestLoad`(trigger, begin)
+- Guards:
+  - `demand`
+  - `serves_a_lookup`
+  - `not_stopped`
+  - `begin_not_ahead`
+- Emits: `RequestRefused`
+- To: `Dormant`
+
 ### `RequestLoadDormantStopped`
 - From: `Dormant`
-- On: `RequestLoad`(trigger)
+- On: `RequestLoad`(trigger, begin)
 - Guards:
   - `demand`
   - `serves_a_lookup`
@@ -464,7 +540,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `RequestLoadDormantStopUnread`
 - From: `Dormant`
-- On: `RequestLoad`(trigger)
+- On: `RequestLoad`(trigger, begin)
 - Guards:
   - `demand`
   - `serves_a_lookup`
@@ -474,49 +550,49 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `RequestLoadLoading`
 - From: `Loading`
-- On: `RequestLoad`(trigger)
+- On: `RequestLoad`(trigger, begin)
 - Emits: `RequestRefused`
 - To: `Loading`
 
 ### `RequestLoadManaged`
 - From: `Managed`
-- On: `RequestLoad`(trigger)
+- On: `RequestLoad`(trigger, begin)
 - Emits: `RequestRefused`
 - To: `Managed`
 
 ### `RequestLoadHeld`
 - From: `Held`
-- On: `RequestLoad`(trigger)
+- On: `RequestLoad`(trigger, begin)
 - Emits: `RequestRefused`
 - To: `Held`
 
 ### `RequestLoadQuarantined`
 - From: `Quarantined`
-- On: `RequestLoad`(trigger)
+- On: `RequestLoad`(trigger, begin)
 - Emits: `RequestRefused`
 - To: `Quarantined`
 
 ### `RequestLoadRetrying`
 - From: `Retrying`
-- On: `RequestLoad`(trigger)
+- On: `RequestLoad`(trigger, begin)
 - Emits: `RequestRefused`
 - To: `Retrying`
 
 ### `RequestLoadUnloading`
 - From: `Unloading`
-- On: `RequestLoad`(trigger)
+- On: `RequestLoad`(trigger, begin)
 - Emits: `RequestRefused`
 - To: `Unloading`
 
 ### `RequestLoadGone`
 - From: `Gone`
-- On: `RequestLoad`(trigger)
+- On: `RequestLoad`(trigger, begin)
 - Emits: `RequestRefused`
 - To: `Gone`
 
 ### `RequestLoadCreating`
 - From: `Creating`
-- On: `RequestLoad`(trigger)
+- On: `RequestLoad`(trigger, begin)
 - Emits: `RequestRefused`
 - To: `Creating`
 
@@ -612,16 +688,27 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `RequestRetryQuarantined`
 - From: `Quarantined`
-- On: `RequestRetry`(trigger)
+- On: `RequestRetry`(trigger, begin)
 - Guards:
   - `retryable`
   - `not_awaiting_launch`
+  - `begin_rises`
 - Emits: `RetryAdmitted`
 - To: `Retrying`
 
+### `RequestRetryQuarantinedBeginNotAhead`
+- From: `Quarantined`
+- On: `RequestRetry`(trigger, begin)
+- Guards:
+  - `retryable`
+  - `not_awaiting_launch`
+  - `begin_not_ahead`
+- Emits: `RequestRefused`
+- To: `Quarantined`
+
 ### `RequestRetryQuarantinedNotRetryable`
 - From: `Quarantined`
-- On: `RequestRetry`(trigger)
+- On: `RequestRetry`(trigger, begin)
 - Guards:
   - `on_demand`
   - `needs_repair`
@@ -631,7 +718,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `RequestRetryQuarantinedAwaitsLaunch`
 - From: `Quarantined`
-- On: `RequestRetry`(trigger)
+- On: `RequestRetry`(trigger, begin)
 - Guards:
   - `on_demand`
   - `awaits_launch`
@@ -640,49 +727,49 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `RequestRetryRetrying`
 - From: `Retrying`
-- On: `RequestRetry`(trigger)
+- On: `RequestRetry`(trigger, begin)
 - Emits: `RequestRefused`
 - To: `Retrying`
 
 ### `RequestRetryDormant`
 - From: `Dormant`
-- On: `RequestRetry`(trigger)
+- On: `RequestRetry`(trigger, begin)
 - Emits: `RequestRefused`
 - To: `Dormant`
 
 ### `RequestRetryLoading`
 - From: `Loading`
-- On: `RequestRetry`(trigger)
+- On: `RequestRetry`(trigger, begin)
 - Emits: `RequestRefused`
 - To: `Loading`
 
 ### `RequestRetryManaged`
 - From: `Managed`
-- On: `RequestRetry`(trigger)
+- On: `RequestRetry`(trigger, begin)
 - Emits: `RequestRefused`
 - To: `Managed`
 
 ### `RequestRetryHeld`
 - From: `Held`
-- On: `RequestRetry`(trigger)
+- On: `RequestRetry`(trigger, begin)
 - Emits: `RequestRefused`
 - To: `Held`
 
 ### `RequestRetryUnloading`
 - From: `Unloading`
-- On: `RequestRetry`(trigger)
+- On: `RequestRetry`(trigger, begin)
 - Emits: `RequestRefused`
 - To: `Unloading`
 
 ### `RequestRetryGone`
 - From: `Gone`
-- On: `RequestRetry`(trigger)
+- On: `RequestRetry`(trigger, begin)
 - Emits: `RequestRefused`
 - To: `Gone`
 
 ### `RequestRetryCreating`
 - From: `Creating`
-- On: `RequestRetry`(trigger)
+- On: `RequestRetry`(trigger, begin)
 - Emits: `RequestRefused`
 - To: `Creating`
 
@@ -906,15 +993,25 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ReleaseHeldManaged`
 - From: `Held`
-- On: `ReleaseHeld`(outcome)
+- On: `ReleaseHeld`(outcome, begin)
 - Guards:
   - `managed`
+  - `begin_rises`
 - Emits: `HoldReleased`
 - To: `Managed`
 
+### `ReleaseHeldManagedBeginNotAhead`
+- From: `Held`
+- On: `ReleaseHeld`(outcome, begin)
+- Guards:
+  - `managed`
+  - `begin_not_ahead`
+- Emits: `RequestRefused`
+- To: `Held`
+
 ### `ReleaseHeldSettled`
 - From: `Held`
-- On: `ReleaseHeld`(outcome)
+- On: `ReleaseHeld`(outcome, begin)
 - Guards:
   - `settled`
   - `not_declared`
@@ -923,7 +1020,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ReleaseHeldSettledDeclared`
 - From: `Held`
-- On: `ReleaseHeld`(outcome)
+- On: `ReleaseHeld`(outcome, begin)
 - Guards:
   - `settled`
   - `declared`
@@ -932,7 +1029,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ReleaseHeldKept`
 - From: `Held`
-- On: `ReleaseHeld`(outcome)
+- On: `ReleaseHeld`(outcome, begin)
 - Guards:
   - `unresolved`
 - Emits: `RequestRefused`
@@ -940,49 +1037,49 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ReleaseHeldDormant`
 - From: `Dormant`
-- On: `ReleaseHeld`(outcome)
+- On: `ReleaseHeld`(outcome, begin)
 - Emits: `RequestRefused`
 - To: `Dormant`
 
 ### `ReleaseHeldLoading`
 - From: `Loading`
-- On: `ReleaseHeld`(outcome)
+- On: `ReleaseHeld`(outcome, begin)
 - Emits: `RequestRefused`
 - To: `Loading`
 
 ### `ReleaseHeldWhileManaged`
 - From: `Managed`
-- On: `ReleaseHeld`(outcome)
+- On: `ReleaseHeld`(outcome, begin)
 - Emits: `RequestRefused`
 - To: `Managed`
 
 ### `ReleaseHeldQuarantined`
 - From: `Quarantined`
-- On: `ReleaseHeld`(outcome)
+- On: `ReleaseHeld`(outcome, begin)
 - Emits: `RequestRefused`
 - To: `Quarantined`
 
 ### `ReleaseHeldRetrying`
 - From: `Retrying`
-- On: `ReleaseHeld`(outcome)
+- On: `ReleaseHeld`(outcome, begin)
 - Emits: `RequestRefused`
 - To: `Retrying`
 
 ### `ReleaseHeldUnloading`
 - From: `Unloading`
-- On: `ReleaseHeld`(outcome)
+- On: `ReleaseHeld`(outcome, begin)
 - Emits: `RequestRefused`
 - To: `Unloading`
 
 ### `ReleaseHeldGone`
 - From: `Gone`
-- On: `ReleaseHeld`(outcome)
+- On: `ReleaseHeld`(outcome, begin)
 - Emits: `RequestRefused`
 - To: `Gone`
 
 ### `ReleaseHeldCreating`
 - From: `Creating`
-- On: `ReleaseHeld`(outcome)
+- On: `ReleaseHeld`(outcome, begin)
 - Emits: `RequestRefused`
 - To: `Creating`
 
@@ -1052,17 +1149,29 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `RequestCreateDormant`
 - From: `Dormant`
-- On: `RequestCreate`(launch)
+- On: `RequestCreate`(launch, begin)
 - Guards:
   - `not_declared`
   - `not_the_launch`
   - `stands_for_nothing_yet`
+  - `begin_rises`
 - Emits: `CreateAdmitted`
 - To: `Creating`
 
+### `RequestCreateDormantBeginNotAhead`
+- From: `Dormant`
+- On: `RequestCreate`(launch, begin)
+- Guards:
+  - `not_declared`
+  - `not_the_launch`
+  - `stands_for_nothing_yet`
+  - `begin_not_ahead`
+- Emits: `RequestRefused`
+- To: `Dormant`
+
 ### `RequestCreateDormantKnown`
 - From: `Dormant`
-- On: `RequestCreate`(launch)
+- On: `RequestCreate`(launch, begin)
 - Guards:
   - `not_declared`
   - `not_the_launch`
@@ -1072,7 +1181,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `RequestCreateDormantNotDeclared`
 - From: `Dormant`
-- On: `RequestCreate`(launch)
+- On: `RequestCreate`(launch, begin)
 - Guards:
   - `not_declared`
   - `the_launch`
@@ -1081,17 +1190,29 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `RequestCreateDormantLaunch`
 - From: `Dormant`
-- On: `RequestCreate`(launch)
+- On: `RequestCreate`(launch, begin)
 - Guards:
   - `declared`
   - `the_launch`
   - `holds_no_mob`
+  - `begin_rises`
 - Emits: `CreateAdmitted`
 - To: `Creating`
 
+### `RequestCreateDormantLaunchBeginNotAhead`
+- From: `Dormant`
+- On: `RequestCreate`(launch, begin)
+- Guards:
+  - `declared`
+  - `the_launch`
+  - `holds_no_mob`
+  - `begin_not_ahead`
+- Emits: `RequestRefused`
+- To: `Dormant`
+
 ### `RequestCreateDormantLaunchHoldsAMob`
 - From: `Dormant`
-- On: `RequestCreate`(launch)
+- On: `RequestCreate`(launch, begin)
 - Guards:
   - `declared`
   - `the_launch`
@@ -1101,7 +1222,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `RequestCreateDormantLaunchOwned`
 - From: `Dormant`
-- On: `RequestCreate`(launch)
+- On: `RequestCreate`(launch, begin)
 - Guards:
   - `declared`
   - `not_the_launch`
@@ -1110,49 +1231,49 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `RequestCreateLoading`
 - From: `Loading`
-- On: `RequestCreate`(launch)
+- On: `RequestCreate`(launch, begin)
 - Emits: `RequestRefused`
 - To: `Loading`
 
 ### `RequestCreateManaged`
 - From: `Managed`
-- On: `RequestCreate`(launch)
+- On: `RequestCreate`(launch, begin)
 - Emits: `RequestRefused`
 - To: `Managed`
 
 ### `RequestCreateUnloading`
 - From: `Unloading`
-- On: `RequestCreate`(launch)
+- On: `RequestCreate`(launch, begin)
 - Emits: `RequestRefused`
 - To: `Unloading`
 
 ### `RequestCreateHeld`
 - From: `Held`
-- On: `RequestCreate`(launch)
+- On: `RequestCreate`(launch, begin)
 - Emits: `RequestRefused`
 - To: `Held`
 
 ### `RequestCreateQuarantined`
 - From: `Quarantined`
-- On: `RequestCreate`(launch)
+- On: `RequestCreate`(launch, begin)
 - Emits: `RequestRefused`
 - To: `Quarantined`
 
 ### `RequestCreateRetrying`
 - From: `Retrying`
-- On: `RequestCreate`(launch)
+- On: `RequestCreate`(launch, begin)
 - Emits: `RequestRefused`
 - To: `Retrying`
 
 ### `RequestCreateGone`
 - From: `Gone`
-- On: `RequestCreate`(launch)
+- On: `RequestCreate`(launch, begin)
 - Emits: `RequestRefused`
 - To: `Gone`
 
 ### `RequestCreateCreating`
 - From: `Creating`
-- On: `RequestCreate`(launch)
+- On: `RequestCreate`(launch, begin)
 - Emits: `RequestRefused`
 - To: `Creating`
 
@@ -1347,3 +1468,4 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `mob_store_create_only_on_a_record_that_stands_for_nothing` — mob_store_restore_lifecycle_machine.rs::a_record_that_stands_for_a_store_refuses_a_create admits a create on the record filed for it, which has admitted nothing before, and refuses it, changing nothing, on a record a census listed, on one whose mob was loaded and unloaded again, and on one whose mob the set created and unloaded
 - `mob_store_create_in_flight` — mob_store_restore_lifecycle_machine.rs::nothing_else_moves_a_record_whose_create_is_in_flight refuses a census, a registration (a host's handle included), a declaration, a load, a re-attempt, an unload, a release and a destroy of a record whose create is in flight, each unchanged, and ends the wait for the launch once while the launch's create runs
 - `mob_store_stop_of_a_mob_that_is_not_loaded` — mob_store_restore_lifecycle_machine.rs::a_mob_that_is_not_loaded_keeps_its_stop_and_no_demand_loads_a_stopped_one keeps what the mob answered about its stop when its actor closed at an unload, takes a read of the stored stop only while dormant and unread, refuses a demand's load of a stopped mob and of one whose stop is unread while a lookup, a pass and the launch load it, and clears the stop in every step that leaves dormant and loading
+- `mob_store_begin_number` — mob_store_restore_lifecycle_machine.rs::a_begin_whose_number_is_not_ahead_of_the_records_is_refused_and_changes_nothing gives a record with no number its number at a listing and at a declaration, refuses each of them with no number, refuses a registration, a registration in the place of a mob the set ran that has ended, a registration in the place of a handle a host inserted before, a load, a load on demand, a re-attempt, a release as managed, a create and the launch's create whose number is not ahead of the record's, each by an arm of its own that changes nothing, and admits the same input with a number ahead, which the record then holds; a_record_keeps_its_number_until_something_of_it_begins and a_record_made_again_after_its_mob_was_destroyed_holds_another_number keep the number through a later listing and declaration, raise it at every begin and give no two records one number

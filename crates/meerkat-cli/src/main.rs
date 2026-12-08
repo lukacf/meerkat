@@ -11175,18 +11175,32 @@ async fn with_identity_store_rows(
         })
         .collect();
     for (realm, path) in mob_databases {
-        let message = match meerkat_mob::MobStorage::read_identity_record_rows(&path).await {
+        let message = match meerkat_mob::MobStorage::read_identity_store_row_census(&path).await {
             Ok(mobs) => {
+                let census: meerkat_mob::IdentityStoreRowCensus = mobs.into_values().sum();
                 let meerkat_mob::IdentityRecordRows {
                     created_rows,
                     archived,
                     tombstones,
                     unreadable,
                     ..
-                } = mobs.into_values().sum();
+                } = census.rows;
                 if created_rows == 0 {
                     continue;
                 }
+                diagnosis.findings.push(
+                    meerkat_core::StorageFinding::new(
+                        meerkat_core::FindingSeverity::Info,
+                        meerkat_store::doctor::FINDING_IDENTITY_TOOL_CHOICES,
+                        format!(
+                            "{} identity-store row(s) hold a tool choice of their own ({unreadable} \
+                             unreadable, for which that is not known)",
+                            census.tool_choices
+                        ),
+                    )
+                    .with_path(path.clone())
+                    .with_realm(realm.clone()),
+                );
                 format!(
                     "{created_rows} identity-store row(s) of schema version 2 or later \
                      ({archived} archived, {tombstones} tombstone(s), {unreadable} unreadable): \
@@ -15701,6 +15715,29 @@ impl meerkat_mob::MobSessionService for RunMobSessionService {
     > {
         <EphemeralSessionService<FactoryAgentBuilder> as meerkat_mob::MobSessionService>::load_retained_session_metadata(
             &self.inner,
+            session_id,
+        )
+        .await
+    }
+
+    async fn standalone_tool_caller_actor(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<meerkat::LiveSessionActorWitness> {
+        meerkat_mob::MobSessionService::standalone_tool_caller_actor(
+            self.inner.as_ref(),
+            session_id,
+        )
+        .await
+    }
+
+    async fn inherited_visibility_for_rebuild(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<meerkat_core::InheritedVisibilityEvidence, meerkat_core::service::SessionError>
+    {
+        meerkat_mob::MobSessionService::inherited_visibility_for_rebuild(
+            self.inner.as_ref(),
             session_id,
         )
         .await
@@ -21369,6 +21406,29 @@ impl meerkat_mob::MobSessionService for MobCliSessionService {
         .await
     }
 
+    async fn standalone_tool_caller_actor(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<meerkat::LiveSessionActorWitness> {
+        meerkat_mob::MobSessionService::standalone_tool_caller_actor(
+            self.inner.as_ref(),
+            session_id,
+        )
+        .await
+    }
+
+    async fn inherited_visibility_for_rebuild(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<meerkat_core::InheritedVisibilityEvidence, meerkat_core::service::SessionError>
+    {
+        meerkat_mob::MobSessionService::inherited_visibility_for_rebuild(
+            self.inner.as_ref(),
+            session_id,
+        )
+        .await
+    }
+
     async fn predecessor_tool_restrictions(
         &self,
         session_id: &SessionId,
@@ -21787,6 +21847,20 @@ impl meerkat_mob::MobSessionService for MobCliSessionService {
         <meerkat::PersistentSessionService<FactoryAgentBuilder> as meerkat_mob::MobSessionService>::read_member_instructions(
             &self.inner,
             session_ids,
+        )
+        .await
+    }
+
+    async fn read_member_guidance(
+        &self,
+        session_id: &meerkat_core::types::SessionId,
+    ) -> Result<
+        meerkat_core::service::SessionGuidanceRead,
+        meerkat_core::service::SessionGuidanceReadError,
+    > {
+        <meerkat::PersistentSessionService<FactoryAgentBuilder> as meerkat_mob::MobSessionService>::read_member_guidance(
+            &self.inner,
+            session_id,
         )
         .await
     }

@@ -48,6 +48,40 @@ impl MobReadHandle {
         self.handle.lifecycle_observation()
     }
 
+    /// Whether this composition of the mob may act on the mob's shared
+    /// store, as the mob's machine holds it:
+    /// [`MobHandle::composition_authority`]. Inside the pre-activation hook
+    /// it already answers the value the mob was built with.
+    ///
+    /// # Errors
+    /// [`MobError::ScopeDenied`] where the handle's principal does not hold
+    /// the List scope, as [`MobHandle::composition_authority`] answers it.
+    pub fn composition_authority(&self) -> Result<crate::MobCompositionAuthority, MobError> {
+        self.handle.composition_authority()
+    }
+
+    /// The host preparation the mob's machine records `identity` owing,
+    /// whether or not it is an identity entry yet: test support for rows
+    /// that read, inside a pre-activation hook, what the build seeded into
+    /// the machine. No public read reports it for an identity that is no
+    /// entry; an entry's is read with [`MobHandle::identity_entry`]. It
+    /// stands on the right every read of the machine's state stands on.
+    #[cfg(test)]
+    pub(crate) fn host_preparation_owed_for_test(
+        &self,
+        identity: &AgentIdentity,
+    ) -> Result<Option<crate::machines::mob_machine::HostPreparationCause>, MobError> {
+        self.handle
+            .read_published_machine_state(crate::ControlScope::List, |state| {
+                state
+                    .member_host_preparation_causes
+                    .get(&crate::machines::mob_machine::AgentIdentity::from_domain(
+                        identity,
+                    ))
+                    .copied()
+            })
+    }
+
     /// Current member binding projected from the existing machine and roster.
     pub async fn get_member(
         &self,

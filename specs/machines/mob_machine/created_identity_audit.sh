@@ -2159,7 +2159,11 @@ PY
   # the entry for every origin): the host's internal work that names a moved
   # session is then answered by no arm.
   mutate_unreached doors stale_session_spares_no_entry DoorsInternalEntryMovedSessionRefused <<'PY'
-replace_in_arm("ResolveSubmitWorkRejectionStaleSessionBinding", '(IF (origin # "External") THEN TRUE ELSE', '(IF FALSE THEN TRUE ELSE')
+# Target the entry guard, not the separate external-addressability guard,
+# which also begins with the same origin disjunction.
+entry_guard = '(IF (origin # "External") THEN TRUE ELSE (((agent_identity \\in DOMAIN identity_entry_origins) = FALSE) /\\ ((agent_identity \\in identity_entry_unreadable) = FALSE)))'
+replace_in_arm("ResolveSubmitWorkRejectionStaleSessionBinding",
+               entry_guard, entry_guard.replace('(origin # "External")', 'FALSE', 1))
 PY
 fi
 echo "created identity audit passed"

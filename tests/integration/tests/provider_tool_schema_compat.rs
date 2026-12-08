@@ -104,10 +104,17 @@ fn tool_def_from_listing(entry: &Value) -> Arc<ToolDef> {
 
 /// All 15 platform WorkGraph tools, including the attention-gated
 /// `workgraph_attention_reassign` and `workgraph_policy_escalate` (object
-/// `oneOf` argument shapes) and `workgraph_claim`.
+/// `oneOf` argument shapes) and `workgraph_claim`, the nine work order
+/// tools a surface offers where its host asked for them
+/// (`workgraph_order_*`: nested designation, subject and terms objects),
+/// and the ten responsibility register tools a surface offers where its
+/// host asked for them (`workgraph_register_*`: nested designations, a
+/// scope list, exceptions as a list of objects).
 fn workgraph_tools() -> Vec<Arc<ToolDef>> {
     meerkat::workgraph_tools_list()
         .iter()
+        .chain(meerkat::work_order_tools_list().iter())
+        .chain(meerkat::work_register_tools_list().iter())
         .map(tool_def_from_listing)
         .collect()
 }
@@ -426,6 +433,15 @@ async fn builtin_tool_schemas_lower_into_provider_accepted_shapes() {
         // inside a `oneOf`, shapes no other WorkGraph tool schema has.
         ("workgraph", "workgraph_create"),
         ("workgraph", "workgraph_update"),
+        ("workgraph", "workgraph_order_offer"),
+        ("workgraph", "workgraph_order_close"),
+        ("workgraph", "workgraph_order_sever"),
+        ("workgraph", "workgraph_order_list"),
+        ("workgraph", "workgraph_register_delegate"),
+        ("workgraph", "workgraph_register_bind_decider"),
+        ("workgraph", "workgraph_register_propose"),
+        ("workgraph", "workgraph_register_rule"),
+        ("workgraph", "workgraph_register_read"),
         ("schedule", "meerkat_schedule_create"),
         ("schedule", "meerkat_schedule_update"),
         ("mob-agent", "delegate"),

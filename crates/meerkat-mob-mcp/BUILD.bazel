@@ -78,7 +78,7 @@ rust_library(
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
     },
     proc_macro_deps = all_crate_deps(
@@ -128,7 +128,7 @@ rust_library(
         "//tests/integration:__pkg__",
     ],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
     },
     proc_macro_deps = all_crate_deps(
@@ -180,7 +180,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
     },
     tags = [
@@ -239,7 +239,7 @@ rust_binary(
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "rkat-mob-mcp",
         "CARGO_MANIFEST_DIR": "crates/meerkat-mob-mcp",
     },
@@ -261,6 +261,148 @@ rust_binary(
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob-mcp",
         normal = True,
+    ),
+)
+
+rust_test(
+    name = "agent_tool_choice_descendants_test",
+    aliases = aliases(
+        package_name = "crates/meerkat-mob-mcp",
+        normal = True,
+        normal_dev = True,
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    crate_name = "agent_tool_choice_descendants",
+    crate_root = "tests/agent_tool_choice_descendants.rs",
+    crate_features = [
+        "openai-live",
+    ],
+    edition = "2024",
+    rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
+    compile_data = [
+        "Cargo.toml",
+        "src/agent_tools.rs",
+        "src/fork_relink.rs",
+        "src/public_mcp.rs",
+    ],
+    srcs = [
+        "tests/agent_tool_choice_descendants.rs",
+        "tests/support/commit_gate.rs",
+        "tests/support/mod.rs",
+    ],
+    visibility = ["//visibility:public"],
+    rustc_env = {
+        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_BIN_NAME": "agent_tool_choice_descendants",
+        "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
+    },
+    tags = [
+        "fast",
+    ],
+    size = "medium",
+    data = [
+        "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
+    ],
+    env = {
+        "RUST_MIN_STACK": "8388608",
+        "RUST_TEST_THREADS": "1",
+        "CARGO_BIN_EXE_rkat-mob-mcp": "$(rootpath //crates/meerkat-mob-mcp:rkat_mob_mcp_bin)",
+    },
+    proc_macro_deps = all_crate_deps(
+        package_name = "crates/meerkat-mob-mcp",
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    deps = [
+        "//crates/meerkat-mob-mcp:meerkat_mob_mcp_with_runtime_test_support",
+        "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
+        "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
+        "//crates/meerkat:meerkat_client_agent_factory_build",
+        "//crates/meerkat:meerkat_contracts_agent_factory_build",
+        "//crates/meerkat:meerkat_core_agent_factory_build",
+        "//crates/meerkat:meerkat_live_agent_factory_build",
+        "//crates/meerkat:meerkat_runtime_agent_factory_build_test_support",
+        "//crates/meerkat:meerkat_schedule_agent_factory_build",
+        "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
+        "//crates/meerkat:meerkat_sqlite_agent_factory_build",
+        "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_with_runtime_test_support",
+    ] + all_crate_deps(
+        package_name = "crates/meerkat-mob-mcp",
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "agent_tool_choice_family_bounds_test",
+    aliases = aliases(
+        package_name = "crates/meerkat-mob-mcp",
+        normal = True,
+        normal_dev = True,
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    crate_name = "agent_tool_choice_family_bounds",
+    crate_root = "tests/agent_tool_choice_family_bounds.rs",
+    crate_features = [
+        "openai-live",
+    ],
+    edition = "2024",
+    rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
+    compile_data = [
+        "Cargo.toml",
+        "src/agent_tools.rs",
+        "src/fork_relink.rs",
+        "src/public_mcp.rs",
+    ],
+    srcs = [
+        "tests/agent_tool_choice_family_bounds.rs",
+        "tests/support/commit_gate.rs",
+        "tests/support/mod.rs",
+    ],
+    visibility = ["//visibility:public"],
+    rustc_env = {
+        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_BIN_NAME": "agent_tool_choice_family_bounds",
+        "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
+    },
+    tags = [
+        "fast",
+    ],
+    size = "medium",
+    data = [
+        "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
+    ],
+    env = {
+        "RUST_MIN_STACK": "8388608",
+        "RUST_TEST_THREADS": "1",
+        "CARGO_BIN_EXE_rkat-mob-mcp": "$(rootpath //crates/meerkat-mob-mcp:rkat_mob_mcp_bin)",
+    },
+    proc_macro_deps = all_crate_deps(
+        package_name = "crates/meerkat-mob-mcp",
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    deps = [
+        "//crates/meerkat-mob-mcp:meerkat_mob_mcp_with_runtime_test_support",
+        "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
+        "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
+        "//crates/meerkat:meerkat_client_agent_factory_build",
+        "//crates/meerkat:meerkat_contracts_agent_factory_build",
+        "//crates/meerkat:meerkat_core_agent_factory_build",
+        "//crates/meerkat:meerkat_live_agent_factory_build",
+        "//crates/meerkat:meerkat_runtime_agent_factory_build_test_support",
+        "//crates/meerkat:meerkat_schedule_agent_factory_build",
+        "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
+        "//crates/meerkat:meerkat_sqlite_agent_factory_build",
+        "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_with_runtime_test_support",
+    ] + all_crate_deps(
+        package_name = "crates/meerkat-mob-mcp",
+        normal = True,
+        normal_dev = True,
     ),
 )
 
@@ -293,7 +435,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "child_member_registration_hook",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
     },
@@ -364,7 +506,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "child_tool_bundles",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
     },
@@ -435,7 +577,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "child_tool_policy",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
     },
@@ -506,7 +648,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "composed_mob_standing",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
     },
@@ -577,7 +719,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "council_mob_id",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
     },
@@ -648,8 +790,79 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "council_relink",
+        "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
+    },
+    tags = [
+        "fast",
+    ],
+    size = "medium",
+    data = [
+        "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
+    ],
+    env = {
+        "RUST_MIN_STACK": "8388608",
+        "RUST_TEST_THREADS": "1",
+        "CARGO_BIN_EXE_rkat-mob-mcp": "$(rootpath //crates/meerkat-mob-mcp:rkat_mob_mcp_bin)",
+    },
+    proc_macro_deps = all_crate_deps(
+        package_name = "crates/meerkat-mob-mcp",
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    deps = [
+        "//crates/meerkat-mob-mcp:meerkat_mob_mcp_with_runtime_test_support",
+        "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
+        "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
+        "//crates/meerkat:meerkat_client_agent_factory_build",
+        "//crates/meerkat:meerkat_contracts_agent_factory_build",
+        "//crates/meerkat:meerkat_core_agent_factory_build",
+        "//crates/meerkat:meerkat_live_agent_factory_build",
+        "//crates/meerkat:meerkat_runtime_agent_factory_build_test_support",
+        "//crates/meerkat:meerkat_schedule_agent_factory_build",
+        "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
+        "//crates/meerkat:meerkat_sqlite_agent_factory_build",
+        "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_with_runtime_test_support",
+    ] + all_crate_deps(
+        package_name = "crates/meerkat-mob-mcp",
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "council_source_restriction_test",
+    aliases = aliases(
+        package_name = "crates/meerkat-mob-mcp",
+        normal = True,
+        normal_dev = True,
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    crate_name = "council_source_restriction",
+    crate_root = "tests/council_source_restriction.rs",
+    crate_features = [
+        "openai-live",
+    ],
+    edition = "2024",
+    rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
+    compile_data = [
+        "Cargo.toml",
+        "src/agent_tools.rs",
+        "src/fork_relink.rs",
+        "src/public_mcp.rs",
+    ],
+    srcs = [
+        "tests/council_source_restriction.rs",
+        "tests/support/commit_gate.rs",
+        "tests/support/mod.rs",
+    ],
+    visibility = ["//visibility:public"],
+    rustc_env = {
+        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_BIN_NAME": "council_source_restriction",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
     },
     tags = [
@@ -719,7 +932,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "creator_successor_management",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
     },
@@ -790,7 +1003,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "delegate_identity_after_switch",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
     },
@@ -861,7 +1074,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "delegate_owns_its_wait",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
     },
@@ -932,7 +1145,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "delegate_profile_family_clamp",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
     },
@@ -1003,7 +1216,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "delegate_realm_custom_model",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
     },
@@ -1074,7 +1287,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "fork_child_dispatch_admission",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
     },
@@ -1145,7 +1358,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "fork_dispatch_admission_lineage",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
     },
@@ -1216,7 +1429,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "fork_off_surface",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
     },
@@ -1225,6 +1438,7 @@ rust_test(
     ],
     size = "medium",
     data = [
+        ":package_runfiles",
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
     ],
     env = {
@@ -1288,7 +1502,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "fork_relink",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
     },
@@ -1360,7 +1574,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "host_job_source",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
     },
@@ -1431,7 +1645,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "older_host_quarantines_unknown_stored_event_kind",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
     },
@@ -1504,7 +1718,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "operator_spawn_creation_source",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
     },
@@ -1575,7 +1789,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "profile_reasoning_effort",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
     },
@@ -1646,7 +1860,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "profile_tool_deny",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
     },
@@ -1718,7 +1932,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "profile_tools_public_input",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
     },
@@ -1787,7 +2001,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "public_spawn_metadata_stdio",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
     },
@@ -1859,7 +2073,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "seat_record_doors",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
     },
@@ -1930,7 +2144,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "stop_after_turn_reaches_model",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
     },
@@ -2001,7 +2215,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "stop_cancels_a_staged_run",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
     },
@@ -2072,7 +2286,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "survivor_after_seating_member_retired",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
     },
@@ -2143,7 +2357,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "survivor_not_woken_after_its_owner_ended",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
     },
@@ -2214,7 +2428,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "survivor_work_running_at_the_retire",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
     },
@@ -2285,7 +2499,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "temporary_council",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
     },
@@ -2357,7 +2571,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "trust_store_never_holds_own_key",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
     },
@@ -2428,7 +2642,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "workgraph_host_pursuit",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
     },
@@ -2473,12 +2687,15 @@ rust_test(
 test_suite(
     name = "fast_tests",
     tests = [
+        ":agent_tool_choice_descendants_test",
+        ":agent_tool_choice_family_bounds_test",
         ":child_member_registration_hook_test",
         ":child_tool_bundles_test",
         ":child_tool_policy_test",
         ":composed_mob_standing_test",
         ":council_mob_id_test",
         ":council_relink_test",
+        ":council_source_restriction_test",
         ":creator_successor_management_test",
         ":delegate_identity_after_switch_test",
         ":delegate_owns_its_wait_test",

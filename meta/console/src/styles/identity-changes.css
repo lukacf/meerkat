@@ -159,3 +159,102 @@
 .agent-details__status-note { margin-top: var(--_cc-sp-4, 8px); }
 .roster__drawer .identity-form,
 .roster__drawer .identity-confirm { margin-top: var(--_cc-sp-4, 8px); }
+
+/* The Tools section of the Edit agent form: one row per tool family, with
+   its state in words and, where the agent's choices may be changed, the
+   choice for it. */
+.identity-tools__rows {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--_cc-border-soft);
+  border-radius: var(--_cc-radius-sm);
+}
+.identity-tools__row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  min-width: 0;
+}
+.identity-tools__row + .identity-tools__row { border-top: 1px solid var(--_cc-border-soft); }
+.identity-tools__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+.identity-tools__title {
+  font-size: var(--_cc-panel-fs-body);
+  font-weight: 600;
+  color: var(--_cc-foreground);
+}
+.identity-tools__hint,
+.identity-tools__stored {
+  font-size: var(--_cc-panel-fs-meta);
+  line-height: 1.4;
+  color: var(--_cc-foreground-meta);
+}
+.identity-tools__line {
+  font-size: var(--_cc-panel-fs-meta);
+  line-height: 1.4;
+  color: var(--_cc-foreground);
+}
+.identity-tools__choices { max-height: none; margin-top: 4px; }
+.identity-tools__unsaved {
+  font-size: var(--_cc-panel-fs-meta);
+  line-height: 1.4;
+  color: var(--_cc-foreground);
+  font-style: italic;
+}
+.identity-tools__notes {
+  margin: 0;
+  padding-left: 18px;
+  font-size: var(--_cc-panel-fs-meta);
+  line-height: 1.4;
+  color: var(--_cc-foreground-meta);
+}
+.identity-tools__reset {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+.identity-tools__row[data-invalid="true"] .identity-tools__choices { border-color: var(--_cc-negative); }
+
+/* A family's tools one by one: a list under the family's row, each tool
+   with what the profile gives, what is added for the agent, and the one
+   thing its row offers (add, or hand back). */
+.identity-tools__entries { margin-top: 6px; min-width: 0; }
+.identity-tools__entries-summary {
+  cursor: pointer;
+  font-size: var(--_cc-panel-fs-meta);
+  line-height: 1.4;
+  color: var(--_cc-foreground-meta);
+}
+.identity-tools__entry-rows {
+  display: flex;
+  flex-direction: column;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+  border-left: 2px solid var(--_cc-border-soft);
+}
+.identity-tools__entry {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 6px 0 6px 10px;
+  min-width: 0;
+}
+.identity-tools__entry + .identity-tools__entry { border-top: 1px solid var(--_cc-border-soft); }
+.identity-tools__entry-title {
+  font-size: var(--_cc-panel-fs-body);
+  font-weight: 500;
+  color: var(--_cc-foreground);
+}
+.identity-tools__entry-name { font-size: var(--_cc-panel-fs-meta); }
+.identity-tools__entry[data-invalid="true"] { border-left: 2px solid var(--_cc-negative); }

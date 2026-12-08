@@ -379,7 +379,8 @@ pub struct CouncilFixture {
     pub continuations: Option<FixtureContinuations>,
     pub calls: Arc<AtomicUsize>,
     pub root: std::path::PathBuf,
-    pub temp: tempfile::TempDir,
+    // A cross-process fixture borrows its directory from the parent test.
+    _owned_temp: Option<tempfile::TempDir>,
 }
 
 /// The factory builder and durable session store every fixture service
@@ -892,12 +893,46 @@ impl CouncilFixture {
         runtime_store: Option<Arc<dyn meerkat_runtime::RuntimeStore>>,
     ) -> Self {
         let temp = tempfile::tempdir().expect("council temp dir");
-        let root = temp.path().to_path_buf();
+        Self::build_at(
+            temp.path().to_path_buf(),
+            Some(temp),
+            script,
+            customize,
+            runtime,
+            runtime_store.unwrap_or_else(|| Arc::new(meerkat_runtime::InMemoryRuntimeStore::new())),
+        )
+    }
+
+    /// Both process lifetimes use the same JSONL content store, WholeBlob
+    /// SQLite runtime authority and council custody. The parent owns `root`.
+    pub(super) fn open_on_disk(
+        root: &std::path::Path,
+        script: impl Fn(&LlmRequest) -> ScriptedTurn + Send + Sync + 'static,
+    ) -> Self {
+        let store =
+            meerkat_runtime::SqliteRuntimeStore::new_whole_blob(root.join("runtime.sqlite3"))
+                .expect("open the council fixture's runtime store");
+        Self::build_at(
+            root.to_owned(),
+            None,
+            script,
+            |state, _root| state,
+            FixtureRuntime::RuntimeBacked,
+            Arc::new(store),
+        )
+    }
+
+    fn build_at(
+        root: std::path::PathBuf,
+        owned_temp: Option<tempfile::TempDir>,
+        script: impl Fn(&LlmRequest) -> ScriptedTurn + Send + Sync + 'static,
+        customize: impl FnOnce(MobMcpState, &std::path::Path) -> MobMcpState,
+        runtime: FixtureRuntime,
+        runtime_store: Arc<dyn meerkat_runtime::RuntimeStore>,
+    ) -> Self {
         let scope = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
         let client = Arc::new(ScriptedCouncilClient::new(script));
         let calls = client.calls();
-        let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> =
-            runtime_store.unwrap_or_else(|| Arc::new(meerkat_runtime::InMemoryRuntimeStore::new()));
         let (service, runtime_adapter) = if matches!(
             runtime,
             FixtureRuntime::RuntimeBacked
@@ -954,7 +989,7 @@ impl CouncilFixture {
             continuations,
             calls,
             root,
-            temp,
+            _owned_temp: owned_temp,
         }
     }
 

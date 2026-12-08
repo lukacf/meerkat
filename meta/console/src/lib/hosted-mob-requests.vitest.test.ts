@@ -192,6 +192,8 @@ describe.each(COPIES)("a command sent for the row a person acted on, through %s"
       [CONSOLE_COMMAND_NAMES.withdrawAgentChange, "meta/identity/withdraw", { request_id: "request-1" }],
       [CONSOLE_COMMAND_NAMES.getAgentChange, "meta/identity/operation", { request_id: "request-1" }],
       [CONSOLE_COMMAND_NAMES.listAgentDirectory, "meta/identity/directory", {}],
+      // mock: the read of a profile alone names no agent, and goes where the row it was asked from is.
+      [CONSOLE_COMMAND_NAMES.getAgentTools, "meta/identity/tools", { profile: "worker" }],
     ] as const) {
       await run(transport, command, { ...params }, "support/reviewer").catch(() => undefined);
       const sent = last(gateway.calls(method));

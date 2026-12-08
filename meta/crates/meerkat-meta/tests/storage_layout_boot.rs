@@ -1290,14 +1290,14 @@ fn listener_answers(base_url: &str) -> bool {
     reply.starts_with("HTTP/1.1 200")
 }
 
-/// The identity mode is not part of the resume key, and a process-local
+/// `identity_first: false` is part of the resume key, and a process-local
 /// launch claims the state directory only when it is identity-first. So of
-/// two process-local launches of one key on an ephemeral port, the second
-/// starts a runtime whenever one of the two has `identity_first: false`, in
-/// either order: both answer `created`, both serve, and the registry lists
-/// the later one.
+/// two process-local launches on an ephemeral port that differ only in the
+/// identity mode, the second starts a runtime, in either order: both answer
+/// `created`, both serve, and the registry, which replaces an entry only by
+/// one of its own key, lists both gateways, the earlier first.
 #[test]
-fn meta_gateway_process_local_launches_of_one_key_both_start_when_one_is_not_identity_first() {
+fn meta_gateway_process_local_launches_both_start_when_one_is_not_identity_first() {
     // `None` leaves the parameter out: the default, identity-first.
     for (earlier_mode, later_mode) in [(None, Some(false)), (Some(false), None)] {
         let workspace = TempDir::new().expect("workspace");
@@ -1338,8 +1338,8 @@ fn meta_gateway_process_local_launches_of_one_key_both_start_when_one_is_not_ide
         );
         assert_eq!(
             registered_listeners(workspace.path()),
-            vec![json!(listeners[1])],
-            "{order}: one resume key, and the registry lists the later gateway"
+            vec![json!(listeners[0]), json!(listeners[1])],
+            "{order}: two resume keys, and the registry lists both gateways in launch order"
         );
     }
 }

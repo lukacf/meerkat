@@ -542,6 +542,14 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # made and judged, never which violation TLC would report: no name of
 # that audit is listed here, and a witness or property it gains needs no
 # entry.
+# work_order_lifecycle_audit.sh (work_order_lifecycle) requires the success
+# line for its whole-space run and each witness of its list violated; the lane
+# runs its three parts without --mutants, so no line of its seeded defects is
+# listed here.
+# guidance_region_audit.sh (session_document) requires the success line for
+# its whole-space run, each witness of its list violated, and with --mutants
+# each seeded defect's target invariant violated (the generated
+# guidance_state_maps_lockstep among them).
 printf '%s\n' \
   '#!/bin/sh' \
   'case "$*" in *"/continuity_witness_audit.tla")' \
@@ -851,7 +859,8 @@ printf '%s\n' \
   'echo "Error: Invariant AuditEffectiveChangesOnlyAtRunStart is violated."' \
   'echo "Error: Invariant AuditMidRunFoldKeepsEffective is violated."' \
   'echo "Error: Invariant AuditSessionWriteNeverLowersRevision is violated."' \
-  'echo "Error: Invariant AuditPrefixOnlyAppliesInLeadingPrefix is violated."' \
+  'echo "Error: Invariant AuditNothingAppliesWithoutALowering is violated."' \
+  'echo "Error: Invariant AuditFreshRunStartLeavesNothingPending is violated."' \
   'echo "Error: Invariant NotAuditWitnessReboundAfterRelease is violated."' \
   'echo "Error: Invariant AuditMobTargetBoundUntilReleased is violated."' \
   'echo "Error: Invariant AuditTargetWithinBudget is violated."' \
@@ -1740,6 +1749,114 @@ printf '%s\n' \
   'echo "Error: Action property AuditClosedReportDemotes is violated."' \
   'echo "Error: Invariant dormant_is_local is violated."' \
   'echo "Error: Action property AuditClosedPinnedOwesWake is violated."' \
+  'echo "Error: Invariant NotAuditWitnessOffered is violated."' \
+  'echo "Error: Invariant NotAuditWitnessAccepted is violated."' \
+  'echo "Error: Invariant NotAuditWitnessDeclined is violated."' \
+  'echo "Error: Invariant NotAuditWitnessWithdrawn is violated."' \
+  'echo "Error: Invariant NotAuditWitnessSuperseded is violated."' \
+  'echo "Error: Invariant NotAuditWitnessExpiredAtAnAccept is violated."' \
+  'echo "Error: Invariant NotAuditWitnessExpiredAtADecline is violated."' \
+  'echo "Error: Invariant NotAuditWitnessExpiredAtAWithdrawal is violated."' \
+  'echo "Error: Invariant NotAuditWitnessExpiredByReport is violated."' \
+  'echo "Error: Invariant NotAuditWitnessClosedByItsHolder is violated."' \
+  'echo "Error: Invariant NotAuditWitnessClosedByTheOtherSide is violated."' \
+  'echo "Error: Invariant NotAuditWitnessHandedOver is violated."' \
+  'echo "Error: Invariant NotAuditWitnessLapsedAtAClosure is violated."' \
+  'echo "Error: Invariant NotAuditWitnessLapsedAtASever is violated."' \
+  'echo "Error: Invariant NotAuditWitnessLapsedByReport is violated."' \
+  'echo "Error: Invariant NotAuditWitnessSeveredByTheOfferer is violated."' \
+  'echo "Error: Invariant NotAuditWitnessSeveredByAnOperator is violated."' \
+  'echo "Error: Invariant NotAuditWitnessSeveredAcrossAPair is violated."' \
+  'echo "Error: Invariant NotAuditWitnessSeveredByTheHostFromOffered is violated."' \
+  'echo "Error: Invariant NotAuditWitnessSeveredByTheHostFromAccepted is violated."' \
+  'echo "Error: Invariant NotAuditWitnessSeveredByTheOtherSide is violated."' \
+  'echo "Error: Invariant NotAuditWitnessAskedToTakeBack is violated."' \
+  'echo "Error: Invariant NotAuditWitnessAskedToTakeBackPastTheStatedTime is violated."' \
+  'echo "Error: Invariant NotAuditWitnessWithdrawnByTheOtherSide is violated."' \
+  'echo "Error: Invariant NotAuditWitnessWithdrawnByTheOtherSidePastTheStatedTime is violated."' \
+  'echo "Error: Invariant NotAuditWitnessAcceptedAfterARequest is violated."' \
+  'echo "Error: Invariant NotAuditWitnessDeclinedAfterARequest is violated."' \
+  'echo "Error: Invariant NotAuditWitnessSeveredByTheHostAfterARequest is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedASecondRequest is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedTheOtherSidesWithdrawOfADecidedHalf is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedAnUnaskedWithdrawOfTheOtherSide is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedNoHalfOfTheExchange is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedTheHostsSeverOfAnEndedOrder is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedTheOtherSidesSeverOfAHalfNotAccepted is violated."' \
+  'echo "Error: Invariant NotAuditWitnessInvalidNotTheHostsWithdrawal is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedActorRequired is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedOrderNotFound is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedNotIntendedAcceptor is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedNotOfferer is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedStaleOrderVersion is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedOrderStateMismatch is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedByAnEndedOrder is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedALiveHolder is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedWhereTheHostCannotTell is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedAuthorityNotLive is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedAuthorityFenceUnsupported is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedCounterpartDecides is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedCustodyStaysLocal is violated."' \
+  'echo "Error: Invariant NotAuditWitnessInvalidOffererIsAcceptor is violated."' \
+  'echo "Error: Invariant NotAuditWitnessInvalidOfferTimeAlreadyOut is violated."' \
+  'echo "Error: Invariant NotAuditWitnessInvalidOrderAlreadyOffered is violated."' \
+  'echo "Error: Invariant NotAuditWitnessInvalidOfferStillStands is violated."' \
+  'echo "Error: Invariant NotAuditWitnessInvalidHolderStillHolds is violated."' \
+  'echo "Error: Invariant NotAuditWitnessInvalidSuccessorNotOfferedByHolder is violated."' \
+  'echo "Error: Invariant NotAuditWitnessInvalidNoPartyOfThisGraph is violated."' \
+  'echo "Error: Invariant NotAuditWitnessNeedsOffererStanding is violated."' \
+  'echo "Error: Invariant NotAuditWitnessNeedsAcceptorAnswers is violated."' \
+  'echo "Error: Invariant NotAuditWitnessNeedsAcceptorStanding is violated."' \
+  'echo "Error: Invariant NotAuditWitnessNeedsOffererStandingAtAccept is violated."' \
+  'echo "Error: Invariant NotAuditWitnessNeedsSubjectHold is violated."' \
+  'echo "Error: Invariant NotAuditWitnessNeedsHolderSeatEnd is violated."' \
+  'echo "Error: Invariant NotAuditWitnessNeedsAskerStanding is violated."' \
+  'echo "Error: Invariant NotAuditWitnessNeedsItemPreconditions is violated."' \
+  'echo "Error: Invariant NotAuditWitnessStandsOfferExpiredUnobserved is violated."' \
+  'echo "Error: Invariant NotAuditWitnessStandsHolderLapsedUnobserved is violated."' \
+  'echo "Error: Invariant NotAuditWitnessStandsItemEndedUnobserved is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRecoveredLegacyGiven is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRecoveredTwoRenderings is violated."' \
+  'echo "Error: Invariant NotAuditWitnessBornWithTheText is violated."' \
+  'echo "Error: Invariant NotAuditWitnessGivenAtARunStart is violated."' \
+  'echo "Error: Invariant NotAuditWitnessGivenAgainAfterAFold is violated."' \
+  'echo "Error: Invariant NotAuditWitnessNewTextDueAgain is violated."' \
+  'echo "Error: Invariant NotAuditWitnessKeptOnAClosedRoad is violated."' \
+  'echo "Error: Invariant NotAuditWitnessFoldKeptAcrossABuild is violated."' \
+  'echo "Error: Invariant NotAuditWitnessGovernedHostUnavailable is violated."' \
+  'echo "Error: Invariant NotAuditWitnessSkillsUnavailable is violated."' \
+  'echo "Error: Invariant NotAuditWitnessNotApplicable is violated."' \
+  'echo "Error: Invariant NotAuditWitnessUnresolved is violated."' \
+  'echo "Error: Invariant NotAuditWitnessResumedRunGivenNothing is violated."' \
+  'echo "Error: Invariant NotAuditWitnessFolded is violated."' \
+  'echo "Error: Invariant NotAuditWitnessBirthGivenNotFolded is violated."' \
+  'echo "Error: Invariant NotAuditWitnessForkOwedOnce is violated."' \
+  'echo "Error: Invariant NotAuditWitnessForkKeptGiven is violated."' \
+  'echo "Error: Invariant NotAuditWitnessReplacedBirthTextOwedOnce is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRunStartGivenKeptAcrossAReplacement is violated."' \
+  'echo "Error: Invariant NotAuditWitnessCreatedOwedAtFirstRunOnAGovernedRoad is violated."' \
+  'echo "Error: Invariant NotAuditWitnessFirstRunKeptAcrossAGovernedBuild is violated."' \
+  'echo "Error: Invariant NotAuditWitnessFirstRunGivenOnAGovernedRoad is violated."' \
+  'echo "Error: Invariant NotAuditWitnessClosedOnAGovernedRoad is violated."' \
+  'echo "Error: Invariant NotAuditWitnessFirstRunKeptOnAGovernedRoad is violated."' \
+  'echo "Error: Invariant AuditGivenAtARunStartOnlyByAFreshResolvedRunStart is violated."' \
+  'echo "Error: Invariant AuditARunStartRecordsItsRendering is violated."' \
+  'echo "Error: Invariant AuditARecoveryKeepsItsRecords is violated."' \
+  'echo "Error: Invariant AuditAFoldTouchesOnlyARunStartGiven is violated."' \
+  'echo "Error: Invariant AuditANewTextIsDueOnTheOpenRoad is violated."' \
+  'echo "Error: Invariant AuditAClosedRoadNeverDefers is violated."' \
+  'echo "Error: Invariant AuditAGivenTextIsKept is violated."' \
+  'echo "Error: Invariant guidance_state_maps_lockstep is violated."' \
+  'echo "Error: Invariant AuditARecoveryHoldsTheStatedCount is violated."' \
+  'echo "Error: Invariant AuditAForkKeepsWhatItsRowsHold is violated."' \
+  'echo "Error: Invariant AuditAForkIsOwedOnceWhatItsRowsDropped is violated."' \
+  'echo "Error: Invariant AuditAReplacementKeepsWhatThePromptDidNotHold is violated."' \
+  'echo "Error: Invariant AuditAReplacedBirthTextIsOwedOnce is violated."' \
+  'echo "Error: Invariant AuditAClosedRoadGivesAnOldSessionNothing is violated."' \
+  'echo "Error: Invariant AuditAClosedRoadClosesWhatIsDueToAnOldSession is violated."' \
+  'echo "Error: Invariant AuditACloseKeepsEverythingElse is violated."' \
+  'echo "Error: Invariant AuditACreatedSessionIsOwedAtItsFirstRun is violated."' \
+  'echo "Error: Invariant AuditFirstRunIsOwedOnlyToACreatedSession is violated."' \
   'echo "State 1: <Initial predicate>"' \
   > "$tlc_env_tmp/tlc"
 chmod +x "$tlc_env_tmp/tlc"
@@ -1800,7 +1917,7 @@ lane_part_output() {
     TLC_JDK_JAVA_OPTIONS_CAPTURE="$jdk_capture" \
     bash crates/xtask/tests/machine_verify_all_tlc_test.sh "$true_bin" "$@" 2>&1
 }
-audit_shards="audits-a audits-b audits-c audits-d audits-e audits-f audits-g audits-h audits-i audits-j audits-k audits-l audits-m audits-n audits-o audits-q audits-r audits-s audits-t audits-u audits-v audits-w audits-x audits-y audits-z audits-aa audits-ab audits-ac audits-ad audits-ae audits-af audits-ag audits-ah audits-ai audits-aj audits-ak audits-al audits-am audits-an audits-as audits-at audits-av audits-ax audits-ay audits-az audits-ba audits-bb audits-bc audits-bd"
+audit_shards="audits-a audits-b audits-c audits-d audits-e audits-f audits-g audits-h audits-i audits-j audits-k audits-l audits-m audits-n audits-o audits-q audits-r audits-s audits-t audits-u audits-v audits-w audits-x audits-y audits-z audits-aa audits-ab audits-ac audits-ad audits-ae audits-af audits-ag audits-ah audits-ai audits-aj audits-ak audits-al audits-am audits-an audits-ao audits-ap audits-aq audits-as audits-at audits-au audits-av audits-ax audits-ay audits-az audits-ba audits-bb audits-bc audits-bd"
 shard_outputs="$(mktemp -d)"
 failed_parts=""
 all_out="$(lane_part_output)" || failed_parts+=" all"
@@ -2207,10 +2324,10 @@ fi
 # every part leaves the runner's file run under its other arguments. The
 # durable decision runner has its row above, which reads the shards' own
 # outputs; this block passes that runner over only while that row has run
-# in this script. The created identity, identity entry and member residency
-# runners (split by --part) and the durable in-turn steer runner (its main
-# runs in four parts, a shard each, its recovery scene in a fifth shard) have
-# theirs here; a
+# in this script. The created identity, identity entry, member residency and
+# work order lifecycle runners (split by --part) and the durable in-turn
+# steer runner (its main runs in four parts, a shard each, its recovery scene
+# in a fifth shard) have theirs here; a
 # runner the census sees more than once, or with --part, and without a row
 # fails, and so does a row whose runner the shards run once under its
 # reference arguments (the row would compare the runner with itself).
@@ -2242,6 +2359,8 @@ fi
 # What the rows do not see:
 #   - a run that prints no line of a form its row reads under the stand-in
 #     tlc: it is in neither side;
+#   - the work order lifecycle runner's seeded defects, as a class: the
+#     lane gives that runner no --mutants, so neither side runs them;
 #   - for the steer runner, a third mode of the runner, or a run it drops
 #     in both modes;
 #   - an argument given to every part of a runner alike: a row's reference
@@ -2256,6 +2375,7 @@ identity_entry_runner=specs/machines/mob_machine/identity_entry_audit.sh
 member_residency_runner=specs/machines/mob_machine/member_residency_audit.sh
 durable_steer_runner=specs/machines/meerkat_machine/durable_in_turn_steer_audit.sh
 attention_runner=specs/machines/work_attention_lifecycle/attention_turn_start_audit.sh
+work_order_lifecycle_runner=specs/machines/work_order_lifecycle/work_order_lifecycle_audit.sh
 created_identity_run_lines() {
   sed -nE \
     -e 's/^created identity audit ([A-Za-z0-9_-]+) run: [0-9]+ distinct states .*$/space \1/p' \
@@ -2282,6 +2402,12 @@ attention_run_lines() {
     -e 's/^run (safety-[a-z]+) \| .*$/space \1/p' \
     -e 's/^run ((step-)?witness-[A-Za-z0-9_]+) \| .*$/witness \1/p' \
     -e 's/^run (mutant-[A-Za-z0-9_]+) \| .*$/mutant \1/p'
+}
+work_order_lifecycle_run_lines() {
+  sed -nE \
+    -e 's/^work order lifecycle audit (whole-space) run passed$/space \1/p' \
+    -e 's/^(witness [A-Za-z0-9_-]+) reached in [0-9]+ states$/\1/p' \
+    -e 's/^(mutant [A-Za-z0-9_-]+) refused by .*$/\1/p'
 }
 # The steer runner prefixes every line of a TLC run with the run's name.
 durable_steer_run_lines() {
@@ -2395,7 +2521,7 @@ lane_split_findings() {
         [ -n "${decision_shard_runs+set}" ] \
           || echo "$runner is run more than once by the shards, or with --part, and the durable decision row that holds it has not run in this script"
         ;;
-      "$created_identity_runner" | "$identity_entry_runner" | "$member_residency_runner" | "$durable_steer_runner" | "$attention_runner") ;;
+      "$created_identity_runner" | "$identity_entry_runner" | "$member_residency_runner" | "$durable_steer_runner" | "$attention_runner" | "$work_order_lifecycle_runner") ;;
       *) echo "$runner is run more than once by the shards, or with --part, and has no exactly-once row" ;;
     esac
   done < "$split_tmp/split-runners"
@@ -2404,10 +2530,11 @@ lane_split_findings() {
   split_runner_findings "$member_residency_runner" member_residency_run_lines part_reference_arguments "space witness mutant" "$shard_runs"
   split_runner_findings "$durable_steer_runner" durable_steer_run_lines durable_steer_reference_arguments "run" "$shard_runs"
   split_runner_findings "$attention_runner" attention_run_lines part_reference_arguments "space witness mutant" "$shard_runs"
+  split_runner_findings "$work_order_lifecycle_runner" work_order_lifecycle_run_lines part_reference_arguments "space witness" "$shard_runs"
 }
 split_findings="$(lane_split_findings "$census_tmp/lane-shard-runs")"
 if [ -z "$split_findings" ]; then
-  ok "TLC lane parts: the audit shards run exactly once each run of the created identity runner ($(cat "$split_tmp/created_identity_audit-judged/counts")), of the identity entry runner ($(cat "$split_tmp/identity_entry_audit-judged/counts")), of the member residency runner ($(cat "$split_tmp/member_residency_audit-judged/counts")), of the durable in-turn steer runner ($(cat "$split_tmp/durable_in_turn_steer_audit-judged/counts")) and of the attention turn start runner ($(cat "$split_tmp/attention_turn_start_audit-judged/counts")), and every runner the shards run more than once has such a row"
+  ok "TLC lane parts: the audit shards run exactly once each run of the created identity runner ($(cat "$split_tmp/created_identity_audit-judged/counts")), of the identity entry runner ($(cat "$split_tmp/identity_entry_audit-judged/counts")), of the member residency runner ($(cat "$split_tmp/member_residency_audit-judged/counts")), of the durable in-turn steer runner ($(cat "$split_tmp/durable_in_turn_steer_audit-judged/counts")), of the attention turn start runner ($(cat "$split_tmp/attention_turn_start_audit-judged/counts")) and of the work order lifecycle runner ($(cat "$split_tmp/work_order_lifecycle_audit-judged/counts")), and every runner the shards run more than once has such a row"
 else
   bad "TLC lane parts drop or repeat a run of a runner the shards run more than once, run such a runner that has no exactly-once row, or keep a row for a runner run once"
   printf '%s\n' "$split_findings" | cut -c1-600 | sed 's/^/    split| /'
@@ -2486,10 +2613,10 @@ fi
 # The rows refuse what they exist for, each by its own finding with the run
 # it is about: a part dropped (the created identity runner's cycle run, the
 # identity entry runner's legacy-end, the member residency runner's
-# witnesses and, apart, its seeded defects, the steer runner's first
-# capacity part and, apart, its second safety part, the attention runner's
-# second whole-space run and, apart, its third group of seeded defects), a
-# mode dropped (the steer
+# witnesses and, apart, its seeded defects, the work order lifecycle
+# runner's last part, the steer runner's first capacity part and, apart, its
+# second safety part, the attention runner's second whole-space run and,
+# apart, its third group of seeded defects), a mode dropped (the steer
 # runner's recovery scene) or run
 # without its seeded defects, a run repeated through a second part (the
 # held run beside the hosted part that holds it, the steer runner's whole
@@ -2560,6 +2687,12 @@ split_case member-residency-part-dropped \
 split_case member-residency-defects-dropped \
   "$member_residency_runner: runs no shard runs: " "mutant replay_unseat_keeps_phase;" \
   "$member_residency_runner --mutants --part mutants" ""
+# The work order lifecycle runner's last part as the lane records it (the
+# lane reads its step bound from the environment).
+work_order_last_part_run="$(awk -v runner="$work_order_lifecycle_runner" '$1 == runner && $NF == "3/3"' "$census_tmp/lane-shard-runs")"
+split_case work-order-lifecycle-part-dropped \
+  "$work_order_lifecycle_runner: runs no shard runs: " "witness StandsItemEndedUnobserved;" \
+  "$work_order_last_part_run" ""
 split_case steer-recovery-scene-dropped \
   "$durable_steer_runner: runs no shard runs: " "run recovery-governed;" \
   "$steer_scene_run" ""

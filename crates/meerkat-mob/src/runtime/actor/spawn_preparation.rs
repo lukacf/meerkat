@@ -30,6 +30,136 @@ use super::*;
 /// awaits a permit off the actor, so the loop itself never waits on it.
 pub(in crate::runtime) const SPAWN_PREPARATION_CONCURRENCY: usize = 8;
 
+/// A known local profile is already authorized. A store-owned direct resume
+/// can choose its build tools only after the off-loop session check. The actor
+/// authorizes that profile on settlement, before opening the spawn ladder.
+pub(super) enum LocalProfileInputs {
+    Known(Box<AuthorizedSpawnProfileMaterial>, SpawnExecObservations),
+    StoreOwnedResume(crate::identity::IdentityToolOverrides),
+}
+
+pub(in crate::runtime) enum PreparedProfile {
+    Authorized(Box<AuthorizedSpawnProfileMaterial>),
+    ToAuthorize(Box<crate::profile::Profile>),
+}
+
+pub(in crate::runtime) struct ResumeProfileFacts<'a> {
+    pub(in crate::runtime) role_gate: Option<meerkat_core::tool_grant::GrantGatedTools>,
+    pub(in crate::runtime) categories: meerkat_core::ToolCategoryOverrides,
+    pub(in crate::runtime) has_profile_override: bool,
+    pub(in crate::runtime) has_overlay: bool,
+    pub(in crate::runtime) shell_env: Option<&'a HashMap<String, String>>,
+}
+
+impl PreparedProfile {
+    pub(in crate::runtime) fn for_store_owned_resume(
+        profile: &mut crate::profile::Profile,
+        choices: &crate::identity::IdentityToolOverrides,
+        definition: &MobDefinition,
+        ceiling: Option<&meerkat_core::InheritedToolVisibilityAuthority>,
+        facts: ResumeProfileFacts<'_>,
+    ) -> (Self, SpawnExecObservations) {
+        if let Some(mut gate) = facts.role_gate {
+            // A role's current gate must not remount a family the spawn disabled.
+            super::super::spec_compiler::drop_disabled_families(&mut gate, facts.categories);
+            profile.tools.grant_gated = gate;
+        }
+        let explicit_workgraph = super::super::identity_change::compose_build_tools(
+            profile,
+            Some(choices),
+            definition,
+            ceiling,
+            facts.has_profile_override,
+        );
+        let observations = observe_spawn_exec_facts(
+            profile,
+            explicit_workgraph,
+            facts.has_overlay,
+            facts.shell_env,
+            ceiling.is_some(),
+            None,
+        );
+        (Self::ToAuthorize(Box::new(profile.clone())), observations)
+    }
+
+    pub(super) fn authorize(
+        self,
+        actor: &mut MobActor,
+        identity: &AgentIdentity,
+        role: &ProfileName,
+    ) -> Result<AuthorizedSpawnProfileMaterial, MobError> {
+        match self {
+            Self::Authorized(material) => Ok(*material),
+            Self::ToAuthorize(profile) => actor.authorize_spawn_profile_material(
+                identity,
+                role,
+                &profile,
+                "enqueue_spawn_profile_authority",
+            ),
+        }
+    }
+}
+
+/// Tool mount sources are captured only when the profile is still undecided.
+/// The existing paths resolve their mounts inline and do not copy the registry.
+pub(super) struct ResumeMountSources {
+    handle: MobHandle,
+    bundles: BTreeMap<String, Arc<dyn AgentToolDispatcher>>,
+    default_provider: Option<crate::ExternalToolsProvider>,
+    overlay: Option<Arc<dyn AgentToolDispatcher>>,
+}
+
+type BundleVocabulary = BTreeMap<meerkat_core::ToolVocabularySource, meerkat_core::ToolNameSet>;
+type MountedTools = (
+    Result<Option<Arc<dyn AgentToolDispatcher>>, MobError>,
+    BundleVocabulary,
+);
+
+pub(super) enum LocalToolMounts {
+    Ready(MountedTools),
+    FromSession(Box<ResumeMountSources>),
+}
+
+impl LocalToolMounts {
+    pub(super) fn prepare(
+        actor: &MobActor,
+        profile: &crate::profile::Profile,
+        needs_session: bool,
+        overlay: Option<Arc<dyn AgentToolDispatcher>>,
+    ) -> Self {
+        if needs_session {
+            Self::FromSession(Box::new(ResumeMountSources {
+                handle: actor.mob_handle_for_tools(),
+                bundles: actor.tool_bundles.clone(),
+                default_provider: actor.default_external_tools_provider.clone(),
+                overlay,
+            }))
+        } else {
+            Self::Ready((
+                actor.external_tools_for_profile(profile, overlay),
+                super::super::tools::resolve_profile_bundle_tools(profile, &actor.tool_bundles),
+            ))
+        }
+    }
+
+    pub(super) fn resolve(self, profile: &crate::profile::Profile) -> MountedTools {
+        match self {
+            Self::Ready(mounts) => mounts,
+            Self::FromSession(sources) => (
+                compose_external_tools_for_profile(
+                    profile,
+                    &sources.bundles,
+                    sources.handle,
+                    sources.default_provider.and_then(|provider| provider()),
+                    sources.overlay,
+                    None,
+                ),
+                super::super::tools::resolve_profile_bundle_tools(profile, &sources.bundles),
+            ),
+        }
+    }
+}
+
 /// Everything a settled preparation hands back to the actor's ordinary
 /// pre-custody spawn ladder.
 pub(super) type PreparedLocalSpawn = (
@@ -48,7 +178,7 @@ pub(super) type PreparedLocalSpawn = (
     Option<String>,
     Option<meerkat_core::interaction::ObjectiveId>,
     Option<Arc<dyn AgentToolDispatcher>>,
-    AuthorizedSpawnProfileMaterial,
+    PreparedProfile,
     super::super::handle::SpawnContinuityIntent,
     SpawnExecObservations,
 );

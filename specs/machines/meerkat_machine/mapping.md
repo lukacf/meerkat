@@ -14,6 +14,7 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `meerkat_untold_end_snapshot_retention` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/session_management.rs` — the unregister's durability verdict asks the session's operations registry whether an end is untold (RuntimeOpsLifecycleRegistry::completion_notice_owed applies ClassifyCompletionNoticeOwed to the registry's own instance) and stages ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd in place of ResolveRuntimeOpsLifecycleDurability when one is, so the operations snapshot is kept for the next registration
 - `recovery_discarded_cursor_record` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/driver/ephemeral.rs` — the registration's record of the stored run cursor's inputs that its input recovery discarded, taken only for the run the machine has marked resumable and never for an input it tracks (record_recovery_discarded_cursor_input)
 - `meerkat_recovered_operation_a_job_record_tells` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/ops_lifecycle.rs` — the recovery of a stored operations snapshot asks ClassifyRecoveredOperationRecord with each record's typed source (RuntimeOpsLifecycleRegistry::from_recovered) and restores neither the record nor the feed row of an ended background tool operation whose source is a detached job: that job's own record tells its end to the session built again
+- `meerkat_live_context_append_ambiguous_after_close` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/runtime_control.rs` — the resolution of a context append whose delivery was ambiguous on a Live channel whose close custody is already revoked: resolve_live_context_append fires ResolveLiveContextAppend with the Ambiguous observation through the generated authority, and the machine spends the append without advancing the cursor, retrying it or authorizing a replacement channel
 
 ### Scenarios
 - `bind-run-boundary-terminal` — runtime binds, runs work, applies a boundary, and reports a terminal outcome
@@ -6136,13 +6137,13 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `ResolveLiveContextAppendAmbiguousRevokedIdle`
-  - anchors: (unclaimed)
+  - anchors: `meerkat_live_context_append_ambiguous_after_close`
   - scenarios: (unclaimed)
 - `ResolveLiveContextAppendAmbiguousRevokedAttached`
-  - anchors: (unclaimed)
+  - anchors: `meerkat_live_context_append_ambiguous_after_close`
   - scenarios: (unclaimed)
 - `ResolveLiveContextAppendAmbiguousRevokedRunning`
-  - anchors: (unclaimed)
+  - anchors: `meerkat_live_context_append_ambiguous_after_close`
   - scenarios: (unclaimed)
 - `CancelLiveContextRecoveryObligationIdle`
   - anchors: (unclaimed)
@@ -10739,6 +10740,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `live_provider_turn_occupancy_has_exact_interaction`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `live_provider_turn_requires_started_conversation`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `live_assistant_turn_has_frozen_typed_attribution`

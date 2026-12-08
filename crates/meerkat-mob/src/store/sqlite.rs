@@ -3254,6 +3254,165 @@ pub fn seed_identity_census_rows_for_test(path: &Path) -> Result<(), MobError> {
     Ok(())
 }
 
+/// Mob used by the test-only identity tool-choice census sample.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub const IDENTITY_TOOL_CHOICE_TEST_MOB: &str = "choice-mob";
+
+/// Row shapes shared by the store and its two storage-doctor consumers.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityToolChoiceTestRow {
+    NoChoice,
+    Choice,
+    IndividualChoice,
+    ArchivedChoice,
+    Tombstone,
+    Unreadable,
+}
+
+/// Seed a disposable store with sealed identity rows, including an unknown
+/// version of a choice if requested. Production builds do not export this.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn seed_identity_tool_choice_rows_for_test(
+    path: &Path,
+    rows: &[IdentityToolChoiceTestRow],
+) -> Result<(), MobError> {
+    use crate::identity::{
+        CreatedIdentityPresence, CreatedIdentityProvenance, CreatedIdentityRecord,
+        CreatedIdentitySpec, IdentityChangeConsent, IdentityChangeRequester, IdentityEntered,
+        IdentityPolicyOutcome, IdentityRemovalRecord, IdentityToolFamily, IdentityToolOverrides,
+        IdentityToolSwitch,
+    };
+    use IdentityToolChoiceTestRow as Row;
+
+    const AT_MS: u64 = 1_762_200_000_000;
+    let mob = MobId::from(IDENTITY_TOOL_CHOICE_TEST_MOB);
+    let sample_error =
+        |detail: String| MobStoreError::Internal(format!("tool choice fixture: {detail}"));
+    let mut conn = open_connection(path)?;
+    let tx = conn.transaction().map_err(se)?;
+    for (index, row) in rows.iter().enumerate() {
+        let name = format!("row-{index}");
+        let record = match row {
+            Row::Tombstone => {
+                let requester = IdentityChangeRequester::Host {
+                    surface: "host".into(),
+                };
+                let consent = IdentityChangeConsent::Policy {
+                    outcome: IdentityPolicyOutcome::Allow,
+                };
+                let operation = format!("remove-{name}");
+                CreatedIdentityRecord::sealed(
+                    mob.clone(),
+                    AgentIdentity::from(name.as_str()),
+                    1,
+                    CreatedIdentityPresence::Removed,
+                    CreatedIdentityProvenance::entered(
+                        IdentityEntered::RosterRemoval,
+                        operation.clone(),
+                        AT_MS,
+                        requester.clone(),
+                        consent.clone(),
+                    ),
+                )
+                .and_then(|record| {
+                    record.with_removal(IdentityRemovalRecord::new(
+                        operation, AT_MS, requester, consent,
+                    ))
+                })
+            }
+            Row::NoChoice
+            | Row::Choice
+            | Row::IndividualChoice
+            | Row::ArchivedChoice
+            | Row::Unreadable => {
+                let choice = match row {
+                    Row::IndividualChoice => {
+                        IdentityToolOverrides::default().with_tools(["datetime"])
+                    }
+                    Row::Choice | Row::Unreadable => IdentityToolOverrides::from_families([(
+                        IdentityToolFamily::Shell,
+                        IdentityToolSwitch::Enable,
+                    )]),
+                    Row::ArchivedChoice => IdentityToolOverrides::from_families([(
+                        IdentityToolFamily::Memory,
+                        IdentityToolSwitch::Enable,
+                    )])
+                    .with_tools(["datetime"]),
+                    _ => IdentityToolOverrides::default(),
+                };
+                let presence = if *row == Row::ArchivedChoice {
+                    CreatedIdentityPresence::Archived {
+                        archived_session: Some(SessionId::new()),
+                    }
+                } else {
+                    CreatedIdentityPresence::Present
+                };
+                CreatedIdentityRecord::with_spec(
+                    mob.clone(),
+                    CreatedIdentitySpec::new(name.as_str(), "worker").with_tool_overrides(choice),
+                    1,
+                    presence,
+                    CreatedIdentityProvenance::new(format!("create-{name}"), AT_MS),
+                )
+            }
+        }
+        .map_err(|error| sample_error(error.to_string()))?;
+        let mut stored = serde_json::to_value(record).map_err(|e| sample_error(e.to_string()))?;
+        if *row == Row::Unreadable {
+            stored["spec"]["tool_overrides"]["families"]["shell"] =
+                serde_json::json!("unknown_switch");
+        }
+        tx.execute(
+            "INSERT INTO mob_identity_intents (mob_id, agent_identity, declaration_scope, session_id, lineage_id, record_json) VALUES (?1, ?2, NULL, NULL, NULL, ?3)",
+            params![mob.as_str(), name, serde_json::to_vec(&stored).map_err(|e| sample_error(e.to_string()))?],
+        ).map_err(se)?;
+    }
+    tx.commit().map_err(se)?;
+    Ok(())
+}
+
+/// Test control: make a stored identity's tool choice unreadable by this build.
+/// Refuse to create a row or a spec where neither existed.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn leave_identity_row_unreadable_for_test(
+    path: &Path,
+    mob_id: &str,
+    identity: &str,
+) -> Result<(), MobError> {
+    fn row_error(error: impl std::fmt::Display) -> MobError {
+        MobError::from(MobStoreError::Internal(format!(
+            "unreadable identity fixture: {error}"
+        )))
+    }
+    let mut conn = open_connection(path)?;
+    let tx = conn.transaction().map_err(se)?;
+    let bytes: Vec<u8> = tx.query_row(
+        "SELECT record_json FROM mob_identity_intents WHERE mob_id = ?1 AND agent_identity = ?2",
+        params![mob_id, identity], |row| row.get(0),
+    ).map_err(se)?;
+    let mut row: serde_json::Value = serde_json::from_slice(&bytes).map_err(row_error)?;
+    let spec = row
+        .get_mut("spec")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(|| row_error("no spec"))?;
+    spec.insert(
+        "tool_overrides".into(),
+        serde_json::json!({"families": {"shell": "disable"}}),
+    );
+    tx.execute(
+        "UPDATE mob_identity_intents SET record_json = ?3 WHERE mob_id = ?1 AND agent_identity = ?2",
+        params![mob_id, identity, serde_json::to_vec(&row).map_err(row_error)?],
+    ).map_err(se)?;
+    tx.commit().map_err(se)?;
+    Ok(())
+}
+
 /// How [`fail_next_owner_archive_cleanup_cleared_append_for_test`] fails the
 /// append.
 #[cfg(any(test, feature = "test-support"))]
@@ -5596,23 +5755,19 @@ fn read_member_binding_store_at_sync(
 /// row is read by the created identity scan's own page read and counted by
 /// the census's rule ([`crate::runtime::IdentityRecordRows`]). The answer
 /// holds each mob with at least one such row.
-pub(crate) async fn read_identity_record_rows_at(
+pub(crate) async fn read_identity_record_rows_at<T: Send + 'static>(
     path: PathBuf,
-) -> Result<
-    BTreeMap<MobId, crate::runtime::IdentityRecordRows>,
-    crate::runtime::IdentityRecordRowsReadError,
-> {
-    spawn_store_work(move || read_identity_record_rows_at_sync(&path))
+    project: fn(crate::IdentityStoreRowCensus) -> T,
+) -> Result<BTreeMap<MobId, T>, crate::runtime::IdentityRecordRowsReadError> {
+    spawn_store_work(move || read_identity_record_rows_at_sync(&path, project))
         .await
         .map_err(|error| MobStoreError::Internal(format!("sqlite task join failed: {error}")))?
 }
 
-fn read_identity_record_rows_at_sync(
+fn read_identity_record_rows_at_sync<T>(
     path: &Path,
-) -> Result<
-    BTreeMap<MobId, crate::runtime::IdentityRecordRows>,
-    crate::runtime::IdentityRecordRowsReadError,
-> {
+    project: fn(crate::IdentityStoreRowCensus) -> T,
+) -> Result<BTreeMap<MobId, T>, crate::runtime::IdentityRecordRowsReadError> {
     Ok(read_mob_store_file(path, |snapshot| {
         // The census scans one mob by its text id (`WHERE mob_id = ?1`): a
         // row whose mob id is not text is in no mob's census.
@@ -5632,9 +5787,9 @@ fn read_identity_record_rows_at_sync(
         };
         let mut counted = BTreeMap::new();
         for mob_id in mob_ids {
-            let rows = count_identity_record_rows(snapshot, &mob_id)?;
-            if rows.created_rows > 0 {
-                counted.insert(mob_id, rows);
+            let census = count_identity_record_rows(snapshot, &mob_id)?;
+            if census.rows.created_rows > 0 {
+                counted.insert(mob_id, project(census));
             }
         }
         Ok(counted)
@@ -5678,8 +5833,8 @@ fn query_all_created_rows(
 fn count_identity_record_rows(
     conn: &Connection,
     mob_id: &MobId,
-) -> Result<crate::runtime::IdentityRecordRows, MobStoreError> {
-    let mut rows = crate::runtime::IdentityRecordRows::default();
+) -> Result<crate::IdentityStoreRowCensus, MobStoreError> {
+    let mut census = crate::IdentityStoreRowCensus::default();
     let mut after: Option<super::IdentityIntentScanCursor> = None;
     loop {
         let page = query_created_identities_page(
@@ -5689,10 +5844,18 @@ fn count_identity_record_rows(
             super::IDENTITY_INTENT_SCAN_PAGE_MAX,
         )?;
         for observation in page.observations.values() {
-            rows.count_row(observation);
+            census.rows.count_row(observation);
+            if let crate::identity::CreatedIdentityObservation::Created(record) = observation
+                && record
+                    .spec
+                    .as_ref()
+                    .is_some_and(|spec| !spec.tool_overrides.is_inherit())
+            {
+                census.tool_choices += 1;
+            }
         }
         match page.next {
-            None => return Ok(rows),
+            None => return Ok(census),
             Some(next) if after.as_ref().is_none_or(|current| &next > current) => {
                 after = Some(next);
             }
@@ -15476,6 +15639,40 @@ mod tests {
             unreadable,
             label_restamps_owed: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn the_identity_row_reader_counts_the_rows_that_hold_a_tool_choice() {
+        use IdentityToolChoiceTestRow as Row;
+        let (_dir, path) = temp_db_path();
+        seed_identity_tool_choice_rows_for_test(
+            &path,
+            &[
+                Row::NoChoice,
+                Row::Choice,
+                Row::IndividualChoice,
+                Row::ArchivedChoice,
+                Row::Tombstone,
+                Row::Unreadable,
+            ],
+        )
+        .unwrap();
+        let before = file_facts(&path);
+        let by_mob = crate::MobStorage::read_identity_store_row_census(&path)
+            .await
+            .unwrap();
+        let mob = MobId::from(IDENTITY_TOOL_CHOICE_TEST_MOB);
+        assert_eq!(by_mob.len(), 1);
+        let census = by_mob[&mob];
+        assert_eq!(census.rows, record_rows(6, 1, 1, 1));
+        assert_eq!(census.tool_choices, 3);
+        assert_eq!(
+            crate::MobStorage::read_identity_record_rows(&path)
+                .await
+                .unwrap()[&mob],
+            census.rows
+        );
+        assert_eq!(file_facts(&path), before);
     }
 
     /// Row: the identity census's sample, counted with no running mob. The

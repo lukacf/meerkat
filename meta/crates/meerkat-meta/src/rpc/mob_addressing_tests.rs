@@ -58,11 +58,18 @@ const ADDRESSED_METHODS: &[(&str, bool, bool, UnknownMob)] = &[
     ),
     ("meta/agent_memory/forget", true, true, UnknownMob::Foreign),
     (
+        "meta/agent_memory/forget_in_scope",
+        true,
+        true,
+        UnknownMob::Foreign,
+    ),
+    (
         "meta/agent_memory/manifest",
         true,
         true,
         UnknownMob::Foreign,
     ),
+    ("meta/agent_memory/purge", true, true, UnknownMob::Foreign),
     ("meta/agent_memory/recall", true, true, UnknownMob::Foreign),
     (
         "meta/agent_memory/remember",
@@ -219,6 +226,12 @@ const ADDRESSED_METHODS: &[(&str, bool, bool, UnknownMob)] = &[
     ("meta/identity/create", true, true, UnknownMob::Foreign),
     ("meta/identity/directory", true, true, UnknownMob::Foreign),
     ("meta/identity/get", true, true, UnknownMob::Foreign),
+    (
+        "meta/identity/guidance_status",
+        true,
+        false,
+        UnknownMob::Foreign,
+    ),
     ("meta/identity/list", true, true, UnknownMob::Foreign),
     ("meta/identity/operation", true, true, UnknownMob::Foreign),
     ("meta/identity/plan", true, true, UnknownMob::Foreign),
@@ -241,6 +254,7 @@ const ADDRESSED_METHODS: &[(&str, bool, bool, UnknownMob)] = &[
         true,
         UnknownMob::Foreign,
     ),
+    ("meta/identity/tools", true, true, UnknownMob::Foreign),
     ("meta/identity/unarchive", true, true, UnknownMob::Foreign),
     ("meta/identity/update", true, true, UnknownMob::Foreign),
     ("meta/identity/warm", true, true, UnknownMob::Foreign),
@@ -733,6 +747,20 @@ const ADDRESSED_METHODS: &[(&str, bool, bool, UnknownMob)] = &[
         true,
         UnknownMob::Foreign,
     ),
+    // The apply of the exchange's declaration is the host door's: the
+    // console has no such method.
+    (
+        "meta/workgraph/exchanges/apply",
+        true,
+        false,
+        UnknownMob::Foreign,
+    ),
+    (
+        "meta/workgraph/exchanges/get",
+        true,
+        true,
+        UnknownMob::Foreign,
+    ),
     ("meta/workgraph/facts", true, true, UnknownMob::Foreign),
     ("meta/workgraph/get", true, true, UnknownMob::Foreign),
     (
@@ -762,12 +790,99 @@ const ADDRESSED_METHODS: &[(&str, bool, bool, UnknownMob)] = &[
     ("meta/workgraph/link", true, true, UnknownMob::Foreign),
     ("meta/workgraph/list", true, true, UnknownMob::Foreign),
     (
+        "meta/workgraph/orders/accept",
+        true,
+        true,
+        UnknownMob::Foreign,
+    ),
+    (
+        "meta/workgraph/orders/close",
+        true,
+        true,
+        UnknownMob::Foreign,
+    ),
+    (
+        "meta/workgraph/orders/decline",
+        true,
+        true,
+        UnknownMob::Foreign,
+    ),
+    ("meta/workgraph/orders/get", true, true, UnknownMob::Foreign),
+    (
+        "meta/workgraph/orders/list",
+        true,
+        true,
+        UnknownMob::Foreign,
+    ),
+    (
+        "meta/workgraph/orders/offer",
+        true,
+        true,
+        UnknownMob::Foreign,
+    ),
+    (
+        "meta/workgraph/orders/pairs",
+        true,
+        true,
+        UnknownMob::Foreign,
+    ),
+    (
+        "meta/workgraph/orders/pending",
+        true,
+        true,
+        UnknownMob::Foreign,
+    ),
+    (
+        "meta/workgraph/orders/sever",
+        true,
+        true,
+        UnknownMob::Foreign,
+    ),
+    (
+        "meta/workgraph/orders/withdraw",
+        true,
+        true,
+        UnknownMob::Foreign,
+    ),
+    (
         "meta/workgraph/policy/escalate",
         true,
         true,
         UnknownMob::Foreign,
     ),
     ("meta/workgraph/ready", true, true, UnknownMob::Foreign),
+    // The host's declarations for the responsibility register are the
+    // host door's: the console has no such method.
+    (
+        "meta/workgraph/register/declared/get",
+        true,
+        false,
+        UnknownMob::Foreign,
+    ),
+    (
+        "meta/workgraph/register/grants/declare",
+        true,
+        false,
+        UnknownMob::Foreign,
+    ),
+    (
+        "meta/workgraph/register/grants/withdraw",
+        true,
+        false,
+        UnknownMob::Foreign,
+    ),
+    (
+        "meta/workgraph/register/successions/record",
+        true,
+        false,
+        UnknownMob::Foreign,
+    ),
+    (
+        "meta/workgraph/register/successions/withdraw",
+        true,
+        false,
+        UnknownMob::Foreign,
+    ),
     ("meta/workgraph/release", true, true, UnknownMob::Foreign),
     ("meta/workgraph/snapshot", true, true, UnknownMob::Foreign),
     ("meta/workgraph/update", true, true, UnknownMob::Foreign),
@@ -1541,7 +1656,7 @@ fn console_dispatch() -> &'static str {
 /// The family registries a dispatcher serves through: each with the tests
 /// of the family a dispatcher's text calls when it serves it. A dispatcher
 /// that calls one of them serves every name of the registry.
-fn family_registries() -> [(&'static [&'static str], &'static [&'static str]); 10] {
+fn family_registries() -> [(&'static [&'static str], &'static [&'static str]); 15] {
     [
         (
             crate::rpc::identity_methods::IDENTITY_FAMILY_METHODS,
@@ -1582,6 +1697,32 @@ fn family_registries() -> [(&'static [&'static str], &'static [&'static str]); 1
         (
             crate::rpc::workgraph_methods::WORKGRAPH_CONSOLE_MUTATE_METHODS,
             &["is_workgraph_method(", "is_workgraph_mutating_method("],
+        ),
+        // The host's declarations for the responsibility register: the
+        // stdio dispatch alone serves them, through the test of the family.
+        (
+            crate::rpc::work_register_methods::WORK_REGISTER_HOST_READ_METHODS,
+            &["is_work_register_host_method("],
+        ),
+        (
+            crate::rpc::work_register_methods::WORK_REGISTER_HOST_MUTATE_METHODS,
+            &["is_work_register_host_method("],
+        ),
+        // The work order doors: both dispatchers serve the order doors and
+        // the exchange's read through a test of the family. The exchange's
+        // apply is the host door's alone, which that test does not tell:
+        // it is a row of the table and in no registry.
+        (
+            crate::rpc::work_order_methods::WORK_ORDER_READ_METHODS,
+            &["is_work_order_method("],
+        ),
+        (
+            crate::rpc::work_order_methods::WORK_ORDER_MUTATE_METHODS,
+            &["is_work_order_method("],
+        ),
+        (
+            &[crate::rpc::work_order_exchange_methods::EXCHANGES_GET_METHOD],
+            &["is_exchange_method("],
         ),
     ]
 }
@@ -1759,7 +1900,9 @@ async fn the_stdio_decision_door_takes_the_mob_a_request_names() {
 /// launch mob's own wiring (the list the console's file keeps).
 const CONSOLE_METHODS_THAT_SERVE_ONE_MOB: &[&str] = &[
     "meta/agent_memory/forget",
+    "meta/agent_memory/forget_in_scope",
     "meta/agent_memory/manifest",
+    "meta/agent_memory/purge",
     "meta/agent_memory/recall",
     "meta/agent_memory/remember",
     "meta/agent_memory/update",
@@ -1802,6 +1945,7 @@ const CONSOLE_METHODS_THAT_SERVE_ONE_MOB: &[&str] = &[
     "meta/identity/resolved_tools",
     "meta/identity/routing_status",
     "meta/identity/settle_preparation",
+    "meta/identity/tools",
     "meta/identity/unarchive",
     "meta/identity/update",
     "meta/identity/warm",
@@ -1890,6 +2034,7 @@ const CONSOLE_METHODS_THAT_SERVE_ONE_MOB: &[&str] = &[
     "meta/workgraph/create",
     "meta/workgraph/events",
     "meta/workgraph/evidence/add",
+    "meta/workgraph/exchanges/get",
     "meta/workgraph/facts",
     "meta/workgraph/get",
     "meta/workgraph/goal/confirm",
@@ -1898,6 +2043,16 @@ const CONSOLE_METHODS_THAT_SERVE_ONE_MOB: &[&str] = &[
     "meta/workgraph/goal/status",
     "meta/workgraph/link",
     "meta/workgraph/list",
+    "meta/workgraph/orders/accept",
+    "meta/workgraph/orders/close",
+    "meta/workgraph/orders/decline",
+    "meta/workgraph/orders/get",
+    "meta/workgraph/orders/list",
+    "meta/workgraph/orders/offer",
+    "meta/workgraph/orders/pairs",
+    "meta/workgraph/orders/pending",
+    "meta/workgraph/orders/sever",
+    "meta/workgraph/orders/withdraw",
     "meta/workgraph/policy/escalate",
     "meta/workgraph/ready",
     "meta/workgraph/release",
@@ -2623,7 +2778,9 @@ const GATING_METHODS_OF_THE_HOST: &[&str] = &[
 /// mob a request names.
 const AGENT_MEMORY_METHODS: &[&str] = &[
     "meta/agent_memory/forget",
+    "meta/agent_memory/forget_in_scope",
     "meta/agent_memory/manifest",
+    "meta/agent_memory/purge",
     "meta/agent_memory/recall",
     "meta/agent_memory/remember",
     "meta/agent_memory/update",
@@ -2789,6 +2946,87 @@ async fn a_second_served_mob_is_served_by_an_arm_that_resolves() {
     );
 }
 
+/// `meta/identity/guidance_status` refuses typed on the stdio dispatch: a
+/// request without an identity is invalid params, an identity the roster
+/// holds no session for is a server-side refusal, and both carry one `data`
+/// shape whose `reason` a caller branches on.
+#[tokio::test]
+async fn the_guidance_read_refuses_typed_on_the_stdio_dispatch() {
+    let host = runtime().await;
+    let without_an_identity = stdio(&host, "meta/identity/guidance_status", json!({})).await;
+    let without_a_session = stdio(
+        &host,
+        "meta/identity/guidance_status",
+        json!({"identity": "review:nobody"}),
+    )
+    .await;
+    host.shutdown().await;
+    let refusal = |answer: &Option<Value>| {
+        answer
+            .as_ref()
+            .and_then(|answer| answer.get("error"))
+            .map(|error| (error["code"].clone(), error["data"].clone()))
+    };
+    assert_eq!(
+        refusal(&without_an_identity),
+        Some((
+            json!(-32602),
+            json!({
+                "kind": "guidance_status_unavailable",
+                "reason": "invalid_identity",
+                "identity": "",
+            })
+        )),
+        "{without_an_identity:?}"
+    );
+    assert_eq!(
+        refusal(&without_a_session),
+        Some((
+            json!(-32000),
+            json!({
+                "kind": "guidance_status_unavailable",
+                "reason": "no_current_session",
+                "identity": "review:nobody",
+            })
+        )),
+        "{without_a_session:?}"
+    );
+}
+
+/// A stored record whose status this build has no wire form for refuses the
+/// whole `meta/identity/guidance_status` read with a reason of its own, as a
+/// server-side refusal in the `data` shape of every other refusal of the
+/// method. No build that names every status it stores reaches it, so the row
+/// is on the door's own answer.
+#[test]
+fn the_guidance_read_refuses_a_status_without_a_wire_form_with_its_own_reason() {
+    let response = super::mob_methods::guidance_status_error_response(
+        json!(7),
+        "review:singleton",
+        &crate::mob_handle_runtime::GuidanceStatusUnavailable::StatusNotOnWire(
+            "work-orders".to_string(),
+        ),
+    );
+    assert!(response.result.is_none(), "a refused read answers nothing");
+    let refused = response.error.expect("the read is refused");
+    assert_eq!(
+        (refused.code, refused.data),
+        (
+            -32000,
+            Some(json!({
+                "kind": "guidance_status_unavailable",
+                "reason": "status_not_on_wire",
+                "identity": "review:singleton",
+            }))
+        )
+    );
+    assert!(
+        refused.message.contains("`work-orders`"),
+        "the message names the guidance: {}",
+        refused.message
+    );
+}
+
 /// The stdio methods whose arms take their identity context from the seam
 /// step that never refuses for want of one: for a mob that is not the
 /// launch mob it hands the context that mob's own entry holds, or none.
@@ -2814,7 +3052,9 @@ pub(super) const STDIO_METHODS_NEVER_REFUSED_FOR_AN_IDENTITY_CONTEXT: &[&str] = 
 /// the source rows keep it equal to the arms.
 pub(super) const STDIO_METHODS_WORKING_WITH_AN_IDENTITY_CONTEXT: &[&str] = &[
     "meta/agent_memory/forget",
+    "meta/agent_memory/forget_in_scope",
     "meta/agent_memory/manifest",
+    "meta/agent_memory/purge",
     "meta/agent_memory/recall",
     "meta/agent_memory/remember",
     "meta/agent_memory/update",
@@ -2829,6 +3069,7 @@ pub(super) const STDIO_METHODS_WORKING_WITH_AN_IDENTITY_CONTEXT: &[&str] = &[
     "meta/force_cancel_member",
     "meta/fork_helper",
     "meta/get_member",
+    "meta/identity/guidance_status",
     "meta/identity/resolved_tools",
     "meta/identity/routing_status",
     "meta/identity/warm",
@@ -5828,6 +6069,280 @@ async fn an_agent_memory_forget_without_a_realm_is_for_the_memory_realm_of_the_m
     let left = memories.both().await;
     if left != (vec!["Of the launch mob".to_string()], Vec::new()) {
         wrong.push(format!("after the second mob's forget: {left:?}"));
+    }
+    memories.shutdown().await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The scope key the two-mob rows of the shared memory calls seed their
+/// records under, in both realms.
+const SHARED_SCOPE_KEY: &str = "mob:shared";
+
+/// The ids those rows seed, each in both realms.
+const SHARED_IDS: [&str; 2] = ["mem-one", "mem-two"];
+
+/// Two records of one shared scope in each of the two realms of
+/// [`TwoMemories`]: the same scope key and the same two ids in the launch
+/// mob's realm and in the second mob's. A store value of its own over the
+/// same directory writes and reads them, as a host's own code would, so
+/// that nothing here goes through the arms the rows ask.
+struct SharedRecords {
+    store: Arc<crate::memory::SqliteAgentMemoryStore>,
+    /// The launch mob's realm, then the second mob's.
+    realms: [String; 2],
+}
+
+impl SharedRecords {
+    async fn seeded(dir: &std::path::Path, realm_of_the_second: &str) -> Self {
+        use crate::memory::records::{MemoryAuthor, MemoryKind, NewMemoryRecord, TrustTier};
+        use crate::memory::staged::{
+            StagedBatchKind, StagedMemoryStore, StagedMutationBatch, StagedOp,
+        };
+        let store = Arc::new(
+            crate::memory::SqliteAgentMemoryStore::open(dir.join("agent-memory"))
+                .expect("agent memory store"),
+        );
+        let realms = ["default".to_string(), realm_of_the_second.to_string()];
+        for realm in &realms {
+            for id in SHARED_IDS {
+                let batch = StagedMutationBatch {
+                    kind: StagedBatchKind::FreshWrite,
+                    realm: realm.clone(),
+                    author: MemoryAuthor::Application,
+                    ops: vec![StagedOp::Create {
+                        id: Some(id.to_string()),
+                        scope: Self::scope(realm),
+                        record: NewMemoryRecord {
+                            kind: MemoryKind::Fact,
+                            title: Self::title(realm, id),
+                            description: "a shared note".to_string(),
+                            body: "The team keeps the standup notes.".to_string(),
+                            tags: vec!["standup".to_string()],
+                            evidence: Vec::new(),
+                            verification: None,
+                        },
+                        trust: TrustTier::AgentObserved,
+                        derived_from: Vec::new(),
+                        rationale: Some("seeded".to_string()),
+                        created_at_ms: None,
+                        updated_at_ms: None,
+                    }],
+                };
+                let token = store.stage(batch).await.expect("stage");
+                store.commit(token).await.expect("commit");
+            }
+        }
+        Self { store, realms }
+    }
+
+    /// The shared scope of the rows' key in `realm`.
+    fn scope(realm: &str) -> crate::memory::records::MemoryScope {
+        crate::memory::records::MemoryScope::Mob {
+            realm: realm.to_string(),
+            mob: SHARED_SCOPE_KEY.to_string(),
+        }
+    }
+
+    /// The title the record `id` of `realm` is seeded with.
+    fn title(realm: &str, id: &str) -> String {
+        format!("Shared {id} of {realm}")
+    }
+
+    /// Retire all four records through the store, as the application.
+    async fn retire_all(&self) {
+        use crate::identity_first::AgentMemoryProvider;
+        for realm in &self.realms {
+            for id in SHARED_IDS {
+                let retired = self
+                    .store
+                    .forget_authored(
+                        &Self::scope(realm),
+                        id,
+                        crate::memory::records::MemoryAuthor::Application,
+                    )
+                    .await
+                    .expect("retire");
+                assert!(retired.deleted, "{id} of {realm} is retired");
+            }
+        }
+    }
+
+    /// The four records as they stand, the launch mob's realm first and
+    /// then the second mob's, each realm's two ids in order: the record's
+    /// status word, and whether its title is the one it was seeded with.
+    async fn read(&self) -> Vec<(&'static str, bool)> {
+        use crate::memory::capabilities::StewardStore;
+        let mut read = Vec::new();
+        for realm in &self.realms {
+            for id in SHARED_IDS {
+                let record = self
+                    .store
+                    .records_by_ids(realm, &[id.to_string()])
+                    .await
+                    .expect("read")
+                    .remove(0);
+                read.push((
+                    record.status.kind_str(),
+                    record.title == Self::title(realm, id),
+                ));
+            }
+        }
+        read
+    }
+}
+
+/// The params of a shared memory call that names `mob`, the rows' scope
+/// key and `memory_id`, and no realm.
+fn shared_call(mob: &str, memory_id: &str) -> Value {
+    json!({
+        "mob_id": mob,
+        "scope": {"kind": "mob", "key": SHARED_SCOPE_KEY},
+        "memory_id": memory_id,
+    })
+}
+
+/// `meta/agent_memory/forget_in_scope` without a `realm` is for the memory
+/// realm of the mob it names. Each realm holds a record of the same shared
+/// scope key under each of two ids. A removal that names the second mob
+/// retires that mob's record and leaves the launch mob's record of the same
+/// key and id as it was; a removal that names the launch mob retires the
+/// launch mob's record and leaves the second mob's.
+#[tokio::test]
+async fn a_forget_in_scope_without_a_realm_is_for_the_memory_realm_of_the_mob_it_names() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let memories = TwoMemories::new(dir.path()).await;
+    let shared = SharedRecords::seeded(dir.path(), &memories.realm_of_the_second).await;
+    let launch_mob = memories.host.mob_id();
+    let mut wrong = Vec::new();
+
+    let of_the_second = memories
+        .ask(
+            "meta/agent_memory/forget_in_scope",
+            shared_call(&memories.second_mob, "mem-one"),
+        )
+        .await;
+    if of_the_second
+        .as_ref()
+        .is_none_or(|answer| answer["result"]["deleted"] != json!(true))
+    {
+        wrong.push(format!(
+            "the second mob's shared record is not retired: {of_the_second:?}"
+        ));
+    }
+    let after_the_second = shared.read().await;
+    if after_the_second
+        != [
+            ("active", true),
+            ("active", true),
+            ("tombstoned", true),
+            ("active", true),
+        ]
+    {
+        wrong.push(format!(
+            "after the removal for the second mob: {after_the_second:?}"
+        ));
+    }
+
+    let of_the_launch = memories
+        .ask(
+            "meta/agent_memory/forget_in_scope",
+            shared_call(&launch_mob, "mem-two"),
+        )
+        .await;
+    if of_the_launch
+        .as_ref()
+        .is_none_or(|answer| answer["result"]["deleted"] != json!(true))
+    {
+        wrong.push(format!(
+            "the launch mob's shared record is not retired: {of_the_launch:?}"
+        ));
+    }
+    let after_the_launch = shared.read().await;
+    if after_the_launch
+        != [
+            ("active", true),
+            ("tombstoned", true),
+            ("tombstoned", true),
+            ("active", true),
+        ]
+    {
+        wrong.push(format!(
+            "after the removal for the launch mob: {after_the_launch:?}"
+        ));
+    }
+    memories.shutdown().await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `meta/agent_memory/purge` without a `realm` is for the memory realm of
+/// the mob it names. Each realm holds a retired record of the same shared
+/// scope key under each of two ids. A purge that names the second mob
+/// blanks that mob's record and leaves the launch mob's record of the same
+/// key and id with its text; a purge that names the launch mob blanks the
+/// launch mob's record and leaves the second mob's.
+#[tokio::test]
+async fn a_purge_without_a_realm_is_for_the_memory_realm_of_the_mob_it_names() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let memories = TwoMemories::new(dir.path()).await;
+    let shared = SharedRecords::seeded(dir.path(), &memories.realm_of_the_second).await;
+    shared.retire_all().await;
+    let launch_mob = memories.host.mob_id();
+    let mut wrong = Vec::new();
+
+    let of_the_second = memories
+        .ask(
+            "meta/agent_memory/purge",
+            shared_call(&memories.second_mob, "mem-one"),
+        )
+        .await;
+    if of_the_second
+        .as_ref()
+        .is_none_or(|answer| answer["result"]["purged"] != json!(true))
+    {
+        wrong.push(format!(
+            "the second mob's shared record is not purged: {of_the_second:?}"
+        ));
+    }
+    let after_the_second = shared.read().await;
+    if after_the_second
+        != [
+            ("tombstoned", true),
+            ("tombstoned", true),
+            ("tombstoned", false),
+            ("tombstoned", true),
+        ]
+    {
+        wrong.push(format!(
+            "after the purge for the second mob: {after_the_second:?}"
+        ));
+    }
+
+    let of_the_launch = memories
+        .ask(
+            "meta/agent_memory/purge",
+            shared_call(&launch_mob, "mem-two"),
+        )
+        .await;
+    if of_the_launch
+        .as_ref()
+        .is_none_or(|answer| answer["result"]["purged"] != json!(true))
+    {
+        wrong.push(format!(
+            "the launch mob's shared record is not purged: {of_the_launch:?}"
+        ));
+    }
+    let after_the_launch = shared.read().await;
+    if after_the_launch
+        != [
+            ("tombstoned", true),
+            ("tombstoned", false),
+            ("tombstoned", false),
+            ("tombstoned", true),
+        ]
+    {
+        wrong.push(format!(
+            "after the purge for the launch mob: {after_the_launch:?}"
+        ));
     }
     memories.shutdown().await;
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

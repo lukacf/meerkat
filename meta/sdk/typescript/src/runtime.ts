@@ -40,6 +40,7 @@ import {
   parseAgentDirectoryPage,
   parseAgentPage,
   parseAgentRecord,
+  parseAgentToolsPage,
   parseIdentityChangePlan,
   parseIdentityChangesHold,
   parseIdentityOperation,
@@ -47,6 +48,7 @@ import {
   parseIdentityWithdrawn,
   planParams,
   settlePreparationParams,
+  toolsReadParams,
   updateAgentParams,
   type AgentChangeOptions,
   type AgentDirectoryPage,
@@ -56,6 +58,8 @@ import {
   type AgentSet,
   type AgentSpec,
   type AgentSummary,
+  type AgentToolsOptions,
+  type AgentToolsPage,
   type CreateAgents,
   type DirectoryOptions,
   type IdentityChange,
@@ -143,9 +147,38 @@ import {
   WaitEndedError,
   WorkGraphUnavailableError,
   WorkGraphConflictError,
+  WORK_ORDER_REFUSED_CODE,
+  WORK_ORDER_EXCHANGE_REFUSED_CODE,
+  WorkOrderRefusedError,
+  parseWorkOrderRefusal,
+  parseWorkOrderExchangeError,
   isRpcError,
   parseAnnouncementRpcError,
 } from "./errors.js";
+import {
+  parseWorkOrderExchange,
+  parseWorkOrderFollowedPairs,
+  parseWorkOrderOutcome,
+  parseWorkOrderPage,
+  parseWorkOrderRead,
+  workOrderListOptionsToDict,
+  workOrderInputToDict,
+  workOrderOfferToDict,
+  workOrderPendingOptionsToDict,
+  type WorkOrderCloseOptions,
+  type WorkOrderCloseOutcome,
+  type WorkOrderExchange,
+  type WorkOrderFollowedPair,
+  type WorkOrderGetOptions,
+  type WorkOrderInputOptions,
+  type WorkOrderListOptions,
+  type WorkOrderOffer,
+  type WorkOrderOutcome,
+  type WorkOrderPage,
+  type WorkOrderPendingOptions,
+  type WorkOrderRead,
+  type WorkOrderReasonInput,
+} from "./work-orders.js";
 import {
   INIT_PROTOCOL_ACCEPTED_THEN_SETTLED,
   InitDeadlineExceeded,
@@ -210,6 +243,7 @@ import {
   parseAgentMemoryRecord,
   parseAgentMemoryRecallResult,
   parseAgentMemoryForgetResult,
+  parseAgentMemoryPurgeResult,
   parseAgentMemoryUpdateResult,
   parseAgentMemoryManifestResult,
   parseMemoryStoreInfo,
@@ -320,6 +354,7 @@ import {
   type AgentMemoryRecord,
   type AgentMemoryRecordMeta,
   type AgentMemoryForgetResult,
+  type AgentMemoryPurgeResult,
   type AgentMemoryUpdateResult,
   type MemoryStoreInfo,
   type MemoryIndexResult,
@@ -480,6 +515,22 @@ function asWireRecord(raw: unknown): Record<string, unknown> {
   return typeof raw === "object" && raw !== null
     ? (raw as Record<string, unknown>)
     : {};
+}
+
+/**
+ * The key of a keyed order write, as the caller gave it. The caller owns
+ * the key: the SDK makes none, so that a retry of a write can only be made
+ * under the key of its first attempt. A key that is no text, or blank, is
+ * refused here and nothing is sent.
+ */
+function workOrderOperationKey(operationKey: unknown): string {
+  if (typeof operationKey !== "string") {
+    throw new TypeError("operationKey must be a string");
+  }
+  if (operationKey.trim() === "") {
+    throw new TypeError("operationKey must not be empty");
+  }
+  return operationKey;
 }
 
 /** JSON-RPC 2.0 "method not found": an older gateway without the method. */
@@ -745,6 +796,26 @@ export interface ForgetAgentMemoryOptions {
    * `memoryId` argument to name the record by this id alone.
    */
   readonly recordId?: string;
+}
+
+/**
+ * A shared memory scope: a mob's by its key (the mob id), or the realm's
+ * own scope. The scopes `forgetAgentMemoryInScope` removes from.
+ */
+export type AgentMemorySharedScopeRef =
+  | { readonly kind: "mob"; readonly key: string }
+  | { readonly kind: "realm" };
+
+/**
+ * The memory scope a purge names: an identity's scope by its key, or a
+ * shared scope.
+ */
+export type AgentMemoryScopeRef =
+  | { readonly kind: "identity"; readonly key: string }
+  | AgentMemorySharedScopeRef;
+
+function agentMemoryScopeWire(scope: AgentMemoryScopeRef): Record<string, unknown> {
+  return scope.kind === "realm" ? { kind: "realm" } : { kind: scope.kind, key: scope.key };
 }
 
 export interface UpdateAgentMemoryOptions {
@@ -1160,6 +1231,30 @@ export class IdentitiesHandle {
   ): Promise<IdentityChangePlan> {
     const params = planParams(change, request);
     return parseIdentityChangePlan(await this.runtime._rpc("meta/identity/plan", params));
+  }
+
+  /**
+   * The tools of one agent, or of a profile alone: every tool family with
+   * what is stored for it, what the agent's next build mounts, what its
+   * member has mounted now and whether that can be used, and each family's
+   * tools (`entries`) with what the profile gives, what the agent's record
+   * adds, and whether the caller may add a tool or hand it back
+   * ({@link AgentToolsPage}).
+   *
+   * Name the agent (`name`), a profile of the mob alone (`profile`: what a
+   * new agent of it would get), or both (the agent as it would stand on
+   * that profile). Refused `identity_unknown` for a name no agent holds and
+   * `profile_unknown` for a profile the mob lacks. It wakes no agent, builds
+   * nothing and writes nothing.
+   *
+   * This is a read. The SDK sends no choice of tools:
+   * {@link IdentitiesHandle.create} and {@link IdentitiesHandle.update}
+   * never name an agent's stored tools, so an update leaves them as they
+   * are.
+   */
+  async tools(options: AgentToolsOptions): Promise<AgentToolsPage> {
+    const params = toolsReadParams(options);
+    return parseAgentToolsPage(await this.runtime._rpc("meta/identity/tools", params));
   }
 }
 
@@ -1687,6 +1782,16 @@ function rpcErrorFromPayload(
     if (refusal !== null) {
       return new MobHostingRefusedError(message, refusal, rid, method, err.data);
     }
+  }
+  if (code === WORK_ORDER_REFUSED_CODE) {
+    const refusal = parseWorkOrderRefusal(err.data);
+    if (refusal !== null) {
+      return new WorkOrderRefusedError(message, refusal, rid, method, err.data);
+    }
+  }
+  if (code === WORK_ORDER_EXCHANGE_REFUSED_CODE) {
+    const exchangeError = parseWorkOrderExchangeError(message, rid, method, err.data);
+    if (exchangeError !== null) return exchangeError;
   }
   if (code === IDENTITY_UNRESUMABLE_CODE) {
     return new IdentityUnresumableError(message, rid, method, err.data);
@@ -3679,9 +3784,11 @@ export class MetaRuntime {
    * left running unmanaged. Call it against a 0.9.15 gateway: on 0.9.9
    * through 0.9.14 a call that fails leaves the agent with the call's low
    * compaction threshold.
-   * A changed instruction that waits for a compaction takes effect with it:
-   * an update answered `applies_after_compaction` because the member's model
-   * takes a system instruction only ahead of the conversation.
+   * Against an earlier gateway a changed instruction that waits for a
+   * compaction takes effect with it: an update answered
+   * `applies_after_compaction` because the member's model takes a system
+   * instruction only ahead of the conversation. The gateway now applies such
+   * a change at the member's next run and needs no compaction for it.
    *
    * `options.floorTokens` is the member's compaction threshold for that one
    * turn, in tokens (gateway default 1024, a positive integer). A
@@ -5413,9 +5520,14 @@ export class MobHandle {
   }
 
   /**
-   * Delete a durable memory record. `memoryId` names one version: a version
-   * an update replaced is withdrawn alone and the record stays recalled.
-   * `options.recordId` names the record: its active version is withdrawn.
+   * Withdraw a record from future recall. `memoryId` names one version: a
+   * version an update replaced is withdrawn alone and the record stays recalled.
+   * `options.recordId` withdraws the active version. If both IDs are given,
+   * they must belong to the same record; pass `null` to use only `recordId`.
+   * With bundled SQLite, keep the successful reply's `memoryId` for purge:
+   * it identifies the revision actually withdrawn. A retry with `deleted: false`
+   * does not recover a lost receipt. With a custom provider that does not return
+   * the retired revision from its write, confirm that revision before purging.
    */
   async forgetAgentMemory(
     identity: string,
@@ -5431,6 +5543,57 @@ export class MobHandle {
     if (options.realm !== undefined) params.realm = options.realm;
     return parseAgentMemoryForgetResult(
       await this._runtime._rpc("meta/agent_memory/forget", params),
+    );
+  }
+
+  /**
+   * Retire a memory record of a shared scope: `{ kind: "mob", key }` (the
+   * mob id) or `{ kind: "realm" }`. The record is tombstoned: no longer
+   * recalled, injected or listed to agents; its text stays in the store
+   * until it is purged. `deleted` is false for an unknown id, a record of
+   * another scope, or a record already tombstoned. An identity's own
+   * records are retired with `forgetAgentMemory`.
+   */
+  async forgetAgentMemoryInScope(
+    scope: AgentMemorySharedScopeRef,
+    memoryId: string,
+    options: ForgetAgentMemoryOptions = {},
+  ): Promise<AgentMemoryForgetResult> {
+    const params: Record<string, unknown> = {
+      scope: agentMemoryScopeWire(scope),
+      memory_id: memoryId,
+    };
+    if (options.realm !== undefined) params.realm = options.realm;
+    return parseAgentMemoryForgetResult(
+      await this._runtime._rpc("meta/agent_memory/forget_in_scope", params),
+    );
+  }
+
+  /**
+   * Blank the content of a tombstoned memory record, for good. The scope is
+   * `{ kind: "identity", key }`, `{ kind: "mob", key }` or
+   * `{ kind: "realm" }`. The record must be tombstoned first (forget it); a
+   * record in any other state is refused. Its title, description, body and
+   * tags are blanked, and so are the earlier versions it replaced; the rows
+   * stay, tombstoned. Copies made from the record (a promotion, a derived
+   * record), any proposal made from it and session transcripts are not
+   * touched.
+   */
+  async purgeAgentMemory(
+    scope: AgentMemoryScopeRef,
+    memoryId: string,
+    options: ForgetAgentMemoryOptions = {},
+  ): Promise<AgentMemoryPurgeResult> {
+    const params: Record<string, unknown> = { memory_id: memoryId };
+    // An identity's record is named as forget names it.
+    if (scope.kind === "identity") {
+      params.identity = scope.key;
+    } else {
+      params.scope = agentMemoryScopeWire(scope);
+    }
+    if (options.realm !== undefined) params.realm = options.realm;
+    return parseAgentMemoryPurgeResult(
+      await this._runtime._rpc("meta/agent_memory/purge", params),
     );
   }
 
@@ -6118,6 +6281,377 @@ export class MobHandle {
     );
     const pruned = asWireRecord(raw).pruned;
     return typeof pruned === "number" ? pruned : 0;
+  }
+
+  // -- Work orders ----------------------------------------------------------
+  //
+  // `meta/workgraph/orders/*` and `meta/workgraph/exchanges/*`. Option
+  // objects are camelCase; the objects of Core's requests (an acceptor's
+  // designation, a subject, terms) are sent as given, in wire form.
+
+  /**
+   * Offer a work order as the host, exactly once under `operationKey`
+   * (`meta/workgraph/orders/offer`).
+   *
+   * `offer` is a {@link WorkOrderOffer} (`workOrderTransfer(...)`,
+   * `workOrderAssign(...)`). Its acceptor is a member of this handle's mob
+   * by name, or Core's designation of another owner of this graph.
+   *
+   * `operationKey` is yours and required: the SDK never makes one. The same
+   * key and offer again resolve `replayed` with the first receipt and write
+   * nothing, so a retry after a lost answer passes the key of the first
+   * attempt; the same key with another offer resolves `conflict`. A refused
+   * offer writes nothing and records no key: the same key is a new attempt
+   * later.
+   *
+   * Rejects with {@link WorkOrderRefusedError} for a refusal. Every failure
+   * on the acceptor's side is the one refusal `authority_not_live`.
+   */
+  async workgraphOrdersOffer(
+    operationKey: string,
+    offer: WorkOrderOffer,
+  ): Promise<WorkOrderOutcome> {
+    const params = workOrderOfferToDict(offer);
+    params.operation_key = workOrderOperationKey(operationKey);
+    return parseWorkOrderOutcome(
+      await this._runtime._rpc("meta/workgraph/orders/offer", params),
+    );
+  }
+
+  /**
+   * One keyed input on an order that exists. The method names the input's
+   * kind; `members` are the input's own, beside the key, the order and the
+   * version that was read.
+   */
+  private async _workgraphOrderInput(
+    method: string,
+    operationKey: string,
+    orderId: string,
+    expectedVersion: number,
+    members: Record<string, unknown>,
+  ): Promise<WorkOrderOutcome> {
+    const key = workOrderOperationKey(operationKey);
+    if (typeof orderId !== "string") throw new TypeError("orderId must be a string");
+    if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 0) {
+      throw new TypeError("expectedVersion must be a non-negative integer");
+    }
+    return parseWorkOrderOutcome(
+      await this._runtime._rpc(method, {
+        operation_key: key,
+        order_id: orderId,
+        expected_version: expectedVersion,
+        ...members,
+      }),
+    );
+  }
+
+  /**
+   * Withdraw an order the host offered, exactly once under `operationKey`
+   * (`meta/workgraph/orders/withdraw`).
+   *
+   * `expectedVersion` is the order's `version` as it was read: an order
+   * that moved since rejects with `stale_order_version`, whose details
+   * carry `current`. `options.reason` says why, if stated: a note, or a
+   * reason object ({@link workOrderReason}). `operationKey` is yours and
+   * required, as for {@link workgraphOrdersOffer}. Only the order's offerer
+   * withdraws it: its acceptor is refused `not_offerer`, and a caller that
+   * is no party of the order `order_not_found`.
+   */
+  async workgraphOrdersWithdraw(
+    operationKey: string,
+    orderId: string,
+    expectedVersion: number,
+    options: WorkOrderInputOptions = {},
+  ): Promise<WorkOrderOutcome> {
+    return this._workgraphOrderInput(
+      "meta/workgraph/orders/withdraw",
+      operationKey,
+      orderId,
+      expectedVersion,
+      workOrderInputToDict(options),
+    );
+  }
+
+  /**
+   * Accept an order offered to the host, exactly once under `operationKey`
+   * (`meta/workgraph/orders/accept`).
+   *
+   * The caller must be the order's intended acceptor: find such orders with
+   * `workgraphOrdersPending({ role: "acceptor" })`. The order's offerer is
+   * refused `not_intended_acceptor`, and a caller that is no party of the
+   * order `order_not_found`. The acceptance of a
+   * transfer moves the whole item to the acceptor; of an assign it creates
+   * the proposed item with the acceptor's claim. An offer that has run out
+   * rejects with `offer_expired`, and an item that moved past the offered
+   * revision with `item_revision_moved`.
+   *
+   * This call accepts for the host as a principal. A mob member accepts its
+   * own orders through its tools, bound to its seat: no call speaks for a
+   * member.
+   */
+  async workgraphOrdersAccept(
+    operationKey: string,
+    orderId: string,
+    expectedVersion: number,
+    options: { readonly extra?: WorkOrderInputOptions["extra"] } = {},
+  ): Promise<WorkOrderOutcome> {
+    return this._workgraphOrderInput(
+      "meta/workgraph/orders/accept",
+      operationKey,
+      orderId,
+      expectedVersion,
+      workOrderInputToDict(options),
+    );
+  }
+
+  /**
+   * Decline an order offered to the host, exactly once under `operationKey`
+   * (`meta/workgraph/orders/decline`).
+   *
+   * `reason` says why: a note for the offerer, or a reason object
+   * ({@link workOrderReason}; an empty one states nothing). The caller must
+   * be the order's intended acceptor, as for {@link workgraphOrdersAccept}.
+   */
+  async workgraphOrdersDecline(
+    operationKey: string,
+    orderId: string,
+    expectedVersion: number,
+    reason: WorkOrderReasonInput,
+    options: { readonly extra?: WorkOrderInputOptions["extra"] } = {},
+  ): Promise<WorkOrderOutcome> {
+    if (reason === undefined || reason === null) {
+      throw new TypeError("reason is required: a note or a reason object");
+    }
+    if (typeof options !== "object" || options === null) {
+      throw new TypeError("options must be an object");
+    }
+    return this._workgraphOrderInput(
+      "meta/workgraph/orders/decline",
+      operationKey,
+      orderId,
+      expectedVersion,
+      workOrderInputToDict({ ...options, reason }),
+    );
+  }
+
+  /**
+   * Close an accepted order the host holds, exactly once under
+   * `operationKey` (`meta/workgraph/orders/close`).
+   *
+   * `outcome` is `completed`, `failed` or `cancelled` (`handed_over` cannot
+   * be requested: a successor order's acceptance records it). `completed`
+   * needs `options.evidence` (`evidence_required` otherwise): each entry is
+   * the id of evidence already recorded on the subject item, or an evidence
+   * object; an id the item does not hold rejects with `evidence_unknown`.
+   * `options.reason` says why, for an unsuccessful closure. `options.result`
+   * is a text for the other party, read as the closure's `result`: Core
+   * takes it only with the outcome `completed` and answers invalid input
+   * otherwise; it is sent only when given, and one that is empty is refused
+   * before anything is sent. It is part of what the key stands for. The
+   * caller must be the order's holder: the acceptor of an accepted order.
+   */
+  async workgraphOrdersClose(
+    operationKey: string,
+    orderId: string,
+    expectedVersion: number,
+    outcome: WorkOrderCloseOutcome | (string & {}),
+    options: WorkOrderCloseOptions = {},
+  ): Promise<WorkOrderOutcome> {
+    if (typeof outcome !== "string") throw new TypeError("outcome must be a string");
+    return this._workgraphOrderInput(
+      "meta/workgraph/orders/close",
+      operationKey,
+      orderId,
+      expectedVersion,
+      workOrderInputToDict(options, outcome),
+    );
+  }
+
+  /**
+   * End an accepted order whose holder is gone, exactly once under
+   * `operationKey` (`meta/workgraph/orders/sever`).
+   *
+   * It ends nothing a live holder holds: while the holder sits in the seat
+   * the order pinned and holds the item, the sever rejects with
+   * `order_state_mismatch` and writes nothing. It commits once the host
+   * knows that seat has ended (the member was reset, respawned or retired)
+   * or the holder's claim on the item is gone. What the commit records
+   * follows from what it finds, never from the request: the receipt's
+   * `input` is `sever` or `lapse`, and the order's state `severed` or
+   * `lapsed`.
+   *
+   * The order's offerer may ask it, and so may an operator of the host: the
+   * host's own connection, which this call uses, is one (read the order's
+   * version with {@link workgraphOrdersGet} first). Without that
+   * standing a caller that is no party of the order is answered
+   * `order_not_found`, as for an order that does not exist.
+   */
+  async workgraphOrdersSever(
+    operationKey: string,
+    orderId: string,
+    expectedVersion: number,
+    options: WorkOrderInputOptions = {},
+  ): Promise<WorkOrderOutcome> {
+    return this._workgraphOrderInput(
+      "meta/workgraph/orders/sever",
+      operationKey,
+      orderId,
+      expectedVersion,
+      workOrderInputToDict(options),
+    );
+  }
+
+  /**
+   * Read one order by its id (`meta/workgraph/orders/get`).
+   *
+   * An order the caller is no party of answers exactly like one that does
+   * not exist (the refusal `order_not_found`), except for an operator of the
+   * host, which reads any one order of the mob by its id. The host's own
+   * connection, which this call uses, is one: that is how the host reads the
+   * version a sever states for an order it is no party of. The exception is
+   * this call's alone: {@link workgraphOrdersList} and
+   * {@link workgraphOrdersPending} list only the orders the caller is a
+   * party of. The key and digest of an input are in the read's decisions
+   * only where the reader made the input.
+   *
+   * `options.exchange` names a pair the caller follows (see
+   * {@link workgraphOrdersPairs}), at the handle of the pair's offering
+   * mob: the read is then of an order that mob sent under the pair, reduced
+   * to what the other side of the pair is told, and it says
+   * `notYetCarried` where the host has not carried the offer yet. It is
+   * sent only when given. A pair the caller does not follow here is
+   * answered exactly as a pair that does not exist.
+   */
+  async workgraphOrdersGet(
+    orderId: string,
+    options: WorkOrderGetOptions = {},
+  ): Promise<WorkOrderRead> {
+    if (typeof orderId !== "string") throw new TypeError("orderId must be a string");
+    if (typeof options !== "object" || options === null || Array.isArray(options)) {
+      throw new TypeError("options must be an object");
+    }
+    const params: Record<string, unknown> = { order_id: orderId };
+    if (options.exchange !== undefined) {
+      if (typeof options.exchange !== "string") {
+        throw new TypeError("exchange must be a string: a pair's id");
+      }
+      params.exchange = options.exchange;
+    }
+    return parseWorkOrderRead(await this._runtime._rpc("meta/workgraph/orders/get", params));
+  }
+
+  /**
+   * List the host's orders through Core's filter
+   * (`meta/workgraph/orders/list`). See {@link WorkOrderListOptions}.
+   *
+   * At the handle of a pair's offering mob, a list that names a pair the
+   * caller follows in `options.exchange` (see {@link workgraphOrdersPairs})
+   * and selects by nothing else lists the orders that mob sent under the
+   * pair, each reduced to what the other side of the pair is told; the
+   * page's `notYetCarried` then names those among them the host has not
+   * carried yet. A filter that selects by anything else beside the pair is
+   * served as the caller's own list.
+   */
+  async workgraphOrdersList(options?: WorkOrderListOptions): Promise<WorkOrderPage> {
+    return parseWorkOrderPage(
+      await this._runtime._rpc(
+        "meta/workgraph/orders/list",
+        workOrderListOptionsToDict(options),
+      ),
+    );
+  }
+
+  /**
+   * List the host's orders that are still offered
+   * (`meta/workgraph/orders/pending`).
+   *
+   * `options.role` is the part the caller plays in them: `offerer` (offered
+   * by it) or `acceptor` (offered to it: the orders it may accept or
+   * decline). It is sent only when given; the gateway reads `offerer`
+   * otherwise.
+   * An order listed here can have run out: read each order's `standing`.
+   */
+  async workgraphOrdersPending(options?: WorkOrderPendingOptions): Promise<WorkOrderPage> {
+    return parseWorkOrderPage(
+      await this._runtime._rpc(
+        "meta/workgraph/orders/pending",
+        workOrderPendingOptionsToDict(options),
+      ),
+    );
+  }
+
+  /**
+   * List the pairs of the host's exchange in force that name this handle's
+   * mob and that the caller follows (`meta/workgraph/orders/pairs`).
+   *
+   * A caller follows a pair where it may view both of its mobs; the host's
+   * own connection, which this call uses, follows every pair. Each pair
+   * comes with its id, the host's label for it, its two mobs and the side
+   * this mob is on. The id is what {@link workgraphOrdersList} and
+   * {@link workgraphOrdersGet} take as `exchange`, at the handle of the
+   * pair's offering mob. A caller that follows none reads an empty list, as
+   * on a host that declared no pair. The call sends no params and writes
+   * nothing.
+   */
+  async workgraphOrdersPairs(): Promise<readonly WorkOrderFollowedPair[]> {
+    return parseWorkOrderFollowedPairs(
+      await this._runtime._rpc("meta/workgraph/orders/pairs", {}),
+    );
+  }
+
+  /**
+   * Read the host's applied exchange declaration
+   * (`meta/workgraph/exchanges/get`): its rows, and for each member a row
+   * names, as its acceptor (`members`) or as one that may offer under it
+   * (`offerers`), whether an apply made in this load of its mob pinned its
+   * seat, and why not otherwise.
+   *
+   * The exchange is the host's own, one for all its mobs: every handle reads
+   * the same one.
+   */
+  async workgraphExchangesGet(): Promise<WorkOrderExchange> {
+    return parseWorkOrderExchange(
+      await this._runtime._rpc("meta/workgraph/exchanges/get", {}),
+    );
+  }
+
+  /**
+   * Apply an exchange declaration and pin, for this load of its mob, the
+   * seat each member a row names has now, as its acceptor or as one that
+   * may offer under it (`meta/workgraph/exchanges/apply`).
+   *
+   * `declaration` is the declaration as TOML text. `options.revision`, when
+   * given, must be the declaration's own revision: a guard against applying
+   * another text than the one meant. Resolves the applied declaration with
+   * `outcome` `applied`, or `unchanged` for the declaration that was applied
+   * already; either way its members are pinned again, which is how a member
+   * seated after an apply, or a mob loaded again, is reached.
+   *
+   * Host call only: the gateway serves it on the host's connection and on
+   * no other surface. Rejects with {@link WorkOrderExchangeError}: an older
+   * revision or other content under the applied revision is
+   * {@link WorkOrderExchangeApplyRefusedError}, and nothing changed.
+   */
+  async workgraphExchangesApply(
+    declaration: string,
+    options: { readonly revision?: number } = {},
+  ): Promise<WorkOrderExchange> {
+    if (typeof declaration !== "string") {
+      throw new TypeError("declaration must be the exchange declaration as TOML text");
+    }
+    if (typeof options !== "object" || options === null) {
+      throw new TypeError("options must be an object");
+    }
+    const params: Record<string, unknown> = { declaration };
+    if (options.revision !== undefined) {
+      if (!Number.isSafeInteger(options.revision)) {
+        throw new TypeError("revision must be an integer");
+      }
+      params.revision = options.revision;
+    }
+    return parseWorkOrderExchange(
+      await this._runtime._rpc("meta/workgraph/exchanges/apply", params),
+    );
   }
 
   // -- Mob announcements ---------------------------------------------------

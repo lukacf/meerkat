@@ -291,6 +291,8 @@ from .types import (
     ServerCapabilities,
     SessionExternalEventParams,
     SessionForkResult,
+    SessionGuidanceStatusParams,
+    SessionGuidanceStatusResult,
     SessionInputStateParams,
     SessionInputStateResult,
     SessionInstructionStatusParams,
@@ -342,6 +344,12 @@ from .types import (
     WorkItem,
     WorkItemFilter,
     WorkItemsResult,
+    WorkOrderFilter,
+    WorkOrderIdParams,
+    WorkOrderRead,
+    WorkOrdersResult,
+    WorkRegisterReadParams,
+    WorkRegisterReadback,
     WorkWaitStatusPage,
     WorkWaitStatusRequest,
 )
@@ -1971,3 +1979,35 @@ class RpcRequest(Protocol):
         params: MobReleaseMemberParams,
         /,
     ) -> Awaitable[MobReleaseMemberResult]: ...
+
+    @overload
+    def __call__(
+        self,
+        method: Literal["workgraph/orders/get"],
+        params: WorkOrderIdParams,
+        /,
+    ) -> Awaitable[WorkOrderRead]: ...
+
+    @overload
+    def __call__(
+        self,
+        method: Literal["workgraph/orders/list"],
+        params: WorkOrderFilter,
+        /,
+    ) -> Awaitable[WorkOrdersResult]: ...
+
+    @overload
+    def __call__(
+        self,
+        method: Literal["workgraph/register/read"],
+        params: WorkRegisterReadParams,
+        /,
+    ) -> Awaitable[WorkRegisterReadback]: ...
+
+    @overload
+    def __call__(
+        self,
+        method: Literal["session/guidance_status"],
+        params: SessionGuidanceStatusParams,
+        /,
+    ) -> Awaitable[SessionGuidanceStatusResult]: ...

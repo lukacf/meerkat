@@ -4,6 +4,7 @@
 // owner stays the authority: the panel checks a cell with
 // `meta/access/preview` before calling it verified.
 
+import { TOOLS_ASSIGN_ACTION, toolsAssignEntryTool } from "../lib/access-actions";
 import type { ConsoleAccessConfig, ConsoleAccessRule } from "../types";
 
 /** A column of the matrix: a family of permissions people think of as one. */
@@ -26,7 +27,7 @@ export const ACCESS_FAMILIES: readonly AccessFamily[] = [
       "agent.identity.create", "agent.identity.manage", "agent.identity.remove",
     ],
   },
-  { id: "tools", label: "Tools", actions: ["agent.tool_grants.manage"] },
+  { id: "tools", label: "Tools", actions: ["agent.tool_grants.manage", TOOLS_ASSIGN_ACTION] },
   {
     id: "approvals",
     label: "Approvals",
@@ -38,7 +39,7 @@ export const ACCESS_FAMILIES: readonly AccessFamily[] = [
     actions: [
       "agent.memory.read", "agent.memory.write", "agent.memory.delete", "agent.memory.admin",
       "operator.memory.read", "operator.memory.read_any", "mob.memory.read", "mob.memory.propose",
-      "mob.memory.commit",
+      "mob.memory.commit", "mob.memory.delete",
       "memory.quarantine.review",
     ],
   },
@@ -93,6 +94,63 @@ export interface ActionVerdict {
   rule?: ConsoleAccessRule;
   /** Deny rules that cut an allow down to some agents. */
   except?: readonly ConsoleAccessRule[];
+  /** For the permission to add single tools: the tools the allow rules
+   * list, without the ones a deny rule lists for every agent. A rule gives
+   * the tools it lists and no other, so this permission is never "all" for
+   * anyone but an admin. */
+  units?: readonly string[];
+}
+
+/** The tools a rule lists, each once: the text after the colon of its
+ * action entries of the form `agent.tools.assign:<tool name>`, as it
+ * stands. An entry with nothing after the colon lists none. */
+export function ruleUnits(rule: Pick<ConsoleAccessRule, "actions">): string[] {
+  const units = rule.actions.map(toolsAssignEntryTool).filter((unit): unit is string => unit !== null);
+  return [...new Set(units)];
+}
+
+/** Whether a rule names the permission to add single tools without a
+ * tool: by its name, or by a pattern that matches it ("*", "agent.*",
+ * "agent.tools.*"). Such an entry names no tool: an allow rule gives none
+ * by it, and a deny rule denies every tool by it, also where it lists
+ * tools beside it. */
+export function ruleNamesToolsAssign(rule: Pick<ConsoleAccessRule, "actions">): boolean {
+  return rule.actions.some((pattern) => actionPatternMatches(pattern, TOOLS_ASSIGN_ACTION));
+}
+
+/** Whether a rule is one that says something of adding single tools: it
+ * names that permission, by name or by a pattern, or lists a tool. */
+export function ruleAssignsTools(rule: Pick<ConsoleAccessRule, "actions">): boolean {
+  return ruleNamesToolsAssign(rule) || ruleUnits(rule).length > 0;
+}
+
+/** Whether a rule is about `action`: an entry of it matches the action,
+ * or, for adding single tools, the rule lists a tool. A rule that only
+ * lists tools is a rule about that permission. */
+function ruleMatchesAction(rule: Pick<ConsoleAccessRule, "actions">, action: string): boolean {
+  if (rule.actions.some((pattern) => actionPatternMatches(pattern, action))) return true;
+  return action === TOOLS_ASSIGN_ACTION && ruleUnits(rule).length > 0;
+}
+
+/** The permissions and patterns a rule names, as its entries stand, with
+ * the tools it lists read as the one permission they are of: its key, once,
+ * where the first of them (or the key itself) stands. What a card and the
+ * editor show of a rule's entries: a tool is never shown as a permission. */
+export function rulePermissions(rule: Pick<ConsoleAccessRule, "actions">): string[] {
+  const permissions: string[] = [];
+  for (const entry of rule.actions) {
+    const permission = toolsAssignEntryTool(entry) === null ? entry : TOOLS_ASSIGN_ACTION;
+    if (permission === TOOLS_ASSIGN_ACTION && permissions.includes(permission)) continue;
+    permissions.push(permission);
+  }
+  return permissions;
+}
+
+/** Whether an allow rule gives nothing of a permission: only the rule for
+ * adding single tools that lists no tool. A deny rule always denies: one
+ * that names the permission without a tool denies every tool. */
+function allowGivesNothing(rule: ConsoleAccessRule, action: string): boolean {
+  return action === TOOLS_ASSIGN_ACTION && rule.effect !== "deny" && ruleUnits(rule).length === 0;
 }
 
 export interface CellVerdict {
@@ -110,9 +168,13 @@ export function actionPatternMatches(pattern: string, action: string): boolean {
 }
 
 /** Whether a pattern is one the owner accepts against its permission list:
- * "*", a "prefix.*" that matches a listed permission, or a listed name. */
+ * "*", a "prefix.*" that matches a listed permission, a listed name, or an
+ * entry about one tool (`agent.tools.assign:<tool name>`) where the list
+ * holds the permission to add single tools. The owner takes any text after
+ * the colon; an entry of that form with nothing after it is none. */
 export function actionPatternIsKnown(pattern: string, catalog: readonly string[]): boolean {
   if (pattern === "*") return true;
+  if (toolsAssignEntryTool(pattern) !== null) return catalog.includes(TOOLS_ASSIGN_ACTION);
   if (pattern.endsWith(".*")) return catalog.some((action) => actionPatternMatches(pattern, action));
   return catalog.includes(pattern);
 }
@@ -153,7 +215,8 @@ export function ruleApplies(rule: ConsoleAccessRule, principal: AccessPrincipal)
 
 export function actionVerdict(rules: readonly ConsoleAccessRule[], principal: AccessPrincipal, action: string): ActionVerdict {
   if (principal.kind === "admins") return { action, state: "all" };
-  const matching = rules.filter((rule) => ruleApplies(rule, principal) && rule.actions.some((pattern) => actionPatternMatches(pattern, action)));
+  const matching = rules.filter((rule) => ruleApplies(rule, principal) && ruleMatchesAction(rule, action));
+  if (action === TOOLS_ASSIGN_ACTION) return assignVerdict(matching);
   const denies = matching.filter((rule) => rule.effect === "deny");
   const allows = matching.filter((rule) => rule.effect !== "deny");
   const wholeDeny = denies.find((rule) => !hasResourceSelector(rule));
@@ -162,6 +225,35 @@ export function actionVerdict(rules: readonly ConsoleAccessRule[], principal: Ac
   if (wholeAllow) return denies.length ? { action, state: "some", rule: wholeAllow, except: denies } : { action, state: "all", rule: wholeAllow };
   if (allows.length) return { action, state: "some", rule: allows[0], except: denies.length ? denies : undefined };
   return { action, state: "none" };
+}
+
+/**
+ * How adding single tools comes out for the rules that apply to a row and
+ * are about that permission. A rule is about the tools it lists (its
+ * entries `agent.tools.assign:<tool name>`); the permission without a
+ * tool, by name or by a pattern, names none. So an allow rule that lists
+ * no tool gives no tool, and a deny rule that names the permission without
+ * a tool denies every tool, whatever it lists beside it. A deny for every
+ * agent that does so denies it whole; otherwise the tools the allow rules
+ * list are given, without the ones a deny for every agent lists, and that
+ * is never more than "some": no rule gives every tool. A deny on some
+ * agents only, or of some of the tools, is an exception.
+ */
+function assignVerdict(matching: readonly ConsoleAccessRule[]): ActionVerdict {
+  const action = TOOLS_ASSIGN_ACTION;
+  const denies = matching.filter((rule) => rule.effect === "deny");
+  const allows = matching.filter((rule) => rule.effect !== "deny" && !allowGivesNothing(rule, action));
+  const wholeDeny = denies.find((rule) => !hasResourceSelector(rule) && ruleNamesToolsAssign(rule));
+  if (wholeDeny) return { action, state: "denied", rule: wholeDeny };
+  const deniedEverywhere = new Set(denies.filter((rule) => !hasResourceSelector(rule)).flatMap(ruleUnits));
+  const units = [...new Set(allows.flatMap(ruleUnits))].filter((unit) => !deniedEverywhere.has(unit)).sort();
+  if (units.length === 0) {
+    // Every tool an allow lists is denied again, for every agent.
+    const deny = denies.find((rule) => !hasResourceSelector(rule));
+    return allows.length && deny ? { action, state: "denied", rule: deny } : { action, state: "none" };
+  }
+  const rule = allows.find((allow) => !hasResourceSelector(allow)) ?? allows[0];
+  return { action, state: "some", rule, units, ...(denies.length ? { except: denies } : {}) };
 }
 
 /** One cell: every permission of the family allowed on every agent (all),
@@ -265,9 +357,23 @@ function denyCoversScope(deny: ConsoleAccessRule, allow: ConsoleAccessRule): boo
   return covers(deny.agents, allow.agents) && covers(deny.roles, allow.roles) && covers(labels(deny), labels(allow));
 }
 
-/** The permissions a rule names, expanded against the owner's list. */
+/** Whether a deny rule takes `action` away from an allow rule it reaches.
+ * For adding single tools the two are about the tools they list: a deny
+ * that names the permission without a tool takes every tool, and one that
+ * only lists tools takes the permission only where it lists every tool the
+ * allow gives. */
+function denyTakes(deny: ConsoleAccessRule, allow: ConsoleAccessRule, action: string): boolean {
+  if (action !== TOOLS_ASSIGN_ACTION) return true;
+  if (ruleNamesToolsAssign(deny)) return true;
+  const denied = ruleUnits(deny);
+  return ruleUnits(allow).every((unit) => denied.includes(unit));
+}
+
+/** The permissions a rule is about, expanded against the owner's list. An
+ * allow rule for adding single tools that lists no tool gives nothing of
+ * it, and does not name it here; a rule that only lists tools does. */
 export function ruleActions(rule: ConsoleAccessRule, catalog: readonly string[]): string[] {
-  return catalog.filter((action) => rule.actions.some((pattern) => actionPatternMatches(pattern, action)));
+  return catalog.filter((action) => ruleMatchesAction(rule, action) && !allowGivesNothing(rule, action));
 }
 
 export function ruleCoverage(rule: ConsoleAccessRule, rules: readonly ConsoleAccessRule[], catalog: readonly string[]): RuleCoverage {
@@ -275,13 +381,13 @@ export function ruleCoverage(rule: ConsoleAccessRule, rules: readonly ConsoleAcc
   if (rule.effect === "deny") {
     const overrides = rules
       .filter((other) => other.id !== rule.id && other.effect !== "deny" && denyCoversScope(rule, other))
-      .map((other) => ({ rule: other, actions: ruleActions(other, catalog).filter((action) => own.includes(action)) }))
+      .map((other) => ({ rule: other, actions: ruleActions(other, catalog).filter((action) => own.includes(action) && denyTakes(rule, other, action)) }))
       .filter((overlap) => overlap.actions.length > 0);
     return { shadowed: false, deniedBy: [], overrides };
   }
   const deniedBy = rules
     .filter((other) => other.id !== rule.id && other.effect === "deny" && denyCoversScope(other, rule))
-    .map((other) => ({ rule: other, actions: own.filter((action) => ruleActions(other, catalog).includes(action)) }))
+    .map((other) => ({ rule: other, actions: own.filter((action) => ruleActions(other, catalog).includes(action) && denyTakes(other, rule, action)) }))
     .filter((overlap) => overlap.actions.length > 0);
   const denied = new Set(deniedBy.flatMap((overlap) => overlap.actions));
   return { shadowed: own.length > 0 && own.every((action) => denied.has(action)), deniedBy, overrides: [] };

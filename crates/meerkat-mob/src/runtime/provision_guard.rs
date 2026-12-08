@@ -1329,6 +1329,7 @@ mod tests {
             direct_member_incarnation: None,
             held_bound: None,
             continuity_intent: crate::runtime::SpawnContinuityIntent::Ephemeral,
+            member_generation: None,
         };
 
         let failure = provisioner

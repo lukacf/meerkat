@@ -7887,6 +7887,17 @@ pub(super) struct PendingSpawn {
     /// consumed verbatim by BeginSpawnExec. Session-backed local spawns keep
     /// this absent and mint at finalization as before.
     pub(super) local_direct_spawn: Option<LocalDirectSpawnExec>,
+    /// The generation a session-backed local spawn's build was made for: the
+    /// one MobMachine answered when the spawn was staged, read without
+    /// changing anything (`ComputeRespawnGeneration`, the probe the spawn
+    /// admission preview makes at the same point). The build binds the
+    /// member's WorkGraph service to the member in that seat. It reserves
+    /// nothing: finalization still mints the generation, and a spawn whose
+    /// minted generation is another one is rolled back, since its build
+    /// names a seat the member does not hold. `None` for every other spawn
+    /// and where the probe gave no answer; the member's service then stays
+    /// unbound.
+    pub(super) build_generation: Option<crate::ids::Generation>,
     /// Remote (host-materialized) spawn facts opened at enqueue; `None`
     /// for every local/external path.
     pub(super) remote: Option<Box<RemoteSpawnExec>>,
@@ -7900,6 +7911,44 @@ pub(super) struct PendingSpawn {
 pub(super) struct LocalDirectSpawnExec {
     pub(super) generation: crate::ids::Generation,
     pub(super) fence_token: crate::ids::FenceToken,
+}
+
+/// A row's way to make ONE spawn's build name another generation than its
+/// finalization mints (`PendingSpawn::build_generation`). No sequence of mob
+/// operations produces that, so the row that shows the rollback asks for it
+/// here. Test builds only.
+#[cfg(test)]
+pub(super) mod build_generation_skew_for_test {
+    use std::collections::BTreeSet;
+    use std::sync::{Mutex, PoisonError};
+
+    static SKEWED: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
+
+    /// Skew the build generation of the next session-backed spawn of
+    /// `identity` in mob `mob_id`, once.
+    pub(in crate::runtime) fn skew_next_build(mob_id: &str, identity: &str) {
+        SKEWED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((mob_id.to_string(), identity.to_string()));
+    }
+
+    /// `generation`, or the one after it where a skew was asked for.
+    pub(super) fn apply(
+        mob_id: &str,
+        identity: &str,
+        generation: crate::ids::Generation,
+    ) -> crate::ids::Generation {
+        let skewed = SKEWED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(mob_id.to_string(), identity.to_string()));
+        if skewed {
+            generation.next().unwrap_or(generation)
+        } else {
+            generation
+        }
+    }
 }
 
 /// Provisioning material that is cheap enough to prepare while the actor owns
@@ -7941,7 +7990,7 @@ struct DeferredResumeProvision {
     fork_source: Option<meerkat_core::ForkBuildSource>,
     additional_instructions: Option<Vec<String>>,
     shell_env: Option<std::collections::HashMap<String, String>>,
-    inherited_tool_filter: Option<meerkat_core::InheritedToolVisibilityAuthority>,
+    tool_handoff: super::identity_change::ResumeToolHandoff,
     tool_access_policy: Option<meerkat_core::ops::ToolAccessPolicy>,
     tool_dispatch_admission: Option<Arc<dyn meerkat_core::ToolDispatchAdmission>>,
     web_search_override: meerkat_core::ToolCategoryOverride,
@@ -7963,6 +8012,11 @@ struct DeferredResumeProvision {
     ops_registry: Option<Arc<dyn meerkat_core::ops_lifecycle::OpsLifecycleRegistry>>,
     generated_self_owned_operation_owner: Option<SessionId>,
     direct_member_incarnation: Option<super::bridge_protocol::BridgeDirectMemberIncarnation>,
+    /// The generation of the member incarnation this recipe rebuilds or
+    /// builds, for the provision request
+    /// (`ProvisionMemberRequest::member_generation`): the roster entry's, for
+    /// a rebuild of a seated member. `None` where the caller holds none.
+    member_generation: Option<crate::ids::Generation>,
     /// The incarnation's continuity intent, for the provision request.
     continuity_intent: super::handle::SpawnContinuityIntent,
     /// The auth binding the member's current spec names (the host
@@ -8020,6 +8074,16 @@ impl SpawnProvisionInput {
         }
     }
 
+    /// Name the generation of the incarnation this provision builds: the one
+    /// MobMachine answered for the spawn when it was staged
+    /// (`PendingSpawn::build_generation`).
+    fn install_member_generation(&mut self, generation: crate::ids::Generation) {
+        match self {
+            Self::Ready(request) => request.member_generation = Some(generation),
+            Self::DeferredResume(deferred) => deferred.member_generation = Some(generation),
+        }
+    }
+
     async fn into_request(
         self,
         session_service: Arc<dyn MobSessionService>,
@@ -8051,7 +8115,7 @@ impl DeferredResumeProvision {
             fork_source,
             additional_instructions,
             shell_env,
-            inherited_tool_filter,
+            tool_handoff,
             tool_access_policy,
             tool_dispatch_admission,
             web_search_override,
@@ -8070,6 +8134,7 @@ impl DeferredResumeProvision {
             ops_registry,
             generated_self_owned_operation_owner,
             direct_member_incarnation,
+            member_generation,
             continuity_intent,
             auth_binding,
         } = *self;
@@ -8080,6 +8145,8 @@ impl DeferredResumeProvision {
             .map_err(MobError::from)?
             .into_authorized()
             .map_err(super::session_service::SessionResumeRejection::into_mob_error)?;
+        let inherited_tool_filter =
+            tool_handoff.for_session(&authorized_resume.session, &resume_id)?;
         let stored_session = *authorized_resume.session.clone();
 
         let mut config = build::build_resumed_agent_config(build::BuildResumedAgentConfigParams {
@@ -8138,6 +8205,7 @@ impl DeferredResumeProvision {
             direct_member_incarnation,
             held_bound: None,
             continuity_intent,
+            member_generation,
         };
         let materialized_session_id = admit_bridge_session_for_spawn(&mut request.create_session);
         if materialized_session_id != resume_id {
@@ -9917,7 +9985,7 @@ pub(super) enum ExplicitResumeLiveObservation {
     AlreadyLive,
     DurableMissing,
     DurablePresent {
-        profile: Result<Box<crate::profile::Profile>, MobError>,
+        profile: Result<Box<super::identity_change::RebuildToolProfile>, MobError>,
     },
 }
 
@@ -17858,6 +17926,7 @@ impl MobActor {
             member_build_preparer: self.member_residency.build_preparer.clone(),
             #[cfg(not(feature = "runtime-adapter"))]
             member_build_preparer: None,
+            work_register_records: Arc::clone(&self.member_residency.work_register_records),
         }
     }
 
@@ -19343,6 +19412,41 @@ impl MobActor {
         agent_identity: &AgentIdentity,
     ) -> Result<crate::ids::Generation, MobError> {
         self.compute_respawn_generation(agent_identity)
+    }
+
+    /// The generation a session-backed local spawn's build is made for
+    /// (`PendingSpawn::build_generation`): MobMachine's answer for the
+    /// identity's next generation as the spawn is staged, a read that
+    /// changes nothing. `None` for a binding that builds no local session
+    /// here, and where MobMachine gives no answer (finalization then reports
+    /// its own mint's refusal); the build stays unbound from a seat.
+    fn probe_session_build_generation(
+        &self,
+        agent_identity: &AgentIdentity,
+        binding: &crate::RuntimeBinding,
+    ) -> Option<crate::ids::Generation> {
+        if !matches!(binding, crate::RuntimeBinding::Session) {
+            return None;
+        }
+        match self.mint_spawn_generation(agent_identity) {
+            Ok(generation) => {
+                #[cfg(test)]
+                let generation = build_generation_skew_for_test::apply(
+                    self.definition.id.as_str(),
+                    agent_identity.as_str(),
+                    generation,
+                );
+                Some(generation)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    agent_identity = %agent_identity,
+                    %error,
+                    "no generation was read for the spawn's build; its WorkGraph service stays unbound"
+                );
+                None
+            }
+        }
     }
 
     /// Read-only MobMachine probe for the next monotone generation. The
@@ -23056,18 +23160,6 @@ impl MobActor {
         0
     }
 
-    /// What is in flight, for a close and for an observation alike: the
-    /// actor's own busy counts and, only when those are idle, the members'
-    /// native accepted work. One computation, so an observation reads what
-    /// a close is decided on.
-    async fn admission_in_flight(&self, deferred_commands: &VecDeque<RoutedMobCommand>) -> MobBusy {
-        let mut busy = self.admission_busy(deferred_commands);
-        if busy.is_idle() {
-            busy.runs = self.native_accepted_work().await;
-        }
-        busy
-    }
-
     /// Decide one close on the serialized admission path. Mob-admitted work
     /// only enters through this actor, so nothing is admitted between the
     /// native observation and the decision; owner acquisition and the close
@@ -23097,7 +23189,11 @@ impl MobActor {
         request: super::admission_close::CloseRequest,
         deferred_commands: &VecDeque<RoutedMobCommand>,
     ) -> super::admission_close::CloseDecision {
-        let busy = self.admission_in_flight(deferred_commands).await;
+        let mut busy = self.admission_busy(deferred_commands);
+        // A close already prevented by actor work need not wait on a member.
+        if busy.is_idle() {
+            busy.runs = self.native_accepted_work().await;
+        }
         let ownership = Arc::clone(&self.ownership);
         let work_guards = self.work_guards.clone();
         let counts_guards = matches!(
@@ -23123,9 +23219,14 @@ impl MobActor {
 
     /// Observe, on the serialized admission path, the facts a close is
     /// decided on, and decide nothing: the actor's own busy counts, the
-    /// members' native accepted work when those are idle, the foreground
-    /// leases and why admission is closed when it is. Nothing is closed,
-    /// and no owner is taken.
+    /// members' native accepted work when no run is counted and nothing is
+    /// parked ahead of admission, the foreground leases and why admission is
+    /// closed when it is. Nothing is closed, and no owner is taken.
+    ///
+    /// A delivery held before its admission is already counted (parked
+    /// admission), and its member's session may be held by that very write:
+    /// the observation then does not ask the members, and answers at once
+    /// with the counts it has.
     ///
     /// On a running mob with admission open, whose released counts are idle
     /// and whose machine holds nothing, the observation also runs the idle
@@ -23147,7 +23248,16 @@ impl MobActor {
         deferred_commands: &VecDeque<RoutedMobCommand>,
         command_rx: &mpsc::Receiver<RoutedMobCommand>,
     ) -> super::admission_close::MobIdleObservation {
-        let busy = self.admission_in_flight(deferred_commands).await;
+        let mut busy = self.admission_busy(deferred_commands);
+        // An unresolved kickoff can be both a roster transition and a member
+        // session with an admitted turn. Read the latter from its owner; a
+        // roster transition alone is not proof of a run. A delivery held
+        // before its admission is already counted as parked, and its
+        // member's session may be held by that very write: asking the
+        // member would wait behind it, so the observation does not ask.
+        if busy.runs == 0 && busy.parked_admission == 0 {
+            busy.runs = self.native_accepted_work().await;
+        }
         let machine_held = self.dsl_authority.state().held_work_for_idle_observation();
         let phase = self.state();
         let (closed, leases) = self.ownership.closed_and_leases();
@@ -24673,7 +24783,12 @@ impl MobActor {
                 failed.push((entry.agent_identity.clone(), error));
                 continue;
             }
-            entry.effective_profile_override = restore_spec.override_profile.clone();
+            // The record keeps no copy of a council source restriction,
+            // whoever supplied the profile (see `member_record_of`).
+            entry.effective_profile_override = restore_spec
+                .override_profile
+                .as_ref()
+                .map(crate::council_restriction::member_record_of);
             entry.effective_model_override = restore_spec.model_override.clone();
             entry.labels = restore_spec
                 .labels
@@ -24858,6 +24973,9 @@ impl MobActor {
         let provisioner = Arc::clone(&self.provisioner);
         let definition = Arc::clone(&self.definition);
         let profiles = self.realm_profile_store.clone();
+        // A store-owned member's rebuild reads its row's tool overrides, as
+        // every build of it does.
+        let row_store = self.store_owned_row_store(&work.rebuild.entry.agent_identity, false);
         let command_tx = self.command_tx.clone();
         let idle_marks = Arc::clone(&self.idle_marks);
         self.spawn_work("explicit_resume_member_observation", async move {
@@ -24940,15 +25058,15 @@ impl MobActor {
                     return Ok(ExplicitResumeLiveObservation::DurableMissing);
                 }
                 let entry = &work.rebuild.entry;
-                let profile = match entry.effective_profile_override.clone() {
-                    Some(profile) => Ok(profile),
-                    None => {
-                        definition
-                            .resolve_profile(&entry.role, profiles.as_ref())
-                            .await
-                    }
-                }
-                .map(|mut profile| {
+                // The row's tool overrides, read for this rebuild: one the
+                // store cannot serve, or this build cannot read, fails the
+                // member's rebuild as a profile that cannot be resolved
+                // does, and the member is never rebuilt on its bare profile.
+                let profile = async {
+                    let mut profile = match entry.effective_profile_override.clone() {
+                        Some(profile) => profile,
+                        None => definition.resolve_profile(&entry.role, profiles.as_ref()).await?,
+                    };
                     if let Some(model) = entry.effective_model_override.as_ref() {
                         profile.model.clone_from(model);
                     }
@@ -24956,8 +25074,12 @@ impl MobActor {
                         &mut profile,
                         work.rebuild.restore_spec.resume_provider_params.as_ref(),
                     );
-                    Box::new(profile)
-                });
+                    let inputs = super::identity_change::RebuildToolInputs::read(
+                        profile, &definition, row_store.as_ref(), entry, service.as_ref(), session_id,
+                    ).await?;
+                    inputs.compose(&definition, work.rebuild.restore_spec.inherited_tool_filter.as_ref())
+                        .map(Box::new)
+                }.await;
                 Ok(ExplicitResumeLiveObservation::DurablePresent { profile })
             }
             .await;
@@ -29652,6 +29774,37 @@ impl MobActor {
                 ),
             )),
         }
+    }
+
+    /// The mob's identity store when `identity` is a store-owned entry, or
+    /// when its seat holds created custody (`created_custody`): the store a
+    /// build of its member reads its row's tool overrides from. `None` for
+    /// any other member, whose builds read no row.
+    pub(super) fn store_owned_row_store(
+        &self,
+        identity: &AgentIdentity,
+        created_custody: bool,
+    ) -> Option<Arc<dyn crate::store::MobIdentityMemberStore>> {
+        if !created_custody
+            && !super::created_identity::host_composes_seat(self.dsl_authority.state(), identity)
+        {
+            return None;
+        }
+        self.identity_member.clone()
+    }
+
+    /// The tool families the row of store-owned `identity` switches for
+    /// it, read for a build of its member this actor resolves the profile
+    /// of ([`super::identity_change::store_owned_build_tool_overrides`]);
+    /// none for any other member.
+    pub(super) async fn store_owned_build_tool_overrides(
+        &self,
+        identity: &AgentIdentity,
+        created_custody: bool,
+    ) -> Result<Option<crate::identity::IdentityToolOverrides>, MobError> {
+        let store = self.store_owned_row_store(identity, created_custody);
+        super::identity_change::build_tool_overrides(store.as_ref(), &self.definition.id, identity)
+            .await
     }
 
     async fn observe_identity_member(
@@ -38486,6 +38639,7 @@ impl MobActor {
             pending_recipient_trust_peer_id: None,
             observations: SpawnExecObservations::default(),
             local_direct_spawn: None,
+            build_generation: None,
             remote: None,
             enqueued_at: Instant::now(),
             reply_tx,
@@ -39127,9 +39281,18 @@ impl MobActor {
                 &mut profile,
                 tool_category_overrides,
             );
+            // A council source restriction stays in the role's definition
+            // profile, where each council reads it: the member's record
+            // holds no copy that could outlive it.
             let effective_profile_override = (full_profile_override_requested
                 || tool_category_overrides != meerkat_core::ToolCategoryOverrides::default())
-            .then(|| profile.clone());
+            .then(|| crate::council_restriction::member_record_of(&profile));
+            // Apply this identity's extras to this build, not to the captured profile.
+            // A child built from an inherited ceiling opens categories under that
+            // ceiling below. Its own row must not replace the ceiling's deny set.
+            let row_tool_overrides = self
+                .store_owned_build_tool_overrides(&agent_identity, created_custody)
+                .await?;
             tracing::debug!(
                 mob_id = %self.definition.id,
                 agent_identity = %agent_identity,
@@ -39154,60 +39317,41 @@ impl MobActor {
                     &selected_binding,
                 )?;
             }
-            // ADJ-6: the workgraph observation is the EXPLICIT resolved
-            // profile fact, captured BEFORE the inherited-open mutation.
-            let explicit_workgraph = profile.tools.workgraph;
-            if inherited_tool_filter.is_some() && effective_profile_override.is_none() {
-                build::open_profile_tool_categories_for_inherited_filter(&mut profile);
-            }
-            let observations = observe_spawn_exec_facts(
-                &profile,
-                explicit_workgraph,
-                per_spawn_external_tools.is_some(),
-                shell_env.as_ref(),
-                inherited_tool_filter.is_some(),
-                None,
-            );
-            tracing::debug!(
-                mob_id = %self.definition.id,
-                agent_identity = %agent_identity,
-                profile = %profile_name,
-                "MobActor::enqueue_spawn authorizing profile material"
-            );
-            self.inline_step_watchdog
-                .set_spawn_stage(SpawnInlineStage::ProfileAuthorization);
-            let authorized_profile_material = self.authorize_spawn_profile_material(
-                &agent_identity,
-                &profile_name,
-                &profile,
-                "enqueue_spawn_profile_authority",
-            )?;
-            tracing::debug!(
-                mob_id = %self.definition.id,
-                agent_identity = %agent_identity,
-                profile = %profile_name,
-                "MobActor::enqueue_spawn profile material authorized"
-            );
-
+            let profile_inputs = match (row_tool_overrides, resume_bridge_session_id.as_ref()) {
+                (Some(choices), Some(_)) => spawn_preparation::LocalProfileInputs::StoreOwnedResume(choices),
+                (choices, _) => {
+                    let explicit_workgraph = super::identity_change::compose_build_tools(
+                        &mut profile, choices.as_ref(), &self.definition,
+                        inherited_tool_filter.as_ref(), effective_profile_override.is_some(),
+                    );
+                    let observations = observe_spawn_exec_facts(
+                        &profile, explicit_workgraph, per_spawn_external_tools.is_some(),
+                        shell_env.as_ref(), inherited_tool_filter.is_some(), None,
+                    );
+                    self.inline_step_watchdog.set_spawn_stage(SpawnInlineStage::ProfileAuthorization);
+                    let material = self.authorize_spawn_profile_material(
+                        &agent_identity, &profile_name, &profile, "enqueue_spawn_profile_authority",
+                    )?;
+                    spawn_preparation::LocalProfileInputs::Known(Box::new(material), observations)
+                }
+            };
             let selected_runtime_mode = runtime_mode.unwrap_or(profile.runtime_mode);
-            let profile_external_addressable = authorized_profile_material.external_addressable;
+            let profile_external_addressable = profile.external_addressable;
             Ok((
                 profile,
                 effective_model_override,
                 effective_profile_override,
-                observations,
-                authorized_profile_material,
+                profile_inputs,
                 selected_runtime_mode,
                 profile_external_addressable,
             ))
         }
         .await;
         let (
-            profile,
+            mut profile,
             effective_model_override,
             effective_profile_override,
-            observations,
-            authorized_profile_material,
+            profile_inputs,
             selected_runtime_mode,
             profile_external_addressable,
         ) = match inline_preparation {
@@ -39254,10 +39398,11 @@ impl MobActor {
             },
             None => None,
         };
-        let precomputed_external_tools =
-            self.external_tools_for_profile(&profile, per_spawn_external_tools.clone());
-        let precomputed_bundle_tools =
-            super::tools::resolve_profile_bundle_tools(&profile, &self.tool_bundles);
+        let mounts = spawn_preparation::LocalToolMounts::prepare(
+            self, &profile,
+            matches!(&profile_inputs, spawn_preparation::LocalProfileInputs::StoreOwnedResume(_)),
+            per_spawn_external_tools.clone(),
+        );
         let fallback_prompt = self.fallback_spawn_prompt(&profile_name, &agent_identity);
         // A held setup whose bound ended while this command waited for the
         // actor, or during the inline preparation above, stops before any
@@ -39310,21 +39455,17 @@ impl MobActor {
             // The profile the member's build runs on: a store-owned identity
             // declared with its role's named profile takes its role's current
             // tool grant gate as its own, as a worker of the role does.
-            let profile = super::member_grant_gate::member_build_profile(
+            let mut role_gate = super::member_grant_gate::identity_role_gate(
                 preparation_context.identity.as_ref(),
                 &preparation_context.definition,
                 preparation_context.realm_profile_store.as_ref(),
                 &agent_identity,
                 &profile_name,
-                &profile,
-            )
-            .await?
-            .into_owned();
-            // ---------- Resume bridge-session fast-path ----------
-            // When resume_bridge_session_id is set, skip provisioning and go
-            // straight to finalization. The bridge session must already exist
-            // and be usable.
-            if let Some(resume_id) = resume_bridge_session_id {
+            ).await?;
+            // A strict read is already required here. Keep its document only
+            // for a store-owned resume, and inspect its tools only on a rebuild.
+            let mut committed_tools_session = None;
+            let is_active = if let Some(resume_id) = resume_bridge_session_id.clone() {
                 // Fork-session identity is unique capability custody: a caller
                 // that merely READ a session id out of a reference has proved
                 // nothing. What this surface can prove is its OWN durable
@@ -39398,14 +39539,20 @@ impl MobActor {
                 // tail, and its committed read never waits on a running turn
                 // (an in-memory service's read exports the live session, which
                 // does).
-                if preparation_context.session_service.supports_persistent_sessions()
-                    && let Err(error) = preparation_context
-                        .session_service
-                        .load_persisted_session(&resume_id)
-                        .await
-                    && is_transcript_revision_conflict(&error)
-                {
-                    return Err(MobError::SessionError(error));
+                if preparation_context.session_service.supports_persistent_sessions() {
+                    match preparation_context.session_service.load_persisted_session(&resume_id).await {
+                        Err(error) if is_transcript_revision_conflict(&error) => {
+                            return Err(MobError::SessionError(error));
+                        }
+                        Ok(Some(document)) if matches!(
+                            &profile_inputs, spawn_preparation::LocalProfileInputs::StoreOwnedResume(_)
+                        ) => committed_tools_session = Some(Ok(Box::new(document))),
+                        Err(meerkat_core::service::SessionError::Unsupported(_)) => {}
+                        Err(error) if matches!(
+                            &profile_inputs, spawn_preparation::LocalProfileInputs::StoreOwnedResume(_)
+                        ) => committed_tools_session = Some(Err(error)),
+                        _ => {}
+                    }
                 }
 
                 // A durable tail the strict read does not name (a WholeBlob
@@ -39467,7 +39614,60 @@ impl MobActor {
                         ))
                     })?,
                 };
-                if is_active.unwrap_or(false) {
+                is_active.unwrap_or(false)
+            } else {
+                false
+            };
+            let (authorized_profile_material, observations, tool_handoff) = match profile_inputs {
+                spawn_preparation::LocalProfileInputs::Known(material, observations) => (
+                    spawn_preparation::PreparedProfile::Authorized(material), observations,
+                    super::identity_change::ResumeToolHandoff::Direct(inherited_tool_filter.clone()),
+                ),
+                spawn_preparation::LocalProfileInputs::StoreOwnedResume(choices) => {
+                    let requested = inherited_tool_filter.as_ref();
+                    let (ceiling, handoff) = if is_active {
+                        // The live actor is reused. No stored build or tool metadata is required.
+                        (inherited_tool_filter.clone(), super::identity_change::ResumeToolHandoff::Direct(inherited_tool_filter.clone()))
+                    } else {
+                        let id = resume_bridge_session_id.as_ref().ok_or_else(|| {
+                            MobError::Internal("store-owned resume has no session id".into())
+                        })?;
+                        if !preparation_context.session_service.supports_persistent_sessions() {
+                            return Err(MobError::Internal(format!(
+                                "resumed session '{id}' not found or inactive for '{agent_identity}'"
+                            )));
+                        }
+                        match committed_tools_session.take().transpose()? {
+                            Some(session) => super::identity_change::ResumeToolHandoff::from_document(
+                                &session, id, requested,
+                            )?,
+                            None => {
+                                let recorded = preparation_context.session_service
+                                    .inherited_visibility_for_rebuild(id).await?;
+                                super::identity_change::ResumeToolHandoff::from_recorded(recorded, requested)?
+                            }
+                        }
+                    };
+                    let (material, observations) = spawn_preparation::PreparedProfile::for_store_owned_resume(
+                        &mut profile, &choices, &preparation_context.definition, ceiling.as_ref(),
+                        spawn_preparation::ResumeProfileFacts {
+                            role_gate: if is_active { None } else { role_gate.take() },
+                            categories: tool_category_overrides,
+                            has_profile_override: effective_profile_override.is_some(),
+                            has_overlay: per_spawn_external_tools.is_some(),
+                            shell_env: shell_env.as_ref(),
+                        },
+                    );
+                    (material, observations, handoff)
+                }
+            };
+            drop(committed_tools_session);
+            if let Some(gate) = role_gate {
+                profile.tools.grant_gated = gate;
+            }
+            if let Some(resume_id) = resume_bridge_session_id {
+                let member_ref = MemberRef::from_bridge_session_id(resume_id.clone());
+                if is_active {
                     if let Some(declared_predecessor_role) = resume_from_role.as_ref() {
                         return Err(MobError::MemberRoleMigrationRejected {
                             member_id: agent_identity.clone(),
@@ -39537,9 +39737,9 @@ impl MobActor {
                         effective_model_override.clone(),
                         objective_id,
                         per_spawn_external_tools.clone(),
-                        authorized_profile_material.clone(),
-                        continuity_intent.clone(),
-                        observations.clone(),
+                        authorized_profile_material,
+                        continuity_intent,
+                        observations,
                     ));
                 }
 
@@ -39564,8 +39764,9 @@ impl MobActor {
                         agent_identity.as_str(),
                     )?;
 
+                    let (external_tools, bundle_tools) = mounts.resolve(&profile);
                     if matches!(&selected_binding, crate::RuntimeBinding::Session) {
-                        let external_tools = precomputed_external_tools?;
+                        let external_tools = external_tools?;
                         let deferred = DeferredResumeProvision {
                             definition: preparation_context.definition.clone(),
                             mob_incarnation: preparation_context.incarnation,
@@ -39574,14 +39775,14 @@ impl MobActor {
                             agent_identity: agent_identity.clone(),
                             profile,
                             external_tools,
-                            bundle_tools: precomputed_bundle_tools.clone(),
+                            bundle_tools,
                             compaction_curator_override: compaction_curator_override.clone(),
                             context,
                             labels: labels.clone(),
                             fork_source: fork_source.clone(),
                             additional_instructions,
                             shell_env,
-                            inherited_tool_filter: inherited_tool_filter.clone(),
+                            tool_handoff,
                             tool_access_policy: tool_access_policy.clone(),
                             tool_dispatch_admission: tool_dispatch_admission.clone(),
                             web_search_override: tool_category_overrides.web_search,
@@ -39603,6 +39804,10 @@ impl MobActor {
                             ops_registry: ops_registry.clone(),
                             generated_self_owned_operation_owner: None,
                             direct_member_incarnation: None,
+                            // A spawn: its generation is MobMachine's answer
+                            // at finalization, which this preparation does
+                            // not hold.
+                            member_generation: None,
                             continuity_intent: continuity_intent.clone(),
                             // The spec's binding, as the fresh path applies
                             // it below: a resumed session never keeps the
@@ -39625,9 +39830,9 @@ impl MobActor {
                             effective_model_override.clone(),
                             objective_id,
                             per_spawn_external_tools.clone(),
-                            authorized_profile_material.clone(),
-                            continuity_intent.clone(),
-                            observations.clone(),
+                            authorized_profile_material,
+                            continuity_intent,
+                            observations,
                         ));
                     }
 
@@ -39642,9 +39847,10 @@ impl MobActor {
                         .map_err(MobError::from)?
                         .into_authorized()
                         .map_err(super::session_service::SessionResumeRejection::into_mob_error)?;
+                    let inherited_tool_filter = tool_handoff.for_session(&authorized_resume.session, &resume_id)?;
                     let stored_session = *authorized_resume.session.clone();
 
-                    let external_tools = precomputed_external_tools?;
+                    let external_tools = external_tools?;
                     let mut config = build::build_resumed_agent_config(
                         build::BuildResumedAgentConfigParams {
                             base: build::BuildAgentConfigParams {
@@ -39674,7 +39880,7 @@ impl MobActor {
                         },
                     )
                     .await?;
-                    super::tools::attach_declared_bundle_tools(&mut config, precomputed_bundle_tools.clone());
+                    super::tools::attach_declared_bundle_tools(&mut config, bundle_tools);
                     // The spec's binding, as the session path's deferred
                     // rebuild applies it: a resumed session never keeps the
                     // binding it recorded under an earlier build.
@@ -39715,6 +39921,7 @@ impl MobActor {
                         direct_member_incarnation: None,
                         held_bound: None,
                         continuity_intent: continuity_intent.clone(),
+                        member_generation: None,
                     };
                     let resolved_labels = labels.unwrap_or_default();
                     return Ok((
@@ -39733,9 +39940,9 @@ impl MobActor {
                         effective_model_override.clone(),
                         objective_id,
                         per_spawn_external_tools.clone(),
-                        authorized_profile_material.clone(),
-                        continuity_intent.clone(),
-                        observations.clone(),
+                        authorized_profile_material,
+                        continuity_intent,
+                        observations,
                     ));
                 }
 
@@ -39744,8 +39951,8 @@ impl MobActor {
                 )));
             }
 
-            let external_tools =
-                precomputed_external_tools?;
+            let (external_tools, bundle_tools) = mounts.resolve(&profile);
+            let external_tools = external_tools?;
             tracing::debug!(
                 mob_id = %preparation_context.definition.id,
                 agent_identity = %agent_identity,
@@ -39772,7 +39979,7 @@ impl MobActor {
                 system_prompt_override,
             })
             .await?;
-            super::tools::attach_declared_bundle_tools(&mut config, precomputed_bundle_tools.clone());
+            super::tools::attach_declared_bundle_tools(&mut config, bundle_tools);
             config.tool_dispatch_admission = tool_dispatch_admission.clone();
             tracing::debug!(
                 mob_id = %preparation_context.definition.id,
@@ -39893,6 +40100,7 @@ impl MobActor {
                 direct_member_incarnation: None,
                 held_bound: None,
                 continuity_intent: continuity_intent.clone(),
+                member_generation: None,
             };
             let resolved_labels = labels.unwrap_or_default();
             Ok((
@@ -40046,6 +40254,12 @@ impl MobActor {
                 MobError::MemberAlreadyExists(agent_identity.clone())
             );
         }
+
+        let authorized_profile_material =
+            match authorized_profile_material.authorize(self, &agent_identity, &profile_name) {
+                Ok(material) => material,
+                Err(error) => reject_spawn_before_custody!("prepared_profile_authority", error),
+            };
 
         // ---------- Resume fast-path: skip async provisioning ----------
         if let Some(member_ref) = resume_member_ref {
@@ -40326,6 +40540,13 @@ impl MobActor {
         } else {
             None
         };
+        // A session-backed local build is bound to the member in the seat
+        // this spawn takes (`PendingSpawn::build_generation`).
+        let build_generation =
+            self.probe_session_build_generation(&agent_identity, provision_input.binding());
+        if let Some(generation) = build_generation {
+            provision_input.install_member_generation(generation);
+        }
 
         // External provisioning installs supervisor-bridge recipient trust
         // ahead of bind terminality inside the provisioner (which cannot reach
@@ -40448,6 +40669,7 @@ impl MobActor {
             pending_recipient_trust_peer_id,
             observations,
             local_direct_spawn,
+            build_generation,
             remote: None,
             enqueued_at: Instant::now(),
             reply_tx,
@@ -41406,23 +41628,41 @@ impl MobActor {
                 // The member host builds from the portable profile alone, so
                 // the role's current restriction rides it (see
                 // `build::build_agent_config`).
-                if let Some(role_profile) = build::current_role_profile(
+                let role_profile = build::current_role_profile(
                     &self.definition,
                     role,
                     self.realm_profile_store.as_ref(),
                 )
-                .await?
-                {
+                .await?;
+                crate::council_restriction::refuse_outside_role_definition(
+                    &self.definition,
+                    role,
+                    &profile,
+                    role_profile.as_ref(),
+                )?;
+                if let Some(role_profile) = role_profile {
                     build::conjoin_role_tool_restriction(&mut profile.tools, &role_profile.tools);
                 }
                 profile
             }
             None => {
-                self.definition
+                let profile = self
+                    .definition
                     .resolve_profile(role, self.realm_profile_store.as_ref())
-                    .await?
+                    .await?;
+                crate::council_restriction::refuse_outside_role_definition(
+                    &self.definition,
+                    role,
+                    &profile,
+                    Some(&profile),
+                )?;
+                profile
             }
         };
+        // The member host has no definition to read a council source
+        // restriction from, so the profile it builds from carries the plain
+        // `council` deny in its place: no council at all there.
+        crate::council_restriction::hand_out_of_definition(&mut profile);
         if let Some(model) = model_override {
             profile.model = model;
         }
@@ -41737,9 +41977,12 @@ impl MobActor {
         if let Err(error) = self.ask_placed_profile_check(&placed_profile_check, &profile) {
             fail!(error);
         }
+        // A council source restriction stays in the role's definition
+        // profile, where each council reads it: the member's record
+        // holds no copy that could outlive it.
         let effective_profile_override = (full_profile_override_requested
             || tool_category_overrides != meerkat_core::ToolCategoryOverrides::default())
-        .then(|| profile.clone());
+        .then(|| crate::council_restriction::member_record_of(&profile));
         // ADJ-6: explicit fact, captured before the inherited-open mutation.
         let explicit_workgraph = profile.tools.workgraph;
         if inherited_tool_filter.is_some() && effective_profile_override.is_none() {
@@ -42646,6 +42889,8 @@ impl MobActor {
             per_spawn_external_tools,
             observations,
             local_direct_spawn: None,
+            // A placed member is built on its host, not here.
+            build_generation: None,
             remote: Some(Box::new(RemoteSpawnExec {
                 placed_spawn_id,
                 placement: host,
@@ -42944,6 +43189,7 @@ impl MobActor {
                 pending_recipient_trust_peer_id,
                 observations,
                 local_direct_spawn,
+                build_generation,
                 remote,
                 enqueued_at,
                 reply_tx,
@@ -43199,6 +43445,29 @@ impl MobActor {
                                 }
                             },
                         };
+                        // The build was made for the seat this spawn's
+                        // staging read (`PendingSpawn::build_generation`). A
+                        // spawn that minted another generation would seat a
+                        // member whose WorkGraph service names a seat the
+                        // member does not hold, so it is rolled back, as a
+                        // failed generation mint is.
+                        if let Some(built_for) = build_generation
+                            && built_for != generation
+                        {
+                            let error = MobError::Internal(format!(
+                                "spawn of '{agent_identity}' was built for generation {} and MobMachine minted generation {}",
+                                built_for.get(),
+                                generation.get()
+                            ));
+                            let error = match provision.rollback().await {
+                                Ok(()) => error,
+                                Err(retire_error) => MobError::Internal(format!(
+                                    "{error}; cleanup retire failed: {retire_error}"
+                                )),
+                            };
+                            Box::pin(self.settle_spawn_activation_route(route, Err(error))).await;
+                            continue;
+                        }
                         let (suppress_autonomous_initial_prompt, initial_turn_prompt) = self
                             .adopted_session_first_turn_delivery(
                                 &agent_identity,
@@ -43584,6 +43853,7 @@ impl MobActor {
             direct_member_incarnation: None,
             held_bound: None,
             continuity_intent: continuity_intent.clone(),
+            member_generation: None,
         };
         let admitted_bridge_session_id =
             admit_bridge_session_for_spawn(&mut provision_request.create_session);
@@ -43633,6 +43903,11 @@ impl MobActor {
         } else {
             None
         };
+        // A session-backed local build is bound to the member in the seat
+        // this spawn takes (`PendingSpawn::build_generation`).
+        let build_generation =
+            self.probe_session_build_generation(agent_identity, &provision_request.binding);
+        provision_request.member_generation = build_generation;
 
         // External provisioning installs supervisor-bridge recipient trust
         // ahead of bind terminality inside the provisioner. The inline policy
@@ -43676,7 +43951,11 @@ impl MobActor {
             auto_wire_parent: false,
             restore_wiring: None,
             respawn_origin: None,
-            effective_profile_override: override_profile.clone(),
+            // The record keeps no copy of a council source restriction,
+            // whoever supplied the profile (see `member_record_of`).
+            effective_profile_override: override_profile
+                .as_ref()
+                .map(crate::council_restriction::member_record_of),
             effective_model_override: model_override.clone(),
             spawned_by: None,
             creation_origin: crate::member_creation::MemberCreationOrigin::Unproven,
@@ -43711,6 +43990,7 @@ impl MobActor {
             pending_recipient_trust_peer_id: inline_pending_trust_peer_id.clone(),
             observations: observations.clone(),
             local_direct_spawn: inline_direct_spawn.clone(),
+            build_generation,
             remote: None,
             enqueued_at: Instant::now(),
             reply_tx: pending_reply_tx,
@@ -46335,6 +46615,18 @@ impl MobActor {
             current_profile.image_generation_provider = current_profile
                 .image_generation_provider
                 .or(self.definition.image_generation_provider);
+            // The witness holds the profile as it is handed to a fork
+            // (`MobHandle::effective_member_profile_witness`): a council
+            // source restriction of the member's role goes with it as the
+            // plain `council` deny. The comparison is made on that form, so
+            // a member of a restricted profile can be forked.
+            crate::council_restriction::hand_out_of_role(
+                &mut current_profile,
+                self.definition
+                    .profiles
+                    .get(&entry.role)
+                    .and_then(crate::profile::ProfileBinding::as_inline),
+            );
             if entry.generation != expected.generation || current_profile != expected.profile {
                 return Err(MobError::ForkedParticipantAttachedSpawnSpecRejected {
                     detail: format!(
@@ -56066,6 +56358,19 @@ impl MobActor {
                         successor_provider,
                     )
                     .map_err(MobRespawnError::from)?;
+                }
+
+                // A store-owned member's successor is built with the tool
+                // overrides of its row. The row is read here, before
+                // anything is retired, as the successor's provider is: a
+                // row that cannot be read refuses the respawn with the
+                // member kept, never lost after its retirement. The
+                // successor's spawn reads the row again for its build. A
+                // placed member's row holds none.
+                if placed_host.is_none() {
+                    let _ = self.store_owned_build_tool_overrides(&agent_identity, false)
+                        .await
+                        .map_err(MobRespawnError::from)?;
                 }
 
                 Ok::<_, MobRespawnError>((

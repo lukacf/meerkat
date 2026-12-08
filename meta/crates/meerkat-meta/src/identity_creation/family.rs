@@ -47,6 +47,8 @@ use super::request::{
 };
 use super::request::{Requester, SourceEvidence, UpdateSetSpec};
 use super::schedules::SchedulesFollowed;
+use super::tool_overrides::{AgentToolOverrides, ToolOverridesRequest, ToolsBySurface};
+use super::tools_read::{ReadTools, ToolsPage};
 
 fn malformed(field: impl Into<String>) -> IdentityRefusal {
     IdentityRefusal::new(IdentityRefusalKind::InvalidRequest {
@@ -93,6 +95,12 @@ pub struct AgentSpec {
     /// profile says. The member and the values of a roster row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_mode_override: Option<MobRuntimeMode>,
+    /// Its tool overrides: the tool families it mounts beyond, or short
+    /// of, its profile's (`{"families": {"shell": "enable"}}`); absent, it
+    /// follows its profile in every family. No member of a roster row: an
+    /// agent a request created holds them in its record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_overrides: Option<ToolOverridesRequest>,
 }
 
 impl AgentSpec {
@@ -109,6 +117,7 @@ impl AgentSpec {
             peers: Vec::new(),
             addressability: None,
             runtime_mode_override: None,
+            tool_overrides: None,
         }
     }
 
@@ -142,6 +151,7 @@ impl AgentSpec {
             placement: None,
         });
         spec.peers = self.peers.clone();
+        spec.tool_overrides = self.tool_overrides.clone();
         Ok(spec)
     }
 }
@@ -235,6 +245,14 @@ pub struct AgentSet {
     /// update sets it and cannot return the agent to its profile's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_mode_override: Option<MobRuntimeMode>,
+    /// Its tool overrides, replaced whole: `{"families": {"shell":
+    /// "enable", "memory": "enable"}}`. The agent then overrides exactly
+    /// the families named and follows its profile in every other; an empty
+    /// value (`{}`) returns it to its profile in every family. They are
+    /// saved in the agent's record and take effect at its next build: a
+    /// save revokes no grant already issued and stops no call in flight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_overrides: Option<ToolOverridesRequest>,
 }
 
 /// An update of one agent, as every surface writes it.
@@ -305,6 +323,7 @@ impl UpdateAgent {
             profile,
             addressability,
             runtime_mode_override,
+            tool_overrides,
         } = &self.set;
         let display_name = display_name
             .as_deref()
@@ -369,6 +388,8 @@ impl UpdateAgent {
                 authority_fields,
                 peers_add: self.peers_add.clone(),
                 peers_remove: self.peers_remove.clone(),
+                tool_overrides: tool_overrides.clone(),
+                labels_removed_only: labels.is_none() && !labels_remove.is_empty(),
             },
         })
     }
@@ -547,14 +568,40 @@ pub struct IdentityChangeCall {
     pub operation_id: OperationId,
     /// What it asks.
     pub change: IdentityChangeSpec,
+    /// What the caller's surface says of a change of tools by that caller.
+    /// Where it refuses the caller every one, the family refuses a change
+    /// of tools the request names or carries; where it judges by the
+    /// caller's right on the agent, the family asks the caller's view of
+    /// the mob, and refuses such a change when the call has no view. The
+    /// surface answers either refusal with its own.
+    pub(crate) tools_by_surface: ToolsBySurface,
 }
 
 impl IdentityChangeCall {
-    /// The change `change` as the operation `operation_id`.
+    /// The change `change` as the operation `operation_id`, as the host's
+    /// own code asks it of the family: a caller that holds the host's
+    /// standing on a change of tools, since no surface stands between it
+    /// and the family. A surface of this crate that serves other callers
+    /// never makes a call this way: it says what it judges of its caller
+    /// with `Self::from_surface`, and a source guard holds that no
+    /// production line of the crate calls this constructor.
     pub fn new(operation_id: OperationId, change: IdentityChangeSpec) -> Self {
+        Self::from_surface(operation_id, change, ToolsBySurface::Left)
+    }
+
+    /// The change `change` as the operation `operation_id`, from a caller
+    /// whose surface says `tools` of a change of tools by it. Every surface
+    /// of this crate makes its calls here, so none judges nothing of its
+    /// caller by forgetting to say what it judges.
+    pub(crate) fn from_surface(
+        operation_id: OperationId,
+        change: IdentityChangeSpec,
+        tools: ToolsBySurface,
+    ) -> Self {
         Self {
             operation_id,
             change,
+            tools_by_surface: tools,
         }
     }
 }
@@ -747,6 +794,10 @@ pub enum IdentityRead {
     /// The outcome and the rendering a change would get; nothing is held
     /// and nothing is written.
     Plan(Box<IdentityChangeCall>),
+    /// The tool units of an agent, or of a profile alone: what is stored,
+    /// what the next build mounts, what is mounted now and whether it can
+    /// be used ([`ToolsPage`]).
+    Tools(ReadTools),
 }
 
 /// The answer of one read of the family.
@@ -763,6 +814,12 @@ pub enum IdentityReadAnswer {
     Directory(DirectoryPage),
     /// The plan of a change.
     Plan(Box<ChangePlan>),
+    /// The tool units of an agent or of a profile.
+    Tools(Box<ToolsPage>),
+    /// The plan of a change of an agent's tools that touches no change
+    /// class: the answer of a plan read ([`IdentityRead::Plan`]) of such a
+    /// change, in place of [`Self::Plan`].
+    ToolsPlan(Box<ToolsChangePlan>),
 }
 
 /// A page of the mob's agents, in one stable order that `after` continues.
@@ -965,11 +1022,19 @@ pub struct AgentRecord {
     pub labels: BTreeMap<String, String>,
     /// The peers its changes listed, by name.
     pub peers: Vec<String>,
+    /// Its tool overrides, as its record holds them: the stored
+    /// configuration, which its next build applies, and no statement of
+    /// what it has mounted now. Absent for an agent that follows its
+    /// profile in every family. The record's `spec_digest` and
+    /// `spec_revision` cover them; the digest of the row a send is checked
+    /// against does not, so a change of them alone is not seen there.
+    #[serde(skip_serializing_if = "AgentToolOverrides::is_inherit")]
+    pub tool_overrides: AgentToolOverrides,
 }
 
 impl AgentRecord {
-    /// The record of `agent`, with no instructions, context, labels or
-    /// peers yet.
+    /// The record of `agent`, with no instructions, context, labels, peers
+    /// or tool overrides yet.
     pub fn new(agent: AgentSummary) -> Self {
         Self {
             agent,
@@ -977,6 +1042,7 @@ impl AgentRecord {
             context: None,
             labels: BTreeMap::new(),
             peers: Vec::new(),
+            tool_overrides: AgentToolOverrides::default(),
         }
     }
 }
@@ -1127,6 +1193,14 @@ pub struct ChangePlan {
     /// when the plan is made, and no part of the rendering.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schedules: Option<SchedulesFollowed>,
+    /// What the host's rules for a change of tools gave by themselves,
+    /// where the change changes an agent's tools beside the change classes
+    /// it touches: the strictest of their outcomes. `outcome` is the
+    /// stricter of that and of what the classes' rules give, and `change`
+    /// names the class as it does without the tools. Absent for a change
+    /// that changes no tools.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools_outcome: Option<ApprovalKind>,
 }
 
 impl ChangePlan {
@@ -1151,6 +1225,7 @@ impl ChangePlan {
             rendering: rendering.into(),
             roster_listing_superseded: false,
             schedules: None,
+            tools_outcome: None,
         }
     }
 
@@ -1161,6 +1236,67 @@ impl ChangePlan {
     pub(crate) fn without_schedule_list(mut self) -> Self {
         self.schedules = self.schedules.take().map(SchedulesFollowed::without_list);
         self
+    }
+}
+
+/// The plan of a change of an agent's tools that touches no change class
+/// (an update that names tool overrides and nothing else): the outcome the
+/// host's rules for a change of tools give it and the rendering it would
+/// get. Nothing is held and nothing is written. It is the plan of such a
+/// change in place of a [`ChangePlan`], which names the change class whose
+/// rule decided: no class decided here. On the wire it has the members of
+/// a [`ChangePlan`], and its `change` is the word
+/// [`TOOLS_CHANGE_WORD`](super::TOOLS_CHANGE_WORD), which is no change
+/// class.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct ToolsChangePlan {
+    /// The outcome the host's rules for a change of tools give it:
+    /// `allow`, `notify` or `require_approval`. A change they deny is
+    /// refused, not planned.
+    pub outcome: ApprovalKind,
+    /// What the plan is of: the word for a change of tools.
+    change: &'static str,
+    /// Who decides, or is notified, when the outcome names one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approver_id: Option<String>,
+    /// The decision's timeout, in milliseconds.
+    pub timeout_ms: u64,
+    /// The digest of the normalized request.
+    pub request_digest: Sha256Digest,
+    /// The digest of the rendering: what a decision would bind.
+    pub subject_digest: Sha256Digest,
+    /// The canonical rendering a decider would be shown, whole.
+    pub rendering: String,
+    /// Whether the host's roster lists the agent the change names while
+    /// the agent is served from its record
+    /// ([`ChangePlan::roster_listing_superseded`]). Written only when it
+    /// is so.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub roster_listing_superseded: bool,
+}
+
+impl ToolsChangePlan {
+    /// The plan of a change of an agent's tools alone.
+    pub(crate) fn new(
+        outcome: ApprovalKind,
+        approver_id: Option<String>,
+        timeout_ms: u64,
+        request_digest: Sha256Digest,
+        subject_digest: Sha256Digest,
+        rendering: String,
+        roster_listing_superseded: bool,
+    ) -> Self {
+        Self {
+            outcome,
+            change: super::refusal::TOOLS_CHANGE_WORD,
+            approver_id,
+            timeout_ms,
+            request_digest,
+            subject_digest,
+            rendering,
+            roster_listing_superseded,
+        }
     }
 }
 

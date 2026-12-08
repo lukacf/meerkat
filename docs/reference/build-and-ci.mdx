@@ -396,10 +396,50 @@ minutes on the hosted runners, which is why a pull request does not wait for
 it. The `Builder check` job succeeds when the jobs of its event did. It runs
 no test and no CI self-test.
 
+`Builder check` is the one status check the rulesets on `main` require of a
+pull request (since 4 December 2026; before that it was `CI gate`). Two
+rulesets apply to `main`. `Protect MAIN` requires a pull request, with no
+approving review, and that check, and refuses the deletion of `main` and
+force pushes to it. `Governance paths: owner review, builder exempt` requires
+a code owner's review, which `.github/CODEOWNERS` asks for `.github/` and
+`renovate.json` alone; a pull request that the GitHub App `meerkat-builder`
+merges needs no such review, because that App is on the ruleset's bypass
+list.
+
 Pull-request CI is `.github/workflows/ci.yml`. It runs on pull requests,
 pushes to `main` and to `release/**` integration branches, and manual
 dispatches (any other branch head runs once, through its pull request), entirely with Cargo on GitHub-hosted `ubuntu-24.04` runners
-(4 vCPU).
+(4 vCPU), with one exception the repository owner can switch on.
+
+The hosted account runs 40 jobs at a time, so a whole-workspace push (about
+228 jobs) takes three to four and a half hours there. On a push or a
+dispatch, the heavy Cargo lanes (Clippy, the unit lanes of a push, the closure
+tests and check, the feature checks, rustdoc, the integration suites, the
+governed JSONL lane, the TLC audits and the example web suites, whose cold
+wasm build after a version bump takes about an hour on a hosted runner and
+has failed there) run on the
+runner the repository
+variable `MEERKAT_CI_PUSH_RUNNER` names: one JSON value, a label string or a
+list of labels such as `["self-hosted","meerkat-gcp"]`. While the variable is
+unset they run on `ubuntu-24.04` like every other lane. A pull request never
+reads the variable, so code from a fork never reaches a runner it names; the
+lanes self-test binds the two forms of the line that reads it. The push's
+attestation records the variable's value as `cargo_lane_runner` when one is
+set (its `validation_backend` stays `github-hosted-cargo`, the name of the
+Cargo lanes' backend). Meta CI reads the same variable with the same line on
+its jobs that compile Rust on a push or a dispatch (the SDK suite's gateway
+build, the examples, the feature checks, the voice and extension-state
+targets, the console backends and fixtures, the flow editor and the cache
+warm-up; `meta/scripts/test_ci_workflow.py` names them), so one variable moves
+the long jobs of both workflows.
+
+A release changes the version of every workspace crate, so no object in the
+compile cache (sccache, a GCS bucket both workflows share) serves the release
+tree until something has compiled it. A dispatch of either workflow on a
+`rel/**` or `release/**` branch writes the cache
+(`.github/actions/setup-sccache-ci`); a dispatch on any other branch only
+reads it. Dispatch on such a branch at the release head before the release
+merge, and the push round at the release commit finds its libraries compiled.
 
 Only a release candidate runs its lanes, and starts Meta CI
 (`.github/workflows/meta-ci.yml`). A change is a candidate when it changes one
@@ -416,8 +456,12 @@ of two files:
 A push that changes neither file starts no run of either workflow: the push
 triggers of both carry one `paths` filter with the two files, and so does
 Meta CI's pull-request trigger. A pull request always starts `ci.yml`, so
-that the required `CI gate` check reports on every pull request by a job of
+that its `CI gate` check reports on every pull request by a job of
 its own (a workflow a filter leaves out reports nothing, it does not pass).
+No ruleset requires `CI gate` of a pull request any more, so that run does
+not hold a merge. A release still needs the workflow's push run:
+`release.yml` refuses a tag whose commit has no exact-tree `ci.yml` run that
+`require_ci_green` accepts.
 For a pull request that changes neither file the change classification plans
 no lane (the planner's `--candidate-only`): only the jobs that run on every
 event run (the classification, the stagger wait, Format + governance, the two
@@ -456,7 +500,7 @@ the exact-tree attestation; nightly and the release tag carry the rest):
 | `ci-lanes-selftest` and `path-classifier-selftest`: the lane and path classifier self-tests (`make ci-lanes-selftest`, `make path-classifier-selftest`), each in a job of its own beside `fmt-governance` | yes | yes | - | - |
 | `ratchets`: schema/SDK/RPC/REST freshness when contract paths changed; machine and protocol drift when machine authority changed; machine poster coverage and freshness when machine authority or a poster input (`scripts/machine-posters-changed`) changed; the runtime authority bypass audit (`runtime-authority-bypass`, which reads every production Rust source of the workspace) when Rust, machine authority or a dogma document changed | yes | yes | - | - |
 | `governance-gates`: the typed governance gates (`rmat-audit`, whose three audits run concurrently, and `seam-inventory`), and beside it `governance-docs-gate` (`machine-authority-docs-gate`), when machine authority or a dogma document changed | yes | yes | - | - |
-| `tlc-audits`: the forty-nine hand-written TLC audit shards (`audits-a` through `audits-o`, `audits-q` through `audits-z`, `audits-aa` through `audits-an`, `audits-as` through `audits-at`, `audits-av`, `audits-ax` through `audits-az`, and `audits-ba` through `audits-bd`) on a machine-authority change | yes | yes | bounded TLC sweep (`make machine-verify`) | Bazel graph |
+| `tlc-audits`: the fifty-three hand-written TLC audit shards (`audits-a` through `audits-o`, `audits-q` through `audits-z`, `audits-aa` through `audits-aq`, `audits-as` through `audits-av`, `audits-ax` through `audits-az`, and `audits-ba` through `audits-bd`) on a machine-authority change | yes | yes | bounded TLC sweep (`make machine-verify`) | Bazel graph |
 | `clippy` per shard of every changed package: `--no-deps --all-features -D warnings` over every target; a pull request lints the meerkat-mob chain's lib and bin targets only, and one that invalidates meerkat-mob's build (workspace mode, or a change to meerkat-mob or a crate its library compiles) leaves the Clippy of rkat, meerkat-integration-tests and meerkat-rpc to the push | yes | yes | whole workspace (`make lint`) | Bazel clippy lanes |
 | `unit` per shard: `nextest --lib --bins --profile ci-pr` (a row names only the target kinds its packages have: the binary-only rkat and surface-build-fixtures run `--bins`) for changed packages outside the meerkat-mob compile chain, plus their feature-gated suites (`FEATURE_UNIT_SUITES`; a pull request skips those marked `pullRequest: false`; a suite with known reds runs without them, then needs each one that fails every time to still fail); meerkat-runtime's lane runs as two rows that each build it and run one `--partition hash:k/2` of its tests (`PARTITIONED_UNIT_PACKAGES`); a push runs these rows in `main-unit`, verbatim (`unit_rows_on_main`) | yes | in `main-unit` | `make test-unit` | Bazel unit lanes |
 | `main-unit` per shard: `nextest --lib --bins` over the whole workspace, including the meerkat-mob chain (mob, mob-adaptive, mob-mcp, mob-pack, rpc, rest, mcp-server, rkat, web-runtime, integration-tests, machine-codegen: the crates whose unit-lane build graph contains mob); the `unit` rows a push would have run are its first rows, the same shards (Cargo unifies features across the packages of one run) and suites, and the rest of the workspace is packed around them | deferred | yes | `make test-unit` | Bazel unit lanes |
@@ -635,7 +679,8 @@ request over its lib and bin targets (`--all-targets` of meerkat-mob took
 1226 s on run 38859112297, most of it its 54 test targets and lib test,
 which lint on the push). A red `push: main` run shows as a
 failed `CI gate` check on the main commit and blocks the release gate
-(`require_ci_green` needs a successful exact-main run).
+(`require_ci_green` needs a successful exact-main run, or one whose
+attestation's product evidence clears the release's product).
 
 The classifier fails closed. Any `.rs`, `Cargo.toml`, `Cargo.lock`,
 `.cargo/`, nextest, toolchain, build-wrapper, or `ci.yml` change yields at
@@ -687,12 +732,14 @@ fit the budget together with the local pre-push hook. Dependents are covered
 on the push by `closure-check` (compile only) and the `closure-tests` rows,
 and by the full workspace lanes in nightly and on the release tag.
 
-The gate emits a schema-4 attestation for successful pushes to `main` and to
-`release/**` branches, binding
+The gate emits a schema-4 attestation for every push to `main` and to a
+`release/**` branch whose gate ran, a failed run included (its
+`validation_result` is then `failure`), binding
 the repository, exact commit SHA, Git tree SHA, workflow run and attempt,
 event, and ref. Its backend is `github-hosted-cargo`; `plan` records the
 selected mode and counts, and `component_results` records every lane result.
-PRs and failed runs emit no such attestation.
+Pull requests, dispatched runs and attempts cancelled before the gate emit no
+such attestation.
 
 `.github/workflows/cargo.yml` remains a separate reusable/manual workflow with
 its own `Cargo lane gate`; it is a diagnostic fallback, not the per-push job
@@ -789,8 +836,10 @@ one group per commit (`main-main-<sha>`) and are never superseded:
 
 The `CI gate` job runs under `!cancelled()`, so a superseded run surfaces as
 cancelled rather than leaving a failed `CI gate` context on the head, and it
-never builds an exact-tree attestation; `require_ci_green` accepts only a run
-that completed with success. The
+never builds an exact-tree attestation, so no release gate accepts it; a run
+that concluded cancelled is judged as a failed one when it has that
+attestation, which a run in which a row reached its time cap has (see
+[CD and distribution](/guides/cd-and-distribution)). The
 reusable BuildBuddy workflow (nightly and release) serializes its shared
 executor lifecycle with its own concurrency group; that group's
 `cancel-in-progress` is `false`.
@@ -806,7 +855,7 @@ Treat check-context precedence as part of retry recovery:
    reach the top-level `CI gate`.
 4. Inspect every check suite on the reviewed head, including `CI gate`.
    Check the repository's actual required-check settings rather than
-   inferring them from workflow names (`CI gate` is the only required
+   inferring them from workflow names (`Builder check` is the only required
    context today). A green shard or successful manual Cargo workflow is not
    proof that the active CI graph or a required context in another suite is
    green.
@@ -895,6 +944,18 @@ and `cargo build` in release mode, both with `--workspace --lib --bins`.
 Neither command runs tests. To run the Meta tests, use the repository
 checkout: the published `meerkat-meta` 0.9.18 archive omits the `tests/`
 directory and the test-only source files named in its package manifest.
+
+In the release workflows of Meta and Connect the release-mode build runs
+through `scripts/run-memory-limited`: it tops swap up to 16 GiB, runs the
+build in a control group that may hold the runner's memory less 2 GiB, so
+that a build that outgrows a hosted runner pages or fails with its log and
+does not take the runner with it, and prints a memory reading into the
+step's log every 60 seconds and once more when the build has ended
+(`scripts/sample-build-memory`). Where the swap cannot be topped up it sets
+no limit either and says so in a warning: the limit takes 2 GiB of the
+runner's memory from the build, and only the swap makes up for it.
+`scripts/test_run_memory_limited.py` holds the script's contract and runs
+with the release doctor's contract test on every pull request.
 
 `rkat`'s docs-examples test parses
 `crates/meerkat-cli/tests/fixtures/doc_examples.txt`, which the package

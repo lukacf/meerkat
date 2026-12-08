@@ -1626,6 +1626,20 @@ pub trait MobSessionService:
             .collect()
     }
 
+    /// Read a member session's committed product-guidance state (where the
+    /// session stands with each guidance the product gives it) without
+    /// materializing it.
+    async fn read_member_guidance(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<
+        meerkat_core::service::SessionGuidanceRead,
+        meerkat_core::service::SessionGuidanceReadError,
+    > {
+        let _ = session_id;
+        Err(meerkat_core::service::SessionGuidanceReadError::DurabilityUnavailable)
+    }
+
     /// Stamp the member binding a dormant resume seat implies on the seat's
     /// stored session, store-only, before the seat commits
     /// (`PersistentSessionService::bind_seated_member_session`):
@@ -1863,6 +1877,17 @@ pub trait MobSessionService:
         <Self as SessionService>::subscribe_session_events_from(self, session_id, cursor)
             .await
             .map(AgentEventSubscription::from)
+    }
+
+    /// The exact live actor this host can still attest as a standalone mint.
+    /// A service with no such evidence answers `None`, never a conclusion from
+    /// an empty roster. Decorators forward the inner service's read. Neither
+    /// the service nor a decorator may queue a command on the calling actor.
+    async fn standalone_tool_caller_actor(
+        &self,
+        _session_id: &SessionId,
+    ) -> Option<meerkat_session::LiveSessionActorWitness> {
+        None
     }
 
     /// Whether this service satisfies the persistent-session contract required
@@ -2754,6 +2779,46 @@ pub trait MobSessionService:
         )))
     }
 
+    /// The inherited tool visibility of this same session, for rebuilding it.
+    /// A known unrestricted filter is a positive answer, not the absence of
+    /// metadata. Unlike a respawn this read does not need the launch policy.
+    ///
+    /// A service that already supplies the full predecessor handoff uses it.
+    /// Otherwise a durable service can answer from its committed document.
+    /// The bundled persistent service reads only the committed metadata.
+    async fn inherited_visibility_for_rebuild(
+        &self,
+        id: &SessionId,
+    ) -> Result<meerkat_core::InheritedVisibilityEvidence, SessionError> {
+        use meerkat_core::InheritedVisibilityEvidence;
+        match self.predecessor_tool_restrictions(id).await {
+            Ok(restrictions) => Ok(restrictions.inherited_visibility().cloned().map_or(
+                InheritedVisibilityEvidence::Unrestricted,
+                InheritedVisibilityEvidence::Ceiling,
+            )),
+            Err(unavailable @ SessionError::Unsupported(_))
+                if self.supports_persistent_sessions() =>
+            {
+                let Some(session) = self.load_persisted_session_tolerating_tail(id).await? else {
+                    return Err(unavailable);
+                };
+                if session.id() != id {
+                    return Err(SessionError::Agent(
+                        meerkat_core::error::AgentError::InternalError(format!(
+                            "tool visibility read for {id} returned a different session"
+                        )),
+                    ));
+                }
+                InheritedVisibilityEvidence::from_committed_session(&session).map_err(|error| {
+                    SessionError::Unsupported(format!(
+                        "inherited visibility for session {id}: {error}"
+                    ))
+                })
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Observe session-document visibility without requiring its contents.
     ///
     /// This is a raw backend observation for MobMachine's shutdown input, not
@@ -3234,6 +3299,14 @@ where
         .await
     }
 
+    async fn inherited_visibility_for_rebuild(
+        &self,
+        id: &SessionId,
+    ) -> Result<meerkat_core::InheritedVisibilityEvidence, SessionError> {
+        meerkat_session::EphemeralSessionService::<B>::inherited_visibility_for_rebuild(self, id)
+            .await
+    }
+
     async fn observe_member_status_view(
         &self,
         session_id: &SessionId,
@@ -3688,6 +3761,13 @@ where
         meerkat_session::EphemeralSessionService::<B>::fork_source_tools(self, session_id).await
     }
 
+    async fn standalone_tool_caller_actor(
+        &self,
+        id: &SessionId,
+    ) -> Option<meerkat_session::LiveSessionActorWitness> {
+        self.standalone_mint_actor_witness(id).await
+    }
+
     async fn tool_catalog_view(
         &self,
         session_id: &SessionId,
@@ -4078,6 +4158,19 @@ where
         >,
     > {
         self.read_sessions_instructions(session_ids).await
+    }
+
+    async fn read_member_guidance(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<
+        meerkat_core::service::SessionGuidanceRead,
+        meerkat_core::service::SessionGuidanceReadError,
+    > {
+        <Self as meerkat_core::service::SessionServiceGuidanceExt>::read_session_guidance(
+            self, session_id,
+        )
+        .await
     }
 
     async fn bind_seated_member_session(
@@ -4843,6 +4936,14 @@ where
         .await
     }
 
+    async fn inherited_visibility_for_rebuild(
+        &self,
+        id: &SessionId,
+    ) -> Result<meerkat_core::InheritedVisibilityEvidence, SessionError> {
+        meerkat_session::PersistentSessionService::<B>::inherited_visibility_for_rebuild(self, id)
+            .await
+    }
+
     async fn session_known_to_archive_authority(
         &self,
         session_id: &SessionId,
@@ -5070,6 +5171,13 @@ where
         session_id: &SessionId,
     ) -> meerkat_core::fork_notice::ForkSeedSourceTools {
         meerkat_session::PersistentSessionService::<B>::fork_source_tools(self, session_id).await
+    }
+
+    async fn standalone_tool_caller_actor(
+        &self,
+        id: &SessionId,
+    ) -> Option<meerkat_session::LiveSessionActorWitness> {
+        self.standalone_mint_actor_witness(id).await
     }
 
     async fn tool_catalog_view(

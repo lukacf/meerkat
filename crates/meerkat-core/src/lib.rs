@@ -219,6 +219,12 @@ mod wasm_task;
 pub mod web_search;
 mod workgraph_attention_host_keys;
 
+mod model_request_count;
+pub use model_request_count::{
+    CountedRunFailure, CountedRunResult, ModelRequestCounter, ModelRequestDispatch,
+    ModelRequestDispatchId, ModelRequestTokenUsage, ObservedModelRequest,
+};
+
 // Re-export main types at crate root
 pub use agent::compact::CompactionSummarySource;
 pub use agent::{
@@ -687,6 +693,13 @@ pub use session::{
     SessionInstructionReceipt, SessionInstructionState, SessionInstructionWrite,
     SystemRowPruneCommit, SystemRowPruneRefusal, SystemRowRef, effective_operator_instructions,
     materialize_operator_instruction_messages, validate_operator_instruction_messages,
+};
+// Product guidance: a compiled-in skill a build matches to its session by
+// its composed tools, and where the session stands with it.
+pub use session::{
+    GuidanceBuildRoad, GuidanceDeferReason, GuidanceRoad, GuidanceRunStartOutcome,
+    GuidanceStateError, GuidanceUnavailableReason, ProductGuidance, SESSION_GUIDANCE_STATE_KEY,
+    SessionGuidance, SessionGuidanceState, SessionGuidanceStatus,
 };
 pub use session_component_sidecar::{
     ComponentEventDigest, ComponentEventPrefixAuthority, ComponentEventPrefixDigest,

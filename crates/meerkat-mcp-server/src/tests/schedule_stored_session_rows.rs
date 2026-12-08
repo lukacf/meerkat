@@ -500,19 +500,34 @@ async fn two_fires_for_one_stored_session_make_one_build() {
     );
 }
 
-/// Two deliveries that ready one stored session at once make one build: the
-/// second waits at the session's gate and finds the session live. Each then
-/// admits its input.
+/// Exercise the ordinary concurrent call without controlling which delivery advances.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_deliveries_at_once_for_one_stored_session_make_one_build() {
+    assert_two_deliveries_make_one_build(crate::schedule_host::DeliveryOverlap::Together).await;
+}
+
+/// Exercise the window where the first delivery has a live actor but no committed attachment.
+#[tokio::test(flavor = "multi_thread")]
+async fn delivery_during_attachment_commit_waits_for_the_stored_session_gate() {
+    assert_two_deliveries_make_one_build(
+        crate::schedule_host::DeliveryOverlap::DuringAttachmentCommit,
+    )
+    .await;
+}
+
+async fn assert_two_deliveries_make_one_build(overlap: crate::schedule_host::DeliveryOverlap) {
     let realm = RealmStores::new();
     let (_help, session_id) = realm.sessions_of_an_earlier_server().await;
     let llm = Arc::new(ToolCallScriptLlmClient::default());
     let second = realm.server(&llm).await;
     assert_stored_only(&second, &session_id).await;
 
-    let (first, later) =
-        crate::schedule_host::deliver_two_prompts_at_once(&second, &session_id).await;
+    let (first, later) = timeout(
+        DEADLINE,
+        crate::schedule_host::deliver_two_prompts_at_once(&second, &session_id, overlap),
+    )
+    .await
+    .expect("both deliveries finish after the stored session's attachment commits");
     assert_eq!(
         (first.as_deref(), later.as_deref()),
         (Ok("Some(AdmissionAccepted)"), Ok("Some(AdmissionAccepted)")),

@@ -409,11 +409,15 @@ pub enum MobStoreRestoreRefusal {
     StopUnread,
     /// A read of the stored stop arrived for a record that knows it.
     StopKnown,
+    /// The number of the begin is not above the number the record holds:
+    /// every begin of the set takes the next number of one increasing
+    /// sequence.
+    BeginNotAhead,
 }
 
 machine! {
     machine MobStoreRestoreLifecycleMachine {
-        version: 7,
+        version: 8,
         rust: "self" / "catalog::dsl::mob_store_restore_lifecycle",
 
         state {
@@ -457,6 +461,27 @@ machine! {
             // the stop and the create itself make it true, and nothing
             // makes it false again.
             known: bool,
+            // The number of the store's latest begin, from one increasing
+            // sequence of the hosted set that begins at one. The step that
+            // makes the record writes it (a listing, a declaration, a
+            // create, a host's handle), and so does every step that takes
+            // the record from not running towards running (a load, a
+            // re-attempt, a create, a host's handle under a dormant record,
+            // a held mob's release) and each step that may put another mob
+            // under the id (a host's handle in the place of a mob the set
+            // ran that has ended, and a host's handle in the place of a
+            // handle a host inserted before, of which the record cannot
+            // tell whether it is the same mob). 0 for a record no numbered
+            // input has reached yet. That every record of a set holds a
+            // number is the
+            // hosted set's fact and not this machine's: the set files each
+            // record with a numbered input, and a read of the stop, which
+            // makes a record stand for a store, writes none. Nothing else
+            // writes it, and it only
+            // rises: two readings that are equal say that nothing began
+            // between them and no other mob was put under the id, and no
+            // two records hold the same number.
+            begin: u64,
         }
 
         init(Dormant) {
@@ -468,6 +493,7 @@ machine! {
             vacant = false,
             stop = MobStoreStop::Unread,
             known = false,
+            begin = 0,
         }
 
         terminal [Gone]
@@ -500,8 +526,11 @@ machine! {
         }
 
         input MobStoreRestoreLifecycleInput {
-            // A census pass listed the store's file.
-            Census,
+            // A census pass listed the store's file. `begin` is the number
+            // the set took for this listing; it is written where the
+            // listing makes the record, and a record that has its number
+            // keeps it.
+            Census { begin: u64 },
             // A handle a host inserted joins the set: a mob the host built
             // itself. A create joins through its own record
             // (`RequestCreate`, `ResolveCreate`). `holder_ended` says the
@@ -509,23 +538,30 @@ machine! {
             // is over and it was not destroyed (a mob that is being
             // destroyed keeps its record until its destroy has recorded
             // itself). It is read only over a mob the set itself runs.
-            Register { holder_ended: bool },
+            // `begin` is the number the set took for this registration; it
+            // is written where the handle joins under a dormant record and
+            // where it takes the place of a mob the set ran that has ended.
+            Register { holder_ended: bool, begin: u64 },
             // The host declares the store of the mob its launch names: the
             // record is that store's from here on, and its mob waits for the
             // launch's first serve. `vacant` says the store is known to hold
             // no mob (a mob that lives in memory has no store to load).
-            Declare { vacant: bool },
+            // `begin` is the number the set took for this declaration; it
+            // is written where the declaration makes the record.
+            Declare { vacant: bool, begin: u64 },
             // The wait for the launch ended: its first serve ended, however
             // it ended, or the host stood down.
             EndLaunchWait,
             // Ask for the one load of a dormant store, naming what asks.
-            RequestLoad { trigger: Enum<MobStoreLoadTrigger> },
+            // `begin` is the number the set took for this request.
+            RequestLoad { trigger: Enum<MobStoreLoadTrigger>, begin: u64 },
             // The load the machine admitted ended. `class` is the class a
             // failed load met; it is ignored for any other outcome.
             ResolveLoad { outcome: Enum<MobStoreRestoreOutcome>, class: Enum<MobQuarantineClass> },
             // Ask for one re-attempt of a quarantined store's restore,
-            // naming what asks.
-            RequestRetry { trigger: Enum<MobStoreRetryTrigger> },
+            // naming what asks. `begin` is the number the set took for this
+            // request.
+            RequestRetry { trigger: Enum<MobStoreRetryTrigger>, begin: u64 },
             // The re-attempt the machine admitted ended. `class` is the class
             // a failed attempt met; it is ignored for any other outcome.
             ResolveRetry { outcome: Enum<MobStoreRestoreOutcome>, class: Enum<MobQuarantineClass> },
@@ -539,14 +575,16 @@ machine! {
             // managed.
             ResolveUnload { outcome: Enum<MobStoreUnloadOutcome>, stop: Enum<MobStoreStop> },
             // A held mob left its hold: it resumed and is managed, or its
-            // store is gone.
-            ReleaseHeld { outcome: Enum<MobStoreRestoreOutcome> },
+            // store is gone. `begin` is the number the set took for this
+            // release; it is written where the mob resumed.
+            ReleaseHeld { outcome: Enum<MobStoreRestoreOutcome>, begin: u64 },
             // The managed mob was destroyed.
             Destroy,
             // Ask to create the store's mob: the create takes the id. For a
             // record the set files for this create alone, and for the
             // declared record when the launch creates its mob (`launch`).
-            RequestCreate { launch: bool },
+            // `begin` is the number the set took for this request.
+            RequestCreate { launch: bool, begin: u64 },
             // The create the machine admitted ended. `in_memory` says that
             // a created mob has no store file; it is ignored for a failed
             // create and for the declared record.
@@ -658,7 +696,23 @@ machine! {
                     && !self.vacant
                     && self.stop == MobStoreStop::Unread
                     && self.attempts == 0
-                    && self.class == MobQuarantineClass::StoreUnavailable)
+                    && self.class == MobQuarantineClass::StoreUnavailable
+                    && self.begin == 0)
+        }
+
+        // A record that began something holds the number of that begin: a
+        // load or a create in flight, a re-attempt in flight, a mob that
+        // runs or is held, and a mob whose unload is admitted.
+        invariant a_record_that_began_holds_its_number {
+            (
+                self.lifecycle_phase != Phase::Loading
+                && self.lifecycle_phase != Phase::Retrying
+                && self.lifecycle_phase != Phase::Creating
+                && self.lifecycle_phase != Phase::Managed
+                && self.lifecycle_phase != Phase::Unloading
+                && self.lifecycle_phase != Phase::Held
+            )
+            || self.begin > 0
         }
 
         // Verdict effects: the mob-set state mirrors them as its typed result.
@@ -691,17 +745,34 @@ machine! {
         // ------------------------------------------------------------------
 
         transition CensusDormant {
-            on input Census {}
+            on input Census { begin }
             guard "dormant" { self.lifecycle_phase == Phase::Dormant }
+            guard "numbered" { self.begin > 0 || begin > 0 }
             update {
                 self.known = true;
+                // A record takes its number where it is made: a listing
+                // that finds one numbered leaves the number as it is.
+                if self.begin == 0 {
+                    self.begin = begin;
+                }
             }
             to Dormant
             emit StoreListed
         }
 
+        // A record is made with a number of the set's sequence, which
+        // begins at one.
+        transition CensusDormantBeginNotAhead {
+            on input Census { begin }
+            guard "dormant" { self.lifecycle_phase == Phase::Dormant }
+            guard "no_number" { self.begin == 0 && begin == 0 }
+            update {}
+            to Dormant
+            emit RequestRefused { reason: MobStoreRestoreRefusal::BeginNotAhead }
+        }
+
         transition CensusQuarantined {
-            on input Census {}
+            on input Census { begin }
             guard "quarantined" { self.lifecycle_phase == Phase::Quarantined }
             update {
                 self.class = MobQuarantineClass::StoreUnavailable;
@@ -712,7 +783,7 @@ machine! {
         }
 
         transition CensusLoading {
-            on input Census {}
+            on input Census { begin }
             guard "loading" { self.lifecycle_phase == Phase::Loading }
             update {}
             to Loading
@@ -720,7 +791,7 @@ machine! {
         }
 
         transition CensusManaged {
-            on input Census {}
+            on input Census { begin }
             guard "managed" { self.lifecycle_phase == Phase::Managed }
             update {}
             to Managed
@@ -728,7 +799,7 @@ machine! {
         }
 
         transition CensusHeld {
-            on input Census {}
+            on input Census { begin }
             guard "held" { self.lifecycle_phase == Phase::Held }
             update {}
             to Held
@@ -736,7 +807,7 @@ machine! {
         }
 
         transition CensusRetrying {
-            on input Census {}
+            on input Census { begin }
             guard "retrying" { self.lifecycle_phase == Phase::Retrying }
             update {}
             to Retrying
@@ -744,7 +815,7 @@ machine! {
         }
 
         transition CensusUnloading {
-            on input Census {}
+            on input Census { begin }
             guard "unloading" { self.lifecycle_phase == Phase::Unloading }
             update {}
             to Unloading
@@ -752,7 +823,7 @@ machine! {
         }
 
         transition CensusGone {
-            on input Census {}
+            on input Census { begin }
             guard "gone" { self.lifecycle_phase == Phase::Gone }
             update {}
             to Gone
@@ -760,7 +831,7 @@ machine! {
         }
 
         transition CensusCreating {
-            on input Census {}
+            on input Census { begin }
             guard "creating" { self.lifecycle_phase == Phase::Creating }
             update {}
             to Creating
@@ -788,22 +859,36 @@ machine! {
         // ------------------------------------------------------------------
 
         transition RegisterDormant {
-            on input Register { holder_ended }
+            on input Register { holder_ended, begin }
             guard "dormant" { self.lifecycle_phase == Phase::Dormant }
             guard "not_declared" { self.origin != MobStoreOrigin::Declared }
+            guard "begin_rises" { begin > self.begin }
             update {
                 self.known = true;
                 self.origin = MobStoreOrigin::HostHandle;
                 self.served = true;
                 self.vacant = false;
                 self.stop = MobStoreStop::Unread;
+                self.begin = begin;
             }
             to Managed
             emit StoreRegistered { origin: self.origin }
         }
 
+        // A begin whose number is not above the record's is no begin of
+        // the set's sequence: nothing joins.
+        transition RegisterDormantBeginNotAhead {
+            on input Register { holder_ended, begin }
+            guard "dormant" { self.lifecycle_phase == Phase::Dormant }
+            guard "not_declared" { self.origin != MobStoreOrigin::Declared }
+            guard "begin_not_ahead" { begin <= self.begin }
+            update {}
+            to Dormant
+            emit RequestRefused { reason: MobStoreRestoreRefusal::BeginNotAhead }
+        }
+
         transition RegisterDormantLaunchOwned {
-            on input Register { holder_ended }
+            on input Register { holder_ended, begin }
             guard "dormant" { self.lifecycle_phase == Phase::Dormant }
             guard "declared" { self.origin == MobStoreOrigin::Declared }
             update {}
@@ -811,18 +896,39 @@ machine! {
             emit RequestRefused { reason: MobStoreRestoreRefusal::LaunchOwned }
         }
 
+        // The host inserts a mob under the id of a mob it inserted before.
+        // The record cannot tell whether that is the same mob again or
+        // another one, so the number moves as it does where a host's handle
+        // takes the id of an ended mob: a reader that holds something it
+        // read under the earlier number can tell.
         transition RegisterManagedHostHandle {
-            on input Register { holder_ended }
+            on input Register { holder_ended, begin }
             guard "managed" { self.lifecycle_phase == Phase::Managed }
             guard "a_hosts_own_mob" { self.origin == MobStoreOrigin::HostHandle }
-            update {}
+            guard "begin_rises" { begin > self.begin }
+            update {
+                self.begin = begin;
+            }
             to Managed
             emit StoreRegistered { origin: self.origin }
         }
 
+        // A begin whose number is not above the record's is no begin of
+        // the set's sequence: the handle the host inserted before keeps the
+        // id.
+        transition RegisterManagedHostHandleBeginNotAhead {
+            on input Register { holder_ended, begin }
+            guard "managed" { self.lifecycle_phase == Phase::Managed }
+            guard "a_hosts_own_mob" { self.origin == MobStoreOrigin::HostHandle }
+            guard "begin_not_ahead" { begin <= self.begin }
+            update {}
+            to Managed
+            emit RequestRefused { reason: MobStoreRestoreRefusal::BeginNotAhead }
+        }
+
         // The mob is run by the set: the first holder keeps the id.
         transition RegisterManagedHostHandleSetRun {
-            on input Register { holder_ended }
+            on input Register { holder_ended, begin }
             guard "managed" { self.lifecycle_phase == Phase::Managed }
             guard "run_by_the_set" { self.origin == MobStoreOrigin::Persisted || self.origin == MobStoreOrigin::Volatile }
             guard "its_mob_runs" { holder_ended == false }
@@ -835,21 +941,38 @@ machine! {
         // over, so nothing is left running with nobody holding it, and no
         // destroy is still to record itself on this record. The host's
         // handle takes the id, as it does under the id of a mob that is
-        // not loaded.
+        // not loaded, and the number moves as it does there: another mob
+        // stands under the id from here on, and a reader that holds
+        // something it read of the earlier one can tell.
         transition RegisterManagedHostHandleOverEnded {
-            on input Register { holder_ended }
+            on input Register { holder_ended, begin }
             guard "managed" { self.lifecycle_phase == Phase::Managed }
             guard "run_by_the_set" { self.origin == MobStoreOrigin::Persisted || self.origin == MobStoreOrigin::Volatile }
             guard "its_mob_has_ended" { holder_ended == true }
+            guard "begin_rises" { begin > self.begin }
             update {
                 self.origin = MobStoreOrigin::HostHandle;
+                self.begin = begin;
             }
             to Managed
             emit StoreRegistered { origin: self.origin }
         }
 
+        // A begin whose number is not above the record's is no begin of
+        // the set's sequence: the ended mob keeps the id.
+        transition RegisterManagedHostHandleOverEndedBeginNotAhead {
+            on input Register { holder_ended, begin }
+            guard "managed" { self.lifecycle_phase == Phase::Managed }
+            guard "run_by_the_set" { self.origin == MobStoreOrigin::Persisted || self.origin == MobStoreOrigin::Volatile }
+            guard "its_mob_has_ended" { holder_ended == true }
+            guard "begin_not_ahead" { begin <= self.begin }
+            update {}
+            to Managed
+            emit RequestRefused { reason: MobStoreRestoreRefusal::BeginNotAhead }
+        }
+
         transition RegisterManagedLaunchOwned {
-            on input Register { holder_ended }
+            on input Register { holder_ended, begin }
             guard "managed" { self.lifecycle_phase == Phase::Managed }
             guard "declared" { self.origin == MobStoreOrigin::Declared }
             update {}
@@ -858,7 +981,7 @@ machine! {
         }
 
         transition RegisterLoading {
-            on input Register { holder_ended }
+            on input Register { holder_ended, begin }
             guard "loading" { self.lifecycle_phase == Phase::Loading }
             update {}
             to Loading
@@ -866,7 +989,7 @@ machine! {
         }
 
         transition RegisterHeld {
-            on input Register { holder_ended }
+            on input Register { holder_ended, begin }
             guard "held" { self.lifecycle_phase == Phase::Held }
             update {}
             to Held
@@ -874,7 +997,7 @@ machine! {
         }
 
         transition RegisterQuarantined {
-            on input Register { holder_ended }
+            on input Register { holder_ended, begin }
             guard "quarantined" { self.lifecycle_phase == Phase::Quarantined }
             update {}
             to Quarantined
@@ -882,7 +1005,7 @@ machine! {
         }
 
         transition RegisterRetrying {
-            on input Register { holder_ended }
+            on input Register { holder_ended, begin }
             guard "retrying" { self.lifecycle_phase == Phase::Retrying }
             update {}
             to Retrying
@@ -890,7 +1013,7 @@ machine! {
         }
 
         transition RegisterUnloading {
-            on input Register { holder_ended }
+            on input Register { holder_ended, begin }
             guard "unloading" { self.lifecycle_phase == Phase::Unloading }
             update {}
             to Unloading
@@ -898,7 +1021,7 @@ machine! {
         }
 
         transition RegisterGone {
-            on input Register { holder_ended }
+            on input Register { holder_ended, begin }
             guard "gone" { self.lifecycle_phase == Phase::Gone }
             update {}
             to Gone
@@ -908,7 +1031,7 @@ machine! {
         // A create took the id first: nothing registers over it, a host's
         // handle included.
         transition RegisterCreating {
-            on input Register { holder_ended }
+            on input Register { holder_ended, begin }
             guard "creating" { self.lifecycle_phase == Phase::Creating }
             update {}
             to Creating
@@ -924,21 +1047,36 @@ machine! {
         // ------------------------------------------------------------------
 
         transition DeclareDormant {
-            on input Declare { vacant }
+            on input Declare { vacant, begin }
             guard "dormant" { self.lifecycle_phase == Phase::Dormant }
             guard "not_declared" { self.origin != MobStoreOrigin::Declared }
+            guard "numbered" { self.begin > 0 || begin > 0 }
             update {
                 self.known = true;
                 self.origin = MobStoreOrigin::Declared;
                 self.awaits_launch = true;
                 self.vacant = vacant;
+                // As at a listing: a record that has its number keeps it.
+                if self.begin == 0 {
+                    self.begin = begin;
+                }
             }
             to Dormant
             emit LaunchDeclared
         }
 
+        transition DeclareDormantBeginNotAhead {
+            on input Declare { vacant, begin }
+            guard "dormant" { self.lifecycle_phase == Phase::Dormant }
+            guard "not_declared" { self.origin != MobStoreOrigin::Declared }
+            guard "no_number" { self.begin == 0 && begin == 0 }
+            update {}
+            to Dormant
+            emit RequestRefused { reason: MobStoreRestoreRefusal::BeginNotAhead }
+        }
+
         transition DeclareDormantDeclared {
-            on input Declare { vacant }
+            on input Declare { vacant, begin }
             guard "dormant" { self.lifecycle_phase == Phase::Dormant }
             guard "declared" { self.origin == MobStoreOrigin::Declared }
             update {}
@@ -947,7 +1085,7 @@ machine! {
         }
 
         transition DeclareLoading {
-            on input Declare { vacant }
+            on input Declare { vacant, begin }
             guard "loading" { self.lifecycle_phase == Phase::Loading }
             update {}
             to Loading
@@ -955,7 +1093,7 @@ machine! {
         }
 
         transition DeclareManaged {
-            on input Declare { vacant }
+            on input Declare { vacant, begin }
             guard "managed" { self.lifecycle_phase == Phase::Managed }
             update {}
             to Managed
@@ -963,7 +1101,7 @@ machine! {
         }
 
         transition DeclareUnloading {
-            on input Declare { vacant }
+            on input Declare { vacant, begin }
             guard "unloading" { self.lifecycle_phase == Phase::Unloading }
             update {}
             to Unloading
@@ -971,7 +1109,7 @@ machine! {
         }
 
         transition DeclareHeld {
-            on input Declare { vacant }
+            on input Declare { vacant, begin }
             guard "held" { self.lifecycle_phase == Phase::Held }
             update {}
             to Held
@@ -979,7 +1117,7 @@ machine! {
         }
 
         transition DeclareQuarantined {
-            on input Declare { vacant }
+            on input Declare { vacant, begin }
             guard "quarantined" { self.lifecycle_phase == Phase::Quarantined }
             update {}
             to Quarantined
@@ -987,7 +1125,7 @@ machine! {
         }
 
         transition DeclareRetrying {
-            on input Declare { vacant }
+            on input Declare { vacant, begin }
             guard "retrying" { self.lifecycle_phase == Phase::Retrying }
             update {}
             to Retrying
@@ -995,7 +1133,7 @@ machine! {
         }
 
         transition DeclareGone {
-            on input Declare { vacant }
+            on input Declare { vacant, begin }
             guard "gone" { self.lifecycle_phase == Phase::Gone }
             update {}
             to Gone
@@ -1003,7 +1141,7 @@ machine! {
         }
 
         transition DeclareCreating {
-            on input Declare { vacant }
+            on input Declare { vacant, begin }
             guard "creating" { self.lifecycle_phase == Phase::Creating }
             update {}
             to Creating
@@ -1190,7 +1328,7 @@ machine! {
         // ------------------------------------------------------------------
 
         transition RequestLoadDormant {
-            on input RequestLoad { trigger }
+            on input RequestLoad { trigger, begin }
             guard "dormant" { self.lifecycle_phase == Phase::Dormant }
             guard "admitted" {
                 self.origin != MobStoreOrigin::Declared
@@ -1198,15 +1336,34 @@ machine! {
                     || (trigger == MobStoreLoadTrigger::Lookup && !self.awaits_launch && !self.vacant)
             }
             guard "not_a_demand" { trigger != MobStoreLoadTrigger::Demand }
+            guard "begin_rises" { begin > self.begin }
             update {
                 self.known = true;
+                self.begin = begin;
             }
             to Loading
             emit LoadAdmitted
         }
 
+        // A begin whose number is not above the record's is no begin of
+        // the set's sequence: nothing is loaded.
+        transition RequestLoadDormantBeginNotAhead {
+            on input RequestLoad { trigger, begin }
+            guard "dormant" { self.lifecycle_phase == Phase::Dormant }
+            guard "admitted" {
+                self.origin != MobStoreOrigin::Declared
+                    || trigger == MobStoreLoadTrigger::Launch
+                    || (trigger == MobStoreLoadTrigger::Lookup && !self.awaits_launch && !self.vacant)
+            }
+            guard "not_a_demand" { trigger != MobStoreLoadTrigger::Demand }
+            guard "begin_not_ahead" { begin <= self.begin }
+            update {}
+            to Dormant
+            emit RequestRefused { reason: MobStoreRestoreRefusal::BeginNotAhead }
+        }
+
         transition RequestLoadDormantAwaitsLaunch {
-            on input RequestLoad { trigger }
+            on input RequestLoad { trigger, begin }
             guard "dormant" { self.lifecycle_phase == Phase::Dormant }
             guard "declared" { self.origin == MobStoreOrigin::Declared }
             guard "lookup" { trigger == MobStoreLoadTrigger::Lookup || trigger == MobStoreLoadTrigger::Demand }
@@ -1217,7 +1374,7 @@ machine! {
         }
 
         transition RequestLoadDormantVacant {
-            on input RequestLoad { trigger }
+            on input RequestLoad { trigger, begin }
             guard "dormant" { self.lifecycle_phase == Phase::Dormant }
             guard "declared" { self.origin == MobStoreOrigin::Declared }
             guard "lookup" { trigger == MobStoreLoadTrigger::Lookup || trigger == MobStoreLoadTrigger::Demand }
@@ -1229,7 +1386,7 @@ machine! {
         }
 
         transition RequestLoadDormantLaunchOwned {
-            on input RequestLoad { trigger }
+            on input RequestLoad { trigger, begin }
             guard "dormant" { self.lifecycle_phase == Phase::Dormant }
             guard "declared" { self.origin == MobStoreOrigin::Declared }
             guard "pass" { trigger == MobStoreLoadTrigger::Pass }
@@ -1242,19 +1399,34 @@ machine! {
         // the declared store it asks as a lookup does: not while the mob
         // waits for its launch, and not when the store holds no mob.
         transition RequestLoadDormantDemand {
-            on input RequestLoad { trigger }
+            on input RequestLoad { trigger, begin }
             guard "dormant" { self.lifecycle_phase == Phase::Dormant }
             guard "demand" { trigger == MobStoreLoadTrigger::Demand }
             guard "serves_a_lookup" { self.origin != MobStoreOrigin::Declared || (!self.awaits_launch && !self.vacant) }
             guard "not_stopped" { self.stop == MobStoreStop::NotStopped }
-            update {}
+            guard "begin_rises" { begin > self.begin }
+            update {
+                self.begin = begin;
+            }
             to Loading
             emit LoadAdmitted
         }
 
+        transition RequestLoadDormantDemandBeginNotAhead {
+            on input RequestLoad { trigger, begin }
+            guard "dormant" { self.lifecycle_phase == Phase::Dormant }
+            guard "demand" { trigger == MobStoreLoadTrigger::Demand }
+            guard "serves_a_lookup" { self.origin != MobStoreOrigin::Declared || (!self.awaits_launch && !self.vacant) }
+            guard "not_stopped" { self.stop == MobStoreStop::NotStopped }
+            guard "begin_not_ahead" { begin <= self.begin }
+            update {}
+            to Dormant
+            emit RequestRefused { reason: MobStoreRestoreRefusal::BeginNotAhead }
+        }
+
         // A stopped mob is not loaded by what originates work for it.
         transition RequestLoadDormantStopped {
-            on input RequestLoad { trigger }
+            on input RequestLoad { trigger, begin }
             guard "dormant" { self.lifecycle_phase == Phase::Dormant }
             guard "demand" { trigger == MobStoreLoadTrigger::Demand }
             guard "serves_a_lookup" { self.origin != MobStoreOrigin::Declared || (!self.awaits_launch && !self.vacant) }
@@ -1267,7 +1439,7 @@ machine! {
         // Whether the mob is stopped is not known: the set reads its store
         // before a demand loads it.
         transition RequestLoadDormantStopUnread {
-            on input RequestLoad { trigger }
+            on input RequestLoad { trigger, begin }
             guard "dormant" { self.lifecycle_phase == Phase::Dormant }
             guard "demand" { trigger == MobStoreLoadTrigger::Demand }
             guard "serves_a_lookup" { self.origin != MobStoreOrigin::Declared || (!self.awaits_launch && !self.vacant) }
@@ -1278,7 +1450,7 @@ machine! {
         }
 
         transition RequestLoadLoading {
-            on input RequestLoad { trigger }
+            on input RequestLoad { trigger, begin }
             guard "loading" { self.lifecycle_phase == Phase::Loading }
             update {}
             to Loading
@@ -1286,7 +1458,7 @@ machine! {
         }
 
         transition RequestLoadManaged {
-            on input RequestLoad { trigger }
+            on input RequestLoad { trigger, begin }
             guard "managed" { self.lifecycle_phase == Phase::Managed }
             update {}
             to Managed
@@ -1294,7 +1466,7 @@ machine! {
         }
 
         transition RequestLoadHeld {
-            on input RequestLoad { trigger }
+            on input RequestLoad { trigger, begin }
             guard "held" { self.lifecycle_phase == Phase::Held }
             update {}
             to Held
@@ -1302,7 +1474,7 @@ machine! {
         }
 
         transition RequestLoadQuarantined {
-            on input RequestLoad { trigger }
+            on input RequestLoad { trigger, begin }
             guard "quarantined" { self.lifecycle_phase == Phase::Quarantined }
             update {}
             to Quarantined
@@ -1310,7 +1482,7 @@ machine! {
         }
 
         transition RequestLoadRetrying {
-            on input RequestLoad { trigger }
+            on input RequestLoad { trigger, begin }
             guard "retrying" { self.lifecycle_phase == Phase::Retrying }
             update {}
             to Retrying
@@ -1318,7 +1490,7 @@ machine! {
         }
 
         transition RequestLoadUnloading {
-            on input RequestLoad { trigger }
+            on input RequestLoad { trigger, begin }
             guard "unloading" { self.lifecycle_phase == Phase::Unloading }
             update {}
             to Unloading
@@ -1326,7 +1498,7 @@ machine! {
         }
 
         transition RequestLoadGone {
-            on input RequestLoad { trigger }
+            on input RequestLoad { trigger, begin }
             guard "gone" { self.lifecycle_phase == Phase::Gone }
             update {}
             to Gone
@@ -1334,7 +1506,7 @@ machine! {
         }
 
         transition RequestLoadCreating {
-            on input RequestLoad { trigger }
+            on input RequestLoad { trigger, begin }
             guard "creating" { self.lifecycle_phase == Phase::Creating }
             update {}
             to Creating
@@ -1485,17 +1657,33 @@ machine! {
         // ------------------------------------------------------------------
 
         transition RequestRetryQuarantined {
-            on input RequestRetry { trigger }
+            on input RequestRetry { trigger, begin }
             guard "quarantined" { self.lifecycle_phase == Phase::Quarantined }
             guard "retryable" { trigger == MobStoreRetryTrigger::Explicit || self.class == MobQuarantineClass::StoreUnavailable }
             guard "not_awaiting_launch" { trigger == MobStoreRetryTrigger::Explicit || !self.awaits_launch }
-            update {}
+            guard "begin_rises" { begin > self.begin }
+            update {
+                self.begin = begin;
+            }
             to Retrying
             emit RetryAdmitted { attempts: self.attempts }
         }
 
+        // A begin whose number is not above the record's is no begin of
+        // the set's sequence: nothing is re-attempted.
+        transition RequestRetryQuarantinedBeginNotAhead {
+            on input RequestRetry { trigger, begin }
+            guard "quarantined" { self.lifecycle_phase == Phase::Quarantined }
+            guard "retryable" { trigger == MobStoreRetryTrigger::Explicit || self.class == MobQuarantineClass::StoreUnavailable }
+            guard "not_awaiting_launch" { trigger == MobStoreRetryTrigger::Explicit || !self.awaits_launch }
+            guard "begin_not_ahead" { begin <= self.begin }
+            update {}
+            to Quarantined
+            emit RequestRefused { reason: MobStoreRestoreRefusal::BeginNotAhead }
+        }
+
         transition RequestRetryQuarantinedNotRetryable {
-            on input RequestRetry { trigger }
+            on input RequestRetry { trigger, begin }
             guard "quarantined" { self.lifecycle_phase == Phase::Quarantined }
             guard "on_demand" { trigger == MobStoreRetryTrigger::OnDemand }
             guard "needs_repair" { self.class != MobQuarantineClass::StoreUnavailable }
@@ -1506,7 +1694,7 @@ machine! {
         }
 
         transition RequestRetryQuarantinedAwaitsLaunch {
-            on input RequestRetry { trigger }
+            on input RequestRetry { trigger, begin }
             guard "quarantined" { self.lifecycle_phase == Phase::Quarantined }
             guard "on_demand" { trigger == MobStoreRetryTrigger::OnDemand }
             guard "awaits_launch" { self.awaits_launch }
@@ -1516,7 +1704,7 @@ machine! {
         }
 
         transition RequestRetryRetrying {
-            on input RequestRetry { trigger }
+            on input RequestRetry { trigger, begin }
             guard "retrying" { self.lifecycle_phase == Phase::Retrying }
             update {}
             to Retrying
@@ -1524,7 +1712,7 @@ machine! {
         }
 
         transition RequestRetryDormant {
-            on input RequestRetry { trigger }
+            on input RequestRetry { trigger, begin }
             guard "dormant" { self.lifecycle_phase == Phase::Dormant }
             update {}
             to Dormant
@@ -1532,7 +1720,7 @@ machine! {
         }
 
         transition RequestRetryLoading {
-            on input RequestRetry { trigger }
+            on input RequestRetry { trigger, begin }
             guard "loading" { self.lifecycle_phase == Phase::Loading }
             update {}
             to Loading
@@ -1540,7 +1728,7 @@ machine! {
         }
 
         transition RequestRetryManaged {
-            on input RequestRetry { trigger }
+            on input RequestRetry { trigger, begin }
             guard "managed" { self.lifecycle_phase == Phase::Managed }
             update {}
             to Managed
@@ -1548,7 +1736,7 @@ machine! {
         }
 
         transition RequestRetryHeld {
-            on input RequestRetry { trigger }
+            on input RequestRetry { trigger, begin }
             guard "held" { self.lifecycle_phase == Phase::Held }
             update {}
             to Held
@@ -1556,7 +1744,7 @@ machine! {
         }
 
         transition RequestRetryUnloading {
-            on input RequestRetry { trigger }
+            on input RequestRetry { trigger, begin }
             guard "unloading" { self.lifecycle_phase == Phase::Unloading }
             update {}
             to Unloading
@@ -1564,7 +1752,7 @@ machine! {
         }
 
         transition RequestRetryGone {
-            on input RequestRetry { trigger }
+            on input RequestRetry { trigger, begin }
             guard "gone" { self.lifecycle_phase == Phase::Gone }
             update {}
             to Gone
@@ -1572,7 +1760,7 @@ machine! {
         }
 
         transition RequestRetryCreating {
-            on input RequestRetry { trigger }
+            on input RequestRetry { trigger, begin }
             guard "creating" { self.lifecycle_phase == Phase::Creating }
             update {}
             to Creating
@@ -1907,18 +2095,32 @@ machine! {
         // ------------------------------------------------------------------
 
         transition ReleaseHeldManaged {
-            on input ReleaseHeld { outcome }
+            on input ReleaseHeld { outcome, begin }
             guard "held" { self.lifecycle_phase == Phase::Held }
             guard "managed" { outcome == MobStoreRestoreOutcome::Managed }
+            guard "begin_rises" { begin > self.begin }
             update {
                 self.served = true;
+                self.begin = begin;
             }
             to Managed
             emit HoldReleased { outcome: outcome }
         }
 
+        // A begin whose number is not above the record's is no begin of
+        // the set's sequence: the mob stays held.
+        transition ReleaseHeldManagedBeginNotAhead {
+            on input ReleaseHeld { outcome, begin }
+            guard "held" { self.lifecycle_phase == Phase::Held }
+            guard "managed" { outcome == MobStoreRestoreOutcome::Managed }
+            guard "begin_not_ahead" { begin <= self.begin }
+            update {}
+            to Held
+            emit RequestRefused { reason: MobStoreRestoreRefusal::BeginNotAhead }
+        }
+
         transition ReleaseHeldSettled {
-            on input ReleaseHeld { outcome }
+            on input ReleaseHeld { outcome, begin }
             guard "held" { self.lifecycle_phase == Phase::Held }
             guard "settled" { outcome == MobStoreRestoreOutcome::Settled }
             guard "not_declared" { self.origin != MobStoreOrigin::Declared }
@@ -1928,7 +2130,7 @@ machine! {
         }
 
         transition ReleaseHeldSettledDeclared {
-            on input ReleaseHeld { outcome }
+            on input ReleaseHeld { outcome, begin }
             guard "held" { self.lifecycle_phase == Phase::Held }
             guard "settled" { outcome == MobStoreRestoreOutcome::Settled }
             guard "declared" { self.origin == MobStoreOrigin::Declared }
@@ -1940,7 +2142,7 @@ machine! {
         }
 
         transition ReleaseHeldKept {
-            on input ReleaseHeld { outcome }
+            on input ReleaseHeld { outcome, begin }
             guard "held" { self.lifecycle_phase == Phase::Held }
             guard "unresolved" { outcome == MobStoreRestoreOutcome::Held || outcome == MobStoreRestoreOutcome::Failed }
             update {}
@@ -1949,7 +2151,7 @@ machine! {
         }
 
         transition ReleaseHeldDormant {
-            on input ReleaseHeld { outcome }
+            on input ReleaseHeld { outcome, begin }
             guard "dormant" { self.lifecycle_phase == Phase::Dormant }
             update {}
             to Dormant
@@ -1957,7 +2159,7 @@ machine! {
         }
 
         transition ReleaseHeldLoading {
-            on input ReleaseHeld { outcome }
+            on input ReleaseHeld { outcome, begin }
             guard "loading" { self.lifecycle_phase == Phase::Loading }
             update {}
             to Loading
@@ -1965,7 +2167,7 @@ machine! {
         }
 
         transition ReleaseHeldWhileManaged {
-            on input ReleaseHeld { outcome }
+            on input ReleaseHeld { outcome, begin }
             guard "managed" { self.lifecycle_phase == Phase::Managed }
             update {}
             to Managed
@@ -1973,7 +2175,7 @@ machine! {
         }
 
         transition ReleaseHeldQuarantined {
-            on input ReleaseHeld { outcome }
+            on input ReleaseHeld { outcome, begin }
             guard "quarantined" { self.lifecycle_phase == Phase::Quarantined }
             update {}
             to Quarantined
@@ -1981,7 +2183,7 @@ machine! {
         }
 
         transition ReleaseHeldRetrying {
-            on input ReleaseHeld { outcome }
+            on input ReleaseHeld { outcome, begin }
             guard "retrying" { self.lifecycle_phase == Phase::Retrying }
             update {}
             to Retrying
@@ -1989,7 +2191,7 @@ machine! {
         }
 
         transition ReleaseHeldUnloading {
-            on input ReleaseHeld { outcome }
+            on input ReleaseHeld { outcome, begin }
             guard "unloading" { self.lifecycle_phase == Phase::Unloading }
             update {}
             to Unloading
@@ -1997,7 +2199,7 @@ machine! {
         }
 
         transition ReleaseHeldGone {
-            on input ReleaseHeld { outcome }
+            on input ReleaseHeld { outcome, begin }
             guard "gone" { self.lifecycle_phase == Phase::Gone }
             update {}
             to Gone
@@ -2005,7 +2207,7 @@ machine! {
         }
 
         transition ReleaseHeldCreating {
-            on input ReleaseHeld { outcome }
+            on input ReleaseHeld { outcome, begin }
             guard "creating" { self.lifecycle_phase == Phase::Creating }
             update {}
             to Creating
@@ -2115,24 +2317,40 @@ machine! {
         // ------------------------------------------------------------------
 
         transition RequestCreateDormant {
-            on input RequestCreate { launch }
+            on input RequestCreate { launch, begin }
             guard "dormant" { self.lifecycle_phase == Phase::Dormant }
             guard "not_declared" { self.origin != MobStoreOrigin::Declared }
             guard "not_the_launch" { launch == false }
             guard "stands_for_nothing_yet" { self.known == false }
+            guard "begin_rises" { begin > self.begin }
             update {
                 self.known = true;
                 self.stop = MobStoreStop::Unread;
+                self.begin = begin;
             }
             to Creating
             emit CreateAdmitted
+        }
+
+        // A begin whose number is not above the record's is no begin of
+        // the set's sequence: the id is not taken.
+        transition RequestCreateDormantBeginNotAhead {
+            on input RequestCreate { launch, begin }
+            guard "dormant" { self.lifecycle_phase == Phase::Dormant }
+            guard "not_declared" { self.origin != MobStoreOrigin::Declared }
+            guard "not_the_launch" { launch == false }
+            guard "stands_for_nothing_yet" { self.known == false }
+            guard "begin_not_ahead" { begin <= self.begin }
+            update {}
+            to Dormant
+            emit RequestRefused { reason: MobStoreRestoreRefusal::BeginNotAhead }
         }
 
         // The record stands for a store or a mob the set knows: a census
         // listed it, or its mob was loaded, registered or created and is
         // not loaded now. The id is that store's.
         transition RequestCreateDormantKnown {
-            on input RequestCreate { launch }
+            on input RequestCreate { launch, begin }
             guard "dormant" { self.lifecycle_phase == Phase::Dormant }
             guard "not_declared" { self.origin != MobStoreOrigin::Declared }
             guard "not_the_launch" { launch == false }
@@ -2145,7 +2363,7 @@ machine! {
         // A create that names the launch joins under the declared record
         // only: a store becomes the declared one by `Declare` alone.
         transition RequestCreateDormantNotDeclared {
-            on input RequestCreate { launch }
+            on input RequestCreate { launch, begin }
             guard "dormant" { self.lifecycle_phase == Phase::Dormant }
             guard "not_declared" { self.origin != MobStoreOrigin::Declared }
             guard "the_launch" { launch == true }
@@ -2155,22 +2373,36 @@ machine! {
         }
 
         transition RequestCreateDormantLaunch {
-            on input RequestCreate { launch }
+            on input RequestCreate { launch, begin }
             guard "dormant" { self.lifecycle_phase == Phase::Dormant }
             guard "declared" { self.origin == MobStoreOrigin::Declared }
             guard "the_launch" { launch == true }
             guard "holds_no_mob" { self.vacant == true }
+            guard "begin_rises" { begin > self.begin }
             update {
                 self.stop = MobStoreStop::Unread;
+                self.begin = begin;
             }
             to Creating
             emit CreateAdmitted
         }
 
+        transition RequestCreateDormantLaunchBeginNotAhead {
+            on input RequestCreate { launch, begin }
+            guard "dormant" { self.lifecycle_phase == Phase::Dormant }
+            guard "declared" { self.origin == MobStoreOrigin::Declared }
+            guard "the_launch" { launch == true }
+            guard "holds_no_mob" { self.vacant == true }
+            guard "begin_not_ahead" { begin <= self.begin }
+            update {}
+            to Dormant
+            emit RequestRefused { reason: MobStoreRestoreRefusal::BeginNotAhead }
+        }
+
         // The declared store holds a mob: the launch loads it, it creates
         // nothing.
         transition RequestCreateDormantLaunchHoldsAMob {
-            on input RequestCreate { launch }
+            on input RequestCreate { launch, begin }
             guard "dormant" { self.lifecycle_phase == Phase::Dormant }
             guard "declared" { self.origin == MobStoreOrigin::Declared }
             guard "the_launch" { launch == true }
@@ -2181,7 +2413,7 @@ machine! {
         }
 
         transition RequestCreateDormantLaunchOwned {
-            on input RequestCreate { launch }
+            on input RequestCreate { launch, begin }
             guard "dormant" { self.lifecycle_phase == Phase::Dormant }
             guard "declared" { self.origin == MobStoreOrigin::Declared }
             guard "not_the_launch" { launch == false }
@@ -2191,7 +2423,7 @@ machine! {
         }
 
         transition RequestCreateLoading {
-            on input RequestCreate { launch }
+            on input RequestCreate { launch, begin }
             guard "loading" { self.lifecycle_phase == Phase::Loading }
             update {}
             to Loading
@@ -2199,7 +2431,7 @@ machine! {
         }
 
         transition RequestCreateManaged {
-            on input RequestCreate { launch }
+            on input RequestCreate { launch, begin }
             guard "managed" { self.lifecycle_phase == Phase::Managed }
             update {}
             to Managed
@@ -2207,7 +2439,7 @@ machine! {
         }
 
         transition RequestCreateUnloading {
-            on input RequestCreate { launch }
+            on input RequestCreate { launch, begin }
             guard "unloading" { self.lifecycle_phase == Phase::Unloading }
             update {}
             to Unloading
@@ -2215,7 +2447,7 @@ machine! {
         }
 
         transition RequestCreateHeld {
-            on input RequestCreate { launch }
+            on input RequestCreate { launch, begin }
             guard "held" { self.lifecycle_phase == Phase::Held }
             update {}
             to Held
@@ -2223,7 +2455,7 @@ machine! {
         }
 
         transition RequestCreateQuarantined {
-            on input RequestCreate { launch }
+            on input RequestCreate { launch, begin }
             guard "quarantined" { self.lifecycle_phase == Phase::Quarantined }
             update {}
             to Quarantined
@@ -2231,7 +2463,7 @@ machine! {
         }
 
         transition RequestCreateRetrying {
-            on input RequestCreate { launch }
+            on input RequestCreate { launch, begin }
             guard "retrying" { self.lifecycle_phase == Phase::Retrying }
             update {}
             to Retrying
@@ -2239,7 +2471,7 @@ machine! {
         }
 
         transition RequestCreateGone {
-            on input RequestCreate { launch }
+            on input RequestCreate { launch, begin }
             guard "gone" { self.lifecycle_phase == Phase::Gone }
             update {}
             to Gone
@@ -2247,7 +2479,7 @@ machine! {
         }
 
         transition RequestCreateCreating {
-            on input RequestCreate { launch }
+            on input RequestCreate { launch, begin }
             guard "creating" { self.lifecycle_phase == Phase::Creating }
             update {}
             to Creating

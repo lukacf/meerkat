@@ -187,13 +187,37 @@ pub fn attach_memory_engines_with_provider_auth(
     seams: MemoryStackSeams,
     provider_auth_persistence: Option<meerkat::ProviderAuthPersistence>,
 ) -> Result<AgentMemoryStack, String> {
+    attach_memory_engines_with_write_scopes(
+        provider,
+        config,
+        engines,
+        seams,
+        provider_auth_persistence,
+        crate::memory::StewardWriteScopes::All,
+    )
+}
+
+/// Attach engines to an open provider with an explicit steward write policy.
+/// Provider credentials are resolved as in [`attach_memory_engines_with_provider_auth`].
+/// The policy limits steward mutations, not what the provider returns on a read.
+pub fn attach_memory_engines_with_write_scopes(
+    provider: Arc<dyn AgentMemoryProvider>,
+    config: &AgentMemoryConfig,
+    engines: &MemoryEnginesConfig,
+    seams: MemoryStackSeams,
+    provider_auth_persistence: Option<meerkat::ProviderAuthPersistence>,
+    write_scopes: crate::memory::StewardWriteScopes,
+) -> Result<AgentMemoryStack, String> {
     assemble_memory_stack(
         provider,
         config,
         engines,
         seams,
         provider_auth_persistence,
-        MemoryStackOver::default(),
+        MemoryStackOver {
+            steward_write_scopes: write_scopes,
+            ..Default::default()
+        },
     )
 }
 
@@ -201,6 +225,7 @@ pub fn attach_memory_engines_with_provider_auth(
 /// make its own ([`assemble_memory_stack`]).
 #[derive(Default)]
 pub(crate) struct MemoryStackOver {
+    pub(crate) steward_write_scopes: crate::memory::StewardWriteScopes,
     /// The tracker the store's write gate answers from: one that outlives
     /// this assembly, as the tracker of a mob that is unloaded and loaded
     /// again does. `None`: a tracker of this stack's own.
@@ -351,6 +376,7 @@ pub(crate) fn assemble_memory_stack(
             transcripts_source,
             realm,
         )
+        .with_write_scopes(over.steward_write_scopes)
         .with_events(event_sink.clone())
         .with_operator_routing(
             config.operator_scope
@@ -1227,6 +1253,7 @@ mod tests {
             },
             None,
             MemoryStackOver {
+                steward_write_scopes: crate::memory::StewardWriteScopes::OwnIdentity,
                 taint: None,
                 transcripts: Some(Arc::clone(&source)),
                 clients: None,
@@ -1235,6 +1262,10 @@ mod tests {
         .expect("the stack assembles over the source, with no session store");
         let distiller = stack.distiller.as_ref().expect("the Distiller is enabled");
         let steward = stack.steward.as_ref().expect("the Steward is enabled");
+        assert_eq!(
+            steward.write_scopes_in_tests(),
+            crate::memory::StewardWriteScopes::OwnIdentity
+        );
         assert!(
             Arc::ptr_eq(distiller.transcripts_in_tests(), &source),
             "the Distiller reads through the source the stack was assembled over"

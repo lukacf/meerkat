@@ -268,6 +268,18 @@ pub trait MemberBuildPreparer: Send + Sync {
     ///   build keeps what its session was first built with: instructions
     ///   are never rewritten after the fact.
     ///
+    /// After the answer, Core applies the tool overrides the identity's
+    /// row holds ([`crate::identity::IdentityToolOverrides`]) to the profile
+    /// the build resolved: the answered profile override when there is one,
+    /// the role's current profile otherwise. A family the row switches is
+    /// therefore built as the row says whatever the answered profile gives
+    /// it, and every other family as the answer gives it. Core records
+    /// nothing of them: the member's roster entry holds the answered
+    /// profile as answered. A host that answers a profile must not lower
+    /// the row's overrides into it, or they would be recorded with it and
+    /// stop following the row. The rebuilds that ask no host (a reload and
+    /// an explicit resume, below) read the row and apply them too.
+    ///
     /// Nothing else of the answer is taken. The seat's runtime mode,
     /// backend, binding, placement, first message, tool category overrides
     /// and wiring stay as Core lowered them. An answer that changed the

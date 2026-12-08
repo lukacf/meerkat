@@ -100,7 +100,10 @@ use meerkat_mob::{
 use crate::durable_decisions::DecisionExecutorDriver;
 use crate::identity_first::{AgentIdentity, DurableAgentSpec, IdentityRuntime};
 
-use super::approval::{PlanRequest, PlanTarget, PlannedOutcome, plan_approval};
+use super::approval::{
+    PlanRequest, PlanTarget, PlannedOutcome, ToolsApprovalPlan, plan_approval,
+    plan_approval_with_tools, plan_tools_approval,
+};
 use super::config::{ChangeClass, PreparationMode, RequesterKind};
 use super::consequences::{ConsequenceHook, ConsequenceLine, HookRefusal, host_consequences_of};
 use super::decided::{
@@ -110,7 +113,7 @@ use super::digest::Sha256Digest;
 use super::executor::PreparationSettle;
 use super::executor::{
     AgentSpecs, ChangeCommit, ChangeCommitted, ChangeRequester, CoreChangeExecutor, ExecutorError,
-    IdentityChangeExecutor, InstructionStep, OwnedMobs, committed_outcome, consent_of_plan,
+    IdentityChangeExecutor, InstructionStep, OwnedMobs, committed_outcome, consent_of_outcome,
     move_into_prepared_profile, owned_mobs_unread, refusal_of_error, refused_while_owning_mobs,
     row_spec, whole_change_grant_refusal,
 };
@@ -120,20 +123,32 @@ use super::family::{
     ChangePlan, ChangesHold, ChangesHoldRequest, ConsentSummary, DirectoryPage, DirectoryPeer,
     DirectoryProfile, DirectoryVerdict, GetAgent, IdentityChangeCall, IdentityChangeSpec,
     IdentityFamily, IdentityRead, IdentityReadAnswer, ListAgents, OperationState, ReadDirectory,
-    UpdateAgent, WithdrawRequest, Withdrawn,
+    ToolsChangePlan, UpdateAgent, WithdrawRequest, Withdrawn,
 };
 use super::operation::OperationId;
 use super::outcome::IdentityOutcome;
 use super::policy::IdentityCreationPolicy;
-use super::refusal::{IdentityRefusal, IdentityRefusalKind, RequestProblem, ValidationRefusal};
+use super::refusal::{
+    IdentityRefusal, IdentityRefusalKind, RequestProblem, TOOLS_CHANGE_WORD, ValidationRefusal,
+};
 use super::render::render_v1;
 use super::request::{
-    IdentityEntryFacts, IdentityRequest, NormalizedRequest, PeerFacts, PeerVerdict, RequestAction,
-    RequestContext, Requester, RequesterFacts, core_member_name, evaluate_peer,
-    identity_name_of_member, normalize_adopt, normalize_archive, normalize_create,
-    normalize_remove, normalize_unarchive, normalize_update,
+    IdentityEntryFacts, IdentityRequest, NormalizedChange, PeerFacts, PeerVerdict, RequestAction,
+    RequestContext, Requester, RequesterFacts, core_member_name, created_with_tools, evaluate_peer,
+    identity_name_of_member, normalize_adopt, normalize_any_update, normalize_archive,
+    normalize_create, normalize_remove, normalize_unarchive,
 };
 use super::schedules::{AgentSchedules, ScheduleEffect, SchedulesFollowed};
+use super::tool_overrides::{
+    AgentToolOverrides, TOOL_CHOICES_NOT_TAKEN, TOOL_GRANT_REQUIRED, TOOL_OVERRIDES_BY_AN_AGENT,
+    TOOL_OVERRIDES_NOT_STORED, TOOL_OVERRIDES_OF_A_PLACED_AGENT, ToolFamily, ToolOverridesRequest,
+    ToolsBySurface, ToolsFit, ToolsView, profile_tools, row_holds_tool_overrides,
+    row_tool_overrides,
+};
+use super::tools_read::{
+    Mounted, REMOVAL_NOT_SUPPORTED, ReadTools, ToolsChange, ToolsChangeRefusal, ToolsPage,
+    UnitFacts, entry_reason, family_units, without_choices,
+};
 
 /// The most agents one page of a list or of the directory names.
 const PAGE_MAX: usize = 100;
@@ -165,9 +180,20 @@ struct AttachedFamily {
     gate: Option<Arc<IdentityGate>>,
 }
 
-/// Which of the mob's agents the caller of a call may see. A change that
-/// names a peer its caller may not see is answered as if no agent had the
-/// name.
+/// The attached family as one caller calls it, with whether it is the
+/// launch's own: what one read of the slot answers
+/// ([`IdentityFamilySlot::for_a_caller`]).
+pub(crate) struct ServedFamily {
+    /// The family, as the caller calls it.
+    pub(crate) family: Arc<dyn IdentityFamily>,
+    /// Whether it is the launch's own, which alone is handed the caller's
+    /// view.
+    pub(crate) launchs_own: bool,
+}
+
+/// Which of the mob's agents the caller of a call may see, and whose tools
+/// its surface lets it change. A change that names a peer its caller may
+/// not see is answered as if no agent had the name.
 pub trait PeerVisibility: Send + Sync {
     /// Whether the caller may see the agent `name`.
     fn sees(&self, name: &str) -> bool;
@@ -189,6 +215,42 @@ pub trait PeerVisibility: Send + Sync {
     fn sees_record(&self, name: &str, profile: &str, labels: &BTreeMap<String, String>) -> bool {
         let _ = (profile, labels);
         self.sees(name)
+    }
+
+    /// Whether the caller's surface lets it change the tools of the agent
+    /// `name` as this record reads it: an agent of the profile `profile`
+    /// that carries `labels`. The family asks it of every change of an
+    /// agent's tools a caller with a view asks for, before the host's
+    /// rules are asked: of the agent as its record stands and as an update
+    /// would leave it, and of each agent a create would make with tool
+    /// overrides. The read of an agent's tools says it of the agent it
+    /// names. A view that judges no such right admits every agent (the
+    /// default): a surface that refuses its caller every change of tools
+    /// says so itself.
+    fn may_change_tools(
+        &self,
+        name: &str,
+        profile: &str,
+        labels: &BTreeMap<String, String>,
+    ) -> bool {
+        let _ = (name, profile, labels);
+        true
+    }
+
+    /// Whether the caller's surface gives it the single tool `unit` to add
+    /// to the agent `name` as this record reads it: asked of each tool a
+    /// change adds to an agent's record, on a surface that judges by its
+    /// caller's right. A view that names no units gives none (the
+    /// default): a tool is added only where a rule of the caller lists it.
+    fn may_assign_tool(
+        &self,
+        name: &str,
+        profile: &str,
+        labels: &BTreeMap<String, String>,
+        unit: &str,
+    ) -> bool {
+        let _ = (name, profile, labels, unit);
+        false
     }
 }
 
@@ -239,14 +301,43 @@ impl IdentityFamilySlot {
     /// agent holds. A family that is not the launch's own (one another
     /// composition attached) is returned as it is.
     pub fn seen_by(&self, seen: Arc<dyn PeerVisibility>) -> Option<Arc<dyn IdentityFamily>> {
+        self.for_a_caller(Some(seen)).map(|served| served.family)
+    }
+
+    /// The attached family as one caller calls it, with whether it is the
+    /// launch's own, from ONE read of the slot: the two are one fact of
+    /// what is attached at that moment, so a family attached in between
+    /// can never be paired with the other's kind. A surface takes both
+    /// from here for the whole of a request.
+    ///
+    /// The launch's own family is the one a caller's view of the mob is
+    /// handed to (`seen`, when the caller has one), and so the one that
+    /// asks a caller's right on an agent's tools. A family another
+    /// composition attached is returned as it is, with no view, and is
+    /// told nothing of its caller's surface: a surface judges no change of
+    /// tools by right for it.
+    pub(crate) fn for_a_caller(
+        &self,
+        seen: Option<Arc<dyn PeerVisibility>>,
+    ) -> Option<ServedFamily> {
         let attached = self
             .0
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()?;
-        Some(match attached.gate {
-            Some(gate) => Arc::new(gate.seen_by(seen)) as Arc<dyn IdentityFamily>,
-            None => attached.family,
+        Some(match (attached.gate, seen) {
+            (Some(gate), Some(seen)) => ServedFamily {
+                family: Arc::new(gate.seen_by(seen)) as Arc<dyn IdentityFamily>,
+                launchs_own: true,
+            },
+            (Some(_), None) => ServedFamily {
+                family: attached.family,
+                launchs_own: true,
+            },
+            (None, _) => ServedFamily {
+                family: attached.family,
+                launchs_own: false,
+            },
         })
     }
 
@@ -389,6 +480,10 @@ pub(crate) struct IdentityGate {
     executor: Arc<dyn IdentityChangeExecutor>,
     hooks: Option<Arc<dyn IdentityHostHooks>>,
     private_members: Option<Arc<dyn PrivateMembers>>,
+    /// The launch's explicit answers on agent memory, per profile: what
+    /// the build customizer of the mob's agents is given. A memory enable
+    /// is judged by them ([`Self::memory_bound`]).
+    agent_memory_profiles: Arc<std::collections::BTreeMap<meerkat_mob::ProfileName, bool>>,
     /// Whether the mob's runtime is governed: its members admit only input
     /// their host's native authorization owner governs.
     governed_runtime: bool,
@@ -413,6 +508,14 @@ pub(crate) struct IdentityGate {
     /// one are refused when they are asked. `None` on a launch whose agents
     /// create no mobs.
     owned_mobs: Option<Arc<dyn OwnedMobs>>,
+    /// The launch's gate on tool choices
+    /// ([`meerkat_mob::IdentityToolChoiceGate`]): closed, unless the launch
+    /// handed another in, as the gateway's does. While it is closed
+    /// the family refuses a request
+    /// that would give an agent a tool choice, change the one its record
+    /// holds or take it back, and the read of an agent's tools says that
+    /// no change is taken.
+    tool_choice_gate: meerkat_mob::IdentityToolChoiceGate,
 }
 
 /// Ends a drive of the owed seats, however its task ends.
@@ -490,6 +593,7 @@ impl AgentFacts {
             self.authority_labels(policy),
         )
         .with_labels(self.spec.labels.clone())
+        .with_tool_overrides(row_tool_overrides(&self.spec))
     }
 
     fn peer(&self, policy: &IdentityCreationPolicy) -> PeerFacts {
@@ -529,6 +633,7 @@ impl AgentFacts {
             context: self.spec.context.clone(),
             labels: self.spec.labels.clone(),
             peers: self.peers.clone(),
+            tool_overrides: row_tool_overrides(&self.spec),
         }
     }
 }
@@ -550,6 +655,44 @@ fn read_failed(error: MobError) -> IdentityRefusal {
         Err(error) => IdentityRefusal::new(IdentityRefusalKind::MobNotRunning)
             .with_detail(format!("The mob's agents could not be read: {error}.")),
     }
+}
+
+/// Whether the record of the agent `name` holds tool overrides, as the
+/// mob's identity store reads its row: the one place a set is stored. No
+/// set for a name no row holds, for an agent its host configures, and for
+/// a row with no record. A record this build cannot read may hold one, and
+/// is answered as holding one. A surface that
+/// refuses its caller every change of tools, and whose mob is served by a
+/// family that is not the launch's own, asks it of an update that moves or
+/// relabels an agent, since no family is told there to refuse the carried
+/// set.
+pub(crate) async fn agent_holds_tool_overrides(
+    mob: &MobHandle,
+    name: &str,
+) -> Result<bool, IdentityRefusal> {
+    let Some(member) = core_member_name(name) else {
+        return Ok(false);
+    };
+    let IdentityEntryRead::Entry(view) = mob.identity_entry(&member).map_err(read_failed)? else {
+        return Ok(false);
+    };
+    if view.origin != IdentityEntryOrigin::Created {
+        return Ok(false);
+    }
+    Ok(
+        match mob
+            .identity_record(&view.identity)
+            .await
+            .map_err(read_failed)?
+        {
+            Some(CreatedIdentityObservation::Created(record)) => record
+                .spec
+                .as_ref()
+                .is_some_and(|spec| !row_tool_overrides(spec).is_inherit()),
+            Some(_) => true,
+            None => false,
+        },
+    )
 }
 
 /// A commit that ended with no typed outcome: the change may or may not
@@ -574,6 +717,54 @@ fn unsettled(operation_id: &OperationId, error: &ExecutorError) -> IdentityRefus
 fn unknown_agent(field: &str) -> IdentityRefusal {
     IdentityRefusal::new(IdentityRefusalKind::IdentityUnknown).at(field)
 }
+
+/// The agent a request's tool overrides are fitted to
+/// ([`ToolOverridesRequest::fit`]).
+struct FittedAgent<'a> {
+    /// The profile the agent is of once the request is carried out.
+    profile: &'a str,
+    /// Whether the launch's answer on agent memory for that profile is a
+    /// bound.
+    memory_bound: bool,
+    /// The set the agent's record holds, where the request does not move
+    /// the agent: a family written as the record holds it is no new write.
+    /// `None` for a create and for an update that moves the agent.
+    stored: Option<&'a super::tool_overrides::AgentToolOverrides>,
+    /// The single tools the agent's record holds, whether or not the
+    /// request moves the agent: an addition the record holds is carried by
+    /// every save. `None` for a create.
+    held_tools: Option<&'a BTreeSet<String>>,
+    /// Whether the agent is placed on another host or bound to an external
+    /// process.
+    hosted: bool,
+}
+
+/// One agent's tool choice as a request would leave it, asked of the
+/// caller's right ([`IdentityGate::admit_tool_choice`]).
+pub(super) struct ToolChoiceChange<'a> {
+    /// The agent's name.
+    pub(super) name: &'a str,
+    /// Its profile, as its record reads it (as a create makes it).
+    pub(super) profile: &'a str,
+    /// Every label its record carries.
+    pub(super) labels: &'a BTreeMap<String, String>,
+    /// The set its record holds; `None` for an agent a create makes.
+    pub(super) before: Option<&'a AgentToolOverrides>,
+    /// The set the request leaves it with.
+    pub(super) after: &'a AgentToolOverrides,
+    /// The single tools as the request wrote them, in its order: a refusal
+    /// of one names it by its place there.
+    pub(super) written: &'a [String],
+    /// The request's member the set is written at.
+    pub(super) field: &'a str,
+}
+
+/// What a caller that is shown every agent is told, in the detail of the
+/// `identity_unknown` it is answered, when it reads the tools of an agent
+/// or names its tool overrides and the agent's record is one this build
+/// cannot read.
+const RECORD_UNREADABLE_DETAIL: &str = "This agent's record exists but this build cannot read it: \
+                                        its tools were not read and nothing was changed.";
 
 /// Where the member of an entry stands, as a read names it.
 fn readiness_of(mob: &MobHandle, view: &IdentityEntryView) -> AgentReadiness {
@@ -668,7 +859,7 @@ fn named_agents(change: &IdentityChangeSpec) -> BTreeSet<String> {
 
 /// A normalized request with what the gate read to make it.
 struct Judged {
-    normalized: NormalizedRequest,
+    normalized: NormalizedChange,
     /// Whether the agent the request changes is one its host configures.
     configured_target: bool,
     /// Whether the host's roster lists the agent the request changes while
@@ -678,13 +869,52 @@ struct Judged {
 
 impl Judged {
     /// The normalized change of the one agent `target`.
-    fn of(normalized: NormalizedRequest, target: &AgentFacts) -> Self {
+    fn of(normalized: impl Into<NormalizedChange>, target: &AgentFacts) -> Self {
         Self {
-            normalized,
+            normalized: normalized.into(),
             configured_target: target.configured,
             roster_listing_superseded: target.roster_listing_superseded,
         }
     }
+}
+
+/// The refusal of a change of tools that would be held for a person's
+/// decision, asked on a surface that says `tools_by_surface` of it. Where
+/// the surface judges it by its caller's right on the agent
+/// ([`ToolsBySurface::ByRight`]): `approval_unavailable`, at the member
+/// the right was asked at. The right is asked when the change is
+/// requested, of the caller's own view. A held change is carried out
+/// later, by the host, when nothing can ask that caller's right again, so
+/// a right lost in between would still write. Such a change is therefore
+/// not held: where the rules allow it at once it is made under the right
+/// just asked, and where they would hold it, it is refused here, before
+/// anything is held or written. `None` for every other call: one whose
+/// surface judges no right (the host's own surfaces, an administrator of
+/// a Console), one the rules allow at once, and a request that asked no
+/// right on an agent's tools.
+///
+/// An interim limit of the path a person who is no administrator takes,
+/// not the end of held changes of tools: holding one soundly needs the
+/// caller's right to be asked again when it is carried out.
+pub(super) fn not_held_under_a_right(
+    tools_by_surface: ToolsBySurface,
+    normalized: &NormalizedChange,
+) -> Option<IdentityRefusal> {
+    if tools_by_surface != ToolsBySurface::ByRight
+        || consent_of_outcome(normalized.outcome()).is_some()
+    {
+        return None;
+    }
+    let field = normalized.tools_right_at()?;
+    Some(
+        IdentityRefusal::new(IdentityRefusalKind::ApprovalUnavailable)
+            .at(field)
+            .with_detail(
+                "The host's rules hold this change for a person's decision, and a change of an \
+                 agent's tools asked under your own right on the agent is not held: nothing was \
+                 written. An administrator can ask it.",
+            ),
+    )
 }
 
 /// The change class a refusal of `change` names before any rule is read.
@@ -704,10 +934,42 @@ fn class_of(change: &IdentityChangeSpec) -> ChangeClass {
     }
 }
 
-/// The refusal of a change, or of its plan, on a launch that gives no
-/// identity creation policy (or one whose `enabled` is false).
-fn no_policy(change: ChangeClass) -> IdentityRefusal {
-    IdentityRefusal::new(IdentityRefusalKind::ChangeDenied { change }).with_detail(
+/// Whether the update `update` names tool overrides and nothing else: a
+/// change of an agent's tools alone, which no change class names.
+fn names_tools_alone(update: &UpdateAgent) -> bool {
+    let set = &update.set;
+    set.tool_overrides.is_some()
+        && set.display_name.is_none()
+        && set.instructions.is_none()
+        && set.context.is_none()
+        && set.labels.is_none()
+        && set.labels_remove.is_empty()
+        && set.profile.is_none()
+        && set.addressability.is_none()
+        && set.runtime_mode_override.is_none()
+        && update.peers_add.is_empty()
+        && update.peers_remove.is_empty()
+}
+
+/// The refusal of `change`, or of its plan, on a launch that gives no
+/// identity creation policy (or one whose `enabled` is false): the change
+/// is denied, under its change class, or as a change of tools where it
+/// changes an agent's tools alone.
+fn no_policy_for(change: &IdentityChangeSpec) -> IdentityRefusal {
+    match change {
+        IdentityChangeSpec::Update(update) if names_tools_alone(update) => {
+            no_policy(IdentityRefusalKind::ToolsChangeDenied)
+        }
+        change => no_policy(IdentityRefusalKind::ChangeDenied {
+            change: class_of(change),
+        }),
+    }
+}
+
+/// The refusal `kind` of a change, or of its plan, on a launch that gives
+/// no identity creation policy (or one whose `enabled` is false).
+fn no_policy(kind: IdentityRefusalKind) -> IdentityRefusal {
+    IdentityRefusal::new(kind).with_detail(
         "This launch gives no identity creation policy, so no agent is created or changed at          run time: nothing was changed. Its agents are still read.",
     )
 }
@@ -747,6 +1009,7 @@ impl IdentityGate {
             executor,
             hooks: None,
             private_members: None,
+            agent_memory_profiles: Arc::default(),
             governed_runtime: false,
             seen: None,
             decisions: None,
@@ -755,7 +1018,188 @@ impl IdentityGate {
             seat_drive: Arc::new(AtomicBool::new(false)),
             schedules: None,
             owned_mobs: None,
+            tool_choice_gate: meerkat_mob::IdentityToolChoiceGate::closed(),
         }
+    }
+
+    /// This family, under the launch's gate on tool choices `gate`
+    /// ([`IdentityFamilyOptions::tool_choice_gate`]).
+    #[must_use]
+    pub(crate) fn with_tool_choice_gate(
+        mut self,
+        gate: meerkat_mob::IdentityToolChoiceGate,
+    ) -> Self {
+        self.tool_choice_gate = gate;
+        self
+    }
+
+    /// The refusal of a request for the tool choice it names, while the
+    /// gate on tool choices is closed: `unsupported`
+    /// ([`TOOL_CHOICES_NOT_TAKEN`]) at `field`.
+    fn tool_choices_not_taken(field: impl Into<String>) -> IdentityRefusal {
+        IdentityRefusal::new(IdentityRefusalKind::Unsupported {
+            feature: TOOL_CHOICES_NOT_TAKEN.to_owned(),
+        })
+        .at(field)
+    }
+
+    /// Admit the tool choice `change` leaves one agent with, asked by the
+    /// caller `facts` describe, under the launch's gate on tool choices
+    /// `launch`. A change that leaves the agent's choice as
+    /// its record holds it (none, for an agent a create makes) asks
+    /// nothing. Otherwise, in this order:
+    ///
+    /// - while the launch's gate on tool choices is closed: `unsupported`
+    ///   ([`TOOL_CHOICES_NOT_TAKEN`]) at the member;
+    /// - a caller whose surface judges none of its changes of tools (the
+    ///   host's own caller, an administrator of the Console's access
+    ///   configuration) holds whatever the host makes available: admitted,
+    ///   a whole family's enable included;
+    /// - a caller whose surface judges by its right
+    ///   ([`ToolsBySurface::ByRight`]) adds single tools alone: a set that
+    ///   changes the record's families is the surface's own refusal, at
+    ///   the first such family; each tool the set adds to the record must
+    ///   be one a rule of the caller lists
+    ///   ([`PeerVisibility::may_assign_tool`]), else `unsupported`
+    ///   ([`TOOL_GRANT_REQUIRED`]) at that tool's place in the request; a
+    ///   tool the set hands back asks no unit (the caller's right on the
+    ///   agent was asked before this);
+    /// - any other caller is the surface's own refusal, at the member.
+    ///
+    /// Core's writers stand behind it: the executor hands each write to
+    /// Core under a gate no wider than the write needs.
+    pub(super) fn admit_tool_choice(
+        launch: meerkat_mob::IdentityToolChoiceGate,
+        facts: &RequesterFacts,
+        change: &ToolChoiceChange<'_>,
+    ) -> Result<(), IdentityRefusal> {
+        let unchanged = change.before.map_or_else(
+            || change.after.is_inherit(),
+            |before| before == change.after,
+        );
+        if unchanged {
+            return Ok(());
+        }
+        if launch.is_closed() {
+            return Err(Self::tool_choices_not_taken(change.field));
+        }
+        let denied =
+            |at: String| IdentityRefusal::new(IdentityRefusalKind::ToolsChangeDenied).at(at);
+        let view = match (facts.tools_by_surface, &facts.tools_view) {
+            (ToolsBySurface::Left, _) => return Ok(()),
+            (ToolsBySurface::ByRight, Some(ToolsView(view))) => view,
+            (ToolsBySurface::ByRight, None) | (ToolsBySurface::Refused, _) => {
+                return Err(denied(change.field.to_owned()).refused_by_the_surface());
+            }
+        };
+        let none = BTreeMap::new();
+        let held = change.before.map_or(&none, AgentToolOverrides::families);
+        let left = change.after.families();
+        if let Some(family) = ToolFamily::ALL
+            .into_iter()
+            .find(|family| held.get(family) != left.get(family))
+        {
+            // The one entry of the choice the caller is refused: the
+            // surface's answer names it.
+            return Err(
+                denied(format!("{}.families.{}", change.field, family.token()))
+                    .refused_by_the_surface_at_its_entry(),
+            );
+        }
+        for (place, tool) in change.after.tools().iter().enumerate() {
+            if change
+                .before
+                .is_some_and(|before| before.tools().contains(tool))
+            {
+                continue;
+            }
+            if !view.may_assign_tool(change.name, change.profile, change.labels, tool) {
+                let index = change
+                    .written
+                    .iter()
+                    .position(|written| written == tool)
+                    .unwrap_or(place);
+                return Err(IdentityRefusal::new(IdentityRefusalKind::Unsupported {
+                    feature: TOOL_GRANT_REQUIRED.to_owned(),
+                })
+                .at(format!("{}.tools[{index}]", change.field)));
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::admit_tool_choice`] for each of the `agents` of the create
+    /// `request` was normalized from, at that agent's `tool_overrides`, by
+    /// its place in the request. `written` holds, for each agent, the
+    /// single tools as the request wrote them. Asked once the request's own
+    /// refusals and the host's rules have had their say, so nothing is held
+    /// for a decision, and nothing committed, for a choice no record takes.
+    fn admit_created_tool_choices(
+        &self,
+        facts: &RequesterFacts,
+        agents: &[super::family::AgentSpec],
+        written: &[Vec<String>],
+        request: &IdentityRequest,
+    ) -> Result<(), IdentityRefusal> {
+        let RequestAction::Create { identities } = &request.action else {
+            return Ok(());
+        };
+        for (index, agent) in agents.iter().enumerate() {
+            let Some(created) = identities
+                .iter()
+                .find(|created| created.spec.identity.as_str() == agent.name)
+            else {
+                continue;
+            };
+            Self::admit_tool_choice(
+                self.tool_choice_gate,
+                facts,
+                &ToolChoiceChange {
+                    name: &agent.name,
+                    profile: created.spec.profile.as_str(),
+                    labels: &created.spec.labels,
+                    before: None,
+                    after: &created.tool_overrides,
+                    written: written.get(index).map_or(&[], Vec::as_slice),
+                    field: &format!("agents[{index}].tool_overrides"),
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::admit_tool_choice`] for the update `request` was normalized
+    /// from, where it names a set of tool overrides that is not the one
+    /// the agent's record `row` holds: at `set.tool_overrides`. An update
+    /// that names no set, and one that names the set the record holds,
+    /// asks nothing.
+    fn admit_changed_tool_choice(
+        &self,
+        facts: &RequesterFacts,
+        row: &meerkat_mob::CreatedIdentitySpec,
+        written: &[String],
+        request: &IdentityRequest,
+    ) -> Result<(), IdentityRefusal> {
+        let RequestAction::Update(updated) = &request.action else {
+            return Ok(());
+        };
+        let Some(after) = updated.tool_overrides.as_ref() else {
+            return Ok(());
+        };
+        let before = row_tool_overrides(row);
+        Self::admit_tool_choice(
+            self.tool_choice_gate,
+            facts,
+            &ToolChoiceChange {
+                name: row.identity.as_str(),
+                profile: row.profile.as_str(),
+                labels: &row.labels,
+                before: Some(&before),
+                after,
+                written,
+                field: "set.tool_overrides",
+            },
+        )
     }
 
     /// This family, asking `owned` which mobs an agent's session owns: an
@@ -967,6 +1411,70 @@ impl IdentityGate {
         same_kind && named_agents(change) == held_agents
     }
 
+    /// Whether the call `change`, of the held request's change kind and
+    /// agents, names tool overrides other than the ones the request the
+    /// decision behind `state` holds: an update that names a set other
+    /// than the one the held update writes, or a create that names for an
+    /// agent a set other than the one the held create gives it. Such a
+    /// call is not the held request asked again, and is answered for
+    /// itself. A call that names no tool overrides is told from the held
+    /// request by its change kind and agents alone; so is every call under
+    /// a decision that ended, and one whose held request cannot be read.
+    ///
+    /// The sets are compared in the form a record holds them. A named set
+    /// that cannot be put in that form (one an agent names, one with a
+    /// family no agent has or a word no switch is) is another set
+    /// whatever the held request holds: a request that named such a set
+    /// was refused and never held.
+    ///
+    /// The comparison is with what the held request stores, not with what
+    /// it wrote, so the held request asked again reads as another set in
+    /// two cases, and is then answered for itself, never taken for
+    /// another's: where it names a switch that only restates the agent's
+    /// profile, which is not stored; and where it names a set equal to
+    /// the one the agent's record holds (an empty set on an agent with
+    /// none included), which the held update does not write. Both fail
+    /// closed: the call is answered the judgment's refusal, and nothing
+    /// is held, written or carried out by it.
+    fn names_other_tool_overrides(
+        &self,
+        state: &IdentityOutcome,
+        change: &IdentityChangeSpec,
+    ) -> bool {
+        let IdentityOutcome::PendingDecision { decision_id, .. } = state else {
+            return false;
+        };
+        let Ok(held) = self.held_request(decision_id) else {
+            return false;
+        };
+        let requester = &held.requester;
+        let other = |named: Option<&ToolOverridesRequest>,
+                     held_set: Option<&AgentToolOverrides>| {
+            named.is_some_and(
+                |named| match named.normalized(requester, "tool_overrides") {
+                    Ok(set) => Some(&set) != held_set,
+                    Err(_) => true,
+                },
+            )
+        };
+        match (change, &held.action) {
+            (IdentityChangeSpec::Update(update), RequestAction::Update(updated)) => other(
+                update.set.tool_overrides.as_ref(),
+                updated.tool_overrides.as_ref(),
+            ),
+            (IdentityChangeSpec::Create(create), RequestAction::Create { identities }) => {
+                create.agents.iter().any(|agent| {
+                    let held_set = identities
+                        .iter()
+                        .find(|created| created.spec.identity.as_str() == agent.name)
+                        .map(|created| &created.tool_overrides);
+                    other(agent.tool_overrides.as_ref(), held_set)
+                })
+            }
+            _ => false,
+        }
+    }
+
     /// This family as a caller that sees the agents `seen` admits calls it.
     #[must_use]
     pub(crate) fn seen_by(&self, seen: Arc<dyn PeerVisibility>) -> Self {
@@ -1051,8 +1559,7 @@ impl IdentityGate {
         let IdentityChangeSpec::Create(create) = change else {
             return Ok(());
         };
-        let shown_everything =
-            self.seen.is_none() && !matches!(requester, ChangeRequester::Agent { .. });
+        let shown_everything = self.is_shown_every_agent(requester);
         for (index, agent) in create.agents.iter().enumerate() {
             let name = agent.name.as_str();
             let Some(member) = core_member_name(name) else {
@@ -1112,6 +1619,17 @@ impl IdentityGate {
         })
     }
 
+    /// Whether the caller's view of the mob lets it change the tools of
+    /// `agent` as its own record reads it: its name, its profile and its
+    /// labels. Every agent's, for a call that has no view. The read of an
+    /// agent's tools says it; a change is asked it where it is normalized
+    /// (`tools_change_right`), of the agent as it leaves the change too.
+    fn view_lets_change_tools(&self, agent: &AgentFacts) -> bool {
+        self.seen.as_ref().is_none_or(|seen| {
+            seen.may_change_tools(&agent.name, agent.spec.profile.as_str(), &agent.spec.labels)
+        })
+    }
+
     /// Whether `requester` is shown `agent`: the one rule every read of the
     /// family goes through, and every target of a change. A caller is shown
     /// the agents its view of the mob shows it, by name and as their own
@@ -1154,12 +1672,82 @@ impl IdentityGate {
         if !self.view_shows(name) {
             return false;
         }
-        if self.seen.is_none() && !matches!(requester, ChangeRequester::Agent { .. }) {
+        if self.is_shown_every_agent(requester) {
             return true;
         }
         match self.agent(mob, name).await {
             Ok(Some(agent)) => self.sees(mob, requester, &agent),
             _ => false,
+        }
+    }
+
+    /// Whether `requester` is shown every agent: a call that has no view
+    /// and is no agent's (a call the host makes itself, for itself or for
+    /// a person). It is the caller a create under a held name is told
+    /// `name_taken` by whatever holds the name
+    /// ([`Self::refuse_shown_taken_names`]), a record this build cannot
+    /// read included, and so the caller that may be told a record cannot
+    /// be read ([`Self::is_told_of_an_unreadable_record`]).
+    fn is_shown_every_agent(&self, requester: &ChangeRequester) -> bool {
+        self.seen.is_none() && !matches!(requester, ChangeRequester::Agent { .. })
+    }
+
+    /// Whether `requester` may be told that the record of the agent `name`
+    /// exists and cannot be read by this build: the caller's view shows
+    /// the name, the caller is shown every agent
+    /// ([`Self::is_shown_every_agent`]: the judgment under which a create
+    /// under the name is told `name_taken`, `taken_by` `unreadable`), and
+    /// the name is held by a record this build cannot read. Every other
+    /// caller learns nothing here: for it such a name is a name no agent
+    /// holds. A read of the store that fails is no such record: nothing is
+    /// then known of the name.
+    async fn is_told_of_an_unreadable_record(
+        &self,
+        mob: &MobHandle,
+        requester: &ChangeRequester,
+        name: &str,
+    ) -> bool {
+        if !self.view_shows(name) || !self.is_shown_every_agent(requester) {
+            return false;
+        }
+        let Some(member) = core_member_name(name) else {
+            return false;
+        };
+        match mob.identity_entry(&member) {
+            Ok(IdentityEntryRead::Unreadable { .. }) => true,
+            Ok(IdentityEntryRead::Entry(view)) if view.origin == IdentityEntryOrigin::Created => {
+                matches!(
+                    mob.identity_record(&view.identity).await,
+                    Ok(Some(CreatedIdentityObservation::Unreadable { .. }))
+                )
+            }
+            _ => false,
+        }
+    }
+
+    /// [`Self::target`] for a read of an agent's tools and for a change
+    /// that names its tool overrides. The answer is the same
+    /// `identity_unknown` at `name`; a caller that may be told so
+    /// ([`Self::is_told_of_an_unreadable_record`]) reads in its detail that
+    /// the record exists and cannot be read, so that an operator who
+    /// expected to see or set the agent's tools is not told the agent is
+    /// gone. No kind and no member is added.
+    async fn tools_target(
+        &self,
+        mob: &MobHandle,
+        requester: &ChangeRequester,
+        name: &str,
+    ) -> Result<AgentFacts, IdentityRefusal> {
+        match self.target(mob, requester, name).await {
+            Err(refusal)
+                if refusal.kind == IdentityRefusalKind::IdentityUnknown
+                    && self
+                        .is_told_of_an_unreadable_record(mob, requester, name)
+                        .await =>
+            {
+                Err(refusal.with_detail(RECORD_UNREADABLE_DETAIL))
+            }
+            answer => answer,
         }
     }
 
@@ -1271,6 +1859,26 @@ impl IdentityGate {
     pub(crate) fn with_private_members(mut self, members: Arc<dyn PrivateMembers>) -> Self {
         self.private_members = Some(members);
         self
+    }
+
+    /// This family, judging a memory switch by the launch's explicit
+    /// answers on agent memory `profiles`.
+    #[must_use]
+    pub(crate) fn with_agent_memory_profiles(
+        mut self,
+        profiles: Arc<std::collections::BTreeMap<meerkat_mob::ProfileName, bool>>,
+    ) -> Self {
+        self.agent_memory_profiles = profiles;
+        self
+    }
+
+    /// Whether the launch's answer on agent memory for `profile` of the
+    /// mob of `definition` is a bound
+    /// ([`crate::identity_first::agent_memory::ProfileMemoryAnswer::Bound`]):
+    /// a memory enable is then neither taken by the write nor offered by
+    /// the read.
+    fn memory_bound(&self, definition: &meerkat_mob::MobDefinition, profile: &str) -> bool {
+        memory_bound_for(&self.agent_memory_profiles, definition, profile)
     }
 
     /// Wait for the reads the mob's record of private members owes
@@ -1606,21 +2214,56 @@ impl IdentityGate {
         .at(member))
     }
 
-    /// Normalize `change`, asked by `requester`, against `policy`.
+    /// Normalize the change `call` asks, asked by `requester`, against
+    /// `policy`. The call says whether the caller's surface refuses it
+    /// every change of tools, and the caller's view, where the family is
+    /// one caller's view of it, says whose tools it may change.
     async fn judge(
         &self,
         mob: &MobHandle,
         policy: &IdentityCreationPolicy,
         requester: &ChangeRequester,
-        change: &IdentityChangeSpec,
+        call: &IdentityChangeCall,
     ) -> Result<Judged, IdentityRefusal> {
+        let change = &call.change;
         Self::refuse_host_plane_members(requester, change)?;
         self.refuse_ungovernable_first_message(change)?;
-        let facts = self.requester_facts(mob, policy, requester).await?;
+        let mut facts = self.requester_facts(mob, policy, requester).await?;
+        facts.tools_by_surface = call.tools_by_surface;
+        // The caller's view answers whose tools its surface lets it
+        // change, agent by agent.
+        facts.tools_view = self.seen.clone().map(ToolsView);
         let envelope = change.envelope();
         match change {
             IdentityChangeSpec::Create(create) => {
-                let specs = create.to_create_specs()?;
+                let mut specs = create.to_create_specs()?;
+                // The single tools as the request wrote them, agent by
+                // agent, before the fit leaves any out.
+                let written: Vec<Vec<String>> = specs
+                    .iter()
+                    .map(|spec| {
+                        spec.tool_overrides
+                            .as_ref()
+                            .map(|set| set.tools.clone())
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                for (index, spec) in specs.iter_mut().enumerate() {
+                    Self::fit_tool_overrides(
+                        mob,
+                        requester,
+                        &FittedAgent {
+                            profile: spec.spec.profile.as_str(),
+                            memory_bound: self
+                                .memory_bound(mob.definition(), spec.spec.profile.as_str()),
+                            stored: None,
+                            held_tools: None,
+                            hosted: false,
+                        },
+                        &mut spec.tool_overrides,
+                        &format!("agents[{index}].tool_overrides"),
+                    )?;
+                }
                 // The peers that are no agent of this create: agents of the
                 // mob, read once each.
                 let named: Vec<String> = {
@@ -1645,17 +2288,62 @@ impl IdentityGate {
                     envelope,
                     &specs,
                 )?;
+                self.admit_created_tool_choices(
+                    &facts,
+                    &create.agents,
+                    &written,
+                    &normalized.request,
+                )?;
                 Ok(Judged {
-                    normalized,
+                    normalized: normalized.into(),
                     configured_target: false,
                     roster_listing_superseded: false,
                 })
             }
             IdentityChangeSpec::Update(update) => {
-                let target = self.target(mob, requester, &update.name).await?;
-                let spec = update.to_update_spec(policy, &target.spec.labels)?;
+                let target = if update.set.tool_overrides.is_some() {
+                    self.tools_target(mob, requester, &update.name).await?
+                } else {
+                    self.target(mob, requester, &update.name).await?
+                };
+                let mut spec = update.to_update_spec(policy, &target.spec.labels)?;
+                // The overrides are fitted to the profile the agent is of
+                // after the update.
+                let profile = spec
+                    .set
+                    .profile
+                    .as_ref()
+                    .map_or(
+                        target.spec.profile.as_str(),
+                        meerkat_mob::ProfileName::as_str,
+                    )
+                    .to_owned();
+                // What the record holds is no new write, unless the update
+                // moves the agent: then every family it names is judged on
+                // the new profile.
+                let held = row_tool_overrides(&target.spec);
+                let stored = (profile == target.spec.profile.as_str()).then(|| held.clone());
+                let written: Vec<String> = spec
+                    .set
+                    .tool_overrides
+                    .as_ref()
+                    .map(|set| set.tools.clone())
+                    .unwrap_or_default();
+                Self::fit_tool_overrides(
+                    mob,
+                    requester,
+                    &FittedAgent {
+                        profile: &profile,
+                        memory_bound: self.memory_bound(mob.definition(), &profile),
+                        stored: stored.as_ref(),
+                        held_tools: Some(held.tools()),
+                        hosted: target.spec.is_hosted(),
+                    },
+                    &mut spec.set.tool_overrides,
+                    "set.tool_overrides",
+                )?;
                 let peers = self.peer_facts(mob, policy, &update.peers_add).await?;
-                let normalized = normalize_update(
+                let normalized: NormalizedChange = normalize_any_update(
                     policy,
                     &RequestContext {
                         requester: &facts,
@@ -1665,6 +2353,13 @@ impl IdentityGate {
                     envelope,
                     &target.entry(policy),
                     &spec,
+                )?
+                .into();
+                self.admit_changed_tool_choice(
+                    &facts,
+                    &target.spec,
+                    &written,
+                    normalized.request(),
                 )?;
                 Self::refuse_move_into_prepared_profile(policy, &target, update)?;
                 Ok(Judged::of(normalized, &target))
@@ -1719,9 +2414,15 @@ impl IdentityGate {
     /// The refusal of `request`, asked by `requester`, under the policy
     /// the launch has now: `change_denied` when its rules deny one of the
     /// change classes the request touches (or the launch has no policy),
-    /// and `None` when they allow it or hold it for a person. The agents
-    /// are read as they stand now; a request whose agent is gone is left to
-    /// Core's commit, which refuses it under its own kind.
+    /// the denial of a change of tools when its rules for one no longer
+    /// give the requester the change of tools the request makes, and
+    /// `None` when they allow it or hold it for a person. What is asked is
+    /// what the request was judged for when it was asked: a create that
+    /// gives an agent tool overrides is a create and a change of that
+    /// agent's tools here too ([`created_with_tools`]), so rules that no
+    /// longer admit the change of tools refuse the whole create. The
+    /// agents are read as they stand now; a request whose agent is gone is
+    /// left to Core's commit, which refuses it under its own kind.
     async fn denied_now(
         &self,
         mob: &MobHandle,
@@ -1729,7 +2430,9 @@ impl IdentityGate {
         request: &IdentityRequest,
     ) -> Option<IdentityRefusal> {
         let Some(policy) = self.policy.as_deref() else {
-            return Some(no_policy(ChangeClass::Create));
+            return Some(no_policy(IdentityRefusalKind::ChangeDenied {
+                change: ChangeClass::Create,
+            }));
         };
         let facts = match self.requester_facts(mob, policy, requester).await {
             Ok(facts) => facts,
@@ -1745,6 +2448,10 @@ impl IdentityGate {
         // The agents the rules select, by name: each with its profile and
         // its authority labels.
         let mut selected: Vec<(String, String, BTreeMap<String, String>)> = Vec::new();
+        // Whether an update changes its agent's tools, and for which of its
+        // targets the rules for a change of tools are asked, as the
+        // agent's record stands now.
+        let mut update_tools = None;
         let classes: BTreeSet<ChangeClass> = match &request.action {
             RequestAction::Create { identities } => {
                 for created in identities {
@@ -1773,6 +2480,7 @@ impl IdentityGate {
                     ),
                     update.authority_fields.clone().unwrap_or(labels_now),
                 ));
+                update_tools = update.tools_targets(&row_tool_overrides(&current.spec));
                 update.change_classes()
             }
             RequestAction::Archive { identity, .. } | RequestAction::Unarchive { identity, .. } => {
@@ -1811,17 +2519,26 @@ impl IdentityGate {
                 authority_labels: labels,
             })
             .collect();
-        plan_approval(
-            policy.approval(),
-            &facts,
-            &PlanRequest {
-                classes: &classes,
-                targets: &targets,
-                raise: false,
-                authority_field: None,
-            },
-        )
-        .err()
+        // The identities whose tools the request changes, as the rules
+        // select them: the ones a create gives a set, and an update's
+        // agent as it is, as it leaves, or both.
+        let tools: Vec<PlanTarget<'_>> = match &request.action {
+            RequestAction::Create { identities } => created_with_tools(identities, &targets),
+            _ => update_tools.map_or_else(Vec::new, |tools| tools.of(&targets).to_vec()),
+        };
+        let asked = PlanRequest {
+            classes: &classes,
+            targets: &targets,
+            raise: false,
+            authority_field: None,
+        };
+        match (classes.is_empty(), tools.is_empty()) {
+            (_, true) => plan_approval(policy.approval(), &facts, &asked).err(),
+            (true, false) => plan_tools_approval(policy.approval(), &facts, &tools).err(),
+            (false, false) => {
+                plan_approval_with_tools(policy.approval(), &facts, &asked, &tools).err()
+            }
+        }
     }
 
     /// The receipt of the change that committed as `operation_id`, if one
@@ -1863,11 +2580,11 @@ impl IdentityGate {
         if receipt.change != receipt_kind(&call.change) || committed != named_agents(&call.change) {
             return Err(reused());
         }
-        match self.judge(mob, policy, requester, &call.change).await {
+        match self.judge(mob, policy, requester, call).await {
             Ok(judged) => {
                 let digest = judged
                     .normalized
-                    .request
+                    .request()
                     .request_digest()
                     .map_err(|_| reused())?;
                 if digest.as_str() != receipt.request_digest {
@@ -1906,7 +2623,7 @@ impl IdentityGate {
         // A launch without an identity policy changes no agent: it reads
         // nothing and writes nothing here.
         let Some(policy) = self.policy.as_deref() else {
-            return Err(no_policy(class_of(&call.change)));
+            return Err(no_policy_for(&call.change));
         };
         // Where the change is judged by the mob's record of private members
         // (an agent's by its asker and its targets, anyone's by its peers),
@@ -1938,14 +2655,18 @@ impl IdentityGate {
         // is asked when the decision is carried out, and it never answers
         // the held request asked again.
         // - A request the judgment refuses now has no normalized form to
-        //   compare. All that can be told of it is its change kind and the
-        //   agents it names, so it answers the decision as it stands when
-        //   those are the held request's: that is the held request asked
+        //   compare. All that can be told of it is its change kind, the
+        //   agents it names and the tool overrides it names, so it answers
+        //   the decision as it stands when the kind and the agents are the
+        //   held request's and it names no other tool overrides: that is
+        //   the held request asked
         //   again after the policy, the definition or an agent it names
         //   moved, or after a read the judgment needs failed. Another
         //   request of that kind over those agents that cannot be judged
         //   reads the same state, since the two cannot be told apart; it
-        //   holds and writes nothing. A request of another kind, or one
+        //   holds and writes nothing. One that names tool overrides other
+        //   than the held request's can be told apart: it is answered what
+        //   the judgment answered it. A request of another kind, or one
         //   that names other agents, is not the held one and is
         //   `operation_reused`, whatever the judgment refused it for.
         // - A request that normalizes is compared before the two checks
@@ -1957,17 +2678,26 @@ impl IdentityGate {
             Some(decisions) => decisions.held(mob, &call.operation_id).await?,
             None => None,
         };
-        let judged = match self.judge(mob, policy, requester, &call.change).await {
+        let judged = match self.judge(mob, policy, requester, call).await {
             Ok(judged) => judged,
             Err(refusal) => {
                 return match held {
                     None => Err(refusal),
+                    // The held request's kind and agents, with tool
+                    // overrides other than the ones it holds: another
+                    // request, answered what the judgment answered it.
+                    Some(state)
+                        if self.names_the_held_change(&state, &call.change)
+                            && self.names_other_tool_overrides(&state, &call.change) =>
+                    {
+                        Err(refusal)
+                    }
                     Some(state) if self.names_the_held_change(&state, &call.change) => Ok(state),
                     Some(_) => Err(IdentityRefusal::new(IdentityRefusalKind::OperationReused)),
                 };
             }
         };
-        let request = &judged.normalized.request;
+        let request = judged.normalized.request();
         let held = match held {
             Some(state) if self.same_as_held(&state, request).is_ok() => return Ok(state),
             held => held,
@@ -1987,7 +2717,12 @@ impl IdentityGate {
         }
         self.refuse_while_owning_mobs(mob, requester, &call.operation_id, request)
             .await?;
-        let Some(consent) = consent_of_plan(&judged.normalized.plan) else {
+        let Some(consent) = consent_of_outcome(judged.normalized.outcome()) else {
+            // A change of tools asked under a person's right is not held.
+            if let Some(refusal) = not_held_under_a_right(call.tools_by_surface, &judged.normalized)
+            {
+                return Err(refusal);
+            }
             // A person decides: the change is held, and nothing is written
             // but its decision. A create under a taken name that its
             // requester is shown is refused first: nobody is asked to
@@ -1997,7 +2732,13 @@ impl IdentityGate {
                     self.refuse_shown_taken_names(mob, requester, &call.change)
                         .await?;
                     Ok(decisions
-                        .hold(mob, &call.operation_id, &judged.normalized)
+                        .hold_change(
+                            mob,
+                            &call.operation_id,
+                            request,
+                            judged.normalized.outcome(),
+                            judged.normalized.timeout_ms(),
+                        )
                         .await)
                 }
                 None => Err(IdentityRefusal::new(
@@ -2030,7 +2771,9 @@ impl IdentityGate {
         call: &SettlePreparationCall,
     ) -> Result<IdentityOutcome, IdentityRefusal> {
         if self.policy.is_none() {
-            return Err(no_policy(ChangeClass::Create));
+            return Err(no_policy(IdentityRefusalKind::ChangeDenied {
+                change: ChangeClass::Create,
+            }));
         }
         // One request id names one operation, held or committed: an
         // operation a decision holds, or held, is that change's, and a
@@ -2245,17 +2988,269 @@ impl IdentityGate {
         }
     }
 
+    /// Fit the tool overrides a request writes at `field` to the agent they
+    /// are for (`agent`: its profile, the launch's bound on agent memory for
+    /// it, the set its record holds where the request does not move it, and
+    /// whether it is placed on another host or bound to an external
+    /// process), before the request is normalized:
+    /// [`ToolOverridesRequest::fit`] on the profile's tool configuration as
+    /// the mob's definition holds it and on what the host composes. An
+    /// agent's request is left as it is: normalization refuses it at the
+    /// member. A profile the mob lacks, or one bound to a realm profile,
+    /// gives no configuration, and normalization refuses the first.
+    fn fit_tool_overrides(
+        mob: &MobHandle,
+        requester: &ChangeRequester,
+        agent: &FittedAgent<'_>,
+        written: &mut Option<ToolOverridesRequest>,
+        field: &str,
+    ) -> Result<(), IdentityRefusal> {
+        let Some(written) = written.as_mut() else {
+            return Ok(());
+        };
+        if matches!(requester, ChangeRequester::Agent { .. }) {
+            return Ok(());
+        }
+        let definition = mob.definition();
+        written.fit_to(
+            &ToolsFit {
+                tools: profile_tools(definition, agent.profile),
+                definition,
+                memory_bound: agent.memory_bound,
+                stored: agent.stored,
+                held_tools: agent.held_tools,
+                hosted: agent.hosted,
+            },
+            field,
+        )
+    }
+
+    /// The tool units of the agent `read` names, or of a profile alone
+    /// (the module `tools_read`). It reads the agent's row, the mob's
+    /// definition and what the agent's member has mounted; it wakes no
+    /// agent and writes nothing. An agent `requester` is not shown is
+    /// answered as a name no agent holds, as every read of one agent.
+    async fn tools(
+        &self,
+        mob: &MobHandle,
+        requester: &ChangeRequester,
+        read: &ReadTools,
+    ) -> Result<ToolsPage, IdentityRefusal> {
+        let agent = match read.name.as_deref() {
+            Some(name) => Some(self.tools_target(mob, requester, name).await?),
+            None => None,
+        };
+        let profile = match (read.profile.as_deref(), &agent) {
+            (Some(profile), _) => profile.to_owned(),
+            (None, Some(agent)) => agent.spec.profile.as_str().to_owned(),
+            (None, None) => {
+                return Err(IdentityRefusal::new(IdentityRefusalKind::InvalidRequest {
+                    problem: RequestProblem::Malformed,
+                })
+                .at("name")
+                .with_detail(
+                    "Name the agent whose tools to read (name), or the profile a new agent's \
+                     tools are read on (profile).",
+                ));
+            }
+        };
+        let definition = mob.definition();
+        let Some(binding) = definition
+            .profiles
+            .iter()
+            .find_map(|(name, binding)| (name.as_str() == profile).then_some(binding))
+        else {
+            return Err(
+                IdentityRefusal::new(IdentityRefusalKind::ProfileUnknown { profile }).at("profile"),
+            );
+        };
+        let overrides = agent.as_ref().map(|agent| row_tool_overrides(&agent.spec));
+        let mounted = match &agent {
+            Some(agent) => Some(self.mounted(&agent.name).await),
+            None => None,
+        };
+        let mut units = family_units(UnitFacts {
+            // A profile bound by reference to a realm profile is not read
+            // here: its switches, its locks and its gate are not known.
+            profile: binding.as_inline().map(|profile| &profile.tools),
+            definition,
+            memory_bound: self.memory_bound(definition, &profile),
+            overrides: overrides.as_ref(),
+            mounted: mounted.as_ref(),
+        });
+        // While the gate on tool choices is closed no unit takes a switch,
+        // whoever asks.
+        if self.tool_choice_gate.is_closed() {
+            without_choices(&mut units);
+        }
+        let change = self
+            .tools_change(mob, requester, agent.as_ref(), &profile)
+            .await?;
+        let refused = match &change {
+            ToolsChange::Refused(refusal) => Some(entry_reason(refusal)),
+            ToolsChange::Allowed | ToolsChange::Held => None,
+        };
+        let mut page = ToolsPage {
+            profile,
+            spec_digest: agent.as_ref().map(|agent| agent.spec_digest.clone()),
+            spec_revision: agent.as_ref().and_then(|agent| agent.revision),
+            change,
+            access_configured: true,
+            removal: REMOVAL_NOT_SUPPORTED,
+            units,
+        };
+        // Each tool's answer is the save's own: a caller who changes none
+        // of these tools adds none and hands none back; a caller with a
+        // view adds the tools its rules list, on the agent as its record
+        // reads it (a new agent has no record: its profile alone).
+        match (refused, &self.seen) {
+            (Some(reason), _) => page.refuse_entries(reason),
+            (None, Some(seen)) => {
+                let no_labels = BTreeMap::new();
+                let (name, labels) = agent.as_ref().map_or(("", &no_labels), |agent| {
+                    (agent.name.as_str(), &agent.spec.labels)
+                });
+                let profile = page.profile.clone();
+                page.bound_additions(|tool| seen.may_assign_tool(name, &profile, labels, tool));
+            }
+            (None, None) => {}
+        }
+        Ok(page)
+    }
+
+    /// What the member of the agent `name` has mounted, as the identity
+    /// runtime reads it; nothing once the runtime is gone.
+    async fn mounted(&self, name: &str) -> Mounted {
+        let (Some(identities), Ok(identity)) =
+            (self.identities.upgrade(), AgentIdentity::parse(name))
+        else {
+            return Mounted::None;
+        };
+        identities.mounted_tools(&identity).await
+    }
+
+    /// Whether `requester` may change the tool overrides of `agent`, or
+    /// set them on a new agent of `profile` (`agent` is `None`), whatever
+    /// the change stores: the first standing reason a change is refused
+    /// for. An agent sets none; a caller whose view of the mob gives it no
+    /// right on the agent's tools changes none of them (a new agent has no
+    /// record to ask it of: a create is asked it of the agent it would
+    /// make); an agent its host configures is changed there; a rule of
+    /// the host's policy for a change of tools (`approval.tools`) must
+    /// admit the requester (and a create must be admitted too, for a new
+    /// agent); and the identity store's
+    /// row must hold them. What one family's switch may be is answered per
+    /// unit, and what the surface refuses before the family is asked is
+    /// the surface's to add.
+    ///
+    /// While the launch's gate on tool choices is closed no change is
+    /// taken, whatever the rules give the caller: `unsupported`
+    /// ([`TOOL_CHOICES_NOT_TAKEN`]). It is said before the policy is
+    /// asked, so a caller the rules would refuse, and a launch with no
+    /// policy, is told this and not `change_denied`.
+    async fn tools_change(
+        &self,
+        mob: &MobHandle,
+        requester: &ChangeRequester,
+        agent: Option<&AgentFacts>,
+        profile: &str,
+    ) -> Result<ToolsChange, IdentityRefusal> {
+        if matches!(requester, ChangeRequester::Agent { .. }) {
+            return Ok(ToolsChange::Refused(ToolsChangeRefusal::unsupported(
+                TOOL_OVERRIDES_BY_AN_AGENT,
+            )));
+        }
+        if agent.is_some_and(|agent| !self.view_lets_change_tools(agent)) {
+            return Ok(ToolsChange::Refused(ToolsChangeRefusal::access_denied()));
+        }
+        if agent.is_some_and(|agent| agent.configured) {
+            return Ok(ToolsChange::Refused(ToolsChangeRefusal::of(
+                IdentityRefusalKind::OwnerReadOnly.token(),
+            )));
+        }
+        if agent.is_some_and(|agent| agent.spec.is_hosted()) {
+            return Ok(ToolsChange::Refused(ToolsChangeRefusal::unsupported(
+                TOOL_OVERRIDES_OF_A_PLACED_AGENT,
+            )));
+        }
+        if self.tool_choice_gate.is_closed() {
+            return Ok(ToolsChange::Refused(ToolsChangeRefusal::unsupported(
+                TOOL_CHOICES_NOT_TAKEN,
+            )));
+        }
+        let Some(policy) = self.policy.as_deref() else {
+            return Ok(ToolsChange::Refused(ToolsChangeRefusal::change_denied()));
+        };
+        let facts = self.requester_facts(mob, policy, requester).await?;
+        let labels = agent
+            .map(|agent| agent.authority_labels(policy))
+            .unwrap_or_default();
+        let targets = [PlanTarget {
+            identity: agent.map_or("", |agent| agent.name.as_str()),
+            profile,
+            authority_labels: &labels,
+        }];
+        // A change of the tools of an agent that exists touches no change
+        // class: the rules for a change of tools alone are asked. A new
+        // agent is a create too, and the stricter of the two is its answer.
+        let planned = match agent {
+            Some(_) => {
+                plan_tools_approval(policy.approval(), &facts, &targets).map(|plan| plan.outcome)
+            }
+            None => {
+                let classes = BTreeSet::from([ChangeClass::Create]);
+                plan_approval_with_tools(
+                    policy.approval(),
+                    &facts,
+                    &PlanRequest {
+                        classes: &classes,
+                        targets: &targets,
+                        raise: false,
+                        authority_field: None,
+                    },
+                    &targets,
+                )
+                .map(|(plan, _)| plan.outcome)
+            }
+        };
+        let planned = match planned {
+            Ok(planned) => planned,
+            Err(refusal) => {
+                let mut refused = ToolsChangeRefusal::of(refusal.kind_token());
+                refused.change = match refusal.kind {
+                    IdentityRefusalKind::ChangeDenied { change } => Some(change.token()),
+                    IdentityRefusalKind::ToolsChangeDenied => Some(TOOLS_CHANGE_WORD),
+                    _ => None,
+                };
+                return Ok(ToolsChange::Refused(refused));
+            }
+        };
+        if !row_holds_tool_overrides() {
+            return Ok(ToolsChange::Refused(ToolsChangeRefusal::unsupported(
+                TOOL_OVERRIDES_NOT_STORED,
+            )));
+        }
+        // The rules would hold the change for a person's decision: the
+        // surface says what that is for its caller.
+        if consent_of_outcome(&planned).is_none() {
+            return Ok(ToolsChange::Held);
+        }
+        Ok(ToolsChange::Allowed)
+    }
+
     /// The plan of `call`: the outcome its rules give it and the rendering
-    /// a decider would be shown. Nothing is held and nothing is written.
+    /// a decider would be shown. Nothing is held and nothing is written. A
+    /// change of an agent's tools alone touches no change class, and its
+    /// plan is of its own type ([`IdentityReadAnswer::ToolsPlan`]).
     async fn plan(
         &self,
         mob: &MobHandle,
         requester: &ChangeRequester,
         call: &IdentityChangeCall,
-    ) -> Result<ChangePlan, IdentityRefusal> {
+    ) -> Result<IdentityReadAnswer, IdentityRefusal> {
         // A launch without an identity policy plans no change.
         let Some(policy) = self.policy.as_deref() else {
-            return Err(no_policy(class_of(&call.change)));
+            return Err(no_policy_for(&call.change));
         };
         // A plan is judged as its change is: where it asks the mob's record
         // of private members, the reads that record owes come first.
@@ -2267,9 +3262,8 @@ impl IdentityGate {
         if let Some(refusal) = requester.refused_by_its_session(mob).await {
             return Err(refusal);
         }
-        let judged = self.judge(mob, policy, requester, &call.change).await?;
-        let request = &judged.normalized.request;
-        let plan = &judged.normalized.plan;
+        let judged = self.judge(mob, policy, requester, call).await?;
+        let request = judged.normalized.request();
         let adopts_or_creates = matches!(
             request.action,
             RequestAction::Adopt { .. } | RequestAction::Create { .. }
@@ -2282,11 +3276,16 @@ impl IdentityGate {
         }
         self.refuse_while_owning_mobs(mob, requester, &call.operation_id, request)
             .await?;
+        // The plan of a change of tools that would be held, asked under a
+        // person's right, is the refusal that change answers.
+        if let Some(refusal) = not_held_under_a_right(call.tools_by_surface, &judged.normalized) {
+            return Err(refusal);
+        }
         // The plan of a create that would be held for a person, under a
         // taken name that its requester is shown, is the refusal that
         // create answers. A create the rules allow at once is planned as
         // it always was: its name is the commit's to refuse.
-        if consent_of_plan(plan).is_none() && self.decisions.is_some() {
+        if consent_of_outcome(judged.normalized.outcome()).is_none() && self.decisions.is_some() {
             self.refuse_shown_taken_names(mob, requester, &call.change)
                 .await
                 .map_err(|refusal| self.shown_refusal(requester, refusal))?;
@@ -2301,7 +3300,7 @@ impl IdentityGate {
             Some(decisions) => decisions.render(mob, request).await?,
             None => render_v1(request, Some(&lines as &dyn ConsequenceHook))?,
         };
-        let approver_id = match &plan.outcome {
+        let approver_id = match judged.normalized.outcome() {
             PlannedOutcome::Notify { approver_id }
             | PlannedOutcome::Review { approver_id, .. }
             | PlannedOutcome::RequireApproval { approver_id } => Some(approver_id.clone()),
@@ -2322,16 +3321,33 @@ impl IdentityGate {
             )),
             _ => None,
         };
-        Ok(ChangePlan {
-            outcome: plan.kind(),
-            change: plan.change,
-            approver_id,
-            timeout_ms: plan.timeout_ms,
-            request_digest,
-            subject_digest: rendering.subject_digest(),
-            rendering: rendering.into_string(),
-            roster_listing_superseded: judged.roster_listing_superseded,
-            schedules,
+        Ok(match &judged.normalized {
+            NormalizedChange::Classes(normalized) => {
+                IdentityReadAnswer::Plan(Box::new(ChangePlan {
+                    outcome: normalized.plan.kind(),
+                    change: normalized.plan.change,
+                    approver_id,
+                    timeout_ms: normalized.plan.timeout_ms,
+                    request_digest,
+                    subject_digest: rendering.subject_digest(),
+                    rendering: rendering.into_string(),
+                    roster_listing_superseded: judged.roster_listing_superseded,
+                    schedules,
+                    tools_outcome: normalized.tools_outcome,
+                }))
+            }
+            NormalizedChange::ToolsAlone(normalized) => {
+                let plan: &ToolsApprovalPlan = &normalized.plan;
+                IdentityReadAnswer::ToolsPlan(Box::new(ToolsChangePlan::new(
+                    plan.kind(),
+                    approver_id,
+                    plan.timeout_ms,
+                    request_digest,
+                    rendering.subject_digest(),
+                    rendering.into_string(),
+                    judged.roster_listing_superseded,
+                )))
+            }
         })
     }
 }
@@ -2358,7 +3374,9 @@ impl IdentityFamily for IdentityGate {
         request: WithdrawRequest,
     ) -> Result<Withdrawn, IdentityRefusal> {
         if self.policy.is_none() {
-            return Err(no_policy(ChangeClass::Create));
+            return Err(no_policy(IdentityRefusalKind::ChangeDenied {
+                change: ChangeClass::Create,
+            }));
         }
         // A withdrawal is admitted as a change is: a member private to a
         // person asks for none, and a call attributed to another agent
@@ -2403,7 +3421,9 @@ impl IdentityFamily for IdentityGate {
         request: ChangesHoldRequest,
     ) -> Result<ChangesHold, IdentityRefusal> {
         if self.policy.is_none() {
-            return Err(no_policy(ChangeClass::Create));
+            return Err(no_policy(IdentityRefusalKind::ChangeDenied {
+                change: ChangeClass::Create,
+            }));
         }
         // The hold is the host's: its operator's, or a verified person's
         // whom the host's surface admitted to it (the Console asks
@@ -2453,11 +3473,15 @@ impl IdentityFamily for IdentityGate {
         read: IdentityRead,
     ) -> Result<IdentityReadAnswer, IdentityRefusal> {
         // An agent is shown no agent that is private to a person
-        // ([`Self::sees`]): its list, get and directory ask the mob's record
-        // of private members, so the reads that record owes come first. A
-        // plan waits for them itself, and no other read asks the record.
+        // ([`Self::sees`]): its list, get, directory and read of an agent's
+        // tools ask the mob's record of private members, so the reads that
+        // record owes come first. A plan waits for them itself, and no
+        // other read asks the record.
         match &read {
-            IdentityRead::List(_) | IdentityRead::Get(_) | IdentityRead::Directory(_) => {
+            IdentityRead::List(_)
+            | IdentityRead::Get(_)
+            | IdentityRead::Directory(_)
+            | IdentityRead::Tools(_) => {
                 self.owed_reads_awaited(mob, requester, None).await;
             }
             IdentityRead::Operation(_) | IdentityRead::Plan(_) => {}
@@ -2500,8 +3524,9 @@ impl IdentityFamily for IdentityGate {
             IdentityRead::Directory(directory) => Ok(IdentityReadAnswer::Directory(
                 self.directory(mob, requester, &directory).await?,
             )),
-            IdentityRead::Plan(call) => Ok(IdentityReadAnswer::Plan(Box::new(
-                self.plan(mob, requester, &call).await?,
+            IdentityRead::Plan(call) => self.plan(mob, requester, &call).await,
+            IdentityRead::Tools(tools) => Ok(IdentityReadAnswer::Tools(Box::new(
+                self.tools(mob, requester, &tools).await?,
             ))),
         }
     }
@@ -2532,6 +3557,18 @@ pub struct IdentityFamilyOptions {
     /// and removal. Without them a change of an agent changes no schedule,
     /// and its answers and plans say nothing of schedules.
     pub schedules: Option<Arc<dyn AgentSchedules>>,
+    /// The gate on tool choices the launch's family and its executor work
+    /// under ([`meerkat_mob::IdentityToolChoiceGate`]): closed, as these
+    /// options are made, and for every launch that hands in no other. The
+    /// gateway's launch hands in the whole gate
+    /// ([`Self::with_tool_choice_gate`]), the one production line of this
+    /// crate that opens it for a launch; the family then judges each
+    /// request by its caller, and the executor hands Core each write under
+    /// a gate no wider than that write needs. While it is
+    /// closed no request
+    /// gives an agent a tool choice of its own, changes the one its record
+    /// holds or takes it back, and the read of an agent's tools says so.
+    pub tool_choice_gate: meerkat_mob::IdentityToolChoiceGate,
 }
 
 impl IdentityFamilyOptions {
@@ -2583,6 +3620,14 @@ impl IdentityFamilyOptions {
         self.realm_profiles = Some(realm_profiles);
         self
     }
+
+    /// These options, under the gate on tool choices `gate`
+    /// ([`Self::tool_choice_gate`]).
+    #[must_use]
+    pub fn with_tool_choice_gate(mut self, gate: meerkat_mob::IdentityToolChoiceGate) -> Self {
+        self.tool_choice_gate = gate;
+        self
+    }
 }
 
 impl std::fmt::Debug for IdentityFamilyOptions {
@@ -2594,6 +3639,7 @@ impl std::fmt::Debug for IdentityFamilyOptions {
             .field("decision_notices", &self.decision_notices.is_some())
             .field("realm_profiles", &self.realm_profiles.is_some())
             .field("schedules", &self.schedules.is_some())
+            .field("tool_choice_gate", &self.tool_choice_gate)
             .finish()
     }
 }
@@ -2604,6 +3650,25 @@ struct GateSpecs {
     policy: Option<Arc<IdentityCreationPolicy>>,
     /// A back-edge, as the gate's own.
     identities: Weak<IdentityRuntime>,
+    /// The launch's explicit answers on agent memory, per profile.
+    agent_memory_profiles: Arc<std::collections::BTreeMap<meerkat_mob::ProfileName, bool>>,
+}
+
+/// Whether the launch's answer on agent memory for `profile` of the mob of
+/// `definition` is a bound, under the launch's explicit answers
+/// `profiles`: the one rule the build customizer reads
+/// ([`crate::identity_first::agent_memory::profile_memory_answer`]).
+fn memory_bound_for(
+    profiles: &std::collections::BTreeMap<meerkat_mob::ProfileName, bool>,
+    definition: &meerkat_mob::MobDefinition,
+    profile: &str,
+) -> bool {
+    use crate::identity_first::agent_memory::{ProfileMemoryAnswer, profile_memory_answer};
+    profile_memory_answer(
+        definition,
+        &meerkat_mob::ProfileName::from(profile),
+        profiles,
+    ) == ProfileMemoryAnswer::Bound
 }
 
 #[async_trait]
@@ -2619,6 +3684,10 @@ impl AgentSpecs for GateSpecs {
         self.policy
             .as_deref()
             .is_some_and(|policy| policy.authority_field(key).is_some())
+    }
+
+    fn memory_bound(&self, definition: &meerkat_mob::MobDefinition, profile: &str) -> bool {
+        memory_bound_for(&self.agent_memory_profiles, definition, profile)
     }
 }
 
@@ -2834,11 +3903,16 @@ pub(crate) fn change_executor(
     instruction_step: Option<Arc<dyn InstructionStep>>,
     schedules: Option<Arc<dyn AgentSchedules>>,
     owned_mobs: Option<Arc<dyn OwnedMobs>>,
+    agent_memory_profiles: &Arc<std::collections::BTreeMap<meerkat_mob::ProfileName, bool>>,
+    tool_choice_gate: meerkat_mob::IdentityToolChoiceGate,
 ) -> Arc<dyn IdentityChangeExecutor> {
-    let core = CoreChangeExecutor::new().with_agent_specs(Arc::new(GateSpecs {
-        policy: policy.cloned(),
-        identities: Arc::downgrade(identities),
-    }));
+    let core = CoreChangeExecutor::new()
+        .with_agent_specs(Arc::new(GateSpecs {
+            policy: policy.cloned(),
+            identities: Arc::downgrade(identities),
+            agent_memory_profiles: Arc::clone(agent_memory_profiles),
+        }))
+        .with_tool_choice_gate(tool_choice_gate);
     let core = match owned_mobs {
         Some(owned) => core.with_owned_mobs(owned),
         None => core,
@@ -3041,9 +4115,13 @@ fn family_gate(
         options.instruction_step.clone(),
         options.schedules.clone(),
         owned_mobs.clone(),
+        mob.agent_memory_profiles(),
+        options.tool_choice_gate,
     );
     let mut gate = IdentityGate::new(policy, identities, Arc::clone(&executor))
+        .with_tool_choice_gate(options.tool_choice_gate)
         .with_private_members(Arc::new(mob.private_owners().clone()))
+        .with_agent_memory_profiles(Arc::clone(mob.agent_memory_profiles()))
         .on_governed_runtime(mob.native_work_governed());
     if let Some(owned) = owned_mobs {
         gate = gate.with_owned_mobs(owned);
@@ -3389,12 +4467,13 @@ mod tests {
                 &ArchiveIdentitySpec::new("scout", agent.spec_digest.clone()),
             )
             .expect("the archive normalizes");
+            let archive = normalized.plan.clone();
             let judged = Judged::of(normalized, &agent);
             assert_eq!(judged.roster_listing_superseded, listed);
             let mut plan = ChangePlan::new(
-                judged.normalized.plan.kind(),
-                judged.normalized.plan.change,
-                judged.normalized.plan.timeout_ms,
+                archive.kind(),
+                archive.change,
+                archive.timeout_ms,
                 agent.spec_digest.clone(),
                 agent.spec_digest.clone(),
                 "",
@@ -3412,6 +4491,7 @@ mod tests {
 /// Rows of the gate's read of the mobs a session owns, for a mob its host
 /// kept past its owner session's archive.
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used)]
 mod kept_mob_rows {
     use super::*;

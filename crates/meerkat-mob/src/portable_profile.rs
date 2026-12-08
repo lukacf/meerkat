@@ -164,7 +164,11 @@ pub(crate) fn project_portable_profile(
             image_generation: profile.tools.image_generation,
             web_search: profile.tools.web_search,
             read_only: profile.tools.read_only,
-            deny: profile.tools.deny.clone(),
+            // A portable profile names tools only. A council source
+            // restriction is read from the definition of the convener's own
+            // mob, which a portable profile leaves: one that still holds a
+            // restriction here carries the plain `council` deny instead.
+            deny: crate::council_restriction::deny_handed_out_of_definition(&profile.tools),
             mcp_servers,
             non_portable_disabled,
         },
@@ -661,6 +665,22 @@ mod tests {
     /// transports with its raw tool-name mappings, and still refuses an
     /// operation outside it after rehydration. No ceiling stays no ceiling,
     /// and its absence is not serialized.
+    /// A portable profile names tools only: a council source restriction,
+    /// which is read from the definition the profile leaves, goes into it as
+    /// the plain `council` deny.
+    #[test]
+    fn a_council_source_restriction_leaves_as_the_plain_council_deny() {
+        let mut profile = access_profile(Vec::new());
+        profile.tools.deny = vec![
+            "shell".to_string(),
+            "council outside syn-a syn-b".to_string(),
+        ];
+        let portable = project(&profile).expect("forward projection");
+        assert_eq!(portable.tools.deny, ["shell", "council"]);
+        let rehydrated = rehydrate_portable_profile(&portable).expect("rehydrate");
+        assert_eq!(rehydrated.tools.deny, ["shell", "council"]);
+    }
+
     #[test]
     fn mcp_access_ceiling_round_trips_exactly() {
         let mut stdio = meerkat_core::mcp_config::McpServerConfig::stdio(

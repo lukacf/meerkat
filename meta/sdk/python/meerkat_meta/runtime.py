@@ -114,7 +114,12 @@ from .errors import (
     IdentityWakeHeldError,
     WorkGraphConflictError,
     WorkGraphUnavailableError,
+    WORK_ORDER_EXCHANGE_REFUSED_CODE,
+    WORK_ORDER_REFUSED_CODE,
+    WorkOrderRefusal,
+    WorkOrderRefusedError,
     announcement_error_from_rpc,
+    work_order_exchange_error_from_rpc,
 )
 from .events import AgentEvent, MobEvent
 from .identities import (
@@ -124,6 +129,7 @@ from .identities import (
     AgentRef,
     AgentSet,
     AgentSpec,
+    AgentToolsPage,
     CreateAgents,
     IdentityChangePlan,
     IdentityChangeRequest,
@@ -138,6 +144,7 @@ from .identities import (
     _operation_ref,
     _plan_params,
     _settle_preparation_params,
+    _tools_read_params,
     identity_outcome_from_dict,
 )
 from .identity_first_models import (
@@ -176,6 +183,7 @@ from .types import (
     MemberRunStopReceipt,
     AgentMemoryForgetResult,
     AgentMemoryManifestResult,
+    AgentMemoryPurgeResult,
     AgentMemoryRecallResult,
     AgentMemoryRecord,
     AgentMemoryRecordMeta,
@@ -269,6 +277,20 @@ from .types import (
     AnnouncementRoleTemplate,
     supports_flow_role_targets,
     supports_flow_run_idempotency_key,
+)
+
+from .work_orders import (
+    WorkOrderExchange,
+    WorkOrderFollowedPair,
+    WorkOrderOffer,
+    WorkOrderOutcome,
+    WorkOrderPage,
+    WorkOrderRead,
+    _work_order_operation_key,
+    work_order_filter_params,
+    work_order_followed_pairs,
+    work_order_input_params,
+    work_order_offer_params,
 )
 
 from ._client import _build_request as _rpc_request
@@ -575,6 +597,22 @@ def _rpc_error_from_payload(
                 method=method,
                 data=data,
             )
+    if code == WORK_ORDER_REFUSED_CODE:
+        order_refusal = WorkOrderRefusal.from_dict(data)
+        if order_refusal is not None:
+            return WorkOrderRefusedError(
+                message,
+                refusal=order_refusal,
+                request_id=request_id,
+                method=method,
+                data=data,
+            )
+    if code == WORK_ORDER_EXCHANGE_REFUSED_CODE:
+        exchange_error = work_order_exchange_error_from_rpc(
+            message, request_id=request_id, method=method, data=data
+        )
+        if exchange_error is not None:
+            return exchange_error
     announcement_error = announcement_error_from_rpc(
         code, message, request_id=request_id, method=method, data=data
     )
@@ -1394,6 +1432,31 @@ class IdentitiesHandle:
         params = _plan_params(change, request)
         return IdentityChangePlan.from_dict(
             await self._runtime._rpc("meta/identity/plan", params)
+        )
+
+    async def tools(
+        self, name: str | None = None, *, profile: str | None = None
+    ) -> AgentToolsPage:
+        """The tools of one agent, or of a profile alone: every tool family
+        with what is stored for it, what the agent's next build mounts, what
+        its member has mounted now and whether that can be used, and each
+        family's tools (``entries``) with what the profile gives, what the
+        agent's record adds, and whether the caller may add a tool or hand
+        it back (:class:`~meerkat_meta.identities.AgentToolsPage`).
+
+        Name the agent (``name``), a profile of the mob alone (``profile``:
+        what a new agent of it would get), or both (the agent as it would
+        stand on that profile). Refused ``identity_unknown`` for a name no
+        agent holds and ``profile_unknown`` for a profile the mob lacks. It
+        wakes no agent, builds nothing and writes nothing.
+
+        This is a read. The SDK sends no choice of tools: :meth:`create`
+        and :meth:`update` never name an agent's stored tools, so an update
+        leaves them as they are.
+        """
+        params = _tools_read_params(name, profile)
+        return AgentToolsPage.from_dict(
+            await self._runtime._rpc("meta/identity/tools", params)
         )
 
 
@@ -2959,10 +3022,12 @@ class MetaRuntime:
         destroy a mob it created before the call if it must not be
         left running unmanaged. Call it against a 0.9.15 gateway: on 0.9.9
         through 0.9.14 a call that fails leaves the agent with the call's
-        low compaction threshold. A changed instruction that waits for a
-        compaction takes effect with it: an update answered
-        ``applies_after_compaction`` because the member's model takes a
-        system instruction only ahead of the conversation.
+        low compaction threshold. Against an earlier gateway a
+        changed instruction that waits for a compaction takes effect with
+        it: an update answered ``applies_after_compaction`` because the
+        member's model takes a system instruction only ahead of the
+        conversation. The gateway now applies such a change at the member's
+        next run and needs no compaction for it.
 
         ``floor_tokens`` is the member's compaction threshold for that one
         turn, in tokens (gateway default 1024, a positive integer). A
@@ -4698,13 +4763,19 @@ class MobHandle:
         realm: str | None = None,
         record_id: str | None = None,
     ) -> AgentMemoryForgetResult:
-        """Delete a durable memory record for an identity-scoped agent.
+        """Withdraw a record from future recall. SQLite retains its text until purge.
 
         ``memory_id`` names one version: a version an update replaced is
         withdrawn alone and the record stays recalled. ``record_id`` names
-        the record: its active version is withdrawn, whichever version's id
-        is given. Name the record by one of them; pass ``None`` as
-        ``memory_id`` to name it by ``record_id`` alone.
+        the record: its active version is withdrawn. If both IDs are given,
+        they must belong to the same record. Pass ``None`` as ``memory_id``
+        to name the record by ``record_id`` alone.
+
+        With bundled SQLite, keep the ``memory_id`` from the successful
+        reply for purge: it names the revision actually withdrawn. A retry
+        that says ``deleted=False`` does not recover a lost receipt. With a
+        custom provider that does not return the retired revision from its
+        write, confirm that revision before purging.
         """
         if memory_id is None and record_id is None:
             raise ValueError("forget_agent_memory needs a memory_id or a record_id")
@@ -4717,6 +4788,64 @@ class MobHandle:
             params["realm"] = realm
         raw = await self._runtime._rpc("meta/agent_memory/forget", params)
         return AgentMemoryForgetResult.from_dict(raw)
+
+    async def forget_agent_memory_in_scope(
+        self,
+        scope_kind: str,
+        memory_id: str,
+        *,
+        scope_key: str | None = None,
+        realm: str | None = None,
+    ) -> AgentMemoryForgetResult:
+        """Retire a memory record of a shared scope.
+
+        ``scope_kind`` is ``"mob"`` (``scope_key`` is the mob id) or
+        ``"realm"`` (no key). The record is tombstoned: no longer recalled,
+        injected or listed to agents; its text stays in the store until it
+        is purged. ``deleted`` is false for an unknown id, a record of
+        another scope, or a record already tombstoned. An identity's own
+        records are retired with :meth:`forget_agent_memory`.
+        """
+        scope: dict[str, Any] = {"kind": scope_kind}
+        if scope_key is not None:
+            scope["key"] = scope_key
+        params: dict[str, Any] = {"scope": scope, "memory_id": memory_id}
+        if realm is not None:
+            params["realm"] = realm
+        raw = await self._runtime._rpc("meta/agent_memory/forget_in_scope", params)
+        return AgentMemoryForgetResult.from_dict(raw)
+
+    async def purge_agent_memory(
+        self,
+        scope_kind: str,
+        memory_id: str,
+        *,
+        scope_key: str | None = None,
+        realm: str | None = None,
+    ) -> AgentMemoryPurgeResult:
+        """Blank the content of a tombstoned memory record, for good.
+
+        ``scope_kind`` is ``"identity"`` (``scope_key`` is the identity),
+        ``"mob"`` (the mob id) or ``"realm"`` (no key). The record must be
+        tombstoned first (forget it); a record in any other state is
+        refused. Its title, description, body and tags are blanked, and so
+        are the earlier versions it replaced; the rows stay, tombstoned.
+        Copies made from the record (a promotion, a derived record), any
+        proposal made from it and session transcripts are not touched.
+        """
+        params: dict[str, Any] = {"memory_id": memory_id}
+        if scope_kind == "identity":
+            # An identity's record is named as forget names it.
+            params["identity"] = scope_key
+        else:
+            scope: dict[str, Any] = {"kind": scope_kind}
+            if scope_key is not None:
+                scope["key"] = scope_key
+            params["scope"] = scope
+        if realm is not None:
+            params["realm"] = realm
+        raw = await self._runtime._rpc("meta/agent_memory/purge", params)
+        return AgentMemoryPurgeResult.from_dict(raw)
 
     async def update_agent_memory(
         self,
@@ -6226,6 +6355,428 @@ class MobHandle:
         raw = await self._runtime._rpc("meta/workgraph/attention/prune", params)
         pruned = raw.get("pruned", 0) if isinstance(raw, dict) else 0
         return int(pruned)
+
+    # -----------------------------------------------------------------
+    # Work orders: meta/workgraph/orders/* and meta/workgraph/exchanges/*
+    # -----------------------------------------------------------------
+
+    async def workgraph_orders_offer(
+        self,
+        operation_key: str,
+        offer: WorkOrderOffer | Mapping[str, Any],
+    ) -> WorkOrderOutcome:
+        """Offer a work order as the host, exactly once under
+        ``operation_key`` (``meta/workgraph/orders/offer``).
+
+        ``offer`` is a :class:`~meerkat_meta.work_orders.WorkOrderOffer`
+        (``WorkOrderOffer.transfer(...)``, ``WorkOrderOffer.assign(...)``)
+        or Core's offer request as a mapping. Its acceptor is a member of
+        this handle's mob by name, or Core's designation of another owner
+        of this graph.
+
+        ``operation_key`` is yours and required: the SDK never makes one.
+        The same key and offer again answer ``replayed`` with the first
+        receipt and write nothing, so a retry after a lost answer passes
+        the key of the first attempt; the same key with another offer
+        answers ``conflict``. A refused offer writes nothing and records no
+        key: the same key is a new attempt later.
+
+        Raises :class:`~meerkat_meta.errors.WorkOrderRefusedError` for a
+        refusal. Every failure on the acceptor's side is the one refusal
+        ``authority_not_live``.
+        """
+        params = work_order_offer_params(offer)
+        params["operation_key"] = _work_order_operation_key(operation_key)
+        raw = await self._runtime._rpc("meta/workgraph/orders/offer", params)
+        return WorkOrderOutcome.from_dict(raw)
+
+    async def _workgraph_order_input(
+        self,
+        method: str,
+        operation_key: str,
+        order_id: str,
+        expected_version: int,
+        members: dict[str, Any],
+    ) -> WorkOrderOutcome:
+        """One keyed input on an order that exists. The method names the
+        input's kind; ``members`` are the input's own, beside the key, the
+        order and the version that was read."""
+        key = _work_order_operation_key(operation_key)
+        if not isinstance(order_id, str):
+            raise TypeError("order_id must be a string")
+        if isinstance(expected_version, bool) or not isinstance(expected_version, int):
+            raise TypeError("expected_version must be an integer")
+        if expected_version < 0:
+            raise ValueError("expected_version must not be negative")
+        params: dict[str, Any] = {
+            "operation_key": key,
+            "order_id": order_id,
+            "expected_version": expected_version,
+            **members,
+        }
+        raw = await self._runtime._rpc(method, params)
+        return WorkOrderOutcome.from_dict(raw)
+
+    async def workgraph_orders_withdraw(
+        self,
+        operation_key: str,
+        order_id: str,
+        expected_version: int,
+        *,
+        reason: str | Mapping[str, Any] | None = None,
+        extra: Mapping[str, Any] | None = None,
+    ) -> WorkOrderOutcome:
+        """Withdraw an order the host offered, exactly once under
+        ``operation_key`` (``meta/workgraph/orders/withdraw``).
+
+        ``expected_version`` is the order's ``version`` as it was read: an
+        order that moved since refuses ``stale_order_version``, whose
+        details carry ``current``. ``reason`` says why, if stated: a note,
+        or a reason object
+        (:func:`~meerkat_meta.work_orders.work_order_reason`).
+        ``operation_key`` is yours and required, as for
+        :meth:`workgraph_orders_offer`. Only the order's offerer withdraws
+        it: its acceptor is refused ``not_offerer``, and a caller that is
+        no party of the order ``order_not_found``.
+        """
+        return await self._workgraph_order_input(
+            "meta/workgraph/orders/withdraw",
+            operation_key,
+            order_id,
+            expected_version,
+            work_order_input_params(reason=reason, extra=extra),
+        )
+
+    async def workgraph_orders_accept(
+        self,
+        operation_key: str,
+        order_id: str,
+        expected_version: int,
+        *,
+        extra: Mapping[str, Any] | None = None,
+    ) -> WorkOrderOutcome:
+        """Accept an order offered to the host, exactly once under
+        ``operation_key`` (``meta/workgraph/orders/accept``).
+
+        The caller must be the order's intended acceptor: find such orders
+        with ``workgraph_orders_pending("acceptor")``. The order's offerer
+        is refused ``not_intended_acceptor``, and a caller that is no
+        party of the order ``order_not_found``. The acceptance of a
+        transfer moves the whole item to the acceptor; of an assign it
+        creates the proposed item with the acceptor's claim. An offer that
+        has run out refuses ``offer_expired``, and an item that moved past
+        the offered revision ``item_revision_moved``.
+
+        This call accepts for the host as a principal. A mob member accepts
+        its own orders through its tools, bound to its seat: no call speaks
+        for a member.
+        """
+        return await self._workgraph_order_input(
+            "meta/workgraph/orders/accept",
+            operation_key,
+            order_id,
+            expected_version,
+            work_order_input_params(extra=extra),
+        )
+
+    async def workgraph_orders_decline(
+        self,
+        operation_key: str,
+        order_id: str,
+        expected_version: int,
+        reason: str | Mapping[str, Any],
+        *,
+        extra: Mapping[str, Any] | None = None,
+    ) -> WorkOrderOutcome:
+        """Decline an order offered to the host, exactly once under
+        ``operation_key`` (``meta/workgraph/orders/decline``).
+
+        ``reason`` says why: a note for the offerer, or a reason object
+        (:func:`~meerkat_meta.work_orders.work_order_reason`; an empty one
+        states nothing). The caller must be the order's intended acceptor,
+        as for :meth:`workgraph_orders_accept`.
+        """
+        if reason is None:
+            raise TypeError("reason is required: a note or a reason object")
+        return await self._workgraph_order_input(
+            "meta/workgraph/orders/decline",
+            operation_key,
+            order_id,
+            expected_version,
+            work_order_input_params(reason=reason, extra=extra),
+        )
+
+    async def workgraph_orders_close(
+        self,
+        operation_key: str,
+        order_id: str,
+        expected_version: int,
+        outcome: str,
+        *,
+        evidence: Sequence[str | Mapping[str, Any]] | None = None,
+        reason: str | Mapping[str, Any] | None = None,
+        result: str | None = None,
+        extra: Mapping[str, Any] | None = None,
+    ) -> WorkOrderOutcome:
+        """Close an accepted order the host holds, exactly once under
+        ``operation_key`` (``meta/workgraph/orders/close``).
+
+        ``outcome`` is ``completed``, ``failed`` or ``cancelled``
+        (``handed_over`` cannot be requested: a successor order's
+        acceptance records it). ``completed`` needs ``evidence``
+        (``evidence_required`` otherwise): each entry is the id of evidence
+        already recorded on the subject item, or an evidence object; an id
+        the item does not hold refuses ``evidence_unknown``. ``reason``
+        says why, for an unsuccessful closure. ``result`` is a text for
+        the other party, read as the closure's ``result``: Core takes it
+        only with the outcome ``completed``, and answers invalid input
+        otherwise; it is sent only when given, and one that is empty is
+        refused here. It is part of what the key stands for. The caller
+        must be the order's holder: the acceptor of an accepted order.
+        """
+        if not isinstance(outcome, str):
+            raise TypeError("outcome must be a string")
+        return await self._workgraph_order_input(
+            "meta/workgraph/orders/close",
+            operation_key,
+            order_id,
+            expected_version,
+            work_order_input_params(
+                outcome=outcome, evidence=evidence, reason=reason, result=result, extra=extra
+            ),
+        )
+
+    async def workgraph_orders_sever(
+        self,
+        operation_key: str,
+        order_id: str,
+        expected_version: int,
+        *,
+        reason: str | Mapping[str, Any] | None = None,
+        extra: Mapping[str, Any] | None = None,
+    ) -> WorkOrderOutcome:
+        """End an accepted order whose holder is gone, exactly once under
+        ``operation_key`` (``meta/workgraph/orders/sever``).
+
+        It ends nothing a live holder holds: while the holder sits in the
+        seat the order pinned and holds the item, the sever refuses
+        ``order_state_mismatch`` and writes nothing. It commits once the
+        host knows that seat has ended (the member was reset, respawned or
+        retired) or the holder's claim on the item is gone. What the commit
+        records follows from what it finds, never from the request: the
+        receipt's ``input`` is ``sever`` or ``lapse``, and the order's
+        state ``severed`` or ``lapsed``.
+
+        The order's offerer may ask it, and so may an operator of the host:
+        the host's own connection, which this call uses, is one (read the
+        order's version with :meth:`workgraph_orders_get` first). Without
+        that standing a caller that is no party of the order is answered
+        ``order_not_found``, as for an order that does not exist.
+        """
+        return await self._workgraph_order_input(
+            "meta/workgraph/orders/sever",
+            operation_key,
+            order_id,
+            expected_version,
+            work_order_input_params(reason=reason, extra=extra),
+        )
+
+    async def workgraph_orders_get(
+        self, order_id: str, *, exchange: str | None = None
+    ) -> WorkOrderRead:
+        """Read one order by its id (``meta/workgraph/orders/get``).
+
+        An order the caller is no party of answers exactly like one that
+        does not exist (the refusal ``order_not_found``), except for an
+        operator of the host, which reads any one order of the mob by its
+        id. The host's own connection, which this call uses, is one: that
+        is how the host reads the version a sever states for an order it
+        is no party of. The exception is this call's alone:
+        :meth:`workgraph_orders_list` and :meth:`workgraph_orders_pending`
+        list only the orders the caller is a party of. The key and digest
+        of an input are in the read's decisions only where the reader made
+        the input.
+
+        ``exchange`` names a pair the caller follows (see
+        :meth:`workgraph_orders_pairs`), at the handle of the pair's
+        offering mob: the read is then of an order that mob sent under
+        the pair, reduced to what the other side of the pair is told, and
+        it says ``not_yet_carried`` where the host has not carried the
+        offer yet. It is sent only when given. A pair the caller does not
+        follow here is answered exactly as a pair that does not exist.
+        """
+        if not isinstance(order_id, str):
+            raise TypeError("order_id must be a string")
+        params: dict[str, Any] = {"order_id": order_id}
+        if exchange is not None:
+            if not isinstance(exchange, str):
+                raise TypeError("exchange must be a string: a pair's id")
+            params["exchange"] = exchange
+        raw = await self._runtime._rpc("meta/workgraph/orders/get", params)
+        return WorkOrderRead.from_dict(raw)
+
+    async def workgraph_orders_list(
+        self,
+        *,
+        namespace: str | None = None,
+        mine: str | None = None,
+        acceptor: Mapping[str, Any] | None = None,
+        offerer: Mapping[str, Any] | None = None,
+        item_id: str | None = None,
+        parent_item_id: str | None = None,
+        exchange: str | None = None,
+        counterpart_order: str | None = None,
+        states: Sequence[str] | None = None,
+        limit: int | None = None,
+        cursor: str | None = None,
+        extra: Mapping[str, Any] | None = None,
+    ) -> WorkOrderPage:
+        """List the host's orders through Core's filter
+        (``meta/workgraph/orders/list``).
+
+        ``mine`` selects the orders in which the caller itself plays that
+        part (``offerer``, ``acceptor``, ``holder``); ``acceptor`` and
+        ``offerer`` select by designation; ``states`` by stored state
+        (every state when absent). ``cursor`` continues after an earlier
+        page's ``next_cursor``. ``extra`` holds any further member of
+        Core's filter. The realm is the runtime's own: a filter that names
+        ``realm_id`` raises ``ValueError`` and sends nothing.
+
+        ``exchange`` names a pair. At the handle of the pair's offering
+        mob, a list that names a pair the caller follows (see
+        :meth:`workgraph_orders_pairs`) and selects by nothing else lists
+        the orders that mob sent under the pair, each reduced to what the
+        other side of the pair is told; the page's ``not_yet_carried``
+        then names those among them the host has not carried yet. A
+        filter that selects by anything else beside the pair is served as
+        the caller's own list.
+        """
+        params = work_order_filter_params(
+            namespace=namespace,
+            mine=mine,
+            acceptor=acceptor,
+            offerer=offerer,
+            item_id=item_id,
+            parent_item_id=parent_item_id,
+            exchange=exchange,
+            counterpart_order=counterpart_order,
+            states=states,
+            limit=limit,
+            cursor=cursor,
+            extra=extra,
+        )
+        raw = await self._runtime._rpc("meta/workgraph/orders/list", params)
+        return WorkOrderPage.from_dict(raw)
+
+    async def workgraph_orders_pending(
+        self,
+        role: str | None = None,
+        *,
+        namespace: str | None = None,
+        acceptor: Mapping[str, Any] | None = None,
+        offerer: Mapping[str, Any] | None = None,
+        item_id: str | None = None,
+        parent_item_id: str | None = None,
+        exchange: str | None = None,
+        counterpart_order: str | None = None,
+        limit: int | None = None,
+        cursor: str | None = None,
+        extra: Mapping[str, Any] | None = None,
+    ) -> WorkOrderPage:
+        """List the host's orders that are still offered
+        (``meta/workgraph/orders/pending``).
+
+        ``role`` is the part the caller plays in them: ``offerer`` (offered
+        by it) or ``acceptor`` (offered to it: the orders it may accept or
+        decline). It is sent only when given; the gateway reads
+        ``offerer`` otherwise. The other arguments narrow the read as for
+        :meth:`workgraph_orders_list`; the gateway sets the part and the
+        state itself. An order listed here can have run out: read each
+        order's ``standing``.
+        """
+        params = work_order_filter_params(
+            namespace=namespace,
+            acceptor=acceptor,
+            offerer=offerer,
+            item_id=item_id,
+            parent_item_id=parent_item_id,
+            exchange=exchange,
+            counterpart_order=counterpart_order,
+            limit=limit,
+            cursor=cursor,
+            extra=extra,
+        )
+        if role is not None:
+            if not isinstance(role, str):
+                raise TypeError("role must be a string")
+            params["role"] = role
+        raw = await self._runtime._rpc("meta/workgraph/orders/pending", params)
+        return WorkOrderPage.from_dict(raw)
+
+    async def workgraph_orders_pairs(self) -> tuple[WorkOrderFollowedPair, ...]:
+        """List the pairs of the host's exchange in force that name this
+        handle's mob and that the caller follows
+        (``meta/workgraph/orders/pairs``).
+
+        A caller follows a pair where it may view both of its mobs; the
+        host's own connection, which this call uses, follows every pair.
+        Each pair comes with its id, the host's label for it, its two
+        mobs and the side this mob is on. The id is what
+        :meth:`workgraph_orders_list` and :meth:`workgraph_orders_get`
+        take as ``exchange``, at the handle of the pair's offering mob.
+        A caller that follows none reads an empty tuple, as on a host
+        that declared no pair. The call sends no params and writes
+        nothing.
+        """
+        raw = await self._runtime._rpc("meta/workgraph/orders/pairs", {})
+        return work_order_followed_pairs(raw)
+
+    async def workgraph_exchanges_get(self) -> WorkOrderExchange:
+        """Read the host's applied exchange declaration
+        (``meta/workgraph/exchanges/get``): its rows, and for each member a
+        row names as its acceptor whether an apply made in this load of its
+        mob pinned its seat, and why not otherwise.
+
+        The exchange is the host's own, one for all its mobs: every handle
+        reads the same one.
+        """
+        raw = await self._runtime._rpc("meta/workgraph/exchanges/get", {})
+        return WorkOrderExchange.from_dict(raw)
+
+    async def workgraph_exchanges_apply(
+        self,
+        declaration: str,
+        *,
+        revision: int | None = None,
+    ) -> WorkOrderExchange:
+        """Apply an exchange declaration and pin, for this load of its mob,
+        the seat each member a row names has now, as its acceptor or as
+        one that may offer under it (``meta/workgraph/exchanges/apply``).
+
+        ``declaration`` is the declaration as TOML text. ``revision``, when
+        given, must be the declaration's own revision: a guard against
+        applying another text than the one meant. The answer is the applied
+        declaration with ``outcome`` ``applied``, or ``unchanged`` for the
+        declaration that was applied already; either way its members are
+        pinned again, which is how a member seated after an apply, or a
+        mob loaded again, is reached.
+
+        Host call only: the gateway serves it on the host's connection and
+        on no other surface. Raises
+        :class:`~meerkat_meta.errors.WorkOrderExchangeError`: an older
+        revision or other content under the applied revision is
+        :class:`~meerkat_meta.errors.WorkOrderExchangeApplyRefusedError`,
+        and nothing changed.
+        """
+        if not isinstance(declaration, str):
+            raise TypeError("declaration must be the exchange declaration as TOML text")
+        params: dict[str, Any] = {"declaration": declaration}
+        if revision is not None:
+            if isinstance(revision, bool) or not isinstance(revision, int):
+                raise TypeError("revision must be an integer")
+            params["revision"] = revision
+        raw = await self._runtime._rpc("meta/workgraph/exchanges/apply", params)
+        return WorkOrderExchange.from_dict(raw)
 
     # -----------------------------------------------------------------
     # Mob announcements: meta/mob_announcements/*

@@ -83,6 +83,16 @@ pub(crate) enum AgentMemoryTarget {
     },
 }
 
+impl AgentMemoryTarget {
+    /// A stored revision to look up when selecting the request's scope.
+    /// This lookup never replaces the scope check on the actual write.
+    pub(crate) fn scope_lookup_id(&self) -> &str {
+        match self {
+            Self::Revision(id) | Self::Record(id) | Self::Both { memory_id: id, .. } => id,
+        }
+    }
+}
+
 /// Why a memory request that names a target is not served.
 #[derive(Debug)]
 pub(crate) enum AgentMemoryTargetError {
@@ -136,10 +146,12 @@ mod identity_family;
 pub(crate) use identity_family::UNSEATED_RECORD_MAX_AGE;
 mod instruction_append;
 mod lifecycle_projection;
+mod memory_purge;
 mod records;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod roster_pass_tests;
+mod scoped_memory;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod seat_tests;
@@ -6634,39 +6646,17 @@ impl IdentityRuntime {
     /// is a revision of `scope`, and `id` itself when it is no revision of
     /// that scope (no record has it, or a record of another scope does).
     ///
-    /// The provider's id read follows a record's revisions without looking
-    /// at their scope, so it is asked only for a revision this scope holds:
-    /// the scope-bound whole-record read answers for a record with an active
-    /// revision, and the store's own read of the one revision for the rest
-    /// (a forgotten or held record). The bundled store makes that read by
-    /// the scope too: it tests the scope on the stored row before it reads
-    /// the row, so an id of another scope stands for itself whatever its row
-    /// holds.
+    /// The provider must prove the lineage in this scope. A store that can
+    /// read only active whole records need not identify inactive revisions.
     async fn record_id_in_scope(
         provider: &Arc<dyn AgentMemoryProvider>,
         scope: &MemoryScope,
         id: &str,
     ) -> Result<MemoryId, AgentMemoryError> {
-        if let Some(whole) = provider.read_whole(scope, id).await? {
-            return Ok(whole.record_id);
-        }
-        if let Some(store) = provider.as_bundled_store() {
-            return Ok(store
-                .record_id_of_scope_revision(scope, id)
-                .await?
-                .unwrap_or_else(|| id.to_string()));
-        }
-        let Some(revisions) = provider.as_memory_panel_store() else {
-            return Ok(id.to_string());
-        };
-        match revisions.record_by_id(scope.realm(), id).await? {
-            Some(revision) if revision.scope == *scope => Ok(provider
-                .record_ids(scope.realm(), &[id.to_string()])
-                .await?
-                .pop()
-                .unwrap_or_else(|| id.to_string())),
-            _ => Ok(id.to_string()),
-        }
+        Ok(provider
+            .record_id_of_scope_revision(scope, id)
+            .await?
+            .unwrap_or_else(|| id.to_string()))
     }
 
     /// The revision a forget by `record_id` withdrew, read after the store's
@@ -6678,7 +6668,7 @@ impl IdentityRuntime {
     /// cannot read one revision, or the steps end elsewhere.
     async fn withdrawn_revision(
         provider: &Arc<dyn AgentMemoryProvider>,
-        realm: &str,
+        scope: &MemoryScope,
         read_active: &str,
     ) -> Option<MemoryId> {
         use crate::memory::records::RecordStatus;
@@ -6688,7 +6678,14 @@ impl IdentityRuntime {
         let revisions = provider.as_memory_panel_store()?;
         let mut revision = read_active.to_string();
         for _ in 0..STEPS {
-            match revisions.record_by_id(realm, &revision).await.ok()??.status {
+            let row = revisions
+                .record_by_id(scope.realm(), &revision)
+                .await
+                .ok()??;
+            if row.scope != *scope || row.id != revision {
+                return None;
+            }
+            match row.status {
                 RecordStatus::Tombstoned => return Some(revision),
                 RecordStatus::Superseded { by } => revision = by,
                 RecordStatus::Active | RecordStatus::Quarantined { .. } => return None,
@@ -6789,6 +6786,27 @@ impl IdentityRuntime {
             realm: realm.to_string(),
             identity: identity.as_str().to_string(),
         };
+        Self::forget_resolved_target(provider, scope, Some(identity), target, author).await
+    }
+
+    pub(crate) async fn forget_scoped_agent_memory_target_by(
+        &self,
+        scope: &MemoryScope,
+        target: &AgentMemoryTarget,
+        author: MemoryAuthor,
+    ) -> Result<ForgottenAgentMemory, AgentMemoryTargetError> {
+        let provider = self.scoped_agent_memory().await?;
+        Self::forget_resolved_target(provider, scope.clone(), None, target, author).await
+    }
+
+    async fn forget_resolved_target(
+        provider: Arc<dyn AgentMemoryProvider>,
+        scope: MemoryScope,
+        plain_identity: Option<&AgentIdentity>,
+        target: &AgentMemoryTarget,
+        author: MemoryAuthor,
+    ) -> Result<ForgottenAgentMemory, AgentMemoryTargetError> {
+        let realm = scope.realm();
         let memory_id = match target {
             AgentMemoryTarget::Revision(memory_id) => memory_id,
             AgentMemoryTarget::Both {
@@ -6801,16 +6819,27 @@ impl IdentityRuntime {
             }
             AgentMemoryTarget::Record(record_id) => {
                 Self::record_ids_kept(&provider)?;
-                // The revision that is active now is the one the forget
-                // reaches; the store resolves it again in its own operation.
+                // An older provider can only identify a withdrawn revision
+                // from the read before its operation and a later readback.
                 let active = provider.read_whole(&scope, record_id).await?;
-                let forgotten = provider
-                    .forget_record_authored(&scope, record_id, author)
+                let (forgotten, withdrawn) = provider
+                    .forget_record_with_revision_authored(&scope, record_id, author)
                     .await?;
                 if !forgotten.deleted {
                     return Ok(ForgottenAgentMemory {
                         result: forgotten,
                         record_id: None,
+                    });
+                }
+                // Prefer the write's own receipt, even when an edit changed
+                // the active revision since the read above.
+                if let Some(revision) = withdrawn {
+                    return Ok(ForgottenAgentMemory {
+                        result: AgentMemoryForgetResult {
+                            memory_id: revision,
+                            deleted: true,
+                        },
+                        record_id: Some(forgotten.memory_id),
                     });
                 }
                 // A record that was held for review has no active revision:
@@ -6821,7 +6850,7 @@ impl IdentityRuntime {
                 // cannot say which one that was.
                 let (revision, record) = match active {
                     Some(whole) => (
-                        Self::withdrawn_revision(&provider, realm, &whole.record.id)
+                        Self::withdrawn_revision(&provider, &scope, &whole.record.id)
                             .await
                             .unwrap_or_else(|| record_id.clone()),
                         whole.record_id,
@@ -6837,9 +6866,14 @@ impl IdentityRuntime {
                 });
             }
         };
-        let result = provider
-            .forget_by(realm, identity, memory_id, author)
-            .await?;
+        let result = match plain_identity {
+            Some(identity) => {
+                provider
+                    .forget_by(realm, identity, memory_id, author)
+                    .await?
+            }
+            None => provider.forget_authored(&scope, memory_id, author).await?,
+        };
         let record_id = if result.deleted {
             Self::record_ids_among(&provider, realm, std::slice::from_ref(&result.memory_id))
                 .await
@@ -13433,7 +13467,9 @@ impl IdentityRuntime {
         // completion lane must NOT - silently taking the ingress path would
         // return success for a turn that was never awaited, which is the exact
         // false-success this API exists to remove.
-        if source.as_ref().is_some_and(|report| report.tagged())
+        if source
+            .as_ref()
+            .is_some_and(crate::cross_mob_source::ReceivingReport::tagged)
             && (self.bridge.is_none() || runtime_id.is_none())
         {
             return Err(self.ingress_error(

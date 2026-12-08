@@ -99,6 +99,15 @@ may apply explicit presets of their own.
 | `workgraph_policy_escalate` | WorkGraph | No | `work_graph` | Monotonically tighten a WorkGraph completion policy |
 | `workgraph_wait` | WorkGraph | Conditional | `work_graph` + a schedule host that serves the store's waits | Wait on an item until a deadline: for its close or for new evidence, over the item or over its checklist; listed only while such a host runs |
 | `workgraph_wait_status` | WorkGraph | Conditional | `work_graph` + a store that keeps waits a host can serve | Read how the caller's waits and their wakes stand; listed with or without a host running |
+| `workgraph_order_offer` | WorkGraph | No | `work_graph` + work orders served by the host | Offer work to another party as a work order |
+| `workgraph_order_accept` | WorkGraph | No | `work_graph` + work orders served by the host | Accept a work order offered to you |
+| `workgraph_order_decline` | WorkGraph | No | `work_graph` + work orders served by the host | Decline a work order offered to you |
+| `workgraph_order_withdraw` | WorkGraph | No | `work_graph` + work orders served by the host | Withdraw a work order you offered |
+| `workgraph_order_close` | WorkGraph | No | `work_graph` + work orders served by the host | Close a work order you hold, with evidence |
+| `workgraph_order_sever` | WorkGraph | No | `work_graph` + work orders served by the host | End a work order you offered whose holder is gone |
+| `workgraph_order_get` | WorkGraph | No | `work_graph` + work orders served by the host | Read one of your work orders |
+| `workgraph_order_list` | WorkGraph | No | `work_graph` + work orders served by the host | List your work orders |
+| `workgraph_order_pending` | WorkGraph | No | `work_graph` + work orders served by the host | List the work orders offered to you and not yet decided |
 
 ## Enabling and disabling tools
 
@@ -181,7 +190,7 @@ Capabilities are registered via the `inventory` crate in `crates/meerkat-tools/s
 - **Image generation**: runtime-owned `generate_image`, controlled by `override_image_generation` after runtime capability resolution.
 - **Web search**: provider-native search when the active model owns it, otherwise the Meerkat-owned `web_search` fallback; controlled by `override_web_search`.
 - **Schedule** (`CapabilityId::Schedule`): `meerkat_schedule_*`. Controlled by `config.tools.schedule_enabled`.
-- **WorkGraph** (`CapabilityId::WorkGraph`): `workgraph_*`. Controlled by `config.tools.workgraph_enabled`.
+- **WorkGraph** (`CapabilityId::WorkGraph`): `workgraph_*`. Controlled by `config.tools.workgraph_enabled`. The work order tools (`workgraph_order_*`) are part of this family and are offered only where the host also serves work orders for the agent; see [Work order tools](#work-order-tools).
 </Accordion>
 
 ## Runtime tool scoping
@@ -1207,7 +1216,7 @@ An update, a pause, a resume or a delete that another writer of the same store o
 
 A tool that writes a schedule (create, update, pause, resume, delete) takes `answer`: `receipt` answers a short flat receipt (`schedule_id`, `phase`, `revision`, `next_occurrence_ordinal` as the schedule holds them after the write, and `changed`, whose `kind` is `created`, `updated` with the `fields` it set, `paused`, `resumed` or `deleted`; a create, and an update that sets the target, also answer `target`, the kind and ids of the stored target as the schedule's row in `meerkat_schedule_list` carries them, without its action), `full` the whole schedule as `meerkat_schedule_get` returns it. A call that names none gets the receipt from an agent's own tool call and the whole schedule from a host's direct call (`schedule/call`, `POST /schedule/call`, the MCP server).
 
-`meerkat_schedule_create` and `meerkat_schedule_update` also take the optional members `expires_at_utc`, `overdue`, `read_at_wake` and `successor`, and `condition` on a host that registers a condition host: the two schemas offer `condition` only there, and no stock host registers one on main. An update's receipt names the ones the call set among its `fields`. A turn that a schedule starts reads which trigger woke it, and what the schedule's `read_at_wake` refers to, in its request-only context. Composing that context reads the schedule from the store once at each delivery, and reads each work item it refers to once, as the woken session. See the [scheduling guide](/guides/scheduling#what-a-wake-tells-its-turn).
+`meerkat_schedule_create` and `meerkat_schedule_update` also take the optional members `expires_at_utc`, `overdue`, `read_at_wake` and `successor`, and `condition` on a host that registers a condition host: the two schemas offer `condition` only there, and no stock host registers one. An update's receipt names the ones the call set among its `fields`. A turn that a schedule starts reads which trigger woke it, and what the schedule's `read_at_wake` refers to, in its request-only context. Composing that context reads the schedule from the store once at each delivery, and reads each work item it refers to once, as the woken session. See the [scheduling guide](/guides/scheduling#what-a-wake-tells-its-turn).
 </Accordion>
 
 ## WorkGraph tools
@@ -1240,6 +1249,44 @@ attention controls.
 For operating guidance, load the `workgraph-workflow` companion skill when it
 is available. For the data model and host observability surfaces, see
 [WorkGraph reference](/reference/workgraph-reference).
+
+### Work order tools
+
+A work order is an agreement between two parties about one work item: one
+party offers, the other accepts or declines, and the party that accepted
+closes it with evidence. These nine tools are how an agent takes part. They
+belong to the WorkGraph family and are offered only where the host serves
+work orders for the agent's graph; a build without that has none of them, and
+nothing else about the WorkGraph tools changes.
+
+<Accordion title="Work order tool inventory">
+| Tool | Purpose |
+|------|---------|
+| `workgraph_order_offer` | Offer work to another party: a `transfer` of an item you hold, or an `assign` of a proposed item that is created when the offer is accepted |
+| `workgraph_order_accept` | Accept an order offered to you; the item's claim moves to you (transfer) or the item is created, claimed by you (assign) |
+| `workgraph_order_decline` | Decline an order offered to you, with a reason |
+| `workgraph_order_withdraw` | Withdraw an order you offered, before the other party decides; of an offer to the other side of an exchange, ask that side to take it back |
+| `workgraph_order_close` | Close an order you hold as `completed`, `failed` or `cancelled`; the item is closed with it, and `completed` needs `evidence_ids` |
+| `workgraph_order_sever` | End an accepted order you offered whose holder is gone, so the item is free again; refused while the holder still holds the item and its seat stands |
+| `workgraph_order_get` | Read one order you are a party of |
+| `workgraph_order_list` | List the orders you are a party of, newest first, with filters |
+| `workgraph_order_pending` | List the orders offered to you that you have not decided |
+</Accordion>
+
+- **You are always the acting party.** No tool has an argument for who acts:
+  the host bound your identity when it built your tools, and an argument that
+  tries to name one is refused as invalid.
+- **Every input has a key you choose** (`input_key`). Calling again with the
+  same key and the same arguments returns the first receipt (`replayed`) and
+  writes nothing, so a call whose reply was lost can be repeated safely. The
+  same key with other arguments is `conflict`: nothing was written; use a new
+  key for a new input.
+- **Reads show only your own side.** You read the orders you offered or were
+  offered. Any other order answers exactly as one that does not exist.
+- **A refusal writes nothing** and names its cause with a `code`.
+
+The arguments, the answers and what each refusal means are in the
+[WorkGraph reference](/reference/workgraph-reference#work-orders).
 
 The public MCP server exposes the same tool definition: its description and
 input schema include these evidence options for every caller. Omitting both

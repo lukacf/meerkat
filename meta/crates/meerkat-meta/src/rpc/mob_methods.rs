@@ -3420,6 +3420,125 @@ pub(super) async fn handle_identity_routing_status(
     }
 }
 
+/// Render a guidance-status failure with a machine-readable `reason`, in the
+/// form of a routing-status failure: a malformed request is `-32602`, every
+/// other failure `-32000`, and both carry the same `data` shape, so a caller
+/// branches on `data.reason` alone.
+pub(super) fn guidance_status_error_response(
+    response_id: Value,
+    identity: &str,
+    err: &crate::mob_handle_runtime::GuidanceStatusUnavailable,
+) -> JsonRpcResponse {
+    use crate::mob_handle_runtime::GuidanceStatusUnavailable;
+    JsonRpcResponse {
+        jsonrpc: JSONRPC_VERSION.to_string(),
+        id: response_id,
+        result: None,
+        error: Some(JsonRpcError {
+            code: match err {
+                GuidanceStatusUnavailable::InvalidIdentity(_) => -32602,
+                _ => -32000,
+            },
+            message: format!("guidance_status unavailable: {err}"),
+            data: Some(serde_json::json!({
+                "kind": "guidance_status_unavailable",
+                "reason": err.reason_code(),
+                "identity": identity,
+            })),
+        }),
+    }
+}
+
+/// `meta/identity/guidance_status` - where the current session of an
+/// identity stands with each guidance the product gives it, addressed by
+/// Meta identity.
+///
+/// Resolves the identity as [`handle_identity_routing_status`] does (the
+/// identity runtime when one is bound, otherwise the mob handle's member
+/// status) and reads the session's committed guidance state through the
+/// mob's session service. The read materializes nothing, so a member Core
+/// holds Dormant is answered from its stored session and is not woken. An
+/// identity with no current session is refused typed
+/// (`no_current_session`): a session that does not exist has been told
+/// nothing, and an empty answer would read as a session no build matched.
+pub(super) async fn handle_identity_guidance_status(
+    mob: &MobEntryRef<'_>,
+    identity_runtime: Option<&std::sync::Arc<crate::identity_first::IdentityRuntime>>,
+    response_id: Value,
+    params: &Value,
+) -> JsonRpcResponse {
+    use crate::mob_handle_runtime::GuidanceStatusUnavailable;
+    let supplied = params
+        .get("identity")
+        .or_else(|| params.get("member_id"))
+        .and_then(Value::as_str);
+    let identity = match supplied {
+        Some(identity) if !identity.trim().is_empty() => {
+            crate::member_comms_id::runtime_alias_str(identity).into_owned()
+        }
+        Some(identity) => {
+            return guidance_status_error_response(
+                response_id,
+                identity,
+                &GuidanceStatusUnavailable::InvalidIdentity("identity must not be empty"),
+            );
+        }
+        None => {
+            return guidance_status_error_response(
+                response_id,
+                "",
+                &GuidanceStatusUnavailable::InvalidIdentity("identity required"),
+            );
+        }
+    };
+    let identity_runtime = identity_runtime.or_else(|| mob.identity_runtime_ref());
+    if let Some(response) =
+        stale_runtime_alias_error_response(identity_runtime, &identity, response_id.clone()).await
+    {
+        return response;
+    }
+    let read = if let Some(identity_runtime) = identity_runtime
+        && let Ok(parsed) = crate::identity_first::AgentIdentity::parse(&identity)
+        && let Ok(status) = identity_runtime.status(&parsed).await
+        && let Some(session_id) = status.session_id
+    {
+        crate::mob_handle_runtime::guidance_status_for_session(
+            mob.mob_runtime().session_service(),
+            &identity,
+            session_id,
+        )
+        .await
+    } else {
+        crate::mob_handle_runtime::guidance_status_for_member(
+            &mob.mob_handle(),
+            mob.mob_runtime().session_service(),
+            &identity,
+        )
+        .await
+    };
+    match read {
+        Ok(snapshot) => match serde_json::to_value(&snapshot) {
+            Ok(result) => JsonRpcResponse {
+                jsonrpc: JSONRPC_VERSION.to_string(),
+                id: response_id,
+                result: Some(result),
+                error: None,
+            },
+            Err(error) => JsonRpcResponse {
+                jsonrpc: JSONRPC_VERSION.to_string(),
+                id: response_id,
+                result: None,
+                error: Some(JsonRpcError {
+                    code: -32603,
+                    message: format!("guidance_status answer did not serialize: {error}"),
+                    data: None,
+                }),
+            },
+        },
+        Err(err) => guidance_status_error_response(response_id, &identity, &err),
+    }
+}
+
 pub(super) async fn handle_force_cancel_member(
     mob: &MobEntryRef<'_>,
     identity_runtime: Option<&std::sync::Arc<crate::identity_first::IdentityRuntime>>,

@@ -4,7 +4,7 @@ description: "What changes when a Meta 0.9.3 deployment moves to 0.9.4: the one-
 icon: "arrow-up"
 ---
 
-*Mirrored from Meerkat Meta main at [71b1352e2e68](https://github.com/lukacf/meerkat/commit/71b1352e2e68e4aa218b85800bb0508dd051f893) on 2026-12-03; Meta version 0.9.19 at that commit.*
+*Mirrored from Meerkat Meta main at [b4deac11b6cb](https://github.com/lukacf/meerkat/commit/b4deac11b6cb9a7c851b42464e40d9e86f8b8c67) on 2026-12-08; Meta version 0.9.21 at that commit.*
 
 Meta 0.9.4 keeps sessions and identities in Meerkat Core's own stores. Meta no
 longer keeps a continuity copy of a member's transcript and no longer holds
@@ -568,8 +568,13 @@ after that process last renewed it. Until then its status's
 answers `-32052` (`identity_wake_retryable`, retryable): retry it, or wait
 until the status shows the member live. A scoped dispatch (with
 `expected_scope`) is refused with `-32603` (`scoped_delivery_rejected`) while
-Core holds no live member. No Core runtime path releases the lease at
-shutdown; a Core fix is planned for a later release.
+Core holds no live member. On 0.9.4 no Core runtime path releases the lease
+at shutdown. Core 0.9.5, which Meta 0.9.5 requires, releases a member's
+identity lease at a graceful mob Shutdown once the member's runtime is
+unregistered and its session actor has exited, and a restart over a
+persistent store takes at once the lease of a process that ended without a
+Shutdown when it can prove that the process ended. Core's changelog names
+the cases that still wait (0.9.5, Fixed).
 
 **A runtime store in a storage provider.** The `RuntimeStoreMissing` check
 reads only a local `runtime.sqlite`. A `UnifiedRuntimeBuilder` composition

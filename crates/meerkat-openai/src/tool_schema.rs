@@ -70,11 +70,11 @@ const ROOT_ANNOTATION_KEYWORDS: &[&str] = &["$schema", "title"];
 ///   object member contributes its `properties` and, when the root has none,
 ///   its object `type`; `required` is unioned for `allOf` and intersected for
 ///   `oneOf`/`anyOf` (a property is only required when every variant requires
-///   it). On a property-name clash the root, then the first variant, wins,
-///   except that literal discriminators (`const`/`enum`-only schemas) from
-///   several `oneOf`/`anyOf` variants merge into one `enum`, so the model is
-///   not steered to a single variant. The dispatcher validates arguments at
-///   call time.
+///   it). Distinct definitions of one property in alternative members become
+///   a property-level `anyOf` (literal discriminators can use one `enum`).
+///   Definitions that apply together, including one on the root, use `allOf`.
+///   Folding a root union still loses cross-property correlations and the
+///   exactly-one rule; only the advertised parameters change.
 /// - A root without a `type` (or with a type array that admits `object`) is
 ///   declared `"type": "object"`.
 /// - Root `$schema` and `title` annotations are removed.
@@ -331,8 +331,9 @@ fn fold_root_combinator(root: &mut Map<String, Value>, keyword: &str, merge: Req
     };
 
     let mut merged_required: Option<Vec<Value>> = None;
+    let mut definitions = indexmap::IndexMap::<String, Vec<Value>>::new();
     for member in members {
-        let Value::Object(member) = member else {
+        let Value::Object(mut member) = member else {
             continue;
         };
 
@@ -357,21 +358,14 @@ fn fold_root_combinator(root: &mut Map<String, Value>, keyword: &str, merge: Req
                 .collect(),
         });
 
-        if let Some(Value::Object(member_properties)) = member.get("properties") {
-            let parent = root
-                .entry("properties")
+        if let Some(Value::Object(properties)) = member.remove("properties") {
+            // Preserve even an explicitly empty `properties` in the projection.
+            root.entry("properties")
                 .or_insert_with(|| Value::Object(Map::new()));
-            if let Value::Object(parent_properties) = parent {
-                for (name, property_schema) in member_properties {
-                    match parent_properties.get_mut(name) {
-                        Some(existing) if merge == RequiredMerge::Intersection => {
-                            merge_variant_discriminator(existing, property_schema);
-                        }
-                        Some(_) => {}
-                        None => {
-                            parent_properties.insert(name.clone(), property_schema.clone());
-                        }
-                    }
+            for (name, schema) in properties {
+                let entries = definitions.entry(name).or_default();
+                if !entries.contains(&schema) {
+                    entries.push(schema);
                 }
             }
         }
@@ -380,6 +374,22 @@ fn fold_root_combinator(root: &mut Map<String, Value>, keyword: &str, merge: Req
             && matches!(member.get("type"), Some(Value::String(kind)) if kind == "object")
         {
             root.insert("type".to_string(), Value::String("object".to_string()));
+        }
+    }
+
+    if let Some(Value::Object(properties)) = root.get_mut("properties") {
+        for (name, entries) in definitions {
+            let projected = fold_property(entries, merge);
+            match properties.get_mut(&name) {
+                Some(existing) if *existing != projected => {
+                    // The root's own constraint applies in addition to the members.
+                    *existing = serde_json::json!({"allOf": [existing.take(), projected]});
+                }
+                Some(_) => {}
+                None => {
+                    properties.insert(name, projected);
+                }
+            }
         }
     }
 
@@ -398,35 +408,42 @@ fn fold_root_combinator(root: &mut Map<String, Value>, keyword: &str, merge: Req
     }
 }
 
-/// When the same property is a literal discriminator in two `oneOf`/`anyOf`
-/// variants (`kind: {const: "session"}` and `kind: {const: "owner"}`), keep
-/// every variant's literal in one `enum` instead of pinning the first variant.
-/// Anything other than a pure literal schema on either side keeps the existing
-/// (first) definition.
-fn merge_variant_discriminator(existing: &mut Value, incoming: &Value) {
-    let (Some(existing_literals), Some(incoming_literals)) =
-        (literal_values(existing), literal_values(incoming))
-    else {
-        return;
+/// Nested combinators are accepted on the OpenAI function-parameter wires. A
+/// single definition needs none; duplicate definitions were removed at collection.
+fn fold_property(definitions: Vec<Value>, merge: RequiredMerge) -> Value {
+    let definitions = match <[Value; 1]>::try_from(definitions) {
+        Ok([only]) => return only,
+        Err(multiple) => multiple,
     };
-    let Value::Object(existing_obj) = existing else {
-        return;
-    };
-    let types_differ = matches!(
-        (existing_obj.get("type"), incoming.get("type")),
-        (Some(a), Some(b)) if a != b
-    );
-    let mut merged = existing_literals;
-    for literal in incoming_literals {
-        if !merged.contains(&literal) {
-            merged.push(literal);
+    match merge {
+        RequiredMerge::Union => serde_json::json!({"allOf": definitions}),
+        RequiredMerge::Intersection => {
+            literal_union(&definitions).unwrap_or_else(|| serde_json::json!({"anyOf": definitions}))
         }
     }
-    existing_obj.remove("const");
-    existing_obj.insert("enum".to_string(), Value::Array(merged));
-    if types_differ {
-        existing_obj.remove("type");
+}
+
+/// Compact pure literal alternatives into one enum when their type constraint
+/// is shared. Otherwise keep each complete alternative, including its type.
+fn literal_union(definitions: &[Value]) -> Option<Value> {
+    let first = definitions.first()?.as_object()?;
+    let mut literals = Vec::new();
+    for definition in definitions {
+        if definition.get("type") != first.get("type")
+            || (definition.get("const").is_some() && definition.get("enum").is_some())
+        {
+            return None;
+        }
+        for literal in literal_values(definition)? {
+            if !literals.contains(&literal) {
+                literals.push(literal);
+            }
+        }
     }
+    let mut schema = first.clone();
+    schema.remove("const");
+    schema.insert("enum".to_string(), Value::Array(literals));
+    Some(Value::Object(schema))
 }
 
 /// The literals a `const`/`enum`-only schema admits, or `None` when the schema
@@ -448,14 +465,9 @@ fn literal_values(schema: &Value) -> Option<Vec<Value>> {
 }
 
 fn contains_schema_ref(value: &Value) -> bool {
-    match value {
-        Value::Object(obj) => {
-            matches!(obj.get("$ref"), Some(Value::String(_)))
-                || obj.values().any(contains_schema_ref)
-        }
-        Value::Array(items) => items.iter().any(contains_schema_ref),
-        _ => false,
-    }
+    meerkat_core::schema::any_schema_object(value, |obj| {
+        obj.get("$ref").is_some_and(Value::is_string)
+    })
 }
 
 fn inline_local_schema_refs(
@@ -488,7 +500,18 @@ fn inline_local_schema_refs(
                         }
                         inlined_obj.insert(
                             key.clone(),
-                            inline_local_schema_refs(value, root, active_refs, depth + 1),
+                            meerkat_core::schema::map_schema_keyword_value(
+                                key,
+                                value,
+                                |child, levels| {
+                                    inline_local_schema_refs(
+                                        child,
+                                        root,
+                                        active_refs,
+                                        depth + levels,
+                                    )
+                                },
+                            ),
                         );
                     }
                 }
@@ -499,17 +522,13 @@ fn inline_local_schema_refs(
             for (key, value) in obj {
                 mapped.insert(
                     key.clone(),
-                    inline_local_schema_refs(value, root, active_refs, depth + 1),
+                    meerkat_core::schema::map_schema_keyword_value(key, value, |child, levels| {
+                        inline_local_schema_refs(child, root, active_refs, depth + levels)
+                    }),
                 );
             }
             Value::Object(mapped)
         }
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|item| inline_local_schema_refs(item, root, active_refs, depth + 1))
-                .collect(),
-        ),
         _ => node.clone(),
     }
 }
@@ -745,6 +764,7 @@ mod tests {
             "type": "object",
             "properties": {
                 "name": {"type": "string", "not": {"enum": [""]}},
+                "$ref": {"type": "object", "default": {"$ref": "urn:literal", "$defs": {}}},
                 "mode": {"oneOf": [{"const": "a"}, {"const": "b"}]}
             },
             "required": ["name"],
@@ -869,8 +889,9 @@ mod tests {
         assert_eq!(normalized["properties"]["command"]["type"], "string");
         assert_eq!(normalized["properties"]["cwd"]["type"], "string");
         assert_eq!(
-            normalized["properties"]["mode"]["type"], "string",
-            "the root property wins on an allOf name clash"
+            normalized["properties"]["mode"],
+            json!({"allOf": [{"type": "string"}, {"type": "integer"}]}),
+            "both constraints on the required mode apply, even when they conflict"
         );
         assert_eq!(normalized["required"], json!(["mode", "command", "cwd"]));
     }
@@ -910,7 +931,7 @@ mod tests {
     }
 
     #[test]
-    fn variant_discriminators_merge_literals_and_keep_structural_clashes_first_wins() {
+    fn variant_discriminators_merge_literals_and_keep_structural_alternatives() {
         let schema = json!({
             "anyOf": [
                 {"type": "object", "properties": {
@@ -939,8 +960,12 @@ mod tests {
             "literals of differing types merge without a type"
         );
         assert_eq!(
-            normalized["properties"]["target"]["type"], "object",
-            "a structural clash keeps the first variant's definition"
+            normalized["properties"]["target"],
+            json!({"anyOf": [
+                {"type": "object", "properties": {"id": {"type": "string"}}},
+                {"type": "string"}
+            ]}),
+            "neither structural alternative is lost"
         );
     }
 

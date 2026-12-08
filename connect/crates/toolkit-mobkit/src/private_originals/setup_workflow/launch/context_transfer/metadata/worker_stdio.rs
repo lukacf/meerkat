@@ -34,6 +34,7 @@ use std::{
 };
 use toolkit_store::ToolkitStore;
 
+mod installed_member_tool_choice;
 mod live_interest;
 
 const CHILD: &str = "TOOLKIT_CONTEXT_RECOVERY_STDIO_CHILD";

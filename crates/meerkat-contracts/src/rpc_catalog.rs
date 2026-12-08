@@ -1423,6 +1423,50 @@ pub fn rpc_method_catalog(options: RpcMethodCatalogOptions) -> Vec<RpcMethodDesc
         ));
     }
 
+    // The work order reads and the register's readback are WorkGraph
+    // methods. They follow the methods above, next to each other, and stay
+    // behind the WorkGraph option.
+    if options.workgraph_enabled {
+        methods.extend([
+            // Work orders: reads only, made for the party the host bound
+            // on the server's WorkGraph service. An order input (offer,
+            // accept, decline, withdraw, close) is not advertised here:
+            // those go through the agent tools and a host's own
+            // authenticated door.
+            RpcMethodDescriptor::typed(
+                "workgraph/orders/get",
+                "Get one work order of the bound party",
+                "WorkOrderIdParams",
+                "WorkOrderRead",
+            ),
+            RpcMethodDescriptor::typed(
+                "workgraph/orders/list",
+                "List the bound party's work orders",
+                "WorkOrderFilter",
+                "WorkOrdersResult",
+            ),
+            // The responsibility register: one read, made for the party the
+            // host bound on the server's register service. No register
+            // input, no list and no succession read is advertised here:
+            // those go through the agent tools.
+            RpcMethodDescriptor::typed(
+                "workgraph/register/read",
+                "Read one responsibility as the bound party",
+                "WorkRegisterReadParams",
+                "WorkRegisterReadback",
+            ),
+        ]);
+    }
+    // The guidance status read is a session method: every server has it,
+    // with or without the mob surface and WorkGraph. It follows the methods
+    // above.
+    methods.push(RpcMethodDescriptor::typed(
+        "session/guidance_status",
+        "Read where a session stands with each guidance the product gives it, without materializing it",
+        "SessionGuidanceStatusParams",
+        "SessionGuidanceStatusResult",
+    ));
+
     methods
 }
 
@@ -1698,6 +1742,9 @@ mod tests {
             "workgraph/goal/status",
             "workgraph/attention/list",
             "workgraph/waits",
+            "workgraph/orders/get",
+            "workgraph/orders/list",
+            "workgraph/register/read",
         ] {
             assert!(
                 methods.iter().any(|m| m == supported),
@@ -1718,12 +1765,111 @@ mod tests {
             "workgraph/attention/pause",
             "workgraph/attention/resume",
             "workgraph/attention/continue",
+            "workgraph/orders/offer",
+            "workgraph/orders/accept",
+            "workgraph/orders/decline",
+            "workgraph/orders/withdraw",
+            "workgraph/orders/close",
+            "workgraph/register/open",
+            "workgraph/register/delegate",
+            "workgraph/register/name",
+            "workgraph/register/bind_decider",
+            "workgraph/register/propose",
+            "workgraph/register/answer",
+            "workgraph/register/rule",
+            "workgraph/register/take_over",
+            "workgraph/register/succession",
+            "workgraph/register/list",
         ] {
             assert!(
                 !methods.iter().any(|m| m == retired),
                 "mutating WorkGraph RPC method must not be advertised: {retired}"
             );
         }
+        // An order input is not served on the public RPC: whatever its
+        // name, no order method beside the two reads is advertised.
+        let order_methods = methods
+            .iter()
+            .filter(|method| method.starts_with("workgraph/orders/"))
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            order_methods,
+            ["workgraph/orders/get", "workgraph/orders/list"],
+            "the public RPC advertises the work order reads and nothing else of orders"
+        );
+        // The register has one RPC method, its readback: no input, no list
+        // and no succession read is advertised, whatever its name.
+        let register_methods = methods
+            .iter()
+            .filter(|method| method.starts_with("workgraph/register/"))
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            register_methods,
+            ["workgraph/register/read"],
+            "the public RPC advertises the register's readback and nothing else of the register"
+        );
+    }
+
+    /// The register's readback names its wire contracts, and is off with
+    /// the rest of WorkGraph on a build without it.
+    #[test]
+    fn the_register_read_is_typed_and_follows_the_workgraph_switch() {
+        let catalog = rpc_method_catalog(RpcMethodCatalogOptions::documented_surface());
+        let Some(method) = catalog
+            .iter()
+            .find(|method| method.name == "workgraph/register/read")
+        else {
+            panic!("workgraph/register/read must be advertised");
+        };
+        assert_eq!(
+            (method.params_type, method.result_type),
+            (Some("WorkRegisterReadParams"), Some("WorkRegisterReadback"))
+        );
+
+        let without = rpc_method_names(RpcMethodCatalogOptions {
+            workgraph_enabled: false,
+            ..RpcMethodCatalogOptions::documented_surface()
+        });
+        assert!(
+            !without
+                .iter()
+                .any(|method| method.starts_with("workgraph/register/")),
+            "a build without WorkGraph advertises no register read"
+        );
+    }
+
+    /// The two work order reads name their wire contracts, and are off with
+    /// the rest of WorkGraph on a build without it.
+    #[test]
+    fn work_order_reads_are_typed_and_follow_the_workgraph_switch() {
+        let catalog = rpc_method_catalog(RpcMethodCatalogOptions::documented_surface());
+        let contract = |name: &str| {
+            let Some(method) = catalog.iter().find(|method| method.name == name) else {
+                panic!("{name} must be advertised");
+            };
+            (method.params_type, method.result_type)
+        };
+        assert_eq!(
+            contract("workgraph/orders/get"),
+            (Some("WorkOrderIdParams"), Some("WorkOrderRead"))
+        );
+        assert_eq!(
+            contract("workgraph/orders/list"),
+            (Some("WorkOrderFilter"), Some("WorkOrdersResult"))
+        );
+
+        let without = rpc_method_names(RpcMethodCatalogOptions {
+            workgraph_enabled: false,
+            ..RpcMethodCatalogOptions::documented_surface()
+        });
+        assert!(
+            !without
+                .iter()
+                .any(|method| method.starts_with("workgraph/")),
+            "a build without WorkGraph advertises no order read"
+        );
     }
 
     /// The read of how waits stand: one WorkGraph method with its typed
@@ -1955,6 +2101,37 @@ mod tests {
             position_without_mob("session/no_action_record") > position_without_mob("comms/peers"),
             "without the mob surface the read still follows the released methods"
         );
+    }
+
+    #[test]
+    fn the_guidance_status_read_advertises_its_typed_contract() {
+        for options in [
+            RpcMethodCatalogOptions::documented_surface(),
+            RpcMethodCatalogOptions {
+                mob_enabled: false,
+                ..RpcMethodCatalogOptions::documented_surface()
+            },
+        ] {
+            let methods = rpc_method_catalog(options);
+            let descriptors: Vec<_> = methods
+                .iter()
+                .filter(|method| method.name == "session/guidance_status")
+                .collect();
+            assert_eq!(descriptors.len(), 1, "one descriptor, with or without mobs");
+            assert_eq!(
+                descriptors[0].params_type,
+                Some("SessionGuidanceStatusParams")
+            );
+            assert_eq!(
+                descriptors[0].result_type,
+                Some("SessionGuidanceStatusResult")
+            );
+            assert_eq!(
+                descriptors[0].request_lifecycle.resolve(None),
+                RequestLifecycle::InlineObservation,
+                "the read answers inline"
+            );
+        }
     }
 
     #[test]
@@ -2658,11 +2835,9 @@ mod tests {
         );
     }
 
-    /// The host's release of a mob member: one mob method with its typed
-    /// request and result, after every method of the released catalog (the
-    /// last of them is `comms/peers`) and after the methods added before it
-    /// (`workgraph/waits` is the one before it), and absent without the mob
-    /// surface. Another method may follow it.
+    /// In 0.9.20 the host's release of a mob member followed `workgraph/waits`.
+    /// Its typed request and result, neighbor and mob-only visibility are held;
+    /// new methods may follow it.
     #[test]
     fn release_member_method_follows_the_released_methods_and_the_methods_added_before_it() {
         let methods = rpc_method_catalog(RpcMethodCatalogOptions::documented_surface());
@@ -2687,16 +2862,11 @@ mod tests {
             position("mob/release_member") > position("comms/peers"),
             "the release stands after the released methods"
         );
-        for earlier in APPENDED_SINCE_RELEASE
-            .iter()
-            .copied()
-            .chain(["workgraph/waits"])
-        {
-            assert!(
-                position("mob/release_member") > position(earlier),
-                "the release stands after {earlier}, which the catalog held before it"
-            );
-        }
+        assert_eq!(
+            position("mob/release_member"),
+            position("workgraph/waits") + 1,
+            "the two methods keep their adjacent positions from 0.9.20"
+        );
         let without_mob = rpc_method_names(RpcMethodCatalogOptions {
             mob_enabled: false,
             ..RpcMethodCatalogOptions::documented_surface()
@@ -2707,8 +2877,8 @@ mod tests {
         );
     }
 
-    /// The method names of release 0.9.19, in the catalog's order then.
-    const RELEASED_0_9_19: &[&str] = &[
+    /// The method names in the documented catalog shipped with 0.9.20, in order.
+    const RELEASED_0_9_20: &[&str] = &[
         "initialize",
         "tools/register",
         "jobs/get",
@@ -2906,38 +3076,44 @@ mod tests {
         "mcp/reload",
         "comms/send",
         "comms/peers",
+        "mob/member_inbox",
+        "session/no_action_record",
+        "mob/standing",
+        "mob/member_job",
+        "workgraph/waits",
+        "mob/release_member",
     ];
 
     /// The methods added since that release, in the order they were appended.
     /// Another appended method may follow them.
     const APPENDED_SINCE_RELEASE: &[&str] = &[
-        "mob/member_inbox",
-        "session/no_action_record",
-        "mob/standing",
-        "mob/member_job",
+        "workgraph/orders/get",
+        "workgraph/orders/list",
+        "workgraph/register/read",
+        "session/guidance_status",
     ];
 
     /// The catalog's order is held. The methods of the last release are an
     /// exact prefix of the catalog, in their released order, and every method
     /// added since is appended after them: no released method moves in the
     /// catalog, in `rpc-methods.json` or in the generated contract files.
-    /// The appended mob methods are absent without the mob surface.
+    /// Both released and new mob and WorkGraph methods require their surface.
     #[test]
     fn released_methods_are_a_prefix_and_new_methods_are_appended_in_order() {
         let names = rpc_method_names(RpcMethodCatalogOptions::documented_surface());
         let released: Vec<&str> = names
             .iter()
-            .take(RELEASED_0_9_19.len())
+            .take(RELEASED_0_9_20.len())
             .map(String::as_str)
             .collect();
         assert_eq!(
             released,
-            RELEASED_0_9_19.to_vec(),
+            RELEASED_0_9_20.to_vec(),
             "a released method moved or left, or a new method stands inside the released list"
         );
         let appended: Vec<&str> = names
             .iter()
-            .skip(RELEASED_0_9_19.len())
+            .skip(RELEASED_0_9_20.len())
             .take(APPENDED_SINCE_RELEASE.len())
             .map(String::as_str)
             .collect();
@@ -2950,15 +3126,15 @@ mod tests {
             mob_enabled: false,
             ..RpcMethodCatalogOptions::documented_surface()
         });
-        for name in APPENDED_SINCE_RELEASE
-            .iter()
-            .copied()
-            .filter(|name| name.starts_with("mob/"))
-        {
-            assert!(
-                !without_mob.iter().any(|listed| listed == name),
-                "{name} needs the mob surface"
-            );
+        for name in names.iter().filter(|name| name.starts_with("mob/")) {
+            assert!(!without_mob.contains(name), "{name} needs the mob surface");
+        }
+        let without_workgraph = rpc_method_names(RpcMethodCatalogOptions {
+            workgraph_enabled: false,
+            ..RpcMethodCatalogOptions::documented_surface()
+        });
+        for name in names.iter().filter(|name| name.starts_with("workgraph/")) {
+            assert!(!without_workgraph.contains(name), "{name} needs WorkGraph");
         }
     }
 }

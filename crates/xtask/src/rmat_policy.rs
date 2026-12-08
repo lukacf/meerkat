@@ -560,6 +560,20 @@ fn default_allowed_paths(producer: &str, consumer: &str) -> Vec<&'static str> {
             // or exact generated reuse.
             vec!["crates/meerkat/src/job_delivery.rs"]
         }
+        (
+            "WorkOrderLifecycleMachine",
+            "WorkGraphLifecycleMachine" | "WorkAttentionLifecycleMachine",
+        ) => {
+            // What a work order's move does to its subject item and to the
+            // attention bound to it: the order service builds the item's
+            // acts through the item machine and the attention stops, and the
+            // order store commits them with the order's step in one
+            // transaction.
+            vec![
+                "crates/meerkat-workgraph/src/order_service.rs",
+                "crates/meerkat-workgraph/src/order_store.rs",
+            ]
+        }
         _ => vec![],
     }
 }

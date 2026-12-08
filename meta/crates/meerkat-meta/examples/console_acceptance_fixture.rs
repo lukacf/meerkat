@@ -153,6 +153,25 @@ image_generation = {live_images}
     };
     let store = Arc::new(FaultStore::new(inner));
     let access = meerkat_meta::AccessController::disabled();
+    let identity_tool_choices = std::env::var("META_FIXTURE_IDENTITY_TOOL_CHOICES")
+        .ok()
+        .as_deref()
+        == Some("1");
+    if identity_tool_choices {
+        // The signed-in fixture person is not an admin. The wildcard allows
+        // the usual Console actions but assigns no tool; only datetime is named.
+        access.replace_config(meerkat_meta::AccessControlConfig {
+            enabled: true,
+            admins: vec!["fixture-admin".into()],
+            rules: vec![meerkat_meta::AccessRule {
+                id: "fixture-tool-editor".into(),
+                subjects: vec![FIXTURE_PERSON.into()],
+                actions: vec!["*".into(), "agent.tools.assign:datetime".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        })?;
+    }
     // The durable profile selects this connection for its own members. The
     // model only selects the tool; native dispatch owns its result and UI.
     let mcp_apps = if let Ok(server) = std::env::var("META_FIXTURE_MCP_APPS_SERVER") {
@@ -299,22 +318,31 @@ image_generation = {live_images}
                  "outcome": {"kind": "require_approval", "approver": {"id": "owner"}}},
             ]},
         });
+        let options = meerkat_meta::identity_creation::IdentityFamilyOptions::new();
+        let options = if identity_tool_choices {
+            policy["approval"]["tools"] = json!({ "rules": [{
+                "requester": {"kind": "human"},
+                "target": {"profile": ["lead"]},
+                "outcome": {"kind": "allow"}
+            }] });
+            options.with_tool_choice_gate(meerkat_mob::IdentityToolChoiceGate::single_tools())
+        } else {
+            options
+        };
         if prepared_profile {
             policy["preparation"] = json!({"prepared": {"mode": "required"}});
         }
         let policy = meerkat_meta::identity_creation::IdentityCreationPolicy::parse(&policy)
             .map_err(|refusal| refusal.to_string())?
             .ok_or("the fixture's identity policy is enabled")?;
-        assert!(
-            runtime.attach_identity_policy(
-                Arc::new(policy),
-                meerkat_meta::identity_creation::IdentityFamilyOptions::new().with_schedules(
-                    Arc::new(meerkat_meta::schedule_wiring::MobAgentSchedules::new(
-                        schedules.clone(),
-                        meerkat_meta::schedule_wiring::ScheduleMobTargetRegistry::default(),
-                    )),
-                ),
+        let options = options.with_schedules(Arc::new(
+            meerkat_meta::schedule_wiring::MobAgentSchedules::new(
+                schedules.clone(),
+                meerkat_meta::schedule_wiring::ScheduleMobTargetRegistry::default(),
             ),
+        ));
+        assert!(
+            runtime.attach_identity_policy(Arc::new(policy), options),
             "the identity-first runtime takes the policy"
         );
     }

@@ -79,26 +79,9 @@ fn resolve_program(program: &str, path: &str) -> String {
     program.to_string()
 }
 
-fn assert_command_success(
-    language: &str,
-    step: &str,
-    program: &str,
-    args: &[&str],
-    extra_env: &[(&str, String)],
-) {
-    let resolved = extra_env
-        .iter()
-        .find(|(k, _)| *k == "PATH")
-        .map(|(_, v)| resolve_program(program, v))
-        .unwrap_or_else(|| program.to_string());
-    let mut command = Command::new(&resolved);
-    command.current_dir(repo_root()).args(args);
-
-    for (key, value) in extra_env {
-        command.env(key, value);
-    }
-
+fn assert_command_success(language: &str, step: &str, command: &mut Command) {
     let output = command
+        .current_dir(repo_root())
         .output()
         .unwrap_or_else(|err| panic!("failed to spawn {language} {step}: {err}"));
 
@@ -109,6 +92,41 @@ fn assert_command_success(
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// Use the same named-case verifier as the standalone, install-free SDK check.
+fn assert_typescript_gateway_cases(node_path: &str) {
+    const RECEIPT: &str = "TypeScript gateway acceptance: 6 named cases passed";
+    let mut command = Command::new(resolve_program("node", node_path));
+    command
+        .current_dir(repo_root().join("sdk/typescript"))
+        .args(["scripts/productization.cjs", "--gateway-cases"])
+        .env_clear()
+        .env("PATH", node_path)
+        .env("META_RPC_GATEWAY_BIN", env!("CARGO_BIN_EXE_rpc_gateway"));
+    for key in [
+        "SystemRoot",
+        "LD_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    let output = command.output().expect("start the SDK gateway verifier");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "gateway verifier failed ({}):\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if !output.stderr.is_empty() {
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    }
+    assert!(stdout.lines().eq([RECEIPT]), "unexpected receipt: {stdout}");
+    println!("{RECEIPT}");
 }
 
 fn run_script(
@@ -316,10 +334,13 @@ fn phase_g_req_g_001_req_g_002_sdk_productization_contracts() {
     assert_command_success(
         "TypeScript",
         "validation",
-        "npm",
-        &["--prefix", "sdk/typescript", "run", "--silent", "validate"],
-        &path_env,
+        Command::new(resolve_program("npm", &node_path))
+            .env("PATH", &node_path)
+            .env_remove("META_RPC_GATEWAY_BIN")
+            .env_remove("META_AGENT_MEMORY_REAL_API_SMOKE")
+            .args(["--prefix", "sdk/typescript", "run", "--silent", "validate"]),
     );
+    assert_typescript_gateway_cases(&node_path);
 
     let ts_parity = run_script(
         "TypeScript",
@@ -356,9 +377,7 @@ fn phase_g_req_g_001_req_g_002_sdk_productization_contracts() {
     assert_command_success(
         "Python",
         "venv create",
-        &python_program,
-        &["-m", "venv", &venv_dir_str],
-        &[],
+        Command::new(&python_program).args(["-m", "venv", &venv_dir_str]),
     );
 
     let venv_python = venv_dir.join("bin/python");
@@ -369,9 +388,7 @@ fn phase_g_req_g_001_req_g_002_sdk_productization_contracts() {
     assert_command_success(
         "Python",
         "package install",
-        &venv_python_str,
-        &["-m", "pip", "install", &python_sdk_str],
-        &[],
+        Command::new(&venv_python_str).args(["-m", "pip", "install", &python_sdk_str]),
     );
 
     let py_parity = run_script(

@@ -37,4 +37,12 @@ if [[ -z "${FLOW_SMOKE_MODEL:-}" ]]; then
   fi
 fi
 
-exec "${FLOW_RUNTIME_TEST_BIN}" "${FLOW_RUNTIME_TEST_NAME}" --ignored --nocapture
+# libtest returns success for an empty filter. Check the ignored inventory before
+# running the shard so a renamed test cannot silently remove release coverage.
+ignored="$("${FLOW_RUNTIME_TEST_BIN}" --list --ignored --exact "${FLOW_RUNTIME_TEST_NAME}")"
+if [[ "$(grep -Fxc -- "${FLOW_RUNTIME_TEST_NAME}: test" <<< "${ignored}")" != 1 ]]; then
+  printf 'error: expected one ignored test named %s\n' "${FLOW_RUNTIME_TEST_NAME}" >&2
+  exit 1
+fi
+
+exec "${FLOW_RUNTIME_TEST_BIN}" --exact "${FLOW_RUNTIME_TEST_NAME}" --ignored --nocapture

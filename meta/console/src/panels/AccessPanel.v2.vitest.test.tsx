@@ -1,5 +1,5 @@
 import React from "react";
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import { AccessPanel, type AccessPreviewResult } from "./AccessPanel";
@@ -284,5 +284,321 @@ describe("rules, groups and the rule editor", () => {
     expect(within(approvers).getByText("role:release")).toBeTruthy();
     expect(approvers.textContent?.includes("carol@example.com · support-leads group")).toBe(true);
     expect(within(approvers).queryByRole("button") === null).toBe(true);
+  });
+});
+
+describe("the access screen: adding single tools to an agent", () => {
+  const ASSIGN = "agent.tools.assign";
+  const MANAGE = "agent.tool_grants.manage";
+  /** The action entry of a rule that is about one tool. */
+  const unit = (tool: string) => `${ASSIGN}:${tool}`;
+  const NOTE = 'Adding a tool needs the tool listed in an allow rule here and "Grant tools to agents" on the agent. Handing an added tool back needs only "Grant tools to agents", and no tool.';
+  const TOOL_ACTIONS = [...ACTIONS, MANAGE, ASSIGN];
+  const LEADS_ADD_SEARCH = { id: "leads-add-search", effect: "allow" as const, groups: ["support-leads"], actions: [unit("web_search"), unit("read_file")], description: "Support leads add the search tools" };
+  const TOOL_CONFIG: ConsoleAccessConfig = {
+    ...CONFIG,
+    rules: [
+      ...CONFIG.rules!,
+      LEADS_ADD_SEARCH,
+      { id: "leads-hand-back", effect: "allow", groups: ["support-leads"], actions: [MANAGE], description: "Support leads hand tools back" },
+      { id: "contractors-no-tools", effect: "deny", groups: ["contractors"], actions: [ASSIGN], description: "Contractors add no tool" },
+    ],
+  };
+  const toolProps = (overrides: Partial<React.ComponentProps<typeof AccessPanel>> = {}) => {
+    const base = props(overrides);
+    return { ...base, status: { ...base.status!, actions: TOOL_ACTIONS }, config: TOOL_CONFIG, ...overrides } as React.ComponentProps<typeof AccessPanel>;
+  };
+  /** The panel over the tool rules and `more`, on its Rules tab, with the saves it is asked for. */
+  const rulesTab = (more: ConsoleAccessConfig["rules"] = []) => {
+    const input = toolProps({ config: { ...TOOL_CONFIG, rules: [...TOOL_CONFIG.rules!, ...more!] } });
+    input.onUpsertRule = vi.fn(async () => true);
+    render(<AccessPanel {...input} />);
+    fireEvent.click(screen.getByTestId("access-tab:rules"));
+    return { saves: (input.onUpsertRule as ReturnType<typeof vi.fn>).mock.calls };
+  };
+  /** Every place of an element where a rule's entry about one tool could show as a key. */
+  const rawUnitKeys = (element: HTMLElement) => element.outerHTML.split(`${ASSIGN}:`).length - 1;
+
+  it("offers the permission in words, in the Tools column of the matrix", () => {
+    render(<AccessPanel {...toolProps()} />);
+    // The catch-all rule lists no tool, so it gives the hand-back permission and no tool to add.
+    expect(screen.getByTestId("access-matrix-cell:everyone:tools").getAttribute("data-state")).toBe("some");
+    expect(screen.getByTestId("access-matrix-cell:group:support-leads:tools").getAttribute("data-state")).toBe("some");
+    expect(screen.getByTestId("access-matrix-cell:admins:tools").getAttribute("data-state")).toBe("all");
+    fireEvent.click(screen.getByTestId("access-tab:rules"));
+    fireEvent.click(screen.getByTestId("access-rule-edit:leads-add-search"));
+    // The rule only lists tools: the permission they are of leads, chosen, in words.
+    const action = screen.getByTestId(`access-rule-action:${ASSIGN}`);
+    expect(action.textContent).toBe("Add single tools to agents");
+    expect(action.getAttribute("title")).toBe(ASSIGN);
+    expect(action.getAttribute("data-selected")).toBe("true");
+  });
+
+  it("says in the check of a cell which tools the rules give and what else adding needs, that a rule that lists none gives none, and that a deny without a tool denies all", async () => {
+    render(<AccessPanel {...toolProps()} />);
+    await act(async () => { fireEvent.click(screen.getByTestId("access-matrix-cell:group:support-leads:tools")); });
+    let drawer = screen.getByTestId("access-check");
+    // The rule that only lists tools is matched; and the tools alone are not enough to add one.
+    expect(within(drawer).getByTestId(`access-check-answer:${ASSIGN}`).querySelector(".access-check__why")?.textContent)
+      .toBe('Only the tools the rules list (read_file, web_search), by "Support leads add the search tools"; adding one also needs "Grant tools to agents" on the agent');
+    fireEvent.click(within(drawer).getByTestId("access-check-close"));
+    await act(async () => { fireEvent.click(screen.getByTestId("access-matrix-cell:everyone:tools")); });
+    drawer = screen.getByTestId("access-check");
+    expect(within(drawer).getByTestId(`access-check-answer:${ASSIGN}`).getAttribute("data-state")).toBe("none");
+    expect(within(within(drawer).getByTestId(`access-check-answer:${ASSIGN}`)).getByText("No rule lists a tool to add")).toBeTruthy();
+    expect(within(drawer).getByTestId(`access-check-answer:${MANAGE}`).getAttribute("data-state")).toBe("all");
+    fireEvent.click(within(drawer).getByTestId("access-check-close"));
+    await act(async () => { fireEvent.click(screen.getByTestId("access-matrix-cell:group:contractors:tools")); });
+    drawer = screen.getByTestId("access-check");
+    expect(within(drawer).getByTestId(`access-check-answer:${ASSIGN}`).getAttribute("data-state")).toBe("denied");
+    expect(within(within(drawer).getByTestId(`access-check-answer:${ASSIGN}`)).getByText('Denied by "Contractors add no tool"')).toBeTruthy();
+  });
+
+  it("asks the runtime nothing about adding tools without a tool, and calls that permission not checked, never verified", async () => {
+    // A runtime that would deny the question: it must not be asked, and its answer must not be shown.
+    const onPreview = vi.fn(async (_subject: string, action: string): Promise<AccessPreviewResult> => ({ allowed: action !== ASSIGN, reason: action === ASSIGN ? "no unit" : null }));
+    render(<AccessPanel {...toolProps({ onPreview })} />);
+    await act(async () => { fireEvent.click(screen.getByTestId("access-matrix-cell:admins:tools")); });
+    const drawer = screen.getByTestId("access-check");
+    expect(onPreview.mock.calls.map((call) => call[1])).toEqual([MANAGE]);
+    const assign = within(drawer).getByTestId(`access-check-answer:${ASSIGN}`);
+    expect(assign.getAttribute("data-checked")).toBe("false");
+    expect(assign.getAttribute("data-allowed")).toBeNull();
+    const answer = assign.querySelector(".access-check__answer");
+    expect(answer?.textContent).toBe("Not checked per tool");
+    expect(answer?.getAttribute("title")).toBe("A check of this permission needs a tool, and this check names none. The line beside it is computed from the rules.");
+    expect(within(assign).queryByText("verified")).toBeNull();
+    // The permission that names no tool is checked as ever.
+    const manage = within(drawer).getByTestId(`access-check-answer:${MANAGE}`);
+    expect(manage.getAttribute("data-allowed")).toBe("true");
+    expect(within(manage).getByText("verified")).toBeTruthy();
+    expect(within(drawer).getAllByText("verified")).toHaveLength(1);
+    // Nothing is said to differ from the rules for a question that was not asked.
+    expect(within(drawer).queryByTestId("access-check-differs")).toBeNull();
+  });
+
+  it("says in a cell's name that a partial permission to add tools is partial by the tools, not by the agents", () => {
+    render(<AccessPanel {...toolProps()} />);
+    expect(screen.getByTestId("access-matrix-cell:group:support-leads:tools").getAttribute("aria-label"))
+      .toBe("support-leads group, Tools: partly allowed: 2 of 2 permissions, adding only the tools the rules list");
+    // A permission that is partial by its agents still says so.
+    const scoped = toolProps({
+      config: { ...TOOL_CONFIG, rules: [{ id: "billing-hand-back", effect: "allow", groups: ["support-leads"], actions: [MANAGE], agents: ["billing"] }] },
+    });
+    cleanup();
+    render(<AccessPanel {...scoped} />);
+    expect(screen.getByTestId("access-matrix-cell:group:support-leads:tools").getAttribute("aria-label"))
+      .toBe("support-leads group, Tools: partly allowed: 1 of 2 permissions, some on some agents only");
+  });
+
+  it("shows on a rule's card what the tools it lists give, and nothing of tools on a rule that is not about the permission", () => {
+    rulesTab([
+      { id: "no-search", effect: "deny", groups: ["contractors"], actions: [unit("web_search")], description: "Contractors add no search" },
+      { id: "no-agent-tools", effect: "deny", groups: ["contractors"], actions: ["agent.tools.*", unit("web_search")], description: "Contractors add nothing" },
+    ]);
+    expect(screen.getByTestId("access-rule-units:leads-add-search").textContent).toBe("Gives web_search, read_file to add.");
+    expect(screen.getByTestId("access-rule-units:contractors-no-tools").textContent).toBe("Lists no tool: it denies adding every tool.");
+    // A deny that only lists tools denies those; one that also covers the permission without a tool denies all.
+    expect(screen.getByTestId("access-rule-units:no-search").textContent).toBe("Denies adding web_search.");
+    expect(screen.getByTestId("access-rule-units:no-agent-tools").textContent)
+      .toBe("Denies adding every tool, not only web_search: it also covers the permission without a tool.");
+    // The catch-all names the permission by its pattern, and lists no tool.
+    expect(screen.getByTestId("access-rule-units:console-operators").textContent).toBe("Lists no tool: it gives no tool to add.");
+    expect(screen.queryByTestId("access-rule-units:leads-hand-back")).toBeNull();
+    expect(screen.queryByTestId("access-rule-units:no-host-deploys")).toBeNull();
+    // What else adding a tool needs is the row's hint.
+    expect(screen.getByTestId("access-rule-units:leads-add-search").getAttribute("title")).toBe(NOTE);
+  });
+
+  it("shows a tool a rule lists as no permission of its own on the card: the permission's label once, and no key of the entry", () => {
+    rulesTab([{ id: "mixed", effect: "allow", actions: ["agent.view", unit("web_search"), unit("read_file"), MANAGE], description: "A rule with tools among its permissions" }]);
+    for (const id of ["leads-add-search", "mixed"]) {
+      const card = screen.getByTestId(`access-rule:${id}`);
+      expect(rawUnitKeys(card), id).toBe(0);
+      const chips = [...card.querySelectorAll(".cc-chips")].flatMap((list) => [...list.children].map((chip) => chip.textContent));
+      expect(chips.filter((text) => text === "Add single tools to agents"), id).toHaveLength(1);
+      expect(within(card).getByText("Add single tools to agents").getAttribute("title"), id).toBe(ASSIGN);
+    }
+    // The permissions of the mixed rule, in the order its entries stand.
+    const what = within(screen.getByTestId("access-rule:mixed")).getByText("Add single tools to agents").parentElement!;
+    expect([...what.children].map((chip) => chip.textContent)).toEqual(["View agents", "Add single tools to agents", "Grant tools to agents"]);
+    expect(screen.getByTestId("access-rule-units:mixed").textContent).toBe("Gives web_search, read_file to add.");
+  });
+
+  it("shows a stored entry with space around a tool's name as it is stored, not as the tool it resembles, and saves what a person sees in the editor", async () => {
+    // The gateway compares the text after the colon with a tool's name as a whole: the first entry names no tool.
+    const padded = { id: "padded", effect: "allow" as const, groups: ["support-leads"], actions: [`${ASSIGN}: web_search`, unit("read_file")], description: "A rule with space in an entry" };
+    const input = toolProps({ config: { ...TOOL_CONFIG, rules: [...TOOL_CONFIG.rules!, padded] } });
+    input.onUpsertRule = vi.fn(async () => true);
+    const saves = (input.onUpsertRule as ReturnType<typeof vi.fn>).mock.calls;
+    render(<AccessPanel {...input} />);
+    // The check of a cell lists the stored name beside the tool another rule gives: two entries, not one tool twice.
+    await act(async () => { fireEvent.click(screen.getByTestId("access-matrix-cell:group:support-leads:tools")); });
+    const drawer = screen.getByTestId("access-check");
+    expect(within(drawer).getByTestId(`access-check-answer:${ASSIGN}`).querySelector(".access-check__why")?.textContent).toContain('Only the tools the rules list (" web_search", read_file, web_search), by ');
+    fireEvent.click(within(drawer).getByTestId("access-check-close"));
+    fireEvent.click(screen.getByTestId("access-tab:rules"));
+    // The card writes the stored name between quotes, so that the space is seen.
+    expect(screen.getByTestId("access-rule-units:padded").textContent).toBe('Gives " web_search", read_file to add.');
+    // The editor reads what a person types without the space, and says what the rule would say as saved.
+    fireEvent.click(screen.getByTestId("access-rule-edit:padded"));
+    expect(screen.getByTestId("access-rule-units-says").textContent).toBe(`Gives web_search, read_file to add. ${NOTE}`);
+    // And that this is not what is stored: the stored entry names no tool, the saved one gives it.
+    expect(screen.getByTestId("access-rule-units-rewritten").textContent)
+      .toBe('As stored, " web_search" has space around the name and names no tool. A save writes web_search instead, so the rule then gives it to add.');
+    // A person who takes the name out of the list is told nothing of it: the save then writes no such tool.
+    const units = screen.getByTestId("access-rule-units") as HTMLInputElement;
+    fireEvent.change(units, { target: { value: "read_file" } });
+    expect(screen.queryByTestId("access-rule-units-rewritten")).toBeNull();
+    fireEvent.change(units, { target: { value: "web_search, read_file" } });
+    expect(screen.getByTestId("access-rule-units-rewritten")).toBeTruthy();
+    await act(async () => { fireEvent.click(screen.getByTestId("access-rule-save")); });
+    expect(saves[0][0].actions).toEqual([unit("web_search"), unit("read_file")]);
+  });
+
+  it("says nothing of a difference where a save writes every stored tool entry as it stands, and says which stored entries it does not keep", async () => {
+    // Stored as the editor writes it: no line.
+    const { saves } = rulesTab([
+      { id: "deny-padded", effect: "deny", actions: [`${ASSIGN}:web_search `, `${ASSIGN}: read_file`], description: "A deny with space in two entries" },
+      { id: "only-space", effect: "allow", actions: [`${ASSIGN}:  `, unit("read_file")], description: "An entry that holds only space" },
+    ]);
+    fireEvent.click(screen.getByTestId("access-rule-edit:leads-add-search"));
+    expect(screen.queryByTestId("access-rule-units-rewritten")).toBeNull();
+    fireEvent.click(within(screen.getByTestId("access-rule-editor")).getByText("Cancel"));
+    // A deny rule, two entries: the plural, and what the saved rule then denies.
+    fireEvent.click(screen.getByTestId("access-rule-edit:deny-padded"));
+    expect(screen.getByTestId("access-rule-units-rewritten").textContent)
+      .toBe('As stored, "web_search ", " read_file" have space around the name and name no tool. A save writes web_search, read_file instead, so the rule then denies adding them.');
+    fireEvent.click(within(screen.getByTestId("access-rule-editor")).getByText("Cancel"));
+    // An entry that holds only space where the name stands is not kept by a save, and the line says so.
+    fireEvent.click(screen.getByTestId("access-rule-edit:only-space"));
+    expect(screen.getByTestId("access-rule-units-rewritten").textContent)
+      .toBe("A stored entry holds only space where the tool's name stands; a save does not keep it.");
+    await act(async () => { fireEvent.click(screen.getByTestId("access-rule-save")); });
+    expect(saves[0][0].actions).toEqual([unit("read_file")]);
+  });
+
+  it("says nothing of tools on a runtime that does not list the permission, but for a rule that lists tools all the same", () => {
+    const listed = { id: "kept-tools", effect: "allow" as const, actions: ["agent.view", unit("web_search")], description: "A rule that lists tools" };
+    render(<AccessPanel {...props({ config: { ...CONFIG, rules: [...CONFIG.rules!, listed] } })} />);
+    fireEvent.click(screen.getByTestId("access-tab:rules"));
+    // The catch-all names every permission; this runtime lists none for adding tools.
+    expect(screen.queryByTestId("access-rule-units:console-operators")).toBeNull();
+    expect(screen.getByTestId("access-rule-units:kept-tools").textContent).toBe("Gives web_search to add.");
+    expect(rawUnitKeys(screen.getByTestId("access-rule:kept-tools"))).toBe(0);
+    fireEvent.click(screen.getByTestId("access-rule-edit:console-operators"));
+    expect(screen.queryByTestId("access-rule-units")).toBeNull();
+  });
+
+  it("opens a rule's tools in the one list of the editor, with no entry of a tool among the permissions, and saves it unchanged as it was stored", async () => {
+    const { saves } = rulesTab();
+    fireEvent.click(screen.getByTestId("access-rule-edit:leads-add-search"));
+    const editor = screen.getByTestId("access-rule-editor");
+    expect((screen.getByTestId("access-rule-units") as HTMLInputElement).value).toBe("web_search, read_file");
+    // No tool is a choice among the permissions, known or unknown, and no key of an entry is on the editor.
+    expect([...editor.querySelectorAll("[data-testid^='access-rule-action:']")].map((chip) => chip.getAttribute("data-testid")).filter((id) => id?.startsWith(`access-rule-action:${ASSIGN}:`))).toEqual([]);
+    expect(editor.querySelector(".is-unknown")).toBeNull();
+    expect(screen.queryByTestId("access-rule-unknown-actions")).toBeNull();
+    expect(rawUnitKeys(editor)).toBe(0);
+    expect((screen.getByTestId("access-rule-save") as HTMLButtonElement).disabled).toBe(false);
+    await act(async () => { fireEvent.click(screen.getByTestId("access-rule-save")); });
+    // The round trip: the rule as it was stored, tools as action entries, and no other member for them.
+    expect(saves[0][0]).toEqual(LEADS_ADD_SEARCH);
+    expect("units" in saves[0][0]).toBe(false);
+    expect(Object.keys(saves[0][0]).sort()).toEqual(["actions", "description", "effect", "groups", "id"]);
+  });
+
+  it("edits the tools of a rule, saves each as an entry of its own, once, and says what else adding a tool needs", async () => {
+    const { saves } = rulesTab();
+    fireEvent.click(screen.getByTestId("access-rule-edit:leads-add-search"));
+    const units = screen.getByTestId("access-rule-units") as HTMLInputElement;
+    expect(screen.getByTestId("access-rule-units-says").textContent).toBe(`Gives web_search, read_file to add. ${NOTE}`);
+    fireEvent.change(units, { target: { value: "" } });
+    expect(screen.getByTestId("access-rule-units-says").textContent).toBe(`Lists no tool: it gives no tool to add. ${NOTE}`);
+    fireEvent.change(units, { target: { value: "apply_patch, web_search, apply_patch" } });
+    expect(screen.getByTestId("access-rule-units-says").textContent).toBe(`Gives apply_patch, web_search to add. ${NOTE}`);
+    await act(async () => { fireEvent.click(screen.getByTestId("access-rule-save")); });
+    // The permission without a tool is not written beside the tools: in an allow rule it gives nothing.
+    expect(saves[0][0]).toEqual({ ...LEADS_ADD_SEARCH, actions: [unit("apply_patch"), unit("web_search")] });
+    expect("units" in saves[0][0]).toBe(false);
+  });
+
+  it("keeps the permission a person chose where the rule lists no tool, and writes the tools in its place where it lists some", async () => {
+    const { saves } = rulesTab();
+    fireEvent.click(screen.getByTestId("access-rule-edit:leads-hand-back"));
+    expect(screen.queryByTestId("access-rule-units")).toBeNull();
+    fireEvent.click(screen.getByTestId(`access-rule-action:${ASSIGN}`));
+    expect(screen.getByTestId("access-rule-units-says").textContent).toBe(`Lists no tool: it gives no tool to add. ${NOTE}`);
+    await act(async () => { fireEvent.click(screen.getByTestId("access-rule-save")); });
+    expect(saves[0][0].actions).toEqual([MANAGE, ASSIGN]);
+    cleanup();
+    const again = rulesTab();
+    fireEvent.click(screen.getByTestId("access-rule-edit:leads-hand-back"));
+    fireEvent.click(screen.getByTestId(`access-rule-action:${ASSIGN}`));
+    fireEvent.change(screen.getByTestId("access-rule-units"), { target: { value: "web_search" } });
+    await act(async () => { fireEvent.click(screen.getByTestId("access-rule-save")); });
+    expect(again.saves[0][0].actions).toEqual([MANAGE, unit("web_search")]);
+    expect("units" in again.saves[0][0]).toBe(false);
+  });
+
+  it("asks for the tools only where the rule names the permission, drops them with it, and says what a deny does by what it lists", async () => {
+    const { saves } = rulesTab();
+    fireEvent.click(screen.getByTestId("access-rule-edit:leads-hand-back"));
+    expect(screen.queryByTestId("access-rule-units")).toBeNull();
+    fireEvent.click(screen.getByTestId(`access-rule-action:${ASSIGN}`));
+    expect(screen.getByTestId("access-rule-units")).toBeTruthy();
+    fireEvent.change(screen.getByTestId("access-rule-effect"), { target: { value: "deny" } });
+    expect(screen.getByTestId("access-rule-units-says").textContent).toBe(`Lists no tool: it denies adding every tool. ${NOTE}`);
+    fireEvent.change(screen.getByTestId("access-rule-units"), { target: { value: "web_search" } });
+    expect(screen.getByTestId("access-rule-units-says").textContent).toBe(`Denies adding web_search. ${NOTE}`);
+    // The permission taken off again: the tools listed for it go with it, and are not saved behind the person's back.
+    fireEvent.click(screen.getByTestId(`access-rule-action:${ASSIGN}`));
+    expect(screen.queryByTestId("access-rule-units")).toBeNull();
+    fireEvent.click(screen.getByTestId(`access-rule-action:${ASSIGN}`));
+    expect((screen.getByTestId("access-rule-units") as HTMLInputElement).value).toBe("");
+    fireEvent.click(screen.getByTestId(`access-rule-action:${ASSIGN}`));
+    await act(async () => { fireEvent.click(screen.getByTestId("access-rule-save")); });
+    expect(saves[0][0].actions).toEqual([MANAGE]);
+  });
+
+  it("saves a deny rule that lists tools as a deny of those tools, and leaves a deny of every tool what it is", async () => {
+    const stored = [
+      { id: "no-tools-beside", effect: "deny" as const, groups: ["contractors"], actions: [unit("web_search"), ASSIGN], description: "Contractors add no tool at all" },
+      { id: "no-agent-tools", effect: "deny" as const, groups: ["contractors"], actions: ["agent.tools.*", unit("web_search")], description: "Contractors add nothing" },
+    ];
+    const { saves } = rulesTab(stored);
+    // The card says what the stored rule does: every tool, whatever it lists.
+    expect(screen.getByTestId("access-rule-units:no-tools-beside").textContent)
+      .toBe("Denies adding every tool, not only web_search: it also covers the permission without a tool.");
+    // In the editor it is the deny of every tool that it is: a save that changes nothing does not narrow it.
+    fireEvent.click(screen.getByTestId("access-rule-edit:no-tools-beside"));
+    expect((screen.getByTestId("access-rule-units") as HTMLInputElement).value).toBe("");
+    expect(screen.getByTestId("access-rule-units-says").textContent).toBe(`Lists no tool: it denies adding every tool. ${NOTE}`);
+    await act(async () => { fireEvent.click(screen.getByTestId("access-rule-save")); });
+    expect(saves[0][0].actions).toEqual([ASSIGN]);
+    // A person who lists a tool in it makes it a deny of that tool, and the editor says so before the save.
+    fireEvent.click(screen.getByTestId("access-rule-edit:no-tools-beside"));
+    fireEvent.change(screen.getByTestId("access-rule-units"), { target: { value: "read_file" } });
+    expect(screen.getByTestId("access-rule-units-says").textContent).toBe(`Denies adding read_file. ${NOTE}`);
+    await act(async () => { fireEvent.click(screen.getByTestId("access-rule-save")); });
+    expect(saves[1][0].actions).toEqual([unit("read_file")]);
+    // A pattern that covers the permission stays beside the tools: the editor says that it denies every tool.
+    fireEvent.click(screen.getByTestId("access-rule-edit:no-agent-tools"));
+    expect((screen.getByTestId("access-rule-units") as HTMLInputElement).value).toBe("web_search");
+    expect(screen.getByTestId("access-rule-units-says").textContent)
+      .toBe(`Denies adding every tool, not only web_search: it also covers the permission without a tool. ${NOTE}`);
+    await act(async () => { fireEvent.click(screen.getByTestId("access-rule-save")); });
+    expect(saves[2][0]).toEqual(stored[1]);
+  });
+
+  it("blocks the save of a rule with an entry that names no tool, and shows it as the entry it is", () => {
+    rulesTab([{ id: "no-name", effect: "allow", actions: ["agent.view", `${ASSIGN}:`], description: "A rule with an entry that names no tool" }]);
+    fireEvent.click(screen.getByTestId("access-rule-edit:no-name"));
+    expect((screen.getByTestId("access-rule-save") as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByTestId("access-rule-unknown-actions").textContent).toBe(`This runtime does not list ${ASSIGN}:. Remove it to save the rule.`);
+    // It names no tool: nothing of tools is asked for it.
+    expect(screen.queryByTestId("access-rule-units")).toBeNull();
+    fireEvent.click(screen.getByTestId(`access-rule-action:${ASSIGN}:`));
+    expect((screen.getByTestId("access-rule-save") as HTMLButtonElement).disabled).toBe(false);
   });
 });

@@ -18,7 +18,7 @@ const ENTRY_HEADER: &str = "[meerkat-operator-instructions-v1]";
 const STANDING: &str = "Open every answer with the word STANDING.";
 
 /// One write of slot `key` in the rows' namespace.
-pub(super) fn write(
+pub(in crate::runtime::tests) fn write(
     key: &str,
     revision: u64,
     body: &str,
@@ -36,18 +36,22 @@ pub(super) fn write(
     }
 }
 
+/// The rendered operator entries in the order the model receives them.
+pub(in crate::runtime::tests) fn request_entries(
+    request: &meerkat_client::LlmRequest,
+) -> impl Iterator<Item = &str> {
+    request.messages.iter().filter_map(|message| match message {
+        Message::System(system) if system.content.starts_with(ENTRY_HEADER) => {
+            Some(system.content.as_str())
+        }
+        _ => None,
+    })
+}
+
 /// The operator instruction entry rows of `request` that carry `body`.
 pub(super) fn entries_with(request: &meerkat_client::LlmRequest, body: &str) -> usize {
-    request
-        .messages
-        .iter()
-        .filter(|message| {
-            matches!(
-                message,
-                Message::System(system)
-                    if system.content.starts_with(ENTRY_HEADER) && system.content.contains(body)
-            )
-        })
+    request_entries(request)
+        .filter(|entry| entry.contains(body))
         .count()
 }
 

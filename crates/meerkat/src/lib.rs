@@ -337,6 +337,10 @@ pub use meerkat_core::{
     CompactionCurator, CompactionCuratorError, CompactionWindow, CuratedCompactionSummary,
 };
 pub use meerkat_core::{
+    CountedRunFailure, CountedRunResult, ModelRequestCounter, ModelRequestDispatch,
+    ModelRequestDispatchId, ModelRequestTokenUsage, ObservedModelRequest,
+};
+pub use meerkat_core::{
     RetainedTranscriptRevisionRows, SYSTEM_ROW_PRUNE_REASON_KIND,
     SessionTranscriptRestoreRevisionRequest, SessionTranscriptRevisionList,
     SessionTranscriptRevisionListEntry, SessionTranscriptRevisionListQuery,
@@ -514,6 +518,124 @@ pub use meerkat_workgraph::{
     WorkGraphAttributedStore, WorkGraphEventRecord, WorkGraphFeedFilter, WorkGraphFeedPage,
 };
 
+// Work orders. The order service is on `WorkGraphService`: a host binds the
+// acting party (`bound_to`), installs its answers about an acceptor
+// (`with_order_host_facts`) and relays `offer_order`, `order_input`,
+// `get_order` and `orders_page`. These are the items that takes: the actor
+// and its seat, the host's answers, the request and response shapes, the
+// read made for its reader, and the typed refusal. A host that withdraws
+// an exchange ends its halves with `with_sever_origin` and `sever_order`,
+// which take the sever's request, origin and reference.
+pub use meerkat_workgraph::{
+    OfferWorkOrderRequest, ProposedWorkItem, SeverWorkOrderRequest, WORK_ORDER_PROTOCOL,
+    WORK_ORDER_REFUSAL_CODES, WorkActor, WorkActorRecord, WorkActorSource, WorkAuthorityBasis,
+    WorkCounterpartOrderRef, WorkCounterpartPartyRef, WorkExchangeAnswer, WorkExchangeId,
+    WorkExchangeLocalSide, WorkExchangeUse, WorkMemberSeat, WorkMemberSeatFact, WorkOfferApplyFact,
+    WorkOrder, WorkOrderCarried, WorkOrderCloseOutcome, WorkOrderClosure, WorkOrderDecision,
+    WorkOrderDesignation, WorkOrderError, WorkOrderEvidenceRef, WorkOrderFilter,
+    WorkOrderHoldAnswer, WorkOrderHostAnswer, WorkOrderHostFacts, WorkOrderId, WorkOrderInput,
+    WorkOrderInputKind, WorkOrderInputRequest, WorkOrderItemChange, WorkOrderKind,
+    WorkOrderLapseCause, WorkOrderOperation, WorkOrderOutcome, WorkOrderParent, WorkOrderParty,
+    WorkOrderPinFact, WorkOrderRead, WorkOrderReadDecision, WorkOrderReason, WorkOrderReasonCode,
+    WorkOrderReceipt, WorkOrderRefusal, WorkOrderRole, WorkOrderScope, WorkOrderSeverCause,
+    WorkOrderSeverOrigin, WorkOrderSeverReference, WorkOrderStanding, WorkOrderState,
+    WorkOrderStep, WorkOrderSubject, WorkOrderTerms, WorkSeatEndFact,
+    work_order_protocol_operations,
+};
+// What the host's own sever service lists of the exchange it withdraws.
+pub use meerkat_workgraph::WorkOrderCarriedHalf;
+pub use meerkat_workgraph::{WorkOrderDisclosure, WorkOrderObservation, undisclosed_work_title};
+
+// The seat a received half was sent from, as a host answers it with an
+// exchange's generation and is handed it back at its hold.
+pub use meerkat_workgraph::{WorkSendingSeat, WorkSendingSeatRead};
+
+// The applied exchange declaration of a host realm: `WorkExchangeLifecycle`
+// holds the lifecycle machine that decides which rows are in force, what a
+// declaration is against the table, the phases of an apply and of a settle,
+// the seats an apply marked and the uses a row admits. The owner of a
+// host's exchange reads and writes the record and hands the machine typed
+// values; these are the values it takes and answers.
+pub use meerkat_workgraph::{
+    WorkExchangeApplyAnswer, WorkExchangeApplyOutcome, WorkExchangeAuthority,
+    WorkExchangeDeclaration, WorkExchangeDeclarationVerdict, WorkExchangeDeclaredRow,
+    WorkExchangeFault, WorkExchangeGraphReading, WorkExchangeLaunchAnswer,
+    WorkExchangeLaunchRefusal, WorkExchangeLaunchStanding, WorkExchangeLifecycle,
+    WorkExchangeLifecycleInvalid, WorkExchangeLifecycleRefusal, WorkExchangeMember,
+    WorkExchangeOfferAnswer, WorkExchangeOutcome, WorkExchangeRecord, WorkExchangeRecordAnswer,
+    WorkExchangeRecordRead, WorkExchangeRecordReading, WorkExchangeRowAnswer, WorkExchangeRowKey,
+    WorkExchangeRowOfferers, WorkExchangeRowRoute, WorkExchangeRowUse, WorkExchangeRowUseAnswer,
+    WorkExchangeSeatMark, WorkExchangeSeatsRead, WorkExchangeTableAnswer, WorkExchangeTableRow,
+    WorkExchangeTableStanding, WorkExchangeWriteEnd, WorkExchangeWriteEndAnswer,
+};
+
+// The agent-facing work order tools (`workgraph_order_*`): offered by a
+// `WorkGraphToolSurface` its host asked them of (`with_order_tools`), and
+// callable directly by a host that wraps them.
+pub use meerkat_workgraph::{
+    WorkOrderAcceptArgs, WorkOrderCloseArgs, WorkOrderDeclineArgs, WorkOrderGetArgs,
+    WorkOrderListAnswer, WorkOrderOfferArgs, WorkOrderPageResult, WorkOrderPendingArgs,
+    WorkOrderReadResult, WorkOrderRow, WorkOrderRowsResult, WorkOrderSeverArgs,
+    WorkOrderToolContract, WorkOrderToolError, WorkOrderWithdrawArgs, WorkOrderWriteAnswer,
+    handle_work_order_tools_call, work_order_tool_names, work_order_tools_list,
+};
+// The agent-facing tools of the responsibility register
+// (`workgraph_register_*`), unstable while the register is built: offered
+// by a `WorkGraphToolSurface` its host asked them of
+// (`with_register_tools`, which takes that agent's `WorkRegisterService`),
+// and callable directly by a host that wraps them.
+pub use meerkat_workgraph::{
+    WorkRegisterService, WorkRegisterToolContract, WorkRegisterToolError, WorkRegisterWriteAnswer,
+    handle_work_register_tools_call, work_register_tool_names, work_register_tools_list,
+};
+// What a host of the responsibility register takes beside the service
+// above. UNSTABLE, as the register is in `meerkat-workgraph`: every name
+// here may change in any release without a note under Breaking. A host
+// binds the acting party on the service (`bound_to`), gives it its answers
+// (`with_host_facts`, a `WorkRegisterHostFacts`) and serves it over a
+// `WorkRegisterStore` beside its WorkGraph store. These are the answers a
+// host gives, the input and its receipt, the typed refusal, and what a
+// party reads back.
+pub use meerkat_workgraph::{
+    MemoryWorkRegisterStore, WORK_REGISTER_REFUSAL_CODES, WorkDeciderBinding, WorkDecisionGrant,
+    WorkDecisionGrantAnswer, WorkDecisionScope, WorkDecisionTopic, WorkDelegationRead,
+    WorkGrantRef, WorkGrantSource, WorkParticipant, WorkParticipantRole, WorkProposal,
+    WorkProposalAnswer, WorkProposalId, WorkProposalState, WorkRegisterError, WorkRegisterEvent,
+    WorkRegisterHostAnswer, WorkRegisterHostFacts, WorkRegisterInput, WorkRegisterOutcome,
+    WorkRegisterReadback, WorkRegisterReceipt, WorkRegisterRefusal, WorkRegisterRequest,
+    WorkRegisterRole, WorkRegisterSeatAnswer, WorkRegisterStep, WorkRegisterStore,
+    WorkResponsibility, WorkResponsibilityId, WorkResponsibilityState, WorkResponsibilityTenure,
+    WorkRuling, WorkRulingException, WorkRulingId, WorkRulingRead, WorkRulingState,
+    WorkSuccessionAnswer, WorkSuccessionRead, WorkSuccessionUseAnswer, WorkSuccessionUseRefusal,
+    WorkVerdict,
+};
+// A host's record of the decision grants it declared and the successions it
+// recorded, UNSTABLE as the register is: `WorkDeclaredRows` holds the
+// lifecycle machine that decides which rows the record holds, what a
+// declaration, a withdrawal and a release with a mob do to it, the three
+// ends of a write of it, and the image of the record that the loads of the
+// host's mobs answer from. The owner of the record reads and writes it and
+// hands the machine typed values; these are the values it takes and answers.
+pub use meerkat_workgraph::{
+    WORK_DECLARED_GRANT_NAME_MAX_BYTES, WorkDeclaration, WorkDeclaredContent,
+    WorkDeclaredDeclareAnswer, WorkDeclaredGrant, WorkDeclaredImage, WorkDeclaredImageOrder,
+    WorkDeclaredLeftOut, WorkDeclaredLeftOutRow, WorkDeclaredMobStanding, WorkDeclaredOwedRelease,
+    WorkDeclaredRecord, WorkDeclaredRecordAnswer, WorkDeclaredRecordRead,
+    WorkDeclaredReleaseAnswer, WorkDeclaredRow, WorkDeclaredRows, WorkDeclaredRowsFault,
+    WorkDeclaredRowsInvalid, WorkDeclaredRowsOutcome, WorkDeclaredRowsRefusal, WorkDeclaredSlot,
+    WorkDeclaredSpeaking, WorkDeclaredSuccession, WorkDeclaredSuccessionBasis,
+    WorkDeclaredUseAnswer, WorkDeclaredWithdrawAnswer, WorkDeclaredWrite,
+    WorkDeclaredWriteEndAnswer, WorkDeclaredWriteOutcome,
+};
+// The work order guidance: the text a host that offers the order tools
+// delivers to its agents (the body of the builtin skill `work-orders`), and
+// its typed version.
+pub use meerkat_workgraph::{
+    WORK_ORDER_GUIDANCE_SKILL, WORK_ORDER_GUIDANCE_VERSION, WORK_ORDER_GUIDANCE_VERSIONS,
+    WorkOrderGuidanceVersion, work_order_guidance_text, work_order_product_guidance,
+    work_order_tools_composed,
+};
+
 // AgentFactory and build_agent types
 #[cfg(not(target_arch = "wasm32"))]
 mod command_hook_confinement;
@@ -567,13 +689,14 @@ mod process_custody;
 #[cfg(not(target_arch = "wasm32"))]
 pub use factory::ExperimentalLiveTargetPreparation;
 pub use factory::{
-    AgentBuildConfig, AgentFactory, BuildAgentError, CreateSessionModelResolution,
-    CreateSessionModelResolutionError, CreateSessionModelResolutionRequest, DynAgent,
-    GrantGateBuildError, LlmIdentityPreflightError, PreparedAgent, PreparedCatalogEntry,
-    PreparedToolCatalog, PreparedToolSurface, decode_llm_client_override_from_service,
-    encode_llm_client_override_for_service, member_tool_grant_applies, provider_key,
-    resolve_create_session_default_model, resolve_create_session_model, resolve_grant_target,
-    resolve_provider_catalog_default_model, tool_family_names, wire_member_tool_grant_gate,
+    AgentBuildConfig, AgentFactory, BUILTINS_SWITCH_TOOL_FAMILIES, BuildAgentError,
+    CreateSessionModelResolution, CreateSessionModelResolutionError,
+    CreateSessionModelResolutionRequest, DynAgent, GrantGateBuildError, LlmIdentityPreflightError,
+    PreparedAgent, PreparedCatalogEntry, PreparedToolCatalog, PreparedToolSurface,
+    decode_llm_client_override_from_service, encode_llm_client_override_for_service,
+    member_tool_grant_applies, provider_key, resolve_create_session_default_model,
+    resolve_create_session_model, resolve_grant_target, resolve_provider_catalog_default_model,
+    tool_family_names, tool_family_switch_names, wire_member_tool_grant_gate,
 };
 #[cfg(all(feature = "mcp", not(target_arch = "wasm32")))]
 pub use factory::{

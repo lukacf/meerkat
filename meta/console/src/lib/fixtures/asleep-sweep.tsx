@@ -19,7 +19,7 @@ const DOCK_KEY = 'meta-console-dock-state:["","console-storage:v1:two-root"]';
 export const SWEEP_PANES: Array<{ name: string; target: Record<string, unknown> }> = [
   { name: "a chat with the root's member", target: { id: SWEEP_MEMBER, kind: "agent-chat", addressingMode: "identity", memberId: SWEEP_MEMBER, identity: SWEEP_MEMBER, title: "Support reviewer" } },
   { name: "the Details of the root's member", target: { id: `inspect:${SWEEP_MEMBER}`, kind: "identity-inspect", identity: SWEEP_MEMBER, memberId: SWEEP_MEMBER, title: "Support reviewer Details" } },
-  ...["timeline", "roster", "topology", "health", "routing", "gating", "access", "memory", "workgraph", "schedules", "logs"].map((kind) => ({
+  ...["timeline", "roster", "topology", "health", "routing", "gating", "access", "memory", "workgraph", "workorders", "schedules", "logs"].map((kind) => ({
     name: `the ${kind} panel`,
     target: { id: kind, kind, title: kind },
   })),

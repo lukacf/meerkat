@@ -5143,6 +5143,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Running`
 - On: `RecoverRosterMemberRetiring`(agent_identity, agent_runtime_id, fence_token, generation, session_id, host_id)
 - Guards:
+  - `not_already_retiring`
   - `runtime_recovered`
   - `identity_matches`
   - `generation_matches`
@@ -7325,6 +7326,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `expected_session_named`
   - `session_binding_differs`
   - `not_external_work_to_an_identity_member`
+  - `member_not_retiring`
+  - `external_addressability_not_rejected`
+  - `internal_route_not_rejected`
 - Emits: `SubmitWorkRejected`
 - To: `Running`
 
@@ -12535,6 +12539,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeMobEventRouterMemberRemoval`(agent_identity)
 - Guards:
   - `identity_present`
+  - `session_bound`
   - `runtime_not_live`
 - Emits: `AuthorizeMobEventRouterMemberRemoval`
 - To: `Running`
@@ -12544,6 +12549,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeMobEventRouterMemberRemoval`(agent_identity)
 - Guards:
   - `identity_present`
+  - `session_bound`
   - `runtime_not_live`
 - Emits: `AuthorizeMobEventRouterMemberRemoval`
 - To: `Stopped`
@@ -12553,6 +12559,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeMobEventRouterMemberRemoval`(agent_identity)
 - Guards:
   - `identity_present`
+  - `session_bound`
   - `runtime_not_live`
 - Emits: `AuthorizeMobEventRouterMemberRemoval`
 - To: `Completed`
@@ -12562,6 +12569,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeMobEventRouterMemberRemoval`(agent_identity)
 - Guards:
   - `identity_present`
+  - `session_bound`
   - `runtime_not_live`
 - Emits: `AuthorizeMobEventRouterMemberRemoval`
 - To: `Destroyed`

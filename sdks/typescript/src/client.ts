@@ -313,6 +313,7 @@ import type {
   SetSessionInstructionParams as RpcSetSessionInstructionParams,
   RevokeSessionInstructionParams as RpcRevokeSessionInstructionParams,
   SessionInstructionStatusParams as RpcSessionInstructionStatusParams,
+  SessionGuidanceStatusParams as RpcSessionGuidanceStatusParams,
   MobSetInstructionParams as RpcMobSetInstructionParams,
   MobRevokeInstructionParams as RpcMobRevokeInstructionParams,
   MobInstructionStatusParams as RpcMobInstructionStatusParams,
@@ -459,6 +460,7 @@ import {
 import { parseAgentEventEnvelope } from "./event-envelope.js";
 import { isCommsSendErrorCode } from "./comms-errors.js";
 import { parseMobDestroyReport } from "./mob-destroy-report.js";
+import { parseSessionGuidanceStatus, type SessionGuidanceStatus } from "./guidance.js";
 import {
   parseMobInstructionStatus,
   parseMobInstructionWriteResult,
@@ -586,7 +588,15 @@ import type {
   WorkGraphItemLookupOptions,
   WorkGraphSnapshotFilter,
   WorkItemFilter,
+  WorkOrderFilter,
+  WorkOrderIdParams,
+  WorkOrderRead,
+  WorkOrdersResult,
+  WorkRegisterReadParams,
+  WorkRegisterReadback,
 } from "./types.js";
+import { parseWorkOrder, parseWorkOrdersResult } from "./work-orders.js";
+import { parseWorkRegisterReadback } from "./work-register.js";
 import {
   parseAttentionListResult,
   parseGoalStatusResult,
@@ -2261,6 +2271,16 @@ export class MeerkatClient {
   }
 
   /**
+   * Read where a session stands with each guidance the product gives it,
+   * from its committed document, without materializing the session.
+   */
+  async sessionGuidanceStatus(sessionId: string): Promise<SessionGuidanceStatus> {
+    const params: RpcSessionGuidanceStatusParams = { session_id: sessionId };
+    const raw = await this.request("session/guidance_status", params);
+    return parseSessionGuidanceStatus(raw, "Invalid session/guidance_status response");
+  }
+
+  /**
    * Write one operator instruction for the members `target` selects:
    * `{ kind: "mob" }`, `{ kind: "profile", profile }` or
    * `{ kind: "member", agent_identity }`, the last optionally with
@@ -3113,6 +3133,93 @@ export class MeerkatClient {
   ): Promise<WorkWaitStatusPage> {
     const result = await this.request("workgraph/waits", params);
     return parseWorkWaitStatusPage(result);
+  }
+
+  /**
+   * Read one work order, as the party the host bound may have it.
+   *
+   * The RPC serves order reads only, each made for the party the HOST bound
+   * on the server's WorkGraph service; no request names the party. It is
+   * served where a host binds one (a gateway's own authenticated door, a mob
+   * host for its members): a plain `rkat-rpc` binds none and refuses
+   * `actor_required`. An order the party is no party of is refused
+   * `order_not_found`, exactly as one that does not exist (an operator the
+   * host marked reads any one order by its id).
+   * {@link workOrderRefusal} reads the typed refusal from the thrown
+   * `MeerkatError`.
+   *
+   * The order's `state` and `kind` and each party's `kind` are closed: a
+   * value this SDK does not know fails the read (`INVALID_RESPONSE`). A
+   * decision carries the key and digest of its input only where the reader
+   * made that input.
+   */
+  async getWorkGraphOrder(orderId: string): Promise<WorkOrderRead> {
+    const params: WorkOrderIdParams = { order_id: orderId };
+    const result = await this.request("workgraph/orders/get", params);
+    return parseWorkOrder(result);
+  }
+
+  /**
+   * List one page of the bound party's work orders that the filter selects,
+   * newest first.
+   *
+   * Only orders the party the host bound is a party of are ever listed,
+   * whatever the filter names; `mine` narrows them to the part it plays
+   * (`acceptor`, `offerer` or `holder`). `next_cursor` is set while orders
+   * remain after the page: pass it back as the filter's `cursor`. Served
+   * where a host binds a party, as {@link MeerkatClient.getWorkGraphOrder}:
+   * a plain `rkat-rpc` refuses `actor_required`. Each order is read as that
+   * method reads it.
+   */
+  async listWorkGraphOrders(filter: WorkOrderFilter = {}): Promise<WorkOrdersResult> {
+    const result = await this.request("workgraph/orders/list", filter);
+    return parseWorkOrdersResult(result);
+  }
+
+  /**
+   * Read one responsibility of the responsibility register, as the party the
+   * host bound takes part in it.
+   *
+   * Name the responsibility by its id (`{ responsibilityId }`) or by the
+   * work item it stands for (`{ workId }`): exactly one of the two, and a
+   * target that names both or neither throws `INVALID_ARGS` before anything
+   * is sent. The readback is the whole of what stands: the responsibility
+   * with its parties, the role the reader has (`reader_role`), what was
+   * delegated, every operative ruling with its exceptions, every superseded
+   * ruling with the one that replaced it, and the proposals.
+   *
+   * The RPC serves this one register method, made for the party the HOST
+   * bound on the server; no request names the party. It is served where a
+   * host binds one: a plain `rkat-rpc` binds none and refuses
+   * `actor_required`. A responsibility the party takes no part in is refused
+   * `responsibility_not_found`, exactly as one that does not exist.
+   * {@link workRegisterRefusal} reads the typed refusal from the thrown
+   * `MeerkatError`. The register is unstable: its names and shapes may
+   * change in any release.
+   *
+   * The roles, the states, a ruling's verdict and each party's `kind` are
+   * closed: a value this SDK does not know fails the read
+   * (`INVALID_RESPONSE`). The source of a decision grant is kept as the
+   * server sent it.
+   */
+  async readWorkGraphRegister(
+    target: { responsibilityId: string } | { workId: string },
+  ): Promise<WorkRegisterReadback> {
+    const named = (target ?? {}) as { responsibilityId?: string | null; workId?: string | null };
+    const responsibilityId = named.responsibilityId ?? undefined;
+    const workId = named.workId ?? undefined;
+    if ((responsibilityId === undefined) === (workId === undefined)) {
+      throw new MeerkatError(
+        "INVALID_ARGS",
+        "readWorkGraphRegister needs exactly one of target.responsibilityId and target.workId",
+      );
+    }
+    const params: WorkRegisterReadParams =
+      responsibilityId !== undefined
+        ? { responsibility_id: responsibilityId }
+        : { work_id: workId as string };
+    const result = await this.request("workgraph/register/read", params);
+    return parseWorkRegisterReadback(result);
   }
 
   async subscribeSessionEvents(sessionId: string): Promise<EventSubscription<AgentEventEnvelope>> {

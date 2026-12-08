@@ -12,8 +12,8 @@
 //! - the lowered `system` value is byte-identical across turns and on the
 //!   extraction request, under both the default and the explicit
 //!   system-prefix cache policies;
-//! - the extraction request carries the closed-object schema Anthropic
-//!   validates against, and no tools;
+//! - the extraction request carries the native slot's closed objects, not a
+//!   restriction on what the application validates, and no tools;
 //! - nothing changes when no schema is configured.
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
@@ -63,6 +63,15 @@ fn review_schema() -> OutputSchema {
         "required": ["verdict", "comments"]
     }))
     .expect("valid schema")
+}
+
+fn assert_review_slot(client: &AnthropicClient, schema: &OutputSchema, slot: &Value) {
+    let compiled = client.compile_schema(schema).expect("compile");
+    assert_eq!(&compiled.schema, schema.schema.as_value());
+    let mut expected_slot = compiled.schema;
+    expected_slot["additionalProperties"] = json!(false);
+    expected_slot["properties"]["comments"]["items"]["additionalProperties"] = json!(false);
+    assert_eq!(slot, &expected_slot);
 }
 
 fn lookup_tool() -> Arc<ToolDef> {
@@ -222,13 +231,7 @@ fn assert_messages_run(tag: AnthropicProviderTag) -> Value {
     assert!(tool_names(&extraction).is_empty(), "no tools on extraction");
     let format = &extraction["output_config"]["format"];
     assert_eq!(format["type"], "json_schema");
-    let compiled = client.compile_schema(&schema).unwrap();
-    assert_eq!(format["schema"], compiled.schema);
-    assert_eq!(
-        format["schema"]["additionalProperties"],
-        json!(false),
-        "Anthropic always sends closed objects"
-    );
+    assert_review_slot(&client, &schema, &format["schema"]);
     let last = extraction["messages"].as_array().unwrap().last().unwrap();
     assert_eq!(last["role"], "user");
     assert!(
@@ -263,18 +266,97 @@ fn messages_main_and_extraction_requests_with_system_prefix_cache() {
 }
 
 #[test]
-fn messages_shows_the_closed_schema_it_validates_against() {
+fn extraction_preserves_schema_like_literals_and_property_names() {
+    let client = AnthropicClient::new("test-key".to_string()).unwrap();
+    let literal = json!({"type": "object", "properties": {"label": "quote"}});
+    let properties = json!({
+        "properties": {"const": literal, "default": literal, "examples": [literal]}
+    });
+    let schema = OutputSchema::new(json!({
+        "type": "object", "properties": properties, "required": ["properties"]
+    }))
+    .unwrap();
+    let compiled = client.compile_schema(&schema).unwrap();
+    assert!(compiled.schema.get("additionalProperties").is_none());
+    assert_eq!(compiled.schema["properties"], properties);
+    let validator = jsonschema::Validator::new(&compiled.schema).unwrap();
+    assert!(validator.is_valid(&json!({"properties": literal, "extra": "retained"})));
+    let mut altered = literal;
+    altered["additionalProperties"] = json!(false);
+    assert!(!validator.is_valid(&json!({"properties": altered})));
+
+    let body = client
+        .build_request_body(&extraction_request(
+            run_transcripts().extraction,
+            AnthropicProviderTag::default(),
+            &schema,
+        ))
+        .unwrap();
+    let slot = &body["output_config"]["format"]["schema"];
+    assert_eq!(slot["additionalProperties"], false);
+    assert_eq!(slot["properties"], properties);
+}
+
+#[test]
+fn non_strict_output_preserves_additional_properties_for_validation() {
+    let application = json!({
+        "type": "object", "required": [],
+        "properties": {
+            "entry": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
+            "open": {"type": "object", "properties": {}, "required": [], "additionalProperties": true},
+            "closed": {"type": "object", "properties": {}, "required": [], "additionalProperties": false},
+            "counts": {
+                "type": "object", "properties": {}, "required": [],
+                "additionalProperties": {"type": "integer"}
+            }
+        }
+    });
+    let schema = OutputSchema::new(application.clone()).unwrap();
+    let client = AnthropicClient::new("test-key".to_string()).unwrap();
+    let compiled = client.compile_schema(&schema).unwrap();
+    assert_eq!(compiled.schema, application);
+    let validator = jsonschema::Validator::new(&compiled.schema).unwrap();
+    let reply = json!({
+        "source": "archive", "entry": {"id": "a", "page": 2},
+        "open": {"note": true}, "closed": {}, "counts": {"found": 3}
+    });
+    assert!(
+        validator.is_valid(&reply),
+        "root and nested extras are valid"
+    );
+    assert!(!validator.is_valid(&json!({"closed": {"note": true}})));
+    assert!(!validator.is_valid(&json!({"counts": {"found": "three"}})));
+
+    let body = client
+        .build_request_body(&extraction_request(
+            run_transcripts().extraction,
+            AnthropicProviderTag::default(),
+            &schema,
+        ))
+        .unwrap();
+    let slot = &body["output_config"]["format"]["schema"];
+    let mut expected_slot = application;
+    expected_slot["additionalProperties"] = json!(false);
+    expected_slot["properties"]["entry"]["additionalProperties"] = json!(false);
+    assert_eq!(
+        slot, &expected_slot,
+        "only omitted policies are closed on the wire"
+    );
+    assert!(!jsonschema::Validator::new(slot).unwrap().is_valid(&reply));
+}
+
+#[test]
+fn messages_show_the_application_schema_not_the_native_slot() {
     let client = AnthropicClient::new("test-key".to_string()).expect("client");
     let schema = review_schema();
-    let expected = expected_system(&client, &schema);
-    assert!(expected.contains(r#""additionalProperties":false"#));
-    assert!(
-        !schema
-            .schema
-            .as_value()
-            .to_string()
-            .contains("additionalProperties")
-    );
+    let body = client
+        .build_request_body(&main_request(
+            project(&client, &schema, &run_transcripts().turn_one),
+            AnthropicProviderTag::default(),
+        ))
+        .unwrap();
+    let section = render_output_schema_instructions(schema.schema.as_value());
+    assert_eq!(system_text(&body), format!("{SYSTEM_PROMPT}\n\n{section}"));
 }
 
 #[test]
@@ -485,9 +567,10 @@ fn messages_main_and_extraction_requests_with_system_and_conversation_cache() {
     }
     let extraction = &bodies[2];
     assert_eq!(extraction["output_config"]["format"]["type"], "json_schema");
-    assert_eq!(
-        extraction["output_config"]["format"]["schema"],
-        client.compile_schema(&schema).unwrap().schema
+    assert_review_slot(
+        &client,
+        &schema,
+        &extraction["output_config"]["format"]["schema"],
     );
     assert!(extraction.get("tools").is_none(), "no tools on extraction");
 }
@@ -666,10 +749,10 @@ mod recorded {
         let extraction = &with_schema[2].body;
         assert!(tool_names(extraction).is_empty(), "no tools on extraction");
         assert_eq!(extraction["output_config"]["format"]["type"], "json_schema");
-        assert_eq!(
-            extraction["output_config"]["format"]["schema"],
-            client.compile_schema(&schema).unwrap().schema,
-            "the extraction request keeps the closed-object native schema"
+        assert_review_slot(
+            &client,
+            &schema,
+            &extraction["output_config"]["format"]["schema"],
         );
         let last = extraction["messages"].as_array().unwrap().last().unwrap();
         assert!(last.to_string().contains(EXTRACTION_PROMPT));
@@ -830,12 +913,6 @@ fn bounded_schema_section_keeps_the_bounds_and_only_the_extraction_slot_is_lower
             "the section shows {shown}: {section}"
         );
     }
-    let slot_schema = crate::output_format_schema::lower_output_format_schema(&validation_schema);
-    assert_ne!(
-        slot_schema, validation_schema,
-        "the bounded schema is lowered"
-    );
-
     let tag = AnthropicProviderTag::default();
     let bodies: Vec<(&str, Value)> = run_requests(&client, &schema, &tag, true)
         .into_iter()
@@ -858,9 +935,11 @@ fn bounded_schema_section_keeps_the_bounds_and_only_the_extraction_slot_is_lower
         );
     }
     let slot = &bodies[2].1["output_config"]["format"]["schema"];
+    assert_eq!(&validation_schema, schema.schema.as_value());
+    assert_eq!(slot["additionalProperties"], false);
     assert_eq!(
-        slot, &slot_schema,
-        "the extraction slot is the lowered schema"
+        slot["properties"]["comments"]["items"]["additionalProperties"],
+        false
     );
     let mut keys = Vec::new();
     keys_anywhere(slot, &mut keys);
@@ -881,7 +960,7 @@ fn bounded_schema_section_keeps_the_bounds_and_only_the_extraction_slot_is_lower
         .expect("validator");
     let slot_only = jsonschema::options()
         .should_validate_formats(true)
-        .build(&slot_schema)
+        .build(slot)
         .expect("slot validator");
     let in_bounds = json!({"verdict": "approve", "comments": [{"path": "a.py", "line": 3, "confidence": 0.9}], "due": "2026-10-01T12:00:00Z"});
     let out_of_bounds = json!({"verdict": "approve", "comments": [{"path": "a.py", "line": 3, "confidence": 1.5}], "due": "2026-10-01T12:00:00Z"});

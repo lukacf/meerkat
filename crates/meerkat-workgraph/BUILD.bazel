@@ -58,13 +58,14 @@ rust_library(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
     proc_macro_deps = all_crate_deps(
@@ -97,6 +98,7 @@ rust_library(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -105,7 +107,7 @@ rust_library(
         "//crates/meerkat:__pkg__",
     ],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
     proc_macro_deps = all_crate_deps(
@@ -144,13 +146,14 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
     tags = [
@@ -203,6 +206,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -211,7 +215,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "attention_contracts",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
@@ -263,6 +267,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -271,7 +276,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "commit_notice",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
@@ -323,6 +328,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -332,7 +338,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "finish_by_caller_results",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
@@ -384,6 +390,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -393,7 +400,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "finish_by_contracts",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
@@ -445,6 +452,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -453,7 +461,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "keyed_finish_by_contracts",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
@@ -505,6 +513,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -513,7 +522,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "named_audiences",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
@@ -565,6 +574,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -573,7 +583,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "recent_evidence",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
@@ -625,6 +635,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -634,7 +645,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "wait_checklist",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
@@ -686,6 +697,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -694,7 +706,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "wait_checklist_audiences",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
@@ -746,6 +758,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -754,7 +767,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "wait_deadline",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
@@ -806,6 +819,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -815,7 +829,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "wait_entitlement",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
@@ -867,6 +881,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -876,7 +891,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "wait_evidence",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
@@ -928,6 +943,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -937,7 +953,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "wait_forms",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
@@ -989,6 +1005,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -997,7 +1014,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "wait_host",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
@@ -1049,6 +1066,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -1057,7 +1075,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "wait_status",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
@@ -1109,6 +1127,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -1117,7 +1136,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "wait_sum_never_falls",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
@@ -1171,6 +1190,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -1180,7 +1200,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "wait_two_facts",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },

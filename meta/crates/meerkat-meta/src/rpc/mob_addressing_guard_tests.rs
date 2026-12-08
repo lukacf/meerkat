@@ -59,12 +59,17 @@ const HANDLER_FILES: &[(&str, &str)] = &[
     ("rpc.rs", include_str!("../rpc.rs")),
     ("rpc/alert_methods.rs", include_str!("alert_methods.rs")),
     ("rpc/console_ingress.rs", include_str!("console_ingress.rs")),
+    ("rpc/forget_methods.rs", include_str!("forget_methods.rs")),
     ("rpc/gating_methods.rs", include_str!("gating_methods.rs")),
     (
         "rpc/identity_methods.rs",
         include_str!("identity_methods.rs"),
     ),
     ("rpc/memory_methods.rs", include_str!("memory_methods.rs")),
+    (
+        "rpc/memory_scope_methods.rs",
+        include_str!("memory_scope_methods.rs"),
+    ),
     ("rpc/mob_addressing.rs", include_str!("mob_addressing.rs")),
     ("rpc/mob_hosting.rs", include_str!("mob_hosting.rs")),
     ("rpc/mob_methods.rs", include_str!("mob_methods.rs")),
@@ -73,6 +78,7 @@ const HANDLER_FILES: &[(&str, &str)] = &[
         include_str!("operator_methods.rs"),
     ),
     ("rpc/params.rs", include_str!("params.rs")),
+    ("rpc/purge_methods.rs", include_str!("purge_methods.rs")),
     (
         "rpc/question_set_methods.rs",
         include_str!("question_set_methods.rs"),
@@ -105,6 +111,18 @@ const HANDLER_FILES: &[(&str, &str)] = &[
     (
         "rpc/topology_methods.rs",
         include_str!("topology_methods.rs"),
+    ),
+    (
+        "rpc/work_order_exchange_methods.rs",
+        include_str!("work_order_exchange_methods.rs"),
+    ),
+    (
+        "rpc/work_order_methods.rs",
+        include_str!("work_order_methods.rs"),
+    ),
+    (
+        "rpc/work_register_methods.rs",
+        include_str!("work_register_methods.rs"),
     ),
     (
         "rpc/workgraph_methods.rs",
@@ -897,17 +915,22 @@ const STDIO_FAMILY_GUARDS: &[&str] = &[
     "is_stdio_live_method(method)",
     "crate::mob_announcements::rpc::is_announcement_method(method)",
     "mob_hosting::is_mob_hosting_method(method)",
+    "work_register_methods::is_work_register_host_method(method)",
     "workgraph_methods::is_workgraph_method(method)",
+    "work_order_exchange_methods::is_exchange_method(method)",
+    "work_order_methods::is_work_order_method(method)",
 ];
 
 /// The families that are the host's: realm MCP administration, the
 /// announcement family, which resolves the mob a method of its own names,
-/// and the methods over the mobs of the host, which read the host's mob
-/// set and resolve no mob.
+/// the methods over the mobs of the host, which read the host's mob set
+/// and resolve no mob, and the work order exchange, the host's one
+/// declaration for all its mobs.
 const HOST_SCOPED_STDIO_FAMILIES: &[&str] = &[
     "realm_mcp_methods::is_realm_mcp_method(method)",
     "crate::mob_announcements::rpc::is_announcement_method(method)",
     "mob_hosting::is_mob_hosting_method(method)",
+    "work_order_exchange_methods::is_exchange_method(method)",
 ];
 
 /// The arm heads of the stdio dispatch that name their method by a

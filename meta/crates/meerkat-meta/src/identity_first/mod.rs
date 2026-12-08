@@ -31,9 +31,10 @@ pub use adapters::{
 pub use agent_memory::{
     AgentMemoryConfig, AgentMemoryCustomizer, AgentMemoryError, AgentMemoryForgetResult,
     AgentMemoryLlmWrites, AgentMemoryOperatorScope, AgentMemoryPerTurnInjection,
-    AgentMemoryProvider, AgentMemoryRecallFailurePolicy, AgentMemoryRecallRequest,
-    AgentMemoryRecord, AgentMemoryRuntimeInjector, AgentMemorySelection, AuthoredWriteReceipt,
-    MEMORY_TOOL_NAME, NewAgentMemory,
+    AgentMemoryProvider, AgentMemoryPurgeError, AgentMemoryPurgeResult,
+    AgentMemoryRecallFailurePolicy, AgentMemoryRecallRequest, AgentMemoryRecord,
+    AgentMemoryRuntimeInjector, AgentMemorySelection, AuthoredWriteReceipt, MEMORY_TOOL_NAME,
+    NewAgentMemory,
 };
 pub use bridge::{
     ActorCallObservation, ActorCommandTimeout, BoundGovernedInput, BridgeAdmissionError,
@@ -69,7 +70,7 @@ pub use first_boot_manifest::{
 };
 pub use gateway_bridges::{
     CallbackBridge, GatewayAgentCustomizer, GatewayContinuityStore, GatewayLeaseProvider,
-    GatewayRosterProvider, GatewayTopologyProvider,
+    GatewayRosterProvider, GatewayTopologyProvider, refuse_roster_rows_naming_tool_overrides,
 };
 pub use held_bootstrap::{
     HELD_COMPLETION_OWED_DIR, HeldBootstrapRefusal, HeldBootstrapSettlement, HeldBootstrapStart,

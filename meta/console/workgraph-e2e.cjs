@@ -12,6 +12,15 @@
 // and its toggle, wheel-zoom + drag-pan, Fit, a refresh that keeps the
 // person's pan and zoom, and click-select into the drawer.
 //
+// Then, against the same gateway, the Work orders panel as a signed-in
+// person uses it: the panel is shown because the gateway's capabilities
+// name the order doors and the feature; an offer made through the panel is
+// the request the browser sent and the order shown is the gateway's; a
+// reload reads it back; a withdrawal reads as withdrawn after another
+// reload; a late withdrawal from a second page is refused by the gateway
+// and shown as a refusal; and an offer to a name no member holds, sent by
+// the harness, is refused and leaves no order in what the page reads.
+//
 // Structure mirrors memory-e2e.cjs / browser-e2e.cjs (spawn backend via
 // repo-cargo, wait for /healthz + /console, playwright chromium, assert,
 // SIGTERM/SIGKILL teardown). Screenshots always land in a mkdtemp dir
@@ -422,6 +431,269 @@ async function runBrowserChecks(page, baseUrl, seeded) {
   console.log(`workgraph e2e: screenshot ${screenshotPath}`);
 }
 
+// ── Work orders through the page ────────────────────────────────────────
+
+// The Work orders panel against this same gateway. Nothing here is a
+// fixture's answer: the capabilities, the order of an offer, the lists read
+// after a reload and the refusals are the crate's own, and what the page
+// sends is read from the browser's own request. The page's person is signed
+// in (an offer is made as the caller) with the development token the seed
+// claims with.
+
+const ORDER_DOORS = [
+  "meta/workgraph/orders/get",
+  "meta/workgraph/orders/list",
+  "meta/workgraph/orders/pending",
+  "meta/workgraph/orders/offer",
+  "meta/workgraph/orders/withdraw",
+  "meta/workgraph/orders/accept",
+  "meta/workgraph/orders/decline",
+  "meta/workgraph/orders/close",
+  "meta/workgraph/orders/sever",
+];
+const WORK_ORDERS_FEATURE = "work_orders.v1";
+/** The order service's refusal: its own code is in `data.kind`. */
+const ORDER_REFUSED = -32061;
+
+/**
+ * The console RPC calls a page makes, each with what the browser sent and
+ * what the gateway answered. An answer is read as it arrives: the answer to
+ * a document the page has since left can no longer be read, and is not
+ * kept. `call(method, { since, matches })` is the first kept call of that
+ * method that arrived at or after `since` (a time taken before the act that
+ * causes it).
+ */
+function watchPageCalls(page) {
+  const calls = [];
+  const waiting = new Set();
+  page.on("response", async (response) => {
+    if (!response.url().endsWith("/console/rpc") || response.request().method() !== "POST") return;
+    const at = Date.now();
+    try {
+      const sent = response.request().postDataJSON();
+      const answer = await response.json();
+      const made = { sent, answer, at };
+      calls.push(made);
+      for (const told of [...waiting]) told(made);
+    } catch {
+      // The page left the document before the answer was read.
+    }
+  });
+  return function call(method, { since = 0, matches = () => true } = {}) {
+    const wanted = (made) => made.sent?.method === method && made.at >= since && matches(made.sent.params ?? {});
+    const kept = calls.find(wanted);
+    if (kept) return Promise.resolve(kept);
+    // Not arrived yet: the call is handed over as its answer is read.
+    return new Promise((resolve, reject) => {
+      const told = (made) => {
+        if (!wanted(made)) return;
+        clearTimeout(late);
+        waiting.delete(told);
+        resolve(made);
+      };
+      const late = setTimeout(() => {
+        waiting.delete(told);
+        reject(new Error(`the page made no ${method} call in time`));
+      }, 15_000);
+      waiting.add(told);
+    });
+  };
+}
+
+/**
+ * The Console's own work order model, built from its source: a sentence the
+ * page must show is read from where the product keeps it, not written a
+ * second time here.
+ */
+function loadWorkOrderModel() {
+  const built = require("esbuild").buildSync({
+    entryPoints: [path.join(__dirname, "src", "lib", "work-orders.ts")],
+    bundle: true,
+    format: "cjs",
+    platform: "node",
+    write: false,
+    logLevel: "silent",
+  });
+  const file = path.join(screenshotDir, "work-orders-model.cjs");
+  fs.writeFileSync(file, built.outputFiles[0].text);
+  return require(file);
+}
+
+/** A console RPC call of the harness itself whose answer may be a refusal. */
+async function rpcAnswer(baseUrl, method, params, bearer) {
+  rpcSeq += 1;
+  const response = await fetch(`${baseUrl}/console/rpc`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${bearer}` },
+    body: JSON.stringify({ jsonrpc: "2.0", id: `wg-e2e-${rpcSeq}`, method, params }),
+  });
+  assert.ok(response.ok, `${method}: http ${response.status}`);
+  return response.json();
+}
+
+/** Opens the Work orders panel of a loaded console. */
+async function showWorkOrders(page) {
+  await page.waitForSelector('[data-testid="meerkat-console"]', { timeout: 30_000 });
+  await page.click('[data-testid="nav:workorders"]');
+  await page.waitForSelector('[data-testid="work-orders"]', { timeout: 15_000 });
+}
+
+/** The order rows of the "offered by me" list, by order id. */
+async function offeredRows(page) {
+  return page.locator('[data-testid="work-orders:offered"] [data-testid^="work-order:offerer:"]').evaluateAll(
+    (rows) => rows.map((row) => ({
+      id: row.getAttribute("data-testid").slice("work-order:offerer:".length),
+      mark: row.getAttribute("data-mark"),
+    })),
+  );
+}
+
+async function runWorkOrderChecks(browser, baseUrl) {
+  const person = seedPersonToken();
+  const context = await browser.newContext({
+    viewport: { width: 1440, height: 900 },
+    extraHTTPHeaders: { authorization: `Bearer ${person}` },
+  });
+  const page = await context.newPage();
+  try {
+    // The gateway's own capabilities answer, as this person gets it: the
+    // nine order doors and the feature name. The panel is shown for them.
+    const capabilities = await rpc(baseUrl, "meta/capabilities", {}, person);
+    assert.ok(
+      capabilities.feature_capabilities.includes(WORK_ORDERS_FEATURE),
+      `the gateway names ${WORK_ORDERS_FEATURE}: ${JSON.stringify(capabilities.feature_capabilities)}`,
+    );
+    for (const door of ORDER_DOORS) {
+      assert.ok(capabilities.methods.includes(door), `the gateway lists ${door}`);
+    }
+    const pageCalled = watchPageCalls(page);
+    const offeredList = (params) => params.mine === "offerer";
+    await page.goto(`${baseUrl}/console`, { waitUntil: "domcontentloaded", timeout: 30_000 });
+    await showWorkOrders(page);
+    assert.deepEqual(await offeredRows(page), [], "no work was offered before the page offers some");
+
+    // An offer made through the panel: the request is the one the browser
+    // sent, and the order shown is the one in the gateway's answer.
+    const title = "Review the release notes";
+    await page.fill('[data-testid="work-order-offer-title"]', title);
+    await page.selectOption('[data-testid="work-order-offer-acceptor"]', "builder");
+    let since = Date.now();
+    await page.click('[data-testid="work-order-offer-send"]');
+    const offer = await pageCalled("meta/workgraph/orders/offer", { since });
+    assert.equal(offer.sent.params.kind, "assign", `the page offers new work: ${JSON.stringify(offer.sent.params)}`);
+    assert.deepEqual(offer.sent.params.acceptor, { kind: "member", member: "builder" });
+    assert.deepEqual(offer.sent.params.subject, { proposed: { title } });
+    assert.equal(typeof offer.sent.params.operation_key, "string", "the page's offer carries its key");
+    assert.equal(offer.answer.result?.outcome, "committed", `the gateway took the offer: ${JSON.stringify(offer.answer)}`);
+    const orderId = offer.answer.result.receipt.order_id;
+    assert.ok(orderId, "the gateway's answer names the order");
+    const row = `[data-testid="work-order:offerer:${orderId}"]`;
+    await page.waitForSelector(`${row}[data-mark="offered"]`, { timeout: 15_000 });
+    assert.ok(((await page.locator(row).textContent()) ?? "").includes(title), "the row shows the offered work's title");
+    assert.deepEqual(await offeredRows(page), [{ id: orderId, mark: "offered" }], "the order shown is the gateway's");
+
+    // After a reload the panel's own read returns that order from the gateway.
+    since = Date.now();
+    await page.reload({ waitUntil: "domcontentloaded", timeout: 30_000 });
+    await showWorkOrders(page);
+    const read = await pageCalled("meta/workgraph/orders/list", { since, matches: offeredList });
+    const listed = read.answer.result.orders.map((order) => order.id);
+    assert.deepEqual(listed, [orderId], `the gateway's list holds the order after a reload: ${JSON.stringify(listed)}`);
+    assert.equal(read.answer.result.orders[0].state, "offered");
+    await page.waitForSelector(`${row}[data-mark="offered"]`, { timeout: 15_000 });
+
+    // A second page of the same person shows the same offer; it is used
+    // below, once its list is out of date.
+    const stale = await context.newPage();
+    const staleCalled = watchPageCalls(stale);
+    await stale.goto(`${baseUrl}/console`, { waitUntil: "domcontentloaded", timeout: 30_000 });
+    await showWorkOrders(stale);
+    await stale.waitForSelector(`${row}[data-mark="offered"]`, { timeout: 15_000 });
+
+    // A withdrawal through the panel reads as withdrawn after another reload.
+    since = Date.now();
+    await page.click(`[data-testid="work-order-action:offerer:${orderId}:withdraw"]`);
+    const withdrawal = await pageCalled("meta/workgraph/orders/withdraw", { since });
+    assert.equal(withdrawal.sent.params.order_id, orderId);
+    assert.equal(withdrawal.sent.params.expected_version, read.answer.result.orders[0].version, "the page withdraws at the version it read");
+    assert.equal(withdrawal.answer.result?.outcome, "committed", `the gateway took the withdrawal: ${JSON.stringify(withdrawal.answer)}`);
+    assert.equal(withdrawal.answer.result.receipt.state, "withdrawn");
+    // The page reads its lists again after the answer; the reload waits for that read.
+    await page.waitForSelector(`${row}[data-mark="withdrawn"]`, { timeout: 15_000 });
+    since = Date.now();
+    await page.reload({ waitUntil: "domcontentloaded", timeout: 30_000 });
+    await showWorkOrders(page);
+    const withdrawnRead = await pageCalled("meta/workgraph/orders/list", { since, matches: offeredList });
+    assert.deepEqual(
+      withdrawnRead.answer.result.orders.map((order) => [order.id, order.state]),
+      [[orderId, "withdrawn"]],
+      "the gateway's list reads the order as withdrawn after a reload",
+    );
+    await page.waitForSelector(`${row}[data-mark="withdrawn"]`, { timeout: 15_000 });
+    assert.equal(await page.locator(`[data-testid="work-order-action:offerer:${orderId}:withdraw"]`).count(), 0, "a withdrawn order offers no withdrawal");
+
+    // A refusal the crate answers, shown as a refusal: the second page still
+    // shows the offer and withdraws it at the version it read.
+    since = Date.now();
+    await stale.click(`[data-testid="work-order-action:offerer:${orderId}:withdraw"]`);
+    const refused = await staleCalled("meta/workgraph/orders/withdraw", { since });
+    assert.equal(refused.answer.error?.code, ORDER_REFUSED, `the gateway refuses the late withdrawal: ${JSON.stringify(refused.answer)}`);
+    const refusalKind = refused.answer.error.data?.kind;
+    assert.ok(["stale_order_version", "order_state_mismatch"].includes(refusalKind), `the refusal is the order service's own: ${refusalKind}`);
+    const said = stale.locator(`[data-testid="work-order-said-text:offerer:${orderId}"]`);
+    await said.waitFor({ timeout: 15_000 });
+    const saidText = (await said.textContent()) ?? "";
+    // The page says the Console's own sentence for this refusal of a
+    // withdrawal: the one its model maps the gateway's answer to.
+    const model = loadWorkOrderModel();
+    const refusalSentence = model.workOrderRefusalWords(model.workOrderRefusalOf({ rpcError: refused.answer.error }), "withdraw");
+    assert.ok(refusalSentence.length > 0, "the Console has a sentence for the refusal");
+    assert.ok(
+      typeof model.UNKNOWN_REFUSAL_WORDS === "string" && model.UNKNOWN_REFUSAL_WORDS.length > 0,
+      "the Console's model names its sentence for a refusal it has no words for",
+    );
+    assert.notEqual(refusalSentence, model.UNKNOWN_REFUSAL_WORDS, `the refusal ${refusalKind} has a sentence of its own`);
+    assert.equal(saidText, refusalSentence, "the page shows the Console's sentence for the gateway's refusal");
+    // Not from the Console's own model: whatever the model maps this refusal
+    // to, the page does not say that the refused withdrawal was done.
+    assert.ok(!/^Withdrawn\b/.test(saidText), `the page does not say the refused withdrawal was done: ${saidText}`);
+    assert.ok(!saidText.includes(refusalKind), `the refusal is said in words, not by its code: ${saidText}`);
+    await stale.waitForSelector(`${row}[data-mark="withdrawn"]`, { timeout: 15_000 });
+
+    // An offer to a name no member holds. The panel's form offers only the
+    // team's members, so the harness sends this one itself, as the page's
+    // person: the crate refuses it, writes nothing, and the page's own read
+    // shows no order of it.
+    const toNobody = await rpcAnswer(baseUrl, "meta/workgraph/orders/offer", {
+      kind: "assign",
+      acceptor: { kind: "member", member: "no-member-holds-this-name" },
+      subject: { proposed: { title: "Work for nobody" } },
+      operation_key: `wg-e2e-nobody-${crypto.randomUUID()}`,
+    }, person);
+    assert.equal(toNobody.error?.code, ORDER_REFUSED, `the gateway refuses an offer to a name no member holds: ${JSON.stringify(toNobody)}`);
+    since = Date.now();
+    await page.click('[data-testid="work-orders-reread"]');
+    const afterRefusal = await pageCalled("meta/workgraph/orders/list", { since, matches: offeredList });
+    assert.deepEqual(
+      afterRefusal.answer.result.orders.map((order) => order.id),
+      [orderId],
+      "the refused offer left no order in the gateway's list",
+    );
+    assert.deepEqual(await offeredRows(page), [{ id: orderId, mark: "withdrawn" }], "the page shows no order of the refused offer");
+
+    const screenshotPath = path.join(screenshotDir, "work-orders.png");
+    await page.screenshot({ path: screenshotPath, fullPage: true });
+    console.log(`workgraph e2e: work orders ${orderId} offered, read back, withdrawn; late withdrawal refused (${refusalKind}), shown as "${saidText}"; offer to nobody refused (${toNobody.error.code} ${toNobody.error.data?.kind ?? ""})`);
+    console.log(`workgraph e2e: screenshot ${screenshotPath}`);
+  } catch (error) {
+    await page.screenshot({ path: path.join(screenshotDir, "work-orders-failure.png"), fullPage: true }).catch(() => {});
+    console.error(`workgraph e2e: work orders failure screenshot ${path.join(screenshotDir, "work-orders-failure.png")}`);
+    throw error;
+  } finally {
+    await context.close().catch(() => {});
+  }
+}
+
 // ── Main ─────────────────────────────────────────────────────────────────
 
 async function main() {
@@ -460,6 +732,7 @@ async function main() {
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     page = await context.newPage();
     await runBrowserChecks(page, baseUrl, seeded);
+    await runWorkOrderChecks(browser, baseUrl);
     console.log("workgraph e2e: PASS");
   } catch (error) {
     if (page) {

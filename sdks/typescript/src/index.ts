@@ -474,6 +474,81 @@ export {
 } from "./auth-errors.js";
 export type { WireAuthErrorDetail, WireAuthErrorReason } from "./generated/types.js";
 export { INSTRUCTION_SET_ERROR_CODES, instructionSetCode } from "./instructions.js";
+// Work orders: the reads' types, the vocabularies and the checked readers.
+export {
+  WORK_ORDER_CARRIED,
+  WORK_ORDER_EVENT_KINDS,
+  WORK_ORDER_KINDS,
+  WORK_ORDER_REFUSAL_CODES,
+  WORK_ORDER_STATES,
+  parseWorkOrder,
+  parseWorkOrderEventKind,
+  parseWorkOrderParty,
+  parseWorkOrderRefusal,
+  parseWorkOrdersResult,
+  workOrderRefusal,
+} from "./work-orders.js";
+export type { WorkOrderEventKindUnknown } from "./work-orders.js";
+export type {
+  ProposedWorkItem,
+  WireWorkOrderRefusal,
+  WorkMemberSeat,
+  WorkOrderCarried,
+  WorkOrderDesignation,
+  WorkOrderErrorData,
+  WorkOrderEventKind,
+  WorkOrderFilter,
+  WorkOrderIdParams,
+  WorkOrderKind,
+  WorkOrderParty,
+  WorkOrderRead,
+  WorkOrderRefusalCode,
+  WorkOrderRole,
+  WorkOrderStanding,
+  WorkOrderState,
+  WorkOrdersResult,
+} from "./types.js";
+// The responsibility register: the read's types, the closed vocabularies
+// and the checked readers.
+export {
+  WORK_PARTICIPANT_ROLES,
+  WORK_PROPOSAL_STATES,
+  WORK_REGISTER_REFUSAL_CODES,
+  WORK_REGISTER_ROLES,
+  WORK_RESPONSIBILITY_STATES,
+  WORK_RULING_STATES,
+  WORK_VERDICTS,
+  parseWorkRegisterReadback,
+  parseWorkRegisterRefusal,
+  workRegisterRefusal,
+} from "./work-register.js";
+export type {
+  WireWorkRegisterRefusal,
+  WorkActorRecord,
+  WorkActorSource,
+  WorkDeciderBinding,
+  WorkDecisionGrant,
+  WorkDelegationRead,
+  WorkGrantSource,
+  WorkParticipant,
+  WorkParticipantRole,
+  WorkProposal,
+  WorkProposalAnswer,
+  WorkProposalState,
+  WorkRegisterErrorData,
+  WorkRegisterReadParams,
+  WorkRegisterReadback,
+  WorkRegisterRefusalCode,
+  WorkRegisterRole,
+  WorkResponsibility,
+  WorkResponsibilityState,
+  WorkResponsibilityTenure,
+  WorkRuling,
+  WorkRulingException,
+  WorkRulingRead,
+  WorkRulingState,
+  WorkVerdict,
+} from "./types.js";
 export type {
   InstructionAdvisoryUnknown,
   InstructionBlockReason,
@@ -499,6 +574,14 @@ export type {
   SessionInstructionStatus,
   SessionInstructionWriteResult,
 } from "./instructions.js";
+export type {
+  GuidanceReason,
+  GuidanceRoad,
+  GuidanceStatus,
+  GuidanceUnknown,
+  SessionGuidance,
+  SessionGuidanceStatus,
+} from "./guidance.js";
 export type { InstructionSetErrorCode } from "./generated/types.js";
 export type {
   AttentionBindingRequest,

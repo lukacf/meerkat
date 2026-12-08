@@ -269,6 +269,51 @@ fn bind_surface(
     BoundSurface { surface, session }
 }
 
+/// A real top-level session, admitted by the same service that serves the council.
+/// No member build, provider turn, or fabricated session id is involved.
+async fn standalone_convener(fixture: &CouncilFixture, mob_id: &str) -> BoundSurface {
+    convener_with_build(fixture, mob_id, None).await
+}
+
+async fn convener_with_build(
+    fixture: &CouncilFixture,
+    mob_id: &str,
+    build: Option<meerkat_core::service::SessionBuildOptions>,
+) -> BoundSurface {
+    use meerkat_core::service::SessionService;
+
+    let session = fixture
+        .service
+        .create_session(convener_request(build))
+        .await
+        .expect("create the convener session")
+        .session_id;
+    bind_surface(
+        &fixture.state,
+        session,
+        convener_authority(mob_id, live_incarnation(&fixture.state, mob_id).await),
+    )
+}
+
+fn convener_request(
+    build: Option<meerkat_core::service::SessionBuildOptions>,
+) -> meerkat_core::service::CreateSessionRequest {
+    use meerkat_core::service::{CreateSessionRequest, DeferredPromptPolicy, InitialTurnPolicy};
+
+    CreateSessionRequest {
+        injected_context: Vec::new(),
+        model: "claude-haiku-5-5".to_owned(),
+        prompt: ContentInput::Text(String::new()),
+        system_prompt: meerkat_core::SystemPromptOverride::Inherit,
+        max_tokens: None,
+        event_tx: None,
+        initial_turn: InitialTurnPolicy::Defer,
+        deferred_prompt_policy: DeferredPromptPolicy::Discard,
+        build,
+        labels: None,
+    }
+}
+
 async fn source_handle(fixture: &CouncilFixture) -> MobHandle {
     fixture
         .state
@@ -1010,14 +1055,7 @@ async fn a_council_never_seats_a_member_of_a_mob_recreated_under_its_source_id()
         .state
         .set_detached_completion_delivery(DetachedCompletionDelivery::Unavailable);
     let mob_id = fixture.source_mob_id();
-    let convener = bind_surface(
-        &fixture.state,
-        SessionId::new(),
-        convener_authority(
-            mob_id.as_str(),
-            live_incarnation(&fixture.state, mob_id.as_str()).await,
-        ),
-    );
+    let convener = standalone_convener(&fixture, mob_id.as_str()).await;
 
     let council = dispatch(
         &convener.surface,
@@ -2834,11 +2872,7 @@ async fn a_plain_session_convener_on_a_hookless_host_gets_the_council_in_turn() 
         CouncilFixture::new_runtime_backed(routed_script(RequestLog::default(), Vec::new()));
     fixture.seed_source_mob(&["alice", "bob"]).await;
     let mob_id = fixture.source_mob_id().to_string();
-    let convener = bind_surface(
-        &fixture.state,
-        SessionId::new(),
-        convener_authority(&mob_id, live_incarnation(&fixture.state, &mob_id).await),
-    );
+    let convener = standalone_convener(&fixture, &mob_id).await;
 
     let outcome = dispatch(
         &convener.surface,
@@ -2861,6 +2895,494 @@ async fn a_plain_session_convener_on_a_hookless_host_gets_the_council_in_turn() 
         "the result says, typed, why the call ran in the turn: {result}"
     );
     assert_eq!(owed_council_jobs(&fixture).await, 0, "no job is owed");
+    fixture.teardown().await;
+}
+
+const WRITER_PARENT: &str = "MEERKAT_TEST_COUNCIL_WRITER_PARENT";
+const WRITER_MEMBER_SCOPE: &str = "MEERKAT_TEST_COUNCIL_MEMBER_SCOPE";
+const ADOPTED_CONVENER: &str = "adopted-convener";
+const WRITER_MARKER: &str = "Fixture: this session was created in the writer process.";
+const WRITER_RECEIPT: &str = "writer-session.json";
+
+fn assert_writer_marker(session: &meerkat_core::Session) {
+    assert!(
+        session.messages().iter().any(|message| {
+            matches!(message, Message::System(row) if row.content.contains(WRITER_MARKER))
+        }),
+        "the committed session must contain the writer's System row"
+    );
+}
+
+/// The writer opens only a directory it creates. An unfiltered run of ignored
+/// tests without a parent leaves no state. The parent requires the receipt,
+/// not just a successful libtest exit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "writer subprocess of the prior-process council caller test"]
+async fn prior_process_council_writer() {
+    use meerkat_core::service::SessionService;
+
+    let Some(parent) = std::env::var_os(WRITER_PARENT) else {
+        return;
+    };
+    let parent = std::path::PathBuf::from(parent);
+    let root = parent.join("realm");
+    std::fs::create_dir(&root).expect("writer requires a fresh fixture realm");
+    let mut fixture =
+        CouncilFixture::open_on_disk(&root, |_| panic!("a deferred create has no turn"));
+    let service = fixture.state.session_service();
+    let id = if let Ok(scope) = std::env::var(WRITER_MEMBER_SCOPE) {
+        // The writer's mob journal is process-local, but its session is not.
+        // A real member birth writes the member binding. The reader must
+        // explicitly seat and wake that session on its own mob journal.
+        fixture.scope = scope;
+        let definition = council_definition(fixture.source_mob_id().as_str());
+        let mob = meerkat_mob::MobBuilder::new(definition, meerkat_mob::MobStorage::in_memory())
+            .with_session_service(service.clone())
+            .with_runtime_adapter(fixture.runtime_adapter.clone().expect("writer runtime"))
+            .create()
+            .await
+            .expect("create writer mob");
+        let member = AgentIdentity::from(ADOPTED_CONVENER);
+        mob.spawn_spec(
+            SpawnMemberSpec::new("participant", member.clone())
+                .with_additional_instructions(vec![WRITER_MARKER.to_owned()])
+                .with_runtime_mode(meerkat_mob::MobRuntimeMode::TurnDriven),
+        )
+        .await
+        .expect("provision writer member");
+        let id = mob
+            .resolve_bridge_session_id(&member)
+            .await
+            .expect("writer member session");
+        assert!(service.standalone_tool_caller_actor(&id).await.is_none());
+        mob.shutdown().await.expect("stop writer mob");
+        id
+    } else {
+        let mut request = convener_request(None);
+        request.system_prompt = meerkat_core::SystemPromptOverride::Set(WRITER_MARKER.into());
+        let id = fixture
+            .service
+            .create_session(request)
+            .await
+            .expect("mint session")
+            .session_id;
+        let actor = service
+            .standalone_tool_caller_actor(&id)
+            .await
+            .expect("writer's fresh mint");
+        assert_eq!(actor.session_id(), &id);
+        assert!(actor.is_current_standalone_mint());
+        id
+    };
+    let saved = service
+        .load_persisted_session(&id)
+        .await
+        .expect("read committed session")
+        .expect("writer committed its session");
+    assert_eq!(saved.id(), &id);
+    assert_writer_marker(&saved);
+    fixture
+        .service
+        .try_shutdown()
+        .await
+        .expect("close the writer service");
+    std::fs::write(root.join(WRITER_RECEIPT), serde_json::to_vec(&id).unwrap())
+        .expect("record the session ID, not its contents or actor witness");
+}
+
+async fn session_from_exited_writer(
+    parent: &std::path::Path,
+    member_scope: Option<&str>,
+) -> SessionId {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the cold-restart fixture must run this test executable in a separate process"
+    )]
+    let mut command = tokio::process::Command::new(std::env::current_exe().expect("test binary"));
+    command.env_clear();
+    if let Some(scope) = member_scope {
+        command.env(WRITER_MEMBER_SCOPE, scope);
+    }
+    // Keep the native test binary's loader configuration and test stack, not
+    // provider keys or host configuration. All fixture data is disposable.
+    for key in [
+        "PATH",
+        "SystemRoot",
+        "LD_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+        "RUST_MIN_STACK",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    let mut child = command
+        .args([
+            "--exact",
+            "prior_process_council_writer",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .env(WRITER_PARENT, parent)
+        .env("HOME", parent)
+        .env("USERPROFILE", parent)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start the writer process");
+    let status = match tokio::time::timeout(Duration::from_mins(2), child.wait()).await {
+        Ok(result) => result.expect("wait for writer exit"),
+        Err(_) => {
+            child
+                .kill()
+                .await
+                .expect("kill and reap the timed-out writer");
+            panic!("the writer did not exit within its deadline");
+        }
+    };
+    assert!(status.success(), "writer failed: {status}");
+    let receipt =
+        std::fs::read(parent.join("realm").join(WRITER_RECEIPT)).expect("writer ran to completion");
+    serde_json::from_slice(&receipt).expect("writer's session ID")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resumed_prior_process_session_is_not_a_standalone_council_mint() {
+    let temp = tempfile::tempdir().expect("parent-owned temporary directory");
+    let id = session_from_exited_writer(temp.path(), None).await;
+    let fixture = CouncilFixture::open_on_disk(
+        &temp.path().join("realm"),
+        routed_script(RequestLog::default(), Vec::new()),
+    );
+    let service = fixture.state.session_service();
+    assert!(
+        !service
+            .live_session_actor_registered(&id)
+            .await
+            .expect("cold actor table")
+    );
+    let saved = service
+        .load_persisted_session(&id)
+        .await
+        .expect("read the writer's session")
+        .expect("the committed session survived writer exit");
+    assert_eq!(saved.id(), &id);
+    assert_writer_marker(&saved);
+
+    fixture.seed_source_mob(&["alice", "bob"]).await;
+    let mob_id = fixture.source_mob_id().to_string();
+    let mut build = meerkat_core::service::SessionBuildOptions::default();
+    build.resume_existing_session(saved);
+    let resumed = convener_with_build(&fixture, &mob_id, Some(build)).await;
+    assert_eq!(resumed.session, id);
+    assert!(
+        service
+            .live_session_actor_registered(&id)
+            .await
+            .expect("resumed actor is registered")
+    );
+    let live = fixture
+        .service
+        .export_live_session(&id)
+        .await
+        .expect("read the resumed actor");
+    assert_eq!(live.id(), &id);
+    assert_writer_marker(&live);
+    assert!(service.standalone_tool_caller_actor(&id).await.is_none());
+    let label = "after-writer-exit";
+    let args = council_args(&fixture, Some(label));
+    assert!(
+        matches!(dispatch(&resumed.surface, "council", args.clone()).await,
+        Err(ToolError::AccessDenied { name }) if name == "council")
+    );
+    let store = fixture.state.temporary_council_store_for_tests();
+    assert!(
+        store
+            .load(&fixture.council_id(label))
+            .await
+            .expect("read council after refusal")
+            .is_none()
+    );
+    assert_eq!(owed_council_jobs(&fixture).await, 0);
+
+    // Hold the source, grants, tool arguments and even the council ID fixed.
+    // On the same reader host an actual new allocation can complete this call.
+    let fresh = standalone_convener(&fixture, &mob_id).await;
+    assert_ne!(fresh.session, id);
+    assert!(
+        service
+            .standalone_tool_caller_actor(&fresh.session)
+            .await
+            .is_some()
+    );
+    let outcome = dispatch(&fresh.surface, "council", args)
+        .await
+        .expect("fresh convener's council");
+    let result = result_json(&outcome);
+    assert_eq!(
+        result["blocked_because"], "no_owner_revival_host",
+        "{result}"
+    );
+    assert!(
+        result["result"].to_string().contains(COUNCIL_SUMMARY),
+        "{result}"
+    );
+    assert!(
+        store
+            .load(&fixture.council_id(label))
+            .await
+            .expect("read completed council")
+            .is_some()
+    );
+    fixture.teardown().await;
+}
+
+/// The reader can seat a cold session that a previous host built for this
+/// same member. No standalone mint, live actor or prior mob journal is carried.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_adopted_prior_process_session_receives_its_own_completed_council() {
+    let temp = tempfile::tempdir().expect("reader owns the fixture realm");
+    let scope = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
+    let id = session_from_exited_writer(temp.path(), Some(&scope)).await;
+    let mut fixture = CouncilFixture::open_on_disk(
+        &temp.path().join("realm"),
+        routed_script(RequestLog::default(), Vec::new()),
+    );
+    fixture.scope = scope;
+    let service = fixture.state.session_service();
+    let saved = service
+        .load_persisted_session(&id)
+        .await
+        .expect("read the writer's session")
+        .expect("committed session");
+    assert_eq!(saved.id(), &id);
+    assert_writer_marker(&saved);
+    assert!(
+        !service
+            .live_session_actor_registered(&id)
+            .await
+            .expect("cold actor table")
+    );
+
+    let metadata = saved.session_metadata().expect("writer's durable metadata");
+    let binding = metadata
+        .mob_member_binding
+        .as_ref()
+        .expect("writer's member binding");
+    assert_eq!(binding.mob_id, fixture.source_mob_id().as_str());
+    assert_eq!(binding.member, ADOPTED_CONVENER);
+    assert_eq!(binding.role, "participant");
+    fixture.seed_source_mob(&["alice", "bob"]).await;
+    let handle = source_handle(&fixture).await;
+    let member = AgentIdentity::from(ADOPTED_CONVENER);
+    let outcomes = handle
+        .seat_dormant_members(vec![
+            SpawnMemberSpec::new(
+                meerkat_mob::ProfileName::from("participant"),
+                member.clone(),
+            )
+            .with_runtime_mode(meerkat_mob::MobRuntimeMode::TurnDriven)
+            .with_launch_mode(meerkat_mob::MemberLaunchMode::Resume {
+                bridge_session_id: id.clone(),
+                resume_from_role: None,
+            }),
+        ])
+        .await
+        .expect("host seats the cold member");
+    assert!(
+        matches!(outcomes.as_slice(), [meerkat_mob::DormantSeatOutcome::Seated {
+        agent_identity, session_id,
+    }] if agent_identity == &member && session_id == &id),
+        "{outcomes:?}"
+    );
+    assert!(
+        !service
+            .live_session_actor_registered(&id)
+            .await
+            .expect("seating runs no actor")
+    );
+    handle
+        .ensure_member_live(&member)
+        .await
+        .expect("wake the seated member");
+    let session = handle
+        .resolve_bridge_session_id(&member)
+        .await
+        .expect("member session");
+    assert_eq!(session, id);
+    assert!(
+        service
+            .live_session_actor_registered(&id)
+            .await
+            .expect("member actor")
+    );
+    assert!(service.standalone_tool_caller_actor(&id).await.is_none());
+
+    let source = fixture.source_mob_id();
+    let convener = bind_surface(
+        &fixture.state,
+        session,
+        convener_authority(source.as_str(), handle.live_incarnation()),
+    );
+    let label = "adopted-after-writer-exit";
+    let started = call(
+        &convener.surface,
+        "council",
+        council_args(&fixture, Some(label)),
+    )
+    .await
+    .expect("the live member starts its council");
+    assert_eq!(started["council_id"], fixture.council_id(label).as_str());
+    assert_eq!(started["status"], "running");
+    let job = started["job_id"]
+        .as_str()
+        .expect("the member owns a detached job");
+    let completion = wait_for_completion(&fixture, &id, job).await;
+    assert_eq!(completion.status, BackgroundJobTerminalStatus::Completed);
+    let outcome: Value = serde_json::from_str(&completion.detail).expect("sealed council");
+    assert_eq!(outcome["result"]["exit_reason"]["reason"], "completed");
+    let saved = service
+        .load_persisted_session(&id)
+        .await
+        .expect("read owner")
+        .expect("owner still exists");
+    assert_writer_marker(&saved);
+    assert_one_completion_record(saved.messages(), "council", job, COUNCIL_SUMMARY);
+    fixture.teardown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_dormant_adoption_leaves_the_live_standalone_actor_unchanged() {
+    let fixture =
+        CouncilFixture::new_runtime_backed(routed_script(RequestLog::default(), Vec::new()));
+    fixture.seed_source_mob(&["alice", "bob"]).await;
+    let mob_id = fixture.source_mob_id().to_string();
+    let root = standalone_convener(&fixture, &mob_id).await;
+    let service = fixture.state.session_service();
+    let actor = service
+        .standalone_tool_caller_actor(&root.session)
+        .await
+        .expect("fresh actor");
+    let handle = source_handle(&fixture).await;
+    let member = AgentIdentity::from("proposed-member");
+    let outcomes = handle
+        .seat_dormant_members(vec![
+            SpawnMemberSpec::new(
+                meerkat_mob::ProfileName::from("participant"),
+                member.clone(),
+            )
+            .with_launch_mode(meerkat_mob::MemberLaunchMode::Resume {
+                bridge_session_id: root.session.clone(),
+                resume_from_role: None,
+            }),
+        ])
+        .await
+        .expect("per-member seat result");
+    assert!(
+        matches!(outcomes.as_slice(), [meerkat_mob::DormantSeatOutcome::Refused {
+        agent_identity, error: meerkat_mob::MobError::SessionError(meerkat_core::SessionError::Busy { id }),
+    }] if agent_identity == &member && id == &root.session),
+        "{outcomes:?}"
+    );
+    assert!(handle.resolve_bridge_session_id(&member).await.is_none());
+    assert_eq!(
+        service.standalone_tool_caller_actor(&root.session).await,
+        Some(actor)
+    );
+    fixture.teardown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_id_supplied_without_its_allocation_does_not_attest_a_standalone_convener() {
+    let fixture =
+        CouncilFixture::new_runtime_backed(routed_script(RequestLog::default(), Vec::new()));
+    fixture.seed_source_mob(&["alice", "bob"]).await;
+    let mob_id = fixture.source_mob_id().to_string();
+    let id = SessionId::new();
+    let bindings = fixture
+        .runtime_adapter
+        .as_ref()
+        .expect("runtime-backed fixture")
+        .prepare_bindings(id.clone())
+        .await
+        .expect("prepare the host's session bindings");
+    let mut build = meerkat_core::service::SessionBuildOptions {
+        runtime_build_mode: meerkat_core::RuntimeBuildMode::SessionOwned(bindings),
+        ..Default::default()
+    };
+    build.mint_session_with_id(id.clone());
+    let convener = convener_with_build(&fixture, &mob_id, Some(build)).await;
+    assert_eq!(convener.session, id);
+    let service = fixture.state.session_service();
+    assert!(
+        service
+            .live_session_actor_registered(&id)
+            .await
+            .expect("actor registration")
+    );
+    assert!(service.standalone_tool_caller_actor(&id).await.is_none());
+    assert!(matches!(
+        dispatch(
+            &convener.surface,
+            "council",
+            council_args(&fixture, Some("supplied-id"))
+        )
+        .await,
+        Err(ToolError::AccessDenied { .. })
+    ));
+    assert!(
+        fixture
+            .state
+            .temporary_council_store_for_tests()
+            .load(&fixture.council_id("supplied-id"))
+            .await
+            .expect("read council")
+            .is_none()
+    );
+    assert_eq!(owed_council_jobs(&fixture).await, 0);
+    fixture.teardown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_convener_that_relinquished_its_standalone_mint_creates_no_council() {
+    let fixture =
+        CouncilFixture::new_runtime_backed(routed_script(RequestLog::default(), Vec::new()));
+    fixture.seed_source_mob(&["alice", "bob"]).await;
+    let mob_id = fixture.source_mob_id().to_string();
+    let convener = standalone_convener(&fixture, &mob_id).await;
+    let service = fixture.state.session_service();
+    let root = service
+        .standalone_tool_caller_actor(&convener.session)
+        .await
+        .expect("the service attests its fresh standalone actor");
+    root.relinquish_standalone_mint();
+    assert!(root.is_live());
+    assert!(
+        service
+            .standalone_tool_caller_actor(&convener.session)
+            .await
+            .is_none()
+    );
+    assert!(matches!(
+        dispatch(
+            &convener.surface,
+            "council",
+            council_args(&fixture, Some("relinquished"))
+        )
+        .await,
+        Err(ToolError::AccessDenied { .. })
+    ));
+    assert!(
+        fixture
+            .state
+            .temporary_council_store_for_tests()
+            .load(&fixture.council_id("relinquished"))
+            .await
+            .expect("read council")
+            .is_none()
+    );
+    assert_eq!(owed_council_jobs(&fixture).await, 0);
     fixture.teardown().await;
 }
 
@@ -2905,11 +3427,23 @@ async fn an_owner_hook_lets_a_plain_session_convener_run_the_council_detached() 
         .state
         .set_detached_owner_host(Some(Arc::new(AbsentOwnerHost)));
     let mob_id = fixture.source_mob_id().to_string();
-    let convener = bind_surface(
-        &fixture.state,
-        SessionId::new(),
-        convener_authority(&mob_id, live_incarnation(&fixture.state, &mob_id).await),
+    // The build allocates its own id, as a host does before it creates a
+    // fresh session, and the host's machine creates that session's runtime
+    // before the build: a carrier with no durable metadata is admitted
+    // only so.
+    let mut build = meerkat_core::service::SessionBuildOptions::default();
+    let id = build.mint_fresh_session();
+    build.runtime_build_mode = meerkat_core::RuntimeBuildMode::SessionOwned(
+        fixture
+            .runtime_adapter
+            .as_ref()
+            .expect("runtime-backed fixture")
+            .prepare_bindings(id.clone())
+            .await
+            .expect("prepare the host's session bindings"),
     );
+    let convener = convener_with_build(&fixture, &mob_id, Some(build)).await;
+    assert_eq!(convener.session, id);
 
     let started = result_json(
         &dispatch(
@@ -5784,4 +6318,304 @@ async fn a_populated_mob_over_the_ephemeral_service_stands_idle_and_busy_while_a
     if state.mob_destroy(&mob_id).await.is_err() {
         let _ = handle.shutdown().await;
     }
+}
+
+// ===========================================================================
+// Source scope as the stock build gives it: a paired admit and refusal
+// ===========================================================================
+
+/// Marker of the convener's own probe turn.
+const SCOPE_PAIR_PROBE: &str = "SCOPE-PAIR-PROBE convene";
+
+/// A host-created mob whose `convener` profile mounts the agent mob tools
+/// (`tools.mob`), beside a `witness` profile that does not.
+fn scope_pair_host_definition(mob_id: &meerkat_mob::MobId) -> meerkat_mob::MobDefinition {
+    let mut convener = support::participant_profile("synthetic convener");
+    convener.tools.mob = true;
+    let witness = support::participant_profile("synthetic witness");
+    let mut definition = meerkat_mob::MobDefinition::explicit(mob_id.clone());
+    definition.profiles.insert(
+        meerkat_mob::ProfileName::from("convener"),
+        meerkat_mob::ProfileBinding::Inline(Box::new(convener)),
+    );
+    definition.profiles.insert(
+        meerkat_mob::ProfileName::from("witness"),
+        meerkat_mob::ProfileBinding::Inline(Box::new(witness)),
+    );
+    definition
+}
+
+/// One `council` call over one participant of `mob_id`.
+fn scope_pair_council(council_id: &str, mob_id: &str, member_id: &str) -> Value {
+    json!({
+        "council_id": council_id,
+        "topic": "Should we ship the migration this week?",
+        "participants": [{ "mob_id": mob_id, "member_id": member_id, "role": "witness" }],
+        "max_rounds": 1,
+        "timeout_seconds": 120,
+    })
+}
+
+/// The same `council` call from the same member session, with nothing but
+/// the rights the stock build gives it, is admitted where the session holds
+/// manage scope over the participant's mob and refused where it does not.
+///
+/// The convener is a member of a mob the HOST created, of a profile with
+/// `tools.mob`. Its build gives it the create capability and spawn scope
+/// over the profiles of its own mob, and no manage scope. No test code
+/// grants it anything: its calls are made by its own model turn, through the
+/// agent mob tools the production composition mounts for it.
+///
+/// - Refusal: a council over a visible member of its own, host-created mob
+///   is answered `access_denied`, and nothing is seated: no council record,
+///   no temporary mob, no new member.
+/// - Admit: the convener creates a mob with its own `mob_create` (which
+///   gives it manage scope over that mob), spawns a member into it, and its
+///   council over that member is admitted, seats the participant and
+///   completes.
+/// - The refused call, repeated after the admit, is refused again: the scope
+///   over the created mob says nothing about the host's mob.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_council_is_admitted_over_a_mob_its_convener_created_and_refused_over_its_hosts_mob() {
+    let scope = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+    let host_mob = format!("scope-pair-host-{scope}");
+    let created_mob = format!("scope-pair-created-{scope}");
+    let refused_id = format!("scope-pair-refused-{scope}");
+    let admitted_id = format!("scope-pair-admitted-{scope}");
+    let repeated_id = format!("scope-pair-repeated-{scope}");
+
+    // The convener's probe turn makes these calls in order, each after the
+    // result of the one before.
+    let calls: Vec<(&'static str, &'static str, Value)> = vec![
+        (
+            "refused",
+            "council",
+            scope_pair_council(&refused_id, &host_mob, "host-witness"),
+        ),
+        (
+            "create",
+            "mob_create",
+            json!({ "definition": {
+                "id": created_mob,
+                "profiles": { "witness": {
+                    "model": "claude-haiku-4-5-20251001",
+                    "tools": { "comms": true },
+                    "peer_description": "synthetic witness",
+                    "runtime_mode": "turn_driven"
+                } }
+            } }),
+        ),
+        (
+            "spawn",
+            "mob_spawn_member",
+            json!({
+                "mob_id": created_mob,
+                "profile": "witness",
+                "member_id": "created-witness",
+            }),
+        ),
+        (
+            "admitted",
+            "council",
+            scope_pair_council(&admitted_id, &created_mob, "created-witness"),
+        ),
+        (
+            "repeated",
+            "council",
+            scope_pair_council(&repeated_id, &host_mob, "host-witness"),
+        ),
+    ];
+    let seen: Arc<Mutex<Option<Vec<(bool, String)>>>> = Arc::default();
+    let sink = Arc::clone(&seen);
+    let script = move |request: &LlmRequest| {
+        if !last_user_text(request).contains(SCOPE_PAIR_PROBE) {
+            // A council participant's turns: the summary, then its position.
+            if user_text(request).contains("bounded plain-text summary") {
+                return ScriptedTurn::Text(COUNCIL_SUMMARY.to_string());
+            }
+            if let Some(role) = role_in_request(request) {
+                return ScriptedTurn::Text(format!("position from {role}"));
+            }
+            return ScriptedTurn::Text(FOLLOW_UP_REPLY.to_string());
+        }
+        let results: Vec<(bool, String)> = request
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::ToolResults { results, .. } => Some(results),
+                _ => None,
+            })
+            .flatten()
+            .map(|result| (result.is_error, result.text_content()))
+            .collect();
+        match calls.get(results.len()) {
+            Some((label, tool, args)) => ScriptedTurn::ToolCall {
+                id: format!("call-{label}"),
+                name: (*tool).to_string(),
+                args: args.clone(),
+            },
+            None => {
+                *sink.lock().unwrap() = Some(results);
+                ScriptedTurn::Text("probed".to_string())
+            }
+        }
+    };
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let state = support::agent_mob_tools_state(
+        temp.path(),
+        Arc::new(support::ScriptedCouncilClient::new(script)),
+        |state| state,
+    );
+    // The council's sealed result is the answer of the call itself.
+    state.set_detached_completion_delivery(DetachedCompletionDelivery::Unavailable);
+
+    let host_mob_id = meerkat_mob::MobId::from(host_mob.as_str());
+    state
+        .mob_create_definition(scope_pair_host_definition(&host_mob_id))
+        .await
+        .expect("the host creates its mob");
+    for (profile, member) in [("convener", "host-convener"), ("witness", "host-witness")] {
+        state
+            .mob_spawn(
+                &host_mob_id,
+                meerkat_mob::ProfileName::from(profile),
+                AgentIdentity::from(member),
+                Some(meerkat_mob::MobRuntimeMode::TurnDriven),
+                Some(meerkat_mob::MobBackendKind::Session),
+                None,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("the host seats {member}: {error}"));
+    }
+    let host = state.handle_for(&host_mob_id).await.expect("host mob");
+    let convener_session = host
+        .resolve_bridge_session_id(&AgentIdentity::from("host-convener"))
+        .await
+        .expect("the convener's session");
+
+    // What the stock build gave the convener, read before any call: spawn
+    // scope over its mob's profiles, and no manage scope over its mob.
+    assert!(
+        host.member_spawn_profile_scope_contains(&convener_session, "witness"),
+        "a `tools.mob` member holds spawn scope over its own mob's profiles"
+    );
+    assert!(
+        !host.member_manage_scope_contains(&convener_session),
+        "a `tools.mob` member holds no manage scope over the mob its host created"
+    );
+
+    let spec = BoundedResultSpec::new("scope-pair", 4096).expect("bounded result spec");
+    let work = host
+        .start_work_for_identity_bounded(
+            AgentIdentity::from("host-convener"),
+            WorkSpec::new(
+                ContentInput::Text(SCOPE_PAIR_PROBE.to_string()),
+                WorkOrigin::Internal,
+            ),
+            HandlingMode::Queue,
+            spec.clone(),
+        )
+        .await
+        .expect("the convener's turn starts");
+    tokio::time::timeout(Duration::from_mins(3), work.wait_bounded(spec))
+        .await
+        .expect("the convener's turn ends within the hang guard")
+        .expect("a refused call does not fail the turn");
+
+    let results = seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the convener's turn reached its last request");
+    assert_eq!(results.len(), 5, "one result per call: {results:#?}");
+    for (label, (is_error, text)) in ["refused", "create", "spawn", "admitted", "repeated"]
+        .iter()
+        .zip(&results)
+    {
+        eprintln!("SCOPE-PAIR ACTUAL {label}: is_error={is_error} {text}");
+    }
+    let council = state.temporary_council();
+    let council_id = |raw: &str| {
+        meerkat_mob::temporary_council::TemporaryCouncilId::new(raw).expect("council id")
+    };
+
+    // The refusal, before and after the admit, and what it left behind.
+    for (index, raw_id) in [(0, &refused_id), (4, &repeated_id)] {
+        let (is_error, text) = &results[index];
+        assert!(
+            *is_error && text.contains("access_denied"),
+            "a council over the host's mob is refused access_denied: {text}"
+        );
+        let id = council_id(raw_id);
+        assert!(
+            council
+                .load(&id)
+                .await
+                .expect("read the council store")
+                .is_none(),
+            "a refused council leaves no council record"
+        );
+        assert!(
+            state.handle_for(&id.temporary_mob_id()).await.is_err(),
+            "a refused council creates no temporary mob"
+        );
+    }
+    let mut host_members: Vec<String> = host
+        .list_members()
+        .await
+        .into_iter()
+        .map(|member| member.agent_identity.to_string())
+        .collect();
+    host_members.sort();
+    assert_eq!(
+        host_members,
+        ["host-convener", "host-witness"],
+        "a refused council forks no member of the host's mob"
+    );
+
+    // The convener's own create and spawn.
+    for (index, what) in [(1, "mob_create"), (2, "mob_spawn_member")] {
+        let (is_error, text) = &results[index];
+        assert!(!*is_error, "the convener's own {what} is admitted: {text}");
+    }
+
+    // The admit: seated and completed.
+    let (is_error, text) = &results[3];
+    assert!(
+        !*is_error,
+        "a council over the mob the convener created is admitted: {text}"
+    );
+    let admitted: Value = serde_json::from_str(text).expect("json council result");
+    assert_eq!(
+        admitted["result"]["exit_reason"]["reason"], "completed",
+        "{admitted}"
+    );
+    let participants = admitted["result"]["participants"]
+        .as_array()
+        .expect("participants");
+    assert_eq!(participants.len(), 1, "{admitted}");
+    assert_eq!(participants[0]["seated"], true, "{admitted}");
+    assert!(
+        admitted["result"].to_string().contains(COUNCIL_SUMMARY),
+        "{admitted}"
+    );
+    let record = council
+        .load(&council_id(&admitted_id))
+        .await
+        .expect("read the council store")
+        .expect("the admitted council has its record");
+    assert_eq!(
+        record
+            .convener
+            .as_ref()
+            .map(|convener| &convener.session_id),
+        Some(&convener_session),
+        "the record names the convener's own session"
+    );
+
+    let _ = state
+        .mob_destroy(&meerkat_mob::MobId::from(created_mob.as_str()))
+        .await;
+    let _ = state.mob_destroy(&host_mob_id).await;
 }

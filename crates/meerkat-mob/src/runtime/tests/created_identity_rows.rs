@@ -120,12 +120,14 @@ async fn journal_copy(
 }
 
 /// The persistent session service of [`CreatedMob::persistent`]: the real
-/// factory over SQLite session and runtime stores.
-type PersistentService = meerkat_session::PersistentSessionService<meerkat::FactoryAgentBuilder>;
+/// factory over SQLite session and runtime stores. The tool override rows
+/// build theirs over it too.
+pub(super) type PersistentService =
+    meerkat_session::PersistentSessionService<meerkat::FactoryAgentBuilder>;
 
 /// A model that answers every request at once. The rows run no turn: the
 /// persistent service's factory builds each member with it.
-struct InstantClient;
+pub(super) struct InstantClient;
 
 #[async_trait]
 impl meerkat_client::LlmClient for InstantClient {

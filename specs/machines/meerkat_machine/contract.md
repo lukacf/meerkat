@@ -1608,6 +1608,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `live_experimental_execution_custody_is_exact`
 - `live_active_interaction_is_exactly_channel_bound`
 - `live_provider_turn_occupancy_has_exact_interaction`
+- `live_provider_turn_requires_started_conversation`
 - `live_assistant_turn_has_frozen_typed_attribution`
 - `live_delegation_items_are_channel_bound_and_capped`
 - `live_channel_state_requires_registered_session`
@@ -3786,6 +3787,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `already_realized_exactly`
+  - `observed_is_not_the_proposed_claim`
   - `proposed_is_claim_shaped`
 - To: `Idle`
 
@@ -3795,6 +3797,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `already_realized_exactly`
+  - `observed_is_not_the_proposed_claim`
   - `proposed_is_claim_shaped`
 - To: `Attached`
 
@@ -3804,6 +3807,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `already_realized_exactly`
+  - `observed_is_not_the_proposed_claim`
   - `proposed_is_claim_shaped`
 - To: `Running`
 
@@ -16784,6 +16788,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Idle`
 - On: `ClassifyRecoveredOperationRecord`(operation_id, status, kind, terminal_outcome_present, terminal_payload_present, completion_sequence_present, source)
 - Guards:
+  - `not_capacity_slot`
   - `status_non_terminal`
   - `not_running_detached_job_wait`
   - `no_terminal_witnesses`
@@ -22174,6 +22179,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `CancelLiveRecoveryObligation`(session_id, closing_channel_id, replacement_channel_id, retained_sessions, retained_cursors, retained_digests, retained_commits, retained_dispositions, retained_append_by_cursor)
 - Guards:
   - `unrealized_live_obligation`
+  - `not_the_context_obligation`
   - `retained_outbox_is_exact_complement`
 - Emits: `LiveRecoveryObligationCancelled`
 - To: `Idle`
@@ -22183,6 +22189,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `CancelLiveRecoveryObligation`(session_id, closing_channel_id, replacement_channel_id, retained_sessions, retained_cursors, retained_digests, retained_commits, retained_dispositions, retained_append_by_cursor)
 - Guards:
   - `unrealized_live_obligation`
+  - `not_the_context_obligation`
   - `retained_outbox_is_exact_complement`
 - Emits: `LiveRecoveryObligationCancelled`
 - To: `Attached`
@@ -22192,6 +22199,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `CancelLiveRecoveryObligation`(session_id, closing_channel_id, replacement_channel_id, retained_sessions, retained_cursors, retained_digests, retained_commits, retained_dispositions, retained_append_by_cursor)
 - Guards:
   - `unrealized_live_obligation`
+  - `not_the_context_obligation`
   - `retained_outbox_is_exact_complement`
 - Emits: `LiveRecoveryObligationCancelled`
 - To: `Running`
@@ -22201,6 +22209,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `CancelLiveRecoveryObligation`(session_id, closing_channel_id, replacement_channel_id, retained_sessions, retained_cursors, retained_digests, retained_commits, retained_dispositions, retained_append_by_cursor)
 - Guards:
   - `unrealized_live_obligation`
+  - `not_the_context_obligation`
   - `retained_outbox_is_exact_complement`
 - Emits: `LiveRecoveryObligationCancelled`
 - To: `Retired`
@@ -22210,6 +22219,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `CancelLiveRecoveryObligation`(session_id, closing_channel_id, replacement_channel_id, retained_sessions, retained_cursors, retained_digests, retained_commits, retained_dispositions, retained_append_by_cursor)
 - Guards:
   - `unrealized_live_obligation`
+  - `not_the_context_obligation`
   - `retained_outbox_is_exact_complement`
 - Emits: `LiveRecoveryObligationCancelled`
 - To: `Stopped`
@@ -34208,6 +34218,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `meerkat_untold_end_snapshot_retention` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/session_management.rs` — the unregister's durability verdict asks the session's operations registry whether an end is untold (RuntimeOpsLifecycleRegistry::completion_notice_owed applies ClassifyCompletionNoticeOwed to the registry's own instance) and stages ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd in place of ResolveRuntimeOpsLifecycleDurability when one is, so the operations snapshot is kept for the next registration
 - `recovery_discarded_cursor_record` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/driver/ephemeral.rs` — the registration's record of the stored run cursor's inputs that its input recovery discarded, taken only for the run the machine has marked resumable and never for an input it tracks (record_recovery_discarded_cursor_input)
 - `meerkat_recovered_operation_a_job_record_tells` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/ops_lifecycle.rs` — the recovery of a stored operations snapshot asks ClassifyRecoveredOperationRecord with each record's typed source (RuntimeOpsLifecycleRegistry::from_recovered) and restores neither the record nor the feed row of an ended background tool operation whose source is a detached job: that job's own record tells its end to the session built again
+- `meerkat_live_context_append_ambiguous_after_close` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/runtime_control.rs` — the resolution of a context append whose delivery was ambiguous on a Live channel whose close custody is already revoked: resolve_live_context_append fires ResolveLiveContextAppend with the Ambiguous observation through the generated authority, and the machine spends the append without advancing the cursor, retrying it or authorizing a replacement channel
 
 ### Scenarios
 - `bind-run-boundary-terminal` — runtime binds, runs work, applies a boundary, and reports a terminal outcome

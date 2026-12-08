@@ -261,6 +261,8 @@ macro_rules! e2e_smoke_lane_entries {
             suite(e2e_smoke_cli_background_job_idle_keepalive, "cli-background-job-idle-keepalive");
             suite(e2e_smoke_durable_jobs_workgraph_feed, "durable-jobs-workgraph-feed");
             suite(e2e_smoke_durable_jobs_workgraph_recovery, "durable-jobs-workgraph-recovery");
+            suite(e2e_smoke_work_order_evidence_and_register, "work-order-evidence-and-register");
+            suite(e2e_smoke_instruction_edit_fresh_run, "instruction-edit-fresh-run");
             suite(e2e_smoke_mob_live_smoke, "mob-live-smoke");
             suite(e2e_smoke_mob_external_tcp_production_drain, "mob-external-tcp-production-drain");
             suite(e2e_smoke_rust_sdk_persist_resume, "rust-sdk-persist-resume");
@@ -1777,6 +1779,7 @@ fn build_commands_for_mode(
 /// `package_test_features_match_cargo_metadata` test keeps this table equal
 /// to cargo metadata.
 const PACKAGE_TEST_FEATURES: &[(&str, &[&str])] = &[
+    ("machine-dsl-tests", &["transition-exclusivity-checks"]),
     (
         "meerkat",
         &[
@@ -1796,17 +1799,33 @@ const PACKAGE_TEST_FEATURES: &[(&str, &[&str])] = &[
         ],
     ),
     ("meerkat-auth-core", &["workspace-tests"]),
-    ("meerkat-authorization", &["workspace-tests"]),
+    (
+        "meerkat-authorization",
+        &["transition-exclusivity-checks", "workspace-tests"],
+    ),
     ("meerkat-comms", &["workspace-tests"]),
     ("meerkat-core", &["workspace-tests"]),
     ("meerkat-llm-core", &["workspace-tests"]),
+    (
+        "meerkat-machine-dsl-core",
+        &["transition-exclusivity-checks"],
+    ),
+    (
+        "meerkat-machine-kernels",
+        &["test-oracle", "transition-exclusivity-checks"],
+    ),
+    ("meerkat-machine-schema", &["transition-exclusivity-checks"]),
     ("meerkat-mcp", &["workspace-tests"]),
-    ("meerkat-mob", &["test-support"]),
+    (
+        "meerkat-mob",
+        &["transition-exclusivity-checks", "test-support"],
+    ),
     ("meerkat-openai", &["workspace-tests"]),
     ("meerkat-rpc", &["workspace-tests"]),
     (
         "meerkat-runtime",
         &[
+            "transition-exclusivity-checks",
             "test-support",
             "sqlite-store",
             "live",
@@ -6814,6 +6833,44 @@ fn suite_spec(name: &str) -> Option<&'static Spec> {
                 all_features: false,
             },
         }),
+        "work-order-evidence-and-register" => Some(&Spec {
+            id: None,
+            lane: Lane::Smoke,
+            title: "Work order closes against item evidence and the responsibility register",
+            timeout_secs: 900,
+            required_env: &[],
+            required_bins: &["cargo"],
+            cwd: ".",
+            env: &[],
+            cargo_bin_env: &[],
+            pre_commands: &[],
+            command: CommandSpec::CargoTest {
+                package: "meerkat-integration-tests",
+                test_target: "smoke_shared_realm",
+                test_name: "e2e_smoke_work_order_evidence_and_register",
+                features: &[],
+                all_features: false,
+            },
+        }),
+        "instruction-edit-fresh-run" => Some(&Spec {
+            id: None,
+            lane: Lane::Smoke,
+            title: "Durable instruction edit reaches the next fresh model request",
+            timeout_secs: 900,
+            required_env: &[],
+            required_bins: &["cargo"],
+            cwd: ".",
+            env: &[],
+            cargo_bin_env: &["rkat-rpc"],
+            pre_commands: &[&["cargo", "build", "-p", "meerkat-rpc", "--bin", "rkat-rpc"]],
+            command: CommandSpec::CargoTest {
+                package: "meerkat-integration-tests",
+                test_target: "smoke_shared_realm",
+                test_name: "e2e_smoke_instruction_edit_fresh_run",
+                features: &[],
+                all_features: false,
+            },
+        }),
         "durable-jobs-workgraph-feed" => Some(&Spec {
             id: None,
             lane: Lane::Smoke,
@@ -8397,6 +8454,65 @@ mod tests {
                 .iter()
                 .all(|command| command.first().map(String::as_str) != Some("cargo"))
         );
+    }
+
+    #[test]
+    fn operational_smoke_suites_select_their_fixture_and_required_binaries() {
+        let manifest = ArtifactManifest::from_json_str(
+            r#"{"rust_tests":{"meerkat-integration-tests:smoke_shared_realm":"/fixtures/shared_realm"},"rust_bins":{"rkat-rpc":"/fixtures/rkat-rpc"}}"#,
+        ).unwrap();
+        for (suite, fixture, binaries) in [
+            (
+                "work-order-evidence-and-register",
+                "e2e_smoke_work_order_evidence_and_register",
+                &[][..],
+            ),
+            (
+                "instruction-edit-fresh-run",
+                "e2e_smoke_instruction_edit_fresh_run",
+                &["rkat-rpc"][..],
+            ),
+        ] {
+            let selection = E2eSelection::Suite(suite.to_owned());
+            assert_eq!(
+                smoke_test_filter_for_selection(&selection)
+                    .unwrap()
+                    .as_deref(),
+                Some(fixture)
+            );
+            let plan = plan_for_selection(&selection).unwrap();
+            assert_eq!(plan.specs.len(), 1);
+            let required_bins = plan
+                .requirements
+                .iter()
+                .filter_map(|r| match r {
+                    ArtifactRequirement::RustBin(bin) => Some(bin.bin.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(required_bins, binaries);
+            let spec = suite_spec(suite).unwrap();
+            assert!(spec.required_env.is_empty());
+            let native = build_commands_for_mode(spec, ExecutionMode::Cargo, None).unwrap();
+            assert!(
+                native
+                    .command
+                    .windows(3)
+                    .any(|args| args == ["--test", "smoke_shared_realm", fixture])
+            );
+            let prebuilt =
+                build_commands_for_mode(spec, ExecutionMode::Prebuilt, Some(&manifest)).unwrap();
+            assert_eq!(
+                prebuilt.command,
+                [
+                    "/fixtures/shared_realm",
+                    fixture,
+                    "--ignored",
+                    "--nocapture"
+                ]
+            );
+            assert!(prebuilt.pre_commands.is_empty());
+        }
     }
 
     #[test]

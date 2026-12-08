@@ -3212,7 +3212,7 @@ pub fn validate_witnessed_filter_authority(
     Err(ToolScopeStageError::InvalidFilterWitnesses { names: invalid })
 }
 
-fn filter_witness_matches_catalog(
+pub(crate) fn filter_witness_matches_catalog(
     witness: &ToolVisibilityWitness,
     expected: &ToolVisibilityWitness,
 ) -> bool {

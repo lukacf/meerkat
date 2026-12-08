@@ -246,6 +246,7 @@ pub struct HostMobMemory {
 /// sessions to, and the provider credential store the launch's agents use.
 pub struct HostMobEngines {
     pub(crate) config: crate::memory_wiring::MemoryEnginesConfig,
+    steward_write_scopes: crate::memory::StewardWriteScopes,
     pub(crate) persistent_state: std::path::PathBuf,
     pub(crate) sessions: Arc<dyn meerkat::SessionStore>,
     pub(crate) provider_auth: Option<meerkat::ProviderAuthPersistence>,
@@ -266,12 +267,20 @@ impl HostMobEngines {
     ) -> Self {
         Self {
             config,
+            steward_write_scopes: crate::memory::StewardWriteScopes::All,
             persistent_state,
             sessions,
             provider_auth: None,
             #[cfg(test)]
             clients: None,
         }
+    }
+
+    /// Apply the launch's write limit whenever a hosted mob's steward is built.
+    #[must_use]
+    pub fn with_steward_write_scopes(mut self, scopes: crate::memory::StewardWriteScopes) -> Self {
+        self.steward_write_scopes = scopes;
+        self
     }
 
     /// The provider credential store the engines resolve their credentials
@@ -494,6 +503,9 @@ impl HostMobMemory {
                 },
                 engines.and_then(|engines| engines.provider_auth.clone()),
                 crate::memory_wiring::MemoryStackOver {
+                    steward_write_scopes: engines
+                        .map(|engines| engines.steward_write_scopes)
+                        .unwrap_or_default(),
                     taint: self
                         .slots
                         .as_ref()

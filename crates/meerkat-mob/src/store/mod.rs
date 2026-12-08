@@ -24,9 +24,11 @@ pub use realm_profile::{RealmProfileStore, StoredRealmProfile};
 #[doc(hidden)]
 pub use sqlite::{
     HeldStoreOpenForTest, IDENTITY_CENSUS_TEST_MOB, IDENTITY_CENSUS_TEST_OTHER_MOB,
-    KeepAppendFaultForTest, ParkedStoreReadForTest, StoreReadReleaseForTest,
+    IDENTITY_TOOL_CHOICE_TEST_MOB, IdentityToolChoiceTestRow, KeepAppendFaultForTest,
+    ParkedStoreReadForTest, StoreReadReleaseForTest,
     fail_next_owner_archive_cleanup_cleared_append_for_test, hold_next_store_open_for_test,
-    park_next_store_read_for_test, seed_identity_census_rows_for_test,
+    leave_identity_row_unreadable_for_test, park_next_store_read_for_test,
+    seed_identity_census_rows_for_test, seed_identity_tool_choice_rows_for_test,
     seed_store_that_predates_creation_records_for_test,
 };
 #[cfg(all(test, feature = "runtime-adapter", not(target_arch = "wasm32")))]

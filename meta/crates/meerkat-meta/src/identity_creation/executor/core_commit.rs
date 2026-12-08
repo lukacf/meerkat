@@ -368,6 +368,8 @@ pub(super) async fn whole_change_grant_refusal(
 fn create_request(
     created: &CreatedSpec,
     index: usize,
+    definition: &meerkat_mob::MobDefinition,
+    memory_bound: bool,
 ) -> Result<CreatedIdentityRequest, IdentityRefusal> {
     let spec = &created.spec;
     let path = format!("agents[{index}]");
@@ -406,6 +408,17 @@ fn create_request(
     if let Some(runtime_mode) = spec.runtime_mode_override {
         core = core.with_runtime_mode_override(runtime_mode);
     }
+    // The agent's tool overrides ride beside its declared spec in the
+    // request and inside its row in Core's store. The write judges them
+    // of the mob as it is now.
+    super::super::tool_overrides::set_row_tool_overrides(
+        &mut core,
+        &created.tool_overrides,
+        definition,
+        memory_bound,
+        None,
+        &format!("{path}.tool_overrides"),
+    )?;
     let peers_path = format!("agents[{index}].peers");
     let mut peers = Vec::with_capacity(created.peers.len());
     for (peer, basis) in &created.peers {
@@ -452,7 +465,10 @@ pub(super) async fn create(
 ) -> Result<ChangeCommitted, ExecutorError> {
     let mut requests = Vec::with_capacity(identities.len());
     for (index, created) in identities.iter().enumerate() {
-        match create_request(created, index) {
+        let memory_bound = executor.specs.as_ref().is_some_and(|specs| {
+            specs.memory_bound(commit.mob.definition(), created.spec.profile.as_str())
+        });
+        match create_request(created, index, commit.mob.definition(), memory_bound) {
             Ok(request) => requests.push(
                 request.with_preparation(preparation_of(commit, created.spec.profile.as_str())),
             ),
@@ -465,7 +481,12 @@ pub(super) async fn create(
         Ok(requester) => requester,
         Err(refusal) => return Ok(ChangeCommitted::refused(refusal)),
     };
-    let mut create = StoreOwnedIdentityCreate::new(operation, requester, requests);
+    let tool_choice_gate = super::gate_for_created(
+        executor.tool_choice_gate,
+        requests.iter().map(|request| &request.spec.tool_overrides),
+    );
+    let mut create = StoreOwnedIdentityCreate::new(operation, requester, requests)
+        .with_tool_choice_gate(tool_choice_gate);
     if let Some(proposer) = &commit.request.proposer {
         create = create.with_proposer(proposer.as_str());
     }
@@ -599,5 +620,236 @@ pub(super) async fn entry_change(
             Ok(committed)
         }
         Err(error) => executor.after_core_error(commit, error).await,
+    }
+}
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod tool_overrides_row_tests {
+    //! The agent's row and its tool overrides: what a create lowers to.
+    //!
+    //! The overrides ride beside the declared spec in a create and inside
+    //! the row in Core's store; `DurableAgentSpec` has no member for them.
+    //! So parity is stated on the row: a create without overrides lowers to
+    //! exactly the row, and the digest, it lowered to before a create could
+    //! carry them (pinned by a fixed value), and a create with overrides
+    //! lowers to a row that carries them, has another digest, and reads
+    //! back equal.
+
+    use std::collections::BTreeMap;
+
+    use meerkat_core::ContentInput;
+    use meerkat_mob::{MobRuntimeMode, ProfileName};
+    use serde_json::json;
+
+    use super::*;
+    use crate::identity_creation::tool_overrides::row_tool_overrides;
+    use crate::identity_creation::{AgentToolOverrides, Requester, ToolOverridesRequest};
+    use crate::identity_first::{AgentIdentity, DisplayName, DurableAgentSpec};
+
+    /// The digest of [`desk`]'s row with no tool overrides: SHA-256 over the
+    /// row spec's JSON with its keys sorted, computed outside this tree by
+    /// the rule Core states for a spec digest and checked there against
+    /// Core's own pinned row (`the_v2_row_schema_is_pinned`).
+    const DESK_ROW_DIGEST: &str =
+        "sha256:87ec24d7e4aa66f056d9cfa2774ddedfb4dddcc212af694583d18f27c665c7b1";
+
+    /// The create of the agent `desk`, every member of its declared spec
+    /// set that a create through this surface may set, with the tool
+    /// overrides `tool_overrides`.
+    fn desk(tool_overrides: AgentToolOverrides) -> CreatedSpec {
+        CreatedSpec {
+            spec: DurableAgentSpec {
+                identity: AgentIdentity::parse("desk").expect("an identity"),
+                profile: ProfileName::from("worker"),
+                addressability: AgentAddressability::InternalOnly,
+                display_name: Some(DisplayName::parse("Desk").expect("a display name")),
+                labels: BTreeMap::from([("team".to_owned(), "blue".to_owned())]),
+                context: Some(json!({"desk": "north"})),
+                additional_instructions: vec!["Be brief.".to_owned()],
+                initial_message: Some(ContentInput::Text("Hello.".to_owned())),
+                runtime_mode_override: Some(MobRuntimeMode::TurnDriven),
+                backend: None,
+                binding: None,
+                placement: None,
+            },
+            peers: BTreeMap::new(),
+            tool_overrides,
+        }
+    }
+
+    /// The mob of the rows: a profile `worker` whose tool configuration
+    /// holds `worker_tools` (lines of TOML, each ended) beside comms, and a
+    /// profile `planner` that uses the shell where `shell` says so, which
+    /// is what makes the mob's host compose it.
+    fn mob(worker_tools: &str, shell: bool) -> meerkat_mob::MobDefinition {
+        meerkat_mob::MobDefinition::from_toml(&format!(
+            "[mob]\nid = \"rows\"\n\n[profiles.worker]\nmodel = \"gpt-5.5\"\n\n\
+             [profiles.worker.tools]\ncomms = true\n{worker_tools}\n\
+             [profiles.planner]\nmodel = \"gpt-5.5\"\n\n\
+             [profiles.planner.tools]\ncomms = true\nshell = {shell}\n"
+        ))
+        .expect("a definition")
+    }
+
+    fn memory_on() -> AgentToolOverrides {
+        ToolOverridesRequest::of([("memory", "enable")])
+            .normalized(
+                &Requester::Host {
+                    surface: "rpc".to_owned(),
+                },
+                "agents[0].tool_overrides",
+            )
+            .expect("a storable override")
+    }
+
+    /// A create without tool overrides lowers to the row it lowered to
+    /// before a create could carry them: the same members, no member for
+    /// overrides, and exactly the digest it had.
+    #[test]
+    fn a_create_without_tool_overrides_lowers_to_the_row_and_the_digest_it_had() {
+        let row = create_request(
+            &desk(AgentToolOverrides::default()),
+            0,
+            &mob("", false),
+            false,
+        )
+        .expect("the row")
+        .spec;
+        assert_eq!(row.identity.as_str(), "desk");
+        assert_eq!(
+            serde_json::to_value(&row).expect("the row's form"),
+            json!({
+                "identity": "desk",
+                "profile": "worker",
+                "addressability": "internal_only",
+                "display_name": "Desk",
+                "labels": {"team": "blue"},
+                "context": {"desk": "north"},
+                "additional_instructions": ["Be brief."],
+                "initial_message": "Hello.",
+                "runtime_mode_override": "turn_driven",
+                "backend": null,
+                "binding": null,
+                "placement": null
+            })
+        );
+        assert_eq!(row.spec_digest().expect("a digest"), DESK_ROW_DIGEST);
+        assert!(row_tool_overrides(&row).is_inherit());
+    }
+
+    /// A create with tool overrides lowers to a row that carries them: the
+    /// row reads them back, its digest is another than the same agent's
+    /// without them, and the row survives its own stored form unchanged.
+    /// The stored spelling is the request's: the member `tool_overrides`,
+    /// last in the row, with the families by name.
+    #[test]
+    fn a_create_with_tool_overrides_lowers_to_a_row_that_carries_them_and_reads_back_equal() {
+        let held = memory_on();
+        let row = create_request(&desk(held.clone()), 0, &mob("", false), false)
+            .expect("a row that carries the overrides")
+            .spec;
+        assert_eq!(row_tool_overrides(&row), held);
+        assert_ne!(row.spec_digest().expect("a digest"), DESK_ROW_DIGEST);
+        let written = serde_json::to_string(&row).expect("the row's bytes");
+        assert!(
+            written.ends_with(r#","tool_overrides":{"families":{"memory":"enable"}}}"#),
+            "{written}"
+        );
+        let stored = serde_json::to_value(&row).expect("the row's form");
+        let read: CreatedIdentitySpec = serde_json::from_value(stored).expect("the row reads back");
+        assert_eq!(read, row);
+        assert_eq!(row_tool_overrides(&read), held);
+        assert_eq!(
+            read.spec_digest().expect("a digest"),
+            row.spec_digest().expect("a digest")
+        );
+    }
+
+    /// The create of a row judges the tool overrides it writes, of the mob
+    /// as it is when the row is made, whatever was judged when the create
+    /// was asked for: a create a person held earlier reaches this write
+    /// with the overrides its stored request holds. An enable of a family
+    /// the mob's host does not compose, an enable of a family the
+    /// profile's tool grant gate names, and a switch no record may hold (a
+    /// disable of any family among them, as a request an earlier build held
+    /// could carry it) are refused at the family's field, and no row is
+    /// made.
+    #[test]
+    fn the_create_of_a_row_judges_its_tool_overrides_of_the_mob_as_it_is() {
+        let held = |families: serde_json::Value| -> AgentToolOverrides {
+            serde_json::from_value(json!({"families": families}))
+                .expect("overrides as a held request stores them")
+        };
+        let refused = |feature: &str, family: &str| {
+            json!({
+                "kind": "unsupported", "feature": feature,
+                "field": format!("agents[0].tool_overrides.families.{family}"),
+            })
+        };
+        let asked = |families: serde_json::Value, definition: &meerkat_mob::MobDefinition| {
+            create_request(&desk(held(families)), 0, definition, false)
+                .map(|request| {
+                    serde_json::to_value(row_tool_overrides(&request.spec)).expect("the families")
+                })
+                .map_err(|refusal| refusal.to_data())
+        };
+        let gated = "grant_gated = { families = [\"schedule\"] }\n";
+
+        // The shell: only where the mob's host composes it.
+        assert_eq!(
+            asked(json!({"shell": "enable"}), &mob("", false)),
+            Err(refused("tool_family_not_offered_by_host", "shell"))
+        );
+        assert_eq!(
+            asked(json!({"shell": "enable"}), &mob("", true)),
+            Ok(json!({"families": {"shell": "enable"}}))
+        );
+        // A family behind the profile's tool grant gate: no enable.
+        assert_eq!(
+            asked(json!({"schedule": "enable"}), &mob(gated, false)),
+            Err(refused("tool_family_grant_required", "schedule"))
+        );
+        assert_eq!(
+            asked(json!({"schedule": "enable"}), &mob("", false)),
+            Ok(json!({"families": {"schedule": "enable"}}))
+        );
+        // A switch no record may hold, as a stored request could carry it.
+        assert_eq!(
+            asked(json!({"mob": "enable"}), &mob("", false)),
+            Err(refused("tool_family_grants_authority", "mob"))
+        );
+        assert_eq!(
+            asked(json!({"comms": "enable"}), &mob("", false)),
+            Err(refused("tool_family_always_on", "comms"))
+        );
+        // A disable, of any family, whatever the profile and the mob: the
+        // row has no value for it, and no row is made.
+        for (family, definition) in [
+            ("memory", mob("", false)),
+            ("memory", mob("memory = true\n", false)),
+            ("shell", mob("shell = true\n", true)),
+            ("schedule", mob(gated, false)),
+            ("comms", mob("", false)),
+            ("mob", mob("", false)),
+            ("workgraph", mob("", false)),
+        ] {
+            assert_eq!(
+                asked(json!({ family: "disable" }), &definition),
+                Err(refused("tool_family_not_removed_per_agent", family)),
+                "{family}"
+            );
+            assert_eq!(
+                asked(
+                    json!({ family: "disable", "builtins": "enable" }),
+                    &definition
+                ),
+                Err(refused("tool_family_not_removed_per_agent", family)),
+                "{family}, beside an enable"
+            );
+        }
+        // No overrides: nothing to judge.
+        assert_eq!(asked(json!({}), &mob(gated, false)), Ok(json!({})));
     }
 }

@@ -450,6 +450,11 @@ impl LlmClientAdapter {
             .client
             .prepared_cache_breakpoints(request, canonical_messages)
             .map_err(|error| error.into_agent_error(self.provider.as_str()))?;
+        if let Some(counter) = request.model_request_counter()
+            && !self.client.counts_model_requests(request)
+        {
+            counter.mark_unobserved();
+        }
         let mut stream = self.client.stream_prepared(request);
         let mut assembler = BlockAssembler::new();
         let mut reasoning_started = false;
@@ -664,6 +669,24 @@ impl AgentLlmRequestAttempt for LlmClientAdapterAttempt {
             )
             .await
     }
+
+    async fn stream_response_counted(
+        &self,
+        assistant_message_id: AssistantMessageId,
+        counter: &meerkat_core::ModelRequestCounter,
+    ) -> Result<LlmStreamResult, AgentError> {
+        let request = self
+            .request
+            .clone()
+            .with_model_request_counter(counter.clone());
+        self.adapter
+            .stream_prepared_response(
+                &request,
+                &self.canonical_messages,
+                Some(assistant_message_id),
+            )
+            .await
+    }
 }
 
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
@@ -737,6 +760,25 @@ impl AgentLlmClient for LlmClientAdapter {
         let request = self
             .build_request(messages, tools, max_tokens, temperature, provider_params)?
             .with_authorization(authorization)
+            .agent_initiated();
+        self.stream_prepared_response(&request, messages, None)
+            .await
+    }
+
+    async fn stream_response_authorized_counted(
+        &self,
+        messages: &[Message],
+        tools: &[Arc<ToolDef>],
+        max_tokens: u32,
+        temperature: Option<f32>,
+        provider_params: Option<&ProviderParamsOverride>,
+        authorization: Option<meerkat_core::LlmRequestAuthorization>,
+        counter: &meerkat_core::ModelRequestCounter,
+    ) -> Result<LlmStreamResult, AgentError> {
+        let request = self
+            .build_request(messages, tools, max_tokens, temperature, provider_params)?
+            .with_authorization(authorization)
+            .with_model_request_counter(counter.clone())
             .agent_initiated();
         self.stream_prepared_response(&request, messages, None)
             .await
@@ -972,6 +1014,104 @@ mod tests {
         async fn health_check(&self) -> Result<(), LlmError> {
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn counted_transport_adapter_tracks_sends_without_a_usage_event() -> Result<(), String> {
+        // A cached answer needs no dispatch; a fresh answer needs one. Both
+        // have identical stream events, and neither has a usage update.
+        struct ObservedReply {
+            reply: ScriptedClient,
+            cached: bool,
+        }
+
+        #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+        #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+        impl LlmClient for ObservedReply {
+            fn project_replay_messages(
+                &self,
+                messages: &[Message],
+            ) -> Result<Vec<Message>, LlmError> {
+                self.reply.project_replay_messages(messages)
+            }
+
+            fn counts_model_requests(&self, _: &PreparedLlmRequest) -> bool {
+                true
+            }
+
+            fn stream_prepared<'a>(&'a self, request: &'a PreparedLlmRequest) -> LlmStream<'a> {
+                assert!(request.authorization().is_none());
+                if !self.cached
+                    && let Some(counter) = request.model_request_counter()
+                {
+                    counter.record_dispatch();
+                }
+                self.stream(request.request())
+            }
+
+            fn stream<'a>(&'a self, request: &'a LlmRequest) -> LlmStream<'a> {
+                self.reply.stream(request)
+            }
+
+            fn provider(&self) -> Provider {
+                self.reply.provider()
+            }
+
+            async fn health_check(&self) -> Result<(), LlmError> {
+                Ok(())
+            }
+        }
+
+        let reply = || ScriptedClient {
+            events: vec![
+                Ok(LlmEvent::TextDelta {
+                    delta: "answer".into(),
+                    meta: None,
+                }),
+                Ok(LlmEvent::Done {
+                    outcome: LlmDoneOutcome::success(StopReason::EndTurn),
+                }),
+            ],
+        };
+        let cases: [(Arc<dyn LlmClient>, Option<u64>); 3] = [
+            (
+                Arc::new(ObservedReply {
+                    reply: reply(),
+                    cached: true,
+                }),
+                Some(0),
+            ),
+            (
+                Arc::new(ObservedReply {
+                    reply: reply(),
+                    cached: false,
+                }),
+                Some(1),
+            ),
+            (Arc::new(reply()), None),
+        ];
+        for (client, expected) in cases {
+            let adapter = Arc::new(LlmClientAdapter::new(client, "test-model".into()));
+            let counter = meerkat_core::ModelRequestCounter::default();
+            let messages = Arc::new(vec![Message::User(UserMessage::text("hello"))]);
+            let attempt = adapter
+                .clone()
+                .prepare_request_attempt(messages.clone(), Arc::from([]), 32, None, None)
+                .map_err(|error| error.to_string())?;
+            let ordinary = attempt
+                .stream_response_counted(scripted_message_id()?, &counter)
+                .await
+                .map_err(|error| error.to_string())?;
+            assert!(ordinary.usage().provider_accounting.is_none());
+            assert_eq!(counter.count(), expected);
+            let summary = adapter
+                .stream_response_authorized_counted(&messages, &[], 32, None, None, None, &counter)
+                .await
+                .map_err(|error| error.to_string())?;
+            assert!(summary.usage().provider_accounting.is_none());
+            assert_eq!(counter.count(), expected.map(|sends| sends * 2));
+        }
+        Ok(())
     }
 
     fn assistant_image_block() -> AssistantBlock {
@@ -1803,6 +1943,12 @@ mod tests {
                 meerkat_core::error::LlmProviderErrorKind::IncompleteResponse
             );
             assert!(provider_error.is_retryable(), "wrapped: {wrapped}");
+            assert_eq!(
+                provider_error.cause(),
+                None,
+                "EOF is not a completed response"
+            );
+            assert!(provider_error.details.get("cause").is_none());
             let published = std::iter::from_fn(|| rx.try_recv().ok())
                 .map(|event| match event {
                     AgentEvent::ReasoningDelta { .. } => "reasoning_delta",

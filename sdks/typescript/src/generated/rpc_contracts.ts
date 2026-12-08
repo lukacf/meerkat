@@ -283,6 +283,8 @@ import type {
   ServerCapabilities,
   SessionExternalEventParams,
   SessionForkResult,
+  SessionGuidanceStatusParams,
+  SessionGuidanceStatusResult,
   SessionInputStateParams,
   SessionInputStateResult,
   SessionInstructionStatusParams,
@@ -334,6 +336,12 @@ import type {
   WorkItem,
   WorkItemFilter,
   WorkItemsResult,
+  WorkOrderFilter,
+  WorkOrderIdParams,
+  WorkOrderRead,
+  WorkOrdersResult,
+  WorkRegisterReadParams,
+  WorkRegisterReadback,
   WorkWaitStatusPage,
   WorkWaitStatusRequest,
 } from "./types.js";
@@ -1150,6 +1158,22 @@ export interface RpcMethodContracts {
   "mob/release_member": {
     params: MobReleaseMemberParams;
     result: (MobReleaseMemberResult) & Record<string, unknown>;
+  };
+  "workgraph/orders/get": {
+    params: WorkOrderIdParams;
+    result: (WorkOrderRead) & Record<string, unknown>;
+  };
+  "workgraph/orders/list": {
+    params: WorkOrderFilter;
+    result: (WorkOrdersResult) & Record<string, unknown>;
+  };
+  "workgraph/register/read": {
+    params: WorkRegisterReadParams;
+    result: (WorkRegisterReadback) & Record<string, unknown>;
+  };
+  "session/guidance_status": {
+    params: SessionGuidanceStatusParams;
+    result: (SessionGuidanceStatusResult) & Record<string, unknown>;
   };
 }
 

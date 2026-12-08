@@ -202,23 +202,7 @@ pub fn open_workgraph_service_for_host(
     realm_id: &str,
     attention: &meerkat::WorkGraphAttentionHostKeys,
 ) -> Result<WorkGraphService, String> {
-    let path = state_dir.join(WORKGRAPH_STORE_FILE);
-    let store = match SqliteWorkGraphStore::open(&path) {
-        Ok(store) => Arc::new(store),
-        Err(error) => {
-            tracing::warn!(
-                path = %path.display(),
-                error = %error,
-                "failed to open workgraph store; workgraph disabled for this gateway",
-            );
-            return Err(format!("{}: {error}", path.display()));
-        }
-    };
-    Ok(with_host_workgraph_attention(
-        scoped_workgraph_service(store, realm_id),
-        Some(state_dir),
-        attention,
-    ))
+    Ok(WorkGraphStores::open(state_dir)?.service_for_host(realm_id, Some(state_dir), attention))
 }
 
 /// Put what the host states about the attention weighing ledger on a
@@ -430,6 +414,136 @@ impl WorkGraphAttentionLedgerStart {
             _ => Self::OutcomeNotKnown,
         }
     }
+}
+
+/// The two stores of one WorkGraph: the graph's own store, and the store of
+/// the responsibility register kept in that same graph (unstable, as the
+/// register is in Meerkat).
+///
+/// A host that offers the register's tools to its members
+/// ([`MobBootstrapSpec::with_member_work_register_tools`](crate::MobBootstrapSpec::with_member_work_register_tools))
+/// must give the register store of the very graph its WorkGraph service
+/// reads: the register reads the work an input stands on from its own graph,
+/// inside the commit. Opening both through this value is what keeps them
+/// one graph; nothing downstream can check it.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct WorkGraphStores {
+    graph: Arc<dyn WorkGraphStore>,
+    register: Arc<dyn meerkat::WorkRegisterStore>,
+}
+
+impl WorkGraphStores {
+    /// The durable stores under `state_dir`: one SQLite file
+    /// ([`WORKGRAPH_STORE_FILE`]) that holds the graph and the register.
+    /// The open failure is reported, not swallowed (see
+    /// [`open_workgraph_service_reporting`]).
+    pub fn open(state_dir: &Path) -> Result<Self, String> {
+        let path = state_dir.join(WORKGRAPH_STORE_FILE);
+        match SqliteWorkGraphStore::open(&path) {
+            Ok(store) => {
+                let store = Arc::new(store);
+                Ok(Self {
+                    graph: Arc::clone(&store) as Arc<dyn WorkGraphStore>,
+                    register: store,
+                })
+            }
+            Err(error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %error,
+                    "failed to open workgraph store; workgraph disabled for this gateway",
+                );
+                Err(format!("{}: {error}", path.display()))
+            }
+        }
+    }
+
+    /// In-memory stores, for a launch that keeps nothing: the register
+    /// store is made beside the graph's.
+    #[must_use]
+    pub fn ephemeral() -> Self {
+        let graph = Arc::new(MemoryWorkGraphStore::new());
+        Self {
+            register: Arc::new(meerkat::MemoryWorkRegisterStore::beside(Arc::clone(&graph))),
+            graph,
+        }
+    }
+
+    /// The WorkGraph service of the mob `mob_id` over the graph's store, in
+    /// Meerkat's canonical mob realm (the scope every
+    /// `*_workgraph_service` function of this module gives).
+    #[must_use]
+    pub fn service(&self, mob_id: &str) -> WorkGraphService {
+        scoped_workgraph_service(Arc::clone(&self.graph), mob_id)
+    }
+
+    /// Scope this graph to the mob with the launch's own attention settings.
+    /// The register store stays paired with exactly this graph.
+    #[must_use]
+    pub fn service_for_host(
+        &self,
+        mob_id: &str,
+        state_dir: Option<&Path>,
+        attention: &meerkat::WorkGraphAttentionHostKeys,
+    ) -> WorkGraphService {
+        with_host_workgraph_attention(self.service(mob_id), state_dir, attention)
+    }
+
+    /// The WorkGraph service of the mob `mob_id` over the graph's store,
+    /// with its tool surface attached to `builder`: what
+    /// [`attach_workgraph_tools_reporting`] and
+    /// [`attach_workgraph_tools_ephemeral`] give, for a host that keeps the
+    /// stores to hand the register's on
+    /// ([`MobBootstrapSpec::with_member_work_register_tools`](crate::MobBootstrapSpec::with_member_work_register_tools)).
+    /// The returned slot carries the obligation [`install_workgraph_tools`]
+    /// states.
+    pub fn attach(
+        &self,
+        builder: &FactoryAgentBuilder,
+        mob_id: &str,
+    ) -> (WorkGraphService, WorkGraphAdmissionSlot) {
+        let service = self.service(mob_id);
+        let slot = install_workgraph_tools(builder, &service);
+        (service, slot)
+    }
+
+    /// The graph's own store.
+    #[must_use]
+    pub fn graph(&self) -> Arc<dyn WorkGraphStore> {
+        Arc::clone(&self.graph)
+    }
+
+    /// The store of the register kept in this graph.
+    #[must_use]
+    pub fn register(&self) -> Arc<dyn meerkat::WorkRegisterStore> {
+        Arc::clone(&self.register)
+    }
+}
+
+/// The register store a launch hands on for its members' register tools
+/// ([`MobBootstrapSpec::with_member_work_register_tools`](crate::MobBootstrapSpec::with_member_work_register_tools)):
+/// `store` where the host turned the tools on, none where it did not.
+///
+/// A launch whose host turned them on and that has no WorkGraph to keep the
+/// register in (`store` is `None`: its WorkGraph store did not open, or the
+/// launch composed none) offers its members no register tool. One warning
+/// names the option then, so the missing tools are not silent.
+#[must_use]
+pub fn member_work_register_store(
+    turned_on: bool,
+    store: Option<Arc<dyn meerkat::WorkRegisterStore>>,
+) -> Option<Arc<dyn meerkat::WorkRegisterStore>> {
+    if !turned_on {
+        return None;
+    }
+    if store.is_none() {
+        tracing::warn!(
+            "work_register_tools is on and this launch has no WorkGraph to keep the register \
+             in: its members are offered no register tool"
+        );
+    }
+    store
 }
 
 /// Build a realm-scoped [`WorkGraphService`] over an in-memory store, for
@@ -1450,6 +1564,18 @@ mod tests {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_some()
+    }
+
+    /// A launch hands its register store on only where its host turned the
+    /// register's member tools on; a launch that has no store hands none on
+    /// either way.
+    #[test]
+    fn member_work_register_store_is_handed_on_only_where_the_host_turned_the_tools_on() {
+        let stores = WorkGraphStores::ephemeral();
+        assert!(member_work_register_store(true, Some(stores.register())).is_some());
+        assert!(member_work_register_store(false, Some(stores.register())).is_none());
+        assert!(member_work_register_store(true, None).is_none());
+        assert!(member_work_register_store(false, None).is_none());
     }
 
     #[tokio::test]
@@ -5011,6 +5137,19 @@ comms = true
         {
             self.inner
                 .insert_goal(item, item_event, attention, attention_event)
+                .await
+        }
+
+        async fn insert_goal_recreated(
+            &self,
+            item: meerkat::WorkItem,
+            item_event: meerkat::WorkGraphEvent,
+            attention: meerkat::WorkAttentionBinding,
+            attention_event: meerkat::WorkGraphEvent,
+        ) -> Result<(meerkat::WorkItem, meerkat::WorkAttentionBinding), meerkat::WorkGraphError>
+        {
+            self.inner
+                .insert_goal_recreated(item, item_event, attention, attention_event)
                 .await
         }
 

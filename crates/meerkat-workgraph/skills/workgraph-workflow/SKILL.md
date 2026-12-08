@@ -32,6 +32,9 @@ scratch space and not semantic memory.
   is different: it sets the item's status to `blocked`, which cannot be claimed,
   and there is currently no transition back to `open` (an update keeps it
   `blocked`). Use it only for work that should stay parked until it is closed.
+  A `blocked` item holds no claim and cannot be claimed, so do not try to
+  claim it first: when its outcome is known, add evidence that says why and
+  close it directly with `workgraph_close` and an explicit `status`.
 - Closing is not a way to unblock. `completed` needs the titled outcome to have
   actually happened. Cancelling, or replacing the work with a new item, must be a
   real decision: keep the history (attach evidence, link the replacement) and do
@@ -101,9 +104,12 @@ scratch space and not semantic memory.
   `until: "closed"`, `deadline_at`). It answers at once with a receipt and
   never blocks the turn. You are the waiter; the tool takes none. When the
   item closes first you are woken once; when the deadline passes first you are
-  woken once and, if an owner holds the item then, that owner is woken once
-  too. The tool is listed only while a schedule host serves the waits of your
-  WorkGraph store; where it is absent no wait can be opened.
+  woken once. If somebody holds the item at the deadline, WorkGraph also
+  owes that owner one wake. The stock host routes owner wakes to a session
+  or to an agent owner identified by both mob and agent. With only a bare
+  agent name, the wake stays owed rather than being delivered. The tool is
+  listed only while a schedule host serves the waits of your WorkGraph store;
+  where it is absent no wait can be opened.
 - `workgraph_wait` also waits for evidence: `until: "evidence"` wakes you
   once when the first evidence record is added to the item after the wait
   was opened. Evidence the item already held does not count; the receipt

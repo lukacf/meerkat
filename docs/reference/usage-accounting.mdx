@@ -82,7 +82,7 @@ carries three usage views:
 | --- | --- |
 | `usage` | session-cumulative, as above |
 | `run_usage` | this run alone: the change in the session total from the start of the run to its end, with the same normalized fields |
-| `request_usage` | one row per provider request this run made, in order: tool-loop calls, the structured-output extraction call and its retries, and any compaction summary call. Each row is a per-call usage with its `accounting` |
+| `request_usage` | per-call usage recorded during this run, in order, including measured tool-loop, extraction and compaction calls. A request that fails before the provider reports usage adds no row, so the length of this list is not a physical request count. |
 
 `run_usage` and the sum of `request_usage[*].accounting.presented_tokens` agree
 on input for a run that records every call it makes. A run that suspends for
@@ -97,6 +97,14 @@ by a host curator or the mechanical capacity fallback make no provider request
 and add no row. Legacy totals are clamped as described above. On a fresh session
 `run_usage` equals `usage`. A harness that runs several turns on one session
 should read `run_usage`, never sum `usage`.
+
+### Count inference requests in a Rust agent run
+
+Use `Agent::run_counted` instead of `run` when you need to know how many inference requests a run dispatched. On success, `CountedRunResult.result` holds the ordinary `RunResult`. On failure, `CountedRunFailure.error` holds the original `AgentError`. Both outcomes expose `model_request_count` and `model_requests`. Use `run_pending_counted` and `resume_run_counted` for the corresponding continuations.
+
+A supported transport counts a request at dispatch, even if the transport returns an error. An explicit retry is another dispatch. A credential refresh, a refusal before dispatch, or a host-written compaction summary is not. `Some(0)` means the run dispatched no inference requests. `None` means the transport or a recovered part of the run could not account for every dispatch; `model_requests` still contains the sends it observed.
+
+Each entry in `model_requests` has a local dispatch ID, an `authorization_operation_id` when known, and any token counters the provider reported for that send. Two sends for the same operation have different dispatch IDs. A missing counter is unknown, not zero. For example, a transport failure after the first dispatch can return a count of `Some(1)` with no reported usage. Neither a dispatch nor reported usage proves billing. These observations are native Rust return values, not fields on stored results or the SDK wire result.
 
 ## Which calls emit a usage row
 

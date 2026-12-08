@@ -3,7 +3,9 @@
 This covers the Python SDK -> rpc_gateway -> Rust agent-memory provider path
 without requiring an LLM provider key. It boots an identity-first runtime,
 writes a durable memory record into the bundled SQLite store, recalls it, and
-then deletes it.
+then forgets it and purges the text using the forget receipt's revision.
+Set META_GATEWAY_BIN to the candidate rpc_gateway for release checks. An
+invalid explicit path fails; optional local discovery may skip an unbuilt gateway.
 
 It also covers the ONE supported path off the retired markdown store: a
 pre-migration `.md` file left on disk is imported on first open of the SQLite
@@ -17,20 +19,22 @@ Run:
 """
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
+from contextlib import closing
+import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 
 import pytest
 
+from meerkat_meta import RpcError
 from meerkat_meta.builder import Meta
 from meerkat_meta.identity_first_models import DurableAgentSpec
 
 
-def _resolve_gateway_bin() -> str:
-    override = os.environ.get("META_GATEWAY_BIN", "").strip()
-    if override:
-        return override
+def _discover_gateway_bin() -> str:
     repo_root = Path(__file__).resolve().parents[3]
     try:
         result = subprocess.run(
@@ -50,15 +54,21 @@ def _resolve_gateway_bin() -> str:
     return ""
 
 
-_GATEWAY_BIN = _resolve_gateway_bin()
-
-_skip_no_binary = pytest.mark.skipif(
-    not _GATEWAY_BIN or not os.path.isfile(_GATEWAY_BIN),
-    reason=(
-        f"Gateway binary not found at {_GATEWAY_BIN} - run: "
-        "./scripts/repo-cargo build -p meerkat-meta --bin rpc_gateway"
-    ),
-)
+@pytest.fixture(scope="module")
+def gateway_bin() -> str:
+    override = os.environ.get("META_GATEWAY_BIN")
+    selected = _discover_gateway_bin() if override is None else override
+    if selected.strip():
+        binary = Path(selected).resolve()
+        if binary.is_file():
+            if not os.access(binary, os.X_OK):
+                pytest.fail("The selected rpc_gateway is not executable", pytrace=False)
+            return str(binary)
+    if override is not None:
+        pytest.fail("META_GATEWAY_BIN must name an executable rpc_gateway file", pytrace=False)
+    pytest.skip(
+        "No local rpc_gateway; build with ./scripts/repo-cargo build -p meerkat-meta --bin rpc_gateway"
+    )
 
 
 _MOB_TOML = """\
@@ -68,6 +78,7 @@ id = "agent-memory-python-smoke"
 [profiles.memory_smoke]
 model = "gpt-5.5"
 external_addressable = true
+runtime_mode = "turn_driven"
 
 [profiles.memory_smoke.tools]
 comms = true
@@ -90,6 +101,48 @@ The imported markdown smoke token is PY-MEM-19.
 """
 
 
+async def _assert_purge_rolls_back_both_revisions(
+    sqlite_file: Path, predecessor: str, head: str, purge: Callable[[], Awaitable[object]]
+) -> None:
+    # This is the per-test database. Change a row of the predecessor, which
+    # purge visits after writing the head, and keep no write lock across RPC.
+    with closing(sqlite3.connect(f"{sqlite_file.as_uri()}?mode=rw", uri=True, isolation_level=None)) as db:
+        (audit_id, original), = db.execute(
+            "SELECT audit_id, detail FROM audit WHERE memory_id = ? AND op_kind = 'create'",
+            (predecessor,),
+        ).fetchall()
+
+        def snapshot():
+            ids = (predecessor, head)
+            records = db.execute(
+                "SELECT * FROM records WHERE memory_id IN (?, ?) ORDER BY memory_id", ids
+            ).fetchall()
+            assert len(records) == 2
+            audits = db.execute(
+                "SELECT * FROM audit WHERE memory_id IN (?, ?) ORDER BY audit_id", ids
+            ).fetchall()
+            return records, audits
+
+        marker = "synthetic-unreadable-audit"
+        try:
+            for detail, reason in (
+                (marker, "unreadable memory audit detail"),
+                ({**json.loads(original), "review": marker}, "unreadable memory audit review"),
+            ):
+                assert db.execute(
+                    "UPDATE audit SET detail = ? WHERE audit_id = ?", (json.dumps(detail), audit_id)
+                ).rowcount == 1
+                before = snapshot()
+                with pytest.raises(RpcError) as refused:
+                    await purge()
+                assert reason in str(refused.value)
+                assert marker not in str(refused.value)
+                assert marker not in json.dumps(refused.value.data)
+                assert snapshot() == before
+        finally:
+            db.execute("UPDATE audit SET detail = ? WHERE audit_id = ?", (original, audit_id))
+
+
 class SmokeRoster:
     async def roster(self, context: dict) -> list[DurableAgentSpec]:
         return [
@@ -103,10 +156,11 @@ class SmokeRoster:
         ]
 
 
-@_skip_no_binary
 @pytest.mark.asyncio
 @pytest.mark.timeout(60)
-async def test_python_agent_memory_imports_legacy_markdown_and_forgets(tmp_path):
+async def test_python_agent_memory_imports_legacy_markdown_and_forgets(
+    tmp_path: Path, gateway_bin: str, keyless_gateway_transport,
+):
     """The migration off `store = "markdown"`, end to end through the gateway.
 
     `store = "markdown"` no longer boots: the gateway refuses it at init with
@@ -119,8 +173,9 @@ async def test_python_agent_memory_imports_legacy_markdown_and_forgets(tmp_path)
     only exercise of it THROUGH THE GATEWAY, and so the only proof that a real
     deployment can follow the refusal message and get its records back.
 
-    Deleting the imported record afterwards keeps `forget_agent_memory` covered
-    at the Python level (the sqlite-default test below never calls it).
+    Forgetting the imported record checks that the preserved id still works.
+    The sqlite-default test below separately forgets an edited record by its
+    stable id and uses the returned revision to purge its text.
     """
     mob_toml = tmp_path / "mob.toml"
     mob_toml.write_text(_MOB_TOML)
@@ -140,7 +195,8 @@ async def test_python_agent_memory_imports_legacy_markdown_and_forgets(tmp_path)
 
     runtime = await (
         Meta.builder()
-        .gateway(_GATEWAY_BIN)
+        .gateway(gateway_bin)
+        .gateway_transport(keyless_gateway_transport(gateway_bin))
         .mob(str(mob_toml))
         .persistent_state(str(state_dir))
         .roster(SmokeRoster())
@@ -199,10 +255,11 @@ async def test_python_agent_memory_imports_legacy_markdown_and_forgets(tmp_path)
         await runtime.shutdown()
 
 
-@_skip_no_binary
 @pytest.mark.asyncio
 @pytest.mark.timeout(60)
-async def test_python_agent_memory_defaults_to_sqlite_store(tmp_path):
+async def test_python_agent_memory_defaults_to_sqlite_store(
+    tmp_path: Path, gateway_bin: str, keyless_gateway_transport,
+):
     mob_toml = tmp_path / "mob.toml"
     mob_toml.write_text(_MOB_TOML)
     state_dir = tmp_path / "state"
@@ -210,7 +267,8 @@ async def test_python_agent_memory_defaults_to_sqlite_store(tmp_path):
 
     runtime = await (
         Meta.builder()
-        .gateway(_GATEWAY_BIN)
+        .gateway(gateway_bin)
+        .gateway_transport(keyless_gateway_transport(gateway_bin))
         .mob(str(mob_toml))
         .persistent_state(str(state_dir))
         .roster(SmokeRoster())
@@ -242,5 +300,32 @@ async def test_python_agent_memory_defaults_to_sqlite_store(tmp_path):
             state_dir / "agent-memory" / "default" / "identity%3Amemory-smoke.md"
         )
         assert not markdown_file.exists(), "sqlite default must not write markdown files"
+
+        identity = "identity:memory-smoke"
+        edited = await handle.update_agent_memory(
+            identity, record.memory_id, title="Updated smoke token", body="A second revision."
+        )
+        assert edited.supersedes == record.memory_id
+        assert edited.record_id == record.memory_id
+        assert edited.memory_id != edited.record_id
+        forgotten = await handle.forget_agent_memory(identity, None, record_id=edited.record_id)
+        assert forgotten.deleted
+        assert forgotten.record_id == edited.record_id
+        assert forgotten.memory_id == edited.memory_id
+        retry = await handle.forget_agent_memory(identity, None, record_id=edited.record_id)
+        assert not retry.deleted
+
+        # Keep the first successful reply. Purge addresses a revision, not
+        # the stable record id from the request or the unsuccessful retry.
+        def purge_retired():
+            return handle.purge_agent_memory("identity", forgotten.memory_id, scope_key=identity)
+
+        await _assert_purge_rolls_back_both_revisions(
+            sqlite_file, record.memory_id, edited.memory_id, purge_retired
+        )
+        purged = await purge_retired()
+        assert purged.purged
+        assert purged.memory_id == forgotten.memory_id
+        assert set(purged.purged_ids) == {record.memory_id, edited.memory_id}
     finally:
         await runtime.shutdown()

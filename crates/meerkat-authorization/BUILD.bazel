@@ -52,6 +52,7 @@ rust_library(
     crate_features = select({
         "//tools/bazel:release_build": [],
         "//conditions:default": [
+            "transition-exclusivity-checks",
             "workspace-tests",
         ],
     }),
@@ -63,7 +64,7 @@ rust_library(
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-authorization",
     },
     proc_macro_deps = [
@@ -90,6 +91,7 @@ rust_library(
     crate_features = select({
         "//tools/bazel:release_build": [],
         "//conditions:default": [
+            "transition-exclusivity-checks",
             "workspace-tests",
         ],
     }),
@@ -103,7 +105,7 @@ rust_library(
         "//crates/meerkat:__pkg__",
     ],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-authorization",
     },
     proc_macro_deps = [
@@ -134,6 +136,7 @@ rust_test(
     crate_name = "meerkat_authorization",
     crate_root = "src/lib.rs",
     crate_features = [
+        "transition-exclusivity-checks",
         "workspace-tests",
     ],
     edition = "2024",
@@ -144,7 +147,7 @@ rust_test(
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-authorization",
     },
     tags = [
@@ -197,6 +200,7 @@ rust_test(
     crate_name = "native_cost",
     crate_root = "tests/native_cost.rs",
     crate_features = [
+        "transition-exclusivity-checks",
         "workspace-tests",
     ],
     edition = "2024",
@@ -210,7 +214,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "native_cost",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-authorization",
     },
@@ -264,6 +268,7 @@ rust_test(
     crate_name = "native_governed_loop",
     crate_root = "tests/native_governed_loop.rs",
     crate_features = [
+        "transition-exclusivity-checks",
         "workspace-tests",
     ],
     edition = "2024",
@@ -297,7 +302,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.21",
         "CARGO_BIN_NAME": "native_governed_loop",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-authorization",
     },

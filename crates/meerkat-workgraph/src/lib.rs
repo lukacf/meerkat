@@ -29,18 +29,65 @@ mod attention_turn_start;
 mod attention_turn_producer;
 mod audience;
 mod current_session;
+// A host's record of declared register rows (decision grants and
+// successions): the typed shell of its lifecycle machine. Every public item
+// is exported at the crate root below.
+mod declared_rows;
+#[cfg(test)]
+mod declared_rows_rows;
 mod error;
+// The applied work order exchange declaration of a host realm: the typed
+// shell of its lifecycle machine. Every public item is exported at the
+// crate root below.
+mod exchange_lifecycle;
+#[cfg(test)]
+mod exchange_lifecycle_rows;
 mod execution_machine;
 mod feed;
 mod generated;
+mod guidance;
 mod machine;
 pub(crate) mod machines;
-// Work order types. Crate-private and exported nowhere until the order
-// service exists, so that no release publishes a surface without behaviour.
-// Until then only the module's own tests use its items, hence the allow.
-#[allow(dead_code)]
+// Work orders: the types (order.rs), the service that acts on them
+// (order_service.rs) and their storage (order_store.rs: the one commit, its
+// answers, the reads' queries). Every public item of the three is exported
+// at the crate root below.
 mod order;
+#[cfg(test)]
+mod order_consumer_rows;
+mod order_hold;
+mod order_lifecycle;
+#[cfg(test)]
+mod order_lifecycle_kernel_rows;
+mod order_read;
+mod order_service;
+#[cfg(test)]
+mod order_service_rows;
+mod order_store;
+#[cfg(not(target_arch = "wasm32"))]
+mod order_store_sqlite;
 mod read_page;
+// The responsibility register: its types (register.rs), the service that
+// acts on them (register_service.rs), its way to the generated lifecycle
+// machines (register_lifecycle.rs) and their storage (register_store.rs:
+// the one commit, its answers, the reads and the in-memory store beside
+// the in-memory WorkGraph store; register_store_sqlite.rs: the register in
+// the SQLite WorkGraph store's own file).
+// UNSTABLE: exported while it is built; see the note at the head of
+// register.rs.
+// Every public item of the three is exported at the crate root below.
+mod register;
+mod register_lifecycle;
+#[cfg(test)]
+mod register_rows;
+mod register_service;
+mod register_store;
+#[cfg(test)]
+mod register_store_rows;
+#[cfg(not(target_arch = "wasm32"))]
+mod register_store_sqlite;
+#[cfg(test)]
+mod register_table_rows;
 mod rest_contract;
 mod service;
 mod store;
@@ -74,6 +121,17 @@ pub use audience::{
     WorkGraphAudienceMembership,
 };
 pub use current_session::CurrentSessionWorkGraphToolDispatcher;
+pub use declared_rows::{
+    WORK_DECLARED_GRANT_NAME_MAX_BYTES, WorkDeclaration, WorkDeclaredContent,
+    WorkDeclaredDeclareAnswer, WorkDeclaredGrant, WorkDeclaredImage, WorkDeclaredImageOrder,
+    WorkDeclaredLeftOut, WorkDeclaredLeftOutRow, WorkDeclaredMobStanding, WorkDeclaredOwedRelease,
+    WorkDeclaredRecord, WorkDeclaredRecordAnswer, WorkDeclaredRecordRead,
+    WorkDeclaredReleaseAnswer, WorkDeclaredRow, WorkDeclaredRows, WorkDeclaredRowsFault,
+    WorkDeclaredRowsInvalid, WorkDeclaredRowsOutcome, WorkDeclaredRowsRefusal, WorkDeclaredSlot,
+    WorkDeclaredSpeaking, WorkDeclaredSuccession, WorkDeclaredSuccessionBasis,
+    WorkDeclaredUseAnswer, WorkDeclaredWithdrawAnswer, WorkDeclaredWrite,
+    WorkDeclaredWriteEndAnswer, WorkDeclaredWriteOutcome,
+};
 pub use error::WorkGraphError;
 // What a host needs around the start of an attention turn through the
 // weighing ledger: the hand-over it implements, the outcome it is answered,
@@ -89,18 +147,63 @@ pub use attention_turn_start::{
     workgraph_attention_attempt_continuation_key, workgraph_attention_overlay_with_started_turn,
     workgraph_attention_session_handover_target, workgraph_attention_started_turn_from_overlay,
 };
+pub use exchange_lifecycle::{
+    WorkExchangeApplyAnswer, WorkExchangeApplyOutcome, WorkExchangeAuthority,
+    WorkExchangeDeclaration, WorkExchangeDeclarationVerdict, WorkExchangeDeclaredRow,
+    WorkExchangeFault, WorkExchangeGraphReading, WorkExchangeLaunchAnswer,
+    WorkExchangeLaunchRefusal, WorkExchangeLaunchStanding, WorkExchangeLifecycle,
+    WorkExchangeLifecycleInvalid, WorkExchangeLifecycleRefusal, WorkExchangeMember,
+    WorkExchangeOfferAnswer, WorkExchangeOutcome, WorkExchangeRecord, WorkExchangeRecordAnswer,
+    WorkExchangeRecordRead, WorkExchangeRecordReading, WorkExchangeRowAnswer, WorkExchangeRowKey,
+    WorkExchangeRowOfferers, WorkExchangeRowRoute, WorkExchangeRowUse, WorkExchangeRowUseAnswer,
+    WorkExchangeSeatMark, WorkExchangeSeatsRead, WorkExchangeTableAnswer, WorkExchangeTableRow,
+    WorkExchangeTableStanding, WorkExchangeWriteEnd, WorkExchangeWriteEndAnswer,
+};
 pub use execution_machine::{
     WorkExecutionBindCommit, WorkExecutionLifecycleEffect, WorkExecutionLifecycleState,
     WorkExecutionMachine, WorkExecutionObservation, WorkExecutionObservationCommit,
     WorkExecutionTransition,
+};
+pub use guidance::{
+    WORK_ORDER_GUIDANCE_SKILL, WORK_ORDER_GUIDANCE_VERSION, WORK_ORDER_GUIDANCE_VERSIONS,
+    WorkOrderGuidanceVersion, work_order_guidance_text, work_order_product_guidance,
+    work_order_tools_composed,
 };
 pub use machine::{
     ChildJoinDisposition, WorkAttentionMachine, WorkGraphMachine, WorkGraphPublicErrorClass,
 };
 #[cfg(test)]
 mod admission_tests;
+#[cfg(test)]
+mod blocked_close_rows;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod feed_actor_tests;
+#[cfg(test)]
+mod order_service_tests;
+#[cfg(test)]
+mod order_store_tests;
+
+pub use order::*;
+pub use order_hold::{WorkOrderCommitHold, WorkOrderHeldStepOutcome};
+pub use order_read::WorkOrderCarriedHalf;
+pub use order_read::{WorkOrderDisclosure, WorkOrderObservation, undisclosed_work_title};
+pub use order_read::{WorkOrderRead, WorkOrderReadDecision};
+pub use order_service::{
+    WorkExchangeAnswer, WorkExchangeLocalSide, WorkExchangeUse, WorkOrderHoldAnswer,
+    WorkOrderHostAnswer, WorkOrderHostFacts, WorkSendingSeat, WorkSendingSeatRead,
+};
+pub use order_store::{
+    WorkOrderEventQuery, WorkOrderItemCas, WorkOrderItemCondition, WorkOrderItemInsert,
+    WorkOrderItemPart, WorkOrderKeyedInput, WorkOrderLiveSlot, WorkOrderPagePosition,
+    WorkOrderQuery, WorkOrderSecondWrite, WorkOrderStepCommit, WorkOrderStepCommitted,
+    WorkOrderStepOutcome,
+};
+pub use register::*;
+pub use register_service::{WorkRegisterHostAnswer, WorkRegisterHostFacts, WorkRegisterService};
+pub use register_store::{
+    MemoryWorkRegisterStore, WorkRegisterCommitHold, WorkRegisterHeldStepOutcome,
+    WorkRegisterHeldWork, WorkRegisterStepCommit, WorkRegisterStepOutcome, WorkRegisterStore,
+};
 
 pub use feed::{WorkGraphEventRecord, WorkGraphFeedFilter, WorkGraphFeedPage};
 pub use rest_contract::{
@@ -147,10 +250,24 @@ pub use tool_surface::{
 pub use tools::{
     WorkGraphHostedToolContract, WorkGraphToolCapability, WorkGraphToolContract,
     WorkGraphToolError, WorkGraphToolErrorCode, WorkGraphToolRefusal, WorkGraphToolSource,
+    WorkOrderAcceptArgs, WorkOrderCloseArgs, WorkOrderDeclineArgs, WorkOrderGetArgs,
+    WorkOrderListAnswer, WorkOrderOfferArgs, WorkOrderPageResult, WorkOrderPendingArgs,
+    WorkOrderReadResult, WorkOrderRow, WorkOrderRowsResult, WorkOrderSeverArgs,
+    WorkOrderToolContract, WorkOrderToolError, WorkOrderWithdrawArgs, WorkOrderWriteAnswer,
     answer_unscoped_workgraph_tools_call, handle_unscoped_workgraph_tools_call,
-    offered_unscoped_workgraph_tools_list, offered_workgraph_tools_list,
-    unscoped_workgraph_tools_list, workgraph_hosted_tool_names,
-    workgraph_platform_capability_manifest, workgraph_tool_names, workgraph_tools_list,
+    handle_work_order_tools_call, offered_unscoped_workgraph_tools_list,
+    offered_workgraph_tools_list, unscoped_workgraph_tools_list, work_order_tool_names,
+    work_order_tools_list, workgraph_hosted_tool_names, workgraph_platform_capability_manifest,
+    workgraph_tool_names, workgraph_tools_list,
+};
+// The register's agent tools (tools/register.rs): UNSTABLE, as the register is.
+pub use tools::{
+    WorkRegisterAnswerArgs, WorkRegisterBindDeciderArgs, WorkRegisterDelegateArgs,
+    WorkRegisterExceptionArg, WorkRegisterNameArgs, WorkRegisterOpenArgs, WorkRegisterProposeArgs,
+    WorkRegisterReadArgs, WorkRegisterRuleArgs, WorkRegisterSuccessionArgs,
+    WorkRegisterTakeOverArgs, WorkRegisterToolContract, WorkRegisterToolError,
+    WorkRegisterWriteAnswer, handle_work_register_tools_call, work_register_tool_names,
+    work_register_tools_list,
 };
 pub use types::{
     AddEvidenceRequest, AttentionBindingRequest, AttentionBindingResult,
@@ -257,6 +374,21 @@ inventory::submit! {
     }
 }
 
+// The work order guidance (`guidance.rs`): the same document a mob that
+// offers the order tools delivers to its members.
+#[cfg(feature = "skills")]
+inventory::submit! {
+    meerkat_skills::SkillRegistration {
+        id: guidance::WORK_ORDER_GUIDANCE_SKILL,
+        name: "Work Orders",
+        description: "How to hand work to another party, take work, and close it with evidence through WorkGraph work orders",
+        scope: meerkat_core::skills::SkillScope::Builtin,
+        requires_capabilities: &["work_graph"],
+        body: guidance::WORK_ORDER_GUIDANCE_SKILL_DOCUMENT,
+        extensions: &[],
+    }
+}
+
 #[doc(hidden)]
 #[cfg(feature = "machine-schema-exports")]
 pub mod machine_schema_exports {
@@ -289,6 +421,38 @@ pub mod machine_schema_exports {
         meerkat_machine_schema::catalog::dsl::work_wait_lifecycle_schema_metadata().attach_to(
             crate::machines::work_wait_lifecycle::WorkWaitLifecycleMachineState::schema(),
         )
+    }
+
+    pub fn work_order_lifecycle_schema() -> meerkat_machine_schema::MachineSchema {
+        meerkat_machine_schema::catalog::dsl::work_order_lifecycle_schema_metadata().attach_to(
+            crate::machines::work_order_lifecycle::WorkOrderLifecycleMachineState::schema(),
+        )
+    }
+
+    pub fn work_ruling_lifecycle_schema() -> meerkat_machine_schema::MachineSchema {
+        meerkat_machine_schema::catalog::dsl::work_ruling_lifecycle_schema_metadata().attach_to(
+            crate::machines::work_ruling_lifecycle::WorkRulingLifecycleMachineState::schema(),
+        )
+    }
+
+    pub fn work_responsibility_lifecycle_schema() -> meerkat_machine_schema::MachineSchema {
+        meerkat_machine_schema::catalog::dsl::work_responsibility_lifecycle_schema_metadata()
+            .attach_to(
+                crate::machines::work_responsibility_lifecycle::WorkResponsibilityLifecycleMachineState::schema(),
+            )
+    }
+
+    pub fn work_exchange_lifecycle_schema() -> meerkat_machine_schema::MachineSchema {
+        meerkat_machine_schema::catalog::dsl::work_exchange_lifecycle_schema_metadata().attach_to(
+            crate::machines::work_exchange_lifecycle::WorkExchangeLifecycleMachineState::schema(),
+        )
+    }
+
+    pub fn work_declared_rows_lifecycle_schema() -> meerkat_machine_schema::MachineSchema {
+        meerkat_machine_schema::catalog::dsl::work_declared_rows_lifecycle_schema_metadata()
+            .attach_to(
+                crate::machines::work_declared_rows_lifecycle::WorkDeclaredRowsLifecycleMachineState::schema(),
+            )
     }
 }
 
@@ -491,6 +655,25 @@ mod workgraph_workflow_skill_tests {
                 "Nothing starts that turn for you: it starts when another input reaches you."
             ),
             "skill must not promise that a later turn starts by itself"
+        );
+    }
+
+    #[test]
+    fn skill_states_that_a_blocked_item_is_closed_directly_without_a_claim() {
+        // The skill tells a member to claim before shared work and that a
+        // blocked item cannot be claimed. Without this sentence a member
+        // concludes that nobody can end a parked item.
+        let text = skill_text();
+        let blocked = wire_name(WorkStatus::Blocked);
+        assert!(
+            text.contains(&format!(
+                "A `{blocked}` item holds no claim and cannot be claimed, so do not try to claim it first"
+            )),
+            "skill must say that a blocked item is not claimed before it is closed"
+        );
+        assert!(
+            text.contains("close it directly with `workgraph_close` and an explicit `status`"),
+            "skill must say how a blocked item is closed"
         );
     }
 }

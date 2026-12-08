@@ -17578,3 +17578,60 @@ mod scoped_classification_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod tool_overrides_registered_digest_tests {
+    //! Two digests name a store-owned agent, and a change of its tool
+    //! overrides alone moves one of them.
+    //!
+    //! The digest every surface names for an agent is Core's digest of its
+    //! row's spec, and the row holds the agent's tool overrides: a change
+    //! of them alone moves it. The row an identity runtime REGISTERS for
+    //! the agent is a `DurableAgentSpec`, which has no member for them, so
+    //! [`registered_spec_digest`] of the registered row stays as it was
+    //! and the send-time spec check does not see such a change. That is
+    //! the accepted cost of leaving `DurableAgentSpec` as it is: this row
+    //! pins it, so it is visible and cannot change unnoticed.
+
+    use super::super::types::registered_spec_digest;
+    use super::{AgentIdentity, durable_spec_of_created};
+    use crate::identity_creation::{Requester, ToolOverridesRequest};
+
+    #[test]
+    fn a_tools_only_change_moves_the_row_digest_and_not_the_registered_spec_digest() {
+        let identity = AgentIdentity::parse("desk").expect("an identity");
+        let before = meerkat_mob::CreatedIdentitySpec::new("desk", "worker")
+            .with_display_name("Desk")
+            .with_additional_instructions(vec!["Be brief.".to_owned()]);
+        let memory_on = ToolOverridesRequest::of([("memory", "enable")])
+            .normalized(
+                &Requester::Host {
+                    surface: "rpc".to_owned(),
+                },
+                "set.tool_overrides",
+            )
+            .expect("a storable override");
+        // The row as the family's write leaves it: Core's value of the
+        // same overrides in the row's member.
+        let mut after = before.clone();
+        after.tool_overrides = memory_on.to_core();
+        assert!(!after.tool_overrides.is_inherit(), "the row holds them");
+
+        assert_ne!(
+            after.spec_digest().expect("a digest"),
+            before.spec_digest().expect("a digest"),
+            "the digest every surface names moves with the overrides"
+        );
+        let registered = |row: meerkat_mob::CreatedIdentitySpec| {
+            let spec = durable_spec_of_created(identity.clone(), row);
+            registered_spec_digest(&spec).expect("a digest")
+        };
+        assert_eq!(
+            registered(after),
+            registered(before),
+            "the registered row has no member for the overrides"
+        );
+    }
+}

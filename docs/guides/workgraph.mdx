@@ -269,7 +269,12 @@ Use `workgraph_close` only when terminal truth exists.
 Use `workgraph_release` if you stop before terminal completion and another
 agent should be able to claim the item.
 
-Completion policy still applies. Generic agent evidence is self-attested and
+A `blocked` item cannot be claimed and holds no claim. Close it directly, with
+no claim first: see
+[Closing a blocked item](/reference/workgraph-reference#closing-a-blocked-item).
+
+A completion policy applies to a close as `completed` only: `cancelled` and
+`failed` are not gated by it. Generic agent evidence is self-attested and
 cannot impersonate the reserved host, principal, supervisor, or reviewer
 confirmation kinds. Those typed confirmations are stamped only by trusted
 goal-confirm authority.
@@ -303,8 +308,10 @@ What you receive when the wait ends:
 - **The deadline passed first.** You get one turn that starts with `Your
   wait on work item work_prepare_visit_reminder ended: its deadline passed
   and the item is still open.` If somebody holds a claim on the item at
-  that moment, that owner is woken too, once, and told that a wait on an
-  item it holds ended.
+  that moment, WorkGraph also owes that owner one wake. The stock host can
+  route it to a session owner or to a mob member whose agent owner ID is
+  `mob/<mob_id>/agent/<agent_identity>`. A bare agent name does not tell
+  the host which member to wake.
 
 You can also wait for evidence, and wait on a checklist:
 
@@ -399,8 +406,11 @@ ended, and two wake
 words: `waiter_wake` for your own wake and `owner_wake` for the wake of the
 owner the item had when the wait timed out. A wake word is `not_owed`, `owed`,
 `delivered`, `undeliverable` or `owner_not_found`. `owed` means the wait ended
-and no host has delivered that wake yet. A wait for evidence, and a wait on
-a checklist, also carry what they wait for (`on`, `evidence_count_at_open`)
+and no host has delivered that wake yet. It does not mean the current host
+can route it: for example, `waiter_wake` can be `delivered` while
+`owner_wake` is `owed` for a bare agent name, even after a restart.
+A wait for evidence, and a wait on a checklist, also carry what they wait
+for (`on`, `evidence_count_at_open`)
 and, once ended, what ended them: `ended_by` is `condition_met`,
 `item_closed_first` or `deadline_passed`.
 

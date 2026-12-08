@@ -321,7 +321,9 @@ impl UnifiedRuntime {
     }
 
     pub async fn shutdown(&self) -> UnifiedRuntimeShutdownReport {
-        self.shutdown_with_root_budget(MOB_TERMINAL_SHUTDOWN_BUDGET)
+        // Bootstrap can shut down on several error branches. Keep the full
+        // teardown future out of each caller's frame on the successful path.
+        crate::boxed_future::boxed(|| self.shutdown_with_root_budget(MOB_TERMINAL_SHUTDOWN_BUDGET))
             .await
     }
 

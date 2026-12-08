@@ -163,6 +163,7 @@ pub struct UnifiedRuntimeBuilder {
     #[cfg(feature = "extension-state")]
     extension_store: Option<crate::storage_provider::OpenedExtensionState>,
     agent_memory_engines: Option<crate::memory_wiring::MemoryEnginesConfig>,
+    steward_write_scopes: crate::memory::StewardWriteScopes,
     identity_bootstrap_mode: IdentityBootstrapMode,
     identity_bootstrap_mode_configured: bool,
     identity_runtime_instance_id: Option<String>,
@@ -793,6 +794,15 @@ impl UnifiedRuntimeBuilder {
     ) -> Self {
         self.agent_memory_config = Some(config);
         self.agent_memory_engines = Some(engines);
+        self
+    }
+
+    /// Limit steward writes in the launch mob and in each hosted mob with its
+    /// own memory engines. This does not enable the steward. The default is
+    /// [`crate::memory::StewardWriteScopes::All`].
+    #[must_use]
+    pub fn steward_write_scopes(mut self, scopes: crate::memory::StewardWriteScopes) -> Self {
+        self.steward_write_scopes = scopes;
         self
     }
 
@@ -2284,6 +2294,9 @@ impl UnifiedRuntimeBuilder {
             wants_identity_first && agent_customizer.is_some(),
             wants_identity_first,
         );
+        // The family of each mob's long-term agents judges a memory switch
+        // by the answers the build customizer is given.
+        mob_spec.agent_memory_profiles = Arc::new(self.agent_memory_profile_policy.clone());
         mob_spec = member_build_wiring.install(mob_spec);
         if let Some(restore) = self.member_restore {
             mob_spec = mob_spec.with_member_restore(restore);
@@ -2927,6 +2940,7 @@ impl UnifiedRuntimeBuilder {
                 },
                 self.provider_auth_persistence.clone(),
                 crate::memory_wiring::MemoryStackOver {
+                    steward_write_scopes: self.steward_write_scopes,
                     taint: None,
                     transcripts,
                     #[cfg(test)]
@@ -3045,6 +3059,7 @@ impl UnifiedRuntimeBuilder {
                                     state,
                                     sessions,
                                 )
+                                .with_steward_write_scopes(self.steward_write_scopes)
                                 .with_provider_auth(self.provider_auth_persistence.clone())
                             });
                         crate::gateway_wiring::HostMobMemory::new(

@@ -110,6 +110,7 @@ jobs:
       ci_bypass: ${{ steps.resolve.outputs.ci_bypass }}
       tier: ${{ steps.resolve.outputs.tier }}
       build_matrix: ${{ steps.resolve.outputs.build_matrix }}
+      source_date_epoch: ${{ steps.resolve.outputs.source_date_epoch }}
     steps:
       - name: Checkout immutable workflow tools
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -173,7 +174,10 @@ jobs:
       # against that parent, with their status and a rename as a deletion and
       # an addition, and refuses a commit that changes what decides the
       # evidence or moves a package. A parent without the reader, or a
-      # failure to list the changes, leaves only a green run counting.
+      # failure to list the changes, leaves only a green run counting. A run
+      # that concluded cancelled is judged as a failed one when it has that
+      # attestation: a run in which a row reached its time cap has it, a run
+      # cancelled before its gate has not.
       - name: Checkout the release commit and its parent
         if: ${{ needs.resolve_release.outputs.ci_bypass != 'true' }}
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -472,7 +476,8 @@ jobs:
               return { run: null, count: metaRuns.length };
             }
 
-            // A failed exact-main run still counts for Meta when every
+            // A failed exact-main run, or one that concluded cancelled with
+            // its gate's attestation, still counts for Meta when every
             // failure sits in rows Meta does not depend on (a Connect row,
             // say): its exact-tree attestation records each job's product, and
             // the release commit's parent's scripts/ci-product-evidence.mjs
@@ -619,6 +624,7 @@ jobs:
               const key = `${run.id}/${run.run_attempt}`;
               if (!verdicts.has(key)) {
                 let verdict = { accepted: false, reasons: ["no product-scoped evidence reader"] };
+                let cancelled = [];
                 if (evidence) {
                   // The attestation read has three outcomes, kept apart.
                   // NOT YET KNOWN: cut by the deadline, failed in a retried
@@ -695,9 +701,19 @@ jobs:
                     } catch (error) {
                       throw ends("The evidence reader of the release commit's parent failed while judging", error);
                     }
+                    // The rows the record names as cancelled (its shape was
+                    // tested above). It does not say why: a row at its time
+                    // limit is cancelled (no matrix of ci.yml cancels its
+                    // other rows, each sets fail-fast: false), and so is a
+                    // row of a cancelled attempt whose gate ran in a later
+                    // one.
+                    const jobs = attestation.product_evidence && attestation.product_evidence.jobs;
+                    cancelled = Array.isArray(jobs)
+                      ? jobs.filter((job) => job.conclusion === "cancelled").map((job) => job.name)
+                      : [];
                   }
                 }
-                verdicts.set(key, verdict);
+                verdicts.set(key, { ...verdict, cancelled });
                 core.info(`CI attempt ${run.run_attempt} (${run.html_url}) ${verdict.accepted ? "is" : "is not"} enough for Meta: ${verdict.reasons.join("; ")}`);
               }
               return verdicts.get(key);
@@ -720,7 +736,16 @@ jobs:
               let success = runs.find((run) => run.status === "completed" && run.conclusion === "success");
               let scoped = null;
               if (!success) {
-                for (const run of runs.filter((candidate) => candidate.status === "completed" && candidate.conclusion === "failure")) {
+                // A run that concluded cancelled is judged as a failed one
+                // is. A row that reaches its time cap is cancelled, and
+                // GitHub then concludes the run cancelled although the run
+                // itself was not: its gate ran and attested every job, the
+                // capped row as cancelled. A run cancelled before its gate
+                // (superseded, or cancelled by hand) left no attestation, so
+                // nothing accepts it.
+                for (const run of runs.filter(
+                  (candidate) => candidate.status === "completed" && ["failure", "cancelled"].includes(candidate.conclusion)
+                )) {
                   const verdict = await metaScopedVerdict(run);
                   if (verdict.accepted) {
                     success = run;
@@ -731,18 +756,15 @@ jobs:
               }
               let meta = null;
               if (success) {
-                const ciEvidence = scoped ? "exact-main CI that failed only in rows Meta does not depend on" : "green exact-main CI";
+                const outcome = success.conclusion === "cancelled" ? "concluded cancelled, unsuccessful" : "failed";
+                const ciEvidence = scoped ? `exact-main CI that ${outcome} only in rows Meta does not depend on` : "green exact-main CI";
                 // A CI answer that counts, in hand only at or after the
                 // deadline: no credit, and the Meta read is not begun.
                 if (timeLeft() <= 0) {
                   late(ciEvidence);
                   return;
                 }
-                core.info(
-                  scoped
-                    ? `Release commit ${ref} has exact-main CI that failed only in rows Meta does not depend on: ${success.html_url}`
-                    : `Release commit ${ref} has green exact-main CI: ${success.html_url}`
-                );
+                core.info(`Release commit ${ref} has ${ciEvidence}: ${success.html_url}`);
                 const metaRead = await readOrNotYet("the Meta CI runs", metaEvidence);
                 meta = metaRead.known ? metaRead.value : { run: null, count: 0 };
                 if (meta.run) {
@@ -754,7 +776,22 @@ jobs:
                   }
                   core.info(`Release commit ${ref} has green Meta CI with Meta's lanes: ${meta.run.html_url}`);
                   if (scoped) {
-                    core.warning(`Exact-main CI at ${ref} failed (${success.html_url}), only in rows Meta does not depend on: ${scoped.reasons.join("; ")}`);
+                    // The warning of a red run, and for a run that concluded
+                    // cancelled also why it is taken: its gate ran and
+                    // attested it, and which rows the attestation records as
+                    // cancelled. Why a row was cancelled is not recorded; a
+                    // row at its time limit is.
+                    const taken =
+                      success.conclusion !== "cancelled"
+                        ? ""
+                        : ". Its gate ran and attested it; " +
+                          (scoped.cancelled.length > 0
+                            ? `cancelled in the attestation, as a row at its time limit is: ${scoped.cancelled.join(", ")}`
+                            : "the attestation records no cancelled row");
+                    core.warning(
+                      `Exact-main CI at ${ref} ${success.conclusion === "cancelled" ? "concluded cancelled" : "failed"} ` +
+                        `(${success.html_url}), only in rows Meta does not depend on: ${scoped.reasons.join("; ")}${taken}`
+                    );
                   }
                   core.setOutput("run_id", String(success.id));
                   core.setOutput("run_attempt", String(success.run_attempt));
@@ -764,12 +801,14 @@ jobs:
               } else {
                 // ci.yml lets a newer main commit cancel an older commit's
                 // first attempt unless the commit names a release; it never
-                // cancels a re-run attempt, so re-running recovers.
+                // cancels a re-run attempt, so re-running recovers. The same
+                // holds for a run that concluded cancelled with a capped row
+                // Meta depends on.
                 const cancelled = runs.find((run) => run.status === "completed" && run.conclusion === "cancelled");
                 if (cancelled && !cancelledReported) {
                   cancelledReported = true;
                   core.warning(
-                    `Exact-main CI at ${ref} was cancelled: ${cancelled.html_url}. ` +
+                    `Exact-main CI at ${ref} concluded cancelled and does not count: ${cancelled.html_url}. ` +
                       `Re-run it with: gh run rerun ${cancelled.id} --repo ${owner}/${repo}`
                   );
                 }
@@ -865,9 +904,12 @@ jobs:
        needs.resolve_release.outputs.tier == 'core')
     runs-on: ubuntu-24.04
     # The 60-minute wait for Core's crates, then a floor record, a
-    # re-resolution and the floor build (28 to 45 minutes measured): a late
-    # Core publication ends in the wait's own message, not a runner timeout.
-    timeout-minutes: 120
+    # re-resolution and the floor build: a late Core publication ends in the
+    # wait's own message, not a runner timeout. The build step took 31 to 55
+    # minutes from 0.9.13 to 0.9.20 and 81 minutes at 0.9.21, and 61 minutes
+    # inside its memory limit (see the step). A build that pages inside its
+    # limit is slow, so the cap is 240 minutes.
+    timeout-minutes: 240
     outputs:
       core_version: ${{ steps.declared.outputs.core_version }}
       record: ${{ steps.bind.outputs.record }}
@@ -1020,13 +1062,35 @@ jobs:
           done
           echo "every Core crate (${#crates[@]}) is on crates.io at ${CORE_VERSION}"
 
+      # The floor build compiles Core's whole chain from crates.io and then
+      # meerkat-meta, on a 16 GB hosted runner. At 0.9.21 the first attempt
+      # of this step lost its runner 49 minutes in, without a log (job
+      # 147085641794), and the second passed in 81 minutes. Readings of this
+      # build on such runners (2026-12-08, run 47988108115): its tightest
+      # minute is the fourth, when rustc for the machine catalog (up to
+      # 9.7 GiB) runs beside meerkat-machine-kernels (4.0 GiB) and
+      # meerkat-contracts (2.2 GiB); at Cargo's default of four jobs they
+      # held 13.3 GiB together and left 2.6 GiB available. After that
+      # nothing is large beside anything else, and the rest of the build is
+      # rustc for meerkat-meta alone (4 to 8 GiB), which took 45 minutes at
+      # two Cargo jobs and 27 at six on one CPU model, and 37 at four and at
+      # six on another: two jobs are the slow setting. So the step keeps
+      # Cargo's default job count and runs through
+      # scripts/run-memory-limited, the workflow's own copy, whose comments
+      # give the measurements the limit rests on: swap topped up to 16 GiB,
+      # the build in a control group that may hold the machine's memory less
+      # 2 GiB, so that a build that outgrows the runner pages, or fails with
+      # its log, and does not take the runner with it, and a memory reading
+      # in this step's log every 60 seconds.
       - name: Build the packaged Meta crates against published Core
         if: >-
           (needs.resolve_release.outputs.mode == 'candidate' &&
            steps.published.outputs.core_published == 'true') ||
           (needs.resolve_release.outputs.mode != 'candidate' &&
            steps.reuse.outputs.reuse != 'true')
-        run: python3 scripts/published_crates_standalone.py floor --product meta --mode release --out "${RUNNER_TEMP}/meta-floor"
+        run: >-
+          bash .release-tools/scripts/run-memory-limited "Meta floor check"
+          python3 scripts/published_crates_standalone.py floor --product meta --mode release --out "${RUNNER_TEMP}/meta-floor"
 
       # The candidate's record of what that build proved; collection adds the
       # Meta crate checksums verify_crate_packages records and binds it.
@@ -1195,15 +1259,31 @@ jobs:
             /usr/bin/codesign --force --sign - "target/${{ matrix.target }}/release-meta/${bin}"
           done
 
+      # Each archive depends on the binary's bytes, not on the build that made
+      # them: one packer on every platform
+      # (meta/scripts/package-release-archive.py) writes the member with the
+      # release commit's time, which the resolver read from the commit, and
+      # nothing of the file, the clock or the packing account. A rebuilt
+      # candidate whose binaries are the same bytes then has the same
+      # archives, as long as the same deflate library packs them (the
+      # interpreter's: two attempts on one runner image share it). The members
+      # are the ones collection expects: the bare name in a tar archive, the
+      # build-tree path in the Windows archive.
       - name: Package artifacts
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
           VERSION: ${{ needs.resolve_release.outputs.version }}
           ARCHIVE_EXT: ${{ matrix.archive_ext }}
+          SOURCE_DATE_EPOCH: ${{ needs.resolve_release.outputs.source_date_epoch }}
         run: |
           set -euo pipefail
           mkdir -p dist
+          # The interpreter's name on the runner: `python` on Windows.
+          python="python3"
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            python="python"
+          fi
           BINS=("meta_gateway:meta-gateway" "rpc_gateway:meta-rpc-gateway" "meta_repair:meta-repair")
           for entry in "${BINS[@]}"; do
             bin="${entry%%:*}"; prefix="${entry##*:}"
@@ -1215,10 +1295,12 @@ jobs:
             [[ -f "$src" ]] || { echo "::error::missing expected binary at $src" >&2; exit 1; }
             artifact="${prefix}-${VERSION}-${TARGET}.${ARCHIVE_EXT}"
             if [[ "$ARCHIVE_EXT" == "zip" ]]; then
-              7z a -tzip "dist/${artifact}" "$(cygpath -w "$src")" >/dev/null
+              member="${src}"
             else
-              tar -czf "dist/${artifact}" -C "$(dirname "$src")" "$(basename "$src")"
+              member="${bin}"
             fi
+            "${python}" meta/scripts/package-release-archive.py \
+              --source "$src" --member "${member}" --output "dist/${artifact}"
             [[ -s "dist/${artifact}" ]] || { echo "::error::archive dist/${artifact} missing or empty" >&2; exit 1; }
           done
 

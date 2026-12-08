@@ -255,6 +255,9 @@ async fn asked_of_the_family(
         family: family.as_ref(),
         requester: crate::rpc::identity_methods::stdio_requester(),
         access: None,
+        tools_change_refused: (!host.speaks_for_composition())
+            .then_some(crate::rpc::identity_methods::TOOLS_CHANGE_CANDIDATE_LAUNCH),
+        tools: crate::rpc::identity_methods::SurfaceTools::Left,
     };
     let answer = crate::rpc::identity_methods::handle_identity_family_rpc(
         &surface,
@@ -1039,6 +1042,7 @@ async fn the_consoles_methods_of_the_family_tell_two_mobs_apart() {
     // each is answered that no agent has the name.
     for (method, name, more) in [
         ("meta/identity/get", SCOUT, serde_json::json!({})),
+        ("meta/identity/tools", SCOUT, serde_json::json!({})),
         (
             "meta/identity/plan",
             SCOUT,
@@ -1057,7 +1061,9 @@ async fn the_consoles_methods_of_the_family_tell_two_mobs_apart() {
         let read = ask("meta/identity/get", true, serde_json::json!({"name": name})).await;
         let mut params = more;
         params["name"] = serde_json::json!(name);
-        if method != "meta/identity/get" {
+        // The two reads take the agent's name alone; a change names its
+        // request and the record it expects beside it.
+        if !matches!(method, "meta/identity/get" | "meta/identity/tools") {
             params["request_id"] = serde_json::json!(format!("family-{method}"));
             params["expected_spec_digest"] = read["result"]["spec_digest"].clone();
         }
@@ -2208,6 +2214,9 @@ async fn the_scouts_archive(host: &UnifiedRuntime) -> serde_json::Value {
         family: family.as_ref(),
         requester: crate::rpc::identity_methods::stdio_requester(),
         access: None,
+        tools_change_refused: (!host.speaks_for_composition())
+            .then_some(crate::rpc::identity_methods::TOOLS_CHANGE_CANDIDATE_LAUNCH),
+        tools: crate::rpc::identity_methods::SurfaceTools::Left,
     };
     let read = crate::rpc::identity_methods::handle_identity_family_rpc(
         &surface,
@@ -2594,6 +2603,9 @@ async fn asked_as(
         family: family.as_ref(),
         requester,
         access: None,
+        tools_change_refused: (!host.speaks_for_composition())
+            .then_some(crate::rpc::identity_methods::TOOLS_CHANGE_CANDIDATE_LAUNCH),
+        tools: crate::rpc::identity_methods::SurfaceTools::Left,
     };
     let answer = crate::rpc::identity_methods::handle_identity_family_rpc(
         &surface,

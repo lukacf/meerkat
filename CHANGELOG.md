@@ -35,6 +35,126 @@ them.
 
 ## [Unreleased]
 
+### Fixed
+
+- Replaying the same `RecoverRosterMemberRetiring` signal now leaves the
+  complete member state and topology epoch unchanged. The first recovery
+  still marks the member retiring and advances the epoch once. This corrects
+  a latent behavior of the public machine API; the runtime currently has no
+  caller of this signal.
+
+- Replayed assistant transcript deltas for discarded realtime responses are
+  ignored as duplicates instead of returning an ambiguous-transition error.
+  **Store compatibility:** these accepted duplicate events are now persisted in
+  the realtime sidecar. A reader without this fix (0.9.21 and earlier) rejects
+  them during replay.
+  Once such an event is written, do not roll back to that reader or share the
+  store with mixed pre-fix and fixed readers.
+- `meerkat-machine-kernels`, with the opt-in `test-oracle` feature:
+  `KernelValue::None` now sorts before the one-entry map that represents
+  `Some`, matching Rust `Option` ordering and generated TLA+ comparisons. This changes comparisons
+  and serialized set/map entry order for oracle values containing options;
+  the value encoding is unchanged. The feature remains off by default.
+
+- Mob work-submission refusal guards no longer overlap when a request names
+  a stale session and the member is retiring or lacks a delivery route.
+  Callers keep the existing answers: `MemberNotFound` for retirement and
+  `NotExternallyAddressable` for missing external or peer-only internal
+  delivery, with `StaleSessionBinding` reserved for the remaining stale-session
+  cases.
+
+- The WorkGraph reference and the stock `workgraph-workflow` skill say how a
+  `blocked` item ends. It holds no claim and cannot take one, so it is closed
+  directly with `workgraph_close`, with no claim first, by any caller that has
+  the tool and is given the item; `cancelled` and `failed` need no evidence,
+  and `completed` needs the item's completion policy satisfied. The skill told
+  agents to claim before shared work and that a blocked item cannot be
+  claimed, and did not say how one is closed; the reference described
+  `self_attest` by who may close, and neither it nor the guide said that a
+  completion policy decides a close as `completed` only. WorkGraph's
+  behaviour is unchanged: an agent that loads the skill is told one more
+  sentence.
+
+### Security
+
+- `serde_json` is updated from 1.0.154 to 1.0.157 for RUSTSEC-2026-0649 and
+  RUSTSEC-2026-0650, in Cargo.lock, in the example workspaces' lockfiles and
+  in the Bazel locks (`MODULE.bazel.lock` and
+  `tools/bazel/meerkat_live_crates.Cargo.lock`); no other package moves. The
+  workspace now requires `serde_json` 1.0.157 (it required 1.0), and so do
+  the two example workspaces, so a build that resolves `serde_json` with a
+  lock of its own cannot take an earlier version through a Meerkat crate.
+  Both advisories are about the object key that serde_json reserves for its
+  `RawValue` type, `$serde_json::private::RawValue`, in input that is not
+  trusted. RUSTSEC-2026-0650: when a `Value` was read from JSON in which
+  objects with that key are nested in each other, each of them was parsed
+  with a nesting budget of its own, so the limit of 128 levels did not
+  hold, and deep enough nesting overflowed the stack and ended the process.
+  RUSTSEC-2026-0649: a `RawValue` read from a
+  `serde_json::Map<String, Value>`, used as the deserializer, was taken
+  without a check that it holds one JSON value. In 1.0.157 a `RawValue` is
+  checked wherever it is read: its text has to be one JSON value, and an
+  object in it whose first key is the reserved one is refused
+  (`unsupported nesting of RawValue`). The check also runs where a
+  `RawValue` is read from JSON text, so JSON that holds such an object
+  inside a part read as `RawValue` is refused where 1.0.154 accepted it; in
+  this workspace `RawValue` carries the `params` and `result` of JSON-RPC
+  messages and the arguments of tool calls. Two rows of `meerkat-comms` pin
+  the nested form at the plain line classifier: such a line is text, not a
+  structured payload, and it is classified without overflowing the stack at
+  the depth the advisory uses.
+
+## [0.9.21] - 2026-12-07
+
+### Breaking
+
+- **Rust callers matching `AgentError` (behavior change):** When the last provider attempt completed normally without usable output, `Agent::run` now returns `AgentError::EmptyProviderResponse` instead of a bare `AgentError::TerminalFailure`. Match `error.primary_error()` to keep matching the machine terminal and its `retry_exhausted` cause. A truncated stream, overload, or refusal keeps its previous variant. The display and wire classifications do not change.
+
+- **Rust hosts resolving next-run instructions:** Drop `transcript_is_system_prefix` when constructing `SessionDocumentInput::ResolveRunStartInstructions` (Core and schema) or `generated::session_document::inputs::ResolveRunStartInstructions` (kernel), and when calling `SessionDocumentMachineAuthority::resolve_run_start_instructions`. A binding that supports additional System rows only at the beginning of a request no longer defers an instruction because the transcript contains conversation. `InstructionDeferReason::LeadingPrefixOnly` is removed from `meerkat_core` (including `session_document`), `meerkat_machine_schema::catalog::dsl::session_document` and `meerkat_machine_kernels::generated::session_document`. The remaining `InstructionDeferReason::LoweringUnavailable` has implicit Rust discriminant 0 instead of 1. In contrast, `TransitionId::ResolveRunStartInstructionsDeferredLeadingPrefix` keeps its published position in the kernel; the transition no longer fires.
+
+- **Rust hosts matching `SessionDocumentMachine` guidance:** Compared with 0.9.19, exhaustive matches need arms for the following variants, or a wildcard. The public machine types are in `meerkat_core::session_document`, `meerkat_machine_schema::catalog::dsl::session_document` and `meerkat_machine_kernels::generated::session_document`.
+  - Inputs: `SessionDocumentInput` (Core and schema), `SessionDocumentInputVariant` (schema), `Input` and `InputKind` (kernel) gain `RecoverSessionGuidance`, `ObserveGuidanceAtBuild`, `GiveGuidanceAtRunStart`, `FoldGuidance`, `CarryGuidanceAtFork`, `ReplaceGuidancePrompt` and `CloseGuidanceAtRunStart`.
+  - Effects: `SessionDocumentEffect` (Core and schema), `SessionDocumentEffectVariant` (schema), `Effect` and `EffectKind` (kernel) gain `SessionGuidanceRecovered`, `GuidanceGiven`, `GuidanceKept`, `GuidanceDeferred`, `GuidanceUnavailable`, `GuidanceNotApplicable` and `GuidanceNotNeeded`.
+  - The kernel's `TransitionId` gains the following variants after the last one 0.9.19 published, `AuthorizeActivationBodyRetirement`:
+    - `RecoverSessionGuidance`, `ObserveGuidanceAtBuildBorn`, `ObserveGuidanceAtBuildHeld`, `ObserveGuidanceAtBuildOwedAfterFold`, `ObserveGuidanceAtBuildOwed`, `ObserveGuidanceAtBuildGovernedHost`, `ObserveGuidanceAtBuildSkillsUnavailable`, `ObserveGuidanceAtBuildNotApplicable`, `ObserveGuidanceAtBuildNothingDue`;
+    - `GiveGuidanceAtRunStart`, `GiveGuidanceAtRunStartUnresolved`, `GiveGuidanceAtRunStartNothingDue`, `FoldGuidance`, `FoldGuidanceNothingFolded`, `CarryGuidanceAtForkOwed`, `CarryGuidanceAtForkKept`, `ReplaceGuidancePromptOwed`, `ReplaceGuidancePromptKept`;
+    - `ObserveGuidanceAtBuildOwedAtFirstRun`, `CloseGuidanceAtRunStartGovernedHost`, `CloseGuidanceAtRunStartSkillsUnavailable`, `CloseGuidanceAtRunStartNothingClosed`.
+  - Complete struct literals of the schema's `SessionDocumentMachineState` and the kernel's `State` must supply four new fields: `session_guidance_version`, `session_guidance_digest`, `session_guidance_rendering` and `session_guidance_status`. These are not public fields of Core's state. The public session guidance status reports the source digest, not the digest of the rendering delivered to the model.
+
+- **Rust hosts serving standalone councils:** A `MobSessionService` decorator that previously relied on the session ID should forward `MobSessionService::standalone_tool_caller_actor` to its inner service. The provided default supplies no witness: existing implementations compile, but cannot attest a standalone caller by default. To allocate an ID before creating a fresh session, use `SessionBuildOptions::mint_fresh_session()`. `mint_session_with_id(id)` and a standalone session restored after a process restart do not establish that evidence. This changes admission to a new council, not participation in an already admitted council. A spawn from such a session (`delegate`, `mob_spawn_member`) is unaffected: its child's tools stay capped by what the session itself sees.
+
+- **Rust hosts driving mob store restoration:** `MobStoreRestoreLifecycleMachine` schema version 8 records the latest begin number. `MobStoreRestoreLifecycleMachineState` (in `meerkat_machine_schema::catalog::dsl::mob_store_restore_lifecycle`, also re-exported by `meerkat_mob::machines::mob_store_restore_lifecycle`) and the kernel's `generated::mob_store_restore_lifecycle::State` gain the public field `begin`. Supply `begin` on `MobStoreRestoreLifecycleInput::Census` (formerly a unit variant), `Declare`, `Register`, `RequestLoad`, `RequestRetry`, `ReleaseHeld` and `RequestCreate`, and on the corresponding kernel `Input` payloads. Exhaustive matches must handle `MobStoreRestoreRefusal::BeginNotAhead`. The kernel's `TransitionId` gains eleven variants: `CensusDormantBeginNotAhead`, `RegisterDormantBeginNotAhead`, `RegisterManagedHostHandleBeginNotAhead`, `RegisterManagedHostHandleOverEndedBeginNotAhead`, `DeclareDormantBeginNotAhead`, `RequestLoadDormantBeginNotAhead`, `RequestLoadDormantDemandBeginNotAhead`, `RequestRetryQuarantinedBeginNotAhead`, `ReleaseHeldManagedBeginNotAhead`, `RequestCreateDormantBeginNotAhead` and `RequestCreateDormantLaunchBeginNotAhead`. Each of the eleven is declared next to the transition of the same input and state, between variants 0.9.20 published, so in `generated::mob_store_restore_lifecycle` the implicit discriminant of every published variant after `CensusDormant` moves up (`TransitionId::*`): by one from `CensusQuarantined` to `RegisterDormant`, rising to eleven from `RequestCreateDormantLaunchHoldsAMob` to `ReadStopCreating`. Code that casts one of these values to an integer, or keeps such a number, reads another one; matching by name and the serialized names are unchanged.
+
+### Added
+
+- **Count inference requests separately from token usage.** Rust callers can use `Agent::run_counted`, `run_pending_counted` or `resume_run_counted`. The companion result reports `Some(0)` when no request was dispatched and `None` when the whole run could not be observed. A transport failure can count even if the provider reports no usage. The stored and wire `RunResult` have not changed. See [usage accounting](docs/reference/usage-accounting.mdx).
+
+- **Distinguish an empty provider response from a broken stream.** A natural stop without usable output carries the stable `empty_provider_response` cause. Rust callers can read `AgentError::provider_error_cause()` on the returned error itself, `LlmProviderError::cause()` on the attempt, or `TurnErrorMetadata::provider_error_cause()` on the terminal record. A truncated stream or a refusal does not acquire that cause.
+
+- **Change a durable agent's instructions without replacing its session.** A pending instruction takes effect at the next fresh run when the model binding can carry an additional System row. A binding that needs all such rows at the start gets the instruction there in the model request; stored history stays in order. Resuming an interrupted run does not apply pending changes, and replaying history does not deliver them. See [upgrading and rolling back](docs/guides/upgrading.mdx#upgrading-to-0921) before using an older binary with the same state.
+
+- **Offer work and record who is responsible for it.** A WorkGraph order lets another party accept or decline work; offering an item does not transfer its claim before acceptance. A responsibility register records who is responsible, who was consulted and who may rule. Repeating a request with its original key does not grant access to the old answer: the reader must still be entitled to it. Closing an order as `completed` requires evidence recorded on its work item; result text alone is not enough. Work-order guidance due at a fresh run is not supplied again on an interrupted resume. A fork that retains only part of the delivered guidance does not count as having received the whole thing. See [work orders in Meta](meta/docs/guides/work-orders.mdx) and the [responsibility register](docs/reference/workgraph-reference.mdx#responsibility-register).
+
+- **Choose individual tools for one durable agent.** Saving a choice affects that agent's next build; it does not edit its shared profile, change a sibling or update the tools of an already running actor. Inherited restrictions and the tools the host actually offers still apply. Meta's Console exposes the choice in **New agent** and **Edit agent**. The storage doctor counts stored identity rows with choices, not distinct tools or tools currently live. See [Tools of one agent](meta/docs/guides/console.mdx#tools-of-one-agent) for the editor and its permission requirements.
+
+- **Retire a memory record before purging its content in Meta.** Forget removes the record from future recall. With Meta's bundled SQLite store, keep the retired revision ID from the successful forget response; purge uses that ID, not the stable record ID. Purge blanks stored content, not transcripts, backups or SQLite journal pages. See [removing and purging records](meta/docs/concepts/memory.mdx#removing-and-purging-records). Hosts can also [limit where the steward writes](meta/docs/concepts/memory.mdx#where-the-memory-steward-writes) with `agent_memory.steward.write_scopes` (`all`, `identity` or `own_identity`). This does not limit what the steward reads.
+
+- **Restrict the source mobs of a temporary council.** An inline member profile can deny `council outside <mob> <mob> ...` to restrict where its convener may draw participants from. The list grants no authority over a named mob and does not prevent the member from participating in someone else's council. The host checks the current member seat or evidence from the original standalone actor before creating a council; a supplied session ID or restored standalone session is not that evidence. See [temporary councils](docs/guides/temporary-councils.mdx#standalone-sessions-and-rust-hosts) for Rust host and restart behavior.
+
+### Fixed
+
+- **WorkGraph rollback correction to the 0.9.20 notes:** A realm with no waits can still have a `workgraph` schema that 0.9.19 cannot open. Enabling named audiences advances it to version 5, independently of waits, orders or register entries. To preserve a rollback point, stop all writers and back up the complete realm before upgrading. See the [upgrade guide](docs/guides/upgrading.mdx#workgraph-waits-what-to-know-before-you-roll-back).
+
+- Native model clients disable reqwest retries for ordinary requests as well as authorization-checked requests. An explicit provider or agent retry can still send another request; the HTTP client no longer makes that decision. Browser transport is unchanged.
+
+- Anthropic, Gemini, OpenAI Responses and OpenAI-compatible Chat now treat `$ref` inside a tool parameter's default or example as data, not as a reference to resolve. A tool can also have a property named `$ref`. Actual schema references still follow each provider's rules.
+
+- Two MCP schedule deliveries for the same stored session now wait for its
+  restore before checking readiness, so the second occurrence is not failed
+  while the first delivery is still attaching the session.
+
+## [0.9.20] - 2026-12-05
+
 ### Breaking
 
 - **GPT Live:** If the provider cannot confirm whether it received a context update and the caller has already started closing the channel, the host finishes the close without retrying the update or registering a replacement channel. On a channel that is still open, the host can register a replacement; the provider connection requires a new WebRTC offer from the client. In `meerkat-machine-kernels`, `generated::meerkat::TransitionId` gains three variants: `ResolveLiveContextAppendAmbiguousRevokedIdle`, `ResolveLiveContextAppendAmbiguousRevokedAttached` and `ResolveLiveContextAppendAmbiguousRevokedRunning`. Rust callers that match this enum exhaustively need to handle these variants. No existing variant moves, and no wire or stored format changes.
@@ -811,7 +931,7 @@ them.
 
   Some causes do not pass by themselves: they stand for good, or for as long as what they name stays. `live_channel_unread` passes by itself once a member's live channel has closed and the rows its close left have been written (the session machine now holds that replay as a fact); it stays when that replay did not end cleanly, until another live channel is opened on that session (the cause follows the channel opened last) or the session is registered anew. `session_exit_unread` stands on every observation of a mob whose session service cannot say which of its removed session actors are still exiting: the session services shipped here answer that read, a host's own wrapper of `MobSessionService` has to forward the new defaulted method `removed_actor_exits_read` to the service it wraps (its default answers that it cannot say), and the browser runtime (wasm32) cannot answer it, so a mob there never reads `idle`. `detached_work_lost` stands for the rest of the life of the mob's actor once one task the mob owned ended without settling its work (nothing read later can show that what it had started is done); a mob loaded anew starts without it. `owned_mob_members_unread` stands in the mob's own observation for as long as a session of this mob holds a seated member of another mob: from that member's seating by a member of this mob until the member ends or until the session that seated it is registered anew (the mob unloaded and loaded again, a restart), whichever comes first. So by its own observation a mob whose members create or own members in other mobs does not read `idle` while one of its sessions holds one of those, and after such a new registration it can read `idle` while the member is still seated in its own mob; `mob/standing` and the `standing` of `mob_list_members` read the mobs the mob's members own or created as well, before and after such a new registration: they can answer `idle` or `busy` over all of them, and they answer `unknown` with this cause where one of those mobs could not be read (see "A mob whose members own quiet mobs can stand idle"). `aborted_task_left_work` stands until the session the aborted task concerned is no longer registered with the runtime: for a member that stays, as long as it stays registered. And a mark for a session that no member read of the observation covers (its member has left the roster, or is not read from here) ends only on the runtime's own answer about that session, asked through a member hosted in this process: while the mob hosts no member here such a mark stands (`aborted_task_left_work`, `previous_attachment_cleanup`, `inputs_owed_to_no_registration`, and `peer_delivery_unconfirmed` once the marked inbox is gone). One case needs no such answer: the marks of a member this mob retired end when that retirement has archived the member's session, so a mob whose last member was retired (a delegation's mob after its helper, for one) does not keep them; a retirement that only released the member's runtime, and one that has not ended, end no mark.
 
-  - Rust: `MobIdleObservation::standing()` answers a `MobStanding` (`Busy`, `Idle`, `Finished(MobFinished)`, `Closed(MobAdmissionCloseReason)`, `Stopped`, `Unknown(MobUnread)`). The observation gains the fields `phase`, `machine_held` (`MobMachineHeld`), `accounted` (`MobAccountedWork`) and `unread` (`MobUnread`, whose `causes()` yields each `MobUnknownCause` and whose `is_none()` says that everything was read). `is_idle()`, `busy` and `admission_closed` are unchanged; the idle close decides on its four counts as before and now also on the mob's open work guards (under Fixed, the entry on a close under work that has left its caller); `is_idle()` is true wherever the standing is idle, and also for a stopped or completed mob. `MobHandle::observe_idle()` may now wait under a fixed bound: it asks a store about a member whose session the runtime does not hold, for two seconds at most in one observation. `Idle`, `accounted`, the causes after the first three and the fields of `machine_held` whose documentation says so are provisional: they serve observation only and may change in a later release.
+  - Rust: `MobIdleObservation::standing()` answers a `MobStanding` (`Busy`, `Idle`, `Finished(MobFinished)`, `Closed(MobAdmissionCloseReason)`, `Stopped`, `Unknown(MobUnread)`). The observation gains the fields `phase`, `machine_held` (`MobMachineHeld`), `accounted` (`MobAccountedWork`) and `unread` (`MobUnread`, whose `causes()` yields each `MobUnknownCause` and whose `is_none()` says that everything was read). `is_idle()`, `busy` and `admission_closed` are unchanged; the idle close decides on its four counts as before and now also on the mob's open work guards (under Fixed, the entry on a close under work that has left its caller); `is_idle()` is true wherever the standing is idle, and also for a stopped or completed mob. `MobHandle::observe_idle()` may now wait under a fixed bound: it asks a store about a member whose session the runtime does not hold, for two seconds at most in one observation. It does not ask a member while a delivery to that member is held before its admission: the held delivery is already counted, so the observation answers without waiting behind the write that holds the member's session. `Idle`, `accounted`, the causes after the first three and the fields of `machine_held` whose documentation says so are provisional: they serve observation only and may change in a later release.
   - JSON-RPC: `mob/standing` (`MobIdParams` to `MobStandingResult`: `mob_id`, `standing`, and where they apply `reason`, `causes` and `counts`, the idle close's four counts as diagnostics). It reads without loading the mob: a mob that is not served answers why (`dormant`, `loading`, `unloading`, `held`, `quarantined`, `changed`, `set_incomplete`, `absent`) without counts. From the host's own record, also without counts: a mob that is not loaded and that the record says is stopped answers `stopped`, and a mob this host process destroyed answers `finished` with `destroyed`. Limit: a mob that completed and was then unloaded reads `dormant`; finished is told only while it is loaded or, for a destroy, until this process restarts (a destroyed mob reads `absent` after one). Like `mob/list` it needs the console owner. The observation is one command on the mob's actor loop; if the actor does not answer within five seconds (`MOB_STANDING_ANSWER_BOUND`) the answer is `unknown` with the cause `observation_timed_out` and no counts, a typed answer and not an error. An actor that refuses the read or cannot be asked reads `unknown` with the cause `observation_failed`, on `mob/standing` and in the `standing` of `mob_list_members` alike; `mob/standing` answers an error only for the read's own refusals (a caller without the list scope, or a host that is standing down). The three vocabularies (`standing`, `reason`, `causes`) may grow: a word a client does not know is kept as it was sent and is to be treated as unknown, never as idle. In the Rust contracts crate each of the three decodes such a word as `Unrecognized` with the value as sent and writes it back the same. The method catalog and `rpc-methods.json` list `mob/standing` after the methods of the last release, with the other methods added since; on main it stood among the released mob methods before. The move changes neither its behaviour nor its wire form.
   - SDKs: `MeerkatClient.mob_standing(mob_id)` (Python) and `client.mobStanding(mobId)` (TypeScript), with the generated `MobStandingResult` types.
   - Agent tools: `mob_list_members` takes `include_standing` (default false). With it, and with manage scope over the mob, the result also carries the mob's `standing` (the same words, with one sentence). The list itself reads the roster and does not observe the mob: asking costs the mob one step of its actor loop, so it is not done on every list. A caller without manage scope is told about its own members only, asked or not. An actor that refuses the read or does not answer in time reads `unknown` with that cause.
@@ -1992,6 +2112,8 @@ them.
 
 - `meerkat-mob`: when a local, runtime-backed turn-driven member is spawned with a first message, its membership and that message are recorded together. If the process ends before the first turn is admitted, the next start submits the recorded message. If the runtime already admitted the turn, recovery uses that input rather than submitting a second one. A successful spawn still answers at admission, without waiting for the turn to finish. A spawn without a first message records no kickoff, and a placed member's first turn still goes to its host.
 
+  That first message is now the member's kickoff, so its wired peers are told of it, as an autonomous member's peers are: a peer wired to the member when its first turn is admitted receives the lifecycle notice `mob.kickoff_starting`, and `mob.kickoff_started` when the turn ends (`mob.kickoff_failed` or `mob.kickoff_cancelled` if it does not complete). Before, a turn-driven member's first message sent its peers nothing. A kickoff notice is shown to the receiving agent and wakes it, whatever the peer's runtime mode, so each notice costs the peer a model turn (one provider request per notice in the Web SDK's mob comms row): a member spawned with a first message while it has k wired peers adds up to 2k peer turns, and N members wired to each other by a role rule and spawned one after another with first messages add up to N(N-1). A member spawned without a first message, or wired after its first turn has ended, sends none.
+
   On upgrade, callers that resend the first message as ordinary work after losing a spawn reply should stop doing so for spawns made by this version. That send is a separate turn and can run in addition to the recovered first turn. This does not restore messages that an older version never recorded.
 
 - `meerkat-mob`: a spawn records the kickoff it owes with the member's row. A local spawn of an autonomous member wrote its `MemberSpawned` row at its admission and the pending row of its kickoff later, in its activation, after a step that runs off the mob's actor. A process that ended between the two left the member in the journal with no kickoff: the next start seated it, nothing woke it, and its first prompt never ran.
@@ -2124,6 +2246,10 @@ them.
     creates while the ledger's tables are in the file gets no record: the
     next opted-in start closes that binding, and an operator's
     reconciliation opens it.
+
+### Known limitations
+
+- **Cold resume cost of a compacted session:** A cold resume of a compacted session verifies the content digest of each retained rewrite's replacement once. A replacement holds the summary row and every row the compaction kept after it. The digest work of a resume therefore grows with the number of retained rewrites times the rows each one kept, not with the live transcript alone.
 
 ## [0.9.19] - 2026-11-26
 
@@ -57332,7 +57458,9 @@ tag, so its comparison link uses v0.3.0 as the exact ancestry base.
 
 Initial development release.
 
-[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.19...HEAD
+[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.21...HEAD
+[0.9.21]: https://github.com/lukacf/meerkat/compare/v0.9.20...v0.9.21
+[0.9.20]: https://github.com/lukacf/meerkat/compare/v0.9.19...v0.9.20
 [0.9.19]: https://github.com/lukacf/meerkat/compare/v0.9.18...v0.9.19
 [0.9.18]: https://github.com/lukacf/meerkat/compare/v0.9.17...v0.9.18
 [0.9.17]: https://github.com/lukacf/meerkat/compare/v0.9.16...v0.9.17

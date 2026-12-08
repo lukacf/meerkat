@@ -16,6 +16,7 @@ pub mod factory_handle;
 pub mod guards;
 pub mod hygienist;
 pub mod own_memory_only;
+pub(crate) mod prompt_render;
 pub mod records;
 pub mod review;
 pub mod secrets;
@@ -79,6 +80,7 @@ pub use steward::{
     DreamOutcome, DreamRun, FactoryStewardHandle, MemoryConflictBridge, MemoryGatingBridge,
     MobPurposeSource, PromotionGateResolver, SessionStoreEvidenceResolver, StewardClientHandle,
     StewardConfig, StewardEngine, StewardError, StewardProfile, StewardTriggers,
+    StewardWriteScopes,
 };
 pub use taint::{
     CompactionResetSink, ContentTrustConfig, LlmWriteGate, MemberAgentEventSink,

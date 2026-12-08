@@ -1023,7 +1023,14 @@ impl IdentityDecisions {
                     || target.entry.profile.clone(),
                     |change| change.to.as_str().to_owned(),
                 );
-                vec![AgentTools::new(update.identity.as_str(), profile)]
+                let agent = AgentTools::new(update.identity.as_str(), profile);
+                // An update that carries the set the agent's record holds
+                // shows it to whoever decides.
+                vec![if update.carries_tools(&target.entry.tool_overrides) {
+                    agent.carrying(target.entry.tool_overrides)
+                } else {
+                    agent
+                }]
             }
             RequestAction::Remove { identity, .. }
             | RequestAction::Archive { identity, .. }
@@ -1099,7 +1106,32 @@ impl IdentityDecisions {
         operation_id: &OperationId,
         normalized: &NormalizedRequest,
     ) -> IdentityOutcome {
-        match self.hold_or_refuse(mob, operation_id, normalized).await {
+        self.hold_change(
+            mob,
+            operation_id,
+            &normalized.request,
+            &normalized.plan.outcome,
+            normalized.plan.timeout_ms,
+        )
+        .await
+    }
+
+    /// [`Self::hold`] for a change by its parts: the request, the outcome
+    /// the host's rules give it and the decision's timeout. A change of an
+    /// agent's tools alone is held through here: its plan names no change
+    /// class, so it is no [`NormalizedRequest`].
+    pub(crate) async fn hold_change(
+        &self,
+        mob: &MobHandle,
+        operation_id: &OperationId,
+        request: &IdentityRequest,
+        outcome: &PlannedOutcome,
+        timeout_ms: u64,
+    ) -> IdentityOutcome {
+        match self
+            .hold_or_refuse(mob, operation_id, request, outcome, timeout_ms)
+            .await
+        {
             Ok(outcome) => outcome,
             Err(refusal) => IdentityOutcome::Refused(refusal),
         }
@@ -1109,9 +1141,11 @@ impl IdentityDecisions {
         &self,
         mob: &MobHandle,
         operation_id: &OperationId,
-        normalized: &NormalizedRequest,
+        request: &IdentityRequest,
+        outcome: &PlannedOutcome,
+        timeout_ms: u64,
     ) -> Result<IdentityOutcome, IdentityRefusal> {
-        let PlannedOutcome::RequireApproval { approver_id } = &normalized.plan.outcome else {
+        let PlannedOutcome::RequireApproval { approver_id } = outcome else {
             return Err(IdentityRefusal::new(IdentityRefusalKind::Unsupported {
                 feature: "a held decision for a change no person decides".to_owned(),
             }));
@@ -1127,7 +1161,6 @@ impl IdentityDecisions {
                 ),
             );
         }
-        let request = &normalized.request;
         let binding = Binding::of(self.subject_key(mob, operation_id)?, operation_id, request)?;
         // One operation id names one change: a decision that holds it, of
         // whichever kind, answers it, and another request under it is
@@ -1178,7 +1211,7 @@ impl IdentityDecisions {
             body,
             requester,
             approver_id,
-            now_ms.saturating_add(normalized.plan.timeout_ms),
+            now_ms.saturating_add(timeout_ms),
             rendering,
             renderer,
         )

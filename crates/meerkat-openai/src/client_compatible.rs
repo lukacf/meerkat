@@ -24,7 +24,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::client::{OpenAiReplayProjectionMode, project_openai_replay_messages_for_capabilities};
+use crate::client::{
+    OpenAiReplayProjectionMode, ensure_additional_properties_false,
+    project_openai_replay_messages_for_capabilities,
+};
 
 /// How long the chat-completions stream keeps reading after a finish reason has
 /// been latched, before it calls the end of the trailer.
@@ -902,30 +905,6 @@ fn trim_v1_suffix(base_url: &str) -> String {
         .to_string()
 }
 
-fn ensure_additional_properties_false(value: &mut Value) {
-    match value {
-        Value::Object(obj) => {
-            let is_object_type = match obj.get("type") {
-                Some(Value::String(t)) => t == "object",
-                Some(Value::Array(types)) => types.iter().any(|t| t.as_str() == Some("object")),
-                _ => obj.contains_key("properties") || obj.contains_key("required"),
-            };
-            if is_object_type && !obj.contains_key("additionalProperties") {
-                obj.insert("additionalProperties".to_string(), Value::Bool(false));
-            }
-            for child in obj.values_mut() {
-                ensure_additional_properties_false(child);
-            }
-        }
-        Value::Array(items) => {
-            for item in items.iter_mut() {
-                ensure_additional_properties_false(item);
-            }
-        }
-        _ => {}
-    }
-}
-
 impl OpenAiCompatibleClient {
     async fn send_chat_request(
         &self,
@@ -968,11 +947,12 @@ impl OpenAiCompatibleClient {
             .json(body)
             .build()
             .map_err(Self::map_send_error)?;
-        let response = http::execute_with_authorization(
+        let response = http::execute_with_authorization_counted(
             http,
             request,
             check.as_ref(),
             diagnostics,
+            prepared.and_then(PreparedLlmRequest::model_request_counter),
             Self::map_send_error,
         )
         .await?;
@@ -1090,6 +1070,7 @@ impl OpenAiCompatibleClient {
                                 message: error.to_string(),
                             })?;
                     }
+                    let dispatch = http::response_model_request_dispatch(&response);
                     let stream_result = if (200..=299).contains(&status_code) {
                         Ok(response.bytes_stream())
                     } else {
@@ -1288,6 +1269,14 @@ impl OpenAiCompatibleClient {
                                         ),
                                     ),
                                 };
+                                if let Some(dispatch) = &dispatch {
+                                    let mut report = meerkat_core::ModelRequestTokenUsage::new(event_usage.prompt_tokens, event_usage.completion_tokens);
+                                    report.total_tokens = event_usage.total_tokens;
+                                    report.cache_read_tokens = usage.cache_read_tokens;
+                                    report.cache_creation_tokens = usage.cache_creation_tokens;
+                                    report.reasoning_tokens = reasoning_tokens;
+                                    dispatch.record_reported_usage(report);
+                                }
                                 chunk_yielded.set(true);
                                 yield LlmEvent::UsageUpdate {
                                     usage: meerkat_core::TurnUsage::try_from_usage(usage)
@@ -1532,6 +1521,10 @@ impl OpenAiCompatibleClient {
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl LlmClient for OpenAiCompatibleClient {
+    fn counts_model_requests(&self, _request: &PreparedLlmRequest) -> bool {
+        cfg!(not(target_arch = "wasm32"))
+    }
+
     async fn prepare_controller_credential(&self) -> Result<(), meerkat_core::auth::AuthError> {
         match &self.authorizer {
             Some(authorizer) => authorizer.prepare_request().await,
@@ -1596,11 +1589,8 @@ impl LlmClient for OpenAiCompatibleClient {
         let projected = self.project_replay_messages_for(messages, continuity.as_ref())?;
         let projection = match &continuity {
             Some(continuity) => {
-                let decision = crate::client::OpenAiReplayDecision::freeze(
-                    continuity.issuer(),
-                    messages,
-                    &projected,
-                );
+                let decision =
+                    crate::client::OpenAiReplayDecision::freeze(continuity, messages, &projected);
                 meerkat_llm_core::LlmReplayProjection::new(projected)
                     .with_replay_witness(decision.witness())
             }
@@ -6023,7 +6013,13 @@ mod tests {
             vec![Message::User(UserMessage::text("hello".to_string()))],
         );
 
-        let events: Vec<_> = client.stream(&request).collect().await;
+        let counter = meerkat_core::ModelRequestCounter::default();
+        let projection = client
+            .project_replay_request(&request.messages)
+            .expect("replay");
+        let prepared = PreparedLlmRequest::from_projection(request, projection)
+            .with_model_request_counter(counter.clone());
+        let events: Vec<_> = client.stream_prepared(&prepared).collect().await;
         let usage = events
             .into_iter()
             .filter_map(Result::ok)
@@ -6032,6 +6028,11 @@ mod tests {
                 _ => None,
             })
             .expect("usage update");
+        let mut report = meerkat_core::ModelRequestTokenUsage::new(Some(100), Some(2));
+        report.cache_read_tokens = Some(80);
+        report.cache_creation_tokens = Some(20);
+        assert_eq!(counter.count(), Some(1));
+        assert_eq!(counter.observed_requests()[0].reported_usage, Some(report));
         assert_eq!(usage.input_tokens, 100);
         assert_eq!(usage.output_tokens, 2);
         assert_eq!(usage.cache_read_tokens, Some(80));

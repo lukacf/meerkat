@@ -4810,10 +4810,11 @@ This operational method is served over SDK/stdin, not `POST /console/rpc`.
 `allowed_with_audit`, `pending_approval`, or `safe_draft`; `pending_id` and
 `fallback_reason` are nullable.
 
-A candidate launch (`mob_composition.authority = "candidate"`) refuses this
-method in every risk tier, before its params are read, with `-32047`
+On main after Meta 0.9.21, a candidate launch (`mob_composition.authority =
+"candidate"`) refuses this method in every risk tier, before its params are read, with `-32047`
 `candidate_launch`: the record of an evaluation is the authoritative
-launch's to make, so a candidate gives none.
+launch's to make, so send the evaluation there. In 0.9.21 a candidate
+refused only R3 evaluations that named an approval route.
 
 ### `meta/gating/decide`
 
@@ -5046,7 +5047,7 @@ not a rejection.
 
 List all pending gated actions awaiting approval.
 
-On a candidate launch (`mob_composition.authority = "candidate"`) this list
+On main after Meta 0.9.21, on a candidate launch this list
 and `meta/gating/audit` show the stored gating state as it is. A candidate
 applies no deadline, so a request whose deadline has passed is still listed,
 with no timeout row in the audit, until the authoritative launch applies it.

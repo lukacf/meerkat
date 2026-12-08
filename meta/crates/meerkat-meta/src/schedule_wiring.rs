@@ -2764,10 +2764,14 @@ impl EndedHolderFires {
         mob_id: &str,
         member: &str,
     ) -> ReadUpTo {
+        // Before the roster is read: a mob created under the id from here
+        // on is not the mob whose member and journal this read holds, and
+        // the record then notes none of its rows.
+        let admitted_before = owners.creates_admitted();
         match self.held_now(mob_id, member).await {
             HeldNow::Member(generation, journal) => {
                 match owners
-                    .read_on_up_to(&journal, mob_id, member, generation)
+                    .read_on_up_to(&journal, mob_id, member, generation, &admitted_before)
                     .await
                 {
                     Ok(crate::private_owners::ReadOn::Read) => ReadUpTo::Read,

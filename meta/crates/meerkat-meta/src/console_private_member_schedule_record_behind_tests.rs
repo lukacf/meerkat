@@ -1053,6 +1053,117 @@ async fn a_fire_is_kept_while_its_mob_does_not_say_in_time_who_holds_the_name() 
     launch.finish().await;
 }
 
+/// The mob of a fire does not hand over a page of its journal: the read the
+/// record makes for the fire is waited for a bounded time, by the launch's
+/// own schedule host, and the fire is then kept. Its occurrence stays short
+/// of a terminal phase, its schedule stays stored and nothing of it is
+/// delivered. The host goes on meanwhile: a fire of another schedule, for a
+/// member the record is current about, is delivered. Once the journal
+/// answers, the kept fire is asked again under its claim and ends the
+/// schedule as the ended member's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fire_is_kept_while_its_mobs_journal_does_not_answer_and_other_fires_go_on() {
+    const EARLIER: &str = "earlier";
+    const NAME: &str = "ledger";
+    const DESK: &str = "desk";
+    const DESK_TEXT: &str = "a synthetic reminder for a member that holds its name";
+    let launch = boot("journal-silent").await;
+    let reader = HeldReader::at(&launch, EARLIER).await;
+    // A member that holds its name, and a member private to a person with
+    // a schedule: the record has noted both seatings.
+    launch.shared("planner", DESK).await;
+    let schedule = private_member_with_a_schedule(&launch, NAME, false).await;
+    journal_followed(&launch, "journal-silent-mark-1").await;
+    launch.expect(
+        seat_private(&launch, EARLIER).await && ends(&launch, EARLIER).await,
+        "an earlier private member is seated and ends",
+    );
+    launch.expect(
+        reader.holds().await,
+        "the reader is held at the earlier member's end",
+    );
+
+    // From here on the mob answers no page of its journal.
+    let owners = launch.mob().private_owners().clone();
+    owners.stall_reads_on_in_tests(true);
+    launch.expect(
+        ends(&launch, NAME).await,
+        "the private member with the schedule ends",
+    );
+    let since = launch.seen.all().len();
+    let taken_at = chrono::Utc::now();
+    launch.expect(
+        seat_shared(&launch, NAME).await,
+        "a shared member is seated under the ended member's name",
+    );
+    // A schedule for the member that holds its name, due from now on.
+    let desks = schedule_for(&launch, DESK, DESK_TEXT, 2, 0).await;
+
+    let dispatching = a_fire_dispatching(&launch, &schedule, taken_at).await;
+    let others_go_on = comes(
+        "a fire of another schedule is delivered while the journal does not answer",
+        || text_since(&launch, since, DESK_TEXT),
+    )
+    .await;
+    println!(
+        "ROW: while the journal answers no page, an occurrence of the ended member's schedule \
+         due since is dispatching: {dispatching:?}; that schedule is {:?}; its prompt reached a \
+         model request: {}; the other schedule is {:?} and its text reached a model request: \
+         {others_go_on}",
+        launch.phase(&schedule).await,
+        launch.marker_since(since),
+        launch.phase(&desks).await
+    );
+    launch.expect(
+        dispatching.is_some(),
+        "a fire whose mob's journal does not answer is kept short of a terminal phase",
+    );
+    launch.expect(
+        launch.phase(&schedule).await == Some(SchedulePhase::Active),
+        format!(
+            "the kept schedule is stored as it was (it is {:?})",
+            launch.phase(&schedule).await
+        ),
+    );
+    launch.expect(
+        !launch.marker_since(since),
+        "nothing of the kept schedule is delivered while the journal does not answer",
+    );
+    launch.expect(
+        others_go_on,
+        "the schedule host goes on to a fire of another schedule while one fire waits for its \
+         mob's journal",
+    );
+
+    // The journal answers again: the kept fire is asked again.
+    owners.stall_reads_on_in_tests(false);
+    launch.expect(
+        launch.deleted(&schedule).await,
+        format!(
+            "once the journal answers the kept fire ends the ended member's schedule (it is \
+             {:?})",
+            launch.phase(&schedule).await
+        ),
+    );
+    launch.expect(
+        reader.handed(NAME) == 0,
+        "the reader, still held, has handed over no end of the member with the schedule",
+    );
+    launch.expect(
+        !launch.marker_since(since),
+        "no model request made after the name was taken holds the ended member's schedule prompt",
+    );
+    launch.expect(
+        launch.phase(&desks).await == Some(SchedulePhase::Active),
+        format!(
+            "the other member's schedule is stored as it was (it is {:?})",
+            launch.phase(&desks).await
+        ),
+    );
+    reader.release(&launch, "journal-silent-mark-2").await;
+    launch.finish().await;
+}
+
 /// A journal a unit row reads a record from: its rows in the journal's
 /// order, `page` of them at a call at most, with the cursor each call was
 /// asked from.
@@ -1230,7 +1341,7 @@ async fn a_read_of_the_journal_on_for_a_name_is_bounded_and_notes_that_name_alon
     assert!(owners.has_not_read_up_to(UNIT_MOB, NAME, held_now));
     assert_eq!(
         owners
-            .read_on_up_to(&journal, UNIT_MOB, NAME, held_now)
+            .read_on_up_to_in_tests(&journal, UNIT_MOB, NAME, held_now)
             .await,
         Ok(ReadOn::Read),
         "the journal is read up to the member the roster holds"
@@ -1251,7 +1362,7 @@ async fn a_read_of_the_journal_on_for_a_name_is_bounded_and_notes_that_name_alon
     let noted = owners.name_seatings_noted();
     assert_eq!(
         owners
-            .read_on_up_to(&journal, UNIT_MOB, NAME, held_now)
+            .read_on_up_to_in_tests(&journal, UNIT_MOB, NAME, held_now)
             .await,
         Ok(ReadOn::Read),
         "a record that has read that far reads nothing"
@@ -1280,7 +1391,9 @@ async fn a_read_of_the_journal_on_for_a_name_is_bounded_and_notes_that_name_alon
     );
     let owners = record_of(&long.first(1)).await;
     assert_eq!(
-        owners.read_on_up_to(&long, UNIT_MOB, NAME, held_now).await,
+        owners
+            .read_on_up_to_in_tests(&long, UNIT_MOB, NAME, held_now)
+            .await,
         Ok(ReadOn::More),
         "more rows than one read takes: the read is not done"
     );
@@ -1291,7 +1404,9 @@ async fn a_read_of_the_journal_on_for_a_name_is_bounded_and_notes_that_name_alon
         "one call takes four pages"
     );
     assert_eq!(
-        owners.read_on_up_to(&long, UNIT_MOB, NAME, held_now).await,
+        owners
+            .read_on_up_to_in_tests(&long, UNIT_MOB, NAME, held_now)
+            .await,
         Ok(ReadOn::Read),
         "the next call goes on from where the first stopped"
     );
@@ -1307,7 +1422,7 @@ async fn a_read_of_the_journal_on_for_a_name_is_bounded_and_notes_that_name_alon
     owners.fail_reads_on_in_tests(1);
     assert!(
         owners
-            .read_on_up_to(&journal, UNIT_MOB, NAME, held_now)
+            .read_on_up_to_in_tests(&journal, UNIT_MOB, NAME, held_now)
             .await
             .is_err(),
         "a journal that cannot be read fails the read"
@@ -1315,7 +1430,7 @@ async fn a_read_of_the_journal_on_for_a_name_is_bounded_and_notes_that_name_alon
     assert!(owners.has_not_read_up_to(UNIT_MOB, NAME, held_now));
     assert_eq!(
         owners
-            .read_on_up_to(&journal, UNIT_MOB, NAME, held_now)
+            .read_on_up_to_in_tests(&journal, UNIT_MOB, NAME, held_now)
             .await,
         Ok(ReadOn::Read),
         "the read after the failed one is the journal's own"
@@ -1329,7 +1444,7 @@ async fn a_read_of_the_journal_on_for_a_name_is_bounded_and_notes_that_name_alon
     let owners = record_of(&without.first(1)).await;
     assert_eq!(
         owners
-            .read_on_up_to(&without, UNIT_MOB, NAME, held_now)
+            .read_on_up_to_in_tests(&without, UNIT_MOB, NAME, held_now)
             .await,
         Ok(ReadOn::Read),
         "the journal says no more of the name"
@@ -1340,7 +1455,7 @@ async fn a_read_of_the_journal_on_for_a_name_is_bounded_and_notes_that_name_alon
     );
     assert_eq!(
         owners
-            .read_on_up_to(&without, UNIT_MOB, NAME, held_now)
+            .read_on_up_to_in_tests(&without, UNIT_MOB, NAME, held_now)
             .await,
         Ok(ReadOn::Read)
     );

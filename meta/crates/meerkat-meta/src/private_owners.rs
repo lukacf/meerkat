@@ -1492,6 +1492,10 @@ struct Inner {
     /// ([`PrivateOwners::read_on_rows_a_page_in_tests`]).
     #[cfg(test)]
     read_on_rows_a_page: std::sync::atomic::AtomicUsize,
+    /// Test builds only: while set, a page of a read on for a name is not
+    /// answered ([`PrivateOwners::stall_reads_on_in_tests`]).
+    #[cfg(test)]
+    reads_on_stall: std::sync::atomic::AtomicBool,
     /// Test builds only: where the seed stands still, once a test asked for
     /// it, after the mob set answered which mobs it manages.
     #[cfg(test)]
@@ -3254,6 +3258,17 @@ impl PrivateOwners {
         self.inner
             .read_on_rows_a_page
             .store(rows, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test builds only: while `stalled`, a page of a read of a mob's
+    /// journal on for a name is not answered, as by a mob whose actor does
+    /// not answer ([`Self::read_on_up_to`]); a read that begins once it is
+    /// cleared is the journal's own again.
+    #[cfg(test)]
+    pub(crate) fn stall_reads_on_in_tests(&self, stalled: bool) {
+        self.inner
+            .reads_on_stall
+            .store(stalled, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Test builds only: how many of the reads
@@ -5492,6 +5507,12 @@ impl PrivateOwners {
     /// next read for it starts there, also where the caller stopped waiting
     /// for this one.
     ///
+    /// `admitted_before` is what [`Self::creates_admitted`] answered before
+    /// the caller read `held_now` from the mob's roster: `log` and the
+    /// member are that mob's. Where a create under the mob's id was
+    /// admitted since, the rows `log` holds are an earlier mob's and are
+    /// not noted ([`Self::note_a_journal_step_of`]), and no cursor is kept.
+    ///
     /// # Errors
     /// The journal could not be read.
     pub(crate) async fn read_on_up_to(
@@ -5500,6 +5521,7 @@ impl PrivateOwners {
         mob_id: &str,
         name: &str,
         held_now: meerkat_mob::Generation,
+        admitted_before: &CreatesAdmitted,
     ) -> Result<ReadOn, String> {
         if !self.has_not_read_up_to(mob_id, name, held_now) {
             return Ok(ReadOn::Read);
@@ -5521,9 +5543,6 @@ impl PrivateOwners {
             mob_id.to_string(),
             crate::member_comms_id::logical_memory_identity(name),
         );
-        // Before the journal is read: a mob created under the id from here
-        // on is not the mob whose rows this read holds.
-        let admitted_before = self.creates_admitted();
         let noted = self.with_holders(mob_id, name, |holders| {
             holders
                 .and_then(|holders| holders.0.last())
@@ -5540,6 +5559,15 @@ impl PrivateOwners {
         let mut cursor = noted.max(reached);
         let mut ended = ReadOn::More;
         for _ in 0..READ_ON_PAGES {
+            #[cfg(test)]
+            if self
+                .inner
+                .reads_on_stall
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                // As a mob whose actor does not answer the page.
+                std::future::pending::<()>().await;
+            }
             let Some((steps, next)) = log.spawns_after(cursor, self.read_on_page()).await? else {
                 ended = ReadOn::Read;
                 break;
@@ -5547,19 +5575,35 @@ impl PrivateOwners {
             cursor = next;
             for step in steps {
                 if crate::member_comms_id::logical_memory_identity(&step.member) == key.1 {
-                    self.note_a_journal_step_of(&step, &admitted_before);
+                    self.note_a_journal_step_of(&step, admitted_before);
                 }
             }
             // Kept page by page: a caller that stops waiting for this read
             // (a fire waits a bounded time for its mob) loses no page it
             // has noted, and the next read goes on from here.
-            self.keep_the_read_on(key.clone(), cursor, &admitted_before);
+            self.keep_the_read_on(key.clone(), cursor, admitted_before);
             if !self.has_not_read_up_to(mob_id, name, held_now) {
                 ended = ReadOn::Read;
                 break;
             }
         }
         Ok(ended)
+    }
+
+    /// Test builds only: [`Self::read_on_up_to`] for a caller that holds
+    /// the member's generation already and takes the count of the creates
+    /// admitted here, before anything else.
+    #[cfg(test)]
+    pub(crate) async fn read_on_up_to_in_tests(
+        &self,
+        log: &dyn MemberSpawnLog,
+        mob_id: &str,
+        name: &str,
+        held_now: meerkat_mob::Generation,
+    ) -> Result<ReadOn, String> {
+        let admitted_before = self.creates_admitted();
+        self.read_on_up_to(log, mob_id, name, held_now, &admitted_before)
+            .await
     }
 
     /// How many rows one page of a read on holds ([`Self::read_on_up_to`]):

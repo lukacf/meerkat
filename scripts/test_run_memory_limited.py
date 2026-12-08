@@ -380,17 +380,19 @@ class RunMemoryLimitedTests(unittest.TestCase):
         self.assertTrue(any("runs without a memory limit" in line for line in said), said)
         self.assertIsNone(machine.limit())
         # The summary is written for a build that failed too, and says what
-        # the build ran without.
+        # the build ran without, after a blank line: the readings' summary
+        # ends in a list, and Markdown joins a line that follows a list item
+        # directly to that item.
         summary = machine.summary.read_text()
         self.assertIn(f"### {LABEL}: memory during the build step", summary)
-        self.assertIn("\nThe build ran without a memory limit: the swap could not be topped up (sudo is not available "
-                      "without a password).\n", summary)
+        self.assertIn("\n\nThe build ran without a memory limit: the swap could not be topped up (sudo is not "
+                      "available without a password).\n", summary)
 
     def test_without_a_summary_file_the_summary_goes_to_the_log(self):
         result = self.machine(sudo="refuse").run("sh", "-c", "exit 4", summary=False)
         self.assertEqual(result.returncode, 4)
         self.assertIn(f"### {LABEL}: memory during the build step", result.stdout)
-        self.assertIn("\nThe build ran without a memory limit: the swap could not be topped up (", result.stdout)
+        self.assertIn("\n\nThe build ran without a memory limit: the swap could not be topped up (", result.stdout)
 
     def test_a_missing_sampler_changes_nothing(self):
         for command, status in ((("true",), 0), (("sh", "-c", "exit 5"), 5)):
@@ -487,7 +489,7 @@ class RunMemoryLimitedTests(unittest.TestCase):
                 said = warnings(result)
                 self.assertTrue(any("no swap added" in line for line in said), said)
                 self.assertTrue(any("swap" in line and "runs without a memory limit" in line for line in said), said)
-                self.assertIn("\nThe build ran without a memory limit: the swap could not be topped up "
+                self.assertIn("\n\nThe build ran without a memory limit: the swap could not be topped up "
                               f"({cause.format(swap_file=machine.swap_file)}).\n", machine.summary.read_text())
 
     def test_a_build_that_could_not_be_moved_into_a_group_is_named_in_the_summary(self):
@@ -505,7 +507,7 @@ class RunMemoryLimitedTests(unittest.TestCase):
                 self.assertFalse([line for line in said if "no swap added" in line], said)
                 self.assertTrue(any("control group" in line and "runs without a memory limit" in line
                                     for line in said), said)
-                self.assertIn("\nThe build ran without a memory limit: it could not be moved into a control group "
+                self.assertIn("\n\nThe build ran without a memory limit: it could not be moved into a control group "
                               "of its own.\n", machine.summary.read_text())
 
     def test_a_kill_after_the_last_minutes_reading_is_in_the_summary(self):

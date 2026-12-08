@@ -130,8 +130,10 @@
 //!
 //! Record-field congruence removes ten further checker gaps, leaving 256.
 //! Image admission then keeps released scoped-conflict priority and removes
-//! six real overlaps, leaving 250. A separate TLC witness still requires all
-//! twelve admission actions to produce successors across three phases.
+//! six real overlaps, leaving 250. Live-token known guards remove twenty more
+//! without adding an invariant or changing released error priority, leaving 230.
+//! Separate TLC witnesses require all twelve image admissions across three
+//! phases and all sixty live-token admissions across five phases to fire.
 //!
 //! Follow-up (0.9.22): triage the remaining `unproven-1811` entries (a checker
 //! gap, an undeclared invariant, or an overlap outside the explored bounds),
@@ -1676,6 +1678,34 @@ fn new_pairs(machines: &[MachineSchema]) -> BTreeSet<String> {
         .collect()
 }
 
+/// Each known-token guard closes exactly its two released priority overlaps;
+/// the proof must not depend on a new recovered-state invariant.
+#[test]
+fn consumed_token_without_known_guard_reopens_exactly_two_pairs_per_phase() {
+    for input in [
+        "ResolveLiveWebrtcAnswerAdmission",
+        "ResolveLiveWebsocketTokenAdmission",
+    ] {
+        for phase in ["Idle", "Attached", "Running", "Retired", "Stopped"] {
+            let mut machines = canonical_machine_schemas();
+            let consumed = format!("{input}TokenAlreadyConsumed{phase}");
+            drop_guard(&mut machines, &consumed, "token_known");
+            let expected = ["ChannelNotBound", "TokenNotFound"]
+                .into_iter()
+                .map(|sibling| {
+                    switch_pair(
+                        phase,
+                        input,
+                        consumed.clone(),
+                        format!("{input}{sibling}{phase}"),
+                    )
+                })
+                .collect();
+            assert_eq!(new_pairs(&machines), expected, "{input}/{phase}");
+        }
+    }
+}
+
 /// Mutant: a switch arm of a target that carries the transcript, without
 /// its guard that the evidence is not a refusal, overlaps the denial of a
 /// refused level. The guard on each of the eight arms, in each phase, is
@@ -1882,10 +1912,6 @@ MeerkatMachine Attached input:ObserveSupervisorRotation ObserveSupervisorRotatio
 MeerkatMachine Attached input:ObserveSupervisorRotation ObserveSupervisorRotationPreviousRevokePendingAttached ObserveSupervisorRotationRejectedAttached unproven-1811
 MeerkatMachine Attached input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalDeniedAttached RequestFiniteSwitchTurnScopedConflictAttached unproven-1811
 MeerkatMachine Attached input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalUnavailableAttached RequestFiniteSwitchTurnScopedConflictAttached unproven-1811
-MeerkatMachine Attached input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionChannelNotBoundAttached ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedAttached unproven-1811
-MeerkatMachine Attached input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedAttached ResolveLiveWebrtcAnswerAdmissionTokenNotFoundAttached unproven-1811
-MeerkatMachine Attached input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionChannelNotBoundAttached ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedAttached unproven-1811
-MeerkatMachine Attached input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedAttached ResolveLiveWebsocketTokenAdmissionTokenNotFoundAttached unproven-1811
 MeerkatMachine Attached input:ResolveSupervisorAuthorizeAdmission ResolveSupervisorAuthorizeAdmissionIdempotentAckAttached ResolveSupervisorAuthorizeAdmissionProceedAttached unproven-1811
 MeerkatMachine Attached input:ResolveSupervisorAuthorizeAdmission ResolveSupervisorAuthorizeAdmissionIdempotentAckAttached ResolveSupervisorAuthorizeAdmissionStaleSupervisorAttached unproven-1811
 MeerkatMachine Attached input:RevokeLiveChannelCloseCustody RevokeLiveChannelCloseCustodyAttached RevokeLiveChannelCloseCustodyClosedReplayAttached unproven-1811
@@ -1927,10 +1953,6 @@ MeerkatMachine Idle input:ObserveSupervisorRotation ObserveSupervisorRotationNot
 MeerkatMachine Idle input:ObserveSupervisorRotation ObserveSupervisorRotationPreviousRevokePendingIdle ObserveSupervisorRotationRejectedIdle unproven-1811
 MeerkatMachine Idle input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalDeniedIdle RequestFiniteSwitchTurnScopedConflictIdle unproven-1811
 MeerkatMachine Idle input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalUnavailableIdle RequestFiniteSwitchTurnScopedConflictIdle unproven-1811
-MeerkatMachine Idle input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionChannelNotBoundIdle ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedIdle unproven-1811
-MeerkatMachine Idle input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedIdle ResolveLiveWebrtcAnswerAdmissionTokenNotFoundIdle unproven-1811
-MeerkatMachine Idle input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionChannelNotBoundIdle ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedIdle unproven-1811
-MeerkatMachine Idle input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedIdle ResolveLiveWebsocketTokenAdmissionTokenNotFoundIdle unproven-1811
 MeerkatMachine Idle input:ResolveSupervisorAuthorizeAdmission ResolveSupervisorAuthorizeAdmissionIdempotentAckIdle ResolveSupervisorAuthorizeAdmissionProceedIdle unproven-1811
 MeerkatMachine Idle input:ResolveSupervisorAuthorizeAdmission ResolveSupervisorAuthorizeAdmissionIdempotentAckIdle ResolveSupervisorAuthorizeAdmissionStaleSupervisorIdle unproven-1811
 MeerkatMachine Idle input:RevokeLiveChannelCloseCustody RevokeLiveChannelCloseCustodyClosedReplayIdle RevokeLiveChannelCloseCustodyIdle unproven-1811
@@ -1949,10 +1971,6 @@ MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotation
 MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotationNotFoundRetired ObserveSupervisorRotationPreviousRevokePendingRetired unproven-1811
 MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotationNotFoundRetired ObserveSupervisorRotationRejectedRetired unproven-1811
 MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotationPreviousRevokePendingRetired ObserveSupervisorRotationRejectedRetired unproven-1811
-MeerkatMachine Retired input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionChannelNotBoundRetired ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedRetired unproven-1811
-MeerkatMachine Retired input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedRetired ResolveLiveWebrtcAnswerAdmissionTokenNotFoundRetired unproven-1811
-MeerkatMachine Retired input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionChannelNotBoundRetired ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedRetired unproven-1811
-MeerkatMachine Retired input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedRetired ResolveLiveWebsocketTokenAdmissionTokenNotFoundRetired unproven-1811
 MeerkatMachine Retired input:ResolveSupervisorAuthorizeAdmission ResolveSupervisorAuthorizeAdmissionIdempotentAckRetired ResolveSupervisorAuthorizeAdmissionStaleSupervisorRetired unproven-1811
 MeerkatMachine Retired input:SubmitSupervisorRotation SubmitSupervisorRotationExistingCompletedRetired SubmitSupervisorRotationExistingPendingRetired unproven-1811
 MeerkatMachine Retired input:SubmitSupervisorRotation SubmitSupervisorRotationExistingCompletedRetired SubmitSupervisorRotationUnavailableRetired unproven-1811
@@ -1976,10 +1994,6 @@ MeerkatMachine Running input:ObserveSupervisorRotation ObserveSupervisorRotation
 MeerkatMachine Running input:ObserveSupervisorRotation ObserveSupervisorRotationPreviousRevokePendingRunning ObserveSupervisorRotationRejectedRunning unproven-1811
 MeerkatMachine Running input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalDeniedRunning RequestFiniteSwitchTurnScopedConflictRunning unproven-1811
 MeerkatMachine Running input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalUnavailableRunning RequestFiniteSwitchTurnScopedConflictRunning unproven-1811
-MeerkatMachine Running input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionChannelNotBoundRunning ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedRunning unproven-1811
-MeerkatMachine Running input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedRunning ResolveLiveWebrtcAnswerAdmissionTokenNotFoundRunning unproven-1811
-MeerkatMachine Running input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionChannelNotBoundRunning ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedRunning unproven-1811
-MeerkatMachine Running input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedRunning ResolveLiveWebsocketTokenAdmissionTokenNotFoundRunning unproven-1811
 MeerkatMachine Running input:ResolveSupervisorAuthorizeAdmission ResolveSupervisorAuthorizeAdmissionIdempotentAckRunning ResolveSupervisorAuthorizeAdmissionProceedRunning unproven-1811
 MeerkatMachine Running input:ResolveSupervisorAuthorizeAdmission ResolveSupervisorAuthorizeAdmissionIdempotentAckRunning ResolveSupervisorAuthorizeAdmissionStaleSupervisorRunning unproven-1811
 MeerkatMachine Running input:RevokeLiveChannelCloseCustody RevokeLiveChannelCloseCustodyClosedReplayRunning RevokeLiveChannelCloseCustodyRunning unproven-1811
@@ -1998,10 +2012,6 @@ MeerkatMachine Stopped input:ObserveSupervisorRotation ObserveSupervisorRotation
 MeerkatMachine Stopped input:ObserveSupervisorRotation ObserveSupervisorRotationNotFoundStopped ObserveSupervisorRotationPreviousRevokePendingStopped unproven-1811
 MeerkatMachine Stopped input:ObserveSupervisorRotation ObserveSupervisorRotationNotFoundStopped ObserveSupervisorRotationRejectedStopped unproven-1811
 MeerkatMachine Stopped input:ObserveSupervisorRotation ObserveSupervisorRotationPreviousRevokePendingStopped ObserveSupervisorRotationRejectedStopped unproven-1811
-MeerkatMachine Stopped input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionChannelNotBoundStopped ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedStopped unproven-1811
-MeerkatMachine Stopped input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedStopped ResolveLiveWebrtcAnswerAdmissionTokenNotFoundStopped unproven-1811
-MeerkatMachine Stopped input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionChannelNotBoundStopped ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedStopped unproven-1811
-MeerkatMachine Stopped input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedStopped ResolveLiveWebsocketTokenAdmissionTokenNotFoundStopped unproven-1811
 MeerkatMachine Stopped input:ResolveSupervisorAuthorizeAdmission ResolveSupervisorAuthorizeAdmissionIdempotentAckStopped ResolveSupervisorAuthorizeAdmissionStaleSupervisorStopped unproven-1811
 MeerkatMachine Stopped input:SubmitSupervisorRotation SubmitSupervisorRotationExistingCompletedStopped SubmitSupervisorRotationExistingPendingStopped unproven-1811
 MeerkatMachine Stopped input:SubmitSupervisorRotation SubmitSupervisorRotationExistingCompletedStopped SubmitSupervisorRotationUnavailableStopped unproven-1811

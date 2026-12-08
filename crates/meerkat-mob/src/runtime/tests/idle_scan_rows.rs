@@ -1031,13 +1031,13 @@ async fn an_exit_this_actor_never_bound_and_an_unanswered_read_are_unknown() {
     assert_eq!(answered.standing(), MobStanding::Idle, "{answered:?}");
 }
 
-/// THE OPERATIONS ADAPTER'S BINDINGS ARE TAKEN BY A TRY. Holders of the
-/// bindings' lock call the operations registry under it, and such a call can
-/// wait behind a store write, so the scan never waits for that lock. With
-/// the lock held by another thread the observation answers at once, and what
-/// it says of the members' operations is that they were not validated:
-/// `member_work_unvalidated`, never idle. With the lock free again the
-/// cause is gone.
+/// THE OPERATIONS ADAPTER'S BINDINGS ARE TAKEN BY A TRY. A holder of the
+/// bindings' lock can read an operations registry under it, and the scan
+/// does not wait for another caller's read, so it never waits for that
+/// lock. With the lock held by another thread the observation answers at
+/// once, and what it says of the members' operations is that they were not
+/// validated: `member_work_unvalidated`, never idle. With the lock free
+/// again the cause is gone.
 #[tokio::test]
 async fn the_scan_does_not_wait_for_the_operations_adapters_bindings() {
     let _serial = lock_real_comms_tests();

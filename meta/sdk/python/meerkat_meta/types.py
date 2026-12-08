@@ -1499,6 +1499,17 @@ def _optional_review_by_not_stored(data: dict[str, Any], context: str) -> str | 
     return reason
 
 
+def _optional_review_by_not_stored_kind(
+    data: dict[str, Any], context: str
+) -> str | None:
+    """The optional `review_by_not_stored_kind` of an agent memory answer:
+    the reason of `review_by_not_stored` as a token."""
+    kind = data.get("review_by_not_stored_kind")
+    if kind is not None and not isinstance(kind, str):
+        raise ValueError(f"{context}.review_by_not_stored_kind must be a string")
+    return kind
+
+
 @dataclass(frozen=True)
 class AgentMemoryRecord:
     """Identity-scoped durable agent memory record."""
@@ -1518,6 +1529,12 @@ class AgentMemoryRecord:
     # Why the review-by time a remember named was not stored. The record was
     # written all the same. `None` when the time was stored or none was named.
     review_by_not_stored: str | None = None
+    # The same reason as a token: `held` (the write gate holds what the
+    # author writes), `storage_of_a_later_version` (the realm's storage of
+    # the times is of a later version than the gateway knows),
+    # `not_supported` (the memory provider keeps no times), `refused` or
+    # `failed`. A token of a gateway newer than this SDK is kept as it is.
+    review_by_not_stored_kind: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AgentMemoryRecord:
@@ -1547,6 +1564,9 @@ class AgentMemoryRecord:
             record_id=_optional_record_id(data, "agent_memory_record"),
             review_by_ms=_optional_review_by_ms(data, "agent_memory_record"),
             review_by_not_stored=_optional_review_by_not_stored(
+                data, "agent_memory_record"
+            ),
+            review_by_not_stored_kind=_optional_review_by_not_stored_kind(
                 data, "agent_memory_record"
             ),
         )
@@ -1647,6 +1667,8 @@ class AgentMemoryUpdateResult:
     # stands all the same. `None` when the change was stored or none was
     # named.
     review_by_not_stored: str | None = None
+    # The same reason as a token (see `AgentMemoryRecord`).
+    review_by_not_stored_kind: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AgentMemoryUpdateResult:
@@ -1664,6 +1686,9 @@ class AgentMemoryUpdateResult:
             record_id=_optional_record_id(data, "agent_memory_update_result"),
             review_by_ms=_optional_review_by_ms(data, "agent_memory_update_result"),
             review_by_not_stored=_optional_review_by_not_stored(
+                data, "agent_memory_update_result"
+            ),
+            review_by_not_stored_kind=_optional_review_by_not_stored_kind(
                 data, "agent_memory_update_result"
             ),
         )

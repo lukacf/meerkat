@@ -779,7 +779,8 @@ export interface RememberAgentMemoryOptions {
    * theirs. The record is written first and its time second: the result's
    * `reviewByMs` is the time the record holds then, and where the time
    * could not be stored the record is written all the same and
-   * `reviewByNotStored` says why.
+   * `reviewByNotStored` says why (`reviewByNotStoredKind` is the reason as
+   * a token).
    */
   readonly reviewByMs?: number;
 }
@@ -845,7 +846,8 @@ export interface UpdateAgentMemoryOptions {
    * the member out keeps the time as it is. The record is updated first
    * and its time second: the result's `reviewByMs` is the time the record
    * holds then (`null` once cleared), and where the change could not be
-   * stored the update stands and `reviewByNotStored` says why.
+   * stored the update stands and `reviewByNotStored` says why
+   * (`reviewByNotStoredKind` is the reason as a token).
    */
   readonly reviewByMs?: number | null;
 }

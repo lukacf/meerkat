@@ -2642,11 +2642,13 @@ describe("a review-by time on the agent memory calls", () => {
     });
     assert.equal(cleared.reviewByMs, null);
 
-    // Not stored: the update stands and the answer says why its time does not.
+    // Not stored: the update stands and the answer says why its time does
+    // not, in words and as a token.
     setResponse(() => ({
       memory_id: "mem-4",
       supersedes: "mem-3",
       review_by_not_stored: "agent memory unsupported operation: no times",
+      review_by_not_stored_kind: "not_supported",
     }));
     const notStored = await handle.updateAgentMemory("identity:desk", "mem-3", {
       ...edit,
@@ -2658,6 +2660,34 @@ describe("a review-by time on the agent memory calls", () => {
       notStored.reviewByNotStored,
       "agent memory unsupported operation: no times",
     );
+    assert.equal(notStored.reviewByNotStoredKind, "not_supported");
+
+    // A storage of a later version than the gateway knows: the same form,
+    // on a remember as on an update. A token this SDK does not know is kept.
+    setResponse(() => ({
+      ...record,
+      memory_id: "mem-5",
+      review_by_not_stored: "the storage is of version 2, later than version 1",
+      review_by_not_stored_kind: "storage_of_a_later_version",
+    }));
+    const later = await handle.rememberAgentMemory("identity:desk", {
+      title: "T",
+      body: "B",
+      reviewByMs,
+    });
+    assert.equal("reviewByMs" in later, false);
+    assert.equal(later.reviewByNotStoredKind, "storage_of_a_later_version");
+    setResponse(() => ({
+      memory_id: "mem-6",
+      supersedes: "mem-5",
+      review_by_not_stored: "a reason of a later gateway",
+      review_by_not_stored_kind: "a_token_of_a_later_gateway",
+    }));
+    const unknown = await handle.updateAgentMemory("identity:desk", "mem-5", {
+      ...edit,
+      reviewByMs,
+    });
+    assert.equal(unknown.reviewByNotStoredKind, "a_token_of_a_later_gateway");
   });
 
   it("is not read from an answer whose review_by_ms is no time", async () => {
@@ -2682,6 +2712,15 @@ describe("a review-by time on the agent memory calls", () => {
     await assert.rejects(
       handle.updateAgentMemory("identity:desk", "mem-1", { title: "T", body: "B" }),
       /review_by_not_stored/,
+    );
+    setResponse(() => ({
+      memory_id: "mem-2",
+      supersedes: "mem-1",
+      review_by_not_stored_kind: 7,
+    }));
+    await assert.rejects(
+      handle.updateAgentMemory("identity:desk", "mem-1", { title: "T", body: "B" }),
+      /review_by_not_stored_kind/,
     );
   });
 });

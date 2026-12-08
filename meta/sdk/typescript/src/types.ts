@@ -583,6 +583,14 @@ export interface AgentMemoryRecord {
    * written all the same. Absent when the time was stored or none was named.
    */
   readonly reviewByNotStored?: string;
+  /**
+   * The same reason as a token: `held` (the write gate holds what the
+   * author writes), `storage_of_a_later_version` (the realm's storage of the
+   * times is of a later version than the gateway knows), `not_supported`
+   * (the memory provider keeps no times), `refused` or `failed`. A token of
+   * a gateway newer than this SDK is kept as it is.
+   */
+  readonly reviewByNotStoredKind?: string;
 }
 
 export interface AgentMemoryForgetResult {
@@ -626,19 +634,26 @@ function reviewByMsOf(
 }
 
 /**
- * The optional `review_by_not_stored` of an agent memory answer, as a
- * `reviewByNotStored` member.
+ * The optional `review_by_not_stored` and `review_by_not_stored_kind` of an
+ * agent memory answer, as `reviewByNotStored` and `reviewByNotStoredKind`
+ * members.
  */
 function reviewByNotStoredMember(
   d: Record<string, unknown>,
   context: string,
-): { readonly reviewByNotStored?: string } {
+): { readonly reviewByNotStored?: string; readonly reviewByNotStoredKind?: string } {
   const reason = d.review_by_not_stored;
-  if (reason === undefined || reason === null) return {};
-  if (typeof reason !== "string") {
+  if (reason !== undefined && reason !== null && typeof reason !== "string") {
     throw new Error(`${context}.review_by_not_stored must be a string`);
   }
-  return { reviewByNotStored: reason };
+  const kind = d.review_by_not_stored_kind;
+  if (kind !== undefined && kind !== null && typeof kind !== "string") {
+    throw new Error(`${context}.review_by_not_stored_kind must be a string`);
+  }
+  return {
+    ...(typeof reason === "string" ? { reviewByNotStored: reason } : {}),
+    ...(typeof kind === "string" ? { reviewByNotStoredKind: kind } : {}),
+  };
 }
 
 /** The review-by time a record holds, as a `reviewByMs` member. */
@@ -752,6 +767,8 @@ export interface AgentMemoryUpdateResult {
    * named.
    */
   readonly reviewByNotStored?: string;
+  /** The same reason as a token (see `AgentMemoryRecord`). */
+  readonly reviewByNotStoredKind?: string;
 }
 
 /** Manifest row: record metadata without the body (an index, not a dump). */

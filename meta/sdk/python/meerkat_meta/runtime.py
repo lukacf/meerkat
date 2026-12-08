@@ -4718,7 +4718,8 @@ class MobHandle:
         after the records that are not past theirs. The record is written
         first and its time second: the result's ``review_by_ms`` is the time
         the record holds then, and where the time could not be stored the
-        record is written all the same and ``review_by_not_stored`` says why.
+        record is written all the same and ``review_by_not_stored`` says why
+        (``review_by_not_stored_kind`` is the reason as a token).
         """
         params: dict[str, Any] = {
             "identity": identity,
@@ -4897,7 +4898,7 @@ class MobHandle:
         time second: the result's ``review_by_ms`` is the time the record
         holds after a call that set or moved it, and where the time could
         not be stored the update stands and ``review_by_not_stored`` says
-        why.
+        why (``review_by_not_stored_kind`` is the reason as a token).
         """
         if memory_id is None and record_id is None:
             raise ValueError("update_agent_memory needs a memory_id or a record_id")

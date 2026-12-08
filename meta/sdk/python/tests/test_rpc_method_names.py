@@ -416,12 +416,14 @@ async def test_agent_memory_update_keeps_clears_or_reports_a_review_by_time():
     ]
     assert (cleared.review_by_ms, cleared.review_by_not_stored) == (None, None)
 
-    # Not stored: the update stands and the answer says why its time does not.
+    # Not stored: the update stands and the answer says why its time does not,
+    # in words and as a token.
     handle, calls = make_mock_mob_handle({
         "meta/agent_memory/update": {
             "memory_id": "mem-4",
             "supersedes": "mem-3",
             "review_by_not_stored": "agent memory unsupported operation: no times",
+            "review_by_not_stored_kind": "not_supported",
         },
     })
     not_stored = await handle.update_agent_memory(
@@ -429,6 +431,38 @@ async def test_agent_memory_update_keeps_clears_or_reports_a_review_by_time():
     )
     assert (not_stored.memory_id, not_stored.review_by_ms) == ("mem-4", None)
     assert not_stored.review_by_not_stored == "agent memory unsupported operation: no times"
+    assert not_stored.review_by_not_stored_kind == "not_supported"
+
+    # A storage of a later version than the gateway knows: the same form, on
+    # a remember as on an update. A token this SDK does not know is kept.
+    handle, calls = make_mock_mob_handle({
+        "meta/agent_memory/remember": {
+            "memory_id": "mem-5",
+            "title": "T",
+            "body": "B",
+            "tags": [],
+            "created_at_ms": 1,
+            "updated_at_ms": 1,
+            "review_by_not_stored": "the storage is of version 2, later than version 1",
+            "review_by_not_stored_kind": "storage_of_a_later_version",
+        },
+        "meta/agent_memory/update": {
+            "memory_id": "mem-6",
+            "supersedes": "mem-5",
+            "review_by_not_stored": "a reason of a later gateway",
+            "review_by_not_stored_kind": "a_token_of_a_later_gateway",
+        },
+    })
+    later = await handle.remember_agent_memory(
+        "identity:desk", title="T", body="B", review_by_ms=REVIEW_BY_MS
+    )
+    assert (later.memory_id, later.review_by_ms) == ("mem-5", None)
+    assert later.review_by_not_stored_kind == "storage_of_a_later_version"
+    unknown = await handle.update_agent_memory(
+        "identity:desk", "mem-5", title="T", body="B", review_by_ms=REVIEW_BY_MS
+    )
+    assert unknown.review_by_not_stored_kind == "a_token_of_a_later_gateway"
+    assert len(calls) == 2
 
     # A call that names a time and its clearing is refused before anything is sent.
     with pytest.raises(ValueError):
@@ -440,7 +474,7 @@ async def test_agent_memory_update_keeps_clears_or_reports_a_review_by_time():
             review_by_ms=REVIEW_BY_MS,
             clear_review_by=True,
         )
-    assert len(calls) == 1
+    assert len(calls) == 2
 
 
 @pytest.mark.parametrize("no_time", ["2031-05-06", 1.5, -5, True])
@@ -473,6 +507,10 @@ def test_agent_memory_answer_with_a_review_by_ms_that_is_no_time_is_refused(no_t
     with pytest.raises(ValueError):
         AgentMemoryUpdateResult.from_dict(
             {"memory_id": "mem-2", "supersedes": "mem-1", "review_by_not_stored": 7}
+        )
+    with pytest.raises(ValueError):
+        AgentMemoryUpdateResult.from_dict(
+            {"memory_id": "mem-2", "supersedes": "mem-1", "review_by_not_stored_kind": 7}
         )
 
 

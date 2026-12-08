@@ -36,9 +36,12 @@ All notable changes to the Python SDK are documented here.
   (`None` where it holds none), so a recall and a manifest show it. The
   record is written first and its time second: where the time could not
   be stored the write stands, and `review_by_not_stored` on
-  `AgentMemoryRecord` and `AgentMemoryUpdateResult` says why. A gateway
-  that keeps no review-by times ignores the param, and its answer names
-  neither member.
+  `AgentMemoryRecord` and `AgentMemoryUpdateResult` says why, with
+  `review_by_not_stored_kind` as its token (`held`,
+  `storage_of_a_later_version`, `not_supported`, `refused` or `failed`; a
+  token of a newer gateway is kept as it is). A gateway that keeps no
+  review-by times ignores the param, and its answer names none of these
+  members.
 
 ## 0.9.21
 

@@ -355,6 +355,61 @@ async fn a_run_killed_inside_a_round_with_a_refused_call_continues_under_its_run
     reads_back_without_a_reserved_key(&checkpointer.commits(), "the continued run");
 }
 
+/// A call the response itself reports as refused, whose block holds `null`
+/// in the place of the arguments, is settled like one the loop finds: an
+/// empty argument object in its block and its refusal under its id. A call
+/// that is carried keeps its arguments.
+#[test]
+fn a_call_reported_as_refused_with_the_response_is_settled_like_one_the_loop_finds() {
+    let mut reported_block = tool_use("call-1", "probe", "{}");
+    if let AssistantBlock::ToolUse { args, .. } = &mut reported_block {
+        *args = Box::<RawValue>::default();
+    }
+    let mut response = LlmStreamResult::new(
+        vec![
+            reported_block,
+            tool_use("call-2", "probe2", RESERVED_ARGUMENTS),
+            tool_use("call-3", "probe", r#"{"path":"a.txt"}"#),
+        ],
+        StopReason::ToolUse,
+        mock_usage(),
+    )
+    .with_refused_tool_arguments(vec![meerkat_core::RefusedToolArguments::new(
+        "call-1",
+        meerkat_core::ToolArgumentsRefusal::ReservedKey,
+        57,
+    )]);
+
+    let refused = response
+        .settle_refused_tool_arguments()
+        .expect("the refused calls are settled");
+    assert_eq!(
+        refused.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["call-1", "call-2"],
+        "the reported call and the one the loop finds are refused, the carried one is not"
+    );
+    assert!(
+        response.refused_tool_arguments().is_empty(),
+        "the report is taken with the settlement"
+    );
+    let stored: Vec<(&str, &str)> = response
+        .blocks()
+        .iter()
+        .filter_map(|block| match block {
+            AssistantBlock::ToolUse { id, args, .. } => Some((id.as_str(), args.get())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        stored,
+        vec![
+            ("call-1", "{}"),
+            ("call-2", "{}"),
+            ("call-3", r#"{"path":"a.txt"}"#),
+        ]
+    );
+}
+
 /// The warnings the refusal of arguments logs on the thread that installs
 /// this subscriber, each as its fields.
 #[derive(Clone, Default)]

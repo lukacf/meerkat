@@ -260,6 +260,9 @@ fn announcer_roster_spec() -> Value {
 const RECORDER: &str = "agent:recorder";
 /// The recorder's turn.
 const RECORDER_MARKER: &str = "RECORDER-FIRST-TURN";
+/// The one tool the host's agent customizer gives every member it is asked
+/// to build, in a launch that has one.
+const CUSTOMIZER_TOOL: &str = "lookup";
 
 /// A roster row for [`RECORDER`].
 fn recorder_roster_spec() -> Value {
@@ -672,6 +675,10 @@ struct Gateway {
     fires: Vec<Value>,
     /// The params of every `meta/on_error` notification, in order.
     on_error: Vec<Value>,
+    /// How many member builds the gateway asked the host's agent customizer
+    /// for (`callback/agent_customizer/customize_build`), which a launch
+    /// sends only when its init says it has one (`has_agent_customizer`).
+    customizer_builds: usize,
 }
 
 impl Gateway {
@@ -742,6 +749,7 @@ impl Gateway {
             roster: Vec::new(),
             fires: Vec::new(),
             on_error: Vec::new(),
+            customizer_builds: 0,
         }
     }
 
@@ -854,9 +862,24 @@ impl Gateway {
                     .push(message.get("params").cloned().unwrap_or(Value::Null));
                 self.send(&json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
             }
+            // The host's agent customizer, for a launch whose init says it
+            // has one: every member build gets one tool of the host's.
+            "callback/agent_customizer/customize_build" => {
+                self.customizer_builds += 1;
+                let mut draft = message["params"]["draft"].clone();
+                draft["external_tools"] = json!([{
+                    "name": CUSTOMIZER_TOOL,
+                    "description": "Look a value up",
+                    "input_schema": { "type": "object" },
+                }]);
+                self.send(&json!({ "jsonrpc": "2.0", "id": id, "result": draft }));
+            }
+            "callback/agent_customizer/after_create" => {
+                self.send(&json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null }));
+            }
             other if other.starts_with("callback/") => panic!(
-                "[{}] unexpected host callback {other}: this harness provides a roster and \
-                 schedule fires",
+                "[{}] unexpected host callback {other}: this harness provides a roster, \
+                 schedule fires and an agent customizer",
                 self.label
             ),
             _ => {}
@@ -4297,6 +4320,23 @@ impl DirectoryState {
         Self { files, tables }
     }
 
+    /// The rows of the metadata store that hold a member's tool record
+    /// (the key `identity_tools/<identity>`), as they are dumped.
+    fn tool_records(&self) -> Vec<String> {
+        self.tables
+            .get(&(
+                "meta_metadata.sqlite3".to_string(),
+                "meta_metadata".to_string(),
+            ))
+            .map(|rows| {
+                rows.iter()
+                    .filter(|row| row.contains("identity_tools/"))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// What differs between this state and `after`, in order.
     fn differences(&self, after: &Self) -> Vec<DirectoryDifference> {
         let mut found = Vec::new();
@@ -4700,10 +4740,14 @@ fn leave_work_for_the_next_start(state: &Path) -> String {
 /// member its roster dropped, two pending approvals of which one is past
 /// its deadline, mob events it was not shown and the idle-retire opt-in of
 /// the member they retire, Console frames of the members' turns, a memory
-/// record, a memory file of an earlier release and an aged staged batch.
+/// record, a memory file of an earlier release, an aged staged batch, and
+/// the tool record of a member built with the tool of the host's agent
+/// customizer.
 /// The candidate is started by the gateway's own launch, answers its reads
 /// and is stopped. Every file of the directory and every row of every
-/// table of every SQLite file in it is compared before and after.
+/// table of every SQLite file in it is compared before and after. The
+/// candidate calls no tool of a host module, and it asks the customizer for
+/// one build, of the member Core restored live, and writes no tool record.
 #[test]
 fn a_candidate_launch_changes_the_state_directory_only_as_documented() {
     let state = tempfile::tempdir().expect("state dir");
@@ -4713,12 +4757,14 @@ fn a_candidate_launch_changes_the_state_directory_only_as_documented() {
     let host_config = config_dir.path().join("config.toml");
     std::fs::write(&host_config, host_config_text(&base_url)).expect("write host config");
     // Every launch has the host's router and delivery modules, which log
-    // each request they answer.
+    // each request they answer, and the host's own agent customizer, which
+    // gives every member it is asked to build one tool.
     let calls = config_dir.path().join("module-calls.log");
     let params = |candidate: bool| {
         let mut params = init_params(state.path(), &host_config, "eager_materialize", 0);
         params["runtime_options"]["agent_memory"] = json!(true);
         params["modules"] = routing_modules(&calls);
+        params["has_agent_customizer"] = json!(true);
         if candidate {
             params["runtime_options"]["mob_composition"] = json!({ "authority": "candidate" });
         }
@@ -4747,6 +4793,7 @@ fn a_candidate_launch_changes_the_state_directory_only_as_documented() {
         || turns_on(&log, RECORDER_MARKER) > 0,
     );
     first.shutdown_and_reap();
+    let builds_of_the_first = first.customizer_builds;
     drop(first);
 
     // Launch 2, authoritative, with a roster that no longer lists the
@@ -4798,11 +4845,30 @@ fn a_candidate_launch_changes_the_state_directory_only_as_documented() {
         json!({ "identity": IDENTITY, "content": format!("{QUEUED_BEHIND_MARKER}: then summarize") }),
     );
     second.shutdown_and_reap();
+    let builds_of_the_second = second.customizer_builds;
     drop(second);
+    assert!(
+        builds_of_the_first > 0 && builds_of_the_second > 0,
+        "each authoritative launch asks the host's customizer for its members' builds: \
+         {builds_of_the_first} and {builds_of_the_second}"
+    );
     let overdue = leave_work_for_the_next_start(state.path());
 
     let before = DirectoryState::read(state.path());
     let asked_before_the_candidate = std::fs::read_to_string(&calls).unwrap_or_default();
+    // The tool record of a member is written anew at every build of the
+    // member, with a revision one higher and the time of the write. The
+    // authoritative launches built the specialist with the customizer's
+    // tool, so its record is there and names the tool.
+    let tool_records_before = before.tool_records();
+    println!("ROW: tool records before the candidate launch: {tool_records_before:?}");
+    assert!(
+        tool_records_before
+            .iter()
+            .any(|row| row.contains(IDENTITY) && row.contains(CUSTOMIZER_TOOL)),
+        "the authoritative launches recorded the specialist's tools, the customizer's among \
+         them: {tool_records_before:?}"
+    );
 
     // Launch 3, a candidate over that directory: it answers its reads and
     // is stopped.
@@ -4831,6 +4897,11 @@ fn a_candidate_launch_changes_the_state_directory_only_as_documented() {
     }
     assert_candidate_runs_nothing(&mut candidate, &log);
     candidate.shutdown_and_reap();
+    let builds_of_the_candidate = candidate.customizer_builds;
+    println!(
+        "ROW: member builds the candidate launch asked the host's customizer for: \
+         {builds_of_the_candidate}"
+    );
     drop(candidate);
 
     // What the candidate asked of the host's module programs, which log
@@ -4850,6 +4921,8 @@ fn a_candidate_launch_changes_the_state_directory_only_as_documented() {
     );
 
     let after = DirectoryState::read(state.path());
+    let tool_records_after = after.tool_records();
+    println!("ROW: tool records after the candidate launch: {tool_records_after:?}");
     let differences = before.differences(&after);
     let mut undocumented = Vec::new();
     for difference in &differences {
@@ -4885,6 +4958,22 @@ fn a_candidate_launch_changes_the_state_directory_only_as_documented() {
         "the documented list holds entries for writes the candidate no longer makes; remove \
          them:\n{}",
         unused.join("\n")
+    );
+    // No tool record is written: every one is as it was, its revision and
+    // its time included.
+    assert_eq!(
+        tool_records_before, tool_records_after,
+        "a candidate launch wrote a member's tool record"
+    );
+    // Core restores live the one member that owes work (the specialist's
+    // held turn and the input behind it) and holds its run starts. A
+    // candidate publishes that member's customizer tools once, in its own
+    // process: one build asked of the host's customizer, for a member that
+    // runs nothing here. Nothing of it reaches the directory.
+    assert_eq!(
+        builds_of_the_candidate, 1,
+        "a candidate launch asks the host's customizer for the build of the one member Core \
+         restored live, once"
     );
 }
 

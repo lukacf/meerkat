@@ -134,6 +134,58 @@ impl SqliteAgentMemoryStore {
             )))
         })
     }
+
+    /// Test builds only: the columns of the realm file of `realm` that hold
+    /// `text` in some row, as `table.column`, in order. The file is read
+    /// through a connection of its own that can write nothing.
+    #[cfg(test)]
+    pub(crate) fn columns_holding_in_tests(
+        &self,
+        realm: &str,
+        text: &str,
+    ) -> Result<Vec<String>, AgentMemoryError> {
+        let conn = Connection::open_with_flags(
+            self.path_for_realm(realm),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map_err(sql_err)?;
+        let tables: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+                .map_err(sql_err)?;
+            stmt.query_map([], |row| row.get(0))
+                .map_err(sql_err)?
+                .collect::<Result<_, _>>()
+                .map_err(sql_err)?
+        };
+        let mut holding = std::collections::BTreeSet::new();
+        for table in tables {
+            let mut stmt = conn
+                .prepare(&format!("SELECT * FROM \"{table}\""))
+                .map_err(sql_err)?;
+            let columns: Vec<String> = stmt
+                .column_names()
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            let mut rows = stmt.query([]).map_err(sql_err)?;
+            while let Some(row) = rows.next().map_err(sql_err)? {
+                for (index, column) in columns.iter().enumerate() {
+                    let held = match row.get_ref(index).map_err(sql_err)? {
+                        rusqlite::types::ValueRef::Text(value)
+                        | rusqlite::types::ValueRef::Blob(value) => {
+                            String::from_utf8_lossy(value).contains(text)
+                        }
+                        _ => false,
+                    };
+                    if held {
+                        holding.insert(format!("{table}.{column}"));
+                    }
+                }
+            }
+        }
+        Ok(holding.into_iter().collect())
+    }
 }
 
 /// A prior belongs to this history only if it was replaced by this record
@@ -240,3 +292,7 @@ fn blank_text_field(field: Option<&mut serde_json::Value>) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod verdict_rationale_tests;

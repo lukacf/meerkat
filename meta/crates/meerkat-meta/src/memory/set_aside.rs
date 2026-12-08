@@ -2255,4 +2255,160 @@ mod tests {
         };
         assert!(!held_by_a_private_member(&blank_owner));
     }
+
+    /// The steward's words about the note [`purged_with_its_rationale_left`]
+    /// purges, and what only they hold of it once it is purged.
+    const WORDS_LEFT: &str = "No reply leaned on the note that the side door opens with 4711.";
+    const DOOR_CODE: &str = "4711";
+
+    /// The memory store under `dir` as a release whose purge blanked no
+    /// usage-audit rationale leaves it: a note the usage audit judged dead
+    /// weight was forgotten and purged, and the steward's words about it
+    /// are still in the realm file. The store that wrote it is closed.
+    async fn purged_with_its_rationale_left(dir: &std::path::Path) -> TestResult {
+        let store = SqliteAgentMemoryStore::open(dir)?;
+        let door = remember(
+            &store,
+            "porter",
+            "Side door",
+            "The side door opens with 4711.",
+        )
+        .await?;
+        store
+            .save_dream_audit_verdicts(
+                REALM,
+                "dream-1",
+                vec![(
+                    door.clone(),
+                    "dead_weight".to_string(),
+                    WORDS_LEFT.to_string(),
+                )],
+            )
+            .await?;
+        assert!(
+            store
+                .forget_authored(&scope("porter"), &door, agent("porter"))
+                .await?
+                .deleted
+        );
+        assert!(
+            store
+                .purge_authored(&scope("porter"), &door, MemoryAuthor::Application)
+                .await?
+                .purged
+        );
+        let conn = rusqlite::Connection::open(store.path_for_realm(REALM))?;
+        let left = conn.execute(
+            "UPDATE dream_audit_verdicts SET rationale = ?1 WHERE record_id = ?2",
+            rusqlite::params![WORDS_LEFT, door],
+        )?;
+        assert_eq!(left, 1, "one verdict stands on the purged note");
+        Ok(())
+    }
+
+    /// Every file under `dir` with its bytes, by its path below `dir`.
+    fn files_under(
+        dir: &std::path::Path,
+    ) -> Result<BTreeMap<String, Vec<u8>>, Box<dyn std::error::Error>> {
+        let mut files = BTreeMap::new();
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(next) = pending.pop() {
+            for entry in std::fs::read_dir(&next)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    let name = path.strip_prefix(dir)?.to_string_lossy().into_owned();
+                    files.insert(name, std::fs::read(&path)?);
+                }
+            }
+        }
+        Ok(files)
+    }
+
+    /// A purge by a release that blanked no usage-audit rationale left the
+    /// steward's words about the purged record in the realm file. The start
+    /// of a launch that speaks for its composition blanks them: no column
+    /// of the realm file holds them afterwards, and a second such start
+    /// finds nothing to blank.
+    #[tokio::test]
+    async fn a_start_blanks_the_rationale_an_earlier_purge_left_on_a_purged_record() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        purged_with_its_rationale_left(dir.path()).await?;
+        let store = SqliteAgentMemoryStore::open(dir.path())?;
+        assert_eq!(
+            store.columns_holding_in_tests(REALM, DOOR_CODE)?,
+            vec!["dream_audit_verdicts.rationale".to_string()],
+            "the store an earlier release leaves"
+        );
+
+        assert_eq!(
+            start(&store, &Journal::of(Vec::new())).await,
+            MemoryStart::Attach
+        );
+
+        assert_eq!(
+            store.columns_holding_in_tests(REALM, DOOR_CODE)?,
+            Vec::<String>::new(),
+            "no column of the realm file holds the steward's words about the purged note"
+        );
+        assert_eq!(
+            start(&store, &Journal::of(Vec::new())).await,
+            MemoryStart::Attach
+        );
+        assert_eq!(
+            store.columns_holding_in_tests(REALM, DOOR_CODE)?,
+            Vec::<String>::new()
+        );
+        Ok(())
+    }
+
+    /// The start of a launch that does not speak for its composition blanks
+    /// nothing and reads nothing: every file of the memory store is byte
+    /// for byte what it was, and no file is added. The next start of a
+    /// launch that does speak for it blanks the words.
+    #[tokio::test]
+    async fn a_start_that_does_not_speak_for_its_composition_leaves_the_rationale_and_the_store_files()
+    -> TestResult {
+        let dir = tempfile::tempdir()?;
+        purged_with_its_rationale_left(dir.path()).await?;
+        let before = files_under(dir.path())?;
+        assert!(!before.is_empty(), "the store holds its realm file");
+
+        {
+            let store = SqliteAgentMemoryStore::open(dir.path())?;
+            let candidate = memory_start(
+                &store,
+                REALM,
+                &Journal::of(Vec::new()),
+                &HostedMobs::default(),
+                false,
+                now_ms() + 1,
+            )
+            .await;
+            assert_eq!(candidate, MemoryStart::Attach);
+        }
+
+        let after = files_under(dir.path())?;
+        assert_eq!(
+            after.keys().collect::<Vec<_>>(),
+            before.keys().collect::<Vec<_>>(),
+            "the start added or removed a file of the memory store"
+        );
+        assert!(
+            after == before,
+            "the start changed a file of the memory store"
+        );
+        let store = SqliteAgentMemoryStore::open(dir.path())?;
+        assert_eq!(
+            start(&store, &Journal::of(Vec::new())).await,
+            MemoryStart::Attach
+        );
+        assert_eq!(
+            store.columns_holding_in_tests(REALM, DOOR_CODE)?,
+            Vec::<String>::new(),
+            "the next start that speaks for the composition blanks the words"
+        );
+        Ok(())
+    }
 }

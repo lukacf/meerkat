@@ -1165,10 +1165,16 @@ queue, reads no session and wakes no member.
 Each fact is `{"state": "observed", "value": ...}` or `{"state":
 "not_observed", "cause": "never_observed"}`. An observed `0` is a zero; a
 fact that was not read is never written as one. The mob records a running
-member's work in flight and health class when the member's status is read
-(`mob_check_member`), so both are as fresh as that last read, and read
-`not_observed` for a member whose status was never read. A member that is
-seated and not running needs no such read.
+member's work in flight and health class when a status read
+(`mob_check_member`) observes the member, that is when the member's session
+answers the read within the short time the read waits for it. A member in a
+turn answers only when the turn ends: a status read that meets it in a turn
+longer than that wait is still answered, with `progress.run_state` as the
+runtime reports it and `progress.health` `unknown`, and records nothing.
+Both facts are therefore those of the last status read that observed the
+member, and read `not_observed` for a member no status read has observed,
+however often its status was read. A member that is seated and not running
+needs no such read.
 
 The answer holds this one member's facts and the build's limit, and no
 figure of any other member. The call is refused as `mob_member_inbox`

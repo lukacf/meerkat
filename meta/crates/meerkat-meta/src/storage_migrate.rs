@@ -2661,8 +2661,12 @@ fn push_artifacts_in(dir: &Path, dirs_too: bool, artifacts: &mut Vec<MetaPruneAr
 ///
 /// The files directly in the directory of the hosted mobs' stores
 /// ([`crate::child_mob_storage::child_mob_root`], `mobs` in the state
-/// directory) are listed too, beside the stores they are copies of. No
-/// directory there is ever returned: no migration archives one there.
+/// directory) are listed too. No migration of this crate writes a
+/// registered artifact there: a file of such a name in that directory is
+/// one that something else left, and the storage doctor reports it as it
+/// reports every registered name it sweeps. No directory there is ever
+/// returned, and no live file there fits either pattern: a mob's store is
+/// named by its escaped id, which holds no `.`.
 ///
 /// These are the directories the storage doctor reports a registered
 /// artifact in, and its finding names the verb of this listing with the

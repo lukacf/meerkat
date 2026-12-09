@@ -27,6 +27,12 @@
 //! A wait that is given up before any bound passed (the run was interrupted,
 //! the gateway is stopping) is not a cut: nothing is logged and the host is
 //! told nothing.
+//!
+//! A call is sent only while it has time. One that reaches its bridge with
+//! less than [`send_floor`] left of its narrowest bound is not sent
+//! ([`cut_unsent`]): the agent is given the timeout of that bound and the
+//! operator's line is written, and the host, which never saw the call, is
+//! told nothing.
 
 use std::time::Duration;
 
@@ -54,6 +60,14 @@ pub(crate) const HOST_TOOL_CALL_TIME_LIMIT: Duration = Duration::from_mins(2);
 /// cut and never beside it. The cut's report and the dispatch's settlement
 /// run inside it.
 pub(crate) const HOST_TOOL_CALL_CUT_SETTLE_BOUND: Duration = Duration::from_secs(5);
+
+/// What a host tool call must have left of a time bound of ten seconds or
+/// more to be sent to the host; a shorter bound asks for less
+/// ([`send_floor`]).
+pub(crate) const HOST_TOOL_CALL_SEND_FLOOR: Duration = Duration::from_secs(1);
+
+/// The share of a time bound that [`send_floor`] never exceeds: a tenth.
+const HOST_TOOL_CALL_SEND_FLOOR_SHARE: u32 = 10;
 
 /// The notification that tells the host one of its tool calls was cut.
 pub(crate) const HOST_TOOL_CALL_CUT_METHOD: &str = "callback/call_tool/cut";
@@ -115,6 +129,22 @@ impl HostToolCallCut {
 
 fn duration_ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// What a host tool call must have left of the time bound `bound` to be
+/// sent to the host: one second, or a tenth of the bound where that is
+/// less.
+///
+/// A call's time counts from the dispatch of the agent's call, the wait for
+/// a dispatch slot included. A call that waits for its slot behind calls
+/// that run into the same bound gets the slot as its own time ends, and
+/// reaches its bridge with a moment left. Sent then, the host would start a
+/// handler for a call whose timeout the agent is given in the same moment.
+/// One second is far longer than that moment and shorter than any handler
+/// is worth starting for. The tenth keeps a short operator timeout usable:
+/// a tool with a 500 ms timeout is still sent with 50 ms left.
+pub(crate) fn send_floor(bound: Duration) -> Duration {
+    HOST_TOOL_CALL_SEND_FLOOR.min(bound / HOST_TOOL_CALL_SEND_FLOOR_SHARE)
 }
 
 /// The deadline the gateway contributes to the chain of a host tool call:
@@ -190,14 +220,35 @@ impl HostToolCallBounds {
         }
     }
 
+    /// The narrowest bound of the call: the deadline of its dispatch where
+    /// that ends the call before the gateway's limit does, and the
+    /// gateway's limit otherwise.
+    fn narrowest(&self) -> HostToolCallCut {
+        match self.outside {
+            Some(outside) if outside.limit < self.limit => outside,
+            _ => self.own_cut(),
+        }
+    }
+
     /// What the call has left at this moment, in milliseconds, as the host
     /// is told with the call: the narrowest of its bounds less what the
     /// call has used, and at least one.
     pub(crate) fn time_left_ms(&self) -> u64 {
-        let bound = self
-            .outside
-            .map_or(self.limit, |outside| outside.limit.min(self.limit));
-        duration_ms(bound.saturating_sub(self.started.elapsed())).max(1)
+        duration_ms(
+            self.narrowest()
+                .limit
+                .saturating_sub(self.started.elapsed()),
+        )
+        .max(1)
+    }
+
+    /// The cut of a call that has less than [`send_floor`] left of its
+    /// narrowest bound at this moment: such a call is not sent. `None`
+    /// while the call has the time to be sent.
+    pub(crate) fn unsendable(&self) -> Option<HostToolCallCut> {
+        let narrowest = self.narrowest();
+        let left = narrowest.limit.saturating_sub(self.started.elapsed());
+        (left < send_floor(narrowest.limit)).then_some(narrowest)
     }
 
     /// The bound that has ended the call when its wait is given up at this
@@ -220,7 +271,9 @@ impl HostToolCallBounds {
 /// How one host tool call failed.
 #[derive(Debug)]
 pub(crate) enum HostToolCallFailure {
-    /// The gateway ended the wait at its own limit.
+    /// A time bound of the call ended it at the gateway: the gateway's own
+    /// limit ended the wait, or the call had too little left of its
+    /// narrowest bound to be sent.
     Cut(HostToolCallCut),
     /// The host answered the call with an error: its message.
     HostAnswered(String),
@@ -247,8 +300,10 @@ impl std::fmt::Display for HostToolCallFailure {
 #[async_trait]
 pub(crate) trait HostToolCalls: Send + Sync {
     /// Send one `callback/call_tool` for `tool` of the build `scope_id` and
-    /// wait for the host's answer within `bounds`. The request names what
-    /// the call has left; a cut is logged and the host is told of it.
+    /// wait for the host's answer within `bounds`. A call that has too
+    /// little time left is not sent: [`cut_unsent`] is the first thing an
+    /// implementation asks. The request names what the call has left; a cut
+    /// is logged and the host is told of it.
     async fn call_host_tool(
         &self,
         scope_id: &str,
@@ -262,7 +317,8 @@ pub(crate) trait HostToolCalls: Send + Sync {
 pub(crate) trait HostToolCallChannel: Send {
     /// Tell the host the call was cut, without waiting. Whether the
     /// notification was handed to the host's channel, or follows as soon as
-    /// that channel has room.
+    /// that channel has room. A notification that finds no room within the
+    /// bridge's own bound is dropped, and the bridge logs that.
     fn tell_cut(&self, scope_id: &str, tool: &str, cut: HostToolCallCut) -> bool;
 
     /// Give up what the bridge keeps for the call's answer, without
@@ -283,13 +339,13 @@ impl HostToolCallChannel for RequestOnlyChannel {
 
 /// Watches the wait for one host tool call's answer.
 ///
-/// The wait ends in one of four ways, and the watch covers each exactly
-/// once: the host answered or the bridge failed ([`Self::settled`]); the
-/// gateway's own limit passed ([`Self::cut_at_own_limit`]); the wait was
-/// given up after another bound of the call passed, which the watch reports
-/// when it is dropped; or the wait was given up before any bound, which is
-/// no cut. Whenever the wait ends without the host's answer, the bridge
-/// gives up what it kept for it.
+/// The wait ends in one of five ways, and the watch covers each exactly
+/// once: the host answered ([`Self::settled`]); the bridge failed, which is
+/// no cut ([`Self::failed`]); the gateway's own limit passed
+/// ([`Self::cut_at_own_limit`]); the wait was given up after another bound
+/// of the call passed, which the watch reports when it is dropped; or the
+/// wait was given up before any bound, which is no cut. Whenever the wait
+/// ends without the host's answer, the bridge gives up what it kept for it.
 pub(crate) struct HostToolCallWatch<C: HostToolCallChannel> {
     channel: C,
     scope_id: String,
@@ -302,8 +358,9 @@ pub(crate) struct HostToolCallWatch<C: HostToolCallChannel> {
 enum WatchState {
     /// No answer yet, and nothing reported.
     Waiting,
-    /// A cut was reported; the bridge still keeps the call's answer slot.
-    Reported,
+    /// The wait's end is accounted for, as a cut that was reported or as a
+    /// failure that is none; the bridge still keeps the call's answer slot.
+    Ended,
     /// The wait ended and the bridge keeps nothing for the call.
     Settled,
 }
@@ -325,6 +382,14 @@ impl<C: HostToolCallChannel> HostToolCallWatch<C> {
         self.state = WatchState::Settled;
     }
 
+    /// The wait ended with a failure of the bridge, which is no cut, while
+    /// the bridge may still keep the call's answer slot: nothing is
+    /// reported, whatever bound has passed meanwhile, and the slot is given
+    /// up.
+    pub(crate) fn failed(mut self) {
+        self.state = WatchState::Ended;
+    }
+
     /// The gateway's own limit passed without an answer: report the cut and
     /// return it. Nothing here waits, so the report cannot be interrupted.
     pub(crate) fn cut_at_own_limit(mut self) -> HostToolCallCut {
@@ -344,7 +409,7 @@ impl<C: HostToolCallChannel> HostToolCallWatch<C> {
             "{HOST_TOOL_CALL_CUT_LOG}: the gateway stopped waiting for the host's answer at a \
              time bound of the call"
         );
-        self.state = WatchState::Reported;
+        self.state = WatchState::Ended;
     }
 }
 
@@ -359,6 +424,30 @@ impl<C: HostToolCallChannel> Drop for HostToolCallWatch<C> {
             self.channel.give_up();
         }
     }
+}
+
+/// What a bridge asks first of a call: the cut of a call that is not sent,
+/// because it reached the bridge with less than [`send_floor`] left of its
+/// narrowest bound. The operator's line is written here. The host never
+/// sees such a call, so it is told nothing and the bridge keeps nothing for
+/// it. `None` for a call the bridge goes on to send.
+pub(crate) fn cut_unsent(
+    scope_id: &str,
+    tool: &str,
+    bounds: &HostToolCallBounds,
+) -> Option<HostToolCallCut> {
+    let cut = bounds.unsendable()?;
+    tracing::warn!(
+        tool = %tool,
+        limit_ms = cut.limit_ms(),
+        reason = %cut.reason.as_str(),
+        scope_id = %scope_id,
+        host_told = false,
+        floor_ms = duration_ms(send_floor(cut.limit)),
+        "{HOST_TOOL_CALL_CUT_LOG}: the call was not sent to the host, because it reached the \
+         host's bridge with less than the floor left of its time bound"
+    );
+    Some(cut)
 }
 
 /// The notification that tells the host the call `callback_id` was cut.
@@ -382,8 +471,8 @@ pub(crate) fn cut_notification(
 }
 
 /// [`HostToolCalls::call_host_tool`] over a bridge that carries requests
-/// only: the same bounds, the same log line and the same result for the
-/// agent, and a host that is not told.
+/// only: the same bounds, the same floor, the same log line and the same
+/// result for the agent, and a host that is not told.
 pub(crate) async fn call_over_request_only_bridge(
     bridge: &dyn crate::identity_first::gateway_bridges::CallbackBridge,
     scope_id: &str,
@@ -391,6 +480,9 @@ pub(crate) async fn call_over_request_only_bridge(
     mut params: Value,
     bounds: HostToolCallBounds,
 ) -> Result<Value, HostToolCallFailure> {
+    if let Some(cut) = cut_unsent(scope_id, tool, &bounds) {
+        return Err(HostToolCallFailure::Cut(cut));
+    }
     params["time_limit_ms"] = json!(bounds.time_left_ms());
     let watch = HostToolCallWatch::new(RequestOnlyChannel, scope_id, tool, bounds);
     match tokio::time::timeout(bounds.own_wait(), bridge.call("callback/call_tool", params)).await {
@@ -402,15 +494,21 @@ pub(crate) async fn call_over_request_only_bridge(
     }
 }
 
-/// The agent's tool result for a call the gateway cut at its own limit.
+/// The agent's tool result for a call a time bound ended at the gateway.
 ///
-/// It is the tool timeout the agent loop itself reports, with the same code
-/// and message and the same `tool_execution_timed_out` event, and it adds
-/// what the loop's timeout cannot carry: `data` with the kind of the bound
-/// and the bound, so the agent is told the gateway's limit ended the call
-/// and not the tool.
+/// It is the tool timeout the agent loop itself reports for that bound,
+/// with the same code and message and the same `tool_execution_timed_out`
+/// event. At the gateway's own limit it adds what the loop's timeout cannot
+/// carry: `data` with the kind of the bound and the bound, so the agent is
+/// told the gateway's limit ended the call and not the tool. A call that
+/// another bound ended here, one not sent for want of time under an
+/// operator's tool timeout, is given the plain timeout the loop gives for
+/// that bound.
 pub(crate) fn cut_outcome(call: ToolCallView<'_>, cut: HostToolCallCut) -> ToolDispatchOutcome {
     let timeout = ToolError::timeout(call.name, cut.limit_ms());
+    if cut.reason != HostToolCallCutReason::HostToolCallTimeLimit {
+        return meerkat_core::ops::terminal_tool_outcome_for_error(call.id, timeout);
+    }
     let mut payload = timeout.to_error_payload();
     payload["data"] = json!({
         "kind": cut.reason.as_str(),

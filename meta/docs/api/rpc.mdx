@@ -9219,6 +9219,16 @@ Its params are the build's `scope_id`, the `tool`, its `arguments`, the run's
 `requester` when it has one, and `time_limit_ms`: what the call has left,
 in milliseconds, at the moment the request is written.
 
+A call's time counts from the dispatch of the agent's call, the wait for a
+dispatch slot included (`tools.max_concurrent`). A call is sent only while it
+has time: one that reaches the gateway's bridge to the host with less than
+one second left of its narrowest bound, or less than a tenth of a bound
+shorter than ten seconds, is not sent. The agent is given the `timeout`
+result of that bound, the gateway logs the warning with `host_told=false`,
+and the host, which never saw the call, is sent nothing. This is what
+happens to a call that waited for its slot behind calls that ran into the
+same bound.
+
 The wait ends at the narrowest time bound of the call. When it does, the
 gateway stops waiting, gives the agent a `timeout` tool result, logs one
 warning (`host tool call cut`), and sends this notification:
@@ -9247,6 +9257,11 @@ the call and `limit_ms` is that bound:
 | `tool_timeout` | The tool timeout of the host configuration for the agent (`tools.tool_timeouts.<tool>` or `tools.default_timeout`) |
 | `caller_wait` | What a caller the agent's session runs for had left |
 | `dispatch_deadline` | Another deadline of the call's dispatch |
+
+The notification is written to the host's channel without waiting. When the
+channel has no room it follows as soon as there is room; one that finds none
+within five seconds is dropped, and the gateway logs that the host was not
+told.
 
 A client reads a reason it does not know as a cut all the same. A wait that
 ends for another cause (the run was interrupted, the gateway is stopping)

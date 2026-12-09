@@ -409,3 +409,86 @@ async fn a_call_with_half_its_bound_left_is_sent() {
         );
     }
 }
+
+/// What a call must have left of a bound to be sent: one second, and a
+/// tenth of a bound shorter than ten seconds, so that a short operator
+/// timeout stays usable.
+#[test]
+fn the_floor_is_a_second_or_a_tenth_of_a_shorter_bound() {
+    for (bound, floor) in [
+        (HOST_TOOL_CALL_TIME_LIMIT, Duration::from_secs(1)),
+        (Duration::from_secs(10), Duration::from_secs(1)),
+        (Duration::from_secs(2), Duration::from_millis(200)),
+        (Duration::from_millis(500), Duration::from_millis(50)),
+    ] {
+        assert_eq!(send_floor(bound), floor, "{bound:?}");
+    }
+}
+
+/// A fresh call under a 500 ms operator timeout is sent: the floor does not
+/// close a short timeout.
+#[tokio::test]
+async fn a_fresh_call_under_a_short_operator_timeout_is_sent() {
+    let plan = plan_of(vec![ToolDeadlineContributor::per_tool_override(
+        ToolDeadlineOwner::CoreToolDispatch,
+        Duration::from_millis(500),
+    )]);
+    let bounds = HostToolCallBounds::of_plan(&started_ago(Duration::ZERO), &plan);
+    let bridge = AskedBridge::answering(json!({"content": "done"}));
+    let answer = call_over_request_only_bridge(&bridge, "build-1", "slow", json!({}), bounds).await;
+    assert!(answer.is_ok(), "{answer:?}");
+    assert_eq!(bridge.asked().len(), 1);
+}
+
+/// The agent's result for a call that another bound than the gateway's limit
+/// ended here is the plain tool timeout the agent loop gives for that bound:
+/// classified as a timeout, with no `data`.
+#[test]
+fn the_cut_outcome_of_another_bound_is_the_plain_tool_timeout() {
+    let args = serde_json::value::RawValue::from_string("{}".to_string()).expect("arguments");
+    let call = ToolCallView {
+        id: "call-1",
+        name: "slow",
+        args: &args,
+    };
+    let outcome = cut_outcome(
+        call,
+        HostToolCallCut {
+            reason: HostToolCallCutReason::ToolTimeout,
+            limit: Duration::from_secs(2),
+        },
+    );
+    assert!(outcome.is_runtime_tool_timeout());
+    assert!(outcome.result.is_error);
+    assert_eq!(outcome.result.tool_use_id, "call-1");
+    let [ContentBlock::Text { text }] = outcome.result.content.as_slice() else {
+        panic!("one text block: {:?}", outcome.result.content);
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(text).expect("a JSON document"),
+        json!({
+            "error": "timeout",
+            "message": "Tool 'slow' timed out after 2000ms",
+        })
+    );
+}
+
+/// A wait that ends with a failure of the bridge is no cut, whatever bound
+/// has passed meanwhile: the watch reports nothing and gives the call up.
+#[test]
+fn a_bridge_failure_is_no_cut_even_after_a_bound_passed() {
+    let plan = plan_of(vec![ToolDeadlineContributor::per_tool_override(
+        ToolDeadlineOwner::CoreToolDispatch,
+        Duration::from_secs(2),
+    )]);
+    let failed = Recorded::default();
+    HostToolCallWatch::new(
+        failed.clone(),
+        "build-1",
+        "slow",
+        HostToolCallBounds::of_plan(&started_ago(Duration::from_secs(3)), &plan),
+    )
+    .failed();
+    assert!(failed.cuts().is_empty(), "a bridge failure is no cut");
+    assert_eq!(failed.given_up(), 1);
+}

@@ -2742,6 +2742,120 @@ default_binding = "local"
         );
     }
 
+    /// A host tool call that reaches the stdio bridge with a millisecond left
+    /// of its narrowest time bound is not sent: no line is written for the
+    /// host, the bridge keeps no slot for an answer, and the call ends with
+    /// the cut of that bound, under the gateway's limit and under an
+    /// operator's tool timeout alike. A call with half its bound left is
+    /// written and names what it has left.
+    #[tokio::test]
+    async fn the_stdio_bridge_sends_no_host_tool_call_with_a_millisecond_left() {
+        use crate::host_tool_call::{
+            HOST_TOOL_CALL_TIME_LIMIT, HostToolCallBounds, HostToolCallCut, HostToolCallCutReason,
+            HostToolCallFailure, HostToolCalls as _, deadline_contributor,
+        };
+
+        let started_ago = |ago: Duration| {
+            meerkat_core::ToolDispatchContext::default().with_dispatch_started(
+                meerkat_core::time_compat::Instant::now()
+                    .checked_sub(ago)
+                    .expect("an instant before now"),
+            )
+        };
+        let operator = Duration::from_secs(2);
+        let operator_plan = meerkat_core::ToolExecutionContract::default()
+            .resolve_default(
+                meerkat_core::ToolDeadlineChain::new(vec![
+                    meerkat_core::ToolDeadlineContributor::per_tool_override(
+                        meerkat_core::ToolDeadlineOwner::CoreToolDispatch,
+                        operator,
+                    ),
+                ])
+                .expect("deadline chain")
+                .with_contributor(deadline_contributor())
+                .expect("deadline chain"),
+            )
+            .expect("execution plan");
+        let (stdout_tx, mut stdout_rx) = mpsc::channel::<GatewayStdoutLine>(4);
+        let bridge = StdioCallbackBridge::new(stdout_tx);
+
+        for (bounds, cut) in [
+            (
+                HostToolCallBounds::of_limit(Some(&started_ago(
+                    HOST_TOOL_CALL_TIME_LIMIT - Duration::from_millis(1),
+                ))),
+                HostToolCallCut {
+                    reason: HostToolCallCutReason::HostToolCallTimeLimit,
+                    limit: HOST_TOOL_CALL_TIME_LIMIT,
+                },
+            ),
+            (
+                HostToolCallBounds::of_plan(
+                    &started_ago(operator - Duration::from_millis(1)),
+                    &operator_plan,
+                ),
+                HostToolCallCut {
+                    reason: HostToolCallCutReason::ToolTimeout,
+                    limit: operator,
+                },
+            ),
+        ] {
+            let ended = tokio::time::timeout(
+                Duration::from_secs(2),
+                bridge.call_host_tool("build-1", "slow", json!({"tool": "slow"}), bounds),
+            )
+            .await;
+            assert!(
+                matches!(&ended, Ok(Err(HostToolCallFailure::Cut(made))) if *made == cut),
+                "{ended:?}"
+            );
+            assert!(
+                stdout_rx.try_recv().is_err(),
+                "a line was written for the host ({cut:?})"
+            );
+            assert!(
+                bridge.state.lock().await.pending.is_empty(),
+                "the bridge keeps a slot for an answer ({cut:?})"
+            );
+        }
+
+        let bounds = HostToolCallBounds::of_plan(&started_ago(operator / 2), &operator_plan);
+        let sent = tokio::spawn({
+            let bridge = bridge.clone();
+            async move {
+                bridge
+                    .call_host_tool("build-1", "slow", json!({"tool": "slow"}), bounds)
+                    .await
+            }
+        });
+        let line = tokio::time::timeout(Duration::from_secs(5), stdout_rx.recv())
+            .await
+            .expect("a line for the host")
+            .expect("the bridge's channel");
+        let request: Value = serde_json::from_str(&line).expect("callback request JSON");
+        assert_eq!(request["method"], "callback/call_tool");
+        let left = request["params"]["time_limit_ms"]
+            .as_u64()
+            .expect("time_limit_ms");
+        assert!(
+            (750..=1_000).contains(&left),
+            "about half of the two seconds: {left} ms"
+        );
+        bridge
+            .route_callback_response(json!({
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "result": {"content": "done"},
+            }))
+            .await;
+        assert_eq!(
+            sent.await
+                .expect("the call's task")
+                .expect("the host's answer"),
+            json!({"content": "done"})
+        );
+    }
+
     /// Every gateway branch builds its callback builder through
     /// `for_gateway`, so the continuity-backed branch verifies callback
     /// artifacts against the same installed set: an unassociated callback is
@@ -15367,15 +15481,29 @@ impl crate::host_tool_call::HostToolCallChannel for StdioHostToolCallChannel {
             Ok(()) => true,
             // The host's channel is full: the line follows as soon as it
             // has room, without holding the caller that gives up its wait.
+            // A line that finds no room within the bound is dropped, and
+            // that is logged: the host was not told.
             Err(mpsc::error::TrySendError::Full(line)) => {
                 let Ok(runtime) = tokio::runtime::Handle::try_current() else {
                     return false;
                 };
                 let stdout_tx = self.stdout_tx.clone();
+                let callback_id = self.callback_id.clone();
+                let (scope_id, tool) = (scope_id.to_string(), tool.to_string());
                 runtime.spawn(async move {
-                    let _ =
+                    let written =
                         tokio::time::timeout(HOST_TOOL_CALL_CUT_NOTICE_BOUND, stdout_tx.send(line))
                             .await;
+                    if !matches!(written, Ok(Ok(()))) {
+                        tracing::warn!(
+                            tool = %tool,
+                            scope_id = %scope_id,
+                            callback_id = %callback_id,
+                            bound_secs = HOST_TOOL_CALL_CUT_NOTICE_BOUND.as_secs(),
+                            "the host was not told that its tool call was cut: its channel had \
+                             no room for the notification within the bound"
+                        );
+                    }
                 });
                 true
             }
@@ -15405,7 +15533,9 @@ impl crate::host_tool_call::HostToolCalls for StdioCallbackBridge {
     /// has left (`time_limit_ms`). The wait for the answer ends at the
     /// gateway's host tool call limit; a wait that ends at a time bound is
     /// logged and told to the host with `callback/call_tool/cut`
-    /// ([`crate::host_tool_call`]).
+    /// ([`crate::host_tool_call`]). A call that has too little time left is
+    /// not sent: no line is written for the host and no slot is kept for an
+    /// answer.
     async fn call_host_tool(
         &self,
         scope_id: &str,
@@ -15415,6 +15545,9 @@ impl crate::host_tool_call::HostToolCalls for StdioCallbackBridge {
     ) -> Result<Value, crate::host_tool_call::HostToolCallFailure> {
         use crate::host_tool_call::{HostToolCallFailure, HostToolCallWatch};
 
+        if let Some(cut) = crate::host_tool_call::cut_unsent(scope_id, tool, &bounds) {
+            return Err(HostToolCallFailure::Cut(cut));
+        }
         let id = self
             .counter
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -15478,9 +15611,12 @@ impl crate::host_tool_call::HostToolCalls for StdioCallbackBridge {
                     None => Ok(value.get("result").cloned().unwrap_or(Value::Null)),
                 }
             }
-            // No bound has passed, so the watch reports nothing as it is
-            // dropped, and gives the slot up.
-            Ok(Err(failure)) => Err(failure),
+            // The bridge failed, which is no cut: the watch reports nothing,
+            // whatever bound has passed meanwhile, and gives the slot up.
+            Ok(Err(failure)) => {
+                watch.failed();
+                Err(failure)
+            }
             Err(_) => Err(HostToolCallFailure::Cut(watch.cut_at_own_limit())),
         }
     }

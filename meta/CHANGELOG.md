@@ -46,9 +46,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   after 130s; execution outcome unknown`); its run now also raises
   `tool_execution_timed_out` for the call. A tool the session builder
   registers (`build_agent`) was already cut at 120 seconds with the
-  `timeout` result and keeps both. Affected: a host whose customizer tools
-  take between 120 and 125 seconds, and anything that matches the old
-  sentences. The entry under Fixed has the whole change.
+  `timeout` result and keeps both. The limit counts from the dispatch of the
+  agent's call, the wait for a dispatch slot included. For a customizer's
+  tool that is new as well: each call used to have its own 125 seconds from
+  the moment the host received it, and the calls of one answer of the model
+  beyond `tools.max_concurrent` (ten by default) now use their 120 seconds
+  while they wait behind the others. A call that gets its slot with less
+  than a second of its time left is not sent to the host, and the agent is
+  given the `timeout` result; it used to be sent, to run, and to have its
+  answer used. Affected: a host whose customizer tools take between 120 and
+  125 seconds, a host whose agents call more customizer tools in one answer
+  than they run at once while an earlier one is not answered in time, and
+  anything that matches the old sentences. The entry under Fixed has the
+  whole change.
 
 ### Added
 
@@ -647,7 +657,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - the agent's `timeout` tool result carries `data` that names the
     gateway's limit: `{"kind": "host_tool_call_time_limit", "limit_ms":
     120000}`. Its code, its message and the `tool_execution_timed_out` event
-    are unchanged.
+    of the agent's run are unchanged.
+
+  A call is sent to the host only while it has time. Its time counts from
+  the dispatch of the agent's call, so a call that waits for a dispatch slot
+  behind calls that run into the same bound gets its slot as its own time
+  ends. Such a call, with less than one second left of its narrowest bound
+  (a tenth of a bound shorter than ten seconds), is no longer sent: the
+  agent is given the `timeout` result of that bound, the cut is logged with
+  `host_told=false`, and the host is sent nothing. Until now a session
+  builder's tool call in that place was sent in some runs, with about a
+  millisecond left, and the host started a handler for a call whose timeout
+  the agent had already been given.
 
   A call cut by another bound (the operator's shorter tool timeout, or what
   a caller the session runs for has left) is logged and told to the host
@@ -1056,7 +1077,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   host whose code, matched `provider callback exceeded its 125s host
   completion deadline` for such a call now meets the `timeout` tool result:
   match the `error` code `timeout`, and `data.kind` where it matters whose
-  bound ended the call. A host on an SDK of an earlier release keeps working
+  bound ended the call. A call of such a tool that waits for a dispatch slot
+  behind calls that are not answered in time is no longer sent once its own
+  time is used up: give an agent that calls several slow host tools in one
+  answer a `tools.max_concurrent` that fits them, or make the tools
+  detached. A host on an SDK of an earlier release keeps working
   against this gateway. Such an SDK does not act on the notification of a
   cut: the Python SDK logs one warning for it (`notification dispatch error
   (callback/call_tool/cut): unknown callback method: callback/call_tool/cut`)

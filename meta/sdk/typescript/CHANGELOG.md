@@ -61,7 +61,10 @@
   the backstop under a gateway that tells of no cut, and aborts the signal
   with the reason `host_completion_deadline`. `HostToolCallCutError`,
   `HOST_TOOL_CALL_CUT_REASONS`, `parseHostToolCallCut` and the types
-  `HostToolCall` and `HostToolCallCut` are exported.
+  `HostToolCall` and `HostToolCallCut` are exported. Every tool handler is
+  now called with that third positional argument: a JavaScript handler that
+  declares an optional third parameter of its own receives the call there,
+  and TypeScript reports the mismatch at compile time.
 
 - `identities.launchPreview()` reads what the next start of the mob would
   do with each agent of the launch's roster, without starting anything

@@ -285,6 +285,14 @@ async def verify(args, call=None):
 options.register_tool("verify", verify)
 ```
 
+A call's time counts from the dispatch of the agent's call, so a call that
+waits for a free dispatch slot uses its time while it waits (an agent runs
+`tools.max_concurrent` tool calls at once, ten unless the operator says
+otherwise). A call that would reach the host with less than one second of
+its time left, or less than a tenth of a bound shorter than ten seconds, is
+not sent to the host: the agent is given the timeout and the handler is not
+called.
+
 When a call outlasts a time bound, the gateway stops waiting, and says so to
 each party:
 

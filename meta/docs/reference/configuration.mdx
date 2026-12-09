@@ -2238,6 +2238,12 @@ SDK's 125-second wait and the 130-second wire deadline: the agent is given a
 warning (`host tool call cut`, with `tool`, `limit_ms` and `reason`), and the
 host is told with a `callback/call_tool/cut` notification.
 
+The call's time includes its wait for a dispatch slot
+(`[tools] max_concurrent`). A call that gets its slot with less than one
+second of its time left, or less than a tenth of a bound shorter than ten
+seconds, is not sent to the host: the agent is given the `timeout` result
+and the gateway logs the cut with `host_told=false`.
+
 The tool timeouts of the host configuration (`[tools] default_timeout` and
 `[tools.tool_timeouts]`, in the file `runtime_options.meerkat_config_path`
 names or in the native realm's configuration) bound a host tool as they bound

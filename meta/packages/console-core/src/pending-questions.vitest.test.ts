@@ -422,6 +422,9 @@ describe("questionSetRefusal", () => {
     }
     // Under another code such a refusal says nothing this console reads: the outcome stays uncertain.
     expect(questionSetRefusal(rpcError(-32000, { kind: "decision_field_invalid", field: { name: "answers" }, reason: "too_many_words" }))).toBeNull();
+    // So does one whose field and rule this console lists: a field is read
+    // under invalid params alone, as the SDKs read it.
+    expect(questionSetRefusal(rpcError(-32000, { kind: "decision_field_invalid", field: { name: "answer", question_id: "q1" }, reason: "unknown_choice" }, FIELD_SENTENCE))).toBeNull();
     // A question id every object has is an id like any other.
     expect(questionSetRefusal(fieldError({ name: "answer", question_id: "__proto__" }, "unknown_choice"))?.field).toEqual({ name: "answer", questionId: "__proto__" });
   });
@@ -1035,6 +1038,58 @@ describe("createQuestionSetResource", () => {
     ]);
     expect(resource.getSnapshot().closed.map((entry) => [entry.set.pendingId, entry.outcome])).toEqual([[PENDING_ID, "answered"]]);
     expect(resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "answered" });
+    resource.dispose();
+  });
+
+  it("sends a corrected reply the person sends while the read after the refusal is still on its way", async () => {
+    const c = clock(); const sent: unknown[] = [];
+    let reads = 0; let release: (() => void) | undefined;
+    const resource = createQuestionSetResource({
+      scopeKey: "a", environment: c.environment,
+      // The read that follows the refused reply is held until the row lets
+      // it go; the gateway lists the set until it took a reply.
+      load: async () => {
+        reads++;
+        if (reads === 2) await new Promise<void>((resolve) => { release = resolve; });
+        return { question_sets: sent.length < 2 ? [wire()] : [] };
+      },
+      decide: async (params) => {
+        sent.push(params);
+        if (sent.length === 1) throw fieldError({ name: "answer", question_id: "q1" }, "unknown_choice");
+        return accepted("answered");
+      },
+    });
+    await tick();
+    const first = { q1: { kind: "choice", choiceId: "eu" }, q2: { kind: "choice", choiceId: "night" } } as const;
+    const refusedReply = resource.answer(PENDING_ID, first);
+    await tick();
+    // The card shows the refusal and offers Send while the read is held.
+    expect(reads).toBe(2);
+    expect(resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "refused", refusal: { kind: "field_invalid" } });
+    // The person corrects the answer and sends at once: the reply goes out,
+    // as a reply of its own, and is not taken for the one already refused.
+    const correctedReply = resource.answer(PENDING_ID, { ...first, q1: { kind: "choice", choiceId: "us" } });
+    await tick();
+    expect(sent).toEqual([
+      { pending_id: PENDING_ID, decision: "approve", presented_digest: DIGEST, answers: [
+        { question_id: "q1", answer: { kind: "choice", choice_id: "eu" } }, { question_id: "q2", answer: { kind: "choice", choice_id: "night" } },
+      ] },
+      { pending_id: PENDING_ID, decision: "approve", presented_digest: DIGEST, answers: [
+        { question_id: "q1", answer: { kind: "choice", choice_id: "us" } }, { question_id: "q2", answer: { kind: "choice", choice_id: "night" } },
+      ] },
+    ]);
+    expect(resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "answered" });
+    // The held read ends: both replies are settled, the set is closed as
+    // answered, and nothing of the refused reply is left on the card.
+    release?.(); await refusedReply; await correctedReply;
+    expect(sent).toHaveLength(2);
+    expect(resource.getSnapshot().sets).toEqual([]);
+    expect(resource.getSnapshot().closed.map((entry) => [entry.set.pendingId, entry.outcome])).toEqual([[PENDING_ID, "answered"]]);
+    expect(resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "answered" });
+    expect(resource.getSnapshot().notices).toEqual([]);
+    // A third Send finds no open set: nothing more goes out.
+    await resource.answer(PENDING_ID, first);
+    expect(sent).toHaveLength(2);
     resource.dispose();
   });
 

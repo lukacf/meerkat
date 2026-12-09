@@ -314,6 +314,36 @@ describe("createAlertResource", () => {
     listed.resource.dispose();
   });
 
+  it("settles a field the gateway named in an acknowledgement by the next read too, and offers no acknowledge that would send nothing meanwhile", async () => {
+    // An acknowledgement holds nothing a person corrects, so its card waits
+    // for the read as it does after a refusal that names no reason: it
+    // reads as sending until then, and a second press sends nothing.
+    let release: (() => void) | undefined;
+    const held = resourceOver({
+      decide: () => { throw rpcError(-32602, { kind: "decision_field_invalid", field: { name: "presented_digest" }, reason: "malformed" }, "invalid presented_digest: not a digest"); },
+      load: async () => {
+        if (held.state.loads === 2) await new Promise<void>((resolve) => { release = resolve; });
+        return { alerts: held.state.list };
+      },
+    });
+    await tick();
+    const refused = held.resource.acknowledge(PENDING_ID);
+    await tick();
+    expect(held.state.loads).toBe(2);
+    expect(held.resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "submitting" });
+    const pressedAgain = held.resource.acknowledge(PENDING_ID);
+    await tick();
+    expect(held.state.sent).toHaveLength(1);
+    release?.(); await refused; await pressedAgain;
+    expect(held.state.sent).toHaveLength(1);
+    expect(held.resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "refused", refusal: { kind: "field_invalid", detail: "invalid presented_digest: not a digest" } });
+    expect(held.resource.getSnapshot().alerts.length).toBe(1);
+    // After the read the card offers the acknowledgement again, and it is sent.
+    await held.resource.acknowledge(PENDING_ID);
+    expect(held.state.sent).toHaveLength(2);
+    held.resource.dispose();
+  });
+
   it("holds every card read-only once the gateway says the person may not decide", async () => {
     const { resource } = resourceOver({ list: [wire(), wire(OTHER_ID)], decide: () => { throw rpcError(-32030, "access_denied"); } });
     await tick();

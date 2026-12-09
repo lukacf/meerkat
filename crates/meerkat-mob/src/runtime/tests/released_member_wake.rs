@@ -931,3 +931,133 @@ async fn a_wake_refused_the_session_identity_with_nothing_to_wait_for_ends_retry
         .await;
     mob.finish().await;
 }
+
+/// A previous session actor that never ends, as an operator meets it: every
+/// wake of the member waits the restore's bound and answers the retryable
+/// refusal, each one writes a warning that names the member, the cause and
+/// the session, the member stays Dormant with no restore failure and no
+/// wake attempt left open, what the mob owes it is kept, and nothing is
+/// built. Two wakes, two refusals, two warnings.
+///
+/// The mock service with the join held, on a current-thread runtime: the
+/// held join blocks no thread, and the actor's warnings reach this thread's
+/// capture. The owed-wake retry is set far off, so the two wakes are the
+/// row's own.
+#[tokio::test]
+async fn a_previous_session_actor_that_never_ends_refuses_every_wake_and_never_breaks_the_member() {
+    // A second registered dispatch keeps callsite interest per thread.
+    let _anchor = tracing::Dispatch::new(tracing_subscriber::Registry::default());
+    let (service, storage, member, session) =
+        seat_member_with_provider_params_then_crash(false).await;
+    let resumed = tokio::time::timeout(
+        STEP,
+        Box::pin(
+            MobBuilder::for_resume(storage)
+                .with_session_service(service.clone())
+                .with_member_restore_policy(MemberRestorePolicy::OnDemand)
+                .with_member_wake_retry_backoff(Duration::from_mins(30), Duration::from_mins(30))
+                .resume(),
+        ),
+    )
+    .await
+    .expect("the restart answers")
+    .expect("the restart succeeds");
+    assert_eq!(
+        resumed.status().await.expect("the restarted mob answers"),
+        MobState::Running
+    );
+    assert_eq!(
+        resumed.member_materialization_for_test(&member),
+        Some(dsl::MemberMaterializationPhase::Dormant),
+        "the lazy start materialized nothing"
+    );
+    let machine_member = dsl::AgentIdentity::from_domain(&member);
+    let owed_before = resumed
+        .query_machine_state()
+        .await
+        .expect("query MobMachine state")
+        .member_boot_obligation_owed
+        .get(&machine_member)
+        .cloned();
+    let creates_before = service.recorded_create_requests().await.len();
+    service.hold_removed_actor_exit(&session);
+
+    let (warnings, capture) = capture_warnings();
+    for wake in 1..=2 {
+        let asked = std::time::Instant::now();
+        let refused =
+            tokio::time::timeout(AT_THE_RESTORE_BOUND, resumed.ensure_member_live(&member))
+                .await
+                .expect("the wake answers at the restore's bound on its wait");
+        assert!(
+            matches!(
+                &refused,
+                Err(MobError::MemberWakeRefused {
+                    refusal: crate::MemberWakeRefusal::ResumeGateUnavailable,
+                    ..
+                })
+            ),
+            "wake {wake} behind a previous session actor that never ends is refused for a \
+             retry: {refused:?}"
+        );
+        assert!(
+            asked.elapsed() >= MEMBER_RETIRE_TOTAL_TIMEOUT,
+            "wake {wake} waited for the previous session actor up to the restore's bound: {:?}",
+            asked.elapsed()
+        );
+        assert_eq!(
+            resumed.member_materialization_for_test(&member),
+            Some(dsl::MemberMaterializationPhase::Dormant),
+            "the member is Dormant after wake {wake}"
+        );
+    }
+    drop(capture);
+
+    assert_not_broken(&resumed, &member, "a member refused twice for a retry").await;
+    assert_eq!(
+        service.recorded_create_requests().await.len(),
+        creates_before,
+        "the two refused wakes built nothing"
+    );
+    let machine_state = resumed
+        .query_machine_state()
+        .await
+        .expect("query MobMachine state");
+    assert!(
+        !machine_state
+            .member_wake_attempts
+            .contains_key(&machine_member),
+        "no wake attempt is left open"
+    );
+    assert_eq!(
+        machine_state
+            .member_boot_obligation_owed
+            .get(&machine_member)
+            .cloned(),
+        owed_before,
+        "what the mob owes the member is kept"
+    );
+    let session_text = session.to_string();
+    let warnings = warnings.lock().expect("captured warnings lock");
+    let warned = warnings
+        .iter()
+        .filter(|fields| {
+            field(fields, "tracing.level") == Some("WARN")
+                && field(fields, "agent_identity") == Some(member.as_str())
+                && field(fields, "cause") == Some("RestoreUnavailable")
+                && field(fields, "reason").is_some_and(|reason| {
+                    reason.contains("previous session actor") && reason.contains(&session_text)
+                })
+        })
+        .count();
+    assert_eq!(
+        warned, 2,
+        "each refused wake writes one warning that names the member, the cause \
+         (RestoreUnavailable) and the session; the warnings and errors of the two wakes: \
+         {warnings:?}"
+    );
+    drop(warnings);
+
+    service.release_removed_actor_exit(&session);
+    let _ = tokio::time::timeout(STEP, resumed.shutdown()).await;
+}

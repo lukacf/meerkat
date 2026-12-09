@@ -484,4 +484,6 @@ assert_present "$dispatch_lane_target" "a passed gate pruned the dispatcher's ow
 assert_absent "${dispatch_hook_cache}/dispatcher-${dispatch_lane}.lock" \
   "the dispatcher left its lane lock behind after pruning"
 
-echo "pre-push lane retention contract holds"
+# The verdict names the digits this run's lanes start with: the shared-host
+# test reads them from two runs at once, which have to differ.
+echo "pre-push lane retention contract holds (the lanes of this run: pre-push-${RUN_ID}...)"

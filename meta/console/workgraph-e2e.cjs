@@ -14,14 +14,18 @@
 //
 // Then, against the same gateway, the Work orders panel as a signed-in
 // person uses it: the panel is shown because the gateway's capabilities
-// name the order doors and the feature; the panel has no offer form, so an
-// offer is made as an agent's client makes it (the gateway's own method,
-// sent by the harness as the page's person) and the order the page then
-// shows is the gateway's; a reload reads it back; a withdrawal through
-// the panel reads as withdrawn after another
-// reload; a late withdrawal from a second page is refused by the gateway
-// and shown as a refusal; and an offer to a name no member holds, sent by
-// the harness, is refused and leaves no order in what the page reads.
+// name the order doors and the feature; its list is empty, and says so,
+// before an order is made; the panel has no offer form, so an offer is
+// made as an agent's client makes it (the gateway's own method, sent by
+// the harness as a signed-in person) and the order the page then shows is
+// the gateway's; a reload reads it back; a withdrawal through the order's
+// detail reads as withdrawn after another reload; a late withdrawal from a
+// second page is refused by the gateway and shown as a refusal; an offer
+// to a name no member holds, sent by the harness, is refused and leaves no
+// order in what the page reads; an order a second person offered to a
+// member is listed to the page's person, an operator of this open console,
+// as an order it is no party of, with both parties named; and an offer
+// that person made to the page's person is accepted in its detail.
 //
 // Structure mirrors memory-e2e.cjs / browser-e2e.cjs (spawn backend via
 // repo-cargo, wait for /healthz + /console, playwright chromium, assert,
@@ -108,12 +112,12 @@ async function gotoConsole(page, url) {
 // The console owns a WorkGraph claim by its signed-in caller, so the seed
 // claims as a person: an HS256 token of the fixture's development issuer
 // (workgraph_console_reference.rs), volunteered to its open console.
-function seedPersonToken() {
+function seedPersonToken(subject = "operator@fixture.test") {
   const encode = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
   const now = Math.floor(Date.now() / 1000);
   const signed = `${encode({ alg: "HS256", typ: "JWT", kid: "kid-current" })}.${encode({
-    sub: "operator@fixture.test",
-    email: "operator@fixture.test",
+    sub: subject,
+    email: subject,
     provider: "google_oauth",
     iss: "https://trusted.meta.localhost",
     aud: "meerkat-console",
@@ -440,7 +444,8 @@ async function runBrowserChecks(page, baseUrl, seeded) {
 // after a reload and the refusals are the crate's own, and what the page
 // sends is read from the browser's own request. The page's person is signed
 // in with the development token the seed claims with; the offers are the
-// harness's own requests as that person, because the Console offers no work.
+// harness's own requests as a signed-in person, because the Console offers
+// no work.
 
 const ORDER_DOORS = [
   "meta/workgraph/orders/get",
@@ -454,6 +459,9 @@ const ORDER_DOORS = [
   "meta/workgraph/orders/sever",
 ];
 const WORK_ORDERS_FEATURE = "work_orders.v1";
+/** The feature the gateway names to an operator of the host: `orders/list`
+ * then takes `all: true`, and lists every order of the team. */
+const WORK_ORDERS_ALL_FEATURE = "work_orders.all.v1";
 /** The order service's refusal: its own code is in `data.kind`. */
 const ORDER_REFUSED = -32061;
 
@@ -533,25 +541,50 @@ async function rpcAnswer(baseUrl, method, params, bearer) {
   return response.json();
 }
 
-/** Opens the Work orders panel of a loaded console. */
+/** Opens the Work orders panel of a loaded console, and waits until its list is read. */
 async function showWorkOrders(page) {
   await page.waitForSelector('[data-testid="meerkat-console"]', { timeout: 30_000 });
   await page.click('[data-testid="nav:workorders"]');
-  await page.waitForSelector('[data-testid="work-orders"]', { timeout: 15_000 });
+  await workOrdersRead(page);
 }
 
-/** The order rows of the "offered by me" list, by order id. */
-async function offeredRows(page) {
-  return page.locator('[data-testid="work-orders:offered"] [data-testid^="work-order:offerer:"]').evaluateAll(
-    (rows) => rows.map((row) => ({
-      id: row.getAttribute("data-testid").slice("work-order:offerer:".length),
-      mark: row.getAttribute("data-mark"),
-    })),
+/** The panel has read its lists, and no read is under way. */
+async function workOrdersRead(page) {
+  await page.waitForSelector('[data-testid="work-orders"][aria-busy="false"]', { timeout: 15_000 });
+  await page.waitForSelector('[data-testid="work-orders-loading"]', { state: "detached", timeout: 15_000 });
+}
+
+/** The rows of the list, in the order shown: each by where the caller
+ * stands to it (its side, or "operator" for an order it is no party of),
+ * its order id and its mark. */
+async function orderRows(page) {
+  return page.locator('[data-testid="work-orders-rows"] [data-testid^="work-order:"]').evaluateAll(
+    (rows) => rows.map((row) => {
+      const [, viewer, ...id] = row.getAttribute("data-testid").split(":");
+      return { viewer, id: id.join(":"), mark: row.getAttribute("data-mark") };
+    }),
   );
+}
+
+/** Opens the detail of one order of the list, beside the list. */
+async function openOrder(page, viewer, orderId) {
+  const detail = `[data-testid="work-order-detail:${orderId}"]`;
+  if ((await page.locator(detail).count()) === 0) await page.click(`[data-testid="work-order:${viewer}:${orderId}"]`);
+  await page.waitForSelector(detail, { timeout: 15_000 });
+  return page.locator(detail);
+}
+
+/** What a member of the detail's "Who" section says. */
+async function detailValue(detail, testId) {
+  return ((await detail.locator(`[data-testid="${testId}"] dd`).textContent()) ?? "").trim();
 }
 
 async function runWorkOrderChecks(browser, baseUrl) {
   const person = seedPersonToken();
+  // A second person, who never opens a page: its offers are the harness's
+  // own requests, so that the page's person reads orders it did not make.
+  const COLLEAGUE = "colleague@fixture.test";
+  const colleague = seedPersonToken(COLLEAGUE);
   const context = await browser.newContext({
     viewport: { width: 1440, height: 900 },
     extraHTTPHeaders: { authorization: `Bearer ${person}` },
@@ -559,26 +592,46 @@ async function runWorkOrderChecks(browser, baseUrl) {
   const page = await context.newPage();
   try {
     // The gateway's own capabilities answer, as this person gets it: the
-    // nine order doors and the feature name. The panel is shown for them.
+    // order doors and the feature name. The panel is shown for them. This
+    // console enforces no access control, so every signed-in caller is an
+    // operator of the host, and the gateway names the list of every order
+    // to it.
     const capabilities = await rpc(baseUrl, "meta/capabilities", {}, person);
-    assert.ok(
-      capabilities.feature_capabilities.includes(WORK_ORDERS_FEATURE),
-      `the gateway names ${WORK_ORDERS_FEATURE}: ${JSON.stringify(capabilities.feature_capabilities)}`,
-    );
+    for (const feature of [WORK_ORDERS_FEATURE, WORK_ORDERS_ALL_FEATURE]) {
+      assert.ok(
+        capabilities.feature_capabilities.includes(feature),
+        `the gateway names ${feature}: ${JSON.stringify(capabilities.feature_capabilities)}`,
+      );
+    }
     for (const door of ORDER_DOORS) {
       assert.ok(capabilities.methods.includes(door), `the gateway lists ${door}`);
     }
     const pageCalled = watchPageCalls(page);
     const offeredList = (params) => params.mine === "offerer";
+    const everyOrder = (params) => params.all === true;
+    let since = Date.now();
     await page.goto(`${baseUrl}/console`, { waitUntil: "domcontentloaded", timeout: 30_000 });
     await showWorkOrders(page);
-    assert.deepEqual(await offeredRows(page), [], "no work was offered before the person offers some");
 
+    // No order was made yet: the page asked the gateway for every order of
+    // the team, was answered none, and says so in the list's place.
+    const first = await pageCalled("meta/workgraph/orders/list", { since, matches: everyOrder });
+    assert.equal(first.sent.params.all, true, `the page asks for every order in so many words: ${JSON.stringify(first.sent.params)}`);
+    assert.ok(!("mine" in first.sent.params) && !("role" in first.sent.params), "the read of every order names no side");
+    assert.deepEqual(first.answer.result?.orders, [], `the gateway lists no order yet: ${JSON.stringify(first.answer)}`);
+    await page.waitForSelector('[data-testid="work-orders-empty"]', { timeout: 15_000 });
+    assert.deepEqual(await orderRows(page), [], "no order is listed before one is made");
     // The Console offers no work: the panel has no offer form, though the
-    // gateway lists the method. The offer is made as an agent's client
-    // makes it, by that method, as the page's person; the order the page
-    // shows after its next read is the one in the gateway's answer.
-    assert.equal(await page.locator('[data-testid^="work-order-offer"]').count(), 0, "the panel has no offer form");
+    // gateway lists the method.
+    assert.equal(await page.locator('[data-testid^="work-order-offer"], [data-testid="work-orders-panel"] form').count(), 0, "the panel has no offer form");
+    assert.equal(await page.locator('[data-testid="work-orders-panel"] h2, [data-testid="work-orders-panel"] h3').count(), 1, "the panel has one heading");
+    const emptyShot = path.join(screenshotDir, "work-orders-empty.png");
+    await page.screenshot({ path: emptyShot, fullPage: true });
+    console.log(`workgraph e2e: screenshot ${emptyShot}`);
+
+    // An offer is made as an agent's client makes it, by the gateway's own
+    // method, here as the page's person; the order the page shows after its
+    // next read is the one in the gateway's answer.
     const title = "Review the release notes";
     const offer = await rpcAnswer(baseUrl, "meta/workgraph/orders/offer", {
       kind: "assign",
@@ -590,11 +643,10 @@ async function runWorkOrderChecks(browser, baseUrl) {
     const orderId = offer.result.receipt.order_id;
     assert.ok(orderId, "the gateway's answer names the order");
     const row = `[data-testid="work-order:offerer:${orderId}"]`;
-    let since = Date.now();
     await page.click('[data-testid="work-orders-reread"]');
     await page.waitForSelector(`${row}[data-mark="offered"]`, { timeout: 15_000 });
     assert.ok(((await page.locator(row).textContent()) ?? "").includes(title), "the row shows the offered work's title");
-    assert.deepEqual(await offeredRows(page), [{ id: orderId, mark: "offered" }], "the order shown is the gateway's");
+    assert.deepEqual(await orderRows(page), [{ viewer: "offerer", id: orderId, mark: "offered" }], "the order shown is the gateway's, once, as the caller's own");
 
     // After a reload the panel's own read returns that order from the gateway.
     since = Date.now();
@@ -606,15 +658,28 @@ async function runWorkOrderChecks(browser, baseUrl) {
     assert.equal(read.answer.result.orders[0].state, "offered");
     await page.waitForSelector(`${row}[data-mark="offered"]`, { timeout: 15_000 });
 
-    // A second page of the same person shows the same offer; it is used
-    // below, once its list is out of date.
+    // A second page of the same person shows the same offer, with its
+    // detail open; it is used below, once its list is out of date.
     const stale = await context.newPage();
     const staleCalled = watchPageCalls(stale);
     await stale.goto(`${baseUrl}/console`, { waitUntil: "domcontentloaded", timeout: 30_000 });
     await showWorkOrders(stale);
     await stale.waitForSelector(`${row}[data-mark="offered"]`, { timeout: 15_000 });
+    await openOrder(stale, "offerer", orderId);
 
-    // A withdrawal through the panel reads as withdrawn after another reload.
+    // The order's detail: who offered it and to whom, by name; what the
+    // caller may do to its own offer.
+    const detail = await openOrder(page, "offerer", orderId);
+    assert.equal(await detailValue(detail, "work-order-detail-offerer"), "operator@fixture.test", "the offerer is named as it signs in");
+    const builderName = await detailValue(detail, "work-order-detail-acceptor");
+    assert.ok(builderName.length > 0 && !builderName.includes("mob/"), `the member it was offered to is named, never by its key: ${builderName}`);
+    assert.deepEqual(
+      await detail.locator('[data-testid^="work-order-action:"]').allTextContents(),
+      ["Withdraw"],
+      "an offer the caller made can be taken back, and nothing else",
+    );
+
+    // A withdrawal through the detail reads as withdrawn after another reload.
     since = Date.now();
     await page.click(`[data-testid="work-order-action:offerer:${orderId}:withdraw"]`);
     const withdrawal = await pageCalled("meta/workgraph/orders/withdraw", { since });
@@ -634,7 +699,8 @@ async function runWorkOrderChecks(browser, baseUrl) {
       "the gateway's list reads the order as withdrawn after a reload",
     );
     await page.waitForSelector(`${row}[data-mark="withdrawn"]`, { timeout: 15_000 });
-    assert.equal(await page.locator(`[data-testid="work-order-action:offerer:${orderId}:withdraw"]`).count(), 0, "a withdrawn order offers no withdrawal");
+    const withdrawn = await openOrder(page, "offerer", orderId);
+    assert.equal(await withdrawn.locator('[data-testid^="work-order-action:"]').count(), 0, "a withdrawn order offers no withdrawal");
 
     // A refusal the crate answers, shown as a refusal: the second page still
     // shows the offer and withdraws it at the version it read.
@@ -663,6 +729,7 @@ async function runWorkOrderChecks(browser, baseUrl) {
     assert.ok(!/^Withdrawn\b/.test(saidText), `the page does not say the refused withdrawal was done: ${saidText}`);
     assert.ok(!saidText.includes(refusalKind), `the refusal is said in words, not by its code: ${saidText}`);
     await stale.waitForSelector(`${row}[data-mark="withdrawn"]`, { timeout: 15_000 });
+    await stale.close();
 
     // An offer to a name no member holds, sent by the harness as the page's
     // person: the crate refuses it, writes nothing, and the page's own read
@@ -682,11 +749,96 @@ async function runWorkOrderChecks(browser, baseUrl) {
       [orderId],
       "the refused offer left no order in the gateway's list",
     );
-    assert.deepEqual(await offeredRows(page), [{ id: orderId, mark: "withdrawn" }], "the page shows no order of the refused offer");
+    await workOrdersRead(page);
+    assert.deepEqual(await orderRows(page), [{ viewer: "offerer", id: orderId, mark: "withdrawn" }], "the page shows no order of the refused offer");
+
+    // Two orders the page's person did not make, both offered by the second
+    // person: one to a member (an order the page's person is no party of),
+    // one to the page's person itself.
+    const between = await rpcAnswer(baseUrl, "meta/workgraph/orders/offer", {
+      kind: "assign",
+      acceptor: { kind: "member", member: "builder" },
+      subject: { proposed: { title: "Count the vault", description: "Before the audit." } },
+      operation_key: `wg-e2e-between-${crypto.randomUUID()}`,
+    }, colleague);
+    assert.equal(between.result?.outcome, "committed", `the gateway took the second person's offer to a member: ${JSON.stringify(between)}`);
+    const betweenId = between.result.receipt.order_id;
+    const asked = await rpcAnswer(baseUrl, "meta/workgraph/orders/offer", {
+      kind: "assign",
+      acceptor: { kind: "local", key: { kind: "principal", id: "operator@fixture.test" } },
+      subject: { proposed: { title: "Sign off the release" } },
+      terms: { note: "Today, if you can." },
+      operation_key: `wg-e2e-asked-${crypto.randomUUID()}`,
+    }, colleague);
+    assert.equal(asked.result?.outcome, "committed", `the gateway took the second person's offer to the page's person: ${JSON.stringify(asked)}`);
+    const askedId = asked.result.receipt.order_id;
+
+    // The page's next read lists both beside its own order: the offer that
+    // waits for its answer first; the order between the two others as one
+    // it is no party of, with both parties named.
+    since = Date.now();
+    await page.click('[data-testid="work-orders-reread"]');
+    const every = await pageCalled("meta/workgraph/orders/list", { since, matches: everyOrder });
+    assert.deepEqual(
+      every.answer.result.orders.map((order) => order.id).sort(),
+      [orderId, betweenId, askedId].sort(),
+      "the gateway lists every order of the team to an operator",
+    );
+    await page.waitForSelector(`[data-testid="work-order:operator:${betweenId}"]`, { timeout: 15_000 });
+    await workOrdersRead(page);
+    const rows = await orderRows(page);
+    assert.deepEqual(rows[0], { viewer: "acceptor", id: askedId, mark: "offered" }, `the offer that waits for the caller leads: ${JSON.stringify(rows)}`);
+    assert.deepEqual(
+      rows.map((listedRow) => `${listedRow.viewer}:${listedRow.id}`).sort(),
+      [`acceptor:${askedId}`, `operator:${betweenId}`, `offerer:${orderId}`].sort(),
+      "each order is listed once, by where the caller stands to it",
+    );
+    const betweenParties = ((await page.locator(`[data-testid="work-order:operator:${betweenId}"] [data-testid="work-order-parties"]`).textContent()) ?? "").trim();
+    assert.equal(betweenParties, `Offered by ${COLLEAGUE} to ${builderName}`, "the row of an order between two others names who offered it and who it went to");
+    assert.equal(
+      ((await page.locator(`[data-testid="work-order:acceptor:${askedId}"] [data-testid="work-order-needs-answer"]`).textContent()) ?? "").trim(),
+      "Needs your answer",
+      "an offer that waits for the caller says so in its row",
+    );
+    const listShot = path.join(screenshotDir, "work-orders-list.png");
+    await page.screenshot({ path: listShot, fullPage: true });
+    console.log(`workgraph e2e: screenshot ${listShot}`);
+
+    // The detail of the order between the two others: an operator reads it,
+    // and answers no offer.
+    const betweenDetail = await openOrder(page, "operator", betweenId);
+    assert.equal(await detailValue(betweenDetail, "work-order-detail-offerer"), COLLEAGUE);
+    assert.equal(await detailValue(betweenDetail, "work-order-detail-acceptor"), builderName);
+    assert.ok(((await betweenDetail.textContent()) ?? "").includes("Before the audit."), "the detail shows the work that was asked for");
+    assert.equal(await betweenDetail.locator('[data-testid^="work-order-action:"]').count(), 0, "an operator answers no offer between two others");
+
+    // The offer to the page's person, accepted in its detail: the request is
+    // the browser's own, and the row reads as accepted afterwards.
+    const askedDetail = await openOrder(page, "acceptor", askedId);
+    assert.deepEqual(await askedDetail.locator('[data-testid^="work-order-action:"]').allTextContents(), ["Accept", "Decline"]);
+    since = Date.now();
+    await page.click(`[data-testid="work-order-action:acceptor:${askedId}:accept"]`);
+    const acceptance = await pageCalled("meta/workgraph/orders/accept", { since });
+    assert.equal(acceptance.sent.params.order_id, askedId);
+    assert.equal(typeof acceptance.sent.params.operation_key, "string", "the page's acceptance carries its key");
+    assert.equal(acceptance.answer.result?.outcome, "committed", `the gateway took the acceptance: ${JSON.stringify(acceptance.answer)}`);
+    await page.waitForSelector(`[data-testid="work-order:acceptor:${askedId}"][data-mark="accepted"]`, { timeout: 15_000 });
+    await workOrdersRead(page);
+    assert.equal(
+      ((await page.locator(`[data-testid="work-order:acceptor:${askedId}"] [data-testid="work-order-parties"]`).textContent()) ?? "").trim(),
+      `Offered by ${COLLEAGUE}, taken by you`,
+      "the row says who offered the order and that the caller took it",
+    );
+    const acceptedSaid = ((await page.locator(`[data-testid="work-order-said-text:acceptor:${askedId}"]`).textContent()) ?? "").trim();
+    assert.ok(/^Accepted\b/.test(acceptedSaid), `the detail says what came of the acceptance: ${acceptedSaid}`);
+    assert.ok(
+      (await page.locator(`[data-testid="work-order-detail:${askedId}"] [data-testid="work-order-step"]`).count()) >= 2,
+      "the detail shows the order's history: its offer and its acceptance",
+    );
 
     const screenshotPath = path.join(screenshotDir, "work-orders.png");
     await page.screenshot({ path: screenshotPath, fullPage: true });
-    console.log(`workgraph e2e: work orders ${orderId} offered, read back, withdrawn; late withdrawal refused (${refusalKind}), shown as "${saidText}"; offer to nobody refused (${toNobody.error.code} ${toNobody.error.data?.kind ?? ""})`);
+    console.log(`workgraph e2e: work orders ${orderId} offered, read back, withdrawn; late withdrawal refused (${refusalKind}), shown as "${saidText}"; offer to nobody refused (${toNobody.error.code} ${toNobody.error.data?.kind ?? ""}); ${betweenId} between two others listed to an operator as "${betweenParties}"; ${askedId} accepted in its detail`);
     console.log(`workgraph e2e: screenshot ${screenshotPath}`);
   } catch (error) {
     await page.screenshot({ path: path.join(screenshotDir, "work-orders-failure.png"), fullPage: true }).catch(() => {});

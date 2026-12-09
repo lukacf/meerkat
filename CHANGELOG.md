@@ -147,7 +147,8 @@ them.
   grant's lease, never more than the lease the store declared; the token the holder held then renews `FencedOut` naming
   that grant, the holder goes on under it, every lease lapses again, and
   the pass starts again at the same point. The row cannot tell that answer
-  from a grant that carries a lease no grant left, and takes both. It takes
+  from a grant that carries a lease no grant left, and takes both as long
+  as the lease carried is no longer than the lease the store declared. It takes
   either answer for a late grant only once it has dropped an acquire, and
   at most four times in one pass, both counted together, a bound of its
   own. Before it has dropped one, no call of the row is unanswered, and an

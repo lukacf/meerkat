@@ -3093,6 +3093,20 @@ async fn handle_unified_rpc_json_inner(
                 result["broken_members"] =
                     crate::unified_runtime::http::broken_members_json(&broken_members);
             }
+            // The agents whose stored record this build cannot read: Core
+            // holds each name reserved and nothing acts on it. Present only
+            // when there is one; a list Core refused is said to be unknown,
+            // never read as empty.
+            match crate::mob_handle_runtime::unreadable_identities_of(&mob.mob_handle()).await {
+                Ok(unreadable) if unreadable.is_empty() => {}
+                Ok(unreadable) => {
+                    result["unreadable_identities"] =
+                        crate::unified_runtime::http::unreadable_identities_json(&unreadable);
+                }
+                Err(error) => {
+                    result["unreadable_identities_error"] = Value::String(error.to_string());
+                }
+            }
             // Persisted child mobs whose stores did not restore: hosted
             // here, kept quarantined, not running. A restore that failed as
             // a whole is named instead of an empty list.

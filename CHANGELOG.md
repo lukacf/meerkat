@@ -1106,14 +1106,19 @@ them.
   record, so the change takes no session slot and frees none. A release of
   the dormant member finds nothing to release, and once a wake has bound
   the kept session the member serves but its release keeps answering the
-  retryable refusal (`MobError::LifecycleOperationPending`) until the member
-  is retired or the process restarts; a registration reload does not change
-  that. A member woken again on its live session can be released as before,
-  unless that wake itself ended at the wake bound. A route a host registered
-  to the member's inbox in another namespace is not closed. A run that was
-  queued while the mob was stopped starts when the resume releases the
-  mob's run starts, which can be before the member's next wake; it runs
-  once.
+  retryable refusal (`MobError::LifecycleOperationPending`) until the
+  process restarts or Core retires the member, which ends its session as
+  any member's; a registration reload does not change that. Meta's `retire`
+  and scoped retire of an identity release the member, so they answer the
+  retryable refusal at every call for it. Every declared apply path that
+  waits for the member to be idle is answered deferred for it, and a role
+  move's hold keeps the member's run starts held meanwhile. A restart of
+  the process clears it. A member woken again on its live session can be
+  released as before, unless that wake itself ended at the wake bound. A
+  route a host registered to the member's inbox in another namespace is not
+  closed. A run that was queued while the mob was stopped starts when the
+  resume releases the mob's run starts, which can be before the member's
+  next wake; it runs once.
 
 - A durable host could stop making progress when many operations ended at
   once. An operation's end waited for its durable write on a runtime worker

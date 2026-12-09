@@ -23,7 +23,7 @@ use meerkat_core::skills::{
 pub use composite::{CompositeSkillSource, NamedSource};
 pub use embedded::EmbeddedSkillSource;
 #[cfg(not(target_arch = "wasm32"))]
-pub use filesystem::FilesystemSkillSource;
+pub use filesystem::{FilesystemSkillSource, SharedSkillDocument};
 #[cfg(all(any(feature = "skills-http", test), not(target_arch = "wasm32")))]
 pub use http::HttpSkillSource;
 pub use memory::InMemorySkillSource;

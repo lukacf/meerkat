@@ -7628,6 +7628,98 @@ mod tests {
         );
     }
 
+    /// A tool call whose arguments use a key that begins with
+    /// `$serde_json::private::` is refused where the call enters the
+    /// server, whatever the tool and wherever the key stands: the answer is
+    /// the server's invalid-params error, names the namespace and holds
+    /// nothing of the arguments. Arguments that only resemble such a key
+    /// are taken as before.
+    #[tokio::test]
+    async fn a_tool_call_whose_arguments_use_a_reserved_key_is_refused_where_it_enters() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state = MeerkatMcpState::new_with_bootstrap_and_test_client(
+            RuntimeBootstrap {
+                realm: meerkat_core::RealmConfig {
+                    selection: RealmSelection::Explicit {
+                        realm_id: "mcp-reserved-key".to_string(),
+                    },
+                    instance_id: None,
+                    backend_hint: Some("sqlite".to_string()),
+                    state_root: Some(temp.path().to_path_buf()),
+                },
+                context: meerkat_core::ContextConfig {
+                    user_config_root: Some(temp.path().join("user")),
+                    ..Default::default()
+                },
+            },
+            false,
+        )
+        .await
+        .expect("MCP realm bootstrap");
+
+        for (case, arguments) in [
+            (
+                "the key behind another key in an app context",
+                json!({
+                    "prompt": "private-notes",
+                    "app_context": { "client": { "view": 1, "$serde_json::private::RawValue": "{}" } }
+                }),
+            ),
+            (
+                "the key alone in an output schema",
+                json!({
+                    "prompt": "private-notes",
+                    "output_schema": { "$serde_json::private::RawValue": "{}" }
+                }),
+            ),
+            (
+                "another key of the namespace inside an array",
+                json!({ "prompt": "private-notes", "list": [1, { "$serde_json::private::Other": 2 }] }),
+            ),
+            (
+                "the bare namespace as a key",
+                json!({ "$serde_json::private::": "private-notes" }),
+            ),
+        ] {
+            for tool in [
+                "meerkat_run",
+                "meerkat_capabilities",
+                "a_tool_the_server_does_not_have",
+            ] {
+                let error = match handle_tools_call(&state, tool, &arguments).await {
+                    Err(error) => error,
+                    Ok(answer) => panic!("{case}, {tool}: the call is refused, not run: {answer}"),
+                };
+                assert_eq!(error.code, -32602, "{case}, {tool}: {}", error.message);
+                assert!(
+                    error
+                        .message
+                        .contains("a key that begins with `$serde_json::private::`"),
+                    "{case}, {tool}: the answer names the reserved namespace: {}",
+                    error.message
+                );
+                assert!(
+                    !error.message.contains("private-notes") && !error.message.contains("RawValue"),
+                    "{case}, {tool}: the answer holds nothing of the arguments: {}",
+                    error.message
+                );
+            }
+        }
+
+        handle_tools_call(
+            &state,
+            "meerkat_capabilities",
+            &json!({
+                "$serde_json": 1,
+                "$serde_json::private": 2,
+                "$SERDE_JSON::PRIVATE::RawValue": 3,
+                "text": "$serde_json::private::RawValue"
+            }),
+        )
+        .await
+        .expect("arguments that only resemble such a key are taken");
+    }
+
     /// Through the MCP server's own door (`meerkat_run`, on the composition
     /// `rkat-mcp` starts with: the built-in tools and the shell on): a run
     /// with nothing said is built as the host builds a session, and its

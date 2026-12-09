@@ -384,6 +384,75 @@ mod tests {
         Ok(())
     }
 
+    /// A reply that uses a key that begins with `$serde_json::private::` is
+    /// an invalid output, wherever the key stands and whatever the schema
+    /// allows: the model is asked again, with the namespace named and
+    /// nothing of the reply. A reply that only resembles such a key passes
+    /// as before.
+    #[cfg(feature = "jsonschema")]
+    #[test]
+    fn a_reply_with_a_key_the_json_layer_reserves_is_an_invalid_output()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let schema = OutputSchema::new(json!({ "type": "object" }))?;
+        // The dollar sign as a `u` escape, built here so that this file
+        // holds no such escape itself.
+        let escaped_dollar = ["\\", "u", "0024"].concat();
+        for reply in [
+            r#"{"$serde_json::private::RawValue":"{}","item":"private-notes"}"#.to_string(),
+            r#"{"$serde_json::private::RawValue":"{\"item\":\"private-notes\"}"}"#.to_string(),
+            r#"{"item":"private-notes","$serde_json::private::RawValue":"{}"}"#.to_string(),
+            format!(
+                r#"{{"item":"private-notes","{escaped_dollar}serde_json::private::RawValue":"{{}}"}}"#
+            ),
+            r#"{"items":[1,{"item":"private-notes","$serde_json::private::Other":"x"}]}"#
+                .to_string(),
+            "```json\n{\"item\":\"private-notes\",\"$serde_json::private::\":1}\n```".to_string(),
+        ] {
+            let result = validate_response_text(
+                &reply,
+                &schema,
+                schema.schema.as_value(),
+                FormatAssertion::Annotation,
+            )?;
+            let ExtractionValidation::Failed {
+                error,
+                retry_prompt,
+            } = result
+            else {
+                panic!("{reply} is an invalid output: {result:?}");
+            };
+            for said in [&error, &retry_prompt] {
+                assert!(
+                    said.contains("a key that begins with `$serde_json::private::`"),
+                    "{reply}: {said}"
+                );
+                assert!(
+                    !said.contains("private-notes") && !said.contains("RawValue"),
+                    "{reply}: {said}"
+                );
+            }
+        }
+
+        for reply in [
+            r#"{"$serde_json":1,"$serde_json::private":2,"$serde_json::private:":3}"#,
+            r#"{"$SERDE_JSON::PRIVATE::RawValue":4}"#,
+            r#"{"text":"$serde_json::private::RawValue","list":["$serde_json::private::"]}"#,
+        ] {
+            let result = validate_response_text(
+                reply,
+                &schema,
+                schema.schema.as_value(),
+                FormatAssertion::Annotation,
+            )?;
+            assert_eq!(
+                result,
+                ExtractionValidation::Passed(serde_json::from_str(reply)?),
+                "{reply}"
+            );
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "jsonschema")]
     #[test]
     fn test_validate_response_text_accepts_unwrapped_schema_match()

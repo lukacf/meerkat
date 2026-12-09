@@ -608,6 +608,76 @@ mod tests {
         assert!(!response.method.0);
     }
 
+    /// A line that uses a key that begins with `$serde_json::private::` is
+    /// refused where it is read, before it is parsed, whether it is a
+    /// request or a response and wherever the key stands: the error names
+    /// the namespace and nothing of the line. The line after it is read as
+    /// usual.
+    #[tokio::test]
+    async fn a_line_with_a_reserved_key_is_refused_before_it_is_parsed() {
+        // The dollar sign as a `u` escape, built here so that this file
+        // holds no such escape itself.
+        let escaped_dollar = ["\\", "u", "0024"].concat();
+        let objects = [
+            r#"{"$serde_json::private::RawValue":"{}","item":"private-notes"}"#.to_string(),
+            r#"{"$serde_json::private::RawValue":"{\"item\":\"private-notes\"}"}"#.to_string(),
+            r#"{"item":"private-notes","$serde_json::private::RawValue":"{}"}"#.to_string(),
+            format!(
+                r#"{{"item":"private-notes","{escaped_dollar}serde_json::private::RawValue":"{{}}"}}"#
+            ),
+            r#"{"items":[1,{"item":"private-notes","$serde_json::private::Other":"x"}]}"#
+                .to_string(),
+        ];
+        for object in objects {
+            for line in [
+                format!(r#"{{"jsonrpc":"2.0","id":1,"method":"a","params":{object}}}"#),
+                format!(r#"{{"jsonrpc":"2.0","method":"a","params":{object}}}"#),
+                format!(r#"{{"jsonrpc":"2.0","id":"cb-1","result":{object}}}"#),
+            ] {
+                let next = r#"{"jsonrpc":"2.0","id":2,"method":"b"}"#;
+                let mut transport = make_transport(&format!("{line}\n{next}\n"));
+                let error = match transport.read_message().await {
+                    Err(error) => error,
+                    Ok(message) => panic!("{line} is refused, not read: {message:?}"),
+                };
+                assert!(
+                    matches!(error, TransportError::Parse(_)),
+                    "{line}: {error:?}"
+                );
+                let said = error.to_string();
+                assert!(
+                    said.contains("a key that begins with `$serde_json::private::`"),
+                    "{line}: {said}"
+                );
+                assert!(
+                    !said.contains("private-notes") && !said.contains("RawValue"),
+                    "{line}: {said}"
+                );
+                let after = unwrap_request(transport.read_message().await.unwrap().unwrap());
+                assert_eq!(after.method, "b", "{line}: the next line is read");
+            }
+        }
+    }
+
+    /// A line that only resembles one with such a key is read as before.
+    #[tokio::test]
+    async fn a_line_that_only_resembles_a_reserved_key_is_read() {
+        for object in [
+            r#"{"$serde_json":1,"$serde_json::private":2,"$serde_json::private:":3}"#,
+            r#"{"$SERDE_JSON::PRIVATE::RawValue":4}"#,
+            r#"{"text":"$serde_json::private::RawValue","list":["$serde_json::private::"]}"#,
+        ] {
+            let line = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"a","params":{object}}}"#);
+            let mut transport = make_transport(&format!("{line}\n"));
+            let request = unwrap_request(transport.read_message().await.unwrap().unwrap());
+            assert_eq!(
+                request.params.as_deref().map(|params| params.get()),
+                Some(object),
+                "{line}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn read_single_request() {
         let input =

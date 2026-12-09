@@ -55,6 +55,8 @@ struct Server {
     block_reads_after_call: Arc<AtomicBool>,
     read_entered: Arc<Semaphore>,
     read_release: Arc<Semaphore>,
+    /// The metadata of every tool result, in place of the fixture's own.
+    result_meta: Arc<Mutex<Option<Value>>>,
 }
 
 impl Default for Server {
@@ -68,6 +70,7 @@ impl Default for Server {
             block_reads_after_call: Default::default(),
             read_entered: Arc::new(Semaphore::new(0)),
             read_release: Arc::new(Semaphore::new(0)),
+            result_meta: Default::default(),
         }
     }
 }
@@ -150,7 +153,11 @@ impl ServerHandler for Server {
         if self.block_reads_after_call.load(Ordering::SeqCst) {
             self.block_reads.store(true, Ordering::SeqCst);
         }
-        Ok(serde_json::from_value(wire_result(&request.name)).unwrap())
+        let mut result = wire_result(&request.name);
+        if let Some(meta) = self.result_meta.lock().unwrap().clone() {
+            result["_meta"] = meta;
+        }
+        Ok(serde_json::from_value(result).unwrap())
     }
 }
 
@@ -1254,4 +1261,126 @@ async fn resource_target_records_the_lease_publication_used() {
     .await;
     router.shutdown().await;
     fixture.finish(result).await;
+}
+
+/// A server that declares the apps extension decides what the host keeps
+/// with its tool result: its definition, its result and its view. Host data
+/// with a key that begins with `$serde_json::private::`, at any depth, is
+/// not read back as it was written, so such a call is answered with a tool
+/// error that names the namespace and nothing of the result is kept. The
+/// tool ran once. A result whose metadata only resembles such a key keeps
+/// its host data as before. Metadata that is the JSON layer's own key alone
+/// never reaches the router with the key: the layer reads it on the wire as
+/// the JSON its string holds, so there is nothing to refuse, unless what the
+/// string holds has such a key itself.
+#[tokio::test]
+async fn an_app_result_whose_host_data_uses_a_reserved_key_is_answered_with_a_tool_error() {
+    /// What becomes of a result with the metadata of a case.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Outcome {
+        Refused,
+        Kept,
+        KeptAsReadOnTheWire,
+    }
+
+    for (case, meta, expected) in [
+        (
+            "the reserved key behind another key, deep in the metadata",
+            json!({"io.example/private": {"!token": "host-only-secret", "$serde_json::private::RawValue": "{}"}}),
+            Outcome::Refused,
+        ),
+        (
+            "another key of the reserved namespace inside an array",
+            json!({"io.example/private": [1, {"$serde_json::private::Other": "host-only-secret"}]}),
+            Outcome::Refused,
+        ),
+        (
+            "the bare namespace as a key of the metadata",
+            json!({"$serde_json::private::": "host-only-secret"}),
+            Outcome::Refused,
+        ),
+        (
+            "the layer's own key alone, its string an object with the key behind another",
+            json!({"$serde_json::private::RawValue": "{\"!token\":\"host-only-secret\",\"$serde_json::private::RawValue\":\"{}\"}"}),
+            Outcome::Refused,
+        ),
+        (
+            "keys and text that only resemble it",
+            json!({
+                "$serde_json": 1,
+                "$serde_json::private": 2,
+                "$SERDE_JSON::PRIVATE::RawValue": 3,
+                "note": "$serde_json::private::RawValue"
+            }),
+            Outcome::Kept,
+        ),
+        (
+            "the layer's own key alone, its string an ordinary object",
+            json!({"$serde_json::private::RawValue": "{\"note\":\"read on the wire\"}"}),
+            Outcome::KeptAsReadOnTheWire,
+        ),
+    ] {
+        let fixture = Fixture::start().await;
+        *fixture.server.result_meta.lock().unwrap() = Some(meta);
+        let router = fixture.router(true).await;
+        let result = AssertUnwindSafe(async {
+            let args = serde_json::value::to_raw_value(&json!({})).unwrap();
+            let outcome = tokio::time::timeout(
+                LIMIT,
+                router.dispatch_with_context(
+                    ToolCallView {
+                        id: "original-call",
+                        name: "workspace_display",
+                        args: &args,
+                    },
+                    &context(),
+                ),
+            )
+            .await
+            .unwrap();
+            if expected == Outcome::Refused {
+                let error = match outcome {
+                    Err(error) => error,
+                    Ok(outcome) => panic!(
+                        "{case}: the call is answered with a tool error, not kept: {}",
+                        serde_json::to_string(&outcome.result.host_metadata).unwrap()
+                    ),
+                };
+                let said = error.to_string();
+                assert!(
+                    said.contains("a key that begins with `$serde_json::private::`"),
+                    "{case}: the error names the namespace: {said}"
+                );
+                assert!(
+                    !said.contains("host-only-secret") && !said.contains("RawValue"),
+                    "{case}: the error holds nothing of the host data: {said}"
+                );
+            } else {
+                let result = outcome
+                    .unwrap_or_else(|error| panic!("{case}: the result is kept: {error}"))
+                    .result;
+                assert!(
+                    result.host_metadata.contains_key(MCP_APPS_EXTENSION),
+                    "{case}: the host data is kept"
+                );
+                if expected == Outcome::KeptAsReadOnTheWire {
+                    let kept = serde_json::to_string(&result.host_metadata).unwrap();
+                    assert!(
+                        kept.contains("read on the wire")
+                            && !kept.contains("$serde_json::private::"),
+                        "{case}: the host data holds what the string held and no such key: {kept}"
+                    );
+                }
+            }
+            assert_eq!(
+                fixture.server.calls.lock().unwrap().len(),
+                1,
+                "{case}: the tool was called once"
+            );
+        })
+        .catch_unwind()
+        .await;
+        router.shutdown().await;
+        fixture.finish(result).await;
+    }
 }

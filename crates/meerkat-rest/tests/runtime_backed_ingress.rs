@@ -602,3 +602,255 @@ async fn rest_and_rpc_external_event_share_one_key_space() {
         "REST indexes the caller key as caller:<key>, as the RPC surface does"
     );
 }
+
+/// POST a body as the bytes given, so that a payload reaches the door in the
+/// key order its sender wrote.
+async fn post_text(app: &axum::Router, uri: &str, body: &str) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("build request");
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        app.clone().oneshot(request),
+    )
+    .await
+    .expect("request returns within 10s")
+    .expect("run request");
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("read body")
+        .to_bytes();
+    let value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+    (status, value)
+}
+
+/// JSON objects, each as its sender wrote it, that use a key that begins
+/// with `$serde_json::private::`: first or later among the keys of its
+/// object, alone, nested, inside an array, written with an escape, and under
+/// other names of the namespace.
+fn objects_with_a_reserved_key() -> Vec<(&'static str, String)> {
+    // The dollar sign as a `u` escape, built here so that this file holds no
+    // such escape itself.
+    let escaped_dollar = ["\\", "u", "0024"].concat();
+    vec![
+        (
+            "the key first with another key",
+            r#"{"$serde_json::private::RawValue":"{}","item":"private-notes"}"#.to_string(),
+        ),
+        (
+            "the key alone, its string JSON",
+            r#"{"$serde_json::private::RawValue":"{\"item\":\"private-notes\"}"}"#.to_string(),
+        ),
+        (
+            "the key alone, its string not JSON",
+            r#"{"$serde_json::private::RawValue":"private-notes"}"#.to_string(),
+        ),
+        (
+            "the key behind another key",
+            r#"{"item":"private-notes","$serde_json::private::RawValue":"{}"}"#.to_string(),
+        ),
+        (
+            "the key behind another key, its first character written as an escape",
+            format!(
+                r#"{{"item":"private-notes","{escaped_dollar}serde_json::private::RawValue":"{{}}"}}"#
+            ),
+        ),
+        (
+            "the key behind another key inside an array",
+            r#"{"items":[1,{"item":"private-notes","$serde_json::private::RawValue":"x"}]}"#
+                .to_string(),
+        ),
+        (
+            "the key first inside a nested object",
+            r#"{"outer":{"$serde_json::private::RawValue":"{}","item":"private-notes"}}"#
+                .to_string(),
+        ),
+        (
+            "the key behind a key that sorts before it",
+            r#"{"!item":"private-notes","$serde_json::private::RawValue":"{}"}"#.to_string(),
+        ),
+        (
+            "another key of the namespace",
+            r#"{"$serde_json::private::Other":"private-notes"}"#.to_string(),
+        ),
+        (
+            "the bare namespace as a key",
+            r#"{"$serde_json::private::":"private-notes"}"#.to_string(),
+        ),
+    ]
+}
+
+/// JSON objects that only resemble one with such a key: shorter prefixes of
+/// the namespace, the namespace in another case, and the key's text inside
+/// a string value.
+fn objects_that_only_resemble_a_reserved_key() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("a shorter prefix", r#"{"$serde_json":1}"#),
+        (
+            "the namespace without its last colons",
+            r#"{"$serde_json::private":2}"#,
+        ),
+        (
+            "the namespace one colon short",
+            r#"{"$serde_json::private:":3}"#,
+        ),
+        ("another case", r#"{"$SERDE_JSON::PRIVATE::RawValue":4}"#),
+        (
+            "the key's text inside a string value",
+            r#"{"text":"$serde_json::private::RawValue","list":["$serde_json::private::"]}"#,
+        ),
+    ]
+}
+
+/// What the door answers a request it refuses for such a key: 400, naming
+/// the namespace and nothing of the request.
+fn assert_refused_for_a_reserved_key(case: &str, status: StatusCode, body: &Value) {
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{case}: {body}");
+    let answer = body.to_string();
+    assert!(
+        answer.contains("a key that begins with `$serde_json::private::`"),
+        "{case}: the answer names the reserved namespace: {answer}"
+    );
+    assert!(
+        !answer.contains("private-notes") && !answer.contains("RawValue"),
+        "{case}: the answer holds nothing of the request: {answer}"
+    );
+}
+
+/// A request whose body uses a key that begins with `$serde_json::private::`
+/// is refused where it enters, in front of the door's own parse, whatever
+/// the place of the key: every such event is answered 400 with the namespace
+/// named, nothing is queued, and its idempotency key is not recorded, so a
+/// later event under the same key is queued as a first delivery.
+#[tokio::test]
+async fn rest_refuses_an_event_with_a_reserved_key_before_it_is_parsed() {
+    let (app, session_id, runtime_adapter, _temp) = keyed_rest_fixture().await;
+    let parsed = meerkat::SessionId::parse(&session_id).expect("session id");
+    let uri = format!("/sessions/{session_id}/external-events");
+
+    for (case, payload) in objects_with_a_reserved_key() {
+        let body = format!(
+            r#"{{"kind":"generic_json","event_type":"inbox.item","idempotency_key":"rest:item-9","payload":{payload}}}"#
+        );
+        let (status, answer) = post_text(&app, &uri, &body).await;
+        assert_refused_for_a_reserved_key(case, status, &answer);
+        assert!(
+            runtime_adapter
+                .list_active_inputs(&parsed)
+                .await
+                .expect("active inputs")
+                .is_empty(),
+            "{case}: nothing is queued for the refused event"
+        );
+    }
+
+    let (status, body) = post_json(
+        &app,
+        &uri,
+        keyed_event("rest:item-9", json!({ "item": "rest-9" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(
+        runtime_adapter
+            .list_active_inputs(&parsed)
+            .await
+            .expect("active inputs")
+            .len(),
+        1,
+        "the later event under the same key is queued as a first delivery"
+    );
+}
+
+/// An event that only resembles one with such a key is queued as before.
+#[tokio::test]
+async fn rest_takes_an_event_that_only_resembles_a_reserved_key() {
+    let (app, session_id, _runtime_adapter, _temp) = keyed_rest_fixture().await;
+    let uri = format!("/sessions/{session_id}/external-events");
+    for (case, payload) in objects_that_only_resemble_a_reserved_key() {
+        let body =
+            format!(r#"{{"kind":"generic_json","event_type":"inbox.item","payload":{payload}}}"#);
+        let (status, answer) = post_text(&app, &uri, &body).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{case}: {answer}");
+        assert_eq!(answer, json!({ "queued": true }), "{case}");
+    }
+}
+
+/// The refusal is the door's, not one route's: a terminal peer response and
+/// a session create request with such a key are answered the same way, the
+/// create request before anything of it is read (its body is not one the
+/// route would take).
+#[tokio::test]
+async fn rest_refuses_a_reserved_key_at_every_route() {
+    let (app, session_id, runtime_adapter, _temp) = keyed_rest_fixture().await;
+    let parsed = meerkat::SessionId::parse(&session_id).expect("session id");
+
+    let (status, answer) = post_text(
+        &app,
+        &format!("/sessions/{session_id}/peer-response-terminal"),
+        r#"{"peer_id":"00000000-0000-4000-8000-000000000171","request_id":"00000000-0000-4000-8000-000000000172","status":"completed","result":{"item":"private-notes","$serde_json::private::RawValue":"{}"}}"#,
+    )
+    .await;
+    assert_refused_for_a_reserved_key("a terminal peer response", status, &answer);
+    assert!(
+        runtime_adapter
+            .list_active_inputs(&parsed)
+            .await
+            .expect("active inputs")
+            .is_empty(),
+        "nothing is queued for the refused response"
+    );
+
+    for (case, body) in [
+        (
+            "a create request with the key in its app context",
+            r#"{"prompt":"hello","app_context":{"client":{"view":"private-notes","$serde_json::private::RawValue":"{}"}}}"#,
+        ),
+        (
+            "a create request with the key in its output schema",
+            r#"{"prompt":"hello","output_schema":{"type":"object","properties":{"private-notes":{"type":"string","$serde_json::private::RawValue":"{}"}}}}"#,
+        ),
+        (
+            "a body no route would take",
+            r#"{"private-notes":[{"a":1,"$serde_json::private::Other":2}]}"#,
+        ),
+    ] {
+        let (status, answer) = post_text(&app, "/sessions", body).await;
+        assert_refused_for_a_reserved_key(case, status, &answer);
+    }
+}
+
+/// A body longer than the handlers take is left to the handler, as before:
+/// the walk for a reserved key stops at the limit, and the route answers the
+/// body as too large, also when it holds such a key.
+#[tokio::test]
+async fn rest_reserved_key_walk_leaves_a_body_over_the_limit_to_its_route() {
+    let (app, session_id, runtime_adapter, _temp) = keyed_rest_fixture().await;
+    let parsed = meerkat::SessionId::parse(&session_id).expect("session id");
+    let uri = format!("/sessions/{session_id}/external-events");
+    let filler = "x".repeat(2 * 1024 * 1024 + 1024);
+    for payload in [
+        format!(r#"{{"text":"{filler}"}}"#),
+        format!(r#"{{"text":"{filler}","$serde_json::private::RawValue":"{{}}"}}"#),
+    ] {
+        let body =
+            format!(r#"{{"kind":"generic_json","event_type":"inbox.item","payload":{payload}}}"#);
+        let (status, _answer) = post_text(&app, &uri, &body).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(
+            runtime_adapter
+                .list_active_inputs(&parsed)
+                .await
+                .expect("active inputs")
+                .is_empty(),
+            "nothing is queued for a body over the limit"
+        );
+    }
+}

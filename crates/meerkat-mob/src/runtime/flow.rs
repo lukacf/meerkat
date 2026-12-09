@@ -3343,6 +3343,92 @@ mod completed_output_value_tests {
 
         assert_eq!(value, serde_json::json!({"answer": 42}));
     }
+
+    /// A step output with a key that begins with `$serde_json::private::`
+    /// is the step's output fault, the one malformed JSON gets, on both arms
+    /// (a structured output, and the member's text read as JSON) and where a
+    /// recovered step's output is taken. The fault names the namespace.
+    #[test]
+    fn an_output_with_a_key_the_json_layer_reserves_is_the_malformed_output_fault() {
+        let step_id = StepId::from("step-1");
+        let target = AgentIdentity::from("worker-1");
+        let structured = serde_json::json!({
+            "items": [1, { "item": "private-notes", "$serde_json::private::RawValue": "x" }]
+        });
+        let text = r#"{"item":"private-notes","$serde_json::private::Other":1}"#;
+
+        for (case, raw, structured_output) in [
+            ("a structured output", "ignored", Some(structured.clone())),
+            ("the member's text", text, None),
+        ] {
+            let fault = completed_output_value(
+                raw,
+                structured_output,
+                &step_id,
+                &target,
+                &StepOutputFormat::Json,
+            )
+            .expect_err(case);
+            let StepOutputFault::MalformedJson {
+                step_id: faulted_step,
+                target: faulted_target,
+                ..
+            } = &fault;
+            assert_eq!(faulted_step, &step_id, "{case}");
+            assert_eq!(faulted_target, &target, "{case}");
+            let said = fault.to_string();
+            assert!(
+                said.contains("a key that begins with `$serde_json::private::`"),
+                "{case}: {said}"
+            );
+        }
+
+        let recovered = super::recovered_completed_output_value(
+            text,
+            Some(structured),
+            &step_id,
+            &target,
+            &StepOutputFormat::Json,
+        )
+        .expect_err("a recovered step's output is checked too");
+        assert!(
+            recovered.contains("a key that begins with `$serde_json::private::`"),
+            "{recovered}"
+        );
+    }
+
+    /// An output that only resembles such a key is taken on both arms, and a
+    /// text-format step keeps its raw text whatever it holds.
+    #[test]
+    fn an_output_that_only_resembles_such_a_key_is_taken() {
+        let step_id = StepId::from("step-1");
+        let target = AgentIdentity::from("worker-1");
+        for text in [
+            r#"{"$serde_json":1,"$serde_json::private":2,"$serde_json::private:":3}"#,
+            r#"{"$SERDE_JSON::PRIVATE::RawValue":4}"#,
+            r#"{"text":"$serde_json::private::RawValue","list":["$serde_json::private::"]}"#,
+        ] {
+            let expected: serde_json::Value = serde_json::from_str(text).expect("the text is JSON");
+            let from_text =
+                completed_output_value(text, None, &step_id, &target, &StepOutputFormat::Json)
+                    .expect(text);
+            assert_eq!(from_text, expected, "{text}");
+            let structured = completed_output_value(
+                "ignored",
+                Some(expected.clone()),
+                &step_id,
+                &target,
+                &StepOutputFormat::Json,
+            )
+            .expect(text);
+            assert_eq!(structured, expected, "{text}");
+        }
+
+        let raw = r#"{"item":1,"$serde_json::private::RawValue":"{}"}"#;
+        let kept = completed_output_value(raw, None, &step_id, &target, &StepOutputFormat::Text)
+            .expect("a text-format step keeps its raw text");
+        assert_eq!(kept, serde_json::json!(raw));
+    }
 }
 
 #[cfg(test)]

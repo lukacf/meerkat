@@ -1838,6 +1838,80 @@ mod tests {
         }
     }
 
+    /// A call whose arguments use a key that begins with
+    /// `$serde_json::private::` is refused where it enters this surface,
+    /// whatever the tool and wherever the key stands (a flow's activation
+    /// parameters are one place where such a value would be kept): the
+    /// answer is the invalid-params error, names the namespace and holds
+    /// nothing of the arguments. Arguments that only resemble such a key
+    /// are taken as before.
+    #[tokio::test]
+    async fn a_public_call_whose_arguments_use_a_reserved_key_is_refused_where_it_enters() {
+        let state = MobMcpState::new_in_memory();
+        for (case, arguments) in [
+            (
+                "the key behind another key in a flow's parameters",
+                json!({
+                    "mob_id": "private-notes",
+                    "flow_id": "review",
+                    "params": { "item": 1, "$serde_json::private::RawValue": "{}" }
+                }),
+            ),
+            (
+                "the key alone",
+                json!({
+                    "mob_id": "private-notes",
+                    "params": { "$serde_json::private::RawValue": "{}" }
+                }),
+            ),
+            (
+                "another key of the namespace inside an array",
+                json!({ "mob_id": "private-notes", "list": [1, { "$serde_json::private::Other": 2 }] }),
+            ),
+            (
+                "the bare namespace as a key",
+                json!({ "$serde_json::private::": "private-notes" }),
+            ),
+        ] {
+            for name in [
+                "meerkat_mob_flow_run",
+                "meerkat_mob_list",
+                "a_tool_this_surface_does_not_have",
+            ] {
+                let error = match handle_public_tools_call(&state, name, &arguments).await {
+                    Err(error) => error,
+                    Ok(answer) => panic!("{case}, {name}: the call is refused, not run: {answer}"),
+                };
+                assert_eq!(error.code, -32602, "{case}, {name}: {}", error.message);
+                assert!(
+                    error
+                        .message
+                        .contains("a key that begins with `$serde_json::private::`"),
+                    "{case}, {name}: the answer names the reserved namespace: {}",
+                    error.message
+                );
+                assert!(
+                    !error.message.contains("private-notes") && !error.message.contains("RawValue"),
+                    "{case}, {name}: the answer holds nothing of the arguments: {}",
+                    error.message
+                );
+            }
+        }
+
+        handle_public_tools_call(
+            &state,
+            "meerkat_mob_list",
+            &json!({
+                "$serde_json": 1,
+                "$serde_json::private": 2,
+                "$SERDE_JSON::PRIVATE::RawValue": 3,
+                "text": "$serde_json::private::RawValue"
+            }),
+        )
+        .await
+        .expect("arguments that only resemble such a key are taken");
+    }
+
     /// W4 laundering ratchet: after the §17.4 sweep, every remaining
     /// string-laundering `invalid_params` site in this file is a payload
     /// serialize (`serde_json::to_value`) or boundary identity-resolve

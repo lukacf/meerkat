@@ -224,9 +224,17 @@ async fn a_quarantine_helpers_cause_is_recorded_and_replied() {
     let record = recorded_fail_stop(&handle).await;
     let cause = cause_of(&handle, &record);
     assert!(
-        matches!(cause.as_ref(), MobError::Internal(message)
-            if message.contains("BindHost outcome") && message.contains("identity mismatch")),
+        matches!(cause.as_ref(), MobError::HostCommandOutcomeUncertain {
+            command: crate::MobHostCommand::BindHost,
+            host_id,
+            cause: uncertain,
+        } if *host_id == stub.peer_id.to_string()
+            && uncertain.to_string().contains("identity mismatch")),
         "the record carries the quarantine's own error: {cause:?}"
+    );
+    assert!(
+        cause.to_string().contains("BindHost outcome"),
+        "the quarantine's error keeps its words: {cause}"
     );
     assert_replied_with(&reply, cause);
 }

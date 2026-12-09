@@ -946,6 +946,9 @@ jobs:
       # Host-generation recovery adds both source orders and two defect controls.
       # Reserve 50 local seconds for four TLC runs: (594.25 * 2.13 + 1800)
       # * 1.3 = 3985.48 seconds, within the 70-minute Mob budget.
+      # Symbolic binding helpers add three TLC conformance runs and more
+      # checker work. Reserve 50 local seconds: (644.25 * 2.13 + 1800) * 1.3
+      # = 4123.93 seconds, within the 70-minute Mob budget.
       # WorkGraph reserves 300 more local seconds for its 117-second claim
       # witness and 166-second controls, within the 100-minute group budget.
       # Meerkat reserves 100 additional local seconds for the context-deferral
@@ -1069,6 +1072,14 @@ jobs:
         run: >-
           ./scripts/repo-cargo nextest run -p xtask --features machine-authority
           --lib mob_placed_completion_custody_ --no-tests=fail --test-threads=1
+
+      - name: Mob binding helper conformance controls
+        if: ${{ matrix.group == 'mob' }}
+        env:
+          JAVA_TOOL_OPTIONS: ${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}
+        run: >-
+          ./scripts/repo-cargo nextest run -p xtask --features machine-authority
+          --lib mob_binding_helpers_tlc_controls --no-tests=fail --test-threads=1
 
       - name: Placed-kickoff custody witness controls
         if: ${{ matrix.group == 'mob' }}

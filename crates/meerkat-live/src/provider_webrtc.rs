@@ -1410,10 +1410,10 @@ pub enum LiveSidebandObservationKind {
     },
     /// The user turn about to finish continues the utterance of
     /// `delegation`, which the provider created while this user's turn was
-    /// open (a pause mid-sentence); it is the next user turn to finish before
-    /// any other client delegation. Provider evidence only: steering it into
-    /// the delegation's worker requires generated steer authority. Emitted
-    /// immediately before the turn's `TurnFinished`.
+    /// open (a pause mid-sentence); it is the next user turn with words to
+    /// finish before any other client delegation. Provider evidence only:
+    /// steering it into the delegation's worker requires generated steer
+    /// authority. Emitted immediately before the turn's `TurnFinished`.
     UserTurnContinuesDelegation {
         turn: LiveSidebandTurnRef,
         delegation: LiveSidebandDelegationRef,

@@ -190,6 +190,8 @@ mod order_store_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod session_order_rows;
 #[cfg(all(test, not(target_arch = "wasm32")))]
+mod store_neighbourhood_rows;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod store_worker_rows;
 
 pub use order::*;

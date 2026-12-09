@@ -76,10 +76,10 @@ pub(crate) mod signed_extras;
 pub use event_injector::CommsEventInjector;
 #[cfg(not(target_arch = "wasm32"))]
 pub use host_acceptor::{
-    HostAcceptorBounds, HostAcceptorConfig, HostAcceptorError, HostAcceptorHandle,
-    HostAcceptorIdentityRegistry, HostAcceptorIdentityReplacementReservation,
-    HostAcceptorRegistrationMaterial, HostPairingConfig, PairingRateLimit, spawn_host_acceptor,
-    validate_advertised_tcp_address,
+    BoundHostAcceptor, HostAcceptorBounds, HostAcceptorConfig, HostAcceptorError,
+    HostAcceptorHandle, HostAcceptorIdentityRegistry, HostAcceptorIdentityReplacementReservation,
+    HostAcceptorRegistrationMaterial, HostPairingConfig, PairingRateLimit, bind_host_acceptor,
+    spawn_host_acceptor, validate_advertised_tcp_address,
 };
 pub use identity::{IdentityError, Keypair, PubKey, Signature};
 pub use inbox::{AdmissionOutcome, DropReason, Inbox, InboxError, InboxSender};

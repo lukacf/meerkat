@@ -201,6 +201,11 @@ struct RecordingPreparer {
     gate: tokio::sync::watch::Sender<bool>,
     /// Preparations that reached the gate.
     entered: tokio::sync::watch::Sender<usize>,
+    /// While set, every preparation that passed the gate waits for one step
+    /// ([`Self::let_one_preparation_go`]).
+    stepping: std::sync::atomic::AtomicBool,
+    /// One permit lets one stepped preparation go on.
+    steps: tokio::sync::Semaphore,
 }
 
 impl RecordingPreparer {
@@ -214,6 +219,8 @@ impl RecordingPreparer {
             management_reads: Mutex::new(Vec::new()),
             gate,
             entered,
+            stepping: std::sync::atomic::AtomicBool::new(false),
+            steps: tokio::sync::Semaphore::new(0),
         }
     }
 
@@ -246,6 +253,27 @@ impl RecordingPreparer {
 
     fn open_gate(&self) {
         self.gate.send_replace(true);
+    }
+
+    /// Hold every build preparation, once it is asked, until the test lets
+    /// it go with [`Self::let_one_preparation_go`].
+    fn step_preparations(&self) {
+        self.stepping.store(true, Ordering::SeqCst);
+    }
+
+    /// Let one held preparation go on.
+    fn let_one_preparation_go(&self) {
+        self.steps.add_permits(1);
+    }
+
+    /// Stop holding preparations. None is held when a row calls this.
+    fn stop_stepping(&self) {
+        self.stepping.store(false, Ordering::SeqCst);
+    }
+
+    /// How many preparations were asked so far.
+    fn entered_count(&self) -> usize {
+        *self.entered.borrow()
     }
 
     async fn wait_entered(&self, count: usize) {
@@ -289,6 +317,11 @@ impl MemberBuildPreparer for RecordingPreparer {
             if gate.changed().await.is_err() {
                 break;
             }
+        }
+        if self.stepping.load(Ordering::SeqCst)
+            && let Ok(step) = self.steps.acquire().await
+        {
+            step.forget();
         }
         let answer = *self.answer.lock().expect("preparer answer");
         match answer {
@@ -3902,6 +3935,164 @@ async fn a_transient_edge_failure_at_a_wake_is_repaired_and_the_member_keeps_ser
         .await
         .expect("the repaired edge carries the member's message");
     assert_eq!(fixture.delivered_count(&peer, &peer_body).await, 1);
+    fixture.finish().await;
+}
+
+/// Write one operator instruction for every member at `revision`, and wait
+/// until the mob has recorded it in `member`'s stored session: the member's
+/// session is written by it, whether the member is dormant or being woken.
+async fn record_operator_instruction_in(
+    fixture: &WakeFixture,
+    member: &AgentIdentity,
+    revision: u64,
+) {
+    use crate::operator_instruction::{
+        OperatorInstructionStatusQuery, OperatorInstructionTarget, OperatorInstructionWrite,
+    };
+
+    let receipt = tokio::time::timeout(
+        WAIT,
+        fixture
+            .handle
+            .set_operator_instruction(OperatorInstructionWrite {
+                slot: meerkat_core::InstructionSlot {
+                    namespace: meerkat_core::InstructionNamespace::new("app.example")
+                        .expect("namespace"),
+                    key: meerkat_core::InstructionKey::new("tone").expect("key"),
+                },
+                revision: meerkat_core::InstructionRevision::new(revision).expect("revision"),
+                body: format!("Answer formally (revision {revision})."),
+                content_sha256: None,
+                target: OperatorInstructionTarget::Mob,
+            }),
+    )
+    .await
+    .expect("the instruction write answers")
+    .expect("the instruction write commits");
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let recorded = fixture
+                .handle
+                .operator_instruction_status(OperatorInstructionStatusQuery {
+                    agent_identity: Some(member.clone()),
+                    ..Default::default()
+                })
+                .await
+                .expect("the status read answers")
+                .members
+                .into_iter()
+                .find(|status| &status.agent_identity == member)
+                .and_then(|status| status.delivery.recorded_generation);
+            if recorded == Some(receipt.generation) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the mob records the instruction in the member's stored session");
+}
+
+/// A member whose stored session is written under every resume verdict of
+/// its wake is refused for a retry, not broken, and the mob's wiring toward
+/// it stands. Here the mob records an operator instruction in the member's
+/// session each time the host's build preparation is asked, which is after
+/// the wake's verdict and before its provision. The wake ends with the
+/// retryable refusal and the member is dormant. Its peer then wakes with no
+/// edge repair owed toward it, and the peer's own message over the wire they
+/// share wakes the member, now that its session rests, and reaches it once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_refused_for_a_session_written_at_every_verdict_keeps_its_wiring() {
+    let fixture = WakeFixture::new("wake-written-session-wiring").await;
+    let member = fixture.spawn("written-session-member").await;
+    let peer = fixture.spawn("written-session-peer").await;
+    fixture.wire(&member, &peer).await;
+    fixture.release(&peer).await;
+    fixture.release(&member).await;
+    let edge = mob_dsl::WiringEdge::new(
+        mob_dsl::AgentIdentity::from_domain(&member),
+        mob_dsl::AgentIdentity::from_domain(&peer),
+    );
+
+    fixture.preparer.step_preparations();
+    let asked_before = fixture.preparer.entered_count();
+    let waking = {
+        let handle = fixture.handle.clone();
+        let member = member.clone();
+        tokio::spawn(async move { handle.ensure_member_live(&member).await })
+    };
+    let mut written = 0_usize;
+    let woken = loop {
+        let held = tokio::time::timeout(WAIT, async {
+            loop {
+                if waking.is_finished() {
+                    return false;
+                }
+                if fixture.preparer.entered_count() > asked_before + written {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the wake answers or asks for another build preparation");
+        if !held {
+            break waking.await.expect("the wake's task ends");
+        }
+        assert!(
+            written < 16,
+            "the wake takes a bounded number of verdicts: {written} so far"
+        );
+        written += 1;
+        // The session is written under the verdict this build stands on.
+        record_operator_instruction_in(&fixture, &member, written as u64).await;
+        fixture.preparer.let_one_preparation_go();
+    };
+    fixture.preparer.stop_stepping();
+    let residency_after_the_wake = fixture.residency(&member);
+
+    let peer_woken = fixture.ensure_live(&peer).await;
+    let edge_owed = fixture
+        .handle
+        .machine_state_watch_rx
+        .borrow()
+        .owed_edge_repairs
+        .contains(&edge);
+    let body = token("written-session-peer-message");
+    let sent = match &peer_woken {
+        Ok(()) => Some(fixture.raw_peer_send(&peer, &member, &body).await),
+        Err(_) => None,
+    };
+    let delivered = match &sent {
+        Some(Ok(SendReceipt::PeerMessageSent { .. })) => {
+            Some(fixture.delivered_count(&member, &body).await)
+        }
+        _ => None,
+    };
+    let residency_after_the_message = fixture.residency(&member);
+
+    assert!(
+        matches!(
+            &woken,
+            Err(MobError::MemberWakeRefused {
+                refusal: crate::MemberWakeRefusal::ResumeGateUnavailable,
+                ..
+            })
+        ) && residency_after_the_wake == Some(mob_dsl::MemberMaterializationPhase::Dormant)
+            && (2..=8).contains(&written)
+            && peer_woken.is_ok()
+            && !edge_owed
+            && delivered == Some(1)
+            && residency_after_the_message == Some(mob_dsl::MemberMaterializationPhase::Live),
+        "a member whose session was written under every verdict of its wake lost its wiring: \
+         the wake answered {woken:?} after {written} written verdict(s) (the retryable refusal \
+         after a bounded number, more than one, expected) and left the member \
+         {residency_after_the_wake:?} (Dormant expected); its peer's wake answered \
+         {peer_woken:?}; an edge repair toward the member is owed: {edge_owed} (false \
+         expected); the peer's message over the wire answered {sent:?} and reached the member \
+         {delivered:?} time(s) (once expected), which is then {residency_after_the_message:?} \
+         (Live expected)"
+    );
     fixture.finish().await;
 }
 

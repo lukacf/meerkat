@@ -296,6 +296,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   then answers the facts of the last status read that observed the member,
   or `never_observed` when none has, however often the member's status was
   read. The API reference now says so. Behaviour is unchanged.
+- Operator instructions: the gateway no longer asks the archived
+  conversation of a sleeping member on a timer for the instruction record
+  the member is owed, and no longer logs that record as failed. An identity
+  that was dropped from the roster and is named in it again is seated on
+  the conversation it had, which stays archived until the member's first
+  wake and takes no record until then. At such a start the gateway logged
+  `a member's operator instruction record failed; the member stays owed and
+  the mob goes on trying` with `failure=SESSION_NOT_FOUND`, and asked the
+  conversation again at doubling intervals up to 30 seconds until the wake.
+  It now asks once. The record waits for the member's wake, where it is
+  tried again as before; the wake only tries the write, and what it orders
+  before a run is unchanged (see
+  [Changing an agent's instructions](docs/concepts/roster.mdx#changing-an-agent%E2%80%99s-instructions)).
+  The log has one INFO line for the wait and one when the record has
+  landed, and `meta/instruction_status` shows the member `owed` with a
+  `last_failure` that says what the record waits for. What is promised
+  about when an instruction takes effect is unchanged. Core's changelog has
+  the detail.
 - **Memory stage prompts are made in one pass, and a distill call sends its
   evidence once.** Two defects in how the distiller, the memory steward and
   the hygienist made a prompt from their prompt bundle are fixed.

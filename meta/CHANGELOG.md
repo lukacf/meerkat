@@ -126,6 +126,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     failed ones; the counts are read again only when an item
     joined or left the unfinished ones, or for a person's own refresh (the
     refresh button, a change they make in the panel, docking the panel).
+    An item that is created and finished between two reads never joins the
+    unfinished ones as the panel sees them: it is counted with the next
+    count, and the refresh button counts at once.
     Before,
     each refresh read the 1,000 most recently updated items of every
     status, which left out open items updated longer ago on a ledger with

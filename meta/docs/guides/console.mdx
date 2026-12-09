@@ -1572,7 +1572,9 @@ ledger on the gateway, which is why there are two and not one for each
 status). The counts
 are read again when an item joined or left the unfinished ones, and for a
 person's own refresh: the refresh button, a change they make in the panel,
-docking the panel. A change of the layout while the panel stays on screen
+docking the panel. An item that is created and finished between two reads
+never joins the unfinished ones as the panel sees them: it is counted with the
+next count, and the refresh button counts at once. A change of the layout while the panel stays on screen
 reads the unfinished items once. With finished items shown: the 1,000 most recently updated
 items of every status and, when the ledger holds more, the unfinished items
 in a second read, so that open work is never left out for a long history; a

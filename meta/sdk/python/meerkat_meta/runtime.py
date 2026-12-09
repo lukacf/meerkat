@@ -64,6 +64,7 @@ from .errors import (
     SYSTEM_ROW_PRUNE_REFUSED_KIND,
     TRANSCRIPT_REVISION_CONFLICT_KIND,
     TOOL_GRANT_REQUEST_REFUSED_KIND,
+    MOB_HOST_OUTCOME_UNCERTAIN_KIND,
     REALM_MCP_OUTCOME_UNKNOWN_KIND,
     REALM_MCP_REFUSED_KIND,
     REALM_MCP_UNAVAILABLE_KIND,
@@ -90,6 +91,7 @@ from .errors import (
     TranscriptRevisionConflictError,
     ToolGrantRequestRefusedError,
     DecisionFieldInvalidError,
+    MobHostOutcomeUncertainError,
     RealmMcpOutcomeUnknownError,
     RealmMcpRefusedError,
     RealmMcpUnavailableError,
@@ -200,9 +202,12 @@ from .types import (
     HostedMob,
     MOB_ADDRESSING,
     MOB_STANDING,
+    MobBindHostResult,
     MobDestroyResult,
+    MobHostStatus,
     MobLifecycleResult,
     MobRedefineResult,
+    MobRevokeHostResult,
     MobStanding,
     DeliveryHistoryResult,
     DeliveryResult,
@@ -281,6 +286,7 @@ from .types import (
     AnnouncementDeclarationsView,
     AnnouncementRoleSelector,
     AnnouncementRoleTemplate,
+    mob_hosts_from_dict,
     supports_flow_role_targets,
     supports_flow_run_idempotency_key,
 )
@@ -303,6 +309,13 @@ from ._client import _build_request as _rpc_request
 
 _request_counter = itertools.count(1)
 _IDENTITY_BOOTSTRAP_WAIT_TRANSPORT_HEADROOM_SECONDS = 5.0
+# A bind or a revoke of a member host has the gateway wait for the host's
+# answer before it answers: up to a minute for a bind, and up to two for a
+# revoke, which has the host end the members placed on it first. The
+# transport is told to wait at least this long for the answer: a caller that
+# gives up first cannot tell a change that committed from one that did not.
+_MOB_HOST_BIND_TRANSPORT_FLOOR_SECONDS = 90.0
+_MOB_HOST_REVOKE_TRANSPORT_FLOOR_SECONDS = 150.0
 # JSON-RPC 2.0 "method not found": an older gateway without the method.
 _JSONRPC_METHOD_NOT_FOUND = -32601
 # The feature capability of a keyed ``meta/send`` that takes ``handling_mode``.
@@ -485,6 +498,13 @@ def _rpc_error_from_payload(
         )
     if code == -32602 and data_kind == REALM_MCP_REFUSED_KIND:
         return RealmMcpRefusedError(
+            message,
+            request_id=request_id,
+            method=method,
+            data=data,
+        )
+    if code == -32602 and data_kind == MOB_HOST_OUTCOME_UNCERTAIN_KIND:
+        return MobHostOutcomeUncertainError(
             message,
             request_id=request_id,
             method=method,
@@ -8804,6 +8824,150 @@ class MobHandle:
     async def delete_run_labels(self, run_id: str) -> None:
         """Remove the label set for ``run_id``."""
         await self._runtime._rpc("meta/run_labels/delete", {"run_id": run_id})
+
+    # -----------------------------------------------------------------
+    # Member hosts: bind, list and revoke on the running mob
+    # -----------------------------------------------------------------
+
+    def _host_answer_transport_timeout(self, floor: float) -> float:
+        """How long the transport waits for the answer of a bind or a
+        revoke: its own request timeout, and never less than ``floor``, the
+        time the gateway may wait for the member host and a margin."""
+        configured = getattr(self._runtime._transport, "request_timeout", None)
+        if (
+            isinstance(configured, (int, float))
+            and not isinstance(configured, bool)
+            and configured > floor
+        ):
+            return float(configured)
+        return floor
+
+    async def hosts(self) -> list[MobHostStatus]:
+        """List the member hosts this mob tracks (``meta/mob_hosts/list``).
+
+        One :class:`MobHostStatus` for each host a bind was started for: a
+        bound host with its endpoint, authority epoch and declared
+        capabilities, and a host whose bind is open, was refused or is
+        unfinished (``bind_phase == "requested"``) with none of them. The
+        read asks no host anything, changes nothing, and is served by a
+        candidate launch. A mob no host was bound to answers an empty list.
+        """
+        raw = await self._runtime._rpc("meta/mob_hosts/list", {})
+        return mob_hosts_from_dict(raw)
+
+    async def bind_host(self, descriptor: Mapping[str, Any]) -> MobBindHostResult:
+        """Bind a member host to this running mob (``meta/mob_hosts/bind``).
+
+        ``descriptor`` is the binding descriptor the member host wrote when
+        it started (``rkat mob host --descriptor-out``), as the object its
+        JSON holds: ``kind`` (``"host"``), ``address``, ``identity``,
+        ``bootstrap_token`` and, for a host that serves live channels,
+        ``live_endpoint``. The mob and its members are left as they are:
+        nothing is stopped, recreated or built again. The answer's
+        ``host_id`` is the ``placement`` of an agent to be placed on the
+        host, and what :meth:`revoke_host` takes.
+
+        The descriptor holds the host's one-time bootstrap token. It is
+        sent once, in this request, and nothing of it is kept: no
+        attribute, no cache, no log record. Read it from the host's file
+        when you call this and do not store it elsewhere.
+
+        The call reaches what the gateway's own connection may do and no
+        more. What the mob answers is raised as the
+        :class:`~meerkat_meta.errors.RpcError` the gateway answered, with
+        the mob's code, data and message. A candidate launch refuses every
+        bind (``-32047``, ``kind`` ``candidate_launch``).
+
+        A refusal binds nothing, and the mob keeps running. ``-32026`` with
+        ``data == {"host": host_id}``: the bind made no connection to the
+        descriptor's address and nothing was sent. ``-32602`` with no data:
+        the host rejected it (a token that is not the host's or that an
+        earlier bind used, or a host another mob of the same id holds).
+        ``-32028``: the host has since ended the binding the mob's entry was
+        made against. After each the host is listed as ``requested``, and
+        :meth:`revoke_host` clears it. The host writes a new descriptor once
+        a bind has used its token, so read the file again for a bind after
+        a revoke. Binding a host that is already bound to this mob answers
+        the same binding.
+
+        An outcome that is not known is not a refusal: when the host's
+        address took the bind and no usable answer came, this raises
+        :class:`~meerkat_meta.errors.MobHostOutcomeUncertainError`, the
+        mob's actor has stopped, and the gateway has to be started again
+        before the mob takes any work. A bind of the same host at the same
+        address then settles it.
+
+        The gateway waits for the member host before it answers, so the
+        transport waits at least 90 seconds for this answer. A caller
+        whose wait ends first reads :meth:`hosts` to learn what the mob
+        holds.
+        """
+        if not isinstance(descriptor, Mapping):
+            # Nothing of the argument is quoted: a caller may have passed
+            # the descriptor's text, which holds the token.
+            raise TypeError(
+                "descriptor must be the object of a member host's binding descriptor "
+                "(parse the file's JSON first)"
+            )
+        raw = await self._runtime._rpc(
+            "meta/mob_hosts/bind",
+            {"descriptor": dict(descriptor)},
+            transport_timeout=self._host_answer_transport_timeout(
+                _MOB_HOST_BIND_TRANSPORT_FLOOR_SECONDS
+            ),
+        )
+        return MobBindHostResult.from_dict(raw)
+
+    async def revoke_host(self, host_id: str) -> MobRevokeHostResult:
+        """Revoke a member host of this running mob
+        (``meta/mob_hosts/revoke``).
+
+        ``host_id`` is the host's id, as :meth:`bind_host` and
+        :meth:`hosts` answer it. A bound host is told first and ends the
+        members the mob placed on it; the answer names them
+        (``released_members``). Their placement stays recorded: the mob
+        does not move them to another host. A host that is only
+        ``requested`` is cleared without a word to any host. The mob's
+        other members are left as they are.
+
+        A candidate launch refuses every revoke (``-32047``, ``kind``
+        ``candidate_launch``), and what the mob answers is raised as the
+        :class:`~meerkat_meta.errors.RpcError` the gateway answered.
+
+        A bound host that is down cannot be revoked: the mob ends a binding
+        only with the host's answer. The revoke is refused ``-32026`` with
+        ``data == {"host": host_id}``, nothing was sent, the host stays
+        ``bound`` and the mob keeps running. The revoke is then owed: a bind
+        of that host is refused until it has gone through. Call this again
+        once the host serves at its address again. A gateway that is started
+        again sends the owed revoke itself, and tries again while nothing
+        takes a connection at the host's address: started while the host is
+        down, it still lists the host as bound, and the revoke is still
+        owed.
+
+        When the host's address took the revoke and no usable answer came,
+        the outcome is not known and this raises
+        :class:`~meerkat_meta.errors.MobHostOutcomeUncertainError`: the
+        mob's actor has stopped. The gateway that is started again sends
+        the revoke again itself, and the mob runs once the host answers it
+        or nothing listens at the host's address. While the host takes
+        connections and does not answer, the mob does not run.
+
+        The gateway waits for a bound host to end its members before it
+        answers, so the transport waits at least 150 seconds for this
+        answer. A caller whose wait ends first reads :meth:`hosts` to
+        learn whether the mob still tracks the host.
+        """
+        if not isinstance(host_id, str) or host_id == "":
+            raise TypeError("host_id must be a non-empty string: a host's id")
+        raw = await self._runtime._rpc(
+            "meta/mob_hosts/revoke",
+            {"host_id": host_id},
+            transport_timeout=self._host_answer_transport_timeout(
+                _MOB_HOST_REVOKE_TRANSPORT_FLOOR_SECONDS
+            ),
+        )
+        return MobRevokeHostResult.from_dict(raw)
 
     # -----------------------------------------------------------------
     # Batch

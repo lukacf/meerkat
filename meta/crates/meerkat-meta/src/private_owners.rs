@@ -73,9 +73,9 @@ use crate::mob_handle_runtime::PreBuildHook;
 const SEED_PAGE: usize = 512;
 
 /// How many pages of a mob's journal one read on for a name takes at most
-/// ([`PrivateOwners::read_on_up_to`]), [`SEED_PAGE`] rows each. A journal
-/// that holds more rows past the newest the record has noted under the
-/// name is read on at the next call.
+/// ([`PrivateOwners::read_on_up_to`], [`PrivateOwners::read_on_to_the_end`]),
+/// [`SEED_PAGE`] rows each. A journal that holds more rows past the row the
+/// read starts at is read on at the next call.
 const READ_ON_PAGES: usize = 4;
 
 /// The longest wait between two tries of a durable read that failed.
@@ -559,10 +559,22 @@ pub(crate) trait MemberSpawnLog: Send + Sync {
     async fn first_event_time(&self) -> Result<Option<std::time::SystemTime>, String> {
         Ok(None)
     }
+
+    /// The id of the mob the log is of, where the log can say: a read of
+    /// it from its first row then keeps the row it ended at as the mob's
+    /// mark ([`ShownInLine`]). `None` for a log that names no mob: no mark
+    /// is kept for it.
+    fn mob_of_the_log(&self) -> Option<String> {
+        None
+    }
 }
 
 #[async_trait::async_trait]
 impl MemberSpawnLog for meerkat_mob::MobHandle {
+    fn mob_of_the_log(&self) -> Option<String> {
+        Some(self.mob_id().as_str().to_string())
+    }
+
     async fn first_event_time(&self) -> Result<Option<std::time::SystemTime>, String> {
         let first = self
             .poll_events(0, 1)
@@ -607,6 +619,80 @@ struct NotedStep {
     /// stepped back between two of them.
     at_ms: u64,
     step: HolderStep,
+}
+
+/// How far one mob's journal has been shown to the record in line: every
+/// row up to [`Self::up_to`] was shown to it, by the first read of the
+/// mob's log, which pages it from its first row, and by the rows the mob's
+/// event pump showed after that without a gap. A read on for a name starts
+/// no earlier than this row ([`PrivateOwners::read_on_up_to`]): nothing at
+/// or before it is unread, so the read takes exactly what the record's own
+/// reader is behind by, and nothing where it is current.
+///
+/// The pump can skip rows (it subscribes at the journal's newest row where
+/// it holds no cursor to go on from), so its rows count only as one
+/// unbroken run, and only once that run meets what was shown before it.
+/// Where the run begins past the row after the mark, the rows between were
+/// shown by neither: the first read on that comes reads them, for every
+/// name, and the run then counts
+/// ([`PrivateOwners::close_the_gap_before_the_pumps_run`]). The mark never
+/// passes a row that was not shown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ShownInLine {
+    /// The last row of the journal's beginning that was shown without a
+    /// gap; zero where no row is known to be.
+    up_to: u64,
+    /// Whether a read of the log from its first row has ended: `up_to` is
+    /// then a row that read reached, or a later one.
+    read_from_the_start: bool,
+    /// The pump's newest unbroken run of rows: its first and its last.
+    run: Option<(u64, u64)>,
+}
+
+impl ShownInLine {
+    /// A read of the log from its first row ended at the row `cursor`.
+    fn read_from_the_start_to(&mut self, cursor: u64) {
+        self.read_from_the_start = true;
+        self.rows_shown_up_to(cursor);
+    }
+
+    /// The rows after the mark up to the row `cursor` were shown as well.
+    fn rows_shown_up_to(&mut self, cursor: u64) {
+        self.up_to = self.up_to.max(cursor);
+        self.join_the_run();
+    }
+
+    /// The pump showed the row `cursor`.
+    fn pump_showed(&mut self, cursor: u64) {
+        self.run = Some(match self.run {
+            Some((from, to)) if cursor == to.saturating_add(1) => (from, cursor),
+            // A row of the run, shown again: nothing moves.
+            Some((from, to)) if (from..=to).contains(&cursor) => (from, to),
+            // A row past a gap, or before the run: a new run.
+            _ => (cursor, cursor),
+        });
+        self.join_the_run();
+    }
+
+    /// Where the pump's run begins at or before the row after `up_to`, the
+    /// rows up to the run's end were all shown.
+    fn join_the_run(&mut self) {
+        if let Some((from, to)) = self.run
+            && from <= self.up_to.saturating_add(1)
+        {
+            self.up_to = self.up_to.max(to);
+        }
+    }
+
+    /// The rows neither the first read nor the pump has shown, where the
+    /// pump's run begins past the row after the mark: the mark, and the
+    /// run's first row. `None` before a first read has ended (it will read
+    /// those rows itself), and where the run has met the mark.
+    fn gap_before_the_run(&self) -> Option<(u64, u64)> {
+        self.run
+            .filter(|(from, _)| self.read_from_the_start && *from > self.up_to.saturating_add(1))
+            .map(|(from, _)| (self.up_to, from))
+    }
 }
 
 /// The times of the rows one mob's journal recorded for its members, by
@@ -782,16 +868,17 @@ impl PrivateNotSeenToEnd {
 }
 
 /// How a read of a mob's journal on for a name ended
-/// ([`PrivateOwners::read_on_up_to`]).
+/// ([`PrivateOwners::read_on_up_to`],
+/// [`PrivateOwners::read_on_to_the_end`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReadOn {
     /// The record holds what the journal says of the name up to the member
     /// the mob's roster holds under it, or the journal says no more of the
-    /// name.
+    /// name: the read reached its end.
     Read,
-    /// The journal holds more rows past the newest the record has noted
-    /// under the name than one read takes ([`READ_ON_PAGES`]): the read is
-    /// taken up from where it stopped at the next call.
+    /// The journal holds more rows past the row the read started at than
+    /// one read takes ([`READ_ON_PAGES`]): the read is taken up from where
+    /// it stopped at the next call.
     More,
 }
 
@@ -973,6 +1060,14 @@ impl NameHolders {
                 HolderStep::Seated { .. } | HolderStep::Moved { .. } => false,
             })
             .map(|noted| noted.at_ms)
+    }
+
+    /// Whether no seating is noted under the name.
+    fn notes_no_seating(&self) -> bool {
+        !self
+            .0
+            .iter()
+            .any(|noted| matches!(noted.step, HolderStep::Seated { .. }))
     }
 
     /// The generation the newest seating noted under the name is at: the
@@ -1518,6 +1613,12 @@ struct Inner {
     /// the journal of a mob created anew under its id
     /// ([`PrivateOwners::forget_the_journal_of`]). Locked after `holders`.
     read_on: RwLock<BTreeMap<MemberKey, u64>>,
+    /// How far each mob's journal has been shown to this record in line
+    /// ([`ShownInLine`]), by mob. In memory only. Dropped with the journal
+    /// of a mob created anew under its id
+    /// ([`PrivateOwners::forget_the_journal_of`]). Locked after `holders`
+    /// and `read_on`.
+    shown_in_line: RwLock<BTreeMap<String, ShownInLine>>,
     /// Set once the launch said that it composes the mobs its host
     /// creates ([`PrivateOwners::the_launch_composes_its_hosts_mobs`]).
     composes_hosts_mobs: std::sync::OnceLock<()>,
@@ -3879,6 +3980,12 @@ impl PrivateOwners {
     /// the pass listed the mob `log` is of: the rows of a mob under whose
     /// id a create was admitted since are not kept, as nothing else the
     /// pass read of that mob is ([`Self::note_the_mob_read`]).
+    ///
+    /// The read pages the log from its first row to its end, so every row
+    /// up to the one it ended at was shown to the record: where the log
+    /// names its mob ([`MemberSpawnLog::mob_of_the_log`]) that row is kept
+    /// as the mob's mark ([`ShownInLine`]), under the dates lock and only
+    /// where no create was admitted under the mob's id since.
     async fn read_log(
         &self,
         log: &dyn MemberSpawnLog,
@@ -3906,6 +4013,17 @@ impl PrivateOwners {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .extend(logged);
+        if let Some(mob) = log.mob_of_the_log()
+            && dates.admitted.get(&mob) == admitted_before.get(&mob)
+        {
+            self.inner
+                .shown_in_line
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(mob)
+                .or_default()
+                .read_from_the_start_to(cursor);
+        }
         drop(dates);
         Ok(())
     }
@@ -5033,10 +5151,14 @@ impl PrivateOwners {
         admitted_at_start: &CreatesAdmitted,
     ) -> bool {
         // Who holds a member's name is followed for every member: a later
-        // seating under a name starts another member's time.
+        // seating under a name starts another member's time. Every row the
+        // pump shows moves the mob's mark ([`ShownInLine`]): a row that
+        // says something of a name once it is noted, any other row here.
         if let Some(step) = MemberJournalStep::of_event(event) {
             self.follow_a_shown_journal_step(&step, event.timestamp, admitted_at_start)
                 .await;
+        } else {
+            self.the_pump_showed(event.mob_id.as_str(), event.cursor, admitted_at_start);
         }
         // A seating under a name, and the end of a retirement, close the
         // time a retiring member could still write under its name. Both
@@ -5527,6 +5649,10 @@ impl PrivateOwners {
     /// was admitted since is an earlier mob's, and is neither noted
     /// ([`Self::note_a_journal_step_of`]) nor followed. The member the new
     /// mob seated under the row's name is not the one the row is of.
+    ///
+    /// The mob's mark moves once the row is noted and before the end is
+    /// followed ([`Self::the_pump_showed`]): a follower that holds an end
+    /// holds no row the record has noted back from the mark.
     async fn follow_a_shown_journal_step(
         &self,
         step: &MemberJournalStep,
@@ -5536,9 +5662,129 @@ impl PrivateOwners {
         if !self.note_a_journal_step_of(step, admitted_at_start) {
             return;
         }
+        self.the_pump_showed(&step.mob_id, step.cursor, admitted_at_start);
         if step.step == HolderStep::Removed {
             self.private_agent_ended(step, ended_at).await;
         }
+    }
+
+    /// The event pump of the mob `mob_id` showed the record the row
+    /// `cursor` of the mob's journal, and what the row says of a name, if
+    /// anything, is noted: the mob's mark takes the row
+    /// ([`ShownInLine::pump_showed`]). `admitted_at_start` is what
+    /// [`Self::creates_admitted`] answered before the pump subscribed: the
+    /// row of a mob under whose id a create was admitted since is an
+    /// earlier mob's and moves no mark. Compared and written under the
+    /// dates lock, which the admission holds while it forgets the id's
+    /// journal and its mark ([`Self::forget_the_journal_of`]).
+    fn the_pump_showed(&self, mob_id: &str, cursor: u64, admitted_at_start: &CreatesAdmitted) {
+        let dates = self
+            .inner
+            .mob_dates
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if dates.admitted.get(mob_id) != admitted_at_start.get(mob_id) {
+            return;
+        }
+        self.inner
+            .shown_in_line
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(mob_id.to_string())
+            .or_default()
+            .pump_showed(cursor);
+    }
+
+    /// The last row of the journal of the mob `mob_id` up to which every
+    /// row was shown to this record ([`ShownInLine`]); zero where none is
+    /// known to be.
+    fn shown_in_line_up_to(&self, mob_id: &str) -> u64 {
+        self.inner
+            .shown_in_line
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(mob_id)
+            .map_or(0, |shown| shown.up_to)
+    }
+
+    /// Read the rows of the journal of the mob `mob_id` that neither its
+    /// first read nor its pump has shown the record
+    /// ([`ShownInLine::gap_before_the_run`]): a pump that subscribed at the
+    /// journal's newest row, after the first read had ended, leaves the
+    /// rows written between the two. They are paged from the mob's mark and
+    /// noted for every name, as a first read notes them, up to the row
+    /// before the pump's run; the run then counts, and the mark is where
+    /// the pump is. No end is handed to a follower. At most
+    /// [`READ_ON_PAGES`] pages at one call: a gap that holds more is closed
+    /// by the calls that follow, and a read on meanwhile starts at the mark
+    /// as it stands.
+    ///
+    /// Without it the mark would stay at the first read's end for as long
+    /// as the process runs, and each name's first read on would take every
+    /// row the journal gained since.
+    ///
+    /// `admitted_before` is what [`Self::creates_admitted`] answered before
+    /// the caller took `log` for the mob that holds the id: where a create
+    /// under the id was admitted since, no row is noted and no mark moves.
+    ///
+    /// # Errors
+    /// The journal could not be read.
+    async fn close_the_gap_before_the_pumps_run(
+        &self,
+        log: &dyn MemberSpawnLog,
+        mob_id: &str,
+        admitted_before: &CreatesAdmitted,
+    ) -> Result<(), String> {
+        for _ in 0..READ_ON_PAGES {
+            let gap = self
+                .inner
+                .shown_in_line
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(mob_id)
+                .and_then(ShownInLine::gap_before_the_run);
+            let Some((shown_up_to, runs_from)) = gap else {
+                return Ok(());
+            };
+            #[cfg(test)]
+            if self
+                .inner
+                .reads_on_stall
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                // As a mob whose actor does not answer the page.
+                std::future::pending::<()>().await;
+            }
+            let Some((steps, next)) = log.spawns_after(shown_up_to, self.read_on_page()).await?
+            else {
+                // The journal holds no row past the mark: nothing to read.
+                return Ok(());
+            };
+            for step in steps {
+                // The rows from the run's first on are the pump's to show.
+                if step.cursor < runs_from {
+                    self.note_a_journal_step_of(&step, admitted_before);
+                }
+            }
+            let dates = self
+                .inner
+                .mob_dates
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            if dates.admitted.get(mob_id) != admitted_before.get(mob_id) {
+                return Ok(());
+            }
+            if let Some(shown) = self
+                .inner
+                .shown_in_line
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_mut(mob_id)
+            {
+                shown.rows_shown_up_to(next.min(runs_from.saturating_sub(1)));
+            }
+        }
+        Ok(())
     }
 
     /// Forget the journal rows noted under the mob id `mob_id`: who held
@@ -5563,12 +5809,18 @@ impl PrivateOwners {
         let names = holders.len();
         holders.retain(|(mob, _), _| mob != mob_id);
         // The cursors the reads on for its names reached are the earlier
-        // mob's journal's too.
+        // mob's journal's too, and so is the row up to which that journal
+        // was shown in line.
         self.inner
             .read_on
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|(mob, _), _| mob != mob_id);
+        self.inner
+            .shown_in_line
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(mob_id);
         if had_rows || holders.len() != names {
             // What the record hands of who held a name changed.
             self.inner
@@ -5735,14 +5987,17 @@ impl PrivateOwners {
     /// Whether this record has not read the journal of the mob `mob_id` up
     /// to the member its roster holds under `name` now, at the generation
     /// `held_now`: the newest seating the record has noted under the name
-    /// is of an earlier generation. What the record says of the name is
-    /// then of an earlier time than the roster's, and a reader that
-    /// delivers to the member the roster holds must not decide by it: it
-    /// has the record read on first ([`Self::read_on_up_to`]).
+    /// is of an earlier generation, or it has noted no seating under the
+    /// name at all. The roster holds a member under the name, so the
+    /// journal holds that member's seating: a record that has noted none
+    /// has not read that row. What the record says of the name is then of
+    /// an earlier time than the roster's, and a reader that delivers to the
+    /// member the roster holds must not decide by it: it has the record
+    /// read on first ([`Self::read_on_up_to`]).
     ///
-    /// `false` where the record has noted no seating under the name, or one
-    /// whose row carried no generation: nothing then says that a row is
-    /// still to be read (a record nothing reads holds no seating at all).
+    /// `false` where the newest seating the record has noted under the name
+    /// is one whose row carried no generation: nothing then says that a row
+    /// is still to be read.
     pub(crate) fn has_not_read_up_to(
         &self,
         mob_id: &str,
@@ -5750,9 +6005,15 @@ impl PrivateOwners {
         held_now: meerkat_mob::Generation,
     ) -> bool {
         self.with_holders(mob_id, name, |holders| {
-            holders
-                .and_then(NameHolders::newest_seating_generation)
-                .is_some_and(|noted| noted < held_now)
+            // No seating noted under the name the roster holds a member
+            // under: that member's seating is a row the record has not
+            // read.
+            holders.is_none_or(|holders| {
+                holders.notes_no_seating()
+                    || holders
+                        .newest_seating_generation()
+                        .is_some_and(|noted| noted < held_now)
+            })
         })
     }
 
@@ -5760,14 +6021,23 @@ impl PrivateOwners {
     /// the record has not read it up to the member the mob's roster holds
     /// under the name now, at the generation `held_now`
     /// ([`Self::has_not_read_up_to`]). `log` is the mob's journal. The rows
-    /// past the newest the record has noted under the name are read in
-    /// pages, until the member's seating is among them or the journal
-    /// ends, and [`READ_ON_PAGES`] pages at one call at most
-    /// ([`ReadOn`]). What a row says of who holds `name` is noted as a
-    /// first read notes it ([`Self::note_a_journal_step_of`]), and nothing
-    /// is noted of any other name: every other name stays as the record's
-    /// reader has shown it. Where the record has read that far already,
-    /// nothing is read.
+    /// the record has not been shown are read in pages, until the member's
+    /// seating is among them or the journal ends, and [`READ_ON_PAGES`]
+    /// pages at one call at most ([`ReadOn`]). What a row says of who holds
+    /// `name` is noted as a first read notes it
+    /// ([`Self::note_a_journal_step_of`]), and nothing is noted of any
+    /// other name: every other name stays as the record's reader has shown
+    /// it. Where the record has read that far already, nothing is read.
+    ///
+    /// The read starts past the last of three rows: the newest the record
+    /// has noted under the name, the row an earlier read on for the name
+    /// reached, and the row up to which the mob's journal has been shown to
+    /// the record in line ([`ShownInLine`]). Nothing at or before any of
+    /// them says something of the name that is not noted. So the read
+    /// takes what the record's own reader is behind by: one page that
+    /// holds no row where that reader is current. A name the record has
+    /// noted nothing under, in a mob whose journal it has not been shown
+    /// in line, is read from the journal's first row.
     ///
     /// The read only notes. It hands no end to a follower: the record's
     /// reader does that when it reaches those rows, as before, and a row
@@ -5795,7 +6065,54 @@ impl PrivateOwners {
         held_now: meerkat_mob::Generation,
         admitted_before: &CreatesAdmitted,
     ) -> Result<ReadOn, String> {
-        if !self.has_not_read_up_to(mob_id, name, held_now) {
+        self.read_on(log, mob_id, name, Some(held_now), admitted_before)
+            .await
+    }
+
+    /// Read the journal of the mob `mob_id` on for the name `name` to the
+    /// journal's end, for a reader that finds no member under the name: the
+    /// roster then names no row to read up to, and what the journal says of
+    /// the name in the rows the record has not been shown (a seating, an
+    /// end) is read before the record is asked. As
+    /// [`Self::read_on_up_to`] in everything else: it starts where that
+    /// read starts, the rows of that name alone are noted,
+    /// [`READ_ON_PAGES`] pages at one call at most ([`ReadOn::More`] where
+    /// the end is further), the cursor the read reached is kept for the
+    /// name, and no end is handed to a follower. Every call asks the
+    /// journal, also where it has gained nothing: nothing but a call says
+    /// where the journal ends.
+    ///
+    /// `admitted_before` is what [`Self::creates_admitted`] answered before
+    /// the caller found no member under the name in the mob's roster.
+    ///
+    /// # Errors
+    /// The journal could not be read.
+    pub(crate) async fn read_on_to_the_end(
+        &self,
+        log: &dyn MemberSpawnLog,
+        mob_id: &str,
+        name: &str,
+        admitted_before: &CreatesAdmitted,
+    ) -> Result<ReadOn, String> {
+        self.read_on(log, mob_id, name, None, admitted_before).await
+    }
+
+    /// The read on for a name: up to the member the roster holds at
+    /// `held_now` ([`Self::read_on_up_to`]), or to the journal's end where
+    /// there is none ([`Self::read_on_to_the_end`]).
+    async fn read_on(
+        &self,
+        log: &dyn MemberSpawnLog,
+        mob_id: &str,
+        name: &str,
+        held_now: Option<meerkat_mob::Generation>,
+        admitted_before: &CreatesAdmitted,
+    ) -> Result<ReadOn, String> {
+        // Whether the record has read as far as the member the roster
+        // holds: never so where the read goes to the journal's end.
+        let read_that_far =
+            || held_now.is_some_and(|held_now| !self.has_not_read_up_to(mob_id, name, held_now));
+        if read_that_far() {
             return Ok(ReadOn::Read);
         }
         #[cfg(test)]
@@ -5811,6 +6128,11 @@ impl PrivateOwners {
         {
             return Err("a read of the journal that a row set to fail".to_string());
         }
+        // The rows neither the first read nor the pump has shown are read
+        // first, for every name: the pump's run then counts, and the read
+        // below starts where the pump is.
+        self.close_the_gap_before_the_pumps_run(log, mob_id, admitted_before)
+            .await?;
         let key: MemberKey = (
             mob_id.to_string(),
             crate::member_comms_id::logical_memory_identity(name),
@@ -5828,7 +6150,9 @@ impl PrivateOwners {
             .get(&key)
             .copied()
             .unwrap_or(0);
-        let mut cursor = noted.max(reached);
+        // Nothing at or before the mob's mark is unread either: the read
+        // takes what the record's own reader is behind by.
+        let mut cursor = noted.max(reached).max(self.shown_in_line_up_to(mob_id));
         let mut ended = ReadOn::More;
         for _ in 0..READ_ON_PAGES {
             #[cfg(test)]
@@ -5854,7 +6178,7 @@ impl PrivateOwners {
             // (a fire waits a bounded time for its mob) loses no page it
             // has noted, and the next read goes on from here.
             self.keep_the_read_on(key.clone(), cursor, admitted_before);
-            if !self.has_not_read_up_to(mob_id, name, held_now) {
+            if read_that_far() {
                 ended = ReadOn::Read;
                 break;
             }
@@ -5875,6 +6199,20 @@ impl PrivateOwners {
     ) -> Result<ReadOn, String> {
         let admitted_before = self.creates_admitted();
         self.read_on_up_to(log, mob_id, name, held_now, &admitted_before)
+            .await
+    }
+
+    /// Test builds only: [`Self::read_on_to_the_end`] for a caller that
+    /// takes the count of the creates admitted here, before anything else.
+    #[cfg(test)]
+    pub(crate) async fn read_on_to_the_end_in_tests(
+        &self,
+        log: &dyn MemberSpawnLog,
+        mob_id: &str,
+        name: &str,
+    ) -> Result<ReadOn, String> {
+        let admitted_before = self.creates_admitted();
+        self.read_on_to_the_end(log, mob_id, name, &admitted_before)
             .await
     }
 
@@ -9921,6 +10259,401 @@ mod tests {
             kept(),
             Some(512),
             "the new mob's first read keeps its own cursor, smaller than the earlier mob's"
+        );
+    }
+
+    /// How far a mob's journal has been shown to the record in line
+    /// ([`ShownInLine`]). A read from the journal's first row counts up to
+    /// the row it ended at. The rows a pump shows count as one unbroken
+    /// run, and only once that run meets what was shown before it: a pump
+    /// that subscribed at the journal's newest row has shown nothing of the
+    /// rows before its first. A row shown again moves nothing. A run that
+    /// begins past a gap leaves the mark where it was, and the gap is told
+    /// once a first read has ended, until its rows are read.
+    #[test]
+    fn a_journal_is_shown_in_line_up_to_the_last_row_before_a_gap() {
+        let mut shown = ShownInLine::default();
+        // A pump that subscribed at the journal's newest row shows what
+        // comes after it.
+        shown.pump_showed(8);
+        shown.pump_showed(9);
+        assert_eq!(
+            shown.up_to, 0,
+            "a run that does not meet the journal's first rows counts for nothing"
+        );
+        assert_eq!(
+            shown.gap_before_the_run(),
+            None,
+            "no gap is told before a first read has ended: that read will show those rows"
+        );
+        // The first read ends at the row before the run's first.
+        shown.read_from_the_start_to(7);
+        assert_eq!(
+            shown.up_to, 9,
+            "the run meets what the first read showed, and counts to its end"
+        );
+        assert_eq!(shown.gap_before_the_run(), None);
+        shown.pump_showed(10);
+        assert_eq!(shown.up_to, 10, "the next row of the run moves the mark on");
+        shown.pump_showed(9);
+        assert_eq!(shown.up_to, 10, "a row shown again moves nothing");
+        // A pump that shows rows past a gap.
+        shown.pump_showed(14);
+        shown.pump_showed(15);
+        assert_eq!(shown.up_to, 10, "rows past a gap do not move the mark");
+        assert_eq!(
+            shown.gap_before_the_run(),
+            Some((10, 14)),
+            "the gap: the mark, and the run's first row"
+        );
+        shown.rows_shown_up_to(12);
+        assert_eq!(
+            (shown.up_to, shown.gap_before_the_run()),
+            (12, Some((12, 14))),
+            "a part of the gap that is read moves the mark, and leaves the rest"
+        );
+        shown.rows_shown_up_to(13);
+        assert_eq!(
+            (shown.up_to, shown.gap_before_the_run()),
+            (15, None),
+            "once the row before the run is read, the run counts to its end"
+        );
+        shown.read_from_the_start_to(4);
+        assert_eq!(shown.up_to, 15, "an earlier read's end moves nothing back");
+
+        // A first read that ended before the pump's first row: the rows
+        // between were shown by neither.
+        let mut behind = ShownInLine::default();
+        behind.read_from_the_start_to(5);
+        behind.pump_showed(9);
+        behind.pump_showed(10);
+        assert_eq!(
+            (behind.up_to, behind.gap_before_the_run()),
+            (5, Some((5, 9))),
+            "the mark stays before the gap"
+        );
+        // A pump that begins again at an earlier row than its last run.
+        behind.pump_showed(6);
+        assert_eq!((behind.up_to, behind.gap_before_the_run()), (6, None));
+        behind.pump_showed(7);
+        behind.pump_showed(8);
+        assert_eq!(
+            behind.up_to, 8,
+            "a run that begins at the row after the mark counts, row by row"
+        );
+    }
+
+    /// The record keeps that mark for each mob, and a read on for a name
+    /// starts there: at the row up to which the mob's journal has been
+    /// shown to the record, by the first read of its log and by its pump
+    /// after that, where that is past the newest row noted under the name.
+    /// So a read on takes what the journal gained since. A log that names
+    /// no mob keeps no mark. A create admitted under the mob's id drops the
+    /// mark with the earlier mob's journal: a pump and a pass that began
+    /// before it move none, and the new mob's first read keeps its own.
+    #[tokio::test]
+    async fn a_read_on_for_a_name_starts_where_its_mobs_journal_was_shown_in_line() {
+        /// A journal: the rows that say something of a name, and the
+        /// cursor of its last row. It answers one page, and writes down
+        /// the cursor each call was asked from.
+        struct Journal {
+            mob: Option<&'static str>,
+            steps: Vec<MemberJournalStep>,
+            last: u64,
+            asked_from: std::sync::Mutex<Vec<u64>>,
+        }
+
+        #[async_trait::async_trait]
+        impl MemberSpawnLog for Journal {
+            fn mob_of_the_log(&self) -> Option<String> {
+                self.mob.map(str::to_string)
+            }
+
+            async fn spawns_after(
+                &self,
+                cursor: u64,
+                _limit: usize,
+            ) -> Result<Option<MemberSpawnPage>, String> {
+                self.asked_from.lock().unwrap().push(cursor);
+                if cursor >= self.last {
+                    return Ok(None);
+                }
+                let steps = self
+                    .steps
+                    .iter()
+                    .filter(|step| step.cursor > cursor)
+                    .cloned()
+                    .collect();
+                Ok(Some((steps, self.last)))
+            }
+        }
+
+        let journal =
+            |mob: Option<&'static str>, steps: Vec<MemberJournalStep>, last: u64| Journal {
+                mob,
+                steps,
+                last,
+                asked_from: std::sync::Mutex::new(Vec::new()),
+            };
+        let seated = MemberJournalStep::seated("helper", "dee", &BTreeMap::new(), false, 1, 100);
+        let retired = MemberJournalStep {
+            mob_id: "helper".to_string(),
+            member: "dee".to_string(),
+            cursor: 9,
+            at_ms: 900,
+            step: HolderStep::Retired,
+        };
+        let steps_of_dee = |owners: &PrivateOwners| {
+            owners.with_holders("helper", "dee", |holders| {
+                holders.map_or(0, |holders| holders.0.len())
+            })
+        };
+
+        // A log that names no mob keeps no mark.
+        let owners = PrivateOwners::default();
+        let admitted = owners.creates_admitted();
+        owners
+            .read_log(&journal(None, vec![seated.clone()], 5), &admitted)
+            .await
+            .expect("the log is paged");
+        assert_eq!(
+            owners.shown_in_line_up_to("helper"),
+            0,
+            "a log that names no mob keeps no mark"
+        );
+
+        // The first read of the mob's log pages it from its first row to
+        // its last, the row 5.
+        let owners = PrivateOwners::default();
+        let admitted = owners.creates_admitted();
+        let first = journal(Some("helper"), vec![seated.clone()], 5);
+        owners
+            .read_log(&first, &admitted)
+            .await
+            .expect("the mob's log is paged");
+        assert_eq!(
+            owners.shown_in_line_up_to("helper"),
+            5,
+            "the first read's end is the mob's mark"
+        );
+        // The mob's pump shows the two rows after it, which say nothing of
+        // a name.
+        owners.the_pump_showed("helper", 6, &admitted);
+        owners.the_pump_showed("helper", 7, &admitted);
+        assert_eq!(
+            owners.shown_in_line_up_to("helper"),
+            7,
+            "the rows the pump shows in line move the mark"
+        );
+        assert_eq!(
+            owners.shown_in_line_up_to("another"),
+            0,
+            "the mark is the mob's own"
+        );
+
+        // The journal gains rows the pump has not shown, the member's
+        // retirement among them.
+        let longer = journal(Some("helper"), vec![seated.clone(), retired.clone()], 12);
+        assert_eq!(
+            owners
+                .read_on_to_the_end_in_tests(&longer, "helper", "dee")
+                .await,
+            Ok(ReadOn::Read)
+        );
+        assert_eq!(
+            *longer.asked_from.lock().unwrap(),
+            vec![7, 12],
+            "the read starts at the mob's mark, past the newest row noted under the name, and \
+             ends where the journal ends"
+        );
+        assert_eq!(
+            steps_of_dee(&owners),
+            2,
+            "the retirement is noted beside the seating"
+        );
+        // A name the record has noted nothing under is read from the mark
+        // as well.
+        assert_eq!(
+            owners
+                .read_on_to_the_end_in_tests(&longer, "helper", "eve")
+                .await,
+            Ok(ReadOn::Read)
+        );
+        assert_eq!(
+            longer.asked_from.lock().unwrap()[2..],
+            [7, 12],
+            "a name with nothing noted under it is not read from the journal's first row"
+        );
+        // The name's own cursor, where it is further than the mark.
+        assert_eq!(
+            owners
+                .read_on_to_the_end_in_tests(&longer, "helper", "dee")
+                .await,
+            Ok(ReadOn::Read)
+        );
+        assert_eq!(
+            longer.asked_from.lock().unwrap()[4..],
+            [12],
+            "the cursor the name's last read on reached is past the mark: the read starts there"
+        );
+        assert_eq!(
+            owners.shown_in_line_up_to("helper"),
+            7,
+            "a read on for a name moves no mark: it notes that name's rows alone"
+        );
+
+        // A row the pump shows past a gap leaves the mark: the rows between
+        // were shown by neither the first read nor the pump.
+        owners.the_pump_showed("helper", 20, &admitted);
+        assert_eq!(owners.shown_in_line_up_to("helper"), 7);
+
+        // The next read on, for any name, reads the gap's rows first and
+        // notes what they say of every name; a row from the pump's first on
+        // is left to the pump. The pump's run then counts, and the read
+        // starts where the pump is.
+        let eve_seated =
+            MemberJournalStep::seated("helper", "eve", &BTreeMap::new(), false, 15, 1_500);
+        let eve_retired = MemberJournalStep {
+            mob_id: "helper".to_string(),
+            member: "eve".to_string(),
+            cursor: 22,
+            at_ms: 2_200,
+            step: HolderStep::Retired,
+        };
+        let steps_of_eve = |owners: &PrivateOwners| {
+            owners.with_holders("helper", "eve", |holders| {
+                holders.map_or(0, |holders| holders.0.len())
+            })
+        };
+        let gained = journal(
+            Some("helper"),
+            vec![seated, retired, eve_seated, eve_retired],
+            25,
+        );
+        assert_eq!(steps_of_eve(&owners), 0);
+        assert_eq!(
+            owners
+                .read_on_to_the_end_in_tests(&gained, "helper", "dee")
+                .await,
+            Ok(ReadOn::Read)
+        );
+        assert_eq!(
+            owners.shown_in_line_up_to("helper"),
+            20,
+            "the gap is read, and the pump's run counts"
+        );
+        assert_eq!(
+            steps_of_eve(&owners),
+            1,
+            "a row of the gap is noted for another name too; a row past the pump's first is \
+             left to the pump"
+        );
+        assert_eq!(
+            *gained.asked_from.lock().unwrap(),
+            vec![7, 20, 25],
+            "the gap is read from the mark, and the name's read then starts where the pump is"
+        );
+        assert_eq!(
+            owners
+                .read_on_to_the_end_in_tests(&gained, "helper", "dee")
+                .await,
+            Ok(ReadOn::Read)
+        );
+        assert_eq!(
+            gained.asked_from.lock().unwrap()[3..],
+            [25],
+            "no gap is left: the next read asks the journal once, from where the last one ended"
+        );
+
+        // A mob created anew under the id starts its journal again.
+        owners.admit_a_create_in_tests("helper", "launch");
+        assert_eq!(
+            owners.shown_in_line_up_to("helper"),
+            0,
+            "the admitted create drops the earlier mob's mark"
+        );
+        owners.the_pump_showed("helper", 1, &admitted);
+        owners
+            .read_log(&first, &admitted)
+            .await
+            .expect("the earlier mob's log is paged");
+        assert_eq!(
+            owners.shown_in_line_up_to("helper"),
+            0,
+            "the earlier mob's pump, and a pass that listed the earlier mob, move no mark"
+        );
+        let of_the_new_mob = journal(Some("helper"), Vec::new(), 3);
+        owners
+            .read_log(&of_the_new_mob, &owners.creates_admitted())
+            .await
+            .expect("the new mob's log is paged");
+        assert_eq!(
+            owners.shown_in_line_up_to("helper"),
+            3,
+            "the new mob's first read keeps its own mark, smaller than the earlier mob's"
+        );
+    }
+
+    /// A row a mob's pump shows counts as shown once what it says of a name
+    /// is noted, and before the end it records is followed: a follower that
+    /// is handed the end of an agent the row removed finds the mob's mark
+    /// at that row. A follower that holds an end so holds no row the record
+    /// has noted back from the mark.
+    #[tokio::test]
+    async fn a_row_the_pump_shows_counts_as_shown_before_its_end_is_followed() {
+        struct ReadsTheMark {
+            owners: PrivateOwners,
+            read: std::sync::Mutex<Vec<u64>>,
+        }
+
+        #[async_trait::async_trait]
+        impl PrivateMemberEndFollower for ReadsTheMark {
+            async fn member_ended(&self, ended: &EndedPrivateMember) -> EndFollowed {
+                self.read
+                    .lock()
+                    .unwrap()
+                    .push(self.owners.shown_in_line_up_to(&ended.mob_id));
+                EndFollowed::Done
+            }
+        }
+
+        let owners = PrivateOwners::default();
+        let follower = Arc::new(ReadsTheMark {
+            owners: owners.clone(),
+            read: std::sync::Mutex::new(Vec::new()),
+        });
+        owners
+            .follow_member_ends_as(MemberEndSeat::QuestionSets, follower.clone())
+            .await;
+        let admitted = owners.creates_admitted();
+        // The pump shows the journal's first two rows: a long-term agent
+        // private to a person is seated, and removed.
+        owners
+            .follow_a_shown_journal_step(
+                &MemberJournalStep::seated("helper", "dee", &private_labels(), false, 1, 100),
+                chrono::Utc::now(),
+                &admitted,
+            )
+            .await;
+        assert_eq!(owners.shown_in_line_up_to("helper"), 1);
+        owners
+            .follow_a_shown_journal_step(
+                &MemberJournalStep {
+                    mob_id: "helper".to_string(),
+                    member: "dee".to_string(),
+                    cursor: 2,
+                    at_ms: 200,
+                    step: HolderStep::Removed,
+                },
+                chrono::Utc::now(),
+                &admitted,
+            )
+            .await;
+        assert_eq!(
+            *follower.read.lock().unwrap(),
+            vec![2],
+            "the follower handed the removed agent's end finds the mark at the row that \
+             removed it"
         );
     }
 

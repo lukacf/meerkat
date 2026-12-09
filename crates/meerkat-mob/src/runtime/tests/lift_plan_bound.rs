@@ -91,7 +91,29 @@ impl StoppedMob {
         Self::built(label, bound, wake_bound, true).await
     }
 
+    /// Seated members, as [`Self::configured_seated`] makes them, with the
+    /// delay of the mob's own retry of owed boot work set to `owed_retry`
+    /// (its first delay and every later one), so a row can keep that retry
+    /// out of its window.
+    async fn configured_seated_with_owed_retry(
+        label: &str,
+        bound: usize,
+        owed_retry: Duration,
+    ) -> Self {
+        Self::built_with(label, bound, None, true, Some(owed_retry)).await
+    }
+
     async fn built(label: &str, bound: usize, wake_bound: Option<Duration>, seated: bool) -> Self {
+        Self::built_with(label, bound, wake_bound, seated, None).await
+    }
+
+    async fn built_with(
+        label: &str,
+        bound: usize,
+        wake_bound: Option<Duration>,
+        seated: bool,
+        owed_retry: Option<Duration>,
+    ) -> Self {
         let keys = seated.then(|| tempfile::tempdir().expect("a comms identity root"));
         let definition = with_unique_mob_id(sample_definition(), label);
         let service = Arc::new(MockSessionService::new());
@@ -153,6 +175,9 @@ impl StoppedMob {
         }
         if let Some(wake_bound) = wake_bound {
             builder = builder.with_member_wake_timeout(wake_bound);
+        }
+        if let Some(owed_retry) = owed_retry {
+            builder = builder.with_member_wake_retry_backoff(owed_retry, owed_retry);
         }
         let handle = tokio::time::timeout(STEP, Box::pin(builder.resume()))
             .await
@@ -924,4 +949,228 @@ async fn a_rebuilt_member_whose_preparation_hangs_times_out_alone_at_the_wake_bo
         "a timed-out rebuild never breaks the member: {status:?}"
     );
     assert!(retried, "the member's owed retry wakes it");
+}
+
+/// Lift `mob` while the session service refuses the session of its second
+/// member for its limit on sessions with live work, and read what the lift
+/// leaves: the member is broken with the limit as its reason, every other
+/// member is Live, and the lift answers Ok, since one member's refusal is
+/// that member's own outcome.
+async fn assert_a_lift_records_the_member_past_the_session_limit_broken(mob: StoppedMob) {
+    let (refused, refused_session) = mob.sessions[1].clone();
+    mob.service
+        .set_create_session_failure_error(&refused_session, session_limit_refusal)
+        .await;
+
+    let lifted = mob.join_lift(mob.lift()).await;
+    let others: Vec<dsl::AgentIdentity> = mob
+        .sessions
+        .iter()
+        .filter(|(identity, _)| identity != &refused)
+        .map(|(identity, _)| dsl::AgentIdentity::from_domain(identity))
+        .collect();
+    let others_live = mob
+        .wait_for_state(|state| {
+            others.iter().all(|id| {
+                state.member_materialization.get(id) == Some(&dsl::MemberMaterializationPhase::Live)
+            })
+        })
+        .await;
+    let status = mob
+        .handle
+        .member_status(&refused)
+        .await
+        .expect("the refused member's status");
+    let phase = mob.handle.member_materialization_for_test(&refused);
+
+    assert!(
+        lifted.is_ok(),
+        "a member refused for the session limit is its own outcome: the lift answers Ok: \
+         {lifted:?}"
+    );
+    assert_eq!(
+        status.status,
+        crate::runtime::handle::MobMemberStatus::Broken,
+        "a lift records a member refused for the session limit broken, as a start does: it \
+         left the member {status:?}, in phase {phase:?}"
+    );
+    assert!(
+        status
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("Max sessions reached (1/1)")),
+        "the member's reason names the limit: {status:?}"
+    );
+    assert!(others_live, "every other member is Live");
+}
+
+/// A lift whose plan wakes a seat that was never built, and whose create of
+/// that seat's session meets the session limit, records the member broken.
+/// The plan's wake answers no caller: left for a retry, the mob itself
+/// would wake the seat again for as long as the limit held, and a member
+/// the lift built keeps its place under the limit until its first run. Only
+/// a wake that answers a caller (a delivery, an operator's request) ends
+/// retryable at the limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lift_whose_seat_create_meets_the_session_limit_records_the_member_broken() {
+    let mob = StoppedMob::configured_seated("lift-seat-session-limit", BOUND, None).await;
+    assert_a_lift_records_the_member_past_the_session_limit_broken(mob).await;
+}
+
+/// The same for a member the lift rebuilds itself, through the
+/// explicit-resume work path, when the resume of its durable session meets
+/// the session limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lift_whose_rebuild_meets_the_session_limit_records_the_member_broken() {
+    let mob = StoppedMob::new("lift-rebuild-session-limit").await;
+    assert_a_lift_records_the_member_past_the_session_limit_broken(mob).await;
+}
+
+/// The delay of the mob's own retry of owed boot work in the row that wakes
+/// an owed member itself: far beyond the row, so that retry never runs in
+/// it.
+const OWED_RETRY_OUT_OF_THE_ROW: Duration = Duration::from_mins(10);
+
+/// A member the mob owes boot work is recorded broken at the session limit
+/// whoever wakes it. A lift left a seat Dormant with its boot work owed
+/// (the create of its session was busy), and a caller wakes the member
+/// before the mob's own retry of that work does. A caller told to ask again
+/// would ask against a member the mob's next retry records broken while the
+/// limit holds; so the caller's wake records the member broken itself, and
+/// the caller is answered the member's failure, with the limit as its
+/// reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_owes_boot_work_is_recorded_broken_at_the_session_limit_whoever_wakes_it() {
+    let mob = StoppedMob::configured_seated_with_owed_retry(
+        "lift-owed-session-limit",
+        BOUND,
+        OWED_RETRY_OUT_OF_THE_ROW,
+    )
+    .await;
+    let (owed, owed_session) = mob.sessions[1].clone();
+    mob.service
+        .set_create_session_failure_error(&owed_session, || SessionError::Busy {
+            id: SessionId::new(),
+        })
+        .await;
+    let lifted = mob.join_lift(mob.lift()).await;
+    let owed_id = dsl::AgentIdentity::from_domain(&owed);
+    let left_owed = mob
+        .wait_for_state(|state| {
+            state.member_materialization.get(&owed_id)
+                == Some(&dsl::MemberMaterializationPhase::Dormant)
+                && state.member_boot_obligation_owed.contains_key(&owed_id)
+                && !state.member_wake_attempts.contains_key(&owed_id)
+        })
+        .await;
+
+    mob.service
+        .set_create_session_failure_error(&owed_session, session_limit_refusal)
+        .await;
+    let woken = tokio::time::timeout(STEP, mob.handle.ensure_member_live(&owed)).await;
+    let status = mob
+        .handle
+        .member_status(&owed)
+        .await
+        .expect("the owed member's status");
+
+    assert!(lifted.is_ok(), "the lift answers Ok: {lifted:?}");
+    assert!(
+        left_owed,
+        "the lift leaves the member whose create was busy Dormant with its boot work owed"
+    );
+    assert!(
+        matches!(woken, Ok(Err(MobError::MemberRestoreFailed { .. }))),
+        "a caller that wakes a member owing boot work at the session limit is answered the \
+         member's failure, not told to ask again: {woken:?}"
+    );
+    assert_eq!(
+        status.status,
+        crate::runtime::handle::MobMemberStatus::Broken,
+        "the member is recorded broken: {status:?}"
+    );
+    assert!(
+        status
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("Max sessions reached (1/1)")),
+        "the member's reason names the limit: {status:?}"
+    );
+}
+
+/// The rule the rows above show, for every cause a wake can have and both
+/// states of the member's boot work: the session limit ends a wake retryable
+/// only when the wake answers a caller and the mob owes the member no boot
+/// work.
+#[test]
+fn the_session_limit_ends_retryable_only_a_wake_that_answers_a_caller() {
+    use crate::runtime::actor::member_wake_turn::wake_retries_at_the_session_limit;
+    use dsl::MemberWakeCause as Cause;
+
+    let answers: Vec<(Cause, bool, bool)> = [
+        Cause::HostDelivery,
+        Cause::PeerDelivery,
+        Cause::Operator,
+        Cause::Boot,
+        Cause::PlacedPeerWired,
+    ]
+    .into_iter()
+    .flat_map(|cause| {
+        [false, true].map(|owed| (cause, owed, wake_retries_at_the_session_limit(cause, owed)))
+    })
+    .collect();
+    assert_eq!(
+        answers,
+        vec![
+            (Cause::HostDelivery, false, true),
+            (Cause::HostDelivery, true, false),
+            (Cause::PeerDelivery, false, true),
+            (Cause::PeerDelivery, true, false),
+            (Cause::Operator, false, true),
+            (Cause::Operator, true, false),
+            (Cause::Boot, false, false),
+            (Cause::Boot, true, false),
+            (Cause::PlacedPeerWired, false, false),
+            (Cause::PlacedPeerWired, true, false),
+        ],
+        "(the wake's cause, boot work owed, retryable at the session limit)"
+    );
+}
+
+/// The end of a wake whose plan failed reads that same decision. A plan
+/// that failed with the limit's refusal ends retryable only for a wake the
+/// limit ends retryable; a failure that clears on its own ends retryable for
+/// every wake; any other failure breaks the member, whatever the decision.
+#[test]
+fn a_wake_plan_that_met_the_session_limit_ends_retryable_only_by_the_wakes_decision() {
+    use crate::runtime::actor::member_wake_turn::wake_plan_error_is_retryable;
+
+    let limit = MobError::SessionError(session_limit_refusal());
+    let busy = MobError::SessionError(SessionError::Busy {
+        id: SessionId::new(),
+    });
+    let fault = MobError::Internal("a fault of the plan".to_string());
+    let answers = [
+        (
+            "the limit, at a wake the limit ends retryable",
+            wake_plan_error_is_retryable(true, &limit),
+        ),
+        (
+            "the limit, at any other wake",
+            wake_plan_error_is_retryable(false, &limit),
+        ),
+        (
+            "a busy session, at any other wake",
+            wake_plan_error_is_retryable(false, &busy),
+        ),
+        (
+            "a fault, at a wake the limit ends retryable",
+            wake_plan_error_is_retryable(true, &fault),
+        ),
+    ];
+    assert_eq!(
+        answers.map(|(_, retryable)| retryable),
+        [true, false, true, false],
+        "{answers:?}"
+    );
 }

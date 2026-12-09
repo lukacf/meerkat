@@ -5,7 +5,8 @@
 //! and can restate it, so a purge blanks them with the record's text: for
 //! the record it names and for every earlier version that record replaced.
 //! The verdict rows stay, and so does the rationale of a verdict on any
-//! other record.
+//! other record. Where the record's keeper answered a verdict with a keep,
+//! the purge blanks the keeper's reason with the steward's words.
 
 use std::error::Error;
 
@@ -13,6 +14,7 @@ use crate::identity_first::agent_memory::AgentMemoryProvider;
 use crate::memory::capabilities::StewardStore;
 use crate::memory::records::{MemoryAuthor, MemoryKind, MemoryScope, NewMemoryRecord};
 use crate::memory::sqlite_store::SqliteAgentMemoryStore;
+use crate::memory::verdicts::{ReadResolution, VerdictResolution};
 
 type RowResult = Result<(), Box<dyn Error>>;
 
@@ -251,6 +253,81 @@ async fn a_purge_blanks_the_rationale_an_earlier_purge_left_in_its_realm() -> Ro
         store.columns_holding_in_tests(REALM, DOOR_CODE)?,
         Vec::<String>::new(),
         "a purge of another record of the realm blanks what an earlier purge left"
+    );
+    Ok(())
+}
+
+/// A purge blanks both texts about a record whose verdict its keeper
+/// answered with a keep: the steward's rationale and the keeper's reason,
+/// each of which can restate the record. The verdict's row stays, kept by
+/// its keeper.
+#[tokio::test]
+async fn a_purge_blanks_the_rationale_and_the_reason_of_a_kept_verdict() -> RowResult {
+    let dir = tempfile::tempdir()?;
+    let store = SqliteAgentMemoryStore::open(dir.path())?;
+    let door = remembered(&store, "Side door", "The side door opens with 4711.").await?;
+    judged_dead_weight(&store, "dream-1", &door, WORDS_ABOUT_THE_DOOR).await?;
+    let keep = store
+        .keep_record(
+            &porter(),
+            &door,
+            "The night shift still opens the side door with 4711.",
+            by_the_porter(),
+        )
+        .await?
+        .ok_or("the record is the porter's")?;
+    assert_eq!(keep.settled, 1, "the keep settled the one verdict");
+    assert!(
+        store
+            .forget_authored(&porter(), &door, by_the_porter())
+            .await?
+            .deleted
+    );
+    let holding = store.columns_holding_in_tests(REALM, DOOR_CODE)?;
+    for column in [
+        "dream_audit_verdicts.rationale",
+        "dream_audit_verdicts.resolution",
+    ] {
+        assert!(
+            holding.iter().any(|held| held == column),
+            "before the purge {column} holds the words: {holding:?}"
+        );
+    }
+
+    assert!(
+        store
+            .purge_authored(&porter(), &door, MemoryAuthor::Application)
+            .await?
+            .purged
+    );
+
+    assert_eq!(
+        store.columns_holding_in_tests(REALM, DOOR_CODE)?,
+        Vec::<String>::new(),
+        "no column of the realm file holds the steward's words or the keeper's"
+    );
+    let rows = store.verdict_rows_in_tests(REALM)?;
+    let kept: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            (
+                row.record_id.as_str(),
+                row.rationale.as_str(),
+                ReadResolution::of_verdict(row),
+            )
+        })
+        .collect();
+    assert_eq!(
+        kept,
+        vec![(
+            door.as_str(),
+            "",
+            Some(ReadResolution::Typed(VerdictResolution::Kept {
+                reason: String::new(),
+                resolved_by: by_the_porter(),
+            })),
+        )],
+        "the verdict's row stays, kept by its keeper, without either text"
     );
     Ok(())
 }

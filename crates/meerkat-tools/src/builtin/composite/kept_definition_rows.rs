@@ -508,8 +508,9 @@ fn a_registration_change_builds_the_definitions_again_once() {
 }
 
 /// A host that declares its paths replaces the file tools, a registration
-/// change of its own: on a composite without blob file tools, whose
-/// registration would advance the generation as well, the generation still
+/// change of its own. On a composite with blob file tools the declaration
+/// registers those again, and that advances the generation as well; this
+/// composite has none, so nothing else advances it: the generation still
 /// advances and the definitions are built again, once.
 #[test]
 fn declared_host_paths_alone_advance_the_registration_generation() {

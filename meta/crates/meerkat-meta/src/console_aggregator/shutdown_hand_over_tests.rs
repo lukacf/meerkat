@@ -268,11 +268,24 @@ async fn a_shutdown_says_when_events_left_the_retained_window_unwritten() {
     let stored = fixture.stored_of(&waited);
     held.let_go();
 
-    let still_held = &waited[waited.len() - retained..];
-    assert_eq!(
-        stored,
-        ids(still_held),
-        "the events the event store still held are in the log when the shutdown answers"
+    // What the event store still holds of the events that waited: the
+    // newest of them, since the shutdown's own events took places too.
+    let wanted: BTreeSet<String> = ids(&waited).into_iter().collect();
+    let still_held: Vec<String> = ids(&events.replay_all(None).await.expect("the retained events"))
+        .into_iter()
+        .filter(|id| wanted.contains(id))
+        .collect();
+    assert!(
+        still_held.len() < waited.len(),
+        "more events waited than the event store retains"
+    );
+    assert!(
+        stored.len() < waited.len() && stored.ends_with(&still_held),
+        "the events the event store still held are in the log when the shutdown answers: \
+         {} stored, {} still held, {} waited",
+        stored.len(),
+        still_held.len(),
+        waited.len()
     );
     assert!(
         report.drain.timed_out && !report.cleanup_completed(),

@@ -50,6 +50,7 @@ use crate::runtime::builder::{
     SeatedMemberRestoreOutcome, append_recovered_session_binding, apply_member_restore_plan,
     member_endpoint_broken_reason, member_endpoint_mismatch_detail, member_restore_failure,
     provision_durable_member_restore, restore_error_is_retryable, restore_resumed_member,
+    session_limit_refused,
 };
 
 /// The wake one turn runs.
@@ -761,8 +762,13 @@ impl MobActor {
                 }
                 // Work still in flight on the member's session (its
                 // attachment's takeover) or a store that cannot serve it now
-                // never breaks the member: the wake ends retryable.
-                Err(error) if restore_error_is_retryable(&error) => {
+                // never breaks the member: the wake ends retryable. So does
+                // a session the service refused for its limit on sessions
+                // with live work: this is a wake's plan, and the limit
+                // clears when such work ends.
+                Err(error)
+                    if restore_error_is_retryable(&error) || session_limit_refused(&error) =>
+                {
                     meerkat_runtime::stack_relief::box_in_own_frame(|| {
                         self.end_member_wake_retryable(&run, error)
                     })
@@ -1127,6 +1133,8 @@ impl MobActor {
             host_build_preparation_bound: self.member_residency.wake_timeout,
             host_read_handle: &self.member_wakes.host_read_handle,
             unreadable_view_is_retryable: false,
+            // Applying a planned restore creates no session.
+            session_limit_is_retryable: false,
             operator_instruction_bodies: &operator_instruction_bodies,
             operator_instruction_journal: None,
             operator_instruction_member_rows: None,
@@ -2325,6 +2333,8 @@ async fn plan_member_wake(input: WakeRestoreInput) -> Result<WakePlan, MobError>
         host_read_handle: &host_read_handle,
         // A view the store cannot serve now ends this wake retryable.
         unreadable_view_is_retryable: true,
+        // So does a session the service refuses for its session limit.
+        session_limit_is_retryable: true,
         operator_instruction_bodies: &operator_instruction_bodies,
         operator_instruction_journal: None,
         operator_instruction_member_rows: Some((

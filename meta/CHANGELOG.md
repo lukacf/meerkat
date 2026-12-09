@@ -89,6 +89,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - See
     [`meta/identity/launch_preview`](docs/api/rpc.mdx#meta%2Fidentity%2Flaunch_preview).
 
+### Changed
+
+- A member whose wake finds every place under the session limit taken is no
+  longer broken. On a gateway whose mob has more members than
+  `runtime_options.max_sessions` admits at once (16 by default on the stdio
+  gateway), a delivery that woke a member while every place was held left
+  that member broken up to 0.9.21: `meta/status` named it in
+  `broken_members`, and every later delivery to it was refused. Now the
+  delivery is answered `-32052` (`identity_wake_retryable`, `retryable:
+  true`), nothing of it is delivered, the member is not broken, and the
+  same delivery, sent again once a turn has ended, wakes the member and
+  runs. A member that messaged it is told `peer_wake_refused` with the kind
+  `resume_gate_unavailable`.
+  - This holds for a member that has not run since it was seated. A member
+    that resumes a session it already has is still left broken by such a
+    wake.
+  - A start that builds more members than the limit admits
+    (`member_restore: "eager"`) still leaves the members past the limit
+    broken, and names them in the ready report and in `meta/status`.
+  - A turn of a member that is already live is as before: the delivery is
+    accepted, the turn finds no place three times and fails.
+    `meta/wait_for_turn` on its ticket answers `failed` with the limit's
+    sentence, and a `meta/wait_for_completion` on the identity is not told
+    of it. That sentence no longer contains `Internal error: `.
+  - See [`meta/status`](docs/api/rpc.mdx#meta%2Fstatus).
+
 ### Fixed
 
 - A member that holds a work item under its own name is now woken when a

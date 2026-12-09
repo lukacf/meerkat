@@ -39,7 +39,6 @@
 //! concurrency token whose acquisition is fused to the typed status flip.
 
 use indexmap::IndexMap;
-use meerkat_core::error::AgentError;
 use meerkat_core::service::SessionError;
 use meerkat_core::types::SessionId;
 use std::sync::Mutex;
@@ -208,8 +207,9 @@ impl StagedSessionRegistry {
     }
 
     /// Build the typed "max sessions reached" admission error from the current
-    /// permit accounting. Fail-closed: callers never silently downgrade a
-    /// capacity rejection to success.
+    /// permit accounting ([`SessionError::session_limit_reached`]: the kind
+    /// and both counts in its data). Fail-closed: callers never silently
+    /// downgrade a capacity rejection to success.
     fn capacity_exhausted_error(&self) -> SessionError {
         let max_sessions = self.max_sessions.unwrap_or(0);
         let available = self
@@ -218,9 +218,7 @@ impl StagedSessionRegistry {
             .map(|c| c.available_permits())
             .unwrap_or(0);
         let active = max_sessions.saturating_sub(available);
-        SessionError::Agent(AgentError::InternalError(format!(
-            "Max sessions reached ({active}/{max_sessions})"
-        )))
+        SessionError::session_limit_reached(active, max_sessions)
     }
 
     fn try_acquire_permit(&self) -> Result<Option<OwnedSemaphorePermit>, SessionError> {
@@ -418,7 +416,8 @@ mod tests {
     /// A full registry refuses a create, a turn start and the capacity probe
     /// with one typed refusal: its structured data names the kind, the
     /// places taken and the limit, so a host classifies it without reading
-    /// its message, and the message is the sentence a host has read so far.
+    /// its message, and the message is the limit's sentence with both
+    /// counts.
     #[test]
     fn a_full_registry_refuses_with_the_typed_session_limit_refusal() {
         let registry = StagedSessionRegistry::bounded(2);

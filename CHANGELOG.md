@@ -379,6 +379,46 @@ them.
   skill engine, is not given it and keeps the earlier text. The tools answer
   as before.
 
+- A wake that finds every place under the session limit taken no longer
+  breaks its member, and the limit's refusal is typed. For hosts of mobs,
+  and for Rust embedders that matched the refusal.
+  - A session service admits `max_sessions` sessions with live work at a
+    time: a session being created, a first turn that waits to start, a turn
+    that runs or has been admitted. Up to 0.9.21 a seated member whose wake
+    met that limit was recorded broken, as after a failed restore, and
+    stayed broken although the limit clears as soon as such work ends. Now
+    such a wake ends retryable. The delivery that needed the member is
+    refused (`MobError::MemberWakeRefused` with `resume_gate_unavailable`; a
+    peer sender is told `peer_wake_refused` with that kind and
+    `retryable: true`), nothing of it is accepted or queued, and the member
+    stays dormant and not broken. The sender sends again: a later delivery
+    wakes the member once a place is free. A member whose boot work is
+    still owed is also woken again by the mob's own retry of that work.
+    This holds for a member whose session is created at the wake (a seat's
+    first wake, and a member recreated on a new session). A member that
+    resumes a session it already has is recorded broken at the limit, as
+    before.
+  - A start is unchanged. A member that a start's restore pass cannot build
+    for the limit is recorded broken, with `Max sessions reached` in its
+    reason: every member a start builds keeps its place until its first
+    run, so the limit does not clear while the start goes on.
+  - A turn of a member that is already live is unchanged. It is accepted,
+    offered three times, and when no place is free it ends failed; a caller
+    that holds the turn is told `turn abandoned: Max sessions reached
+    (<taken>/<limit>)`.
+  - The refusal is `SessionError::session_limit_reached`, a
+    `SessionError::FailedWithData` whose data is
+    `{"kind": "session_limit_reached", "active": <taken>, "max_sessions":
+    <limit>}`, read with `SessionError::is_session_limit_reached()`. It was
+    `SessionError::Agent(AgentError::InternalError(..))`: a Rust host that
+    matched that variant matches the reader now. Every code is the one the
+    refusal had: `SessionError::code()` is `AGENT_ERROR`, JSON-RPC answers
+    `-32603`, the wire error envelope and the browser runtime's envelope
+    say `AGENT_ERROR`. JSON-RPC and the browser runtime now carry the data
+    with it. Its message is `Max sessions reached (<taken>/<limit>)` and no
+    longer begins `agent error: Internal error: `; a failed turn's text
+    names it without `Internal error: `.
+
 ### Fixed
 
 - WebRTC and WebSocket token-admission guards now require a known token before

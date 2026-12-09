@@ -10,8 +10,10 @@
 //! - the session authority's lock, the durability health's lock and the
 //!   pending degraded settlements' lock are plain locks held for a statement
 //!   block and never across an await or a blocking wait;
-//! - the operations registry's lock, which a terminal transition holds
-//!   across its persist, is taken by a try; a miss answers `Unavailable`;
+//! - the operations registry's lock, which a writer holds while it applies
+//!   a transition and again while it commits it (not while the store writes
+//!   the transition's snapshot), is taken by a try; a miss answers
+//!   `Unavailable`;
 //! - the counter and the drain marker are atomics;
 //! - the driver's lock, which is held across store awaits, is never taken:
 //!   the active inputs are read from the authority's own state.
@@ -19,11 +21,13 @@
 //! THE WAITING FORM, BOUNDED. A sample that misses the operations
 //! registry's lock is taken again, with an async sleep between two samples
 //! in which no lock is held, for at most [`OPERATIONS_REGISTRY_READ_WAIT`]:
-//! a reader that asks while a terminal transition persists gets the
-//! session's word once the store has answered, and the typed busy only
-//! when the hold outlasts the bound. The sleep yields the task's thread to
-//! the runtime: no thread is blocked. A sample that finds the lock free is
-//! the answer: nothing is waited for.
+//! a reader that asks while a writer holds the lock gets the session's word
+//! once the lock is free, and the typed busy only when the lock stays held
+//! past the bound. While a store writes a transition's snapshot the lock is
+//! free, and the read is answered at once with the registry as it is before
+//! that transition. The sleep yields the task's thread to the runtime: no
+//! thread is blocked. A sample that finds the lock free is the answer:
+//! nothing is waited for.
 
 use std::sync::Arc;
 
@@ -68,21 +72,23 @@ struct SampledEntry {
 /// session's operations registry before it answers
 /// `OperationsRegistryBusy`.
 ///
-/// It is a bound ON a reader's wait behind ONE durable store write. A
-/// terminal transition of an operation holds the registry's lock from its
-/// apply until the store has answered for its snapshot, and a read made in
-/// that time finds the lock held though nothing is wrong. Without a wait
-/// such a read answers "could not be read" for every such instant.
+/// It is a bound on a reader's wait behind one hold of the registry's
+/// lock. A writer holds the lock while it applies a transition and captures
+/// its snapshot, and again while it commits the transition once the store
+/// has answered; it does not hold it while the store writes. A read made
+/// during one of those holds finds the lock held though nothing is wrong.
+/// Without a wait such a read answers "could not be read" for every such
+/// instant.
 ///
-/// The value is taken from a measurement (the rows
+/// The value is taken from a measurement of whole transitions, the store's
+/// write included (the rows
 /// `the_hold_of_a_terminal_persist_is_measured_on_*` of the operations
-/// registry, debug build): the hold of a registry that keeps up to twenty
-/// operations was at most 7.9 ms on the in-memory store and 39.9 ms on the
-/// SQLite store, so 50 ms waits such a write out. The hold grows with the
-/// operations a registry keeps (about 0.4 ms each in those rows: 74 ms and
-/// 92 ms at two hundred), and a longer hold is answered
-/// `OperationsRegistryBusy` at the bound. The holder still keeps the lock
-/// across its persist: this bound does not shorten that.
+/// registry, debug build): a transition of a registry that keeps up to
+/// twenty operations took at most 7.9 ms on the in-memory store and 39.9 ms
+/// on the SQLite store, and about 0.4 ms more for each operation kept (74 ms
+/// and 92 ms at two hundred). A hold is the registry's own part of that
+/// time, so 50 ms waits it out; a longer hold is answered
+/// `OperationsRegistryBusy` at the bound.
 pub(crate) const OPERATIONS_REGISTRY_READ_WAIT: std::time::Duration =
     std::time::Duration::from_millis(50);
 

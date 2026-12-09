@@ -715,7 +715,10 @@ async fn a_create_under_an_id_writes_the_approvals_it_withdrew_before_it_answers
         .lock()
         .await
         .as_ref()
-        .map(|kept| Arc::clone(&kept.persistence))
+        .and_then(|kept| match kept {
+            super::GatingPersistence::Kept { persistence, .. } => Some(Arc::clone(persistence)),
+            super::GatingPersistence::ReadOnly => None,
+        })
         .expect("the host keeps its gating state");
     let of_the_second = definition("second");
     let second_id = of_the_second.id.clone();

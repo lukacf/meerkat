@@ -387,7 +387,11 @@ assert_file_contains "$DENSE_WORKFLOW" '          run_ignored: all'
 # reusable workflow, PR CI does not.
 assert_file_contains "$NIGHTLY_WORKFLOW" '  dense-topology:'
 assert_file_contains "$NIGHTLY_WORKFLOW" '    uses: ./.github/workflows/mob-dense-topology.yml'
-if grep -F 'mob-dense-topology.yml' "$TOP_LEVEL_WORKFLOW" | grep -Fq 'uses:'; then
+# The greps that end a pipe below count (`-c`) and read to its end: one
+# that left at its first match (`-q`) could end the grep before it while
+# that grep still writes, and under pipefail the check would then read a
+# match as none.
+if grep -F 'mob-dense-topology.yml' "$TOP_LEVEL_WORKFLOW" | grep -Fc 'uses:' >/dev/null; then
   echo "PR CI must not run the dense Mob topology stress" >&2
   exit 1
 fi
@@ -398,12 +402,12 @@ assert_file_contains "$TOP_LEVEL_WORKFLOW" 'validation_backend: "github-hosted-c
 # must be able to replace it.
 archive_name='          name: nextest-${{ matrix.archive }}-${{ github.run_id }}'
 for step in 'Upload nextest archive' 'Download nextest archive'; do
-  if ! grep -F -A8 -- "- name: ${step}" "$TOP_LEVEL_WORKFLOW" | grep -qxF -- "${archive_name}"; then
+  if ! grep -F -A8 -- "- name: ${step}" "$TOP_LEVEL_WORKFLOW" | grep -cxF -- "${archive_name}" >/dev/null; then
     echo "${step} does not use the run-keyed archive name" >&2
     exit 1
   fi
 done
-if ! grep -F -A10 -- '- name: Upload nextest archive' "$TOP_LEVEL_WORKFLOW" | grep -qxF -- '          overwrite: true'; then
+if ! grep -F -A10 -- '- name: Upload nextest archive' "$TOP_LEVEL_WORKFLOW" | grep -cxF -- '          overwrite: true' >/dev/null; then
   echo "Upload nextest archive must overwrite so a full re-run can replace the archive" >&2
   exit 1
 fi

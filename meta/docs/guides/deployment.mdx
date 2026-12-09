@@ -261,7 +261,18 @@ count, as it does for the Meerkat host binaries; when it is unset, Tokio's own
 `TOKIO_WORKER_THREADS` is read in its place. A value that is not a whole
 number of at least 1 is refused at startup rather than guessed at. A Rust host
 that builds its own runtime can apply the same setting with
-`meerkat_runtime::host_stack::worker_threads_from_env()`.
+`meerkat_runtime::host_stack::worker_threads_from_env()`. Such a host also
+passes `meerkat_runtime::host_stack::mark_runtime_thread` as its builder's
+`on_thread_start` hook: a session waits on the calling thread for some of its
+durable writes, and on a marked thread that wait hands the worker back to the
+runtime. Without the hook each such wait keeps its worker, and so does every
+change to the same session's operations that queues behind it. When as many
+of them wait at once as the runtime has workers, the runtime runs nothing
+else, and it starts again only if the store can answer without it. A store
+whose answer needs a task of that runtime does not answer then, and the
+runtime stays stopped; a current-thread runtime is in that position with a
+single wait. A process logs one warning that names the hook the first time it
+makes such a wait on a multi-thread runtime without it.
 
 A container's pids limit (`docker run --pids-limit`, the cgroup's `pids.max`)
 and `RLIMIT_NPROC` count threads as well as processes. A gateway started on a

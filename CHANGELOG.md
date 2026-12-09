@@ -1107,9 +1107,10 @@ them.
   resumes. The dropped call's scopes stay poisoned until the realm is
   reopened, as before. The batches that write and delete chunks pass the
   same record. What a re-acquire accepts for a remembered batch is what it
-  already accepted for one of unknown outcome, no wider: after a call
-  dropped inside its settle, one batch of another writer on exactly that
-  scope, moving it to that same next version, is not told apart from the
+  already accepted for one of unknown outcome, no wider: each of its
+  scopes at its previous or its next version. So after a call dropped
+  inside its settle, a batch of another writer that leaves exactly that
+  scope at one of those two versions is not told apart from the
   remembered one; the scope is poisoned in this process and refuses until
   the realm is reopened. A batch that another writer committed to any
   other scope while this one was stopped still keeps it down, and so does

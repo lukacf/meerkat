@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { WorkGraphEventsResult, WorkGraphSnapshotResult, WorkGraphWireEvent, WorkGraphWireItem } from "../types";
 import {
+  WORKGRAPH_COUNT_AGE_MS,
   readWorkGraphActivity,
   readWorkGraphLedger,
   readWorkGraphPanel,
@@ -250,6 +251,45 @@ describe("readWorkGraphPanel", () => {
     await readWorkGraphPanel(read, { limit: 1000, finished: false, counts: "always", previous: first.memory });
     expect(calls.length).toBe(6);
     expect(calls.slice(4)).toEqual(COUNT_READS);
+  });
+
+  it("counts the finished items again once the last count is as old as the age it is given, and not sooner", async () => {
+    expect(WORKGRAPH_COUNT_AGE_MS).toBe(60_000);
+    const ledger = [item("a"), item("done", "completed")];
+    const { read, calls } = door(ledger);
+    let now = 1_000_000;
+    const base = { limit: 1000, finished: false, counts: "changed", now: () => now } as const;
+    const first = await readWorkGraphPanel(read, { ...base, previous: null, countsOlderThanMs: WORKGRAPH_COUNT_AGE_MS });
+    expect(calls.length).toBe(3);
+    expect(first.memory.countedAt).toBe(1_000_000);
+
+    // An item is created and finished between two reads: it never joins
+    // the working set as the panel sees it, so nothing says to count.
+    ledger.push(item("quick", "completed"));
+    now += 59_000;
+    const second = await readWorkGraphPanel(read, { ...base, previous: first.memory, countsOlderThanMs: WORKGRAPH_COUNT_AGE_MS });
+    expect(calls.length).toBe(4);
+    expect(second.finishedCounts).toEqual({ total: 1, failed: 0 });
+    expect(second.memory.countedAt).toBe(1_000_000);
+
+    // A minute after the count: counted again, and the item is in it.
+    now += 1_000;
+    const third = await readWorkGraphPanel(read, { ...base, previous: second.memory, countsOlderThanMs: WORKGRAPH_COUNT_AGE_MS });
+    expect(calls.length).toBe(7);
+    expect(calls.slice(5)).toEqual(COUNT_READS);
+    expect(third.finishedCounts).toEqual({ total: 2, failed: 0 });
+    expect(third.memory.countedAt).toBe(1_060_000);
+
+    // The age runs from that count.
+    now += 59_000;
+    await readWorkGraphPanel(read, { ...base, previous: third.memory, countsOlderThanMs: WORKGRAPH_COUNT_AGE_MS });
+    expect(calls.length).toBe(8);
+
+    // A refresh that is given no age counts for no age, however old the count.
+    now += 600_000;
+    const fifth = await readWorkGraphPanel(read, { ...base, previous: third.memory });
+    expect(calls.length).toBe(9);
+    expect(fifth.memory.countedAt).toBe(1_060_000);
   });
 
   it("holds no count from a runtime that does not say how many items match", async () => {

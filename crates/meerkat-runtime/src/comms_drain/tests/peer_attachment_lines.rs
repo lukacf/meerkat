@@ -446,17 +446,24 @@ impl std::io::Write for SharedBuf {
 }
 
 /// Capture this thread's log lines from debug upward, without their times.
-pub(super) fn capture_logs() -> (Arc<StdMutex<Vec<u8>>>, tracing::subscriber::DefaultGuard) {
+pub(super) fn capture_logs() -> (
+    Arc<StdMutex<Vec<u8>>>,
+    (tracing::subscriber::DefaultGuard, tracing::Dispatch),
+) {
     let buf = Arc::new(StdMutex::new(Vec::new()));
-    let writer_buf = SharedBuf(Arc::clone(&buf));
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::DEBUG)
-        .with_ansi(false)
-        .without_time()
-        .with_writer(move || writer_buf.clone())
-        .finish();
-    let guard = tracing::subscriber::set_default(subscriber);
-    (buf, guard)
+    let subscriber = |writer_buf: SharedBuf| {
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .without_time()
+            .with_writer(move || writer_buf.clone())
+            .finish()
+    };
+    // Keep a second subscriber of the same type registered through capture,
+    // including when another thread reaches a shared callsite without one.
+    let anchor = tracing::Dispatch::new(subscriber(SharedBuf(Arc::new(StdMutex::new(Vec::new())))));
+    let guard = tracing::subscriber::set_default(subscriber(SharedBuf(Arc::clone(&buf))));
+    (buf, (guard, anchor))
 }
 
 /// The captured log lines that speak of a peer attachment.
@@ -467,6 +474,28 @@ fn attachment_log_lines(buf: &Arc<StdMutex<Vec<u8>>>) -> Vec<String> {
         .filter(|line| line.contains("peer attachment"))
         .map(str::to_string)
         .collect()
+}
+
+#[test]
+fn debug_capture_survives_registration_on_an_unsubscribed_thread() {
+    fn emit(origin: &str) {
+        tracing::debug!(origin, "peer attachment capture control");
+    }
+
+    let (buf, _capture) = capture_logs();
+    std::thread::spawn(|| {
+        tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
+            emit("outside capture");
+            tracing::callsite::rebuild_interest_cache();
+        });
+    })
+    .join()
+    .expect("the unsubscribed emitter ends");
+    emit("inside capture");
+    let logged = attachment_log_lines(&buf);
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert!(logged[0].contains("inside capture"), "{logged:?}");
+    assert!(!logged[0].contains("outside capture"), "{logged:?}");
 }
 
 /// A blob this host's store does not hold, a blob its store cannot read, a

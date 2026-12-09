@@ -1853,7 +1853,16 @@ queued work are not touched.
 The fork takes the agent's transcript as it is now; a `message_count` prefix is
 refused with `-32602`. It needs `agent.spawn` for `agent_identity`, and
 `agent.view` and `agent.send` for the agent: a side chat runs with the
-agent's tools, so a caller who may only read the agent cannot fork it. A
+agent's tools, so a caller who may only read the agent cannot fork it. The
+spawn is judged on the side chat's name alone, since no member holds it
+yet: an allow with no resource selector gives it, one whose `agents` lists
+`"*"` or that very name, and one whose `mobs` selects the Console's mob,
+unless a deny reaches the name. An allow for the agent's own name, for a
+role or for a label gives no fork, since the side chat has a new name and
+neither a role nor a label when the spawn is judged.
+`runtime_capabilities.can_spawn_members`, in `GET /console/experience` and
+in the Console's `meta/capabilities`, is that answer for a name no rule
+lists, so it says whether the caller can open side chats. A
 refused check answers `-32030` naming the action, as does an agent whose
 lineage already fills the access rules' walk (the agent and seven
 ancestors; `reason: "lineage_too_deep"`), since no one but an admin could

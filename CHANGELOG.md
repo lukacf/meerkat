@@ -766,20 +766,22 @@ them.
   session that is there and builds nothing. The mob also wakes it again by
   itself, on its wake retry backoff, where the member owes its boot work:
   every member a start restores, and a dormant member a resume's plan
-  selected. A member that was live before the stop and that the resume
-  rebuilt owes none: it waits for its next delivery. A caller that waited
-  for the member is answered the retryable `wake_timed_out`. A member that
-  was already live when its check was cut (in the pass an explicit resume
-  runs over its live members after it rebuilt others, or recovered right
-  after a start) is woken again on its live session. One warning per member
-  says so in the host's log. Every other readiness failure is recorded as
-  before. While such a member is dormant its in-process route is closed, so
-  a peer's message does not reach its inbox behind the mob's back: the
-  message wakes the member and is delivered once, or is refused retryably.
-  The route is closed the same way at every wake that ends retryably with a
-  session still live. A deployment that configures nothing sees members
-  that were broken after a slow start come back by themselves, and members
-  that were broken after a slow resume serve their next delivery. Limits:
+  selected. A member that was live before a stop and that the resume
+  rebuilt owes no boot work, so after its readiness check misses the five
+  seconds it is dormant with its session kept and no retry is armed; its
+  next delivery wakes it at once. A caller that waited for the member is
+  answered the retryable `wake_timed_out`. A member that was already live
+  when its check was cut (in the pass an explicit resume runs over its live
+  members after it rebuilt others, or recovered right after a start) is
+  woken again on its live session. One warning per member says so in the
+  host's log. Every other readiness failure is recorded as before. While
+  such a member is dormant its in-process route is closed, so a peer's
+  message does not reach its inbox behind the mob's back: the message wakes
+  the member and is delivered once, or is refused retryably. The route is
+  closed the same way at every wake that ends retryably with a session
+  still live. A deployment that configures nothing sees members that were
+  broken after a slow start come back by themselves, and members that were
+  broken after a slow resume serve their next delivery. Limits:
   the session of such a member stays in memory, as it did under the broken
   record, so the change takes no session slot and frees none. A release of
   the dormant member finds nothing to release, and once a wake has bound

@@ -258,11 +258,23 @@ the internal `dispatch_context` field.
 
 ## Deferred tool catalog control plane
 
+On main after 0.9.21, the deferred catalog notice and its typed delta name
+only session tools eligible for deferred loading whose audience includes the
+model and whose definitions are not already visible in the request. In
+0.9.21, the notice could name a tool excluded from the model's audience;
+that did not make the tool searchable or loadable by the model.
+
 An exact dispatcher can keep eligible session tools out of the LLM's inline
 schema set and expose two always-inline control tools instead. The adaptive
 selector enters deferred mode when a source is still pending, at least two
 eligible tools exist, or their combined name, description, and schema volume
 reaches 160 bytes. These tools are not part of the general builtins gate.
+A session has a deferred catalog only while every tool source composed into
+it reports an exact catalog, and the mob tools report none: a mob member
+whose profile sets `mob = true`, like any other session that mounts the mob
+operator tools or the agent mob tools (`delegate`, `fork_off`, `council`,
+`mob_*`), is sent every tool definition in every request and has no control
+tools. Nothing in this section changes what such a session is sent.
 
 A Rust host can read this projection for a live session without a model
 request: `EphemeralSessionService::tool_catalog_view` and
@@ -276,23 +288,50 @@ the other tool-scope snapshot queries, it is not exposed over JSON-RPC or
 REST.
 
 <Accordion title="tool_catalog_search">
-Search deferred-eligible session tools without loading them.
+Search the deferred-eligible session tools the session's tool filters allow,
+without loading them.
 
 <ParamField body="query" type="String">
-  Optional case-insensitive substring search over canonical name and
-  description.
+  Optional words to look for in canonical names and descriptions, separated
+  by whitespace and read without regard to case. A tool that holds at least
+  one of the words is found. A tool that holds the whole query as one phrase
+  is listed first, then the tools that hold more of its words; tools that
+  match alike keep catalog order. A query of one word answers its substring
+  matches in catalog order. Without a word (omitted, empty or whitespace
+  only) every such tool is listed.
 </ParamField>
 
 <ParamField body="limit" type="usize" default="10">
-  Result limit, clamped to `1-50`.
+  Result limit, clamped to `1-50`, applied after the order.
 </ParamField>
 
 The response contains `catalog_exact`, `total_matches`, `results`, optional
 `pending_sources`, and optional `empty_result_status`. Each result reports
 `name`, `description`, `currently_callable`, and `visibility_status`:
-`loaded`, `deferred`, `blocked_by_filter`, or `temporarily_unavailable`.
-`pending_source` is used only as the empty-result status while a catalog source
-is pending.
+`loaded`, `deferred`, or `temporarily_unavailable`. `total_matches` counts
+every match, also the ones past the limit.
+
+A tool the session's tool filters do not allow, or that a closed tool grant
+gate holds back, is not returned and not counted: the answer holds neither
+its name nor its description, and a load of it is refused. Such a tool used
+to be returned with the status `blocked_by_filter`, which is no longer
+produced. The filters are the session's standing ones: the tools its model
+can use, an inherited ceiling, the launch tool policy and a staged filter.
+The deferred-catalog notice follows the same rule: it does not offer a tool
+the filters do not allow, and a tool that was offered, is still deferred, and
+is later disallowed is reported once as no longer available.
+
+A single turn's overlay is not one of those filters, and neither the search,
+the notice nor the load consults it. In a turn whose overlay blocks a
+deferred tool, a search still finds the tool, the notice still offers it and
+a load made in that turn is accepted, while no request of that turn carries
+the tool's definition and a call of it in that turn answers `access_denied`.
+
+`pending_source` is used only as the empty-result status while a catalog
+source is pending, and `temporarily_unavailable` is the empty-result status
+of a search whose tool scope cannot be read. Such a search returns no result
+and answers the same for every query, whether or not the query would have
+matched a tool.
 
 **Source:** `crates/meerkat-tools/src/control_plane.rs`
 </Accordion>
@@ -1347,7 +1386,20 @@ server. `workgraph_snapshot` answers whole items as before. See
 reaches a condition, and until when it is willing to wait. It answers at
 once and never blocks the turn. When the condition is met first, the waiter
 is woken once. When `deadline_at` passes first, the waiter is woken once
-and, if an owner holds the item then, that owner is woken once too.
+and, if an owner holds the item then, the wait owes that owner one wake too.
+The host wakes an owner that is a session, or a mob member when the wait is
+in the realm of the member's mob: a member named by its member owner key
+(`mob/<mob_id>/agent/<agent_identity>`), or by an agent key that holds its
+name alone, as a member that claims an item as itself writes it, if the host
+can name the member within seven days after the deadline. The member the
+claim names is woken, not the member that made the call. Any other owner is
+not woken. Where it is named as a member (a name no member of that mob has,
+a member of another mob) its wake ends as `undeliverable` once the deadline
+plus seven days has passed; the wake of an owner of another kind (a
+principal, a label, a mob) stays `owed`.
+[`workgraph_wait_status`](#workgraph_wait_status-how-waits-and-their-wakes-stand)
+shows either. [Who a host wakes](/reference/workgraph-reference#who-a-host-wakes)
+has the rule.
 
 The condition is the item's close (`until: "closed"`) or the first evidence
 record added after the wait was opened (`until: "evidence"`). With
@@ -1440,10 +1492,17 @@ schedule doors neither list it nor read it, and its id answers there as an
 id that names nothing. The host deletes it when the wait's last wake has
 ended.
 `waiter_wake` is `delivered` when the arming host delivers a wake to this
-kind of waiter and `owed_only` when it does not (the wake is then recorded
-and stays owed until a host that can reach the waiter serves the store).
+kind of waiter and `owed_only` when it does not: the wake is then recorded
+and stays owed until a host that can reach the waiter serves the store. The
+receipt reads the form of the waiter's key alone, so it says `owed_only`
+also for an agent key that holds a name alone: such a waiter is woken where
+a host can say which member the name names, and its wake otherwise ends as
+undeliverable once the deadline plus seven days has passed.
 `delivered_recipient_kinds` lists the kinds of recipient the arming host
-wakes: `session`, `mob_agent_owner`, `other_owner`.
+wakes by the form of their key. The kinds are `session`, `mob_agent_owner`
+and `other_owner`, and the stock hosts list the first two: among the owner
+keys of any other form they wake only an agent key that holds the name of a
+member of the mob whose realm the wait is in.
 
 | Error code | When |
 |------------|------|
@@ -1523,9 +1582,10 @@ close of the item itself. `state` is `waiting`, `satisfied`, `timed_out` or
 is absent while the wait is waiting. An ended wait for evidence or on a
 checklist also says what ended it: `ended_by` is `condition_met`,
 `item_closed_first` or `deadline_passed`. `waiter_wake` and `owner_wake` are each
-`not_owed`, `owed`, `delivered`, `undeliverable` (the recipient is durably
-gone, so the wake ended) or `owner_not_found` (no host found the owner for
-the whole age a wake is kept). `truncated` is `true` when there are more
+`not_owed`, `owed`, `delivered`, `undeliverable` (the wake ended with nobody
+woken: its recipient is durably gone, or no host delivers a wake to it and
+the deadline plus seven days has passed) or `owner_not_found` (no host found
+the owner for the whole age a wake is kept). `truncated` is `true` when there are more
 waits than `limit`, or more waits in the scope than one read looks at (2000
 in each of its two lists).
 

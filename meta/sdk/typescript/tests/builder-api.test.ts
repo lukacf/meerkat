@@ -172,6 +172,68 @@ describe("MetaBuilder.agentMemory()", () => {
     });
   });
 
+  it("passes the steward promotion gate through as promotion_gate", () => {
+    const builder = Meta.builder();
+    builder.agentMemory({
+      steward: {
+        promotionGate: {
+          requestedApprover: "archivist",
+          approvalTimeoutMs: 1_800_000,
+        },
+      },
+    });
+    assert.deepEqual(builder._config.agentMemoryConfig, {
+      steward: {
+        promotion_gate: {
+          requested_approver: "archivist",
+          approval_timeout_ms: 1_800_000,
+        },
+      },
+    });
+
+    // Either key may come alone, and an empty gate is sent as it is.
+    const approverOnly = Meta.builder();
+    approverOnly.agentMemory({
+      steward: { promotionGate: { requestedApprover: "archivist" } },
+    });
+    assert.deepEqual(approverOnly._config.agentMemoryConfig, {
+      steward: { promotion_gate: { requested_approver: "archivist" } },
+    });
+    const windowOnly = Meta.builder();
+    windowOnly.agentMemory({
+      steward: { promotionGate: { approvalTimeoutMs: 5_000 } },
+    });
+    assert.deepEqual(windowOnly._config.agentMemoryConfig, {
+      steward: { promotion_gate: { approval_timeout_ms: 5_000 } },
+    });
+    const empty = Meta.builder();
+    empty.agentMemory({ steward: { promotionGate: {} } });
+    assert.deepEqual(empty._config.agentMemoryConfig, {
+      steward: { promotion_gate: {} },
+    });
+
+    // A key the gateway does not know is refused before anything is sent.
+    assert.throws(
+      () =>
+        Meta.builder().agentMemory({
+          steward: {
+            promotionGate: { approvalRecipient: "archivist" } as never,
+          },
+        }),
+      /promotionGate got unsupported option\(s\): approvalRecipient/,
+    );
+
+    // A gate that is no object is sent as given: the gateway refuses it at
+    // init, as it refuses every value of the option it cannot honour.
+    for (const gate of [null, ["archivist"], "archivist", 30]) {
+      const builder = Meta.builder();
+      builder.agentMemory({ steward: { promotionGate: gate as never } });
+      assert.deepEqual(builder._config.agentMemoryConfig, {
+        steward: { promotion_gate: gate },
+      });
+    }
+  });
+
   it("serializes operatorScope to the gateway wire key", () => {
     const builder = Meta.builder();
     builder.agentMemory({ store: "sqlite", operatorScope: "provisional" });

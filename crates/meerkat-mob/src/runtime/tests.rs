@@ -10,6 +10,8 @@ mod create_refusal_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod created_identity_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod creation_binding_rows;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod declared_apply_rows;
 mod delegate_helper_trust_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
@@ -7878,11 +7880,18 @@ impl private::MobEventStoreSealed for SqliteWriteThenErrorMobEventStore {
     async fn append_creation(
         &self,
         event: NewMobEvent,
+        owner_binding: Option<NewMobEvent>,
         incarnation: meerkat_core::service::MobIncarnationId,
         provenance: &crate::MobProvenance,
     ) -> Result<MobEvent, MobStoreError> {
-        private::MobEventStoreSealed::append_creation(&self.inner, event, incarnation, provenance)
-            .await
+        private::MobEventStoreSealed::append_creation(
+            &self.inner,
+            event,
+            owner_binding,
+            incarnation,
+            provenance,
+        )
+        .await
     }
 
     async fn assign_legacy_incarnation(
@@ -8170,25 +8179,35 @@ impl private::MobEventStoreSealed for FaultInjectedMobEventStore {
     async fn append_creation(
         &self,
         event: NewMobEvent,
+        owner_binding: Option<NewMobEvent>,
         incarnation: meerkat_core::service::MobIncarnationId,
         provenance: &crate::MobProvenance,
     ) -> Result<MobEvent, MobStoreError> {
-        let kind_label = Self::kind_label(&event.kind);
-        if self.append_refused(kind_label).await {
-            return Err(MobStoreError::Internal(format!(
-                "fault-injected append failure for {kind_label}"
-            )));
+        // A creation is one append, as it is one transaction of a store: a
+        // refusal of either of its events refuses both.
+        for appended in std::iter::once(&event).chain(owner_binding.as_ref()) {
+            let kind_label = Self::kind_label(&appended.kind);
+            if self.append_refused(kind_label).await {
+                return Err(MobStoreError::Internal(format!(
+                    "fault-injected append failure for {kind_label}"
+                )));
+            }
         }
         let mut events = self.events.write().await;
         let mut creation = self.creation.write().await;
-        let stored = crate::store::append_creation_in_memory(
+        let (stored, bound) = crate::store::append_creation_in_memory(
             &mut events,
             &mut creation,
             event,
+            owner_binding,
+            0,
             incarnation,
             provenance,
         )?;
         let _ = self.event_tx.send(stored.clone());
+        if let Some(bound) = bound {
+            let _ = self.event_tx.send(bound);
+        }
         Ok(stored)
     }
 
@@ -56045,12 +56064,14 @@ impl private::MobEventStoreSealed for EventLandsBeforeTheNextPoll {
     async fn append_creation(
         &self,
         event: NewMobEvent,
+        owner_binding: Option<NewMobEvent>,
         incarnation: meerkat_core::service::MobIncarnationId,
         provenance: &crate::MobProvenance,
     ) -> Result<MobEvent, MobStoreError> {
         private::MobEventStoreSealed::append_creation(
             self.inner.as_ref(),
             event,
+            owner_binding,
             incarnation,
             provenance,
         )

@@ -150,6 +150,8 @@ pub mod storage_provider;
 #[cfg(test)]
 mod test_diagnostics;
 #[cfg(test)]
+mod test_store_dump;
+#[cfg(test)]
 mod test_wait;
 #[cfg(test)]
 mod tool_application_test_support;
@@ -316,12 +318,13 @@ pub use memory::{
     HygienistEngine, ManifestTier, MemberAgentEventSink, MemoryConflictBridge, MemoryEventSink,
     MemoryGatingBridge, MemoryKind, MemoryPanelStore, MemoryRecord, MemoryScope,
     MemorySpawnCustomizer, MemoryTimelineEvent, MobPurposeSource, NewMemoryRecord,
-    PromotionGateResolver, QuarantineDecision, QuarantineReviewError, QuarantineReviewOutcome,
-    QuarantineReviewRefusal, QuarantineReviewRequest, QuarantineReviewer, RecordMeta,
-    ReviewDecision, ReviewedRecordReceipt, SessionStoreEvidenceResolver, SessionTaintTracker,
-    SqliteAgentMemoryStore, StagedMemoryStore, StagedMutationBatch, StagedOp, StewardConfig,
-    StewardEngine, StewardStore, StewardTriggers, StewardWriteScopes, TaintLlmWriteGate,
-    TaintObserverGuard, TaintableStore, TrustTier, spawn_member_event_observer,
+    PendingMemoryPromotion, PendingMemoryPromotions, PendingPromotionGate, PendingPromotionSource,
+    PromotionGateResolver, PromotionSourceForm, QuarantineDecision, QuarantineReviewError,
+    QuarantineReviewOutcome, QuarantineReviewRefusal, QuarantineReviewRequest, QuarantineReviewer,
+    RecordMeta, ReviewDecision, ReviewedRecordReceipt, SessionStoreEvidenceResolver,
+    SessionTaintTracker, SqliteAgentMemoryStore, StagedMemoryStore, StagedMutationBatch, StagedOp,
+    StewardConfig, StewardEngine, StewardStore, StewardTriggers, StewardWriteScopes,
+    TaintLlmWriteGate, TaintObserverGuard, TaintableStore, TrustTier, spawn_member_event_observer,
     spawn_taint_observer,
 };
 pub use mob_handle_runtime::{

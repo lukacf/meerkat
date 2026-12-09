@@ -103,6 +103,7 @@ const WIRE_METHODS: ReadonlySet<string> = new Set(
   meta/mob_announcements/subscriptions/put
   meta/mob_announcements/subscriptions/resume
   meta/mob_events/query meta/mob_events/subscribe
+  meta/mob_hosts/bind meta/mob_hosts/list meta/mob_hosts/revoke
   meta/mob_labels/delete meta/mob_labels/get meta/mob_labels/set
   meta/mobpacks/apply_operation meta/mobpacks/catalogs meta/mobpacks/create
   meta/mobpacks/delete meta/mobpacks/deploy meta/mobpacks/deploy_command
@@ -307,6 +308,9 @@ const ARGS: Readonly<Record<string, Args>> = {
   announcementMemberGet: () => [member],
   announcementRoleTemplatePut: () => ["x", "x", { mobId: "mob-a", role: "worker" }, ["topic"]],
   announcementSubscriptionPut: () => ["x", "x", member, ["topic"]],
+  // A binding descriptor is an object: its text is refused before anything
+  // is sent.
+  bindHost: () => [{}],
   liveCommitInputActive: () => [active()],
   liveConnect: () => ["x", { profileId: "profile-1" }, playbackOwner],
   liveExperimentalStatus: () => [pending()],
@@ -676,7 +680,7 @@ describe("the handle of a launch's own mob names no mob on the wire", () => {
         .filter((method) => !MULTIPART_ALWAYS.has(method))
         .sort(),
     );
-    assert.equal(WIRE_METHODS.size, 180);
+    assert.equal(WIRE_METHODS.size, 183);
     assert.equal(IDENTITY_FIRST_WIRE_METHODS.size, 31);
     for (const method of IDENTITY_FIRST_WIRE_METHODS) assert.equal(WIRE_METHODS.has(method), false);
   });

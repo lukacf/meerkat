@@ -440,6 +440,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     `IdentityRuntime::launch_preview`.
   - See
     [`meta/identity/launch_preview`](docs/api/rpc.mdx#meta%2Fidentity%2Flaunch_preview).
+- Member hosts on a running mob, from the SDKs: a host binds, lists and
+  revokes the member hosts (`rkat mob host`) of a mob while the mob runs.
+  The mob is not recreated and its agents keep their sessions. Python:
+  `MobHandle.hosts()`, `bind_host(descriptor)` and `revoke_host(host_id)`.
+  TypeScript: `MobHandle.hosts()`, `bindHost(descriptor)` and
+  `revokeHost(hostId)`. Both work on the handle of the launch's mob and on
+  the handle of a named mob, and return typed results (`MobHostStatus`,
+  `MobBindHostResult`, `MobRevokeHostResult`). The stdio gateway serves
+  them as `meta/mob_hosts/list`, `meta/mob_hosts/bind` and
+  `meta/mob_hosts/revoke`: each is one call of the mob's own handle, and
+  the answers are Meerkat's wire types for the same verbs.
+  - No access is added. The methods reach what the gateway's own
+    connection may already do with the mob, and what the mob answers is
+    passed on with the code, data and message Meerkat's own RPC gives it.
+    The Console does not serve them (`-32601`) and no agent tool reaches
+    them. A candidate launch refuses the bind and the revoke (`-32047`
+    `candidate_launch`) and answers the listing.
+  - The binding descriptor holds the member host's one-time bootstrap
+    token. The SDK sends it once, in the bind request, and keeps nothing of
+    it. The gateway stores nothing of it, and no answer, error or log line
+    carries it. A bind whose params do not read is refused without quoting
+    them.
+  - A refusal changes nothing on the host, and the mob keeps running: a
+    host whose address takes no connection (`-32026` with the host named;
+    nothing was sent), a host that rejects the token or that another mob of
+    the same id holds (`-32602`), a host that has since ended the binding
+    the mob's entry names (`-32028`). After a refused bind the host is
+    listed as `requested` and a revoke clears it. A revoke of a bound host
+    that is down is refused the same way (`-32026`): the host stays bound
+    and the revoke stays owed, also after the gateway is started again
+    while the host is down. The same revoke goes through once the host
+    serves again, and a gateway that is started again sends it itself.
+  - An outcome that is not known is not a refusal. When the host's address
+    took a bind or a revoke and no usable answer came, the answer is
+    `-32602` with the mob's data `kind`
+    `mob_host_command_outcome_uncertain` (`MobHostOutcomeUncertainError` in
+    both SDKs), and the mob's actor has stopped until the gateway is
+    started again. A bind of the same host at the same address then
+    settles a bind. A revoke is sent again by the gateway that is started
+    again; while the host still takes connections and does not answer,
+    the mob does not run.
+  - A binding is the mob's durable state: a gateway started again on the
+    same state directory lists the hosts as the mob left them.
+  - The SDK transports wait at least 90 seconds for the answer of a bind
+    and 150 for that of a revoke, because the gateway waits for the member
+    host first. While it waits the mob takes no other command: a send to
+    one of its members is answered when the bind or the revoke has ended,
+    and the listing of hosts, the roster and the status still answer.
+  - A deployment that calls none of the three methods is unchanged. See
+    [Member hosts of a mob](docs/api/rpc.mdx#member-hosts-of-a-mob-stdio-gateway).
 
 - Validation of a pack names, for each profile, the keys it holds that the
   pack editor shows no control for. One diagnostic of severity `info` per
@@ -448,8 +498,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   server table, opted bundles, the web search key) and the keys of its own
   table (a provider, a credential binding, fallback models and the like), so
   a person who deploys a draft sees what a profile carries beside what the
-  editor shows. It names keys and never a value, and it says nothing where a
-  key is no longer there. It is read from the pack the validation parsed,
+  editor shows. One more row, `definition_holds_unshown_keys`, names what
+  the definition itself holds beside its settings (its own model entries,
+  its runtime table, its image generation provider). A row names keys and
+  never a value, and it says nothing where a key is no longer there. It is
+  read from the pack the validation parsed,
   which is what an export writes, and it is added last: a failing validation
   keeps its first error first, and a pack that validates still reports that
   first. `severity` so gains the value `info` beside `error` and `warning`;
@@ -773,6 +826,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   The hygienist's error is the same text after `hygienist profile error:`.
   To keep such a bundle, write the placeholder into the bundle's text below
   the comment, at the place where its content belongs in the prompt.
+- A delivery that wakes a member while every place under the session limit
+  is taken no longer breaks the member. On a gateway whose mob has more
+  members than `runtime_options.max_sessions` admits at once (16 by default
+  on the stdio gateway), a delivery that woke a member while every place
+  was held left that member broken up to 0.9.21: `meta/status` named it in
+  `broken_members`, and every later delivery to it was refused. Now the
+  delivery is answered `-32052` (`identity_wake_retryable`, `retryable:
+  true`), nothing of it is delivered, the member is not broken, and the
+  same delivery, sent again once a turn has ended, wakes the member and
+  runs. A member that messaged it is told `peer_wake_refused` with the kind
+  `resume_gate_unavailable`.
+  - This holds for a member that has not run since it was seated and for
+    one that resumes a session it already has. The gateway logs one warning
+    for each refused wake, with the member and `Max sessions reached`.
+  - One case ends broken although its delivery was answered with a retry:
+    a member that is wired to a member placed on another host. The
+    refused wake leaves the mob owing that member a wake of its own, and
+    that wake records the member broken when no place is free then.
+  - A start that builds more members than the limit admits
+    (`member_restore: "eager"`) still leaves the members past the limit
+    broken, and names them in the ready report and in `meta/status`. So
+    does a member whose boot work a start left owed, whether the gateway's
+    own retry of that work or a delivery wakes it first: it is recorded
+    broken as before. One member of a start is treated as a delivery's:
+    a member whose runtime registration the start had to reload, which is
+    recovered right after the start. Past the limit it is left dormant
+    until its next delivery, where it was recorded broken.
+  - A turn of a member that is already live is as before: the delivery is
+    accepted, the turn finds no place three times and fails.
+    `meta/wait_for_turn` on its ticket answers `failed` with the limit's
+    sentence, and a `meta/wait_for_completion` on the identity is not told
+    of it. That sentence no longer contains `Internal error: `.
+  - See [Session limit](docs/reference/configuration.mdx#session-limit).
 - Python and TypeScript SDKs, `agent_memory` / `agentMemory`: a memory
   stage (`distiller`, `steward`, `hygienist`) that is given its
   output-token ceiling under both spellings, `maxOutputTokens` and
@@ -1041,20 +1127,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   journal. Where that record has not yet read the journal up to the member
   that holds the name now, it reads those rows first, and the fire is then
   delivered or ended as before, instead of being decided from the earlier
-  state. Where the journal cannot be read at that moment, or holds more
-  rows than one read takes (2,048), or the mob does not answer within five
-  seconds, the fire is kept and asked again, as where the record has not
-  read the journal at all; a Console caller's scheduled send that comes due
-  then is not sent for that occurrence. On a long journal a member seated
-  long ago and seated again just now can be thousands of rows from the row
-  the read starts at, so more than one ask is usual there; where the
-  launch's own reader of the journal stays behind for the whole misfire
-  window and more than about 12,000 rows are to be read, the fire ends as
-  misfired, with a warning, and the read goes on at the schedule's next
-  fire. Where two asks for one name overlap, the next read goes on from the
-  one that got further. The follower of a private member's end leaves a
-  schedule created after the retirement began as it is while the record has
-  not read up to the member that holds the name, and its fire is read anew.
+  state. A record that has noted no seating at all under the name has not
+  read that far either: the member the roster holds was seated by a row it
+  has not read. Where no member holds the name, the record reads the
+  journal on for the name to the journal's end before it is asked, so that
+  a seating and an end which the launch's own reader of the journal has not
+  shown it yet are noted first. Where the journal cannot be read at that
+  moment, or holds more rows than one read takes (2,048), or the mob does
+  not answer within five seconds, the fire is kept and asked again, as
+  where the record has not read the journal at all, and so is every fire
+  for a name that no member holds; a Console caller's scheduled send that
+  comes due then is not sent for that occurrence. The read starts no
+  earlier than the row up to which the launch's own reader has shown the
+  record the journal, so it takes at most what that reader is behind by:
+  one page that holds no row where the reader is current, which a fire for
+  a name no member holds now asks for each time. Where that reader stays
+  behind for the whole misfire window and more than about 12,000 rows are
+  to be read, the fire ends as misfired, with a warning, and the read goes
+  on at the schedule's next fire. Where two asks for one name overlap, the
+  next read goes on from the one that got further. The follower of a
+  private member's end leaves a schedule created after the retirement
+  began as it is while the record has not read up to the member that holds
+  the name, and its fire is read anew.
 
 - **A scheduled fire addressed to a member by name reaches the member it
   was read against, or no member.** A launch reads such a fire against its
@@ -1122,9 +1216,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   delivery: a fire the read then ends or keeps has seated that identity's
   own member, which runs its kickoff turn where it owes one, and nothing
   of the fire reaches it. What stays by name: every other fire for a name
-  that no member holds goes on as before, and where that is to Meerkat's
-  own mob host, that host delivers it to whichever member holds the name
-  when it sends.
+  that no member holds goes on as before once the record has read the
+  journal to its end, and where that is to Meerkat's own mob host, that
+  host delivers it to whichever member holds the name when it sends.
 
 - Console: a gateway's processor use, and with it the time its members'
   tool rounds take, grew with every message or notice delivered to a member
@@ -1569,12 +1663,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     deploying it.
   - A change of a member's model in the editor leaves the carried keys as
     they are: a profile that states a provider, a self-hosted server or a
-    credential binding keeps it under the new model, and validation does
-    not compare the two. Before, the provider was dropped at the first edit
-    and the new model resolved through the catalog.
-  - Not carried yet: a pack's own model entries (`[models.<id>]`), its
-    `[runtime]` table and the definition's `image_generation_provider`. See
+    credential binding keeps it under the new model, and the member is
+    built on the stated provider. Validation warns where the model catalog
+    lists the member's model under another provider than the profile
+    states (`profile_provider_differs_from_model_catalog`, at the member's
+    model, naming the model and the providers). It says nothing for a model
+    the catalog does not list, and nothing about a credential binding.
+    Before, the provider was dropped at the first edit and the new model
+    resolved through the catalog. See
     [Authoring model](docs/guides/flow-editor.mdx#authoring-model).
+
+- After an edit in the pack editor, a pack's own model entries, its
+  fallback models for every member and the definition's image generation
+  provider were no longer in the pack. The editor's document held the
+  definition as the settings it shows and the export wrote only those, so
+  an import followed by an export or a deploy dropped `[runtime]`, the
+  definition's `image_generation_provider` and a model entry no profile
+  runs without a diagnostic, and a pack whose profile runs a model defined
+  only under `[models.<id>]` was refused at import as naming an unknown
+  model. The document's mob settings now carry those keys
+  (`otherDefinitionKeys`: the rest of the definition as meerkat serializes
+  it, set only where a definition holds such a key) and the export writes
+  them back.
+  `update_mob_settings` takes no patch of the field, and validation refuses
+  settings whose carried keys cannot be written
+  (`invalid_other_definition_keys`, a key no definition declares among
+  them) or differ from the stored `mob.toml` they are checked against
+  (`editor_mob_other_definition_keys_mismatch`).
+  - A draft an earlier release saved whose stored `mob.toml` is still its
+    source (it has no flow projection) takes the keys from that text the
+    next time it is sent to the editor, where the draft has mob settings.
+    A draft that rendered from its document lost them at its first save:
+    import the pack again.
+  - A draft made from a running mob's flow or profile carries none of
+    these keys, as before.
+  - Not carried yet, inside what the editor writes itself: the supervisor
+    bridge endpoint of an external backend
+    (`[backend.external.supervisor_bridge]`), a flow node's
+    `failure_policy` (on a step, a step node of a frame and a repeat node;
+    without it the node escalates, so a failure the pack tolerated fails
+    the run), a skill source no profile lists (`[skills.<id>]`), and the
+    flow's own id, which is written as `main`. An export or a deploy from
+    the editor drops the first three without a diagnostic and renames the
+    flow. Add what is lost to the exported `mob.toml`, give the flow its
+    id back there if a caller runs it by that id, and deploy from that
+    file.
+  - A model that only the pack defines is no entry of the editor's model
+    catalog: a member that runs it keeps its `unknown_model_ref` warning.
+    See [Authoring model](docs/guides/flow-editor.mdx#authoring-model).
 
 - A promotion whose gate ended while the gateway was down is settled when
   the gateway starts. A gate whose deadline had passed ended at the start,

@@ -30666,11 +30666,7 @@ mob = true
             .expect("runtime machine"),
         );
         let factory = AgentFactory::new(state).builtins(false).comms(true);
-        let mut config = Config::default();
-        if fixture.mcp {
-            config.tools.mcp_servers.push(discovery_mcp_server());
-        }
-        let mut inner = FactoryAgentBuilder::new(factory, config);
+        let mut inner = FactoryAgentBuilder::new(factory, Config::default());
         inner.wait_for_mcp = fixture.mcp;
         inner.default_session_store = Some(Arc::new(meerkat_store::StoreAdapter::new(
             session_store.clone(),
@@ -31883,7 +31879,7 @@ comms = true
     /// An explicit profile setting enables discovery; marking a callback
     /// alone does not opt the member in.
     fn definition_with_deferred_discovery() -> MobDefinition {
-        discovery_profile(true)
+        discovery_profile(true, DiscoveryFixture::default())
     }
 
     /// A member with mob tools uses the same SDK callback composition and
@@ -31949,6 +31945,19 @@ comms = true
             .expect("the member's turn completes within the bound")
             .expect("the member's turn succeeds");
         let probed = Probed::new(&model, &composition.sdk_host);
+        if fixture.mcp {
+            eprintln!(
+                "MCP_DISCOVERY_TRACE {}",
+                json!({
+                    "offered_names": probed.requests.iter().map(|request| {
+                        request.iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>()
+                    }).collect::<Vec<_>>(),
+                    "results": &probed.results,
+                    "notices": &probed.notices,
+                    "host_calls": &probed.host_calls,
+                })
+            );
+        }
         let _ = tokio::time::timeout(BOUND, handle.shutdown()).await;
         composition.responder.abort();
 
@@ -32053,7 +32062,20 @@ comms = true
 
     /// The same TOML parser the SDK/RPC init calls for params.mob_config. The
     /// profile setting is never injected into a parsed definition or dispatcher.
-    fn discovery_profile(deferred: bool) -> MobDefinition {
+    fn discovery_profile(deferred: bool, fixture: DiscoveryFixture) -> MobDefinition {
+        // A member's build carries the servers declared by its profile. The
+        // builder's global Config alone does not materialize an MCP router.
+        // Keep the callback-only probes free of MCP servers.
+        let server = fixture.mcp.then(discovery_mcp_server);
+        let server_toml = server
+            .as_ref()
+            .map(|server| {
+                format!(
+                    "[[profiles.delegator.tools.mcp_servers]]\n{}",
+                    toml::to_string(server).expect("MCP fixture server as profile TOML")
+                )
+            })
+            .unwrap_or_default();
         let discovery = if deferred {
             "[profiles.delegator.tools.discovery]\nmode = \"deferred\"\n"
         } else {
@@ -32073,6 +32095,7 @@ comms = true
 mob = true
 
 {discovery}
+{server_toml}
 "#,
             std::process::id(),
             NEXT_MOB.fetch_add(1, Ordering::SeqCst),
@@ -32085,6 +32108,11 @@ mob = true
             profile.tools.discovery.mode,
             deferred.then_some(meerkat_core::ToolDiscoveryMode::Deferred),
             "the real SDK/RPC mob_config parser preserves the host profile choice"
+        );
+        assert_eq!(
+            profile.tools.mcp_servers,
+            server.into_iter().collect::<Vec<_>>(),
+            "the real profile parser carries exactly the fixture's servers"
         );
         assert!(profile.tools.discovery.inline.is_empty());
         assert_eq!(profile.tools.discovery.is_unset(), !deferred);
@@ -32149,7 +32177,16 @@ mob = true
             for name in [MCP_LOOKUP_A, MCP_LOOKUP_B] {
                 assert!(!offered(name), "MCP definition stays waiting: {name}");
             }
-            assert_eq!(offered(WEEKLY_TOOL), index >= 3);
+            assert_eq!(
+                offered(WEEKLY_TOOL),
+                index >= 3,
+                "request {index}: tools={:?}; results={:?}",
+                request
+                    .iter()
+                    .map(|tool| tool.name.as_str())
+                    .collect::<Vec<_>>(),
+                probed.results
+            );
             for name in ["delegate", "fork_off", "council"] {
                 assert!(offered(name), "request {index}: missing stock {name}");
             }
@@ -32204,11 +32241,12 @@ mob = true
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_opted_mob_profile_finds_one_callback_with_mcp_tools_waiting() {
+        let fixture = DiscoveryFixture { mcp: true };
         let probed = probe_a_member_with_discovery_fixture(
-            discovery_profile(true),
+            discovery_profile(true, fixture),
             one_deferred_callback(),
             &[],
-            DiscoveryFixture { mcp: true },
+            fixture,
         )
         .await;
         assert_mcp_and_one_callback(&probed);
@@ -32216,11 +32254,12 @@ mob = true
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_marked_callback_does_not_opt_a_mob_profile_into_discovery_with_mcp() {
+        let fixture = DiscoveryFixture { mcp: true };
         let probed = probe_a_member_with_discovery_fixture(
-            discovery_profile(false),
+            discovery_profile(false, fixture),
             one_deferred_callback(),
             &[],
-            DiscoveryFixture { mcp: true },
+            fixture,
         )
         .await;
         assert_eq!(probed.requests.len(), 2, "{:?}", probed.results);

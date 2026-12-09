@@ -967,6 +967,25 @@ pub struct SqliteAgentMemoryStore {
     speaks_for_composition: Arc<AtomicBool>,
 }
 
+/// What the store of a candidate launch left unwritten in one realm, by
+/// kind. Each count is of something the store of a launch that speaks for
+/// the composition would have written or done: the realm's
+/// `candidate launch census` warning says them, so that the log of a
+/// candidate shows what a launch that speaks would have changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LeftByACandidateLaunch {
+    /// Staged batches older than a day, which the open of a launch that
+    /// speaks deletes.
+    pub(crate) staged_batches: u64,
+    /// Memory files of an earlier release, which that open imports.
+    pub(crate) memory_files: u64,
+    /// Usage marks that were asked for and not written: the count a recall
+    /// leaves on each record it answers, and an injection's.
+    pub(crate) usage_marks: u64,
+    /// Rows of the injection ledger that were asked for and not written.
+    pub(crate) injections: u64,
+}
+
 impl HostedStores {
     /// Remove `released`, what a release took out of a mob's name
     /// ([`RELEASED_SUFFIX`]): a directory with every file in it. Nothing
@@ -1015,6 +1034,22 @@ impl SqliteAgentMemoryStore {
             event_sink: Arc::new(Mutex::new(None)),
             speaks_for_composition: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// [`Self::open`] for the store of a candidate launch, which runs on
+    /// the directory of the authoritative launch and is to change nothing
+    /// in it. The value is told at once that its launch does not speak for
+    /// the composition ([`Self::serve_a_launch`]).
+    pub fn open_for_candidate_launch(root: impl Into<PathBuf>) -> Result<Self, AgentMemoryError> {
+        let store = Self::open(root)?;
+        store.serve_a_launch(false);
+        Ok(store)
+    }
+
+    /// Test builds only: what this value left unwritten in `realm` so far.
+    #[cfg(test)]
+    pub(crate) fn left_by_a_candidate_launch(&self, _realm: &str) -> LeftByACandidateLaunch {
+        LeftByACandidateLaunch::default()
     }
 
     /// Say which launch this store serves: one that speaks for its
@@ -6392,6 +6427,7 @@ mod tests {
     use crate::identity_first::agent_memory::{AgentMemorySelection, markdown_import_file_path};
     use std::error::Error;
 
+    mod candidate_launch;
     mod forget_log;
 
     fn identity() -> Result<AgentIdentity, Box<dyn Error>> {

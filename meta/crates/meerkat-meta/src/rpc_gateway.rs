@@ -22926,14 +22926,24 @@ external_addressable = true
                     ));
                 }
                 GatewayAgentMemoryStoreKind::Sqlite => {
-                    let store =
-                        crate::SqliteAgentMemoryStore::open(&agent_memory.path).map_err(|e| {
-                            fail_init(
-                                &request_id,
-                                STORAGE_RESOLUTION_CODE,
-                                format!("failed to open agent memory store: {e}"),
-                            )
-                        })?;
+                    // A candidate launch's store is opened as one: it makes
+                    // nothing in the directory, which is the authoritative
+                    // launch's.
+                    let opened = if gateway_options
+                        .composition_authority
+                        .speaks_for_composition()
+                    {
+                        crate::SqliteAgentMemoryStore::open(&agent_memory.path)
+                    } else {
+                        crate::SqliteAgentMemoryStore::open_for_candidate_launch(&agent_memory.path)
+                    };
+                    let store = opened.map_err(|e| {
+                        fail_init(
+                            &request_id,
+                            STORAGE_RESOLUTION_CODE,
+                            format!("failed to open agent memory store: {e}"),
+                        )
+                    })?;
                     // The store is told which launch it serves. Only the
                     // store of the launch that speaks for the composition
                     // settles, at a realm's open, the usage-audit verdicts

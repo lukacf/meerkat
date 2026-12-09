@@ -4544,8 +4544,7 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
 /// The writes of a candidate launch to the state directory it shares with
 /// the authoritative launch. The list only shrinks: an entry that covers
 /// nothing the row finds fails the row, and so does a difference no entry
-/// covers. An entry whose reason begins `OWED` is a write that is to go:
-/// the change that stops the write removes the entry.
+/// covers.
 const DOCUMENTED_CANDIDATE_WRITES: &[DocumentedCandidateWrite] = &[
     DocumentedCandidateWrite {
         path: "*-shm",
@@ -4558,41 +4557,6 @@ const DOCUMENTED_CANDIDATE_WRITES: &[DocumentedCandidateWrite] = &[
         table: "",
         reason: "the write-ahead sidecar of a SQLite file in WAL mode: opening the file makes \
                  it, and a row it holds shows as a row of its table",
-    },
-    DocumentedCandidateWrite {
-        path: "agent-memory/*.sqlite3",
-        table: "stage",
-        reason: "OWED to the memory store learning that its launch is a candidate: when it \
-                 first opens a realm the store deletes a staged batch older than a day that no \
-                 pending promotion names. The authoritative launch deletes the same rows at \
-                 its own next open, but it is a delete by a launch that is to act nowhere",
-    },
-    DocumentedCandidateWrite {
-        path: "agent-memory/*.sqlite3",
-        table: "records",
-        reason: "OWED to the memory store learning that its launch is a candidate: a \
-                 candidate's first read of a realm imports the memory files an earlier release \
-                 left for it",
-    },
-    DocumentedCandidateWrite {
-        path: "agent-memory/*.sqlite3",
-        table: "audit",
-        reason: "OWED with the import of the memory files: the audit row of each imported record",
-    },
-    DocumentedCandidateWrite {
-        path: "agent-memory/*.sqlite3",
-        table: "sqlite_sequence",
-        reason: "OWED with the import of the memory files: the number of its audit row",
-    },
-    DocumentedCandidateWrite {
-        path: "agent-memory/*/*.md",
-        table: "",
-        reason: "OWED with the import of the memory files: an imported file loses its name",
-    },
-    DocumentedCandidateWrite {
-        path: "agent-memory/*/*.md.imported",
-        table: "",
-        reason: "OWED with the import of the memory files: an imported file under its new name",
     },
 ];
 
@@ -4744,7 +4708,9 @@ fn leave_work_for_the_next_start(state: &Path) -> String {
 /// the tool record of a member built with the tool of the host's agent
 /// customizer.
 /// The candidate is started by the gateway's own launch, answers its reads
-/// and is stopped. Every file of the directory and every row of every
+/// (a recall of the kept memory record and the manifest of a realm no
+/// launch wrote among them) and is stopped. Every file of the directory and
+/// every row of every
 /// table of every SQLite file in it is compared before and after. The
 /// candidate calls no tool of a host module, and it asks the customizer for
 /// one build, of the member Core restored live, and writes no tool record.
@@ -4895,6 +4861,37 @@ fn a_candidate_launch_changes_the_state_directory_only_as_documented() {
             "a candidate still answers {method}: {served}"
         );
     }
+    // A realm no launch ever wrote: its manifest is answered, and the read
+    // makes no file (the directory is compared below).
+    let never_written = candidate.call(
+        "meta/agent_memory/manifest",
+        json!({ "identity": IDENTITY, "realm": "never-written" }),
+    );
+    println!("ROW: the manifest of a realm no launch wrote: {never_written}");
+    // A recall answers the record the authoritative launch kept, and counts
+    // nothing on it: the realm's rows are compared below.
+    let recalled = candidate.call(
+        "meta/agent_memory/recall",
+        json!({ "identity": IDENTITY, "selection": "always" }),
+    );
+    assert!(
+        recalled.to_string().contains("Refund desk hours"),
+        "a candidate's recall answers the record the realm holds: {recalled}"
+    );
+    // What the candidate left to the authoritative launch in that realm is
+    // counted by kind in the realm's census line: the aged staged batch and
+    // the memory file its open left, and the recall's usage mark.
+    candidate.wait_for_stderr("usage_marks=1", SETTLE_TIMEOUT);
+    assert!(
+        candidate.stderr_has_line(&[
+            "candidate launch census",
+            "staged_batches=1",
+            "memory_files=1",
+            "usage_marks=1",
+        ]),
+        "the realm's census line counts what the candidate left, by kind\n{}",
+        candidate.stderr_tail()
+    );
     assert_candidate_runs_nothing(&mut candidate, &log);
     candidate.shutdown_and_reap();
     let builds_of_the_candidate = candidate.customizer_builds;

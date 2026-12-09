@@ -4916,7 +4916,7 @@ impl crate::runtime::cross_mob_control::ControlHostedMobRouter for HostedControl
 
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
 

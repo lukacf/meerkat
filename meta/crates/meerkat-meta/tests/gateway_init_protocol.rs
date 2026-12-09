@@ -2190,18 +2190,16 @@ fn link_document_rows(state: &std::path::Path) -> Vec<(Vec<u8>, rusqlite::types:
              ORDER BY 1",
         )
         .expect("prepare the read of the link documents");
-    let rows = read
-        .query_map(
-            rusqlite::params![
-                LINK_DOCUMENT_ROW_PREFIX.len(),
-                LINK_DOCUMENT_ROW_PREFIX.as_bytes()
-            ],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .expect("read the link documents")
-        .collect::<Result<Vec<_>, _>>()
-        .expect("every row of a link document");
-    rows
+    read.query_map(
+        rusqlite::params![
+            LINK_DOCUMENT_ROW_PREFIX.len(),
+            LINK_DOCUMENT_ROW_PREFIX.as_bytes()
+        ],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .expect("read the link documents")
+    .collect::<Result<Vec<_>, _>>()
+    .expect("every row of a link document")
 }
 
 /// A document of a later form: one this build does not decode as a link.

@@ -1294,18 +1294,18 @@ fn stored_identity_records(state: &std::path::Path) -> (usize, usize) {
 }
 
 /// Write into the mob store under `state` the record of one more agent of
-/// the ready-report mob, in the form a later build would have written it:
-/// this build's own record of a present agent, with one member more that
-/// this build does not know. Nothing else of the store is touched, and the
-/// store must be the ready-report mob's.
-fn write_an_identity_record_of_a_later_form(state: &std::path::Path) {
-    let member = meerkat_meta::member_comms_id::roster_member_id_for_identity(LATER_FORM_IDENTITY);
+/// the ready-report mob, `identity`, in the form a later build would have
+/// written it: this build's own record of a present agent, with one member
+/// more that this build does not know. Nothing else of the store is
+/// touched, and the store must be the ready-report mob's.
+fn write_an_identity_record_of_a_later_form(state: &std::path::Path, identity: &str) {
+    let member = meerkat_meta::member_comms_id::roster_member_id_for_identity(identity);
     let record = meerkat_mob::CreatedIdentityRecord::with_spec(
         meerkat_mob::MobId::from(READY_REPORT_MOB_ID),
         meerkat_mob::CreatedIdentitySpec::new(member.clone(), "default"),
         1,
         meerkat_mob::CreatedIdentityPresence::Present,
-        meerkat_mob::CreatedIdentityProvenance::new("create-the-later-agent", 1),
+        meerkat_mob::CreatedIdentityProvenance::new(format!("create-the-{identity}-agent"), 1),
     )
     .expect("this build's record of the agent");
     let mut stored = serde_json::to_value(&record).expect("encode the record");
@@ -1387,7 +1387,7 @@ fn a_start_names_the_agent_whose_record_this_build_cannot_read_and_restores_the_
 
     let (records, unreadable) = stored_identity_records(&state);
     assert_eq!(unreadable, 0, "the first launch left no record unread");
-    write_an_identity_record_of_a_later_form(&state);
+    write_an_identity_record_of_a_later_form(&state, LATER_FORM_IDENTITY);
     assert_eq!(
         stored_identity_records(&state),
         (records + 1, 1),
@@ -1487,7 +1487,7 @@ fn naming_the_agent_whose_record_cannot_be_read_builds_no_member() {
     let home = ReadyReportHome::new();
     let state = home.root.path().join("state");
     home.boot("init-ur2-seat", 3, json!({}), true).stop();
-    write_an_identity_record_of_a_later_form(&state);
+    write_an_identity_record_of_a_later_form(&state, LATER_FORM_IDENTITY);
 
     let mut lazy = home.boot("init-ur2-lazy", 3, json!({}), true);
     assert_eq!(
@@ -1509,6 +1509,207 @@ fn naming_the_agent_whose_record_cannot_be_read_builds_no_member() {
         "reading the agents whose record cannot be read built a member"
     );
     lazy.stop();
+}
+
+/// A mob can hold more agents whose stored record this build cannot read
+/// than Core lists on one page of its identity entries. The ready report
+/// and `meta/status` name every one of them once, in identity order, each
+/// with what its record says of why it does not read, and the ready-time
+/// warning counts them all.
+#[test]
+fn a_start_names_every_agent_whose_record_cannot_be_read_past_one_page_of_entries() {
+    let later: Vec<String> = (0..=meerkat_mob::IDENTITY_ENTRY_PAGE_MAX)
+        .map(|index| format!("{LATER_FORM_IDENTITY}{index:03}"))
+        .collect();
+    let home = ReadyReportHome::new();
+    let state = home.root.path().join("state");
+    home.boot("init-ur4-seat", 3, json!({}), false).stop();
+    let (records, unreadable) = stored_identity_records(&state);
+    assert_eq!(unreadable, 0, "the first launch left no record unread");
+    for identity in &later {
+        write_an_identity_record_of_a_later_form(&state, identity);
+    }
+    assert_eq!(
+        stored_identity_records(&state),
+        (records + later.len(), later.len()),
+        "Core counts each written record as one this build cannot read"
+    );
+
+    let mut again = home.boot("init-ur4-again", 3, json!({}), false);
+    let named = again.settled["unreadable_identities"].clone();
+    let entries = named.as_array().cloned().unwrap_or_default();
+    let names: Vec<&str> = entries
+        .iter()
+        .map(|entry| {
+            entry["identity"]
+                .as_str()
+                .unwrap_or_else(|| panic!("an entry names its agent: {entry}"))
+        })
+        .collect();
+    let not_named: Vec<&str> = later
+        .iter()
+        .map(String::as_str)
+        .filter(|identity| !names.contains(identity))
+        .collect();
+    assert!(
+        not_named.is_empty(),
+        "the ready report names {} of the {} agents whose record this build cannot read: a \
+         start reads every page of Core's identity entries, and this one left out {} of them, \
+         the first {:?}",
+        names.len(),
+        later.len(),
+        not_named.len(),
+        not_named.first()
+    );
+    assert_eq!(names, later, "each agent is named once, in identity order");
+    let without_reason: Vec<&str> = entries
+        .iter()
+        .filter(|entry| {
+            !entry["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains(LATER_FORM_MEMBER))
+        })
+        .filter_map(|entry| entry["identity"].as_str())
+        .collect();
+    assert!(
+        without_reason.is_empty(),
+        "every entry says what its record does not read for; these do not: {without_reason:?}"
+    );
+
+    let status = again.call("status", "meta/status", json!({}));
+    let status_named = &status["result"]["unreadable_identities"];
+    assert!(
+        *status_named == named,
+        "meta/status names the same agents: it names {} against the ready report's {}",
+        status_named.as_array().map_or(0, Vec::len),
+        names.len()
+    );
+
+    let warnings = again.stderr_lines_with(UNREADABLE_READY_LOG_MESSAGE);
+    assert_eq!(warnings.len(), 1, "one ready-time warning: {warnings:?}");
+    assert!(
+        warnings[0].contains(&format!("unreadable_identity_count={}", later.len())),
+        "{warnings:?}"
+    );
+    again.stop();
+}
+
+/// A start that reads every record writes no warning about a record it
+/// cannot read: the gateway warns only of a start that found one. Neither
+/// the ready report nor `meta/status` carries the list.
+#[test]
+fn a_start_that_reads_every_record_warns_of_no_record_it_cannot_read() {
+    let home = ReadyReportHome::new();
+    home.boot("init-ur5-seat", 3, json!({}), false).stop();
+
+    let mut again = home.boot(
+        "init-ur5-again",
+        3,
+        json!({ "member_restore": "eager" }),
+        false,
+    );
+    assert!(
+        again.settled.get("unreadable_identities").is_none(),
+        "{}",
+        again.settled
+    );
+    let status = again.call("status", "meta/status", json!({}));
+    assert!(
+        status["result"].get("unreadable_identities").is_none(),
+        "{status}"
+    );
+    let warnings = again.stderr_lines_with(UNREADABLE_READY_LOG_MESSAGE);
+    assert!(
+        warnings.is_empty(),
+        "a start that reads every record warns of none it cannot read: {warnings:?}"
+    );
+    again.stop();
+}
+
+/// The gateway's answer to `GET /healthz` at the listener the ready report
+/// `settled` names, to a request that accepts `accept` when one is given:
+/// the status code and the body.
+fn health_answer(settled: &Value, accept: Option<&str>) -> (u16, String) {
+    let base_url = settled["http_base_url"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the ready report names the gateway's listener: {settled}"));
+    let authority = base_url
+        .strip_prefix("http://")
+        .unwrap_or_else(|| panic!("a plain http base url: {base_url}"))
+        .trim_end_matches('/');
+    let mut stream =
+        std::net::TcpStream::connect(authority).expect("connect to the gateway's listener");
+    stream
+        .set_read_timeout(Some(BACKSTOP))
+        .expect("set a read timeout");
+    let accept = accept.map_or_else(String::new, |accept| format!("Accept: {accept}\r\n"));
+    write!(
+        stream,
+        "GET /healthz HTTP/1.1\r\nHost: {authority}\r\n{accept}Connection: close\r\n\r\n"
+    )
+    .expect("write the health request");
+    let mut answer = String::new();
+    std::io::Read::read_to_string(&mut stream, &mut answer).expect("read the health answer");
+    let (head, body) = answer
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("an http answer with a head and a body: {answer}"));
+    let code = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("an http status line: {head}"));
+    (code, body.to_string())
+}
+
+/// The JSON summary `/healthz` answers at the listener the ready report
+/// `settled` names.
+fn health_summary(settled: &Value) -> Value {
+    let (code, body) = health_answer(settled, Some("application/json"));
+    assert_eq!(code, 200, "the health summary answers: {body}");
+    serde_json::from_str(&body)
+        .unwrap_or_else(|error| panic!("a JSON health summary ({error}): {body}"))
+}
+
+/// The gateway's own `/healthz` reads Core's count of the agents whose
+/// stored record this build cannot read. Over a store whose records all
+/// read, the JSON summary reads `ok` and carries no count. Over a store
+/// that holds one such record it reads `degraded` and counts the one,
+/// naming none, while the plain-text liveness answer stays `ok`.
+#[test]
+fn the_health_summary_counts_the_agent_whose_record_this_build_cannot_read() {
+    let home = ReadyReportHome::new();
+    let state = home.root.path().join("state");
+    let seated = home.boot("init-ur6-seat", 3, json!({}), false);
+    let summary = health_summary(&seated.settled);
+    assert_eq!(
+        summary["status"], "ok",
+        "a start that reads every record: {summary}"
+    );
+    assert!(
+        summary.get("unreadable_identity_count").is_none(),
+        "a start that reads every record counts none: {summary}"
+    );
+    seated.stop();
+
+    write_an_identity_record_of_a_later_form(&state, LATER_FORM_IDENTITY);
+    let again = home.boot("init-ur6-again", 3, json!({}), false);
+    let summary = health_summary(&again.settled);
+    assert_eq!(
+        summary["unreadable_identity_count"], 1,
+        "the summary counts the agent whose record this build cannot read: {summary}"
+    );
+    assert_eq!(summary["status"], "degraded", "{summary}");
+    assert!(
+        summary.get("unreadable_identities").is_none(),
+        "the summary names no agent: {summary}"
+    );
+    let (code, text) = health_answer(&again.settled, None);
+    assert_eq!(
+        (code, text.trim()),
+        (200, "ok"),
+        "the plain-text liveness answer stays ok"
+    );
+    again.stop();
 }
 
 /// The mob store under `state` between two launches, when no process holds
@@ -1590,7 +1791,7 @@ fn a_candidate_launch_names_the_same_agent_and_leaves_the_mob_store_as_it_was() 
     let home = ReadyReportHome::new();
     let state = home.root.path().join("state");
     home.boot("init-ur3-seat", 3, json!({}), false).stop();
-    write_an_identity_record_of_a_later_form(&state);
+    write_an_identity_record_of_a_later_form(&state, LATER_FORM_IDENTITY);
     let before = settled_mob_store(&state);
 
     let mut candidate = home.boot(

@@ -29,6 +29,7 @@ const DEFAULTS = {
   consoleRequireAppAuth: null,
   consoleReadOnly: null,
   consoleListNestedMobs: null,
+  consoleLogRetentionMs: null,
   consoleFetchTimeoutMs: null,
   demoLlm: false,
   memberCommsAddress: null,

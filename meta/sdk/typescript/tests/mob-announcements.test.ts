@@ -190,6 +190,7 @@ function newRuntime(): InstanceType<typeof MetaRuntime> {
     consoleRequireAppAuth: null,
     consoleReadOnly: null,
     consoleListNestedMobs: null,
+    consoleLogRetentionMs: null,
     consoleFetchTimeoutMs: null,
     gatingConfigPath: null,
     routingConfigPath: null,

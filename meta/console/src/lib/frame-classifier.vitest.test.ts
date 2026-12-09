@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { createAgentDirectory } from "../../../packages/console-components/src/panel-kit/agents";
 import { describeTodayFrame } from "../panels/TimelinePanel";
 import { createActivityLedger, createAgentResolver } from "./activity-ledger";
-import { stripPeerTransportScaffold } from "./adapters";
+import { mapFramesToTimelineEntries, stripPeerTransportScaffold } from "./adapters";
 import { rememberOwnSend } from "./turn-origin";
 import type { ConsoleFrame } from "../types";
 import { classifyFrame, failureWords, frameSentence, isProblemFrame, plainSnippetText, toolFailureWords } from "./frame-classifier";
@@ -382,6 +382,53 @@ describe("words for seeded frames", () => {
     expect(sentence(kickoff("orders", at))).toBe("shipping's kickoff started");
     // The member started again (a new comms peer id): another kickoff.
     expect(classifyFrame(kickoff("incident", at + 600_000, "5a1d9e07-77aa")).eventKey).not.toBe(keys[0]);
+  });
+});
+
+describe("a frame of a kind the console does not know", () => {
+  it("reads the record of a console log retention run as a neutral line, never a problem", () => {
+    // The gateway writes this record under its own identity when a run of a
+    // declared console log retention removed frames. This console has no
+    // words of its own for it: it names itself, as any unknown kind does.
+    const record = frame(
+      "console_log_pruned",
+      {
+        removed: 12,
+        removed_by_kind: { text_delta: 12 },
+        through_ms: 1_000,
+        retention_ms: 3_600_000,
+        more: false,
+        walked_through: "console:40",
+        keep_rule: 1,
+      },
+      { identity: "__console__" },
+    );
+    const classified = classifyFrame(record);
+    expect(classified.family).toBe("system");
+    expect(classified.tone).toBe("neutral");
+    expect(classified.severity).toBe("info");
+    expect(classified.internal).toBe(false);
+    expect(isProblemFrame(classified)).toBe(false);
+    expect(classified.title).toBe("Console log pruned");
+    expect(classified.snippet).toBeUndefined();
+    expect(sentence(record)).toBe("__console__: console log pruned");
+  });
+
+  it("names the record in one small line where a conversation is handed it", () => {
+    const agent = { agent_id: "planner", member_id: "planner", label: "Planner", kind: "identity" };
+    const record = frame(
+      "console_log_pruned",
+      { removed: 12, removed_by_kind: { text_delta: 12 }, through_ms: 1_000, retention_ms: 3_600_000 },
+      { identity: "__console__" },
+    );
+    // The record is a frame of the console's own identity, so the console
+    // files it under that identity and no agent's conversation holds it. A
+    // conversation that were handed a frame of this kind would name it in
+    // one small line, as it names any kind it has no words for: nothing of
+    // the payload is shown, and it reads as no message of anyone.
+    const entries = mapFramesToTimelineEntries(agent, [{ ...record, identity: "planner" }]);
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({ variant: "meta", text: "Console log pruned." });
   });
 });
 

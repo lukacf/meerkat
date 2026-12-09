@@ -10,12 +10,16 @@ Two Cargo wrappers build this tree, and each keeps a target root of its own:
 ``META_GATEWAY_BIN`` names a gateway outright and wins: nothing else is looked
 at, also when the path it names is wrong. Without it the lookup asks each
 wrapper for its target root (``--print-env``) and takes the first
-``debug/rpc_gateway`` that is a file, Meta's lane before the repository's. A
-tree with a gateway in each lane therefore runs Meta's, whichever is newer;
-the last lines of a run name the gateway that was found.
+``debug/rpc_gateway`` that can be run, Meta's lane before the repository's. A
+file there that cannot be run is no gateway: the lookup goes on to the other
+lane. A tree with a gateway in each lane runs Meta's, whichever is newer; a
+line in the run's summary names the gateway that was found.
 
 The repository's wrapper is asked only when Meta's lane holds no gateway. Its
-``--print-env`` creates its lane directory; Meta's creates nothing.
+``--print-env`` creates its lane directory and a directory of toolchain shims;
+Meta's creates nothing. With ``CARGO_TARGET_DIR`` set both wrappers build into
+that one root: it is looked at once, and a gateway found there is said to be
+under it, not built with either wrapper.
 
 A lookup that finds nothing says every path it looked at and the command that
 builds a gateway, so that a skipped row says why it was skipped.
@@ -23,7 +27,7 @@ builds a gateway, so that a skipped row says why it was skipped.
 Not every real-gateway file of the suite calls this lookup: some take a
 gateway from the variable alone, or from the variable and one fixed path, and
 skip their rows without it, each with a reason of its own. The lookup and the
-run's last lines speak for the files that call it.
+summary's line speak for the files that call it.
 """
 from __future__ import annotations
 
@@ -35,6 +39,9 @@ from pathlib import Path
 
 VARIABLE = "META_GATEWAY_BIN"
 BUILD_COMMAND = "./scripts/repo-cargo build -p meerkat-meta --bin rpc_gateway"
+# Both wrappers build into this root when the caller sets it, so a gateway
+# found under it says nothing about which of them built it.
+SHARED_ROOT = "CARGO_TARGET_DIR"
 
 _META = Path(__file__).resolve().parents[3]
 # (whose lane a row says it is, the wrapper, the directory it is run in)
@@ -44,17 +51,22 @@ _WRAPPERS = (
 )
 
 
+def _can_be_run(path: str) -> bool:
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
 @dataclass(frozen=True)
 class GatewayLookup:
     """What one lookup resolved, and what it looked at."""
 
     path: str
     """The gateway to run. With the variable set it is the path the variable
-    names, whether or not a file is there; otherwise the built gateway, or
-    nothing where no lane holds one."""
+    names, whether or not a file is there; otherwise the built gateway, a
+    file that can be run, or nothing where no lane holds one."""
     source: str
-    """Where ``path`` comes from: the variable's name, or the wrapper whose
-    lane holds it. Empty when nothing was found."""
+    """Where ``path`` comes from: the variable's name, the wrapper whose lane
+    holds it, or ``CARGO_TARGET_DIR`` when the caller set that root for both
+    wrappers. Empty when nothing was found."""
     looked_at: tuple[tuple[str, str], ...]
     """Every place the lookup examined, in order: (whose, path)."""
     unread: tuple[str, ...]
@@ -62,6 +74,9 @@ class GatewayLookup:
 
     @property
     def found(self) -> bool:
+        # A built gateway is only ever a file that can be run. A named one is
+        # found when it is a file: each caller decides what a named file that
+        # cannot be run means, and none of them looks for another.
         return bool(self.path) and os.path.isfile(self.path)
 
     def missing_reason(self) -> str:
@@ -72,17 +87,22 @@ class GatewayLookup:
         parts = [f"no built rpc_gateway: {VARIABLE} is not set"]
         if self.looked_at:
             places = " or ".join(f"{path} ({whose})" for whose, path in self.looked_at)
-            # "executable": some rows also skip a built file that cannot be run.
             parts.append(f"and there is no executable file at {places}")
         for whose in self.unread:
             parts.append(f"and the build root of {whose} could not be read (repo-cargo --print-env)")
         return ", ".join(parts) + f". Build one from the repository's root with: {BUILD_COMMAND}"
 
     def report_line(self) -> str:
-        """One line for the end of a run: the gateway found for the rows
-        that look for one, or where the lookup looked."""
+        """One line for the summary of a run, where it stands before pytest's
+        own totals: the gateway found for the rows that look for one, or
+        where the lookup looked."""
         if self.found:
-            how = f"named by {VARIABLE}" if self.source == VARIABLE else f"built with {self.source}"
+            if self.source == VARIABLE:
+                how = f"named by {VARIABLE}"
+            elif self.source == SHARED_ROOT:
+                how = f"under {SHARED_ROOT}"
+            else:
+                how = f"built with {self.source}"
             return f"rpc_gateway for the rows that look for one: {self.path} ({how})"
         return f"rpc_gateway for the rows that look for one: none. {self.missing_reason()}"
 
@@ -114,9 +134,12 @@ def _target_root(wrapper: Path, directory: Path, environ: Mapping[str, str]) -> 
 
 
 def find_built_gateway(environ: Mapping[str, str] | None = None) -> GatewayLookup:
-    """The gateway this tree built, Meta's lane before the repository's.
-    The variable is not read."""
+    """The gateway this tree built, Meta's lane before the repository's: the
+    first ``debug/rpc_gateway`` that can be run. A file there that cannot be
+    run is no gateway and does not end the search. The variable is not read."""
     environ = os.environ if environ is None else environ
+    # A root the caller set is one place, whichever wrapper names it first.
+    shared = bool(environ.get(SHARED_ROOT))
     looked_at: list[tuple[str, str]] = []
     unread: list[str] = []
     for whose, wrapper, directory in _WRAPPERS:
@@ -124,11 +147,14 @@ def find_built_gateway(environ: Mapping[str, str] | None = None) -> GatewayLooku
         if not root:
             unread.append(whose)
             continue
+        place = SHARED_ROOT if shared else whose
         candidate = str(Path(root) / "debug" / "rpc_gateway")
         if all(candidate != path for _, path in looked_at):
-            looked_at.append((whose, candidate))
-        if os.path.isfile(candidate):
-            return GatewayLookup(candidate, whose, tuple(looked_at), tuple(unread))
+            looked_at.append((place, candidate))
+        if _can_be_run(candidate):
+            return GatewayLookup(candidate, place, tuple(looked_at), tuple(unread))
+        if shared:
+            break
     return GatewayLookup("", "", tuple(looked_at), tuple(unread))
 
 
@@ -158,7 +184,7 @@ _reported: list[GatewayLookup] = []
 
 
 def report(lookup: GatewayLookup) -> GatewayLookup:
-    """Have the run's last lines say which gateway ``lookup`` resolved."""
+    """Have the run's summary say which gateway ``lookup`` resolved."""
     if lookup not in _reported:
         _reported.append(lookup)
     return lookup

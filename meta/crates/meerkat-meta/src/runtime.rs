@@ -1348,7 +1348,10 @@ impl GatingNoticeBatch {
 /// closed instead of reusing, wrapping or saturating an identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GatingIdUnavailable {
-    /// No owner epoch: the platform's entropy source failed at boot.
+    /// No owner epoch. Either the platform's entropy source failed at boot,
+    /// or the owner belongs to a candidate launch: such an owner holds no
+    /// epoch, so a decision or a withdrawal made in the candidate's own
+    /// process is answered with this and leaves the request pending.
     EpochUnavailable,
     /// The owner's sequence cannot cover the operation.
     SequenceExhausted,
@@ -1502,8 +1505,12 @@ pub struct MetaRuntimeHandle {
     delivery_idempotency_by_delivery: BTreeMap<String, Vec<String>>,
     delivery_rate_window_counts: BTreeMap<DeliveryRateWindowKey, u32>,
     /// This owner's random epoch, carried by every gate identity it mints.
-    /// `None` when entropy was unavailable at boot: minting then fails.
+    /// `None` when entropy was unavailable at boot, and on a frozen owner
+    /// (`freeze_gating`): minting then fails.
     gating_epoch: Option<String>,
+    /// Whether this owner is frozen (`freeze_gating`): it holds the gating
+    /// state it was restored from and changes none of it.
+    gating_frozen: bool,
     /// Next sequence under `gating_epoch`; starts at 0 for every owner.
     gating_sequence: u64,
     gating_pending: BTreeMap<String, GatingPendingEntry>,

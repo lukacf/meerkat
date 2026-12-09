@@ -662,6 +662,40 @@ mod confined {
             read_regular_file(key, path, self.file, self.byte_length)
         }
     }
+
+    #[cfg(test)]
+    #[allow(clippy::unwrap_used)]
+    mod tests {
+        use super::*;
+
+        /// A directory is one inode on one device, and `same_directory`
+        /// needs both. Inode numbers repeat between file systems (the top of
+        /// every tmpfs has the same one), so a plugin root on another file
+        /// system can carry the inode number of a directory above a skill:
+        /// judged by the inode alone, that skill would lie inside it.
+        #[test]
+        fn same_directory_needs_the_device_and_the_inode_to_agree() {
+            let tmp = tempfile::tempdir().unwrap();
+            let directory = rustix::fs::stat(tmp.path()).unwrap();
+            let unchanged = directory;
+            let mut on_another_device = directory;
+            on_another_device.st_dev = directory.st_dev.wrapping_add(1);
+            let mut another_inode = directory;
+            another_inode.st_ino = directory.st_ino.wrapping_add(1);
+
+            assert!(same_directory(&directory, &unchanged));
+            assert!(
+                !same_directory(&directory, &on_another_device),
+                "the same inode number on another device is another directory"
+            );
+            assert!(!same_directory(&on_another_device, &directory));
+            assert!(
+                !same_directory(&directory, &another_inode),
+                "another inode on the same device is another directory"
+            );
+            assert!(!same_directory(&another_inode, &directory));
+        }
+    }
 }
 
 /// Without directory handles a resource cannot be confined to the skill's

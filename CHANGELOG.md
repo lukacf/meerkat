@@ -154,6 +154,20 @@ them.
   moves. Add an arm for it, or a wildcard. It is the transition a destroy
   takes for a registration that holds no whole runtime binding (see Fixed).
 
+- **Rust hosts that compare or sort `KernelValue` values
+  (`meerkat-machine-kernels` with the opt-in `test-oracle` feature):** the
+  variants of `meerkat_machine_kernels::test_oracle::KernelValue` are
+  reordered. `None` is now the first variant, where it was the last, so
+  `Bool`, `U64`, `String`, `Named`, `NamedVariant`, `Seq`, `Set` and `Map`
+  each move down one place and keep their order among themselves. The
+  enum's derived ordering therefore puts `None` below every other value,
+  where it stood above them, as Rust orders `Option` (a present optional
+  value is a one-entry `Map`). A comparison with `None` on one side
+  changes, and with it the place of `None` among the entries of a `Set`
+  and the keys of a `Map`, their serialized entry order included. No
+  variant is added or removed, none changes its fields, and the value
+  encoding is unchanged. (Fixed: the entries that name `test-oracle`)
+
 ### Added
 
 - The exclusivity checker proves fifteen supervisor epoch pairs using known

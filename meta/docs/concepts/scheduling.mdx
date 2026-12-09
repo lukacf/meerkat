@@ -106,7 +106,12 @@ meerkat-level realm of its installation (`meta`, or `mobkit` for an
 installation adopted from the earlier layout). A create spec that names
 another `realm_id` is refused when it is written, and one stored earlier
 builds no session when it fires; a spec that names the gateway's own realm,
-or none, is taken and built as before.
+or none, is taken and built as before. Where a Rust application attaches
+the schedule tools over a schedule store of its own
+(`UnifiedRuntimeBuilder::schedule_store`), that runtime fires nothing
+itself and its schedule service states no realm: a create spec that names
+a `realm_id` is refused when it is written, and one that names none is
+taken.
 
 Python applications register deterministic host runnables with
 `MetaBuilder.host_runnables(...)` and handle

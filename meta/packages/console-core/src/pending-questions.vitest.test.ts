@@ -1152,7 +1152,7 @@ describe("createQuestionSetResource", () => {
     ["caller_changed", () => rpcError(-32056, "caller_changed")],
     ["caller_not_current", () => rpcError(-32056, "caller_not_current")],
     ["not_sent", () => Object.assign(new Error("caller unknown"), { transportFailure: "caller_unknown" })],
-  ] as const)("sends no reply between a refusal that does not say the set is open as it was (%s) and the read that follows it: a Send pressed meanwhile sends nothing, and the next one goes out", async (kind, refuse) => {
+  ] as const)("shows a refusal that does not say the set is open as it was (%s) when the read that follows it has ended: the card reads as sending until then, a Send or Dismiss pressed meanwhile sends nothing, and the next Send goes out", async (kind, refuse) => {
     const c = clock(); const sent: unknown[] = [];
     let reads = 0; let release: (() => void) | undefined;
     const resource = createQuestionSetResource({
@@ -1174,23 +1174,164 @@ describe("createQuestionSetResource", () => {
     const answers = { q1: { kind: "choice", choiceId: "eu" } } as const;
     const refusedReply = resource.answer(PENDING_ID, answers);
     await tick();
-    // The card shows the refusal at once and offers Send, while the read
-    // that says what the set is now is still on its way.
-    expect(reads).toBe(2);
-    expect(resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "refused", refusal: { kind } });
-    expect(resource.getSnapshot().readOnly).toBe(false);
     // Unlike a reply at fault in one field, this refusal does not say that
-    // the set is open as it was: a Send pressed now is handed the refused
-    // reply, and nothing more goes out.
+    // the set is open as it was: the read that follows says what the set is
+    // now. Until it has ended the card reads as sending. It shows no
+    // refusal yet and offers no Send or Dismiss, which would send nothing.
+    expect(reads).toBe(2);
+    expect(resource.getSnapshot().decisions[PENDING_ID]).toEqual({ phase: "submitting", action: "answer", answers });
+    expect(resource.getSnapshot().readOnly).toBe(false);
     const meanwhile = resource.answer(PENDING_ID, answers);
+    const dismissed = resource.dismiss(PENDING_ID);
     await tick();
     expect(sent).toHaveLength(1);
-    release?.(); await refusedReply; await meanwhile;
+    // That read has ended and still lists the set: the refusal is shown,
+    // with the reply it refused, and the next Send goes out.
+    release?.(); await refusedReply; await meanwhile; await dismissed;
     expect(sent).toHaveLength(1);
-    expect(resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "refused", refusal: { kind } });
-    // That read has ended and still lists the set: the next Send goes out.
+    expect(resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "refused", action: "answer", answers, refusal: { kind } });
+    expect(resource.getSnapshot().sets.map((entry) => entry.pendingId)).toEqual([PENDING_ID]);
     await resource.answer(PENDING_ID, answers);
     expect(sent).toHaveLength(2);
+    expect(resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "answered" });
+    resource.dispose();
+  });
+
+  it.each([
+    ["subject_changed", () => refusedError("subject_changed")],
+    ["not_sent", () => Object.assign(new Error("caller unknown"), { transportFailure: "caller_unknown" })],
+  ] as const)("shows such a refusal (%s) also when the read that follows it fails: the last list stands, with the set and the refusal", async (kind, refuse) => {
+    const c = clock(); let refused = false;
+    const resource = createQuestionSetResource({
+      scopeKey: "a", environment: c.environment,
+      load: async () => {
+        if (refused) throw new Error("network");
+        return { question_sets: [wire()] };
+      },
+      decide: async () => { refused = true; throw refuse(); },
+    });
+    await tick(); await resource.answer(PENDING_ID, { q1: { kind: "choice", choiceId: "eu" } });
+    const snapshot = resource.getSnapshot();
+    expect(snapshot.status).toBe("stale");
+    expect(snapshot.sets.length).toBe(1);
+    expect(snapshot.decisions[PENDING_ID]).toMatchObject({ phase: "refused", refusal: { kind } });
+    resource.dispose();
+  });
+
+  it.each([
+    ["subject_changed", false, () => refusedError("subject_changed")],
+    ["subject_changed", true, () => refusedError("subject_changed")],
+    ["not_accepted", false, () => rpcError(-32602, undefined, "gating decision failed")],
+    ["not_accepted", true, () => rpcError(-32602, undefined, "gating decision failed")],
+  ] as const)("shows a refusal that waited for its read (%s) only once its reply is over, so that a Send pressed in the moment it is shown goes out (a refresh asked for during that read: %s)", async (kind, refreshed, refuse) => {
+    const c = clock(); const sent: unknown[] = [];
+    let reads = 0; let releaseSecond: (() => void) | undefined; let releaseThird: (() => void) | undefined;
+    const resource = createQuestionSetResource({
+      scopeKey: "a", environment: c.environment,
+      // The read that follows the refused reply is held. With a refresh
+      // asked for meanwhile (the page became visible again, or a host
+      // asked) the list is read once more after it, and that read is held
+      // too. The gateway lists the set until it took a reply.
+      load: async () => {
+        reads++;
+        if (reads === 2) await new Promise<void>((resolve) => { releaseSecond = resolve; });
+        if (refreshed && reads === 3) await new Promise<void>((resolve) => { releaseThird = resolve; });
+        return { question_sets: sent.length < 2 ? [wire()] : [] };
+      },
+      decide: async (params) => {
+        sent.push(params);
+        if (sent.length === 1) throw refuse();
+        return accepted("answered");
+      },
+    });
+    const answers = { q1: { kind: "choice", choiceId: "eu" } } as const;
+    // The person presses Send in the very moment the card shows the
+    // refusal: the earliest press a card can take.
+    let pressed: Promise<void> | undefined; let shown: string | undefined;
+    resource.subscribe(() => {
+      const decision = resource.getSnapshot().decisions[PENDING_ID];
+      if (pressed || decision?.phase !== "refused") return;
+      shown = decision.refusal?.kind;
+      pressed = resource.answer(PENDING_ID, answers);
+    });
+    await tick();
+    const refusedReply = resource.answer(PENDING_ID, answers);
+    await tick();
+    expect(reads).toBe(2);
+    expect(pressed).toBeUndefined();
+    const asked = refreshed ? resource.refresh() : Promise.resolve();
+    await tick();
+    releaseSecond?.();
+    await tick(); await tick(); await tick();
+    if (refreshed) {
+      // The first of the two reads was applied. The refused reply waits for
+      // the second and is not over: the card still reads as sending, and
+      // shows no refusal whose Send would be handed to that reply.
+      expect(reads).toBe(3);
+      expect(resource.getSnapshot().decisions[PENDING_ID]).toEqual({ phase: "submitting", action: "answer", answers });
+      expect(pressed).toBeUndefined();
+      releaseThird?.();
+    }
+    await refusedReply; await asked;
+    await tick(); await tick(); await tick();
+    // The refusal was shown, the press went out, and the gateway took it.
+    expect(shown).toBe(kind);
+    expect(pressed).toBeDefined();
+    await pressed;
+    expect(sent).toHaveLength(2);
+    expect(resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "answered" });
+    expect(resource.getSnapshot().closed.map((entry) => [entry.set.pendingId, entry.outcome])).toEqual([[PENDING_ID, "answered"]]);
+    resource.dispose();
+  });
+
+  it("leaves a refusal that waits for its read to the reply it refused: after a reply at fault in one field, the end of that first reply does not show the corrected reply's refusal while the corrected reply is still registered", async () => {
+    const c = clock(); const sent: unknown[] = [];
+    let reads = 0; let release: (() => void) | undefined;
+    const resource = createQuestionSetResource({
+      scopeKey: "a", environment: c.environment,
+      // The read that follows the first refused reply is held; the gateway
+      // lists the set until it took a reply.
+      load: async () => {
+        reads++;
+        if (reads === 2) await new Promise<void>((resolve) => { release = resolve; });
+        return { question_sets: sent.length < 3 ? [wire()] : [] };
+      },
+      // The first reply is at fault in one field, the corrected one meets a
+      // set that changed, the third is taken.
+      decide: async (params) => {
+        sent.push(params);
+        if (sent.length === 1) throw fieldError({ name: "answer", question_id: "q1" }, "unknown_choice");
+        if (sent.length === 2) throw refusedError("subject_changed");
+        return accepted("answered");
+      },
+    });
+    const first = { q1: { kind: "choice", choiceId: "eu" } } as const;
+    const corrected = { q1: { kind: "choice", choiceId: "us" } } as const;
+    // The person presses Send in the very moment the card shows that the
+    // set changed.
+    let pressed: Promise<void> | undefined;
+    resource.subscribe(() => {
+      const decision = resource.getSnapshot().decisions[PENDING_ID];
+      if (pressed || decision?.phase !== "refused" || decision.refusal?.kind !== "subject_changed") return;
+      pressed = resource.answer(PENDING_ID, corrected);
+    });
+    await tick();
+    const refusedReply = resource.answer(PENDING_ID, first);
+    await tick();
+    expect(reads).toBe(2);
+    const correctedReply = resource.answer(PENDING_ID, corrected);
+    await tick();
+    expect(sent).toHaveLength(2);
+    // Both replies wait for the held read. The first one is over when it
+    // ends; the corrected one waits for the read that follows, and its
+    // refusal is its own to show.
+    expect(resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "submitting" });
+    expect(pressed).toBeUndefined();
+    release?.(); await refusedReply; await correctedReply;
+    await tick(); await tick(); await tick();
+    expect(pressed).toBeDefined();
+    await pressed;
+    expect(sent).toHaveLength(3);
     expect(resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "answered" });
     resource.dispose();
   });

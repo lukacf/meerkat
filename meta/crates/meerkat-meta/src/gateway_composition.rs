@@ -3039,6 +3039,18 @@ mod tests {
         Ok(())
     }
 
+    /// An observer of gating resolutions that hands each notice it is told
+    /// to its row: the request's id and the cause of its end.
+    struct Told(tokio::sync::mpsc::UnboundedSender<(String, String)>);
+
+    impl crate::runtime::GatingResolutionObserver for Told {
+        fn on_gating_resolution(&self, notice: &crate::runtime::GatingResolutionNotice) {
+            let _ = self
+                .0
+                .send((notice.pending_id.clone(), notice.cause.clone()));
+        }
+    }
+
     /// An observer of gating resolutions is told of the timeout a launch
     /// applied as it restored its gating state, although it registers after
     /// the restore. A launch restores that state before any observer
@@ -3050,16 +3062,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_first_gating_observer_is_told_of_the_timeouts_applied_at_restore()
     -> Result<(), Box<dyn std::error::Error>> {
-        /// Hands each notice it is told to the row.
-        struct Told(tokio::sync::mpsc::UnboundedSender<(String, String)>);
-        impl crate::runtime::GatingResolutionObserver for Told {
-            fn on_gating_resolution(&self, notice: &crate::runtime::GatingResolutionNotice) {
-                let _ = self
-                    .0
-                    .send((notice.pending_id.clone(), notice.cause.clone()));
-            }
-        }
-
         let profile = GatewayCompatibilityProfile::StdioRpc;
         let directory = tempfile::tempdir()?;
         let state = stored_gating_state(&directory, profile, Duration::from_hours(1)).await?;
@@ -3086,6 +3088,54 @@ mod tests {
             vec![(state.overdue.clone(), "timeout_fallback".to_string())],
             "the observer that registers after the restore is told of the one timeout the \
              restore applied"
+        );
+        Ok(())
+    }
+
+    /// A runtime that keeps its gating state in memory only tells the first
+    /// observer of the restore's timeouts inside its registration: there is
+    /// no stored state whose write the telling could wait for. A host that
+    /// keeps the gating state itself restores it through the runtime's own
+    /// door ([`UnifiedRuntime::restore_gating_state`]), as this row does,
+    /// into a launch whose metadata store keeps nothing across restarts.
+    /// The notice is there when the registration returns: the row asks
+    /// nothing of the gating owner in between.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_runtime_that_keeps_no_gating_state_tells_the_first_observer_as_it_registers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let profile = GatewayCompatibilityProfile::StdioRpc;
+        // What a launch left stored: two approvals, one past its deadline.
+        let left = tempfile::tempdir()?;
+        let state = stored_gating_state(&left, profile, Duration::from_hours(1)).await?;
+        let stored = state.stored().await?;
+
+        let directory = tempfile::tempdir()?;
+        let launch = console_drain_test_composition(&directory, profile).await?;
+        assert_eq!(
+            launch.runtime().gating_retention().await,
+            crate::runtime::RecordRetention::Process,
+            "the launch keeps its gating state in memory only"
+        );
+        launch
+            .runtime()
+            .restore_gating_state(stored)
+            .await
+            .map_err(|error| format!("the runtime takes the gating state: {error:?}"))?;
+        let (told, mut notices) = tokio::sync::mpsc::unbounded_channel();
+        launch
+            .runtime()
+            .register_gating_resolution_observer(Arc::new(Told(told)))
+            .await;
+        let mut heard = Vec::new();
+        while let Ok(notice) = notices.try_recv() {
+            heard.push(notice);
+        }
+        let _ = launch.runtime().shutdown().await;
+        assert_eq!(
+            heard,
+            vec![(state.overdue.clone(), "timeout_fallback".to_string())],
+            "the observer is told of the one timeout the restore applied before its \
+             registration returns"
         );
         Ok(())
     }

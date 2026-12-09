@@ -141,11 +141,19 @@ them.
   leases a pass lets lapse may let through an acquire that an earlier pass
   dropped: the pass's acquire is then held by that grant before its drop
   point, the holder takes the fence over, every lease lapses again, and
-  the pass starts again at the same point. The row takes that answer for a
-  late grant only once it has dropped an acquire, and at most four times
-  in one pass, a bound of its own. Before it has dropped one, no call of
-  the row is unanswered, and an acquire held by a higher token fails, as it
-  does wherever the chapter acquires once every lease lapsed. The row does
+  the pass starts again at the same point. A store may answer that state
+  itself: its acquire voids the grant the earlier call on that handle was
+  not returned and grants above it, carrying what remained of the voided
+  grant's lease; the token the holder held then renews `FencedOut` naming
+  that grant, the holder goes on under it, every lease lapses again, and
+  the pass starts again at the same point. The row cannot tell that answer
+  from a grant that carries a lease no grant left, and takes both. It takes
+  either answer for a late grant only once it has dropped an acquire, and
+  at most four times in one pass, both counted together, a bound of its
+  own. Before it has dropped one, no call of the row is unanswered, and an
+  acquire held by a higher token fails, and so does a grant that carries a
+  lease, as it does wherever the chapter acquires once every lease lapsed.
+  The row does
   not count the tokens a store names. A pass is necessary, not proof: Core's timeout can
   drop an acquire at any of its waits, and each pass sees what a handle
   keeps only as far as the acquire got by its drop point. Dropped at its
@@ -171,7 +179,9 @@ them.
   commit that was refused or one under a token no call was returned, or
   grant a token while no acquire of the row is unanswered. Handles that serve only the tokens their
   own acquires returned must pass, and so must handles that void the
-  grant of an acquire their caller dropped, whenever they void it. Whether
+  grant of an acquire their caller dropped, whenever they void it, the
+  handle's next acquire included, which then grants above that grant and
+  carries what remained of its lease. Whether
   a store may void such a grant is for the contract to say, not for the
   row: it may, as the host store entry under Changed in this section
   says. Where the handle's acquire waits before its read, as an acquire
@@ -269,9 +279,9 @@ them.
     for a token below it (a renew it wrote before it refused it), the grant
     may carry what remains of that lease. And where the acquire voids a
     grant that an earlier call on the same handle was not returned, the
-    grant may carry what remains of the voided grant's lease; the
-    dropped-acquire row of `meerkat-store-conformance` does not accept
-    that second answer yet. Core waits it out at an open.
+    grant may carry what remains of the voided grant's lease (the
+    dropped-acquire row of `meerkat-store-conformance` takes that answer
+    once it has dropped an acquire). Core waits it out at an open.
 
 - Transition-exclusivity checking now connects strict and tolerant map reads
   at known keys and carries equality through pure map reads and set membership.
@@ -408,6 +418,33 @@ them.
   transition pairs across Idle, Attached and Running without changing the
   terminal outcomes returned by ordinary dispatch.
 
+- A `delegate` whose helper finished its turn no longer loses the result
+  when the helper's retirement is slow. The call waits for that retirement
+  only as long as its own wait allows (its wait, plus the time it gives a
+  helper's end). A retirement that had not returned by then made the call
+  answer `delegate_helper_ended` with `helper: end_pending` and no result:
+  the finished turn was only logged, and a session whose first `delegate`
+  ended that way got no manage scope over its implicit mob. Such a call now
+  returns the helper's result. The result carries `helper: "end_pending"`
+  and a `system_notice` that says how to look at the helper
+  (`mob_check_member` answers `member_retired` once it is gone;
+  `mob_retire_member` retires it if it stays), it brings the manage scope as
+  every result does, so a session's first `delegate` gets it in this case
+  too, and the retirement goes on without the call. The caller gets no later
+  notice of the helper's end: the helper only stops being named in its peers
+  listing. A deployment that configures nothing sees a difference only where
+  a finished result was thrown away: a call whose helper's retirement
+  returns while it waits answers the result it always answered, with no
+  `helper` field, and a call whose wait ends before the helper's turn has
+  completed answers as before. A call whose helper's turn failed still
+  answers once the helper's retirement has returned. For Rust callers,
+  `DelegationExecutionService::execute_within` returns the completed outcome
+  in that case too, and the new
+  `DelegationExecutionOutcome::helper_retirement()` says what became of the
+  helper (`DelegationHelperRetirement::Retired`, `Failed` or `Pending`; the
+  serialized outcome gains `retirement_pending: true` in the `Pending` case
+  only).
+
 - Replaying the same `RecoverRosterMemberRetiring` signal now leaves the
   complete member state and topology epoch unchanged. The first recovery
   still marks the member retiring and advances the epoch once. This corrects
@@ -501,27 +538,24 @@ them.
   create left nothing or everything. The stored events, their order and
   their cursors are unchanged.
 
-- An agent that is shown none of the work order tools is no longer given the
-  `work-orders` text. The text was matched to a build by the tools the build
-  mounts, so a mob member whose profile denies all nine order tools
-  (`tools.deny`), a session whose launch policy denies them or admits other
-  tools only, and a spawned member whose inherited tool filter leaves them
-  out were still told how to use tools they do not have: in the first
-  prompt, or as a skill-context block at the next fresh run. The match now
-  also reads what the model is shown: the build's own tool policy, and the
-  tool filter a spawned member inherits from the agent that spawned it
-  (`delegate`, or `mob_spawn_member` with a `tooling`). Where these leave
-  the model none of the nine, the session is not given the text and holds no
-  record of it, and a session that was owed the text and not yet given it
-  reads `not_applicable`. A build that mounts the eight tools the text names
-  (seven of the nine and `workgraph_add_evidence`) and shows the model at
-  least one of the nine is given the text as before. A session that already
-  holds the text keeps it: nothing is taken out of a transcript. A session
-  that was told nothing and is shown the tools by a later build is given the
-  text at its next fresh run; on a governed runtime, where it existed before
-  the text was due, it reads `unavailable` with `governed_host`. A tool
-  grant gate, a filter staged for the session and a read-only declaration do
-  not change the match.
+- A voice channel keeps working after the provider hands over a request on
+  a user turn that holds no words. The voice provider opens a user turn for
+  every piece of input transcript, also one without words (a lone space
+  that arrives after the model began to answer), and it can create a
+  delegation while that turn is open. Such a delegation was joined to the
+  wordless turn and refused, since it carried no request, and the turn it
+  ended stayed open. From that moment the channel refused every later turn
+  of the call: nothing more of the conversation reached the session's
+  transcript, the user turns spoken afterwards were dropped when the
+  channel closed, and the request itself (a spoken correction to work in
+  progress, for example) never ran although the voice had acknowledged it.
+  Now:
+  - A delegation created on a user turn without words carries the user's
+    last finished request, as a delegation created after the model spoke
+    does, and runs. A user turn without words is never taken as a
+    delegation's request.
+  - A delegation that is refused for any reason still ends the user turn it
+    was joined to, so the call and its transcript continue.
 
 - Replayed assistant transcript deltas for discarded realtime responses are
   ignored as duplicates instead of returning an ambiguous-transition error.
@@ -783,6 +817,28 @@ them.
   calls are refused), and says that an earlier release refuses to build a
   member whose deny list holds these names. The tools and their behaviour
   are unchanged.
+
+- An agent that is shown none of the work order tools is no longer given the
+  `work-orders` text. The text was matched to a build by the tools the build
+  mounts, so a mob member whose profile denies all nine order tools
+  (`tools.deny`), a session whose launch policy denies them or admits other
+  tools only, and a spawned member whose inherited tool filter leaves them
+  out were still told how to use tools they do not have: in the first
+  prompt, or as a skill-context block at the next fresh run. The match now
+  also reads what the model is shown: the build's own tool policy, and the
+  tool filter a spawned member inherits from the agent that spawned it
+  (`delegate`, or `mob_spawn_member` with a `tooling`). Where these leave
+  the model none of the nine, the session is not given the text and holds no
+  record of it, and a session that was owed the text and not yet given it
+  reads `not_applicable`. A build that mounts the eight tools the text names
+  (seven of the nine and `workgraph_add_evidence`) and shows the model at
+  least one of the nine is given the text as before. A session that already
+  holds the text keeps it: nothing is taken out of a transcript. A session
+  that was told nothing and is shown the tools by a later build is given the
+  text at its next fresh run; on a governed runtime, where it existed before
+  the text was due, it reads `unavailable` with `governed_host`. A tool
+  grant gate, a filter staged for the session and a read-only declaration do
+  not change the match.
 
 - The WorkGraph reference and the stock `workgraph-workflow` skill say how a
   `blocked` item ends. It holds no claim and cannot take one, so it is closed

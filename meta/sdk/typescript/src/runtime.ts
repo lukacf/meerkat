@@ -250,6 +250,7 @@ import {
   parseAgentMemoryKeepResult,
   parseAgentMemoryUpdateResult,
   parseAgentMemoryManifestResult,
+  parsePendingMemoryPromotionsResult,
   parseMemoryStoreInfo,
   parseMemoryIndexResult,
   parseCallToolResult,
@@ -357,6 +358,7 @@ import {
   type MemoryQueryResult,
   type AgentMemoryRecord,
   type AgentMemoryRecordMeta,
+  type PendingMemoryPromotion,
   type AgentMemoryForgetResult,
   type AgentMemoryPurgeResult,
   type AgentMemoryVerdictsPage,
@@ -5750,6 +5752,30 @@ export class MobHandle {
     return [...result.records];
   }
 
+  /**
+   * List the promotions into shared memory that wait on a gate. A steward
+   * dream that judges a note fit for a mob's shared memory raises a gate;
+   * the promotion is committed only when the gate is approved
+   * (`gatingDecide`, as the approver the gate names where it names one).
+   * Each entry carries the gate's id, the approver it names and its
+   * deadline, the steward's rationale and the source whole, oldest first.
+   * A timeout approves nothing.
+   *
+   * The sources and rationales are content agents wrote, possibly from
+   * sessions that read untrusted material: show them as data, and do not
+   * paste them into an agent's ordinary input.
+   */
+  async pendingAgentMemoryPromotions(
+    options: { realm?: string } = {},
+  ): Promise<PendingMemoryPromotion[]> {
+    const params: Record<string, unknown> = {};
+    if (options.realm !== undefined) params.realm = options.realm;
+    const result = parsePendingMemoryPromotionsResult(
+      await this._runtime._rpc("meta/agent_memory/pending_promotions", params),
+    );
+    return [...result.promotions];
+  }
+
   // -- Tools --------------------------------------------------------------
 
   async callTool(
@@ -5799,6 +5825,13 @@ export class MobHandle {
     return (entries as unknown[]).map(parseGatingPendingEntry);
   }
 
+  /**
+   * Approve, reject or escalate a pending gating action. A request that
+   * names an approver takes that approver's decision only: a decision made
+   * as another id is refused with an `RpcError` whose `data` is
+   * `{ kind: "approver_mismatch" }`. Tell the refusal apart by that kind,
+   * not by the message.
+   */
   async gatingDecide(
     pendingId: string,
     decision: string,

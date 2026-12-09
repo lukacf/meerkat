@@ -251,8 +251,11 @@ them.
   WorkGraph tools keeps that order, and the time recorded for a WorkGraph
   call, and its deadline, now run from the response's dispatch: they
   include the call's wait for the WorkGraph calls before it. A call cut by
-  its deadline lets the next one start while its write may still complete
-  behind it. A host that hands the bare tool surface to an agent, with no
+  its deadline while a write of it is under way in the store keeps its
+  place until that write has been made and told, so the session's next
+  WorkGraph call is applied after it; a call cut at any other point lets
+  the next one start at once. A host that hands the bare tool surface to an
+  agent, with no
   such adapter, gets no order: the store work of a response's calls then
   runs at the same time. What changes for a caller: a deadline or an abort
   can now end the caller while its transaction is still running; before,
@@ -470,6 +473,24 @@ them.
   `NotExternallyAddressable` for missing external or peer-only internal
   delivery, with `StaleSessionBinding` reserved for the remaining stale-session
   cases.
+- A WorkGraph write that is made after its caller was dropped is told as
+  every other write is. On the SQLite store a write runs on a blocking
+  thread, so a caller can be dropped while it waits there (a tool call past
+  its deadline, an aborted task, an interrupted run) and the write is then
+  made behind it. Such a write was told to nobody: not to the host's commit
+  observer, and an order step not to the host of the exchange that carries
+  its order (`WorkOrderHostFacts::exchange_order_moved`), so a pursuer's
+  turn or a carried order waited for the item's next write or the host's
+  next start. A write and its notices are now one unit: when its caller is
+  dropped, the rest of the unit runs on a task of its own, on the runtime
+  the call began on, and gives the notices. Nothing is told for a write
+  that was not made, a call dropped before its store write still writes
+  nothing, and a unit dropped where nothing can run it on (it began with no
+  tokio runtime, or its runtime is shutting down) is dropped as before, so
+  that the host's next start asks again. The unit holds for every store:
+  where a store call can be dropped while it waits without having begun
+  its write (the Memory store waiting for its own lock), the write of a cut
+  call is now made and told, where it was not made before.
 - A wait's deadline now wakes the holder of the item when the holder's claim
   names it by its name alone. A member that claims an item as itself writes
   an agent owner key that holds its name and no mob

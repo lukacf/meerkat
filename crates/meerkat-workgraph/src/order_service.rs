@@ -3036,13 +3036,40 @@ impl WorkGraphService {
     /// host that mirrors that half has to hear of. That is one read by the
     /// item after the commit; a store that fails it tells nothing more, and
     /// the committed step stands.
+    ///
+    /// The commit and those notices are one unit
+    /// ([`WorkGraphService::unit`]): a caller that is dropped while the
+    /// store call waits does not take the notices with it. What the step
+    /// reads before it is written (the mark of its item write) is outside
+    /// the unit and ends with the caller.
     async fn commit_step_held(
         &self,
         step: WorkOrderStepCommit,
         held: Vec<WorkOrderHostAnswer>,
     ) -> Result<WorkOrderStepOutcome, WorkOrderError> {
-        let mut carried_by = exchanges_carrying(&step);
+        let carried_by = exchanges_carrying(&step);
         let handed_on = local_order_items(&step);
+        let mut step = self.with_the_item_write_mark(step).await;
+        // A lapse or expiry observed during a caller's input still checks
+        // that caller's reach. The host's own withdrawal binds no party.
+        step.item_reader = self.bound_actor().map(|_| self.audience_grant().clone());
+        self.unit(move |service| async move {
+            service
+                .committed_step_and_its_notices(step, held, carried_by, handed_on)
+                .await
+        })
+        .await
+    }
+
+    /// The unit of [`Self::commit_step_held`]: the commit of the step as it
+    /// was prepared, and the notices of a step that committed.
+    async fn committed_step_and_its_notices(
+        &self,
+        step: WorkOrderStepCommit,
+        held: Vec<WorkOrderHostAnswer>,
+        mut carried_by: Vec<WorkExchangeId>,
+        handed_on: Vec<(WorkOrderScope, WorkItemId)>,
+    ) -> Result<WorkOrderStepOutcome, WorkOrderError> {
         let outcome = self.commit_step_in_hold(step, held).await?;
         if let WorkOrderStepOutcome::Committed(committed) = &outcome
             && let Some(item) = &committed.item
@@ -3134,13 +3161,15 @@ impl WorkGraphService {
         }
     }
 
-    /// The commit of [`Self::commit_step_held`], with no notice.
+    /// The commit of [`Self::commit_step_held`], with no notice, of a step
+    /// that carries its mark already.
     ///
     /// A step that rewrites an existing item is an item write of this
     /// service like any other, and owes the attention weighing ledger what
     /// every such write owes it. Where the host bound this value to a
     /// caller ([`Self::for_caller`]) the step carries that caller's mark
-    /// ([`Self::item_write_mark`], read at the step's own clock), and the
+    /// ([`Self::item_write_mark`], read at the step's own clock, before the
+    /// step is handed here), and the
     /// store makes it in the step's one commit, in front of the step's
     /// stops of the item's bindings. A step of a value bound to no caller
     /// carries none, as an item write of such a value carries none: a step
@@ -3165,10 +3194,6 @@ impl WorkGraphService {
     ) -> Result<WorkOrderStepOutcome, WorkOrderError> {
         let realm_id = step.order.realm_id.clone();
         let namespace = step.order.namespace.clone();
-        let mut step = self.with_the_item_write_mark(step).await;
-        // A lapse or expiry observed during a caller's input still checks
-        // that caller's reach. The host's own withdrawal binds no party.
-        step.item_reader = self.bound_actor().map(|_| self.audience_grant().clone());
         let store = self.order_step_store();
         if held.is_empty() {
             let outcome = store.commit_order_step(step).await?;

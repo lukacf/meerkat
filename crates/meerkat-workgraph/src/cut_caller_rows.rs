@@ -25,7 +25,9 @@ use meerkat_core::SessionId;
 use meerkat_core::store_work::{StoreWorkOwner, with_store_work_owner};
 use serde_json::json;
 
-use crate::store_worker_rows::{HANG_GUARD, SETTLE, cut_while_its_write_waits, opened};
+use crate::store_worker_rows::{
+    HANG_GUARD, HeldWriteLock, SETTLE, Through, cut_while_its_write_waits, opened,
+};
 use crate::{
     AttentionBindingRequest, AttentionPauseRequest, AttentionTargetRealmResolver,
     ClaimWorkItemRequest, CloseWorkItemRequest, CreateWorkItemRequest, GoalCreateRequest,
@@ -122,7 +124,12 @@ impl Observed {
         W: Future<Output = Answer> + Send + 'static,
         Answer: Send + 'static,
     {
-        cut_while_its_write_waits(&self.runtime, &self.path, write(self.service.clone()));
+        cut_while_its_write_waits(
+            &self.runtime,
+            &self.path,
+            Through::TheService,
+            write(self.service.clone()),
+        );
     }
 
     fn item(&self, id: &WorkItemId) -> WorkItem {
@@ -331,7 +338,10 @@ fn a_write_whose_caller_stays_is_told_exactly_once() {
 /// A cut call whose store call writes nothing tells nothing. A create under
 /// a key that already admitted an item is answered that item and makes no
 /// second one; with its caller dropped in the store call it still makes
-/// none, and the observer hears nothing of it.
+/// none, and the observer hears nothing of it. A claim that names a
+/// revision the item is not at is refused by the store inside its write;
+/// with its caller dropped there it is still refused, the item is as it
+/// was, and the observer hears nothing of it either.
 #[test]
 fn a_cut_call_that_writes_nothing_tells_nothing() {
     let observed = Observed::new();
@@ -345,6 +355,7 @@ fn a_cut_call_that_writes_nothing_tells_nothing() {
     assert_eq!(made.len(), 1, "the key admitted one item");
     assert_eq!(observed.recorder.taken(), [Told::of_item(&made[0])]);
 
+    // The repeat under the key.
     let again = key();
     observed
         .cut(|service| async move { service.create_idempotent(again, titled("an item")).await });
@@ -353,6 +364,112 @@ fn a_cut_call_that_writes_nothing_tells_nothing() {
     assert!(
         told.is_empty(),
         "nothing is told of a call that wrote nothing: {told:?}"
+    );
+
+    // A claim at a revision the item is not at.
+    let mut stale = claimed_by_a_worker(&made[0]);
+    stale.expected_revision += 1;
+    observed.cut(|service| async move { service.claim(stale).await });
+    assert_eq!(observed.items(), made, "the refused claim wrote nothing");
+    let told = observed.recorder.taken();
+    assert!(
+        told.is_empty(),
+        "nothing is told of a write the store refused: {told:?}"
+    );
+}
+
+/// Records what its caller's store work owner counted at the moment it was
+/// told of a write.
+struct CountsWhenTold {
+    owner: StoreWorkOwner,
+    counted: Mutex<Vec<usize>>,
+}
+
+impl CountsWhenTold {
+    fn taken(&self) -> Vec<usize> {
+        std::mem::take(&mut *self.counted.lock().expect("the recorded counts"))
+    }
+}
+
+impl WorkGraphCommitObserver for CountsWhenTold {
+    fn committed(&self, _notice: WorkGraphCommitNotice) {
+        self.counted
+            .lock()
+            .expect("the recorded counts")
+            .push(self.owner.in_flight());
+    }
+}
+
+/// The rest of a cut write is counted by its caller's store work owner
+/// until its notices are given, so a host that waits for the owner is past
+/// the notices when the count is zero. The observer here reads the count
+/// when it is told: one for a cut write (the rest of its unit; its store
+/// call has returned by then), and none for a write whose caller stayed.
+#[test]
+fn a_cut_write_is_told_while_its_callers_owner_still_counts_it() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("a runtime of two workers");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("workgraph.sqlite3");
+    let owner = StoreWorkOwner::new();
+    let observer = Arc::new(CountsWhenTold {
+        owner: owner.clone(),
+        counted: Mutex::default(),
+    });
+    let service = WorkGraphService::with_scope(opened(&path), "realm", WorkNamespace::default())
+        .with_commit_observer(observer.clone());
+
+    // A write whose caller stays.
+    runtime
+        .block_on(with_store_work_owner(owner.clone(), {
+            let service = service.clone();
+            async move { service.create(titled("its caller stays")).await }
+        }))
+        .expect("the create");
+    assert_eq!(observer.taken(), [0], "a write whose caller stayed");
+
+    // A write whose caller is dropped while it waits for the write lock.
+    let held = HeldWriteLock::take(&path);
+    let caller = runtime.spawn(with_store_work_owner(owner.clone(), async move {
+        service.create(titled("its caller is cut")).await
+    }));
+    let began = Instant::now();
+    while owner.in_flight() == 0 {
+        assert!(
+            began.elapsed() < HANG_GUARD,
+            "the write was handed to a blocking thread"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(SETTLE);
+    caller.abort();
+    assert!(
+        runtime
+            .block_on(caller)
+            .is_err_and(|ended| ended.is_cancelled()),
+        "the caller is gone"
+    );
+    assert_eq!(
+        owner.in_flight(),
+        2,
+        "the store call and the rest of the unit are counted"
+    );
+    assert!(
+        observer.taken().is_empty(),
+        "nothing is told before the write"
+    );
+
+    held.release();
+    runtime
+        .block_on(async { tokio::time::timeout(HANG_GUARD, owner.settled()).await })
+        .expect("the write ends once the lock is free");
+    assert_eq!(
+        observer.taken(),
+        [1],
+        "the write was told while the rest of its unit was still counted"
     );
 }
 

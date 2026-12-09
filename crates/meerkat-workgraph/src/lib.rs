@@ -100,6 +100,7 @@ mod wait;
 mod wait_host;
 mod wait_machine;
 mod wait_status;
+mod write_unit;
 
 pub use attention_ledger_opt_in::{
     AttentionContinuityWitnessPlace, AttentionLedgerHost, AttentionLedgerOptIn,

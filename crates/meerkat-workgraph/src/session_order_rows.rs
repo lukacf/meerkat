@@ -11,8 +11,10 @@
 //! The adapter a session's WorkGraph tools are wrapped in keeps the order:
 //! a call through it is made once every earlier call through it has its
 //! answer. The rows hold it to that, and to what the order must not cost: a
-//! call that is cut, whether it had the place or waited for it, does not
-//! hold the calls behind it, and the calls of another session do not wait.
+//! call that is cut while it waits for its place holds nobody, a call that
+//! is cut while a write of it is under way keeps the place only until that
+//! write has been made and told, and the calls of another session do not
+//! wait.
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
@@ -244,11 +246,12 @@ async fn the_calls_one_task_makes_through_a_sessions_tools_are_applied_in_their_
     assert_eq!(seen["revision"], json!(revision + a_claim_adds + 1));
 }
 
-/// A call that is cut does not hold the calls behind it, whether it had
-/// the place or waited for it; and the write of a call that was cut while
-/// it had the place may still be made behind the next call.
+/// A call that is cut while it waits for the place leaves the line and
+/// holds nobody. A call that is cut while it has the place and a write of
+/// it is under way keeps the place until that write has been made: the call
+/// behind it is answered after the write and sees it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_call_that_is_cut_does_not_hold_the_calls_behind_it() {
+async fn a_cut_call_holds_the_calls_behind_it_only_while_its_write_is_under_way() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("workgraph.sqlite3");
     let store = opened(&path);
@@ -264,7 +267,7 @@ async fn a_call_that_is_cut_does_not_hold_the_calls_behind_it() {
             call(
                 tools.as_ref(),
                 "workgraph_update",
-                retitled(&id, revision, "written behind the next call"),
+                retitled(&id, revision, "written before the next call"),
             )
             .await
         }
@@ -295,34 +298,30 @@ async fn a_call_that_is_cut_does_not_hold_the_calls_behind_it() {
         "the call that had the place is gone"
     );
 
-    // The read behind both is answered, while the row still holds the
-    // file's write lock and the cut write still waits for it.
-    let seen = tokio::time::timeout(PROMPTLY, waits_behind_both)
+    // The write of the cut call still waits for the file's write lock, and
+    // it keeps the place: the read behind it is not answered in front of
+    // it.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !waits_behind_both.is_finished(),
+        "the call behind the cut write waits for that write"
+    );
+
+    // Once the lock is free the cut write is made. The read behind it is
+    // answered then, and sees it; the call that was cut while it waited
+    // held nobody.
+    held.release();
+    let seen = tokio::time::timeout(HANG_GUARD, waits_behind_both)
         .await
-        .expect("the call behind the cut calls is answered")
+        .expect("the call behind the cut write is answered once the write is made")
         .expect("its task")
         .expect("the read")["item"]
         .clone();
-    assert_eq!(
-        seen["title"],
-        json!("before the cut write"),
-        "the cut write is not made yet"
-    );
-    assert_eq!(
-        owner.in_flight(),
-        1,
-        "the cut write still waits on its blocking thread"
-    );
-
-    // Once the lock is free the cut write is made, behind the call that
-    // was answered after it.
-    held.release();
-    tokio::time::timeout(HANG_GUARD, owner.settled())
+    assert_eq!(seen["title"], json!("written before the next call"));
+    assert_eq!(seen["revision"], json!(revision + 1));
+    tokio::time::timeout(PROMPTLY, owner.settled())
         .await
-        .expect("the cut write ends once the lock is free");
-    let after = read(tools.as_ref(), &id).await;
-    assert_eq!(after["title"], json!("written behind the next call"));
-    assert_eq!(after["revision"], json!(revision + 1));
+        .expect("the store work of the cut call has ended");
 }
 
 /// The write of a call that is cut while it has the place is made, and

@@ -159,10 +159,11 @@ const MODEL: &str = "claude-sonnet-4-5";
 const ENDPOINT: &str = "https://governed-host-job-end.invalid/messages";
 /// The tools the host's operation owner permits the agent.
 const PERMITTED_TOOLS: [&str; 2] = ["shell", "shell_job_status"];
-/// The timeout of a job a chain row holds until a file exists: far past the
-/// row's own length. The shell's default for a background job is 30 seconds,
-/// which a slow run of the row outlasts: the held job then ends by its
-/// timeout, and that end is read as the end the row was waiting for.
+/// The timeout of a job a row holds until a file exists: far past the row's
+/// own length. Every job of this file is such a job. The shell's default for
+/// a background job is 30 seconds, which a slow run of a row outlasts: the
+/// held job then ends by its timeout, and that end is read as the end the
+/// row was waiting for.
 const HELD_JOB_TIMEOUT_SECS: u64 = 300;
 /// How long a chain row follows its chain: the bound the rows always had on
 /// it. A link of the chain is waited for until it shows, however long a
@@ -1454,16 +1455,15 @@ impl Governed {
 
     /// The agent starts one background job by its own `shell` call in a
     /// governed turn; the job's id from the call's answer as the model was
-    /// sent it.
+    /// sent it. `command` waits for a file its row writes ([`held_job`]):
+    /// the row lets the job go once the turn that started it is over, so the
+    /// job's end finds the agent idle. An end committed before its start
+    /// turn's last model call is told in that turn, and nothing is handed
+    /// over for it.
     async fn start_job(&self, call_id: &str, command: &str) -> String {
-        self.start_job_with(call_id, json!({ "command": command, "background": true }))
-            .await
-    }
-
-    /// [`Self::start_job`] with the whole `shell` call given.
-    async fn start_job_with(&self, call_id: &str, call: Value) -> String {
         let row = self.row;
-        self.stand_in.push(call_id, "shell", call);
+        self.stand_in
+            .push(call_id, "shell", held_background_job(command));
         let outcome = self.prompt("start the job, then wait for it").await;
         assert_eq!(
             outcome, "completed",
@@ -2072,10 +2072,7 @@ async fn a_governed_chain_of_job_end_turns_stops_at_eight_and_a_prompt_reopens_i
     let from = realm.now();
     let first_release = realm.dir().join("CHAIN-FIRST-GO");
     let first_job = realm
-        .start_job_with(
-            "a4_start",
-            held_background_job(&held_job(&first_release, "chained")),
-        )
+        .start_job("a4_start", &held_job(&first_release, "chained"))
         .await;
 
     // The chain runs until an end starts no run: the first job's end, then
@@ -2146,10 +2143,7 @@ async fn a_governed_chain_of_job_end_turns_stops_at_eight_and_a_prompt_reopens_i
     let again_from = realm.now();
     let again_release = realm.dir().join("AGAIN-GO");
     let again = realm
-        .start_job_with(
-            "a4_again",
-            held_background_job(&held_job(&again_release, "after-the-prompt")),
-        )
+        .start_job("a4_again", &held_job(&again_release, "after-the-prompt"))
         .await;
     // The job ends once its start turn is over, so its end finds the agent
     // idle and is not told inside that turn.
@@ -2876,9 +2870,19 @@ async fn governed_host_first_life_child() {
         Life::First { delivery: false },
     )
     .await;
+    let release = root.join("CHILD-JOB-GO");
     let job_id = first
-        .start_job("child_start", &format!("sleep 0.3; printf {CHILD_TOKEN}"))
+        .start_job("child_start", &held_job(&release, CHILD_TOKEN))
         .await;
+    // The job ends once its start turn is over, so its end finds the agent
+    // idle and is handed over: an end told inside that turn commits no row.
+    assert!(
+        first
+            .no_run_in_flight_by(0, Instant::now() + TURN_BOUND)
+            .await,
+        "the start turn did not end while its job was held"
+    );
+    std::fs::write(&release, b"go").expect("let the job go");
     let continuation = first
         .job_end_continuation_within(&job_id, JOB_END_BOUND, |status| {
             status.starts_with("Pending")

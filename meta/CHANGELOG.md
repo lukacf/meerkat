@@ -651,8 +651,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   working. A reply the gateway did not accept already waited for that
   read; where a refresh was asked for during it (the page became visible
   again, or a host asked), its refusal was shown while the list was read
-  once more, with the same dead buttons, and that is repaired with it. On
-  a slow read the words of such a refusal come as late as the read. A host
+  once more, with the same dead buttons, and that is repaired with it.
+  Left as it was: a reply whose answer was lost reads as not confirmed at
+  once, and so does a retry of it that was not sent, and until the list
+  has been read again the buttons of such a card do nothing. On a slow
+  read the words of a refusal that waits come as late as the read. A host
   that embeds the Console's question set or alert resource (the
   `console-core` package of this repository) sees the decision's `phase`
   stay `submitting` until then, and `refused` after it.

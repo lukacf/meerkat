@@ -37,6 +37,99 @@ fn next_execution_authority_id() -> u64 {
     NEXT_EXECUTION_AUTHORITY_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Each composed child listed once per listing.
+///
+/// A listing is one synchronous computation of a composing dispatcher's
+/// catalog: it starts at the outermost [`ToolGateway::live_catalog_for_dispatcher`]
+/// call on this thread and ends when that call returns. Inside it, a child
+/// that was already listed is answered with what it listed, so a composing
+/// child asked for both its catalog and its list does not list its own
+/// children twice, and the asks of one call grow with the composed levels by
+/// addition, not by doubling.
+///
+/// Nothing outlives the listing: when the outermost call returns (or
+/// unwinds) every recorded child is dropped. Two listings never share an
+/// answer, so a later listing (the second fingerprint of a fenced
+/// resolution, the next call) sees what each child lists then. The record
+/// holds a reference to each child it names, so no other dispatcher can take
+/// a recorded child's address while the listing lasts.
+mod listing_once {
+    use crate::AgentToolDispatcher;
+    use crate::tool_catalog::ToolCatalogEntry;
+    use std::cell::RefCell;
+    use std::sync::Arc;
+
+    type Listed = (Arc<dyn AgentToolDispatcher>, Arc<[ToolCatalogEntry]>);
+
+    struct Listing {
+        depth: usize,
+        listed: Vec<Listed>,
+    }
+
+    thread_local! {
+        static LISTING: RefCell<Listing> = const {
+            RefCell::new(Listing {
+                depth: 0,
+                listed: Vec::new(),
+            })
+        };
+    }
+
+    /// Open while a child is being listed; the outermost one ends the listing.
+    struct Open;
+
+    impl Open {
+        fn enter() -> Self {
+            LISTING.with(|listing| listing.borrow_mut().depth += 1);
+            Self
+        }
+    }
+
+    impl Drop for Open {
+        fn drop(&mut self) {
+            let ended = LISTING.with(|listing| {
+                let mut listing = listing.borrow_mut();
+                listing.depth = listing.depth.saturating_sub(1);
+                if listing.depth == 0 {
+                    std::mem::take(&mut listing.listed)
+                } else {
+                    Vec::new()
+                }
+            });
+            // The children are released after the record's borrow ends.
+            drop(ended);
+        }
+    }
+
+    /// What `child` lists in the current listing, listing it with `list`
+    /// only the first time.
+    pub(super) fn listed(
+        child: &Arc<dyn AgentToolDispatcher>,
+        list: fn(&dyn AgentToolDispatcher) -> Arc<[ToolCatalogEntry]>,
+    ) -> Arc<[ToolCatalogEntry]> {
+        let recorded = LISTING.with(|listing| {
+            listing
+                .borrow()
+                .listed
+                .iter()
+                .find(|(listed, _)| std::ptr::addr_eq(Arc::as_ptr(listed), Arc::as_ptr(child)))
+                .map(|(_, entries)| Arc::clone(entries))
+        });
+        if let Some(entries) = recorded {
+            return entries;
+        }
+        let _open = Open::enter();
+        let entries = list(child.as_ref());
+        LISTING.with(|listing| {
+            listing
+                .borrow_mut()
+                .listed
+                .push((Arc::clone(child), Arc::clone(&entries)));
+        });
+        entries
+    }
+}
+
 /// Entry for a dispatcher in the gateway.
 struct DispatcherEntry {
     dispatcher: Arc<dyn AgentToolDispatcher>,
@@ -157,9 +250,18 @@ impl ToolGateway {
     /// child's own catalog entry of that name (the default where the child
     /// states none), so a composition above the child still holds the modes
     /// the tool's owner resolves.
+    ///
+    /// Within one listing each child is listed once ([`listing_once`]): a
+    /// child that is not exact is asked for its catalog and its list, and a
+    /// composing child answers each by listing its own children, so without
+    /// that the asks would double with every composed level.
     fn live_catalog_for_dispatcher(
-        dispatcher: &dyn AgentToolDispatcher,
+        dispatcher: &Arc<dyn AgentToolDispatcher>,
     ) -> Arc<[ToolCatalogEntry]> {
+        listing_once::listed(dispatcher, Self::list_child)
+    }
+
+    fn list_child(dispatcher: &dyn AgentToolDispatcher) -> Arc<[ToolCatalogEntry]> {
         if dispatcher.tool_catalog_capabilities().exact_catalog {
             return dispatcher.tool_catalog();
         }
@@ -381,7 +483,7 @@ impl ToolGatewayBuilder {
 
         for dispatcher in self.dispatchers {
             let entry_index = entries.len();
-            let frozen_catalog = ToolGateway::live_catalog_for_dispatcher(dispatcher.as_ref());
+            let frozen_catalog = ToolGateway::live_catalog_for_dispatcher(&dispatcher);
             for entry in frozen_catalog.iter() {
                 let name = entry.tool.tool_name();
                 if routing.insert(name, entry_index).is_some() {
@@ -645,8 +747,7 @@ impl AgentToolDispatcher for ToolGateway {
         let mut seen = std::collections::HashSet::new();
         let mut result = Vec::new();
         for (entry_index, entry) in self.entries.iter().enumerate() {
-            for catalog_entry in Self::live_catalog_for_dispatcher(entry.dispatcher.as_ref()).iter()
-            {
+            for catalog_entry in Self::live_catalog_for_dispatcher(&entry.dispatcher).iter() {
                 // Build-known names are listed only from their recorded owner;
                 // the typed routing table — not catalog iteration order — owns
                 // which dispatcher's entry represents the name.
@@ -881,12 +982,12 @@ impl DynamicToolComposite {
     }
 
     fn live_catalog_for_dispatcher(
-        dispatcher: &dyn AgentToolDispatcher,
+        dispatcher: &Arc<dyn AgentToolDispatcher>,
     ) -> Arc<[ToolCatalogEntry]> {
         ToolGateway::live_catalog_for_dispatcher(dispatcher)
     }
 
-    fn entry_routing(dispatcher: &dyn AgentToolDispatcher, name: &str) -> EntryRouting {
+    fn entry_routing(dispatcher: &Arc<dyn AgentToolDispatcher>, name: &str) -> EntryRouting {
         Self::live_catalog_for_dispatcher(dispatcher)
             .iter()
             .find(|catalog_entry| catalog_entry.tool.name == name)
@@ -905,7 +1006,7 @@ impl DynamicToolComposite {
         let mut owner: Option<&dyn AgentToolDispatcher> = None;
         for dispatcher in &self.dispatchers {
             if matches!(
-                Self::entry_routing(dispatcher.as_ref(), name),
+                Self::entry_routing(dispatcher, name),
                 EntryRouting::NotSurfaced
             ) {
                 continue;
@@ -921,7 +1022,7 @@ impl DynamicToolComposite {
     fn resolve_live_routing(&self, name: &str) -> Result<DynamicRouting<'_>, ToolError> {
         let mut surfaced: Option<(usize, &dyn AgentToolDispatcher, EntryRouting)> = None;
         for (owner_index, dispatcher) in self.dispatchers.iter().enumerate() {
-            match Self::entry_routing(dispatcher.as_ref(), name) {
+            match Self::entry_routing(dispatcher, name) {
                 EntryRouting::NotSurfaced => {}
                 routing => {
                     if surfaced.is_some() {
@@ -944,7 +1045,7 @@ impl DynamicToolComposite {
         let mut counts: HashMap<ToolName, usize> = HashMap::new();
         let mut result = Vec::new();
         for dispatcher in &self.dispatchers {
-            for entry in Self::live_catalog_for_dispatcher(dispatcher.as_ref()).iter() {
+            for entry in Self::live_catalog_for_dispatcher(dispatcher).iter() {
                 *counts.entry(entry.tool.name.clone()).or_default() += 1;
                 result.push(entry.clone());
             }

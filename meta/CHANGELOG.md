@@ -1399,6 +1399,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     releases or carries is written there, and its event pump releases
     none.
   - An authoritative launch behaves as before.
+- A candidate launch no longer contacts the runtime hosts its gateway is
+  paired with, and no longer mints the gateway's signing key.
+  - Every launch started the task that probes each paired host when it is
+    due, as the gateway, and saves the whole pairing file after a probe
+    that is answered. A candidate started it too: it sent to every paired
+    host, and a candidate of a later release could rewrite the pairing
+    file of the directory the authoritative launch runs from. A candidate
+    now reads the pairings, probes no host and never saves the file. One
+    `candidate launch census` warning counts the pairings it leaves
+    unprobed. Through the Rust API a candidate refuses to pair a host
+    (`pair_runtime_host`), and a placement on a paired host
+    (`runtime_host_placement`) answers `NotAuthenticatedThisBoot` for as
+    long as the candidate runs, as it does on any launch before the host
+    has answered a probe.
+  - Over a state directory without a signing key a candidate minted one
+    and wrote it. It now mints none and runs with no signing identity
+    (one `candidate launch census` warning); the authoritative launch
+    mints the key at its next start.
+- A candidate launch refuses `meta/routing/resolve` with `-32047`
+  `candidate_launch`. A resolution is one call to the host's router
+  module, which a candidate no longer makes. `meta/routing/routes/list`
+  still answers.
+- A candidate launch writes no frame to the Console log of its own accord
+  and prunes no page of the Console audit log.
+  - Its registration with the Console projected its own Console events
+    into the log (a frame for its start, and the position of the event
+    source) and started the session-history pass over its members. It
+    starts none of that now: the Console's reads answer from the log as
+    the authoritative launch left it. One `candidate launch census`
+    warning says so.
+  - Not stopped yet: the pass over a session's history that a read of the
+    identity list, or of one identity, through the Console asks for. Where
+    a candidate's Console asks for one (for a member that is live in the
+    candidate), it runs as the authoritative launch's would and writes
+    what that pass writes.
+  - A change a person tries on a candidate's Console is still recorded in
+    the Console audit log, as a refusal. The append that closes a page no
+    longer removes older pages there: only the authoritative launch
+    prunes them.
+- The timeout of an approval whose deadline passed while no launch ran now
+  reaches the observers of gating resolutions. A launch applies such a
+  timeout as it restores its gating state, before any observer is
+  registered, and the notice was delivered to nobody. The notices of the
+  restore are now held for the first observer. It is told of them as it is
+  told of every end: once the state that records them is written, where
+  the launch keeps its gating state across restarts, and inside its
+  registration where the launch keeps that state in memory only.
 
 ### Security
 
@@ -1413,10 +1460,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Candidate launches. A gateway launched as a candidate
   (`mob_composition.authority = "candidate"`) refuses `meta/gating/evaluate`
-  in every risk tier with `-32047` (`candidate_launch`); it used to answer
-  every evaluation but an R3 action that named an approval route. A tool
-  that evaluates gating actions against a candidate gateway now gets that
-  refusal: send the evaluation to the authoritative launch.
+  in every risk tier, and `meta/routing/resolve`, with `-32047`
+  (`candidate_launch`); it used to answer every evaluation but an R3
+  action that named an approval route, and every resolution. A tool that
+  evaluates gating actions or resolves routes against a candidate gateway
+  now gets that refusal: send those calls to the authoritative launch.
 
 - Stdio gateways with members. A persistent `rpc_gateway` now keeps a
   record of every process a member's tool starts, in `tool_process_custody`

@@ -12,8 +12,13 @@
 //! warning tells its size, and the request it may have been meant for ends
 //! when its caller stops waiting.
 //!
-//! Every row runs with the clock paused: a wait that nothing can end is over
-//! at once, and a wait that something ends takes no time.
+//! Every stdio row that waits runs with the clock paused: a wait that
+//! nothing can end is over at once, and a wait that something ends takes no
+//! time.
+//!
+//! The last part of the file states the same for an answer over streamable
+//! HTTP and over legacy SSE, through the production clients against scripted
+//! servers on real sockets, where the clock cannot be paused.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::McpConnection;
@@ -345,13 +350,19 @@ impl Logged {
         self.lines_about_a_line("DEBUG")
     }
 
-    /// The logged lines of `level` that name a transport. A line's level is
-    /// its second word, after its time.
+    /// The logged lines of `level` that a transport of this crate wrote
+    /// about a line. A logged line's level is its second word, after its
+    /// time, and its origin is its third.
     fn lines_about_a_line(&self, level: &str) -> Vec<String> {
         self.text()
             .lines()
             .filter(|line| {
-                line.split_whitespace().nth(1) == Some(level) && line.contains("transport=")
+                let mut words = line.split_whitespace().skip(1);
+                words.next() == Some(level)
+                    && words
+                        .next()
+                        .is_some_and(|origin| origin.starts_with("meerkat_mcp::transport"))
+                    && line.contains("transport=")
             })
             .map(str::to_string)
             .collect()
@@ -363,6 +374,23 @@ impl Logged {
         assert!(
             !text.contains(SENTINEL) && !text.contains(RESERVED_NAMESPACE),
             "a log line holds part of a line this host did not decode:\n{text}"
+        );
+    }
+
+    /// Nothing of a line this host did not decode was logged by this crate.
+    /// For a row over real sockets, where the scripted server's own HTTP
+    /// stack logs too.
+    fn assert_this_crate_logged_nothing_of_a_line(&self) {
+        let text = self.text();
+        let told: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains(" meerkat_mcp::"))
+            .filter(|line| line.contains(SENTINEL) || line.contains(RESERVED_NAMESPACE))
+            .collect();
+        assert!(
+            told.is_empty(),
+            "a log line of this crate holds part of a line this host did not decode:\n{}",
+            told.join("\n")
         );
     }
 }
@@ -818,8 +846,17 @@ async fn stdio_connection(script: Script) -> (McpConnection, WrittenBack) {
 /// tool call with the fixed text and nothing of the answer; else what
 /// happened instead.
 async fn fixed_failure_of(connection: &McpConnection, tool: &str) -> Result<McpError, String> {
+    fixed_failure_within(connection, tool, LIMIT).await
+}
+
+/// [`fixed_failure_of`] for a call that must end within `limit`.
+async fn fixed_failure_within(
+    connection: &McpConnection,
+    tool: &str,
+    limit: Duration,
+) -> Result<McpError, String> {
     let args = json!({});
-    let Ok(outcome) = tokio::time::timeout(LIMIT, connection.call_tool(tool, &args)).await else {
+    let Ok(outcome) = tokio::time::timeout(limit, connection.call_tool(tool, &args)).await else {
         return Err(format!("{tool}: the call was still waiting"));
     };
     let error = match outcome {
@@ -1140,3 +1177,363 @@ pub(crate) async fn tool_calls_failed_over_stdio() -> Vec<(String, McpError)> {
 pub(crate) const TOLD: &str = FIXED_TEXT;
 /// What no such failure may show.
 pub(crate) const NEVER_SHOWN: [&str; 2] = [SENTINEL, RESERVED_NAMESPACE];
+
+// Streamable HTTP and legacy SSE.
+//
+// The rows below run through the production clients against scripted servers
+// on real sockets, so their waits are real. A call that must end at once has
+// `AT_ONCE`, far below any tool time limit and far above what a loaded host
+// needs; the calls of a row are made together, so a row whose calls all wait
+// takes one such wait.
+
+/// How long a call may take that must end at once.
+const AT_ONCE: Duration = Duration::from_secs(20);
+/// How long a caller waits for a call that nothing ends.
+const CALLERS_REAL_BOUND: Duration = Duration::from_secs(2);
+
+/// The road a tool call's answer takes to this host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Road {
+    /// Streamable HTTP, the call answered with an event stream that stays
+    /// open, as a server holds it until it has answered.
+    EventStream,
+    /// Streamable HTTP, the call answered with a JSON body.
+    JsonBody,
+    /// Legacy SSE: every answer comes over the connection's one event stream.
+    LegacySse,
+}
+
+impl Road {
+    /// The transport's name in what this host logs.
+    fn transport(self) -> &'static str {
+        match self {
+            Self::EventStream | Self::JsonBody => "streamable-http",
+            Self::LegacySse => "sse",
+        }
+    }
+}
+
+/// The lines of a scripted answer, without their line ends.
+fn lines_of(answer: &[u8]) -> impl Iterator<Item = &[u8]> {
+    answer
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+}
+
+/// A connection through the production client of `road` to a scripted
+/// server. Over streamable HTTP the handshake and tool discovery are answered
+/// with JSON bodies and the server has no stream of its own (GET answers
+/// 405).
+async fn http_connection(road: Road) -> McpConnection {
+    use axum::response::IntoResponse;
+    use futures::StreamExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let authority = listener.local_addr().unwrap().to_string();
+    let url = format!("http://{authority}/mcp");
+    let app = if road == Road::LegacySse {
+        let endpoint_event = format!("event: endpoint\ndata: http://{authority}/mcp/messages\n\n");
+        let (answers, unanswered) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let unanswered = Arc::new(Mutex::new(Some(unanswered)));
+        axum::Router::new().fallback(move |method: axum::http::Method, body: axum::body::Bytes| {
+            let answers = answers.clone();
+            let unanswered = unanswered.clone();
+            let endpoint_event = endpoint_event.clone();
+            async move {
+                if method == axum::http::Method::GET {
+                    let Some(pending) = unanswered.lock().unwrap().take() else {
+                        return axum::http::StatusCode::CONFLICT.into_response();
+                    };
+                    let messages = futures::stream::unfold(pending, |mut pending| async move {
+                        let line = pending.recv().await?;
+                        let mut event = b"event: message\ndata: ".to_vec();
+                        event.extend_from_slice(&line);
+                        event.extend_from_slice(b"\n\n");
+                        Some((event, pending))
+                    });
+                    let events = futures::stream::once(async move { endpoint_event.into_bytes() })
+                        .chain(messages)
+                        .map(Ok::<_, std::convert::Infallible>);
+                    return (
+                        [("content-type", "text/event-stream")],
+                        axum::body::Body::from_stream(events),
+                    )
+                        .into_response();
+                }
+                if let Ok(request) = serde_json::from_slice::<Value>(&body)
+                    && let Some(answer) = scripted_answer(&request, Script::default())
+                {
+                    for line in lines_of(&answer) {
+                        let _ = answers.send(line.to_vec());
+                    }
+                }
+                axum::http::StatusCode::ACCEPTED.into_response()
+            }
+        })
+    } else {
+        let post = move |body: axum::body::Bytes| async move {
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            let Some(answer) = scripted_answer(&request, Script::default()) else {
+                return axum::http::StatusCode::ACCEPTED.into_response();
+            };
+            let session = ("mcp-session-id", "s-1");
+            if road == Road::EventStream && request["method"] == "tools/call" {
+                let mut events = Vec::new();
+                for line in lines_of(&answer) {
+                    events.extend_from_slice(b"data: ");
+                    events.extend_from_slice(line);
+                    events.extend_from_slice(b"\n\n");
+                }
+                let held_open = futures::stream::once(async move { events })
+                    .chain(futures::stream::pending())
+                    .map(Ok::<_, std::convert::Infallible>);
+                (
+                    [("content-type", "text/event-stream"), session],
+                    axum::body::Body::from_stream(held_open),
+                )
+                    .into_response()
+            } else {
+                let body = lines_of(&answer).next().unwrap_or_default().to_vec();
+                ([("content-type", "application/json"), session], body).into_response()
+            }
+        };
+        axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(post)
+                .get(|| async { axum::http::StatusCode::METHOD_NOT_ALLOWED })
+                .delete(|| async { axum::http::StatusCode::OK }),
+        )
+    };
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let config = if road == Road::LegacySse {
+        McpServerConfig::sse(SERVER, url, Default::default())
+    } else {
+        McpServerConfig::streamable_http(SERVER, url, Default::default())
+    };
+    tokio::time::timeout(LIMIT, McpConnection::connect(&config))
+        .await
+        .expect("the connection is made")
+        .expect("the server accepts the handshake")
+}
+
+/// The names of the tools the scripted server answers with a reserved key.
+fn keyed_tools() -> Vec<String> {
+    Place::ALL
+        .into_iter()
+        .flat_map(|place| Member::ALL.map(|member| place.tool(member)))
+        .collect()
+}
+
+/// What each call of `tools`, made together, did instead of failing at once
+/// with the fixed text.
+async fn not_failed_at_once(connection: &McpConnection, tools: &[String]) -> Vec<String> {
+    futures::future::join_all(
+        tools
+            .iter()
+            .map(|tool| fixed_failure_within(connection, tool, AT_ONCE)),
+    )
+    .await
+    .into_iter()
+    .filter_map(Result::err)
+    .collect()
+}
+
+/// Which calls of `tools`, made together, ended by themselves before their
+/// caller stopped waiting, each with how it ended.
+async fn ended_by_themselves(connection: &McpConnection, tools: &[&'static str]) -> Vec<String> {
+    let args = json!({});
+    futures::future::join_all(tools.iter().map(|tool| {
+        let args = &args;
+        async move {
+            tokio::time::timeout(CALLERS_REAL_BOUND, connection.call_tool(tool, args))
+                .await
+                .ok()
+                .map(|ended| format!("{tool}: the call ended by itself: {ended:?}"))
+        }
+    }))
+    .await
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// Every answer in `tools` ends its call at once with the fixed failure on
+/// `road`, and the connection goes on serving.
+async fn every_answer_ends_its_call_on(road: Road, tools: Vec<String>) {
+    let connection = http_connection(road).await;
+    let wrong = not_failed_at_once(&connection, &tools).await;
+    assert!(
+        wrong.is_empty(),
+        "{road:?}: {} of {} calls did not fail at once with the fixed text:\n{}",
+        wrong.len(),
+        tools.len(),
+        wrong.join("\n")
+    );
+    assert_still_serving(&connection).await;
+    let _ = tokio::time::timeout(LIMIT, connection.close()).await;
+}
+
+/// Over a streamable HTTP event stream, a tool call whose answer uses a
+/// reserved key fails at once with the fixed text, whatever stands under the
+/// key and wherever the key is.
+#[tokio::test]
+async fn an_answer_that_uses_a_reserved_key_ends_its_call_on_a_streamable_http_event_stream() {
+    every_answer_ends_its_call_on(Road::EventStream, keyed_tools()).await;
+}
+
+/// Over a streamable HTTP JSON body, which this host decodes itself, the
+/// same holds for an answer that uses a reserved key and for one that cannot
+/// be decoded for another reason.
+#[tokio::test]
+async fn an_answer_this_host_does_not_decode_ends_its_call_on_a_streamable_http_json_body() {
+    let mut tools = keyed_tools();
+    tools.extend(
+        other_undecodable_answers(&json!(0))
+            .into_iter()
+            .map(|(name, _)| name.to_string()),
+    );
+    every_answer_ends_its_call_on(Road::JsonBody, tools).await;
+}
+
+/// Over legacy SSE, whose events this host decodes itself, the same holds
+/// for an answer that uses a reserved key and for one that cannot be decoded
+/// for another reason. (An event is text, so the cause that is no UTF-8 does
+/// not arise.)
+#[tokio::test]
+async fn an_answer_this_host_does_not_decode_ends_its_call_over_legacy_sse() {
+    let mut tools = keyed_tools();
+    tools.extend(["wrong_version".to_string(), "nested_too_deep".to_string()]);
+    every_answer_ends_its_call_on(Road::LegacySse, tools).await;
+}
+
+/// A known limit, pinned: the events of a streamable HTTP event stream are
+/// decoded by the protocol library, and an event that uses no reserved key
+/// and that it cannot decode for another reason is dropped there, as before.
+/// Its call ends when its caller stops waiting.
+#[tokio::test]
+async fn an_event_the_protocol_library_cannot_decode_for_another_reason_still_ends_no_call() {
+    let connection = http_connection(Road::EventStream).await;
+    let ended = ended_by_themselves(&connection, &["wrong_version", "nested_too_deep"]).await;
+    assert_eq!(ended, Vec::<String>::new());
+    assert_still_serving(&connection).await;
+    let _ = tokio::time::timeout(LIMIT, connection.close()).await;
+}
+
+/// The names of the lines that use a reserved key and name no request.
+fn keyed_lines_that_end_no_request() -> Vec<&'static str> {
+    lines_that_end_no_request(&json!(0))
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| *name != "no_json")
+        .collect()
+}
+
+/// An event that names no request this host can end ends no call on `road`:
+/// each call of `tools` is still waiting when its caller stops waiting, and
+/// the connection goes on serving. The first such event of the connection is
+/// warned about and every later one is a debug line, each with the server's
+/// name, the transport and the event's size, and nothing of the event.
+async fn events_that_name_no_request_end_no_call_on(road: Road, tools: Vec<&'static str>) {
+    let logged = Logged::from(tracing::Level::DEBUG);
+    let connection = http_connection(road).await;
+    let ended = ended_by_themselves(&connection, &tools).await;
+    assert_eq!(ended, Vec::<String>::new(), "{road:?}");
+    assert_still_serving(&connection).await;
+    let _ = tokio::time::timeout(LIMIT, connection.close()).await;
+
+    let warnings = logged.warnings_about_a_line();
+    let later = logged.debug_lines_about_a_line();
+    assert_eq!(warnings.len(), 1, "{road:?}: {warnings:?}");
+    assert!(warnings[0].contains("logged at DEBUG"), "{warnings:?}");
+    assert_eq!(later.len(), tools.len() - 1, "{road:?}: {later:?}");
+    let server = format!("server={SERVER}");
+    let transport = format!("transport=\"{}\"", road.transport());
+    for line in warnings.iter().chain(&later) {
+        let size = line
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix("bytes="))
+            .and_then(|size| size.parse::<usize>().ok());
+        assert!(
+            line.split_whitespace().any(|field| field == server)
+                && line.split_whitespace().any(|field| field == transport)
+                && size.is_some_and(|size| size > 0),
+            "{road:?}: {line}"
+        );
+    }
+    logged.assert_this_crate_logged_nothing_of_a_line();
+}
+
+/// Over a streamable HTTP event stream, an event that uses a reserved key
+/// and names no request ends no call and is not handed to the protocol
+/// library.
+#[tokio::test]
+async fn an_event_that_names_no_request_ends_no_call_on_a_streamable_http_event_stream() {
+    events_that_name_no_request_end_no_call_on(
+        Road::EventStream,
+        keyed_lines_that_end_no_request(),
+    )
+    .await;
+}
+
+/// Over legacy SSE, an event that names no request ends no call, whether it
+/// uses a reserved key or is no JSON at all.
+#[tokio::test]
+async fn an_event_that_names_no_request_ends_no_call_over_legacy_sse() {
+    let tools = lines_that_end_no_request(&json!(0))
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    events_that_name_no_request_end_no_call_on(Road::LegacySse, tools).await;
+}
+
+/// A streamable HTTP JSON body that names no request fails its call as
+/// before: the call ends with the transport's own failure, not with the
+/// fixed text, and nothing of the body is in it. That holds also for a body
+/// whose id is an object under a reserved key with a waiting request's id
+/// as its text.
+#[tokio::test]
+async fn a_json_body_that_names_no_request_fails_its_call_as_before() {
+    let connection = http_connection(Road::JsonBody).await;
+    let tools: Vec<&'static str> = lines_that_end_no_request(&json!(0))
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    let args = json!({});
+    let outcomes = futures::future::join_all(tools.iter().map(|tool| {
+        let (connection, args) = (&connection, &args);
+        async move {
+            let ended = tokio::time::timeout(AT_ONCE, connection.call_tool(tool, args)).await;
+            (*tool, ended)
+        }
+    }))
+    .await;
+    let mut wrong = Vec::new();
+    for (tool, ended) in outcomes {
+        let shown = match ended {
+            Err(_) => {
+                wrong.push(format!("{tool}: the call was still waiting"));
+                continue;
+            }
+            Ok(Ok(blocks)) => {
+                wrong.push(format!("{tool}: the call returned {blocks:?}"));
+                continue;
+            }
+            Ok(Err(error)) => format!("{error} {error:?}"),
+        };
+        if !shown.contains("invalid MCP JSON-RPC response")
+            || shown.contains(FIXED_TEXT)
+            || shown.contains(SENTINEL)
+            || shown.contains(RESERVED_NAMESPACE)
+        {
+            wrong.push(format!("{tool}: {shown}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "these bodies did not fail their call as before:\n{}",
+        wrong.join("\n")
+    );
+    assert_still_serving(&connection).await;
+    let _ = tokio::time::timeout(LIMIT, connection.close()).await;
+}

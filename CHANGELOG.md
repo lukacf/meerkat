@@ -198,6 +198,24 @@ them.
   serialized outcome gains `retirement_pending: true` in the `Pending` case
   only).
 
+- A `delegate` whose helper finished its turn as the call's wait ended is
+  answered the result whenever the call learns of it while it still waits.
+  When its wait ended, the call cancelled the helper and then looked for a
+  finished turn for a quarter of a second only. A turn whose end reached the
+  call later than that (its last commit was slow, the host was busy) was
+  answered `delegate_helper_ended` with `reason: max_run_elapsed` and no
+  result, although the helper had finished and the call was still waiting
+  for the helper's retirement. The call now cancels and retires the helper
+  and goes on waiting for the turn's end beside that; once the helper is
+  gone it waits for as long as it waits for any helper's end. A turn that
+  had finished is answered as a result, with no `helper` field, and a call
+  whose own wait ends first answers the error it always answered, saying
+  what became of the helper. A deployment that configures nothing sees a
+  difference only where a finished result was thrown away: a helper that was
+  cancelled in a model call or a tool call is answered as before, and no
+  later than before, and so is a helper that could not be retired or whose
+  mob no longer runs.
+
 - Replaying the same `RecoverRosterMemberRetiring` signal now leaves the
   complete member state and topology epoch unchanged. The first recovery
   still marks the member retiring and advances the epoch once. This corrects

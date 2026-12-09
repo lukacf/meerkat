@@ -1507,3 +1507,40 @@ async fn a_lift_without_an_unborn_seat_opens_its_born_members_wakes_in_one_round
     );
     assert!(lifted.is_ok(), "the lift succeeds: {lifted:?}");
 }
+
+/// The second order of
+/// `a_lift_wakes_no_unborn_seat_while_a_member_it_rebuilds_is_queued_preparing_or_open`
+/// alone: the rebuilt member ahead of the seat in the plan, so that the plan
+/// reaches the seat while the member's rebuild is being prepared and its wake
+/// is open. That row runs its first order first and stops there when it
+/// fails, so this order has a failure of its own to print.
+///
+/// On main (5f05204269) the seat's wake is opened in the round that opened
+/// the rebuilt member's, so the seat's restore has started while the rebuilt
+/// member's preparation is still held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lift_wakes_no_unborn_seat_behind_a_member_it_is_rebuilding() {
+    assert_a_lift_reaches_its_unborn_seat_after_its_born_member(
+        "lift-rebuilt-before-seat-alone",
+        [Before::Built, Before::Seated],
+    )
+    .await;
+}
+
+/// The second order of
+/// `a_lift_wakes_no_unborn_seat_while_a_born_member_without_an_endpoint_is_queued_or_open`
+/// alone: the born member ahead of the seat in the plan, its wake open when
+/// the plan reaches the seat. As the row above, it gives this order a
+/// failure of its own to print.
+///
+/// On main (5f05204269) both wakes are the actor's and are opened in one
+/// round, so the seat's restore has started while the born member's is still
+/// held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lift_wakes_no_unborn_seat_behind_a_born_member_without_an_endpoint() {
+    assert_a_lift_reaches_its_unborn_seat_after_its_born_member(
+        "lift-woken-before-seat-alone",
+        [Before::BuiltWithoutEndpoint, Before::Seated],
+    )
+    .await;
+}

@@ -1103,8 +1103,8 @@ them.
     that was created and whose body is gone is refused as before. A seat
     that an earlier release left in this state is created by its next wake,
     or built by the next start, once the mob runs on this release.
-  - Not affected: a session service that keeps no durable sessions, and a
-    mob whose runtime has no durable store.
+  - Not affected: a session service that keeps no durable sessions. Its
+    restore reads no resume verdict and creates the seat's session.
 
 - A candidate launch of a mob (a composition that does not speak for it,
   `MobCompositionAuthority::NonAuthoritative`) no longer reconciles the mob's

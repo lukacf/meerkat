@@ -579,6 +579,12 @@ impl GatewayHttpBinding {
         // bounded drain can join them. They stay open while the server only
         // stops accepting connections, an in-flight drain included.
         let (streams_end_tx, streams_end_rx) = tokio::sync::watch::channel(false);
+        // Every route this listener serves sits behind the walk for a key
+        // the JSON layer reserves for itself and for nesting deeper than a
+        // value is kept: it is applied here, where the routes become one
+        // served application, so no group of routes can be served without
+        // it.
+        let app = crate::reserved_json_keys::refusing_reserved_json_keys(app);
         let app = app.layer(axum::Extension(crate::http_sse::StreamShutdown::new(
             streams_end_rx,
         )));
@@ -4884,6 +4890,834 @@ default_binding = "local"
                 (format!("127.0.0.1:{port}"), 200),
             ]
         );
+        Ok(())
+    }
+
+    /// Objects that use a key the JSON layer reserves for itself, as a
+    /// request's text can hold them: first with another key, alone, behind
+    /// another key, with its first character written as an escape, and under
+    /// another name of the namespace inside an array.
+    fn objects_with_a_reserved_key() -> Vec<String> {
+        // The dollar sign as a `u` escape, built here so that this file
+        // holds no such escape itself.
+        let escaped_dollar = ["\\", "u", "0024"].concat();
+        vec![
+            r#"{"$serde_json::private::RawValue":"{}","item":"private-notes"}"#.to_string(),
+            r#"{"$serde_json::private::RawValue":"{\"item\":\"private-notes\"}"}"#.to_string(),
+            r#"{"item":"private-notes","$serde_json::private::RawValue":"{}"}"#.to_string(),
+            format!(
+                r#"{{"item":"private-notes","{escaped_dollar}serde_json::private::RawValue":"{{}}"}}"#
+            ),
+            r#"{"items":[1,{"item":"private-notes","$serde_json::private::Other":"x"}]}"#
+                .to_string(),
+        ]
+    }
+
+    /// Post `body` as JSON to `path`, naming `host` when one is given, and
+    /// answer the status and the body's text.
+    async fn post_json_text(
+        client: &reqwest::Client,
+        url: String,
+        host: Option<&str>,
+        body: String,
+    ) -> Result<(u16, String), Box<dyn std::error::Error>> {
+        let mut request = client
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body);
+        if let Some(host) = host {
+            request = request.header(reqwest::header::HOST, host);
+        }
+        let response = request.send().await?;
+        let status = response.status().as_u16();
+        Ok((status, response.text().await?))
+    }
+
+    /// A refusal names the namespace and holds nothing of the request.
+    fn assert_names_the_namespace_only(said: &str, what: &str) {
+        assert!(
+            said.contains("a key that begins with `$serde_json::private::`"),
+            "{what}: {said}"
+        );
+        assert!(
+            !said.contains("private-notes") && !said.contains("RawValue"),
+            "{what}: {said}"
+        );
+    }
+
+    /// A request whose JSON body uses a key that begins with
+    /// `$serde_json::private::` is answered 400 where the listener serves,
+    /// before any route runs. A body that reads as a JSON-RPC request with
+    /// an id is answered as one, under that id; any other body is answered
+    /// with the Console's error body. The walk runs in front of the host
+    /// check: a request for a host this Console does not serve is still
+    /// answered 403 when its body is clean, and 400 when it is not. A body
+    /// that only resembles such a key reaches its route, and a body over
+    /// the limit is left to its route.
+    #[tokio::test]
+    async fn the_http_door_refuses_a_json_body_with_a_reserved_key_before_any_route()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let composition =
+            console_drain_test_composition(&directory, GatewayCompatibilityProfile::ConsoleHttp)
+                .await?;
+        let app = composition
+            .runtime()
+            .build_reference_app_router(open_console_decisions());
+        let composition = composition.activate();
+        let binding = GatewayHttpBinding::bind_loopback().await?;
+        let base = binding.http_base_url();
+        let port = binding.port();
+        let server = binding.serve(app);
+        let client = reqwest::Client::new();
+        let rpc = format!("{base}/console/rpc");
+        let whoami = crate::rpc::CONSOLE_WHOAMI_METHOD;
+        let foreign = format!("rebound.example.net:{port}");
+        let objects = objects_with_a_reserved_key();
+
+        // A JSON-RPC request is answered under its own id.
+        let mut refused = Vec::new();
+        for (index, object) in objects.iter().enumerate() {
+            for id in [
+                serde_json::json!(index),
+                serde_json::json!(format!("req-{index}")),
+            ] {
+                let body = format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"method":"{whoami}","params":{object}}}"#
+                );
+                let (status, text) = post_json_text(&client, rpc.clone(), None, body).await?;
+                refused.push((id, status, text));
+            }
+        }
+
+        // The other shapes of a body are answered with the Console's error
+        // body: a method without an id that can be read, a notification,
+        // and a body that is no JSON-RPC request.
+        let object = &objects[2];
+        let mut other_shapes = Vec::new();
+        for (shape, body) in [
+            (
+                "a method and an id that cannot be read",
+                format!(r#"{{"jsonrpc":"2.0","id":{object},"method":"{whoami}"}}"#),
+            ),
+            (
+                "a notification",
+                format!(r#"{{"jsonrpc":"2.0","method":"{whoami}","params":{object}}}"#),
+            ),
+            ("no JSON-RPC request", format!(r#"{{"note":{object}}}"#)),
+        ] {
+            let (status, text) = post_json_text(&client, rpc.clone(), None, body).await?;
+            other_shapes.push((shape, status, text));
+        }
+
+        // The order against the host check.
+        let clean = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{whoami}","params":{{}}}}"#);
+        let with_key =
+            format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{whoami}","params":{object}}}"#);
+        let (foreign_clean, _) =
+            post_json_text(&client, rpc.clone(), Some(&foreign), clean.clone()).await?;
+        let (foreign_with_key, foreign_said) =
+            post_json_text(&client, rpc.clone(), Some(&foreign), with_key).await?;
+        let (served_clean, _) = post_json_text(&client, rpc.clone(), None, clean).await?;
+
+        // A body that only resembles such a key reaches its route.
+        let mut resembling = Vec::new();
+        for params in [
+            r#"{"$serde_json":1,"$serde_json::private":2,"$serde_json::private:":3}"#,
+            r#"{"$SERDE_JSON::PRIVATE::RawValue":4}"#,
+            r#"{"text":"$serde_json::private::RawValue","list":["$serde_json::private::"]}"#,
+        ] {
+            let body =
+                format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{whoami}","params":{params}}}"#);
+            resembling.push(post_json_text(&client, rpc.clone(), None, body).await?.0);
+        }
+
+        // A body over the limit is not walked: its route refuses it as too
+        // large, with the key and without.
+        let filler = "x".repeat(2 * 1024 * 1024 + 1024);
+        let mut over_the_limit = Vec::new();
+        for params in [
+            format!(r#"{{"text":"{filler}"}}"#),
+            format!(r#"{{"text":"{filler}","$serde_json::private::RawValue":"{{}}"}}"#),
+        ] {
+            let body =
+                format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{whoami}","params":{params}}}"#);
+            over_the_limit.push(post_json_text(&client, rpc.clone(), None, body).await?.0);
+        }
+
+        let _ = composition.shutdown(server, || async {}, || async {}).await;
+
+        for (id, status, text) in refused {
+            assert_eq!(status, 400, "id {id}: {text}");
+            let answer: serde_json::Value = serde_json::from_str(&text)?;
+            assert_eq!(answer["id"], id, "answered under its own id: {text}");
+            assert_eq!(answer["error"]["code"], -32600, "{text}");
+            assert_names_the_namespace_only(&text, "a JSON-RPC request");
+        }
+        for (shape, status, text) in other_shapes {
+            assert_eq!(status, 400, "{shape}: {text}");
+            let answer: serde_json::Value = serde_json::from_str(&text)?;
+            assert_eq!(answer["error"], "reserved_json_key", "{shape}: {text}");
+            assert!(answer.get("jsonrpc").is_none(), "{shape}: {text}");
+            assert_names_the_namespace_only(&text, shape);
+        }
+        assert_eq!(
+            (foreign_clean, foreign_with_key, served_clean),
+            (403, 400, 200),
+            "a host this Console does not serve: 403 with a clean body, 400 with the key; the \
+             served host with a clean body: 200"
+        );
+        assert_names_the_namespace_only(&foreign_said, "a host this Console does not serve");
+        assert_eq!(resembling, vec![200, 200, 200]);
+        assert_eq!(over_the_limit, vec![413, 413]);
+        Ok(())
+    }
+
+    /// The multipart door: the JSON part of a multipart request is walked
+    /// by its handler before it is parsed, and a refused request is
+    /// answered as JSON-RPC under its own id. A file part is not JSON: its
+    /// bytes are not walked, and an upload larger than the JSON limit
+    /// reaches its handler whole.
+    #[tokio::test]
+    async fn the_multipart_door_walks_its_json_part_and_leaves_an_upload_alone()
+    -> Result<(), Box<dyn std::error::Error>> {
+        fn multipart(payload: &str, file: Option<&[u8]>) -> (String, Vec<u8>) {
+            let boundary = "meta-door-row-boundary";
+            let mut body = Vec::new();
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"payload\"\r\n\
+                     Content-Type: application/json\r\n\r\n{payload}\r\n"
+                )
+                .as_bytes(),
+            );
+            if let Some(file) = file {
+                body.extend_from_slice(
+                    format!(
+                        "--{boundary}\r\nContent-Disposition: form-data; name=\"file:upload-1\"; \
+                         filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n"
+                    )
+                    .as_bytes(),
+                );
+                body.extend_from_slice(file);
+                body.extend_from_slice(b"\r\n");
+            }
+            body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+            (format!("multipart/form-data; boundary={boundary}"), body)
+        }
+
+        let directory = tempfile::tempdir()?;
+        let composition =
+            console_drain_test_composition(&directory, GatewayCompatibilityProfile::ConsoleHttp)
+                .await?;
+        let app = composition
+            .runtime()
+            .build_reference_app_router(open_console_decisions());
+        let composition = composition.activate();
+        let binding = GatewayHttpBinding::bind_loopback().await?;
+        let base = binding.http_base_url();
+        let server = binding.serve(app);
+        let client = reqwest::Client::new();
+        let url = format!("{base}/console/rpc/multipart");
+        let whoami = crate::rpc::CONSOLE_WHOAMI_METHOD;
+
+        let mut answers = Vec::new();
+        let with_key = format!(
+            r#"{{"jsonrpc":"2.0","id":"multi-1","method":"{whoami}","params":{{"item":"private-notes","$serde_json::private::RawValue":"{{}}"}}}}"#
+        );
+        let clean =
+            format!(r#"{{"jsonrpc":"2.0","id":"multi-2","method":"{whoami}","params":{{}}}}"#);
+        // A file whose bytes hold the key's text, small and larger than the
+        // JSON limit.
+        let mut small_file = br#"{"a":1,"$serde_json::private::RawValue":"{}"}"#.to_vec();
+        let mut large_file = small_file.clone();
+        large_file.resize(3 * 1024 * 1024, b'x');
+        small_file.resize(1024, b'x');
+        for (what, payload, file) in [
+            ("the JSON part uses the key", with_key.as_str(), None),
+            ("a clean request", clean.as_str(), None),
+            (
+                "a small file that holds the key's text",
+                clean.as_str(),
+                Some(small_file.as_slice()),
+            ),
+            (
+                "a file over the JSON limit that holds the key's text",
+                clean.as_str(),
+                Some(large_file.as_slice()),
+            ),
+        ] {
+            let (content_type, body) = multipart(payload, file);
+            let response = client
+                .post(url.clone())
+                .header(reqwest::header::CONTENT_TYPE, content_type)
+                .body(body)
+                .send()
+                .await?;
+            let status = response.status().as_u16();
+            answers.push((what, status, response.text().await?));
+        }
+        let _ = composition.shutdown(server, || async {}, || async {}).await;
+
+        let (what, status, text) = &answers[0];
+        assert_eq!(*status, 400, "{what}: {text}");
+        let answer: serde_json::Value = serde_json::from_str(text)?;
+        assert_eq!(answer["id"], "multi-1", "{what}: {text}");
+        assert_eq!(answer["error"]["code"], -32600, "{what}: {text}");
+        assert_names_the_namespace_only(text, what);
+
+        let (_, clean_status, _) = &answers[1];
+        assert_eq!(*clean_status, 200, "a clean multipart request is taken");
+        let (_, small_status, small_text) = &answers[2];
+        let (what, large_status, large_text) = &answers[3];
+        assert!(
+            !small_text.contains("$serde_json::private::")
+                && !large_text.contains("$serde_json::private::"),
+            "a file part is not walked: {small_text} / {large_text}"
+        );
+        assert_eq!(
+            large_status, small_status,
+            "{what}: answered as the small file is, by its handler: {large_text}"
+        );
+        assert_ne!(
+            *large_status, 413,
+            "{what}: the upload reaches its handler whole: {large_text}"
+        );
+        Ok(())
+    }
+
+    /// One route behind the gateway's walk that answers the JSON body it
+    /// was handed and counts that it ran, as a route of a host's own
+    /// application would. `limit` is the body limit the route's router
+    /// sets for itself, where it sets one.
+    fn echo_behind_the_walk(
+        limit: Option<usize>,
+    ) -> (axum::Router, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let handled = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&handled);
+        let router = axum::Router::new().route(
+            "/echo",
+            axum::routing::post(move |body: axum::body::Bytes| {
+                let counted = std::sync::Arc::clone(&counted);
+                async move {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    body
+                }
+            }),
+        );
+        let router = match limit {
+            Some(limit) => router.layer(axum::extract::DefaultBodyLimit::max(limit)),
+            None => router,
+        };
+        (
+            crate::reserved_json_keys::refusing_reserved_json_keys(router),
+            handled,
+        )
+    }
+
+    /// POST `text` as a JSON body to the echo route, in one piece or in
+    /// pieces of 64 KiB, and answer the status and the answer's bytes.
+    #[allow(clippy::expect_used)]
+    async fn post_echo(router: &axum::Router, text: &str, in_pieces: bool) -> (u16, Vec<u8>) {
+        use tower::ServiceExt as _;
+
+        let body = if in_pieces {
+            let pieces: Vec<Result<axum::body::Bytes, std::io::Error>> = text
+                .as_bytes()
+                .chunks(64 * 1024)
+                .map(|piece| Ok(axum::body::Bytes::copy_from_slice(piece)))
+                .collect();
+            axum::body::Body::from_stream(futures::stream::iter(pieces))
+        } else {
+            axum::body::Body::from(text.to_string())
+        };
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/echo")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .expect("a request");
+        let response = router.clone().oneshot(request).await.expect("an answer");
+        let status = response.status().as_u16();
+        let answer = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("the answer's body");
+        (status, answer.to_vec())
+    }
+
+    /// A JSON body longer than the walk buffers is passed on whole: a route
+    /// that takes a longer body is handed it byte for byte, in one piece or
+    /// in many.
+    #[tokio::test]
+    async fn the_reserved_key_walk_of_the_http_door_passes_a_longer_clean_body_on_whole() {
+        let (router, handled) = echo_behind_the_walk(Some(8 * 1024 * 1024));
+        let body = format!(
+            r#"{{"text":"{}","more":[1,2,{{"deep":"café ü"}}]}}"#,
+            "x".repeat(3 * 1024 * 1024)
+        );
+        for in_pieces in [false, true] {
+            let (status, answer) = post_echo(&router, &body, in_pieces).await;
+            assert_eq!(status, 200, "in pieces: {in_pieces}");
+            assert!(
+                answer == body.as_bytes(),
+                "in pieces: {in_pieces}: the handler is handed the body whole ({} of {} bytes)",
+                answer.len(),
+                body.len()
+            );
+        }
+        assert_eq!(handled.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// Where a route takes a longer body, the walk follows the body to its
+    /// end as it passes: a reserved key anywhere in it, in front of the
+    /// walk's own limit or behind it, ends the body, so its handler is
+    /// never handed it. The answer names the namespace and holds nothing of
+    /// the body. Under the default limit such a body is its route's to
+    /// answer, as too large.
+    #[tokio::test]
+    async fn the_reserved_key_walk_of_the_http_door_follows_a_longer_body_to_its_end() {
+        let padding = " ".repeat(3 * 1024 * 1024);
+        let long_text = "x".repeat(3 * 1024 * 1024);
+        let object = r#"{"item":"private-notes","$serde_json::private::RawValue":"{}"}"#;
+        let bodies = [
+            (
+                "the key in front of the walk's limit, a long text behind it",
+                format!(r#"{{"first":{object},"text":"{long_text}"}}"#),
+            ),
+            (
+                "the key behind a long text",
+                format!(r#"{{"text":"{long_text}","last":{object}}}"#),
+            ),
+            (
+                "the key behind padding",
+                format!(r#"{padding}{{"wrapped":[1,{object}]}}"#),
+            ),
+        ];
+
+        let (router, handled) = echo_behind_the_walk(Some(8 * 1024 * 1024));
+        for (case, body) in &bodies {
+            for in_pieces in [false, true] {
+                let (status, answer) = post_echo(&router, body, in_pieces).await;
+                let said = String::from_utf8_lossy(&answer).into_owned();
+                let start: String = said.chars().take(200).collect();
+                assert_eq!(status, 400, "{case}, in pieces: {in_pieces}: {start}");
+                assert!(
+                    said.contains("a key that begins with `$serde_json::private::`"),
+                    "{case}, in pieces: {in_pieces}: the answer names the namespace: {start}"
+                );
+                assert!(
+                    !said.contains("private-notes") && !said.contains("RawValue"),
+                    "{case}, in pieces: {in_pieces}: the answer holds nothing of the body"
+                );
+            }
+        }
+        assert_eq!(
+            handled.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no handler is handed a body with a reserved key"
+        );
+
+        let (router, handled) = echo_behind_the_walk(None);
+        for (case, body) in &bodies {
+            for in_pieces in [false, true] {
+                let (status, _answer) = post_echo(&router, body, in_pieces).await;
+                assert_eq!(
+                    status, 413,
+                    "{case}, in pieces: {in_pieces}: under the default limit the route answers"
+                );
+            }
+        }
+        assert_eq!(handled.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// The HTTP door measures a JSON body's nesting from the body's own
+    /// root. A body whose arrays and objects nest to the bound reaches its
+    /// handler as it was sent. One level deeper, at the depths around what
+    /// the JSON layer reads and far beyond them, it is answered `400`
+    /// before any handler is handed it: with the Console's error body,
+    /// which names the bound, or as a JSON-RPC error under the request's id
+    /// when the body is a JSON-RPC request. A long body whose nesting
+    /// passes the bound behind the walk's own limit is ended there.
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn the_http_door_holds_a_json_body_to_the_bound_of_nesting() {
+        /// The deepest nesting of arrays and objects that is taken.
+        const NESTING_BOUND: usize = meerkat_core::MAX_JSON_NESTING;
+
+        /// A body whose arrays and objects nest `depth` deep.
+        fn body_nested(depth: usize) -> String {
+            format!(
+                "{{\"rows\":{}1{}}}",
+                "[".repeat(depth - 1),
+                "]".repeat(depth - 1)
+            )
+        }
+
+        let names_the_bound = format!("arrays and objects nested more than {NESTING_BOUND} deep");
+        let (router, handled) = echo_behind_the_walk(Some(8 * 1024 * 1024));
+
+        let body = body_nested(NESTING_BOUND);
+        let (status, answer) = post_echo(&router, &body, false).await;
+        assert_eq!(status, 200, "nested to the bound");
+        assert!(
+            answer == body.as_bytes(),
+            "the handler is handed the body as it was sent"
+        );
+        assert_eq!(handled.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        for depth in [NESTING_BOUND + 1, 126, 127, 128, 400] {
+            let (status, answer) = post_echo(&router, &body_nested(depth), false).await;
+            let said = String::from_utf8_lossy(&answer).into_owned();
+            assert_eq!(status, 400, "nested {depth} deep: {said}");
+            let answer: serde_json::Value =
+                serde_json::from_slice(&answer).expect("the Console's error body");
+            assert_eq!(
+                answer["error"], "json_nested_too_deep",
+                "nested {depth} deep: {said}"
+            );
+            assert!(
+                said.contains(&names_the_bound),
+                "nested {depth} deep: the answer names the bound: {said}"
+            );
+            assert!(
+                !said.contains("[["),
+                "nested {depth} deep: the answer holds nothing of the body: {said}"
+            );
+        }
+
+        // A JSON-RPC request is answered as one, under its id.
+        let request = format!(
+            r#"{{"jsonrpc":"2.0","id":"req-7","method":"m","params":{}}}"#,
+            body_nested(NESTING_BOUND)
+        );
+        let (status, answer) = post_echo(&router, &request, false).await;
+        assert_eq!(status, 400, "a JSON-RPC request nested past the bound");
+        let answer: serde_json::Value = serde_json::from_slice(&answer).expect("a JSON-RPC error");
+        assert_eq!(answer["id"], "req-7", "{answer}");
+        assert_eq!(answer["error"]["code"], -32600, "{answer}");
+        assert!(answer.to_string().contains(&names_the_bound), "{answer}");
+
+        // Behind the walk's own limit, a long body is ended where its
+        // nesting passes the bound, in one piece or in many.
+        let long = format!(
+            r#"{{"text":"{}","last":{}}}"#,
+            "x".repeat(3 * 1024 * 1024),
+            body_nested(NESTING_BOUND)
+        );
+        for in_pieces in [false, true] {
+            let (status, answer) = post_echo(&router, &long, in_pieces).await;
+            let said = String::from_utf8_lossy(&answer).into_owned();
+            let start: String = said.chars().take(200).collect();
+            assert_eq!(status, 400, "in pieces: {in_pieces}: {start}");
+            assert!(
+                said.contains(&names_the_bound),
+                "in pieces: {in_pieces}: the answer names the bound: {start}"
+            );
+        }
+        assert_eq!(
+            handled.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "no handler is handed a body nested past the bound"
+        );
+    }
+
+    /// The Console's HTTP door walks a body under every content type its
+    /// routes take as JSON: a JSON-RPC request with the key, declared as
+    /// `application/json+x`, with a parameter, with a `+json` suffix or in
+    /// another case, is answered 400 under its own id, as one declared as
+    /// `application/json` is.
+    #[tokio::test]
+    async fn the_http_door_walks_a_json_body_under_every_content_type_its_routes_take()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let composition =
+            console_drain_test_composition(&directory, GatewayCompatibilityProfile::ConsoleHttp)
+                .await?;
+        let app = composition
+            .runtime()
+            .build_reference_app_router(open_console_decisions());
+        let composition = composition.activate();
+        let binding = GatewayHttpBinding::bind_loopback().await?;
+        let base = binding.http_base_url();
+        let server = binding.serve(app);
+        let client = reqwest::Client::new();
+        let rpc = format!("{base}/console/rpc");
+        let whoami = crate::rpc::CONSOLE_WHOAMI_METHOD;
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":"req-ct","method":"{whoami}","params":{{"item":"private-notes","$serde_json::private::RawValue":"{{}}"}}}}"#
+        );
+
+        let mut answers = Vec::new();
+        for content_type in [
+            "application/json",
+            "application/json+x",
+            "application/json+x; charset=utf-8",
+            "application/vnd.api+json",
+            "APPLICATION/JSON",
+        ] {
+            let response = client
+                .post(rpc.clone())
+                .header(reqwest::header::CONTENT_TYPE, content_type)
+                .body(body.clone())
+                .send()
+                .await?;
+            let status = response.status().as_u16();
+            answers.push((content_type, status, response.text().await?));
+        }
+
+        let _ = composition.shutdown(server, || async {}, || async {}).await;
+
+        for (content_type, status, text) in answers {
+            assert_eq!(status, 400, "{content_type}: {text}");
+            let answer: serde_json::Value = serde_json::from_str(&text)?;
+            assert_eq!(answer["id"], "req-ct", "{content_type}: {text}");
+            assert_eq!(answer["error"]["code"], -32600, "{content_type}: {text}");
+            assert_names_the_namespace_only(&text, content_type);
+        }
+        Ok(())
+    }
+
+    /// Where every Meta method enters, whatever door handed the request
+    /// over, the request is walked as the text it is, in front of its first
+    /// parse. A request whose arrays and objects nest deeper than a value is
+    /// kept, or that uses a key the JSON layer reserves for itself, is
+    /// answered as an invalid request under its own id, whatever its
+    /// method, and a notification gets no answer. A request nested to the
+    /// bound reaches its method. The methods of this row are the doors
+    /// through which a free value reaches a store of Meta's: an assertion's
+    /// metadata, an agent's context at a create and at an update, a spawned
+    /// member's context, and a message's structured block.
+    #[tokio::test]
+    async fn the_dispatch_holds_every_method_to_the_entry_check_before_its_first_parse()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let bound = meerkat_core::MAX_JSON_NESTING;
+        let names_the_bound = format!("arrays and objects nested more than {bound} deep");
+        // A request whose text nests `depth` deep: the request, its params,
+        // and arrays under the member that holds the value.
+        let request = |method: &str, member: &str, depth: usize, id: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0",{id}"method":"{method}","params":{{"{member}":{}1{}}}}}"#,
+                "[".repeat(depth - 2),
+                "]".repeat(depth - 2)
+            )
+        };
+        let wait = std::time::Duration::from_secs(5);
+
+        let directory = tempfile::tempdir()?;
+        let composition =
+            console_drain_test_composition(&directory, GatewayCompatibilityProfile::ConsoleHttp)
+                .await?;
+        let runtime = composition.runtime();
+
+        let mut refused = Vec::new();
+        let mut notifications = Vec::new();
+        let mut at_the_bound = Vec::new();
+        for (method, member) in [
+            ("meta/memory/index", "metadata"),
+            ("meta/identity/create", "agents"),
+            ("meta/identity/update", "set"),
+            ("meta/ensure_member", "context"),
+            ("meta/send", "content"),
+        ] {
+            for depth in [bound + 1, 126, 127, 128, 400] {
+                let text = request(method, member, depth, r#""id":"req-7","#);
+                let answer =
+                    crate::rpc::handle_unified_rpc_json(runtime, &text, wait, None, None).await;
+                refused.push((method, depth, answer));
+            }
+            let text = request(method, member, bound + 1, "");
+            notifications.push((
+                method,
+                crate::rpc::handle_unified_rpc_json(runtime, &text, wait, None, None).await,
+            ));
+            let text = request(method, member, bound, r#""id":"req-8","#);
+            at_the_bound.push((
+                method,
+                crate::rpc::handle_unified_rpc_json(runtime, &text, wait, None, None).await,
+            ));
+        }
+        let with_the_key = r#"{"jsonrpc":"2.0","id":9,"method":"meta/memory/index","params":{"metadata":{"topic":"private-notes","$serde_json::private::RawValue":"{}"}}}"#;
+        let keyed =
+            crate::rpc::handle_unified_rpc_json(runtime, with_the_key, wait, None, None).await;
+
+        for (method, depth, text) in refused {
+            let answer: serde_json::Value = serde_json::from_str(&text)?;
+            assert_eq!(
+                answer["id"], "req-7",
+                "{method} nested {depth} deep: {text}"
+            );
+            assert_eq!(
+                answer["error"]["code"], -32600,
+                "{method} nested {depth} deep: {text}"
+            );
+            assert!(
+                text.contains(&names_the_bound),
+                "{method} nested {depth} deep: the answer names the bound: {text}"
+            );
+            assert!(
+                !text.contains("[["),
+                "{method} nested {depth} deep: the answer holds nothing of the request: {text}"
+            );
+        }
+        for (method, text) in notifications {
+            assert_eq!(text, "", "{method}: a refused notification gets no answer");
+        }
+        for (method, text) in at_the_bound {
+            assert!(
+                !text.contains("nested more than"),
+                "{method}: a request nested to the bound reaches its method: {text}"
+            );
+        }
+        let answer: serde_json::Value = serde_json::from_str(&keyed)?;
+        assert_eq!(answer["id"], 9, "{keyed}");
+        assert_eq!(answer["error"]["code"], -32600, "{keyed}");
+        assert_names_the_namespace_only(&keyed, "a request with the key at the dispatch");
+        Ok(())
+    }
+
+    /// The door walks a body under every content type the handlers' JSON
+    /// extractor takes, and leaves the others to their routes: the door's
+    /// own reading of the declaration and the extractor are asked of one
+    /// list, the extractor in this row itself, and answer alike. A body
+    /// that the extractor would take and the door did not walk would reach
+    /// its handler unchecked. A declaration the extractor's own parser
+    /// refuses as malformed is held apart: no handler takes its body, and
+    /// the door, which reads a declaration up to its first semicolon, walks
+    /// it. The door may walk more than the extractor takes, never less.
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn the_http_door_reads_a_content_type_as_the_json_extractor_does() {
+        use tower::ServiceExt as _;
+
+        /// Whether a route whose handler takes its body with the JSON
+        /// extractor runs for a request with this content type.
+        async fn taken_by_the_json_extractor(content_type: &str) -> bool {
+            let router = axum::Router::new().route(
+                "/probe",
+                axum::routing::post(|axum::Json(_): axum::Json<serde_json::Value>| async {
+                    "taken"
+                }),
+            );
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri("/probe")
+                .header(axum::http::header::CONTENT_TYPE, content_type)
+                .body(axum::body::Body::from("{}"))
+                .expect("a request");
+            router.oneshot(request).await.expect("an answer").status() == axum::http::StatusCode::OK
+        }
+
+        let mut taken = 0;
+        for content_type in [
+            "application/json",
+            "application/json; charset=utf-8",
+            "APPLICATION/JSON",
+            "Application/Json",
+            "application/vnd.api+json",
+            "application/problem+json; charset=utf-8",
+            "application/json+x",
+            "application/json+x; charset=utf-8",
+            "application/x+json+y",
+            "application/json+x+y",
+            "application/jsonx",
+            "application/x-json",
+            "application/+json",
+            "application/json+",
+            "text/json",
+            "text/plain",
+            "application/octet-stream",
+            "multipart/form-data; boundary=x",
+            "application/x-www-form-urlencoded",
+        ] {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                axum::http::header::CONTENT_TYPE,
+                content_type.parse().expect("a header value"),
+            );
+            let by_the_extractor = taken_by_the_json_extractor(content_type).await;
+            assert_eq!(
+                crate::reserved_json_keys::carries_json(&headers),
+                by_the_extractor,
+                "{content_type}: the door walks it exactly when the extractor takes it"
+            );
+            if by_the_extractor {
+                taken += 1;
+            }
+        }
+        assert!(
+            taken >= 6,
+            "the list holds content types the extractor takes"
+        );
+        assert!(
+            !crate::reserved_json_keys::carries_json(&axum::http::HeaderMap::new()),
+            "no content type"
+        );
+
+        // A space in front of the semicolon: the extractor's parser refuses
+        // the declaration, and the door walks the body.
+        let malformed = "application/json ;charset=utf-8";
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            malformed.parse().expect("a header value"),
+        );
+        assert!(
+            !taken_by_the_json_extractor(malformed).await,
+            "{malformed}: the extractor refuses the declaration"
+        );
+        assert!(
+            crate::reserved_json_keys::carries_json(&headers),
+            "{malformed}: the door walks the body"
+        );
+    }
+
+    /// A host that serves the reference routes itself, on a listener of its
+    /// own, has the same walk in front of them as a gateway's listener: a
+    /// request whose JSON body uses a key that begins with
+    /// `$serde_json::private::` is answered 400 under its own id, and a
+    /// clean request reaches its route.
+    #[tokio::test]
+    async fn a_host_that_serves_the_routes_itself_refuses_a_json_body_with_a_reserved_key()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let composition =
+            console_drain_test_composition(&directory, GatewayCompatibilityProfile::ConsoleHttp)
+                .await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let whoami = crate::rpc::CONSOLE_WHOAMI_METHOD;
+        let client = reqwest::Client::new();
+        let rpc = format!("{base}/console/rpc");
+        let with_key = format!(
+            r#"{{"jsonrpc":"2.0","id":"self-1","method":"{whoami}","params":{{"item":"private-notes","$serde_json::private::RawValue":"{{}}"}}}}"#
+        );
+        let clean =
+            format!(r#"{{"jsonrpc":"2.0","id":"self-2","method":"{whoami}","params":{{}}}}"#);
+
+        let (refused, taken) = {
+            let serving = composition
+                .runtime()
+                .serve(listener, open_console_decisions());
+            tokio::pin!(serving);
+            tokio::select! {
+                ended = &mut serving => {
+                    return Err(format!("serving ended before the requests: {ended:?}").into());
+                }
+                answers = async {
+                    let refused = post_json_text(&client, rpc.clone(), None, with_key).await;
+                    let taken = post_json_text(&client, rpc.clone(), None, clean).await;
+                    (refused, taken)
+                } => answers,
+            }
+        };
+        let _ = composition.runtime().shutdown().await;
+        let (status, text) = refused?;
+        assert_eq!(status, 400, "{text}");
+        let answer: serde_json::Value = serde_json::from_str(&text)?;
+        assert_eq!(answer["id"], "self-1", "{text}");
+        assert_eq!(answer["error"]["code"], -32600, "{text}");
+        assert_names_the_namespace_only(&text, "a host that serves the routes itself");
+        assert_eq!(taken?.0, 200, "a clean request reaches its route");
         Ok(())
     }
 }

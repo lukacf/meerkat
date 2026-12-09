@@ -310,6 +310,33 @@ conflicting pair raises `ValueError`, and an omitted or empty list emits no
 The optional `data` field carries structured context for typed
 errors. SDKs surface it on `RpcError.data`.
 
+A request is checked as the text it is, before it is parsed. A request in
+which an object uses a key that begins with `$serde_json::private::`, a
+namespace the JSON layer keeps for itself, or whose arrays and objects nest
+more than 96 deep, counted from the request's own root, is refused with
+`-32600` under its own `id`, or with a null `id` when none can be read. Such
+a notification gets no answer, and such a response to a callback fails that
+callback at once. A value with such a key is not read back from a store as
+it was written, and a value nested near the depth the JSON layer reads would
+be kept inside a stored document that cannot be read back. Nothing of a
+refused request is stored. The count is of the whole request, so the deepest
+value a door takes is the bound less the levels the request puts around it:
+`metadata` of `meta/memory/index` may nest 94 deep, and a row's `context` in
+the answer of a roster callback 93.
+
+A roster provider's answer is checked where it is taken: an answer in which
+a row's `context` or initial message has such a key, or nests more than 96
+deep, is refused whole, and no row of it is registered. For a provider in
+process the refusal names the row; an answer that arrives as a line is
+refused as a line is.
+
+The ledger's writer checks an assertion's `metadata` itself, for a host in
+process that calls it with a typed request and so passes no door
+(`MetaRuntimeHandle::memory_index`, `UnifiedRuntime::memory_index`): with
+such a key, or nested more than 96 deep counted alone, the call fails with
+its typed error (`MemoryIndexError::BackendPersistFailed`) and nothing is
+indexed or written.
+
 ### Addressing a mob
 
 A request names the mob it is for with a top-level `mob_id` in its `params`.

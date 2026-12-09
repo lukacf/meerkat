@@ -344,6 +344,70 @@ describe("createAlertResource", () => {
     held.resource.dispose();
   });
 
+  it.each([
+    ["subject_changed", () => refusedError("subject_changed")],
+    ["not_eligible", () => refusedError("not_eligible")],
+    ["not_taken", () => refusedError("presentation_incomplete")],
+    ["caller_changed", () => rpcError(-32056, "caller_changed")],
+    ["caller_not_current", () => rpcError(-32056, "caller_not_current")],
+    ["not_sent", () => Object.assign(new Error("caller unknown"), { transportFailure: "caller_unknown" })],
+  ] as const)("settles a refusal that does not say the alert stands as shown (%s) by the next read too: sending until then, no acknowledge that would send nothing meanwhile, and the next one is sent", async (kind, refuse) => {
+    // The refusal does not say what the alert is now; the read that follows
+    // does. Until it has ended the card reads as sending: it shows no
+    // refusal yet, and a second press sends nothing.
+    let release: (() => void) | undefined;
+    const held = resourceOver({
+      decide: (params) => {
+        if (held.state.sent.length === 1) throw refuse();
+        return acknowledged(params.pending_id);
+      },
+      load: async () => {
+        if (held.state.loads === 2) await new Promise<void>((resolve) => { release = resolve; });
+        return { alerts: held.state.list };
+      },
+    });
+    await tick();
+    const refused = held.resource.acknowledge(PENDING_ID);
+    await tick();
+    expect(held.state.loads).toBe(2);
+    expect(held.resource.getSnapshot().decisions[PENDING_ID]).toEqual({ phase: "submitting" });
+    expect(held.resource.getSnapshot().readOnly).toBe(false);
+    const pressedAgain = held.resource.acknowledge(PENDING_ID);
+    await tick();
+    expect(held.state.sent).toHaveLength(1);
+    // The read has ended and still lists the alert: the refusal is shown,
+    // and the next acknowledgement is sent.
+    release?.(); await refused; await pressedAgain;
+    expect(held.state.sent).toHaveLength(1);
+    expect(held.resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "refused", refusal: { kind } });
+    expect(held.resource.getSnapshot().alerts.length).toBe(1);
+    await held.resource.acknowledge(PENDING_ID);
+    expect(held.state.sent).toHaveLength(2);
+    expect(held.resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "acknowledged" });
+    held.resource.dispose();
+  });
+
+  it.each([
+    ["subject_changed", () => refusedError("subject_changed")],
+    ["not_sent", () => Object.assign(new Error("caller unknown"), { transportFailure: "caller_unknown" })],
+  ] as const)("shows such a refusal (%s) also when the read that follows it fails: the last list stands, with the alert and the refusal", async (kind, refuse) => {
+    let refused = false;
+    const failing = resourceOver({
+      decide: () => { refused = true; throw refuse(); },
+      load: () => {
+        if (refused) throw new Error("network");
+        return { alerts: failing.state.list };
+      },
+    });
+    await tick();
+    await failing.resource.acknowledge(PENDING_ID);
+    const snapshot = failing.resource.getSnapshot();
+    expect(snapshot.status).toBe("stale");
+    expect(snapshot.alerts.length).toBe(1);
+    expect(snapshot.decisions[PENDING_ID]).toMatchObject({ phase: "refused", refusal: { kind } });
+    failing.resource.dispose();
+  });
+
   it("holds every card read-only once the gateway says the person may not decide", async () => {
     const { resource } = resourceOver({ list: [wire(), wire(OTHER_ID)], decide: () => { throw rpcError(-32030, "access_denied"); } });
     await tick();

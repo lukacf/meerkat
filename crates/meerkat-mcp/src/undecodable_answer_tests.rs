@@ -1441,7 +1441,11 @@ async fn an_answer_this_host_does_not_decode_ends_its_call_over_legacy_sse() {
 #[tokio::test]
 async fn an_event_the_protocol_library_cannot_decode_for_another_reason_still_ends_no_call() {
     let connection = http_connection(Road::EventStream).await;
-    let ended = ended_by_themselves(&connection, &["wrong_version", "nested_too_deep"]).await;
+    let ended = ended_by_themselves(
+        &connection,
+        &["wrong_version", "nested_too_deep", "array_of_the_id"],
+    )
+    .await;
     assert_eq!(ended, Vec::<String>::new());
     assert_still_serving(&connection).await;
     let _ = tokio::time::timeout(LIMIT, connection.close()).await;
@@ -1451,8 +1455,8 @@ async fn an_event_the_protocol_library_cannot_decode_for_another_reason_still_en
 fn keyed_lines_that_end_no_request() -> Vec<&'static str> {
     lines_that_end_no_request(&json!(0))
         .into_iter()
+        .filter(|(_, line)| String::from_utf8_lossy(line).contains(RESERVED_NAMESPACE))
         .map(|(name, _)| name)
-        .filter(|name| *name != "no_json")
         .collect()
 }
 

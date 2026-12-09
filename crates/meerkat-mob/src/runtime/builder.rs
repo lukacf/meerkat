@@ -14491,6 +14491,24 @@ pub(super) fn restore_error_is_retryable(error: &MobError) -> bool {
     }
 }
 
+/// The name of the cause a retryable restore error
+/// ([`restore_error_is_retryable`]) ends its member's restore for: the name
+/// a wake and a start write for a provision that ends the same way
+/// (`RetryableRestoreCause`). The member is not recorded broken for such an
+/// error, so the warning that carries this name is where its host reads it.
+pub(super) fn retryable_restore_cause_name(error: &MobError) -> &'static str {
+    use crate::error::SessionResumeUnavailableReason;
+
+    match error {
+        MobError::SharedLifecycleFailure(inner) => retryable_restore_cause_name(inner),
+        MobError::SessionUnavailableForResume {
+            reason: SessionResumeUnavailableReason::AuthorityChangedDuringMaterialization,
+            ..
+        } => "ResumeAuthorityMoved",
+        _ => "RestoreUnavailable",
+    }
+}
+
 /// Whether a session service failure clears on its own: the store could not
 /// serve the request now
 /// ([`super::actor::SessionStoreFailureClass::Unavailable`]), the session was
@@ -17096,6 +17114,11 @@ async fn restore_member_on_successor(
 /// nothing provisioned: the member's open wake attempt ends retryable
 /// (Waking -> Dormant), and a later delivery, or the owed-boot retry, wakes
 /// it again.
+///
+/// The member is not recorded broken for such a cause, so the line written
+/// here is where its host reads it: a warning each time, with the member,
+/// the cause and the error's text. The host's own request to prepare the
+/// build later is its decision, not a fault, and stays at INFO.
 #[cfg(feature = "runtime-adapter")]
 fn end_member_restore_retryable(
     commit: &mut MemberRestoreCommit<'_>,
@@ -17121,12 +17144,22 @@ fn end_member_restore_retryable(
             "resume_member_restore_retryable",
         )?;
     }
-    tracing::info!(
-        member = %entry.agent_identity,
-        ?cause,
-        %reason,
-        "the member's restore is to be retried; the member stays dormant"
-    );
+    if cause == RetryableRestoreCause::BuildPreparation {
+        tracing::info!(
+            member = %entry.agent_identity,
+            ?cause,
+            %reason,
+            "the member's restore is to be retried; the member stays dormant"
+        );
+    } else {
+        tracing::warn!(
+            member = %entry.agent_identity,
+            ?cause,
+            %reason,
+            "the member's restore could not finish now: it is to be retried and the member \
+             stays dormant, not broken"
+        );
+    }
     Ok(())
 }
 

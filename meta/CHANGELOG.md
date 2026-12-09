@@ -891,6 +891,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - Unchanged: an agent with no seated member and an archived agent are
     members still, and a wake for them stays owed until it can be
     delivered.
+- WorkGraph waits, a holder that is an identity entry with no seated
+  member, where the entry is private to a person, was seated through the
+  mob's own handle (an entry that an identity runtime neither registered
+  nor created) and its member was then retired. Before: its wake ended as
+  `undeliverable` at once. Now: it reads as a holder that names no member:
+  the wait is told, `owner_wake` reads `owed`, and the wake ends as
+  `undeliverable` at the wait's deadline plus seven days. A shared entry
+  of that kind is unchanged: no wake seats it, and its wake stays owed
+  until it can be delivered.
 - **A profile's own prompt bundle must hold each placeholder below the
   comment it opens with.** This concerns a host that loads a distiller or
   hygienist calibration profile from a file (`DistillerProfile::load`,
@@ -1305,6 +1314,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   journal to its end, and where that is to Meerkat's own mob host, that
   host delivers it to whichever member holds the name when it sends.
 
+- **The notice of an ended question set or alert is decided on what the
+  mob's journal holds of its asker's name.** The notice an ended set, or
+  an alert, owes its asker is sent to the asker's name only while the
+  member that asked holds that name still, which a launch reads from its
+  record of who held each member name and when. That record follows the
+  mob's journal and can be behind it. Where it had not yet been shown the
+  asker's end, or the seating of a later member under the name, it
+  answered that the asker holds its name still, and the notice was sent
+  to the name. The notice now has the record read the journal on for the
+  asker's name first, as a scheduled fire addressed to a name does: up to
+  the member the mob's roster holds under the name, or to the journal's
+  end where the roster holds none. Where the roster or the journal cannot
+  be read at that moment, the journal holds more rows than one read
+  takes, or the mob does not answer within five seconds, the notice is
+  not decided: it is asked again at the next pass. At each pass every
+  notice that is still owed asks its mob which member holds the asker's
+  name; the journal is read only where the record is behind that member,
+  and one page of it where no member holds the name. A mob that does not
+  answer in time has held the pass until then, which visits owed
+  decisions one after another.
+
 - Console: a gateway's processor use, and with it the time its members'
   tool rounds take, grew with every message or notice delivered to a member
   while it was running: a peer message, request or response sent with
@@ -1576,6 +1606,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     holder is woken once the mob can say.
   - A waiter is woken as before, whoever it is, and so is a holder that is
     a session. The wake is judged whoever wrote the claim.
+- WorkGraph waits: the wake of a holder seats no agent that is private to a
+  person. This concerns a host whose roster declares an agent private to a
+  person on a mob with an identity runtime. Before, while no member was
+  seated for such an agent, a wait on an item that named it as its holder,
+  by its name or by its member owner key, seated the agent when the wait's
+  deadline passed and gave it a turn as the holder. Now nobody takes a turn
+  and nothing is seated: the wait is told, `owner_wake` reads `owed`, and
+  the wake ends as `undeliverable` at the wait's deadline plus seven days,
+  as for a name or a key that names no member of the mob. A member private
+  to a person in a mob that no lane of the launch serves (a mob a member
+  created) is not woken as a holder either. A shared agent with no seated
+  member is seated and woken once, as before. Where whose an agent is
+  cannot be read now, nothing ends and the host asks again after its pause.
 - Agent memory: a contextual recall reads words with letters outside
   ASCII as whole words, which changes the records it selects for such
   text. Until now every character outside ASCII ended a word. A query made
@@ -1646,6 +1689,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   on a durable host that stopped making progress). See
   [Worker threads and thread limits](docs/guides/deployment.mdx#worker-threads-and-thread-limits).
 
+- JSON from outside: a request, or a roster provider's answer, in which an
+  object uses a key that begins with `$serde_json::private::`, a namespace
+  the JSON layer keeps for itself, or whose arrays and objects nest more
+  than 96 deep (Core's `MAX_JSON_NESTING`), was taken and kept. A value
+  with such a key is not read back from a store as it was written, and a
+  value nested near the depth the JSON layer reads was kept inside a
+  stored document that could then not be read back. Such JSON is now
+  refused where it enters, before it is parsed or kept, and nothing of it
+  is stored. The nesting is counted from the root of what is checked (the
+  request, the body, a row's `context`), so the deepest value a door takes
+  is the bound less the levels its request puts around the value:
+  `metadata` of `meta/memory/index` may nest 94 deep, a row's `context` in
+  the answer of a roster callback 93. Nothing is checked where a
+  stored document is read. Core's changelog has the check itself and what
+  Core's own surfaces answer. Where Meta refuses it:
+  - a line of a stdio gateway, its init line included, with `-32600` under
+    the line's own `id` (a null `id` when none can be read; a notification
+    gets no answer; a refused response to a callback fails that callback
+    at once);
+  - a JSON body of the Console's HTTP routes with `400`, in front of every
+    route and of a route's own checks: a JSON-RPC request under its `id`,
+    any other body as `reserved_json_key` or `json_nested_too_deep`. A
+    body is checked under every content type the routes take as JSON
+    (`application/json`, a `+json` suffix, `application/json+...`), and
+    the JSON part of `POST /console/rpc/multipart` before it is parsed. A
+    body longer than its route takes is answered by the route as too
+    large, as before;
+  - a request a host in process hands to `handle_unified_rpc_json` or
+    `handle_meta_rpc_json`, as a line is;
+  - a roster provider's answer, where it is taken: an answer in which a
+    row's `context` or initial message has such a key or such nesting is
+    refused whole, with the row and the fault named, and no row of it is
+    registered. This is the check for a provider in process, whose answer
+    passes no line;
+  - the ledger's writer, for the typed call a host in process makes
+    (`MetaRuntimeHandle::memory_index`, `UnifiedRuntime::memory_index`):
+    an assertion's `metadata` with such a key, or nested more than 96
+    deep counted alone, fails the call with its typed error
+    (`MemoryIndexError::BackendPersistFailed`, whose text names the
+    fault), and nothing is indexed or written. A request through the
+    doors is refused before it reaches the writer.
 - A shell command that was in flight when a stdio gateway was killed is not
   run a second time. The stdio gateway (`rpc_gateway`, the one the SDKs
   start) kept no record of the processes its members' tools start. The
@@ -2422,6 +2506,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and the TypeScript SDK drops it. The handler is then ended by the SDK's own
   125-second wait, after the agent has been answered, and the tool's next
   call is served as before.
+
+- `meta/compact_member` that fails at its first rebuild (a known issue, not
+  fixed in this release). The call's first rebuild seats the member with the
+  temporary threshold and then wakes it; when that wake fails, the call
+  answers `compact_member_rebuild_failed` at stage `floor_install` with the
+  threshold left on the member's seat, across a gateway restart too, and the
+  answer does not say so. The member then compacts at its next run and again
+  every third model request, until a `meta/compact_member` for it completes
+  (a second call is taken at once) or, for an agent the host's configuration
+  declares, a `meta/respawn` seats it again. On Meta 0.9.21 the call failed
+  this way when the member's session took an operator instruction record
+  while the member was rebuilt (`durable authority changed during resume
+  materialization`), and the member was refused every run until the gateway
+  restarted: a member that failure left behind runs with the threshold after
+  the restart, on 0.9.21 and after the upgrade, and needs one of the two
+  remedies. From this release one such record no longer fails the call: the
+  rebuild reads the session again. Records that keep arriving for the member
+  while it is rebuilt can still refuse the wake (`resume_gate_unavailable`),
+  and the call then fails as above: 30 such records written by the host in
+  nine seconds failed one call of two, and 60 in fifteen seconds failed five
+  of five.
+  [A first rebuild whose wake fails](docs/api/rpc.mdx#a-first-rebuild-whose-wake-fails)
+  has the runs.
 
 - Members with work order tools. A launch that has a WorkGraph offers every
   member the work order tools, unless its mob runtime was prepared to stand

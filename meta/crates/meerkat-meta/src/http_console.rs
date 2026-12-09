@@ -15815,6 +15815,20 @@ async fn console_rpc_multipart_with_resolver(
                     );
                 }
             };
+            // The JSON part is the request. The listener's walk does not
+            // read a multipart body, so the part is walked here, as soon as
+            // it is read and before it is parsed: a request that uses a key
+            // the JSON layer reserves for itself, or nests deeper than a
+            // value is kept, is refused under its own id.
+            if let Some(refused) = payload
+                .as_deref()
+                .and_then(meerkat::surface::RefusedJsonRpcLine::of)
+            {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json::<Value>(crate::reserved_json_keys::json_rpc_refusal(&refused)),
+                );
+            }
             continue;
         }
 

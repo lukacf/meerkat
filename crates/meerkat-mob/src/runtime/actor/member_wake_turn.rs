@@ -2532,6 +2532,7 @@ async fn plan_member_wake(input: WakeRestoreInput) -> Result<WakePlan, MobError>
                 entry,
                 &plan,
                 durable_endpoint.as_ref(),
+                base.state(),
             )
             .await
             {
@@ -2712,13 +2713,22 @@ fn plan_member_ref(plan: &MemberRestorePlan) -> Option<MemberRef> {
 
 /// Check the woken comms runtime's endpoint against the durable one: a
 /// changed endpoint is refused (the member's peers trust its durable key); a
-/// missing durable one is recorded after the plan applied.
+/// missing durable one is recorded after the plan applied, unless its
+/// transport key is one another member holds in `base_state`, the state the
+/// plan was made on. MobMachine admits a key for one identity, so it would
+/// refuse that endpoint only after the plan applied, with the member's
+/// session bound and, for a seat that built nothing, its born row journaled.
+/// It is refused here instead, as a changed endpoint is, with the reason
+/// that case has: its caller rolls the provision back and nothing of the
+/// plan is applied. The record after the plan still asks MobMachine, for a
+/// holder that appeared since `base_state`.
 async fn check_woken_member_endpoint(
     provisioner: &super::super::provisioner::MultiBackendProvisioner,
     definition: &MobDefinition,
     entry: &RosterEntry,
     plan: &MemberRestorePlan,
     durable: Option<&mob_dsl::MemberPeerEndpoint>,
+    base_state: &mob_dsl::MobMachineState,
 ) -> Result<WakeEndpoint, String> {
     let Some(member_ref) = plan_member_ref(plan) else {
         return Ok(WakeEndpoint::Matches);
@@ -2737,7 +2747,27 @@ async fn check_woken_member_endpoint(
             &member_endpoint_mismatch_detail(&candidate, durable),
         )),
         Some(_) => Ok(WakeEndpoint::Matches),
-        None => Ok(WakeEndpoint::Record(spec)),
+        None => match super::super::builder::member_endpoint_key_holder(
+            base_state,
+            &mob_dsl::AgentIdentity::from_domain(&entry.agent_identity),
+            &candidate,
+        ) {
+            // The reason names the refused member alone; the key's holder is
+            // named in the log.
+            Some(holder) => {
+                super::super::builder::warn_member_endpoint_key_held(
+                    &definition.id,
+                    &entry.agent_identity,
+                    &holder,
+                    &candidate.peer_id.0,
+                    "its wake is refused before its plan is applied",
+                );
+                Err(super::super::builder::member_endpoint_key_held_reason(
+                    &entry.agent_identity,
+                ))
+            }
+            None => Ok(WakeEndpoint::Record(spec)),
+        },
     }
 }
 

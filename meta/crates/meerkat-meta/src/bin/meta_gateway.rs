@@ -1476,6 +1476,16 @@ impl std::fmt::Display for InitRefusal {
 impl std::error::Error for InitRefusal {}
 
 fn parse_init_request(line: &str) -> Result<(Value, InitParams), InitRefusal> {
+    // The init line is the first JSON this gateway takes from outside. A
+    // line in which an object uses a key the JSON layer reserves for itself,
+    // or whose arrays and objects nest deeper than a value is kept, is
+    // refused before it is parsed, under its own id when that can be read.
+    if let Some(refused) = meerkat::surface::RefusedJsonRpcLine::of(line) {
+        return Err(InitRefusal {
+            request_id: refused.id().cloned().unwrap_or(Value::Null),
+            error: anyhow!(refused.message()),
+        });
+    }
     parse_init_line(line).map_err(|error| InitRefusal {
         request_id: serde_json::from_str::<Value>(line)
             .ok()
@@ -5304,6 +5314,48 @@ command = "files-server"
                 .map(|refusal| refusal.request_id),
             Some(Value::Null)
         );
+    }
+
+    /// An init line in which an object uses a key that begins with
+    /// `$serde_json::private::` is refused before it is parsed, under its own
+    /// id when that can be read, with the namespace named and nothing of the
+    /// line.
+    #[test]
+    #[allow(clippy::panic)]
+    fn init_refuses_a_line_with_a_reserved_key_before_it_is_parsed() {
+        let object = r#"{"item":"private-notes","$serde_json::private::RawValue":"{}"}"#;
+        for (line, id) in [
+            (
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":7,"method":"meta/init","params":{{"metadata":{object}}}}}"#
+                ),
+                serde_json::json!(7),
+            ),
+            (
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":"init-1","method":"meta/init","params":{object}}}"#
+                ),
+                serde_json::json!("init-1"),
+            ),
+            (
+                format!(r#"{{"jsonrpc":"2.0","id":{object},"method":"meta/init"}}"#),
+                Value::Null,
+            ),
+        ] {
+            let Some(refusal) = parse_init_request(&line).err() else {
+                panic!("{line}: the init line is refused");
+            };
+            assert_eq!(refusal.request_id, id, "{line}");
+            let said = refusal.to_string();
+            assert!(
+                said.contains("a key that begins with `$serde_json::private::`"),
+                "{line}: {said}"
+            );
+            assert!(
+                !said.contains("private-notes") && !said.contains("RawValue"),
+                "{line}: {said}"
+            );
+        }
     }
 
     #[test]

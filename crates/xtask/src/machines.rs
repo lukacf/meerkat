@@ -54,6 +54,8 @@ mod mob_placed_completion_custody;
 mod mob_placed_kickoff_custody;
 mod mob_remote_turn_custody;
 mod recovery_cancellation;
+#[cfg(test)]
+mod rotation_receipt_boundary;
 mod routing_handoff;
 mod run_start_release;
 mod submit_rejection;

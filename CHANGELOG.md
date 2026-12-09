@@ -37,6 +37,7 @@ them.
 
 ### Breaking
 
+- **Rust hosts (behavior change):** direct recovery of a pending supervisor rotation whose ID already appears in terminal history now returns `GuardRejected` without mutation for raw recovery inputs, or `RecoveredStateInvariantRejected` naming `supervisor_rotation_pending_excludes_terminal_receipt` for `recover_from_state`; valid distinct-ID history and terminal current receipts remain accepted.
 - **Rust hosts (behavior change):** recovering a host-constructed or copied full machine state now returns `RecoveredStateInvariantRejected` naming `live_closed_channels_are_revoked_and_unbound` when a closed live channel is not revoked or remains bound to a session.
 - **Rust hosts (behavior change):** recovering a host-constructed or copied full machine state that combines a pending finite routing switch with an active finite override now returns `RecoveredStateInvariantRejected`, while pending until-changed switches remain valid.
 
@@ -1717,6 +1718,43 @@ them.
   and serialized set/map entry order for oracle values containing options;
   the value encoding is unchanged. The feature remains off by default.
 
+- The file event store declines a row that none of its readers reads back
+  because it holds an object key the JSON layer reserves (a key that begins
+  with `$serde_json::private::`), and the session goes on.
+  `FileEventStore::append_envelopes` refuses such a row before anything of
+  its batch is written, with the existing `EventStoreError::Serialization`,
+  whose text names the reader, the kind of failure and the column and
+  quotes nothing of the row; before, the row was written. The projection
+  of a session's events leaves that one event out of the durable log and
+  appends the events that follow: no fault is latched and no halt marker is
+  recorded. Each event left out logs one warning with the session, the
+  event type and its stream sequence, is counted by the new
+  `PersistentSessionService::event_projection_skipped_events`, and, once
+  the same process stores a later event of that session, shows as a gap in
+  the `stream_seq` of the stored rows. The event left out can be the last
+  of its run: a failed run whose error detail holds such a key leaves no
+  `run_failed` row in the durable log. Live subscribers still receive the
+  event; a later reader of the log sees the run's start and no end. A
+  process started before the session's next event numbers that event from
+  the stored tail, so no gap shows. The warning and the count are the only
+  record that the event was left out. `EventStore` has a new
+  provided method, `unreadable_row`, by which a store says why it declines
+  an envelope's row (`UnreadableEventRow`, `EventRowReader`). The default
+  declines nothing; a store that hands its calls to another store forwards
+  it, and `make wrapper-forwarding-gate` now reads `EventStore`. The
+  projection asks the method only when an append has failed, so an event
+  that is recorded costs what it cost before, plus one scan of its row
+  inside the append. An interaction terminal is the exception: the store's
+  exact append, which the terminal's publisher calls, declines no row, so
+  such a terminal is refused where its value enters, not at the store. The
+  projection's own copy of a terminal is declined but not left out: the
+  projection halts as for any failed append, and its fault and halt marker
+  now carry the store's reason and nothing of the row. Not changed: rows
+  already stored stay as they are, and an event whose row cannot be written
+  at all fails the append and ends the projection as before. The error text
+  of a read of a log that already holds a row no reader reads back is as
+  before. See [Session contracts](docs/reference/session-contracts.mdx).
+
 - A `workgraph_events` call with `labels` or `exclude_own` reads a bounded
   stretch of the event history. Such a call read the history on until its
   page was full or the history ended, so a filter that keeps few events (a
@@ -1778,6 +1816,23 @@ them.
   step and then blocks its thread. The image is taken for one step at a time
   and is never passed to a call that is not running. A controller custody
   keeps calls out as before, and all of them go on when it ends.
+
+- A stopped mob that is lifted restores its members with a born session
+  before it builds a seat that built nothing. A seat's first build creates
+  its session at once, so it could take a place (a comms key, an address)
+  that a member holds by its record before that member was restored; on a
+  host whose local members load one comms key, both members could then end
+  broken after a restart. The lift's plan now applies nothing to a seat whose
+  session is unborn while a member with a born session is still queued, being
+  prepared or open. A seat does not wait for a seat, and a plan without such
+  a seat is dispatched as before. A woken member with no recorded endpoint
+  whose comms key another member holds is now refused before anything of its
+  wake is recorded: the session the wake created is rolled back, no born row
+  is written, and the member is broken with the reason of a held key. Two
+  limits remain. Two members woken outside a lift at one instant, a seat that
+  built nothing and a dormant member with a record, can still meet such a
+  place in the wrong order. And at a start, the first build of a seat that
+  built nothing can wait a born member's whole wake bound.
 
 - A host store call that waits for a runtime's scope, and a call that waits
   for the store's gate, are no longer left behind a task that let the lock go

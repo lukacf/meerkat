@@ -11854,6 +11854,18 @@ macro_rules! meerkat_catalog_machine_dsl {
                     == Some(SupervisorRotationPhase::Rejected))
         }
 
+        // Pending rotation and retained terminal history have disjoint IDs.
+        // Completion may retain the current terminal ID; only pending phases
+        // exclude a terminal receipt. Both raw recovery orders enforce this
+        // boundary, matching the validated persisted snapshot contract.
+        invariant supervisor_rotation_pending_excludes_terminal_receipt {
+            (self.supervisor_rotation_phase != Some(SupervisorRotationPhase::PreviousRevokePending)
+                && self.supervisor_rotation_phase != Some(SupervisorRotationPhase::NextPublishPending))
+            || self.supervisor_rotation_operation_id == None
+            || !self.supervisor_rotation_terminal_phases.contains_key(
+                self.supervisor_rotation_operation_id.get("value"))
+        }
+
         invariant supervisor_rotation_phase_shape {
             self.supervisor_rotation_phase == None
             || (self.supervisor_rotation_phase == Some(SupervisorRotationPhase::PreviousRevokePending)
@@ -19281,6 +19293,11 @@ macro_rules! meerkat_catalog_machine_dsl {
                 (phase == SupervisorRotationPhase::Rejected && rejection != None)
                 || (phase != SupervisorRotationPhase::Rejected && rejection == None)
             }
+            guard "pending_operation_not_terminal" {
+                (phase != SupervisorRotationPhase::PreviousRevokePending
+                    && phase != SupervisorRotationPhase::NextPublishPending)
+                || !self.supervisor_rotation_terminal_phases.contains_key(operation_id)
+            }
             update {
                 self.supervisor_rotation_operation_id = Some(operation_id);
                 self.supervisor_rotation_phase = Some(phase);
@@ -19370,6 +19387,11 @@ macro_rules! meerkat_catalog_machine_dsl {
                 || (phase == SupervisorRotationPhase::Completed && rejection == None)
             }
             guard "receipt_not_recovered" { !self.supervisor_rotation_terminal_phases.contains_key(operation_id) }
+            guard "receipt_does_not_complete_pending_operation" {
+                self.supervisor_rotation_operation_id != Some(operation_id)
+                || (self.supervisor_rotation_phase != Some(SupervisorRotationPhase::PreviousRevokePending)
+                    && self.supervisor_rotation_phase != Some(SupervisorRotationPhase::NextPublishPending))
+            }
             update {
                 self.supervisor_rotation_terminal_phases.insert(operation_id, phase);
                 if phase == SupervisorRotationPhase::Rejected {

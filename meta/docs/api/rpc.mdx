@@ -310,6 +310,33 @@ conflicting pair raises `ValueError`, and an omitted or empty list emits no
 The optional `data` field carries structured context for typed
 errors. SDKs surface it on `RpcError.data`.
 
+A request is checked as the text it is, before it is parsed. A request in
+which an object uses a key that begins with `$serde_json::private::`, a
+namespace the JSON layer keeps for itself, or whose arrays and objects nest
+more than 96 deep, counted from the request's own root, is refused with
+`-32600` under its own `id`, or with a null `id` when none can be read. Such
+a notification gets no answer, and such a response to a callback fails that
+callback at once. A value with such a key is not read back from a store as
+it was written, and a value nested near the depth the JSON layer reads would
+be kept inside a stored document that cannot be read back. Nothing of a
+refused request is stored. The count is of the whole request, so the deepest
+value a door takes is the bound less the levels the request puts around it:
+`metadata` of `meta/memory/index` may nest 94 deep, and a row's `context` in
+the answer of a roster callback 93.
+
+A roster provider's answer is checked where it is taken: an answer in which
+a row's `context` or initial message has such a key, or nests more than 96
+deep, is refused whole, and no row of it is registered. For a provider in
+process the refusal names the row; an answer that arrives as a line is
+refused as a line is.
+
+The ledger's writer checks an assertion's `metadata` itself, for a host in
+process that calls it with a typed request and so passes no door
+(`MetaRuntimeHandle::memory_index`, `UnifiedRuntime::memory_index`): with
+such a key, or nested more than 96 deep counted alone, the call fails with
+its typed error (`MemoryIndexError::BackendPersistFailed`) and nothing is
+indexed or written.
+
 ### Addressing a mob
 
 A request names the mob it is for with a top-level `mob_id` in its `params`.
@@ -9779,15 +9806,18 @@ failed terminal on 0.9.9 through 0.9.14 (the upgrade repairs nothing stored),
 and on every release a gateway that stops between the call's two rebuilds, a
 terminal that is not definite, a maintenance turn whose end cannot be read
 (the call answers `compact_member_observation_failed` at stage
-`terminal_pending` and goes on reading), or a restoring rebuild that failed.
+`terminal_pending` and goes on reading), a restoring rebuild that failed, or
+a first rebuild whose wake failed (see
+[A first rebuild whose wake fails](#a-first-rebuild-whose-wake-fails) below).
 The threshold is on the member's seat, so it survives a gateway restart and
 does not end by itself: the member compacts again every third model request,
 and an ordinary turn whose compaction cannot shrink the request fails as
 above. Later calls for the identity answer `compact_member_busy` until the
-gateway restarts. A restart alone clears only the busy refusal, not the
-threshold. On Meta 0.9.9 through 0.9.14, if the identity created mobs or
-delegates, use the creator-specific guidance below instead of the general
-remedies. Otherwise, what clears the threshold depends on the agent:
+gateway restarts, except after a first rebuild whose wake failed. A restart
+alone clears only the busy refusal, not the threshold. On Meta 0.9.9 through
+0.9.14, if the identity created mobs or delegates, use the creator-specific
+guidance below instead of the general remedies. Otherwise, what clears the
+threshold depends on the agent:
 
 - either kind of agent: after a gateway restart, a second
   `meta/compact_member` that completes, whether or not it compacts (a
@@ -9853,6 +9883,51 @@ The effect on management is separate from the threshold:
   with it, no later than the gateway's next start (read from the source, not
   run). A mob a member release recorded as kept does not end then (read from
   the source; not run after a reset).
+
+##### A first rebuild whose wake fails
+
+The call's first rebuild seats the member with the temporary threshold and
+then wakes it. When that wake fails, the call answers
+`compact_member_rebuild_failed` at stage `floor_install` and stops: no
+maintenance turn runs and no restoring rebuild follows, while the member's
+seat already carries the threshold. The answer does not say so yet. The
+member is not refused: it compacts at its next run, after a call that
+answered that it failed, and again every third model request, across a
+gateway restart too.
+
+Such a call keeps no pending record, so a second `meta/compact_member` for
+the member is taken at once, with no restart, and the threshold is gone when
+it completes. For an agent the host's configuration declares, `meta/respawn`
+seats it without the threshold, also while the member is not loaded.
+
+Seen in runs on a gateway built from this release's source before its tag,
+with the wake refused for a cause that clears by itself
+(`resume_gate_unavailable`, while the host kept writing operator instruction
+records for the member with `meta/set_instruction`, 30 or 60 of them during
+the rebuild):
+the member's first run after the failed call compacted the whole
+conversation and it compacted again three runs later (one member); a second
+call sent at once completed for each of two members, and the five runs after
+it did not compact; a respawn in place of the second call cleared the
+threshold likewise (three members, fifteen runs, no compaction).
+
+On Meta 0.9.21 this wake also failed when the member's session took an
+operator instruction record while the member was rebuilt (the failure reads
+`durable authority changed during resume materialization`), and the member
+was then refused every run until the gateway restarted. After that restart
+the member runs with the threshold, on 0.9.21 and after an upgrade alike:
+two members each compacted the whole conversation at their first run after
+the restart and again three runs later, on the published 0.9.21 gateway and
+on a gateway built from this release's source over the state 0.9.21 left
+(one run each). From this release one such record no longer fails the call:
+the rebuild reads the session again and goes on (two calls on a gateway
+built from this release's source, each met by one such record, both
+completed). Operator instruction records that keep arriving for the member
+while it is rebuilt can still refuse the wake, which is the refusal of the
+runs above (`resume_gate_unavailable`), and the call then fails at
+`floor_install` with the threshold left on the seat: 30 such records for
+the member in nine seconds failed one call of two, and 60 in fifteen seconds
+failed five of five.
 
 ### `meta/bound_member_transcript`
 

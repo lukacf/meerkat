@@ -18,7 +18,7 @@ use crate::private_owners::{
 
 /// Whether `met` comes to hold ([`eventually`]); `what` is printed when it
 /// never does.
-async fn comes(what: &str, met: impl Fn() -> bool) -> bool {
+pub(super) async fn comes(what: &str, met: impl Fn() -> bool) -> bool {
     let came = eventually(|| {
         let met = met();
         async move { met.then_some(()) }
@@ -59,7 +59,7 @@ async fn journal_followed(launch: &Launch, probe: &str) {
 /// mob's journal hands an end over in line, so while this follower holds
 /// one the reader shows the record no later row of the journal. It keeps
 /// the member of every end it is handed.
-struct HeldReader {
+pub(super) struct HeldReader {
     at: &'static str,
     reached: tokio::sync::Notify,
     released: tokio::sync::Semaphore,
@@ -81,7 +81,7 @@ impl PrivateMemberEndFollower for HeldReader {
 impl HeldReader {
     /// Installed over `launch`: its reader will be held at the end of the
     /// member `at`.
-    async fn at(launch: &Launch, at: &'static str) -> Arc<Self> {
+    pub(super) async fn at(launch: &Launch, at: &'static str) -> Arc<Self> {
         let reader = Arc::new(Self {
             at,
             reached: tokio::sync::Notify::new(),
@@ -97,7 +97,7 @@ impl HeldReader {
     }
 
     /// Whether the reader comes to be held.
-    async fn holds(&self) -> bool {
+    pub(super) async fn holds(&self) -> bool {
         tokio::time::timeout(NEVER, self.reached.notified())
             .await
             .is_ok()
@@ -115,7 +115,7 @@ impl HeldReader {
 
     /// Release the reader, and wait until it has followed the journal as
     /// far as a member seated under `probe` now.
-    async fn release(&self, launch: &Launch, probe: &str) {
+    pub(super) async fn release(&self, launch: &Launch, probe: &str) {
         self.released.add_permits(64);
         journal_followed(launch, probe).await;
     }
@@ -139,7 +139,7 @@ async fn seat_shared(launch: &Launch, name: &str) -> bool {
 
 /// The host seats an ephemeral member private to a person under `name`:
 /// whether it did.
-async fn seat_private(launch: &Launch, name: &str) -> bool {
+pub(super) async fn seat_private(launch: &Launch, name: &str) -> bool {
     let seated = launch
         .mob()
         .handle()
@@ -153,7 +153,7 @@ async fn seat_private(launch: &Launch, name: &str) -> bool {
 
 /// The host retires `name`, and the roster stops holding it: whether both
 /// came.
-async fn ends(launch: &Launch, name: &str) -> bool {
+pub(super) async fn ends(launch: &Launch, name: &str) -> bool {
     let retired = launch.retire(name).await;
     if let Err(unsettled) = &retired {
         eprintln!("ROW: the retirement of {name} did not end: {unsettled:?}");

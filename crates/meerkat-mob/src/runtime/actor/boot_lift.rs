@@ -65,6 +65,17 @@
 //! meanwhile reads its durable session in its own wake. A start of a
 //! running mob plans before the actor exists and restores its boot set at
 //! the same bound (`restore_resumed_members`).
+//!
+//! A seat whose session is unborn is reached last: the plan applies nothing
+//! to it while a member with a born session is still queued, being prepared
+//! or open. Its first build creates its session at once, and so could take a
+//! place (a comms key, an address) that a member holds by its record before
+//! that member is restored, so the members with a born session are restored
+//! first, whichever path realizes them. Until then the seat is a member the
+//! plan has not reached: Dormant, with no wake attempt, and a delivery wakes
+//! it at once through a wake of its own. Nothing else is held back: a seat
+//! does not wait for a seat, and a plan without an unborn seat is dispatched
+//! as it always was.
 
 use super::*;
 
@@ -204,6 +215,32 @@ fn lift_rebuilds_member(
         && state.member_peer_endpoints.contains_key(identity)
 }
 
+/// Whether a member with a born session is still in the lift's plan: queued,
+/// or open (a wake of the plan's own, the members being prepared for the
+/// explicit-resume work path among them, or one the plan watches).
+fn lift_plan_holds_born_member(
+    dispatch: &ExplicitResumeBootDispatch,
+    state: &mob_dsl::MobMachineState,
+) -> bool {
+    let born =
+        |identity: &mob_dsl::AgentIdentity| !state.member_seat_session_unborn.contains(identity);
+    dispatch.queue.iter().any(born) || dispatch.open.keys().any(born)
+}
+
+/// Whether the lift holds `identity` back in this dispatch: it is a seat
+/// whose session is unborn, and a member with a born session is still in the
+/// plan (see the module documentation). Such a member is not only one the
+/// lift rebuilds: a born member with no durable endpoint is realized by the
+/// actor's wake path and is waited for too.
+fn lift_holds_unborn_seat(
+    dispatch: &ExplicitResumeBootDispatch,
+    state: &mob_dsl::MobMachineState,
+    identity: &mob_dsl::AgentIdentity,
+) -> bool {
+    state.member_seat_session_unborn.contains(identity)
+        && lift_plan_holds_born_member(dispatch, state)
+}
+
 impl MobActor {
     /// Start the lift's member plan on the live authority, at most the
     /// restore concurrency of its wakes open at once (see the module
@@ -340,59 +377,87 @@ impl MobActor {
         let mut planned = Vec::new();
         let mut rebuilt = Vec::new();
         let mut watching = Vec::new();
-        while dispatch.open.len() < dispatch.bound {
-            let Some(identity) = dispatch.queue.pop_front() else {
-                break;
-            };
-            let state = self.dsl_authority.state();
-            if !super::super::boot_plan::member_is_dormant(state, &identity) {
-                // A delivery woke the member first. While that wake runs the
-                // plan applies nothing to it, and watches it instead; a member
-                // Live or Broken is left as it is.
-                let waking = matches!(
-                    super::super::boot_plan::member_materialization_phase(state, &identity),
-                    Some(mob_dsl::MemberMaterializationPhase::Waking)
+        loop {
+            // The unborn seats this pass held back, in the queue's order.
+            let mut held = Vec::new();
+            while dispatch.open.len() < dispatch.bound {
+                let Some(identity) = dispatch.queue.pop_front() else {
+                    break;
+                };
+                let state = self.dsl_authority.state();
+                if !super::super::boot_plan::member_is_dormant(state, &identity) {
+                    // A delivery woke the member first. While that wake runs
+                    // the plan applies nothing to it, and watches it instead;
+                    // a member Live or Broken is left as it is.
+                    let waking = matches!(
+                        super::super::boot_plan::member_materialization_phase(state, &identity),
+                        Some(mob_dsl::MemberMaterializationPhase::Waking)
+                    );
+                    if waking
+                        && let Some(attempt) = state.member_wake_attempts.get(&identity).copied()
+                    {
+                        dispatch.open.insert(identity.clone(), attempt);
+                        dispatch.watched.insert(identity.clone());
+                        watching.push((identity, attempt));
+                    }
+                    continue;
+                }
+                if lift_holds_unborn_seat(&dispatch, state, &identity) {
+                    // Nothing is applied to it: it holds no wake attempt, and
+                    // it goes back to its place in the queue below.
+                    held.push(identity);
+                    continue;
+                }
+                let input = super::super::boot_plan::boot_materialization_input(
+                    &identity,
+                    &dispatch.obligations,
+                    &self.member_residency.host_required,
+                    &dispatch.notified,
                 );
-                if waking && let Some(attempt) = state.member_wake_attempts.get(&identity).copied()
-                {
-                    dispatch.open.insert(identity.clone(), attempt);
-                    dispatch.watched.insert(identity.clone());
-                    watching.push((identity, attempt));
-                }
-                continue;
-            }
-            let input = super::super::boot_plan::boot_materialization_input(
-                &identity,
-                &dispatch.obligations,
-                &self.member_residency.host_required,
-                &dispatch.notified,
-            );
-            let transition = self.apply_dsl_input_collect_transition(
-                input,
-                "explicit_resume_plan_boot_materialization",
-            )?;
-            for effect in transition.effects() {
-                match effect {
-                    mob_dsl::MobMachineEffect::MaterializeMember {
-                        agent_identity,
-                        attempt,
-                        ..
-                    } => {
-                        dispatch.open.insert(agent_identity.clone(), *attempt);
-                        if lift_rebuilds_member(self.dsl_authority.state(), agent_identity) {
-                            dispatch.preparing.insert(agent_identity.clone());
-                            rebuilt.push((agent_identity.clone(), *attempt));
-                        } else {
-                            planned.push((agent_identity.clone(), *attempt));
+                let transition = self.apply_dsl_input_collect_transition(
+                    input,
+                    "explicit_resume_plan_boot_materialization",
+                )?;
+                for effect in transition.effects() {
+                    match effect {
+                        mob_dsl::MobMachineEffect::MaterializeMember {
+                            agent_identity,
+                            attempt,
+                            ..
+                        } => {
+                            dispatch.open.insert(agent_identity.clone(), *attempt);
+                            if lift_rebuilds_member(self.dsl_authority.state(), agent_identity) {
+                                dispatch.preparing.insert(agent_identity.clone());
+                                rebuilt.push((agent_identity.clone(), *attempt));
+                            } else {
+                                planned.push((agent_identity.clone(), *attempt));
+                            }
                         }
+                        mob_dsl::MobMachineEffect::VerifyMember { agent_identity } => {
+                            dispatch
+                                .verify
+                                .insert(AgentIdentity::from(agent_identity.0.as_str()));
+                        }
+                        _ => {}
                     }
-                    mob_dsl::MobMachineEffect::VerifyMember { agent_identity } => {
-                        dispatch
-                            .verify
-                            .insert(AgentIdentity::from(agent_identity.0.as_str()));
-                    }
-                    _ => {}
                 }
+            }
+            if held.is_empty() {
+                break;
+            }
+            for identity in held.into_iter().rev() {
+                dispatch.queue.push_front(identity);
+            }
+            // The held seats wait for a later dispatch while a member with a
+            // born session is still in the plan: the close of its wake
+            // dispatches again. When none is left (the pass skipped, or only
+            // verified, the born members it reached) nothing would dispatch
+            // again, so the seats are reached now, in one more pass, which
+            // holds nothing.
+            if dispatch.open.len() >= dispatch.bound
+                || lift_plan_holds_born_member(&dispatch, self.dsl_authority.state())
+            {
+                break;
             }
         }
         if !rebuilt.is_empty() {

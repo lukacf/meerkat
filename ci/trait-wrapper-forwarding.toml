@@ -98,6 +98,15 @@ name = "SurfaceScheduleMobHost"
 file = "crates/meerkat/src/surface/schedule_host.rs"
 min_methods = 9
 
+# A session's durable event log. The file store answers for itself. A store
+# that hands its calls to it and keeps `unreadable_row` at the default would
+# answer that it declines no row while the store behind it declines one, and
+# the projection of a session's events would end where it should go on.
+[[trait]]
+name = "EventStore"
+file = "crates/meerkat-session/src/event_store.rs"
+min_methods = 15
+
 [[impl]]
 trait = "CommsRuntime"
 target = "CommsRuntime"
@@ -495,6 +504,13 @@ trait = "WorkGraphStore"
 target = "SqliteWorkGraphStore"
 file = "crates/meerkat-workgraph/src/store/sqlite_hand_over.rs"
 role = "wrapper"
+
+[[impl]]
+trait = "EventStore"
+target = "FileEventStore"
+file = "crates/meerkat-session/src/event_store.rs"
+role = "base"
+reason = "the file store itself, over its own log files: it holds no other implementor of the trait"
 
 [[trait]]
 name = "CoreExecutor"

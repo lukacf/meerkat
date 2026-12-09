@@ -114,7 +114,7 @@ impl Request {
                 .map(|tool| tool.name.to_string())
                 .collect(),
             bytes: serde_json::to_vec(&request.tools).unwrap(),
-            messages: request.messages.to_vec(),
+            messages: request.messages.clone(),
             effects: host.effects.load(Ordering::SeqCst),
         }
     }
@@ -431,7 +431,7 @@ async fn run(handle: &MobHandle, member: &str, task: &str) {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(60), work.wait_bounded(spec))
+    tokio::time::timeout(Duration::from_mins(1), work.wait_bounded(spec))
         .await
         .unwrap()
         .unwrap();

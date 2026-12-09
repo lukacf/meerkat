@@ -26149,6 +26149,85 @@ async fn test_bind_send_failure_rolls_back_provisioner_recipient_trust() {
     );
 }
 
+/// The same over TCP, where the failure is the dial. A spawn of an external
+/// member at an address at which nothing listens sent the member nothing: it
+/// fails as the send that made no connection, not as an uncertain cleanup.
+/// The recipient trust it installed is rolled back, nothing stays pending,
+/// the mob keeps running, and the reservation of the member's peer id is
+/// released, so the same spawn can be made again.
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn test_external_member_spawn_at_an_address_nothing_listens_on_rolls_back_and_keeps_the_mob()
+{
+    let _serial = lock_real_comms_tests();
+    let mut definition = with_unique_mob_id(
+        sample_definition_with_external_backend(),
+        "bind-member-no-connection",
+    );
+    // A member at a TCP address is told the supervisor's routable address.
+    let (supervisor_port, _supervisor_port_reservation) = reserve_fixed_loopback_port();
+    definition
+        .backend
+        .external
+        .as_mut()
+        .expect("external backend")
+        .supervisor_bridge = Some(crate::definition::SupervisorBridgeEndpointConfig {
+        bind_address: Some(format!("0.0.0.0:{supervisor_port}")),
+        advertised_address: Some(format!("tcp://127.0.0.1:{supervisor_port}")),
+    });
+    let (handle, _service) = create_test_mob(definition).await;
+
+    // A well-formed external binding at a loopback port that is reserved and
+    // never listened on: a dial to it is refused.
+    let (member_port, _member_port_reservation) = reserve_fixed_loopback_port();
+    let member_keypair = meerkat_comms::Keypair::generate();
+    let member_peer_id = member_keypair.public_key().to_peer_id().to_string();
+    let member_binding = || crate::RuntimeBinding::External {
+        peer_id: member_peer_id.clone(),
+        address: format!("tcp://127.0.0.1:{member_port}"),
+        bootstrap_token: Some("unreachable-member-bootstrap-token".to_string().into()),
+        pubkey: *member_keypair.public_key().as_bytes(),
+    };
+
+    for attempt in ["first", "repeated"] {
+        let error = handle
+            .spawn_with_binding(
+                ProfileName::from("worker"),
+                AgentIdentity::from("w-unreachable"),
+                None,
+                member_binding(),
+            )
+            .await
+            .expect_err("a spawn whose bind reaches nobody cannot succeed");
+        assert!(
+            !error
+                .without_shared_lifecycle_wrapper()
+                .external_member_cleanup_is_uncertain(),
+            "the {attempt} spawn sent the member nothing, so nothing about it is uncertain: \
+             {error}",
+        );
+        assert!(
+            error.to_string().contains("no connection was made"),
+            "the {attempt} spawn fails as the send that made no connection: {error}",
+        );
+        assert!(
+            !supervisor_bridge_trusted_peer_ids(&handle)
+                .await
+                .contains(&member_peer_id),
+            "the {attempt} spawn rolls back the recipient trust it installed",
+        );
+        assert!(
+            pending_recipient_trust_snapshot(&handle).is_empty(),
+            "the {attempt} spawn leaves nothing pending",
+        );
+        let status = handle.status().await;
+        assert!(
+            matches!(status, Ok(MobState::Running)),
+            "the mob keeps running after the {attempt} spawn, got {status:?}",
+        );
+    }
+}
+
 /// A BindMember reply that becomes undecodable after the remote mutation is
 /// not rollback proof. The exact PeerId reservation and recipient trust stay
 /// quarantined, the machine-owned obligation remains open, and the actor

@@ -2000,8 +2000,9 @@ async fn bind_host_to_an_address_with_no_port_is_refused_and_a_revoke_clears_its
 
 /// A revoke of a bound host whose address takes no connection (the host is
 /// down) sent nothing. It is refused typed, the binding stays as it was and
-/// the mob keeps running; once the host is back at its address the same
-/// revoke goes through.
+/// the mob keeps running. The refused revoke stays started: until it went
+/// through, a bind of that host is refused. Once the host is back at its
+/// address the same revoke goes through.
 #[tokio::test(flavor = "multi_thread")]
 async fn revoke_host_whose_address_takes_no_connection_is_refused_and_the_mob_keeps_running() {
     let _guard = REAL_COMMS_TEST_LOCK.lock().await;
@@ -2011,6 +2012,7 @@ async fn revoke_host_whose_address_takes_no_connection_is_refused_and_the_mob_ke
     let controlling = create_controlling_mob("unreachable-revoke").await;
     let report = controlling.bind_fixture(&fixture).await;
     let address = fixture.advertised_address();
+    let bind_again = descriptor_to_bind_request(&fixture.current_descriptor());
 
     // The host goes away: nothing listens at its address.
     let partitioned = fixture.partition().await;
@@ -2049,6 +2051,21 @@ async fn revoke_host_whose_address_takes_no_connection_is_refused_and_the_mob_ke
         );
     }
 
+    // The refused revoke stays started. Until it went through, the host
+    // cannot be bound again.
+    let bind_behind_revoke = controlling
+        .handle
+        .bind_host(bind_again)
+        .await
+        .expect_err("a bind of a host whose revoke is unfinished is refused");
+    assert!(
+        bind_behind_revoke
+            .to_string()
+            .contains("unconfirmed revoke operation"),
+        "a refused revoke stays started, and a bind of its host waits for it: {bind_behind_revoke}"
+    );
+    assert_mob_running(&controlling, "the bind refused behind a started revoke").await;
+
     // The host is back at its address: the revoke goes through.
     let fixture = partitioned.restore().await;
     controlling
@@ -2067,6 +2084,203 @@ async fn revoke_host_whose_address_takes_no_connection_is_refused_and_the_mob_ke
     );
     assert_mob_running(&controlling, "the revoke that went through").await;
 
+    fixture.shutdown().await;
+}
+
+/// A refused revoke stays started across a restart of the controlling mob,
+/// which takes it up again with nobody asking. While the host is down its
+/// tries are refused and the mob keeps running with the host bound; once the
+/// host is back at its address the revoke goes through.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_revoke_is_retried_after_a_restart_and_goes_through_once_the_host_is_back() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let fixture = spawn_host_daemon_fixture(HostFixtureOptions::named("revoke-after-restart-host"))
+        .await
+        .expect("spawn host daemon fixture");
+    let controlling = create_controlling_mob("revoke-after-restart").await;
+    let report = controlling.bind_fixture(&fixture).await;
+    let address = fixture.advertised_address();
+
+    // The host goes away, and its revoke is refused: it stays started.
+    let partitioned = fixture.partition().await;
+    let error = controlling
+        .handle
+        .revoke_host(&report.host_id)
+        .await
+        .expect_err("a revoke that reaches no host cannot succeed");
+    assert_refused_as_unreachable(
+        &error,
+        &report.host_id,
+        &address,
+        "the revoke of a host that is down",
+    );
+
+    // The controlling mob restarts with the host still down. It takes the
+    // started revoke up again; its tries reach nobody and stop nothing.
+    let controlling = controlling.restart().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_mob_running(
+        &controlling,
+        "a restart that took up the revoke of a host that is down",
+    )
+    .await;
+    assert_eq!(
+        host_bind_phase(&controlling, &report.host_id),
+        Some(meerkat_contracts::wire::WireHostBindPhase::Bound),
+        "the host stays bound while its revoke reaches nobody"
+    );
+
+    // The host is back at its address: the revoke goes through with nobody
+    // asking for it.
+    let fixture = partitioned.restore().await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while host_bind_phase(&controlling, &report.host_id).is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the restart's own retry revokes the host once it answers at its address");
+    assert!(
+        controlling
+            .storage_metadata
+            .list_mob_host_authorities(&controlling.mob_id)
+            .await
+            .expect("host authority records after the revoke")
+            .is_empty()
+    );
+    assert!(
+        fixture.host_binding_records().await.is_empty(),
+        "the host holds no binding after the revoke"
+    );
+    assert_mob_running(&controlling, "the revoke that the restart finished").await;
+
+    fixture.shutdown().await;
+}
+
+/// A destroy of a mob whose bound host is down sent the host nothing. It
+/// answers incomplete with the refusal of the host's revoke, and the same
+/// destroy goes through once the host is back at its address, with no
+/// restart in between.
+#[tokio::test(flavor = "multi_thread")]
+async fn destroy_with_a_bound_host_that_is_down_is_incomplete_and_goes_through_once_it_is_back() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let fixture = spawn_host_daemon_fixture(HostFixtureOptions::named("unreachable-destroy-host"))
+        .await
+        .expect("spawn host daemon fixture");
+    let controlling = create_controlling_mob("unreachable-destroy").await;
+    controlling.bind_fixture(&fixture).await;
+    let address = fixture.advertised_address();
+
+    // The host goes away: nothing listens at its address.
+    let partitioned = fixture.partition().await;
+    let error = controlling
+        .handle
+        .destroy()
+        .await
+        .expect_err("a destroy whose host revoke reaches no host cannot complete");
+    let meerkat_mob::MobDestroyError::Incomplete { report: incomplete } = &error else {
+        panic!("a destroy whose bound host is down is incomplete, got {error:?}");
+    };
+    assert!(
+        incomplete.errors.iter().any(|line| {
+            line.contains("revoke during destroy failed")
+                && line.contains("nothing was sent to it")
+                && line.contains(&address)
+        }),
+        "the incomplete destroy names the host's revoke and the address that took no \
+         connection: {incomplete:?}"
+    );
+    assert_eq!(
+        controlling
+            .storage_metadata
+            .list_mob_host_authorities(&controlling.mob_id)
+            .await
+            .expect("host authority records after the incomplete destroy")
+            .len(),
+        1,
+        "the incomplete destroy keeps the host authority record"
+    );
+
+    // The host is back at its address: the same destroy goes through.
+    let fixture = partitioned.restore().await;
+    controlling
+        .handle
+        .destroy()
+        .await
+        .expect("the destroy goes through once the host answers at its address");
+    assert!(
+        fixture.host_binding_records().await.is_empty(),
+        "the host holds no binding after the destroy"
+    );
+
+    fixture.shutdown().await;
+}
+
+/// Once the host's address took the connection and the revoke's frame, the
+/// revoke may have reached the host. Without an answer its outcome is
+/// uncertain: the reply says which command, for which host, and that the
+/// mob's actor stopped, which it does until a cold restart, as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn revoke_host_whose_frame_was_taken_and_not_answered_still_stops_the_actor() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let fixture = spawn_host_daemon_fixture(HostFixtureOptions::named("frame-taken-revoke-host"))
+        .await
+        .expect("spawn host daemon fixture");
+    let controlling = create_controlling_mob("frame-taken-revoke").await;
+    let report = controlling.bind_fixture(&fixture).await;
+    let socket: std::net::SocketAddr = fixture
+        .advertised_address()
+        .strip_prefix("tcp://")
+        .expect("the host advertises a tcp address")
+        .parse()
+        .expect("the host advertises a socket address");
+
+    // The host's daemon is away. What listens at its address takes the
+    // revoke's frame and never answers.
+    let partitioned = fixture.partition().await;
+    let taker = TakesFramesAndNeverAnswers::listening_at(socket).await;
+
+    let error = controlling
+        .handle
+        .revoke_host(&report.host_id)
+        .await
+        .expect_err("a revoke that got no answer cannot succeed");
+    let text = error.to_string();
+    assert!(
+        text.contains("RevokeHost outcome for host") && text.contains("is uncertain"),
+        "a revoke whose frame was taken and not answered has an uncertain outcome: {text}"
+    );
+    let Some(data) = error.structured_data() else {
+        panic!("the reply of an uncertain revoke carries its kind as data: {error}");
+    };
+    assert_eq!(data["kind"], "mob_host_command_outcome_uncertain");
+    assert_eq!(data["command"], "revoke_host");
+    assert_eq!(data["host_id"], report.host_id.as_str());
+    assert_eq!(data["actor_stopped"], true);
+    assert_eq!(
+        taker.frames_taken(),
+        1,
+        "the revoke's frame was taken whole"
+    );
+
+    let status = controlling.handle.status().await;
+    assert!(
+        status.is_err(),
+        "an uncertain revoke stops the mob's actor until a cold restart, got {status:?}"
+    );
+    controlling
+        .handle
+        .revoke_host(&report.host_id)
+        .await
+        .expect_err("the stopped actor takes no second revoke");
+    assert_eq!(
+        taker.frames_taken(),
+        1,
+        "no second revoke left the stopped actor"
+    );
+
+    taker.stop().await;
+    let fixture = partitioned.restore().await;
     fixture.shutdown().await;
 }
 

@@ -2211,11 +2211,14 @@ impl DelegationExecutionService {
             // The helper's turn completed: its result is the call's answer.
             // The caller goes on waiting, until the same deadline, for the
             // helper's retirement.
-            Ok(RunReport::Completed { outcome, retired }) => {
+            Ok(RunReport::Completed {
+                outcome,
+                mut retired,
+            }) => {
                 let mut outcome = *outcome;
                 tokio::select! {
                     biased;
-                    ended = retired => match ended {
+                    ended = &mut retired => match ended {
                         Ok(retirement_error) => outcome.retirement_error = retirement_error,
                         // The run's task was lost after it had told the
                         // turn's result: its guard ends the helper without
@@ -2224,7 +2227,10 @@ impl DelegationExecutionService {
                     },
                     // The retirement has not returned in the time the caller
                     // waits for it: it goes on without the caller.
-                    () = &mut deadline => outcome.retirement_pending = true,
+                    () = &mut deadline => match Self::retirement_told_by_now(&mut retired) {
+                        Some(retirement_error) => outcome.retirement_error = retirement_error,
+                        None => outcome.retirement_pending = true,
+                    },
                 }
                 Ok(outcome)
             }
@@ -2251,6 +2257,16 @@ impl DelegationExecutionService {
             // runtime is shutting down.
             Err(_) => Err(unseated(DelegationExecutionError::RunLost)),
         }
+    }
+
+    /// What the caller of a completed delegation knows of its helper's
+    /// retirement at the moment its own wait has ended, with `retired` the
+    /// channel its run tells the retirement's outcome on. `None`: the caller
+    /// answers that the retirement is still under way.
+    fn retirement_told_by_now(
+        _retired: &mut tokio::sync::oneshot::Receiver<Option<String>>,
+    ) -> Option<Option<String>> {
+        None
     }
 
     /// The task of one bounded delegation (see [`Self::execute_within`]):
@@ -3130,6 +3146,40 @@ mod helper_end_tests {
         assert_eq!(slot.get(), None, "the bound is lifted with the run");
         seat.lift_tool_bound();
         assert_eq!(slot.get(), None);
+    }
+
+    /// The caller of a completed delegation whose own wait has ended, and a
+    /// retirement that returned in that instant: the run told its outcome
+    /// before the caller stopped listening, so the outcome is in the
+    /// caller's answer, and the run, whose send went through, does not log
+    /// it. A retirement that returns after that instant is refused to the
+    /// run, which logs it: no outcome is in neither.
+    #[test]
+    fn a_retirement_told_as_the_callers_wait_ends_is_in_the_answer_or_refused_to_the_run() {
+        // Told before the caller stopped listening: in the answer.
+        for told in [None, Some("the session archive failed".to_string())] {
+            let (retired_tx, mut retired_rx) = tokio::sync::oneshot::channel();
+            assert!(retired_tx.send(told.clone()).is_ok());
+            assert_eq!(
+                DelegationExecutionService::retirement_told_by_now(&mut retired_rx),
+                Some(told),
+                "a retirement's outcome told before the caller stopped listening is the \
+                 caller's answer"
+            );
+        }
+
+        // Not told yet: the caller answers that the retirement is under
+        // way, and a later outcome comes back to the run.
+        let (retired_tx, mut retired_rx) = tokio::sync::oneshot::channel::<Option<String>>();
+        assert_eq!(
+            DelegationExecutionService::retirement_told_by_now(&mut retired_rx),
+            None
+        );
+        assert!(
+            retired_tx.send(None).is_err(),
+            "an outcome told after the caller stopped listening comes back to the run, which \
+             logs it"
+        );
     }
     use crate::MobState;
 

@@ -91,7 +91,29 @@ impl StoppedMob {
         Self::built(label, bound, wake_bound, true).await
     }
 
+    /// Seated members, as [`Self::configured_seated`] makes them, with the
+    /// delay of the mob's own retry of owed boot work set to `owed_retry`
+    /// (its first delay and every later one), so a row can keep that retry
+    /// out of its window.
+    async fn configured_seated_with_owed_retry(
+        label: &str,
+        bound: usize,
+        owed_retry: Duration,
+    ) -> Self {
+        Self::built_with(label, bound, None, true, Some(owed_retry)).await
+    }
+
     async fn built(label: &str, bound: usize, wake_bound: Option<Duration>, seated: bool) -> Self {
+        Self::built_with(label, bound, wake_bound, seated, None).await
+    }
+
+    async fn built_with(
+        label: &str,
+        bound: usize,
+        wake_bound: Option<Duration>,
+        seated: bool,
+        owed_retry: Option<Duration>,
+    ) -> Self {
         let keys = seated.then(|| tempfile::tempdir().expect("a comms identity root"));
         let definition = with_unique_mob_id(sample_definition(), label);
         let service = Arc::new(MockSessionService::new());
@@ -153,6 +175,9 @@ impl StoppedMob {
         }
         if let Some(wake_bound) = wake_bound {
             builder = builder.with_member_wake_timeout(wake_bound);
+        }
+        if let Some(owed_retry) = owed_retry {
+            builder = builder.with_member_wake_retry_backoff(owed_retry, owed_retry);
         }
         let handle = tokio::time::timeout(STEP, Box::pin(builder.resume()))
             .await
@@ -999,4 +1024,76 @@ async fn a_lift_whose_seat_create_meets_the_session_limit_records_the_member_bro
 async fn a_lift_whose_rebuild_meets_the_session_limit_records_the_member_broken() {
     let mob = StoppedMob::new("lift-rebuild-session-limit").await;
     assert_a_lift_records_the_member_past_the_session_limit_broken(mob).await;
+}
+
+/// The delay of the mob's own retry of owed boot work in the row that wakes
+/// an owed member itself: far beyond the row, so that retry never runs in
+/// it.
+const OWED_RETRY_OUT_OF_THE_ROW: Duration = Duration::from_secs(600);
+
+/// A member the mob owes boot work is recorded broken at the session limit
+/// whoever wakes it. A lift left a seat Dormant with its boot work owed
+/// (the create of its session was busy), and a caller wakes the member
+/// before the mob's own retry of that work does. A caller told to ask again
+/// would ask against a member the mob's next retry records broken while the
+/// limit holds; so the caller's wake records the member broken itself, and
+/// the caller is answered the member's failure, with the limit as its
+/// reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_owes_boot_work_is_recorded_broken_at_the_session_limit_whoever_wakes_it() {
+    let mob = StoppedMob::configured_seated_with_owed_retry(
+        "lift-owed-session-limit",
+        BOUND,
+        OWED_RETRY_OUT_OF_THE_ROW,
+    )
+    .await;
+    let (owed, owed_session) = mob.sessions[1].clone();
+    mob.service
+        .set_create_session_failure_error(&owed_session, || SessionError::Busy {
+            id: SessionId::new(),
+        })
+        .await;
+    let lifted = mob.join_lift(mob.lift()).await;
+    let owed_id = dsl::AgentIdentity::from_domain(&owed);
+    let left_owed = mob
+        .wait_for_state(|state| {
+            state.member_materialization.get(&owed_id)
+                == Some(&dsl::MemberMaterializationPhase::Dormant)
+                && state.member_boot_obligation_owed.contains_key(&owed_id)
+                && !state.member_wake_attempts.contains_key(&owed_id)
+        })
+        .await;
+
+    mob.service
+        .set_create_session_failure_error(&owed_session, session_limit_refusal)
+        .await;
+    let woken = tokio::time::timeout(STEP, mob.handle.ensure_member_live(&owed)).await;
+    let status = mob
+        .handle
+        .member_status(&owed)
+        .await
+        .expect("the owed member's status");
+
+    assert!(lifted.is_ok(), "the lift answers Ok: {lifted:?}");
+    assert!(
+        left_owed,
+        "the lift leaves the member whose create was busy Dormant with its boot work owed"
+    );
+    assert!(
+        matches!(woken, Ok(Err(MobError::MemberRestoreFailed { .. }))),
+        "a caller that wakes a member owing boot work at the session limit is answered the \
+         member's failure, not told to ask again: {woken:?}"
+    );
+    assert_eq!(
+        status.status,
+        crate::runtime::handle::MobMemberStatus::Broken,
+        "the member is recorded broken: {status:?}"
+    );
+    assert!(
+        status
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("Max sessions reached (1/1)")),
+        "the member's reason names the limit: {status:?}"
+    );
 }

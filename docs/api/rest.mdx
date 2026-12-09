@@ -1332,11 +1332,15 @@ for example `removing [realm.global] would change the [governance] section a rea
 }
 ```
 
-A `PUT` or `PATCH` that states a skill resource declaration
-(`skills.resources`) which is wrong without a look at the file system
-returns `400` with the same code, and nothing is written. `details` names
-the declaration and the reason, as the `data` of the same refusal does on
-JSON-RPC:
+A `PUT` or `PATCH` after which the document would hold a skill resource
+declaration (`skills.resources`) which is wrong without a look at the file
+system returns `400` with the same code, and nothing is written. The check
+reads the whole document the write would store, so the write need not state
+the declaration: while a document holds one (written by hand, for example),
+every `PUT` and `PATCH` is refused, whatever it changes, until a write takes
+the declaration out or it is taken out of the document by hand. `details`
+names the declaration and the reason, as the `data` of the same refusal does
+on JSON-RPC:
 
 ```json
 {

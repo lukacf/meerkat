@@ -510,7 +510,7 @@ fn config_patch_declares_skill_resources_for_the_runs_after_it() {
     );
 
     let listed = run(&roots, &loopback, &list_prompt("alpha"));
-    let mut expected = undeclared.clone();
+    let mut expected = undeclared;
     expected.extend(RESOURCE_TOOLS.map(String::from));
     expected.sort();
     assert_eq!(
@@ -634,7 +634,7 @@ fn config_writes_refuse_a_wrong_skill_resource_declaration_by_its_key() {
             "one listed name for two files of a skill",
             json!({
                 "shared_documents": [
-                    shared(root.clone(), "docs/conventions.md", &["alpha"]),
+                    shared(root, "docs/conventions.md", &["alpha"]),
                     shared(
                         json!(roots.plugin.join("skills")),
                         "docs/conventions.md",

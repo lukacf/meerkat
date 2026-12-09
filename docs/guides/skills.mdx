@@ -574,7 +574,10 @@ refused declaration.
   repository is configured under that id, so moving that repository moves
   what the declaration serves. The operator's doors move it (`rkat config`,
   JSON-RPC, REST, the document itself); the MCP server's config tool does
-  not, for a source id a declaration names.
+  not, for a source id that a declaration of the realm it writes, or of
+  that realm's parents, names. A declaration in a child realm does not hold
+  a parent realm's repository in place: a write to the parent realm is
+  judged by the parent's own declarations.
 - **Tools.** A session has `skill_list_resources` and `skill_read_resource`
   when it is built with the builtin tools on, as above, and its realm's
   configuration declares at least one resource, whether or not the
@@ -593,7 +596,10 @@ refused declaration.
   /config` and `PATCH /config`, and the Python and TypeScript SDKs over
   JSON-RPC. A write takes effect for the sessions built after it. Nothing
   of a declaration is stored with a session: a resumed or rebuilt session
-  is served what the configuration declares then.
+  is served what the configuration declares then. A removal is a write like
+  any other: a declaration that is removed stops being served to the
+  sessions built after the removal, and a live session that was built with
+  it keeps listing and reading the document until it is rebuilt.
 - **Refused writes.** A declaration that is wrong without a look at the
   file system refuses the write, and nothing is written: a shared document
   that names no skill (`no_skill`), a plugin root that is not absolute
@@ -605,9 +611,14 @@ refused declaration.
   (the second entry of the list the write would store), and the reason
   code: as the `data` of the JSON-RPC error, as the `details` of the REST
   `400`, and in the text `rkat config` prints. More reason codes can be
-  added. Whether the plugin root, the document or the skill exists is not
-  asked at a write; what is missing is left out when a resource is listed
-  or read, as described above.
+  added. The check reads the whole document a write would store, so a
+  write need not state the declaration to be refused: while a document
+  holds a wrong one (written by hand, for example), every write through
+  these doors is refused, whatever it changes, until a write takes the
+  declaration out or it is taken out of the document by hand. Whether the
+  plugin root, the document or the skill exists is not asked at a write;
+  what is missing is left out when a resource is listed or read, as
+  described above.
 - **Misspelt members.** The section takes no member it does not know: a
   misspelt member of `[skills.resources]` or of a shared document fails
   the load of the whole document with an error that names it.
@@ -616,13 +627,16 @@ refused declaration.
   declaration that reaches a document another way (a host's own
   `ConfigStore` or `ConfigRuntime` call, an edit by hand) is met when a
   session's skill sources are built: it is logged with its configuration
-  key and reason and serves nothing, and everything else is served.
+  key and reason and serves nothing, and everything else is served. Until
+  it is taken out, it also refuses every write through the surfaces above.
 - **The MCP server's config tool.** `meerkat_config` reads the section and
   adds nothing to it: a `set` or `patch` after which the realm's own
   `skills.resources`, or the one it composes along its parent chain, serves
   a skill a resource it is not served now is refused. So is one that adds,
-  changes or repoints the filesystem repository of a source id a
-  declaration names. A write that keeps the section or narrows it goes
+  changes or repoints the filesystem repository of a source id that a
+  declaration of the written realm or of its parents names; a declaration
+  in a child realm is not seen by a write to its parent. A write that keeps
+  the section or narrows it goes
   through, as the removal of a launching entry does (see
   [meerkat_config](/api/mcp#meerkat_config)). Which files of the host a
   skill may read is the host's to administer. Declare in the realm's

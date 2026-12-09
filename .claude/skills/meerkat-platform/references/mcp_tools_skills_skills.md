@@ -141,18 +141,25 @@ skills = [
 - Both lists compose parent-first along the realm chain; a child realm adds
   and removes nothing.
 - Write the keys with `rkat config patch`, RPC `config/patch` or `config/set`,
-  or REST `PATCH /config` or `PUT /config`. The `rkat-mcp` tool
-  `meerkat_config` refuses a write that adds a declaration or widens one,
-  and one that adds, changes or repoints the filesystem repository of a
-  source id a declaration names (`confinement_administration_required`); it
-  lets a declaration be removed.
+  or REST `PATCH /config` or `PUT /config`. A write, a removal too, takes
+  effect for sessions built after it; a live session keeps what it was built
+  with until it is rebuilt. The `rkat-mcp` tool `meerkat_config` refuses a
+  write that adds a declaration or widens one, and one that adds, changes or
+  repoints the filesystem repository of a source id that a declaration of
+  the written realm or of its parents names
+  (`confinement_administration_required`); it lets a declaration be removed.
 - A wrong declaration refuses the write, with nothing written: RPC `-32602`
   and REST `400` (`CONFIG_WRITE_REFUSED`) carry `{"type":
   "skill_resource_declaration_refused", "key":
   "skills.resources.shared_documents[1]", "reason": "<code>"}` (RPC
   `error.data`, REST `details`). Codes: `no_skill`,
   `plugin_root_not_absolute`, `document_path_refused`, `listing_name_taken`,
-  `too_many_shared_documents`.
+  `too_many_shared_documents`. The whole document a write would store is
+  checked: while it holds a wrong declaration (one written by hand), every
+  write is refused, whatever it changes, until the declaration is taken out.
+- The Python and TypeScript SDKs write the same keys with `patch_config` /
+  `set_config` and `patchConfig` / `setConfig` as a plain mapping; a refusal
+  is a `MeerkatError` whose `details` are that object.
 - A key of no configured filesystem source is served nothing (a warning in
   the log names it).
 
@@ -195,7 +202,7 @@ rkat skill inspect <SKILL_NAME> --source-uuid <SOURCE_UUID> [--json]
   `skill_list_resources`, `skill_read_resource`, `skill_invoke_function`) are
   off by default; only an explicit host tool policy enables them, with one
   exception: a realm config that declares a skill resource
-  (`[skills.resources]`, below) enables `skill_list_resources` and
+  (`[skills.resources]`, above) enables `skill_list_resources` and
   `skill_read_resource` in sessions built with builtins on.
 - Mob profiles: `skills = ["triage"]` names `[skills.triage]` entries of the
   mob definition (`source = "inline"` with `content`, or `source = "path"`

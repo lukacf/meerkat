@@ -3030,6 +3030,12 @@ enum ConfigCommands {
         with_generation: bool,
     },
     /// Replace the config with the provided content
+    ///
+    /// The write is refused, and nothing is written, while the config it
+    /// would store holds a skill resource declaration (`skills.resources`)
+    /// that is wrong without a look at the file system, whether or not this
+    /// write states it. The refusal prints the declaration's key and a
+    /// reason code; take the declaration out, with a write or by hand.
     Set {
         /// Path to a TOML or JSON config file
         #[arg(
@@ -3049,6 +3055,12 @@ enum ConfigCommands {
         expected_generation: Option<u64>,
     },
     /// Apply a JSON merge patch to the config
+    ///
+    /// The write is refused, and nothing is written, while the config it
+    /// would store holds a skill resource declaration (`skills.resources`)
+    /// that is wrong without a look at the file system, whether or not the
+    /// patch states it. The refusal prints the declaration's key and a
+    /// reason code; take the declaration out, with a patch or by hand.
     Patch {
         /// Path to a JSON patch file
         #[arg(value_name = "FILE", required_unless_present = "json")]

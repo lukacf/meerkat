@@ -442,6 +442,84 @@ async fn a_completed_turn_whose_terminal_reaches_the_run_after_its_limit_is_answ
     wait_until_the_run_is_over(&handle).await;
 }
 
+/// The same turn, and a terminal that reaches the run while the helper is
+/// being retired. The run's limit has elapsed, its cancel has returned and
+/// the helper's retirement is held at a durable write when the terminal
+/// reaches the run. The caller is told the result and goes on waiting for
+/// the retirement, as for a turn that completed within the limit; the
+/// retirement is let go, and the call answers the result with the helper
+/// retired. It used to be answered its limit.
+#[tokio::test]
+async fn a_terminal_that_reaches_the_run_during_the_retirement_is_answered_as_the_result() {
+    let (handle, _service) = delegation_mob("answer-terminal-mid-end").await;
+    let helper = AgentIdentity::from("helper-terminal-mid-end");
+    let retirement = retirement_stage_hold::install(&helper, HELD_STAGE);
+    let (mut call, release) = call_with_a_held_terminal(&handle, &helper).await;
+
+    // The run's limit elapses with the terminal still on its way: the run
+    // cancels its helper and starts the helper's retirement, which is held.
+    pass(LIMIT_MAX_RUN + Duration::from_secs(1)).await;
+    tokio::time::timeout(STEP, async {
+        tokio::select! {
+            biased;
+            () = retirement.entered() => {}
+            answer = &mut call => panic!(
+                "the call was answered before its helper's retirement reached `{HELD_STAGE}`: \
+                 ok={}",
+                answer.is_ok()
+            ),
+        }
+    })
+    .await
+    .expect("the helper's retirement reaches its held stage");
+
+    // The terminal reaches the run while the retirement is held. The call
+    // does not answer yet: it waits for its helper's retirement, as every
+    // completed call does.
+    let _ = release.send(());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut call)
+            .await
+            .is_err(),
+        "the call waits for its helper's retirement"
+    );
+
+    // The retirement is let go.
+    retirement.release();
+    let answer = tokio::time::timeout(STEP, &mut call)
+        .await
+        .expect("the call is answered once its helper's retirement has returned");
+    let outcome = match answer {
+        Ok(outcome) => outcome,
+        Err(failure) => panic!(
+            "a turn that completed before its run's limit is answered its result once its \
+             terminal reaches the run; the call was answered: {}",
+            failure.error
+        ),
+    };
+    assert_eq!(
+        outcome.turn().result().result().text(),
+        TASK,
+        "the answer is the completed turn's result"
+    );
+    assert_eq!(
+        outcome.helper_retirement(),
+        DelegationHelperRetirement::Retired,
+        "the helper was retired before the call answered"
+    );
+    assert_eq!(outcome.retirement_error(), None);
+    assert_eq!(
+        outcome_keys(&outcome),
+        ["spawn", "turn", "wired"],
+        "the outcome names nothing new"
+    );
+    assert!(
+        !is_member(&handle, &helper).await,
+        "the helper is retired when the call answers"
+    );
+    wait_until_the_run_is_over(&handle).await;
+}
+
 /// CONTROL: what the last release answers at the limit. A helper whose turn
 /// has not completed when the run's limit elapses is cancelled and retired,
 /// and the call is answered that, with no result.

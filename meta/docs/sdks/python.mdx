@@ -255,6 +255,80 @@ the tool object's `discovery` key.
   here, and a gateway that reads the key refuses a build whose answer
   carries any other value.
 
+## How long a tool call may take
+
+The gateway waits for a tool handler's answer for a limited time: the host
+tool call time limit, 120 seconds, counted from the moment the agent's call
+is dispatched. It applies to every tool the host serves, registered in
+`build_agent` or in `customize_build`. The gateway advertises the limit and
+the runtime reports it:
+
+```python
+runtime.host_tool_call_time_limit_ms  # 120000; None when the gateway advertised none
+```
+
+One call can have less than the limit. The operator's tool timeout for the
+agent (`tools.tool_timeouts.<tool>`, or `tools.default_timeout`, in the host
+configuration the gateway was given) ends a call sooner when it is shorter.
+It never extends the limit. So every call names what it has left, and a
+handler that declares a `call` parameter receives it (`HostToolCall`: `tool`,
+`time_limit_ms`, `cut`):
+
+```python
+async def verify(args, call=None):
+    # The host's own bound, under what the call has.
+    budget = (call.time_limit_ms or 120_000) / 1000 - 5
+    try:
+        return await asyncio.wait_for(run_verifier(args), timeout=budget)
+    except asyncio.TimeoutError:
+        return "the verifier did not finish in time"
+    except asyncio.CancelledError:
+        if call.cut is not None:
+            log.warning("cut: %s after %s ms", call.cut.reason, call.cut.limit_ms)
+        raise
+
+options.register_tool("verify", verify)
+```
+
+A call's time counts from the dispatch of the agent's call, so a call that
+waits for a free dispatch slot uses its time while it waits (an agent runs
+`tools.max_concurrent` tool calls at once, ten unless the operator says
+otherwise). A call that would reach the host with less than one second of
+its time left, or less than a tenth of a bound shorter than ten seconds, is
+not sent to the host: the agent is given the timeout and the handler is not
+called.
+
+When a call outlasts a time bound, the gateway stops waiting, and says so to
+each party:
+
+- The agent is given an error tool result with the code `timeout`
+  (`Tool '<name>' timed out after <ms>ms`), and its run goes on. When the
+  bound was the gateway's own limit, the result also carries `data`:
+  `{"kind": "host_tool_call_time_limit", "limit_ms": 120000}`.
+- The gateway logs one warning that starts `host tool call cut`, with the
+  fields `tool`, `limit_ms`, `reason` and `scope_id`
+  (see [Gateway logging](#gateway-logging-stderr)).
+- The gateway tells the host. The SDK sets `call.cut` (a `HostToolCallCut`:
+  `reason`, `limit_ms`), then cancels the handler's task, logs a warning with
+  the same fields, and sends no answer.
+
+| `reason` | The bound that ended the call |
+|----------|-------------------------------|
+| `host_tool_call_time_limit` | The gateway's host tool call time limit |
+| `tool_timeout` | The operator's tool timeout for the agent |
+| `caller_wait` | The agent's session runs for a caller that stopped waiting, such as a `delegate` helper |
+| `dispatch_deadline` | Another deadline of the call's dispatch |
+| `host_completion_deadline` | The SDK's own 125-second wait for a handler: the backstop under a gateway that tells the host of no cut |
+
+The reasons are attributes of `HostToolCallCut`
+(`HostToolCallCut.HOST_TOOL_CALL_TIME_LIMIT`, and so on); a reason a newer
+gateway sends is kept as it came. A handler that is cancelled for another
+cause, such as the application shutting down, finds `call.cut` `None`. A
+handler without a `call` parameter is cancelled the same way. A cut is
+pre-commit, like every cancellation: do not commit an effect after it. Work
+that must outlast the limit is a
+[detached tool](#durable-detached-tools).
+
 ## Who a tool call serves
 
 A tool handler that declares a `requester` parameter receives the original

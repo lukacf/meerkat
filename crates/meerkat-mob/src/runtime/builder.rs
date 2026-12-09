@@ -13462,6 +13462,7 @@ impl MobBuilder {
                 external_peer_reciprocal_trust_targets: BTreeMap::new(),
                 host_binding_incarnations,
                 host_runtime_incarnations: BTreeMap::new(),
+                deferred_host_facts_refreshes: Default::default(),
                 next_peer_delivery_ticket: 0,
                 peer_delivery_tasks: tokio::task::JoinSet::new(),
                 peer_delivery_inflight: BTreeMap::new(),
@@ -14431,7 +14432,11 @@ pub(super) enum RetryableRestoreCause {
     /// durable provision whose session service could not serve it now: the
     /// session answered busy, or its store, its runtime authority, its
     /// external write authority or its provider credential could not be
-    /// had now, see [`retryable_durable_provision_failure`]):
+    /// had now, see [`retryable_durable_provision_failure`]; the session
+    /// actor that a release, a retirement or a stop of the member removed,
+    /// still ending at the bound of the restore's wait for it, see
+    /// [`previous_session_actor_still_ending`]; the session's identity still
+    /// held in the process with no live session of it):
     /// the member stays Dormant with its boot obligation owed, and its retry
     /// joins the work still in flight.
     RestoreUnavailable,
@@ -15364,6 +15369,45 @@ async fn apply_member_restore_step(
     apply_member_restore_plan(ctx, commit, successors, &candidate.entry, plan).await
 }
 
+/// Join the exit of the session actor that a release, a retirement or a stop
+/// of the member removed in this process, before the member's durable
+/// session `bridge_session_id` is resumed. In a process that removed no
+/// actor of the session (a boot) the service retains none and the join
+/// returns at once, as it does on a service that retains no removed actor.
+///
+/// The join is bounded by a retirement's whole budget
+/// ([`super::provisioner::MEMBER_RETIRE_TOTAL_TIMEOUT`]), the time the
+/// removal itself was given. `Some(reason)` says the actor was still ending
+/// at the bound: the member's restore ends retryable
+/// ([`RetryableRestoreCause::RestoreUnavailable`]) with no resume verdict
+/// read and nothing provisioned, and the member's next wake joins the exit
+/// again. A wake holds its member's effect slot while it waits here, and
+/// nothing of the mob's actor. A start waits here in its restore pass: the
+/// member's plan keeps one of the pass's places
+/// ([`MobBuilder::with_resume_restore_concurrency`]) and the members after
+/// it in roster order are applied only after it, so the start answers later
+/// by up to one bound for each member that waits here; members that wait
+/// at the same time share it.
+#[cfg(feature = "runtime-adapter")]
+async fn previous_session_actor_still_ending(
+    session_service: &dyn MobSessionService,
+    bridge_session_id: &SessionId,
+) -> Option<String> {
+    let bound = super::provisioner::MEMBER_RETIRE_TOTAL_TIMEOUT;
+    tokio::time::timeout(
+        bound,
+        session_service.await_removed_actor_exit(bridge_session_id),
+    )
+    .await
+    .is_err()
+    .then(|| {
+        format!(
+            "the previous session actor of durable session '{bridge_session_id}' was still \
+             ending after {bound:?}; the session is resumed once it has ended"
+        )
+    })
+}
+
 /// Restore one member up to and including its provision, writing nothing
 /// another member's restore reads. Its MobMachine inputs are applied to its
 /// own fork of `base`; the plan says what its turn writes.
@@ -15824,9 +15868,26 @@ async fn restore_resumed_member_body(
         row_tool_overrides,
     };
 
-    let outcome = if matches!(entry.member_ref, MemberRef::Session { .. })
-        && session_service.supports_persistent_sessions()
-    {
+    let persistent_session = matches!(entry.member_ref, MemberRef::Session { .. })
+        && session_service.supports_persistent_sessions();
+    // A release, a retirement and a stop of the member answer once its
+    // registration is closed. The session actor they removed ends afterwards,
+    // and until its task has ended its agent still holds the session's
+    // identity claim: a restore that built the session in that stretch (the
+    // wake of a member released a moment earlier) was refused the identity
+    // with no live session to adopt. The restore joins that exit first, before
+    // it reads the session's resume verdict.
+    let previous_actor_still_ending = if persistent_session {
+        previous_session_actor_still_ending(session_service.as_ref(), &bridge_session_id).await
+    } else {
+        None
+    };
+    let outcome = if let Some(reason) = previous_actor_still_ending {
+        SeatedMemberRestoreOutcome::Retryable {
+            reason,
+            cause: RetryableRestoreCause::RestoreUnavailable,
+        }
+    } else if persistent_session {
         use super::session_service::ResumeRejectionKind;
 
         // Typed observation FIRST: Active and Revivable both flow into the
@@ -16469,6 +16530,25 @@ async fn provision_durable_member_restore_body(
                     None => MemberRestoreProvisionOutcome::AlreadyLive {
                         bridge_session_id: bridge_session_id.clone(),
                     },
+                }
+            } else if identity_in_use {
+                // The build was refused this session's identity and no
+                // session of it is live to adopt: another holder in this
+                // process still has the identity, and the restore had nothing
+                // to wait for (a session actor that is still ending on a
+                // service that retains no removed actor, so the join before
+                // the resume verdict returned at once). Nothing was
+                // provisioned, and a holder that is ending gives the identity
+                // back: the member is not broken for it, and its next wake
+                // asks again. A holder that keeps the identity keeps the
+                // member Dormant; each wake is then refused with this cause
+                // and written as a warning that names the session.
+                MemberRestoreProvisionOutcome::Retryable {
+                    reason: format!(
+                        "the identity of durable session '{bridge_session_id}' is still held in \
+                         this process and the session is not live: {error}"
+                    ),
+                    cause: RetryableRestoreCause::RestoreUnavailable,
                 }
             } else if let Some(cause) = retryable_durable_provision_failure(&error) {
                 // Nothing was provisioned (the provision's own transaction

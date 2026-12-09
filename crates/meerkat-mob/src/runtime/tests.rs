@@ -69,6 +69,8 @@ mod poisoned_scope_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod profile_web_search_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod released_member_wake;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod respawn_abandonment_replay_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod retryable_restore_rows;
@@ -2432,6 +2434,11 @@ struct MockSessionService {
     /// the process-scoped claim, so `has_live_session` reads false at the
     /// recovery re-check.
     create_identity_already_active_no_live_sessions: RwLock<HashSet<SessionId>>,
+    /// Sessions whose removed-actor join a row holds
+    /// ([`Self::hold_removed_actor_exit`]): the join of such a session waits
+    /// until the row lets it go, as the join of a session actor that is still
+    /// ending does on a service that keeps session actor tasks.
+    held_removed_actor_exits: std::sync::Mutex<HashMap<SessionId, Arc<tokio::sync::Semaphore>>>,
     fail_start_turn: std::sync::atomic::AtomicBool,
     /// Upcoming `start_turn` calls that fail like `fail_start_turn`; each
     /// failing call consumes one.
@@ -2872,6 +2879,7 @@ impl MockSessionService {
             create_fail_provider_auth: RwLock::new(HashMap::new()),
             create_fail_attempts: RwLock::new(HashMap::new()),
             create_identity_already_active_no_live_sessions: RwLock::new(HashSet::new()),
+            held_removed_actor_exits: std::sync::Mutex::new(HashMap::new()),
             fail_start_turn: std::sync::atomic::AtomicBool::new(false),
             fail_start_turns_remaining: AtomicU64::new(0),
             fail_inject: std::sync::atomic::AtomicBool::new(false),
@@ -3515,6 +3523,29 @@ impl MockSessionService {
             .write()
             .await
             .remove(session_id);
+    }
+
+    /// Hold the join of `session_id`'s removed session actor until
+    /// [`Self::release_removed_actor_exit`]: a caller that waits for the
+    /// actor to end waits as it does behind one that is still ending.
+    fn hold_removed_actor_exit(&self, session_id: &SessionId) {
+        self.held_removed_actor_exits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id.clone(), Arc::new(tokio::sync::Semaphore::new(0)));
+    }
+
+    /// Let the held join of `session_id` go, for its waiters and for every
+    /// later one.
+    fn release_removed_actor_exit(&self, session_id: &SessionId) {
+        if let Some(held) = self
+            .held_removed_actor_exits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session_id)
+        {
+            held.close();
+        }
     }
 
     async fn clear_archive_failure(&self, session_id: &SessionId) {
@@ -6374,6 +6405,22 @@ impl MobSessionService for MockSessionService {
         Some(meerkat_session::RemovedActorExitsRead::default())
     }
 
+    /// Returns at once, as on a service with no removed actor, unless a row
+    /// holds the join of `session_id` ([`Self::hold_removed_actor_exit`]):
+    /// then it waits until the row lets it go.
+    async fn await_removed_actor_exit(&self, session_id: &SessionId) {
+        let held = self
+            .held_removed_actor_exits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .cloned();
+        if let Some(held) = held {
+            // Never granted: the wait ends when the row closes the hold.
+            let _ = held.acquire().await;
+        }
+    }
+
     /// Records the snapshot in the session's committed document (and in its
     /// live copy, when it has one), as the persistent owner does. It never
     /// creates or materializes a session.
@@ -9033,6 +9080,8 @@ struct FaultInjectedRuntimeMetadataStore {
     fail_reread_after_lost_supervisor_completion: AtomicBool,
     conflict_compare_supervisor_countdown: AtomicUsize,
     fail_put_host_authority: AtomicBool,
+    fail_load_host_authority: AtomicBool,
+    fail_compare_and_put_host_authority: AtomicBool,
     fail_list_overlays: AtomicBool,
     fail_upsert_overlay_countdown: AtomicUsize,
     fail_delete_overlay: AtomicBool,
@@ -9050,6 +9099,8 @@ impl FaultInjectedRuntimeMetadataStore {
             fail_reread_after_lost_supervisor_completion: AtomicBool::new(false),
             conflict_compare_supervisor_countdown: AtomicUsize::new(0),
             fail_put_host_authority: AtomicBool::new(false),
+            fail_load_host_authority: AtomicBool::new(false),
+            fail_compare_and_put_host_authority: AtomicBool::new(false),
             fail_list_overlays: AtomicBool::new(false),
             fail_upsert_overlay_countdown: AtomicUsize::new(0),
             fail_delete_overlay: AtomicBool::new(false),
@@ -9118,6 +9169,18 @@ impl FaultInjectedRuntimeMetadataStore {
 
     fn fail_next_put_host_authority(&self) {
         self.fail_put_host_authority.store(true, Ordering::Relaxed);
+    }
+
+    /// Fail every read of a host authority record while `fail` is set.
+    fn set_fail_load_host_authority(&self, fail: bool) {
+        self.fail_load_host_authority.store(fail, Ordering::Relaxed);
+    }
+
+    /// Fail the next compare-and-put of a host authority record: the write
+    /// of a host facts refresh over a record the store already holds.
+    fn fail_next_compare_and_put_host_authority(&self) {
+        self.fail_compare_and_put_host_authority
+            .store(true, Ordering::Relaxed);
     }
 
     fn maybe_fail_supervisor_write(&self) -> Result<(), MobStoreError> {
@@ -9487,6 +9550,11 @@ impl MobRuntimeMetadataStore for FaultInjectedRuntimeMetadataStore {
         mob_id: &MobId,
         host_id: &str,
     ) -> Result<Option<crate::store::MobHostAuthorityRecord>, MobStoreError> {
+        if self.fail_load_host_authority.load(Ordering::Relaxed) {
+            return Err(MobStoreError::ReadFailed(
+                "fault-injected host authority read failure".to_string(),
+            ));
+        }
         self.inner.load_mob_host_authority(mob_id, host_id).await
     }
 
@@ -9531,6 +9599,14 @@ impl MobRuntimeMetadataStore for FaultInjectedRuntimeMetadataStore {
         record: &crate::store::MobHostAuthorityRecord,
         authority: &crate::store::MobHostAuthorityPersistenceAuthority,
     ) -> Result<bool, MobStoreError> {
+        if self
+            .fail_compare_and_put_host_authority
+            .swap(false, Ordering::Relaxed)
+        {
+            return Err(MobStoreError::WriteFailed(
+                "fault-injected host authority compare-and-put failure".to_string(),
+            ));
+        }
         self.inner
             .compare_and_put_mob_host_authority(mob_id, expected, record, authority)
             .await
@@ -88298,9 +88374,14 @@ async fn a_lift_whose_member_preparation_fails_with_structured_data_keeps_it() {
 /// "Session identity already active" comms-claim error AND there is no live
 /// session (the discard already removed it), because a not-yet-dropped prior
 /// runtime still holds the process-scoped identity claim. The mob shell must
-/// surface the typed terminal `MemberRestoreFailed` (member Broken) — NOT
-/// silently treat it as idempotent success, which is what the
-/// `has_live_session` re-check guards.
+/// not treat that as idempotent success, which is what the `has_live_session`
+/// re-check guards. It is not a failed restore either: the holder gives the
+/// identity back when it is dropped. The revival ends for a retry
+/// (`ResumeGateUnavailable`), the member is Dormant and never Broken, no
+/// revival obligation is left open, and once the identity is free the
+/// member's next delivery brings it back. This row pinned the terminal
+/// `MemberRestoreFailed` (member Broken) for this case until the restore
+/// learned to end it for a retry.
 ///
 /// This is the exact (already-active ∧ has_live_session=false) branch that no
 /// prior test could reach: the idempotent-success test leaves the session live
@@ -88309,9 +88390,9 @@ async fn a_lift_whose_member_preparation_fails_with_structured_data_keeps_it() {
 /// fidelity gap is why the original failure shipped uncaught. The runtime-layer
 /// drain-task join (`detach_drops_drain_task_runtime_clone_so_identity_claim_is_released`)
 /// removes the race at its source; this pins the mob shell's recovery decision
-/// boundary as the fail-closed backstop.
+/// boundary behind it.
 #[tokio::test]
-async fn test_revival_already_active_without_live_session_is_typed_terminal() {
+async fn test_revival_already_active_without_live_session_ends_for_a_retry() {
     let mut definition = sample_definition();
     definition
         .profiles
@@ -88357,49 +88438,67 @@ async fn test_revival_already_active_without_live_session_is_typed_terminal() {
         .internal_turn(ContentInput::from("come back online".to_string()))
         .await
         .expect_err(
-            "already-active with no live session must surface the typed terminal restore failure, \
-             not idempotent success",
+            "already-active with no live session must end the revival for a retry, not as \
+             idempotent success",
         );
-    match error {
-        MobError::MemberRestoreFailed {
-            member_id,
-            session_id,
-            reason,
-            ..
-        } => {
-            assert_eq!(member_id, AgentIdentity::from("w-1"));
-            assert_eq!(session_id, Some(bridge_session_id.clone()));
-            assert!(
-                is_failed_revival_reason(&reason, &bridge_session_id),
-                "failure reason must carry the typed revival outcome: {reason}"
-            );
-            assert!(
-                reason.contains("Session identity already active"),
-                "failure reason must carry the underlying comms-claim cause: {reason}"
-            );
-        }
-        other => panic!("expected MemberRestoreFailed, got {other:?}"),
-    }
+    assert!(
+        matches!(
+            &error,
+            MobError::MemberWakeRefused {
+                member_id,
+                refusal: crate::MemberWakeRefusal::ResumeGateUnavailable,
+            } if member_id == &AgentIdentity::from("w-1")
+        ),
+        "an identity still held with no live session ends the revival for a retry: {error:?}"
+    );
 
-    // Machine state: terminal Broken, revival obligation resolved (no dangling
-    // pending revival, no retry loop).
+    // Machine state: not Broken, no restore failure recorded, and the revival
+    // obligation resolved (no dangling pending revival).
+    let machine_identity =
+        crate::machines::mob_machine::AgentIdentity::from_domain(&AgentIdentity::from("w-1"));
     let machine_state = handle
         .query_machine_state()
         .await
         .expect("query MobMachine state");
-    let machine_identity =
-        crate::machines::mob_machine::AgentIdentity::from_domain(&AgentIdentity::from("w-1"));
     let lifecycle = machine_state.member_lifecycle_for_identity(&machine_identity);
-    assert_eq!(
+    assert_ne!(
         lifecycle.status,
         crate::machines::mob_machine::MobMemberLifecycleStatus::Broken,
-        "already-active-with-no-live-session revival must resolve into Broken: {lifecycle:?}"
+        "already-active-with-no-live-session revival must not break the member: {lifecycle:?}"
+    );
+    assert!(
+        !machine_state
+            .member_restore_failures
+            .contains_key(&machine_identity),
+        "a revival that ended for a retry records no restore failure"
     );
     assert!(
         !machine_state
             .member_wake_attempts
             .contains_key(&machine_identity),
-        "failed revival must resolve the machine-owned revival obligation"
+        "a revival that ended for a retry must resolve the machine-owned revival obligation"
+    );
+
+    // The holder drops the identity: the member's next delivery brings it
+    // back on its session.
+    service
+        .create_identity_already_active_no_live_sessions
+        .write()
+        .await
+        .remove(&bridge_session_id);
+    handle
+        .member(&AgentIdentity::from("w-1"))
+        .await
+        .expect("member handle")
+        .internal_turn(ContentInput::from("come back online".to_string()))
+        .await
+        .expect("once the identity is free the member's next delivery brings it back");
+    assert!(
+        service
+            .has_live_session(&bridge_session_id)
+            .await
+            .expect("has_live_session"),
+        "the member is live again on its session"
     );
 }
 
@@ -105034,6 +105133,9 @@ struct HostDaemonStub {
         Arc<RwLock<Option<super::bridge_protocol::BridgeRejectionCause>>>,
     reject_rebinds: Arc<AtomicBool>,
     bind_peer_id_override: Arc<RwLock<Option<String>>>,
+    /// The release name the stub declares in its capability record from now
+    /// on, in place of [`host_stub_capabilities`]' own.
+    declared_engine_version: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl HostDaemonStub {
@@ -105051,6 +105153,16 @@ impl HostDaemonStub {
             delegated_supervisor: None,
             live_endpoint: None,
         }
+    }
+
+    /// Declare another capability record from now on: the same host under
+    /// the same binding, as after an upgrade (the record holds the host's
+    /// release name).
+    fn declare_engine_version(&self, engine_version: &str) {
+        *self
+            .declared_engine_version
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(engine_version.to_string());
     }
 }
 
@@ -105075,6 +105187,22 @@ fn host_stub_capabilities() -> super::bridge_protocol::BridgeCapabilities {
     }
 }
 
+/// The stub's capability record as it declares it now: its own, under the
+/// release name a test told it to declare if one did.
+fn declared_host_stub_capabilities(
+    declared_engine_version: &std::sync::Mutex<Option<String>>,
+) -> super::bridge_protocol::BridgeCapabilities {
+    let mut capabilities = host_stub_capabilities();
+    if let Some(engine_version) = declared_engine_version
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+    {
+        capabilities.engine_version = engine_version;
+    }
+    capabilities
+}
+
 async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> HostDaemonStub {
     let stub_name = format!("host-daemon-stub/{label}/{}", Uuid::new_v4().simple());
     let runtime =
@@ -105094,6 +105222,8 @@ async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> H
     let ambiguous_next_bind_rejection = Arc::new(RwLock::new(None));
     let reject_rebinds = Arc::new(AtomicBool::new(false));
     let bind_peer_id_override: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
+    let declared_engine_version: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
 
     let responder_runtime = runtime.clone();
     let responder_address = address.clone();
@@ -105107,6 +105237,7 @@ async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> H
     let responder_ambiguous_next_bind_rejection = ambiguous_next_bind_rejection.clone();
     let responder_reject_rebinds = reject_rebinds.clone();
     let responder_bind_peer_id_override = bind_peer_id_override.clone();
+    let responder_declared_engine_version = declared_engine_version.clone();
     let task = tokio::spawn(async move {
         // Recorded (supervisor peer id, epoch) per mob: the host DSL binding
         // facts in miniature, driving the rebind ladder below.
@@ -105188,7 +105319,9 @@ async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> H
                                     host_peer_id,
                                     address: responder_address.clone(),
                                     binding_generation: payload.binding_generation,
-                                    capabilities: host_stub_capabilities(),
+                                    capabilities: declared_host_stub_capabilities(
+                                        &responder_declared_engine_version,
+                                    ),
                                     live_endpoint: responder_live_endpoint.clone(),
                                 },
                             ))
@@ -105231,7 +105364,9 @@ async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> H
                                         super::bridge_protocol::BridgeHostReboundResponse {
                                             host_peer_id: responder_peer_id.clone(),
                                             binding_generation: payload.binding_generation,
-                                            capabilities: host_stub_capabilities(),
+                                            capabilities: declared_host_stub_capabilities(
+                                        &responder_declared_engine_version,
+                                    ),
                                             live_endpoint: responder_live_endpoint.clone(),
                                         },
                                     )
@@ -105244,7 +105379,9 @@ async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> H
                                         super::bridge_protocol::BridgeHostReboundResponse {
                                             host_peer_id: responder_peer_id.clone(),
                                             binding_generation: payload.binding_generation,
-                                            capabilities: host_stub_capabilities(),
+                                            capabilities: declared_host_stub_capabilities(
+                                        &responder_declared_engine_version,
+                                    ),
                                             live_endpoint: responder_live_endpoint.clone(),
                                         },
                                     )
@@ -105334,7 +105471,9 @@ async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> H
                             super::bridge_protocol::BridgeHostStatusResponse {
                                 runtime_incarnation: responder_runtime_incarnation,
                                 members: Vec::new(),
-                                capabilities: host_stub_capabilities(),
+                                capabilities: declared_host_stub_capabilities(
+                                    &responder_declared_engine_version,
+                                ),
                             },
                         ))
                         .expect("serialize host status reply")
@@ -105388,6 +105527,7 @@ async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> H
         ambiguous_next_bind_rejection,
         reject_rebinds,
         bind_peer_id_override,
+        declared_engine_version,
     }
 }
 

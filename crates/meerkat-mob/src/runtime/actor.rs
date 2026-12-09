@@ -7118,6 +7118,138 @@ struct PreparedDslTransition {
     transition: mob_dsl::MobMachineTransition,
 }
 
+/// What one authenticated same-binding host fact declaration came to
+/// ([`MobActor::refresh_current_host_facts`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostFactsRefresh {
+    /// MobMachine and the store already hold the declared record.
+    Unchanged,
+    /// The declared record was written and MobMachine committed it.
+    Refreshed,
+    /// MobMachine takes a bound host's record only while the mob runs, and
+    /// refused the declared one in `phase`. Nothing was written: the
+    /// recorded record stays, and the first refresh after the mob runs again
+    /// takes the declaration.
+    Deferred { phase: mob_dsl::MobPhase },
+}
+
+/// What a host facts refresh read and asked of MobMachine before anything
+/// is written ([`MobActor::plan_host_facts_refresh`]).
+enum HostFactsRefreshPlan {
+    Unchanged,
+    Deferred {
+        phase: mob_dsl::MobPhase,
+        declared: Box<crate::store::MobHostAuthorityRecord>,
+    },
+    Write(Box<PlannedHostFactsWrite>),
+}
+
+/// The write a host facts refresh planned: the record the store holds, the
+/// declared one, and MobMachine's prepared transition with the persistence
+/// authority its witness gives.
+struct PlannedHostFactsWrite {
+    durable: Option<crate::store::MobHostAuthorityRecord>,
+    record: crate::store::MobHostAuthorityRecord,
+    authority: crate::store::MobHostAuthorityPersistenceAuthority,
+    prepared: PreparedDslTransition,
+}
+
+/// The declared host records whose refresh MobMachine deferred, by host:
+/// what the log has said once already.
+///
+/// Log-only and volatile. A deferred refresh repeats at every status poll
+/// for as long as the mob does not run; its first report for a declared
+/// record is a warning, the ones after it are not. No decision reads it.
+#[derive(Debug, Default)]
+pub(super) struct DeferredHostFactsRefreshes {
+    declared: BTreeMap<mob_dsl::HostId, crate::store::MobHostAuthorityRecord>,
+}
+
+impl DeferredHostFactsRefreshes {
+    /// Note that the refresh of `declared` for `host_id` was deferred:
+    /// `true` for the first deferral of that exact record.
+    fn note(
+        &mut self,
+        host_id: &mob_dsl::HostId,
+        declared: &crate::store::MobHostAuthorityRecord,
+    ) -> bool {
+        if self.declared.get(host_id) == Some(declared) {
+            return false;
+        }
+        self.declared.insert(host_id.clone(), declared.clone());
+        true
+    }
+
+    /// The host's record converged: its next deferral is a first one again.
+    fn clear(&mut self, host_id: &mob_dsl::HostId) {
+        self.declared.remove(host_id);
+    }
+}
+
+#[cfg(test)]
+mod deferred_host_facts_refreshes_tests {
+    use super::*;
+
+    fn declared(engine_version: &str) -> crate::store::MobHostAuthorityRecord {
+        crate::store::MobHostAuthorityRecord {
+            host_id: "host".to_string(),
+            peer_id: "host".to_string(),
+            signing_key: [7; 32],
+            endpoint: "tcp://127.0.0.1:1".to_string(),
+            authority_epoch: 0,
+            binding_generation: 1,
+            bind_phase: crate::store::MobHostBindPhaseRecord::Bound,
+            capabilities: crate::store::MobHostCapabilityRecord {
+                protocol_min: 2,
+                protocol_max: 6,
+                engine_version: engine_version.to_string(),
+                durable_sessions: true,
+                autonomous_members: true,
+                hard_cancel_member: false,
+                tracked_input_cancel: true,
+                memory_store: false,
+                mcp: false,
+                resolvable_providers: std::collections::BTreeSet::new(),
+                approval_forwarding: false,
+            },
+            live_endpoint: None,
+        }
+    }
+
+    /// The log rule of a deferred refresh: a warning for the first deferral
+    /// of a declared record, none for its repeats at the polls after it,
+    /// and a first one again once the record changed or was taken.
+    #[test]
+    fn a_deferral_is_a_first_one_once_for_each_declared_record() {
+        let host = mob_dsl::HostId::from("host-a".to_string());
+        let other = mob_dsl::HostId::from("host-b".to_string());
+        let mut deferred = DeferredHostFactsRefreshes::default();
+
+        assert!(deferred.note(&host, &declared("0.9.22")));
+        assert!(!deferred.note(&host, &declared("0.9.22")));
+        assert!(!deferred.note(&host, &declared("0.9.22")));
+        assert!(
+            deferred.note(&other, &declared("0.9.22")),
+            "another host's first deferral is its own"
+        );
+        assert!(
+            deferred.note(&host, &declared("0.9.23")),
+            "the declared record changed again"
+        );
+        assert!(!deferred.note(&host, &declared("0.9.23")));
+
+        deferred.clear(&host);
+        assert!(
+            deferred.note(&host, &declared("0.9.23")),
+            "after the record was taken a deferral is a first one again"
+        );
+        assert!(
+            !deferred.note(&other, &declared("0.9.22")),
+            "clearing one host leaves the other's"
+        );
+    }
+}
+
 /// One seat spec's probes from its chunk's one fork
 /// ([`MobActor::probe_seat_chunk`]): its next generation and MobMachine's
 /// member-admission verdict for its entry custody.
@@ -10658,6 +10790,11 @@ pub(super) struct MobActor {
     /// sole source of route intent.
     pub(super) host_runtime_incarnations:
         BTreeMap<mob_dsl::HostId, super::bridge_protocol::BridgeHostRuntimeIncarnation>,
+    /// The declared host records whose capability refresh MobMachine
+    /// deferred because the mob does not run, by host. Log-only and
+    /// volatile: it says whether a deferral is reported as a warning (the
+    /// first for that record) or not (its repeats at the status polls).
+    pub(super) deferred_host_facts_refreshes: DeferredHostFactsRefreshes,
     pub(super) next_peer_delivery_ticket: PeerDeliveryId,
     pub(super) peer_delivery_tasks: tokio::task::JoinSet<PeerDeliveryCompletion>,
     pub(super) peer_delivery_inflight: BTreeMap<PeerDeliveryId, PeerDeliveryInflight>,
@@ -28734,14 +28871,15 @@ impl MobActor {
     /// The reconcile queue's only writer. A composition that holds
     /// reconciliation back queues nothing, whatever asks for a pass: the
     /// start scan, the safety scan, a host's command or a retry. It says so
-    /// once per start.
+    /// once per start, in a warning, as every line of a candidate's census
+    /// is: an operator who reads warnings alone sees what it held back.
     fn enqueue_identity_reconcile(&mut self, identity: AgentIdentity) {
         if self.identity_reconcile_withheld() {
             if !std::mem::replace(
                 &mut self.identity_reconcile_withheld_census.reconcile_said,
                 true,
             ) {
-                tracing::info!(
+                tracing::warn!(
                     mob_id = %self.definition.id,
                     agent_identity = %identity,
                     "identity reconciliation held back: this composition of the mob does not \
@@ -29055,13 +29193,14 @@ impl MobActor {
     ) {
         // The status rows are the speaking composition's. A composition that
         // holds reconciliation back records no decision, an intent row its
-        // scans cannot read included, and says so once per start.
+        // scans cannot read included, and says so once per start, in a
+        // warning.
         if self.identity_reconcile_withheld() {
             if !std::mem::replace(
                 &mut self.identity_reconcile_withheld_census.status_said,
                 true,
             ) {
-                tracing::info!(
+                tracing::warn!(
                     mob_id = %self.definition.id,
                     agent_identity = %identity,
                     decision = ?decision,
@@ -61703,17 +61842,41 @@ impl MobActor {
     /// generated persistence witness. Exact machine+store replay is pure;
     /// drift writes durable truth by CAS/reread before publishing the prepared
     /// machine transition.
+    ///
+    /// The actor ends only from the durable write on. Everything before it
+    /// (the reads, MobMachine's answer to the input, its witness) has written
+    /// nothing: a failure there is an ordinary error of the caller's
+    /// observation or command, and MobMachine's refusal of the input in a mob
+    /// that does not run is no error but a refresh that waits
+    /// ([`HostFactsRefresh::Deferred`]).
     async fn refresh_current_host_facts(
         &mut self,
         host_id: &mob_dsl::HostId,
         capabilities: &super::handle::HostCapabilityReport,
         context: &'static str,
-    ) -> Result<bool, MobError> {
+    ) -> Result<HostFactsRefresh, MobError> {
+        let write = match self
+            .plan_host_facts_refresh(host_id, capabilities, context)
+            .await?
+        {
+            HostFactsRefreshPlan::Unchanged => {
+                self.deferred_host_facts_refreshes.clear(host_id);
+                return Ok(HostFactsRefresh::Unchanged);
+            }
+            HostFactsRefreshPlan::Deferred { phase, declared } => {
+                self.report_deferred_host_facts_refresh(host_id, phase, &declared, context);
+                return Ok(HostFactsRefresh::Deferred { phase });
+            }
+            HostFactsRefreshPlan::Write(write) => write,
+        };
         match self
-            .refresh_current_host_facts_inner(host_id, capabilities, context)
+            .write_planned_host_facts(host_id, *write, context)
             .await
         {
-            Ok(changed) => Ok(changed),
+            Ok(()) => {
+                self.deferred_host_facts_refreshes.clear(host_id);
+                Ok(HostFactsRefresh::Refreshed)
+            }
             Err(error) => {
                 Err(self.durable_uncertainty_fail_stop.record(MobError::Internal(format!(
                     "{context}: authenticated host facts for '{}' could not converge durably: {error}; actor is fail-stopping for cold recovery",
@@ -61723,12 +61886,47 @@ impl MobActor {
         }
     }
 
-    async fn refresh_current_host_facts_inner(
+    /// Say that a host facts refresh waits for the mob to run: at WARN for
+    /// the first deferral of a declared record, at DEBUG for its repeats
+    /// (the status poll meets the same record every few seconds for as long
+    /// as the mob does not run).
+    fn report_deferred_host_facts_refresh(
         &mut self,
+        host_id: &mob_dsl::HostId,
+        phase: mob_dsl::MobPhase,
+        declared: &crate::store::MobHostAuthorityRecord,
+        context: &'static str,
+    ) {
+        if self.deferred_host_facts_refreshes.note(host_id, declared) {
+            tracing::warn!(
+                mob_id = %self.definition.id,
+                host = %host_id.as_str(),
+                phase = ?phase,
+                context,
+                "bound host declares another capability record than the recorded one; \
+                 a host's record is taken only while the mob runs, so the recorded one \
+                 stays until the first status poll after the mob runs again"
+            );
+        } else {
+            tracing::debug!(
+                mob_id = %self.definition.id,
+                host = %host_id.as_str(),
+                phase = ?phase,
+                context,
+                "host capability refresh still waits for the mob to run"
+            );
+        }
+    }
+
+    /// The first half of a host facts refresh: read the binding and the
+    /// stored record, and ask MobMachine for the transition. It writes
+    /// nothing, so every error it returns is an ordinary one.
+    async fn plan_host_facts_refresh(
+        &self,
         host_id: &mob_dsl::HostId,
         capabilities: &super::handle::HostCapabilityReport,
         context: &'static str,
-    ) -> Result<bool, MobError> {
+    ) -> Result<HostFactsRefreshPlan, MobError> {
         let (pubkey, endpoint, epoch, binding_generation) = {
             let state = self.dsl_authority.state();
             (
@@ -61777,7 +61975,7 @@ impl MobActor {
         if durable.as_ref() == Some(&record)
             && Self::machine_host_facts_match_record(self.dsl_authority.state(), host_id, &record)
         {
-            return Ok(false);
+            return Ok(HostFactsRefreshPlan::Unchanged);
         }
 
         let live_endpoint = capabilities
@@ -61785,26 +61983,51 @@ impl MobActor {
             .as_deref()
             .map(Self::live_ws_endpoint_from_wire)
             .transpose()?;
-        let prepared = self.prepare_dsl_input_transition(
-            mob_dsl::MobMachineInput::RefreshHostCapabilities {
-                host_id: host_id.clone(),
-                epoch,
-                binding_generation,
-                protocol_min: capabilities.protocol_min,
-                protocol_max: capabilities.protocol_max,
-                engine_version: capabilities.engine_version.clone(),
-                durable_sessions: capabilities.durable_sessions,
-                autonomous_members: capabilities.autonomous_members,
-                hard_cancel_member: capabilities.hard_cancel_member,
-                tracked_input_cancel: capabilities.tracked_input_cancel,
-                memory_store: capabilities.memory_store,
-                mcp: capabilities.mcp,
-                resolvable_providers: capabilities.resolvable_providers.clone(),
-                approval_forwarding: capabilities.approval_forwarding,
-                live_endpoint,
-            },
-            context,
-        )?;
+        let input = mob_dsl::MobMachineInput::RefreshHostCapabilities {
+            host_id: host_id.clone(),
+            epoch,
+            binding_generation,
+            protocol_min: capabilities.protocol_min,
+            protocol_max: capabilities.protocol_max,
+            engine_version: capabilities.engine_version.clone(),
+            durable_sessions: capabilities.durable_sessions,
+            autonomous_members: capabilities.autonomous_members,
+            hard_cancel_member: capabilities.hard_cancel_member,
+            tracked_input_cancel: capabilities.tracked_input_cancel,
+            memory_store: capabilities.memory_store,
+            mcp: capabilities.mcp,
+            resolvable_providers: capabilities.resolvable_providers.clone(),
+            approval_forwarding: capabilities.approval_forwarding,
+            live_endpoint,
+        };
+        let input_debug = format!("{input:?}");
+        let mut authority = self.dsl_authority.prepare_authority();
+        let transition = match mob_dsl::MobMachineMutator::apply(&mut authority, input) {
+            Ok(transition) => transition,
+            // MobMachine declares this input for a running mob only, so its
+            // refusal in another phase says that the mob does not run,
+            // whatever its other guards would say. The phase is MobMachine's
+            // own, from its typed answer: the shell reads none. Once the
+            // input has an arm in another phase, a refusal in that phase is
+            // another guard's and this arm must no longer take it.
+            Err(mob_dsl::MobMachineTransitionError::GuardRejected { phase, .. })
+                if phase != mob_dsl::MobPhase::Running =>
+            {
+                return Ok(HostFactsRefreshPlan::Deferred {
+                    phase,
+                    declared: Box::new(record),
+                });
+            }
+            Err(error) => {
+                return Err(MobError::Internal(format!(
+                    "DSL authority prepare ({context}) rejected {input_debug}: {error}"
+                )));
+            }
+        };
+        let prepared = PreparedDslTransition {
+            authority,
+            transition,
+        };
         let witnessed = prepared.transition.effects().iter().any(|effect| {
             matches!(
                 effect,
@@ -61826,6 +62049,32 @@ impl MobActor {
             &record,
             &prepared.transition,
         )?;
+        Ok(HostFactsRefreshPlan::Write(Box::new(
+            PlannedHostFactsWrite {
+                durable,
+                record,
+                authority,
+                prepared,
+            },
+        )))
+    }
+
+    /// The second half of a host facts refresh: the durable write, then
+    /// MobMachine's commit. From its first statement on the store may hold
+    /// either record, so every error it returns ends the actor (the caller
+    /// records it).
+    async fn write_planned_host_facts(
+        &mut self,
+        host_id: &mob_dsl::HostId,
+        write: PlannedHostFactsWrite,
+        context: &'static str,
+    ) -> Result<(), MobError> {
+        let PlannedHostFactsWrite {
+            durable,
+            record,
+            authority,
+            prepared,
+        } = write;
         let written = match durable.as_ref() {
             Some(expected) => {
                 self.runtime_metadata
@@ -61856,7 +62105,7 @@ impl MobActor {
             }
         }
         self.commit_prepared_dsl_transition(prepared)?;
-        Ok(true)
+        Ok(())
     }
 
     /// §7.2 step 2: bind a member-host daemon to this mob.
@@ -62044,12 +62293,24 @@ impl MobActor {
                 bind.live_endpoint.clone(),
             )?;
             Self::enforce_host_capability_contract(&host_id, required_capabilities, &capabilities)?;
-            self.refresh_current_host_facts(
-                &host_id,
-                &capabilities,
-                "bound BindHost replay fact convergence",
-            )
-            .await?;
+            if let HostFactsRefresh::Deferred { phase } = self
+                .refresh_current_host_facts(
+                    &host_id,
+                    &capabilities,
+                    "bound BindHost replay fact convergence",
+                )
+                .await?
+            {
+                // The host is bound and answered, and it declares another
+                // record than the recorded one, which a mob that does not run
+                // cannot take. This bind's report would name facts the mob
+                // does not hold, so the bind is refused. Nothing was written,
+                // and the status poll takes the record once the mob runs.
+                return Err(MobError::WiringError(format!(
+                    "host '{}' is bound and declares another capability record than the recorded one; the mob is {phase:?}, and a bound host's record is taken only while the mob runs, at its next status poll",
+                    host_id.as_str()
+                )));
+            }
             if let Err(sweep_error) = self.observe_host_status(&host_id).await {
                 tracing::warn!(
                     mob_id = %self.definition.id,
@@ -63254,6 +63515,11 @@ impl MobActor {
             // is the only boundary allowed to re-establish the contract.
             return Err(self.durable_uncertainty_fail_stop.record(error));
         }
+        // A refresh MobMachine deferred (the mob does not run) is no failure
+        // of this observation: the host answered and authenticated, the
+        // recorded record stays, and nothing below reads a capability fact.
+        // The inventory goes on as it does for a host that declares the
+        // recorded record.
         self.refresh_current_host_facts(host_id, &capabilities, "periodic host capability refresh")
             .await?;
 
@@ -63673,10 +63939,28 @@ impl MobActor {
     /// Requested-only windows never reached a host binding and clear locally.
     /// Placed members keep `member_placement`; the §9 revival ladder owns
     /// re-placement.
+    ///
+    /// A stopped mob revokes as a running one does. A completed mob revokes
+    /// only inside its destroy: its history takes no revoke record after
+    /// `MobCompleted` unless `MobDestroying` stands before it
+    /// (`validate_host_authority_anchor_epoch_boundaries` refuses that
+    /// history at the next start), and a destroy journals `MobDestroying`
+    /// at its admission, before it revokes. MobMachine says the same: its
+    /// arm for a completed mob takes the revoke only once the destroy is
+    /// admitted. An operator's revoke of a completed mob is therefore
+    /// refused here, before a record is written and before anything is
+    /// sent, where the machine would refuse it after the host has answered.
+    /// The host is freed by the mob's destroy, or by a reset and a revoke
+    /// after it.
     async fn handle_revoke_host(
         &mut self,
         host_id_raw: &str,
     ) -> Result<super::handle::HostRevokeReport, MobError> {
+        // `state()` answers Destroyed from the destroy's admission on, so a
+        // destroy's own revokes of a completed mob pass this.
+        if self.state() == MobState::Completed {
+            return Err(self.invalid_transition_to(MobState::Running));
+        }
         let host_id = mob_dsl::HostId::from(host_id_raw.to_string());
         if let Some(anchor) = self
             .current_pending_host_bind_anchors()
@@ -64387,12 +64671,22 @@ impl MobActor {
             // the attempted epoch in the machine and the durable record. This
             // is fact-preserving, so it must not advance the actor-local
             // incarnation or invalidate legitimate in-flight orphan releases.
-            self.refresh_current_host_facts(
-                host_id,
-                &capabilities,
-                "same-epoch HostRebound replay fact convergence",
-            )
-            .await?;
+            if let HostFactsRefresh::Deferred { phase } = self
+                .refresh_current_host_facts(
+                    host_id,
+                    &capabilities,
+                    "same-epoch HostRebound replay fact convergence",
+                )
+                .await?
+            {
+                // Unchanged in effect: the caller ends the actor on every
+                // error of this absorption, one before the refresh's write
+                // included.
+                return Err(MobError::Internal(format!(
+                    "same-epoch HostRebound replay for host '{}' declares another capability record than the recorded one, which MobMachine does not take in phase {phase:?}",
+                    host_id.as_str()
+                )));
+            }
             if let Err(sweep_error) = self
                 .observe_host_status_as_authority(host_id, peer, next)
                 .await

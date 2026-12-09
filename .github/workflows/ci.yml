@@ -1797,7 +1797,10 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.unit_shard_matrix) }}
     env:
-      RUSTC_WRAPPER: sccache
+      # sccache, with rustc's dependency graph for meerkat-meta's library test
+      # target: without it a build or a check of that target passes the
+      # compiler's 32-bit task limit (scripts/ci-clippy-sccache-wrapper).
+      RUSTC_WRAPPER: ${{ github.workspace }}/scripts/ci-clippy-sccache-wrapper
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -2349,7 +2352,10 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.integration_matrix) }}
     env:
-      RUSTC_WRAPPER: sccache
+      # sccache, with rustc's dependency graph for meerkat-meta's library test
+      # target: without it a build or a check of that target passes the
+      # compiler's 32-bit task limit (scripts/ci-clippy-sccache-wrapper).
+      RUSTC_WRAPPER: ${{ github.workspace }}/scripts/ci-clippy-sccache-wrapper
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -2865,7 +2871,10 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.main_unit_shard_matrix) }}
     env:
-      RUSTC_WRAPPER: sccache
+      # sccache, with rustc's dependency graph for meerkat-meta's library test
+      # target: without it a build or a check of that target passes the
+      # compiler's 32-bit task limit (scripts/ci-clippy-sccache-wrapper).
+      RUSTC_WRAPPER: ${{ github.workspace }}/scripts/ci-clippy-sccache-wrapper
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -3179,7 +3188,10 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.main_unit_rest_shard_matrix) }}
     env:
-      RUSTC_WRAPPER: sccache
+      # sccache, with rustc's dependency graph for meerkat-meta's library test
+      # target: without it a build or a check of that target passes the
+      # compiler's 32-bit task limit (scripts/ci-clippy-sccache-wrapper).
+      RUSTC_WRAPPER: ${{ github.workspace }}/scripts/ci-clippy-sccache-wrapper
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -3429,7 +3441,10 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.main_archive_build_matrix) }}
     env:
-      RUSTC_WRAPPER: sccache
+      # sccache, with rustc's dependency graph for meerkat-meta's library test
+      # target: without it a build or a check of that target passes the
+      # compiler's 32-bit task limit (scripts/ci-clippy-sccache-wrapper).
+      RUSTC_WRAPPER: ${{ github.workspace }}/scripts/ci-clippy-sccache-wrapper
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -3659,7 +3674,10 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.closure_check_matrix) }}
     env:
-      RUSTC_WRAPPER: sccache
+      # sccache, with rustc's dependency graph for meerkat-meta's library test
+      # target: without it a build or a check of that target passes the
+      # compiler's 32-bit task limit (scripts/ci-clippy-sccache-wrapper).
+      RUSTC_WRAPPER: ${{ github.workspace }}/scripts/ci-clippy-sccache-wrapper
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6

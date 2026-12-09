@@ -1058,6 +1058,11 @@ Multi-host notes:
   `rkat mob host --descriptor-out`; the 0600 descriptor carries a single-use
   bootstrap token, and the bind report (host id, authority epoch, capability
   record) prints as JSON.
+- `rkat mob revoke-host` works on a running and on a stopped mob. A completed
+  mob refuses it (`invalid state transition: Completed -> Running`) before
+  anything is recorded or sent. Free a completed mob's host by destroying the
+  mob, which revokes its bound hosts itself, or reset the mob and revoke the
+  host then.
 - `grant`, `revoke-grant`, and `grants` manage the closed control-scope set:
   `list`, `read_history`, `subscribe_events`, `send_command`, `cancel`,
   `retire`, `wire_topology`, `live`, `admin_host`, and `admin_grants`.

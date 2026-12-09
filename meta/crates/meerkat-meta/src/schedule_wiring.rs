@@ -2526,8 +2526,8 @@ impl crate::private_owners::PrivateMemberEndFollower for EndedPrivateMemberSched
 /// the record for the member that held the addressed name when the
 /// schedule was created and when it was last changed (an update, a pause,
 /// a resume), each followed through that member's later seatings
-/// ([`crate::private_owners::PrivateOwners::holder_then`]), and answers one
-/// of three ways:
+/// ([`crate::private_owners::PrivateOwners::holder_then_noting_private`]),
+/// and answers one of three ways:
 ///
 /// - The record shows a member private to a person that has ended since:
 ///   the fire ends as a delivery whose target is missing, and the schedule
@@ -2556,6 +2556,21 @@ impl crate::private_owners::PrivateMemberEndFollower for EndedPrivateMemberSched
 ///   private member that has not ended, or no member): the fire is
 ///   delivered as before. Where the record has read the journal and knows
 ///   no ended private member at all, no schedule is read.
+///
+/// Where no member holds the name now, a private member the record has not
+/// seen end is not a member that still holds it. The roster holds no member
+/// under the name ([`HeldNow::NoMember`]), or the fire's delivery lane has
+/// looked the name up and found none ([`ReadAgainst::NoMember`]): what goes
+/// on from there is delivered by name, to whichever member holds the name
+/// when it is sent. So a fire of a schedule made or last changed under a
+/// member private to a person, of which the record has noted no end, is
+/// kept then, as where the record cannot say, and is ended once the record
+/// has read that member's end. The guard's own read keeps such a fire for
+/// an ephemeral member only: a long-term agent may stand without a member,
+/// its own delivery seats it, and the fire is read again there against the
+/// member in hand. A delivery lane that finds no member has no such
+/// delivery left, and keeps the fire for either. Every other fire for a
+/// name no member holds goes on as before.
 ///
 /// A Console caller's scheduled send is addressed to a name as well, and
 /// is read the same way before it is sent
@@ -2629,9 +2644,14 @@ const HOLDER_READ_WAIT: std::time::Duration = crate::private_owners::FIRST_READ_
 /// What the record's read of a mob's journal up to the member that holds a
 /// name now came to ([`EndedHolderFires::read_up_to_the_holder`]).
 enum ReadUpTo {
-    /// The record can be asked: it has read up to that member, or the
-    /// roster holds no member under the name, or the guard reads no roster.
+    /// The record can be asked: it has read up to that member, or the guard
+    /// reads no roster.
     Read,
+    /// The record can be asked, and no member holds the name: the roster
+    /// holds none under it, or the delivery that asks has looked the name
+    /// up and found none. A private member the record has not seen end is
+    /// then not taken for one that still holds the name.
+    NoHolder,
     /// More rows lie before that member than one read takes.
     More,
     /// The mob's journal could not be read.
@@ -2759,7 +2779,10 @@ impl EndedHolderFires {
     /// delivery holds in hand
     /// ([`crate::private_owners::PrivateOwners::read_on_up_to`]). Whether a
     /// fire addressed to the name can be answered from the record then
-    /// ([`ReadUpTo`]). The caller bounds the wait for it.
+    /// ([`ReadUpTo`]). The caller bounds the wait for it. Where no member
+    /// holds the name (the roster holds none, or the delivery that asks
+    /// found none) nothing is read: the record is asked as it stands
+    /// ([`ReadUpTo::NoHolder`]).
     async fn read_up_to_the_holder(
         &self,
         owners: &crate::private_owners::PrivateOwners,
@@ -2777,6 +2800,9 @@ impl EndedHolderFires {
                     .clone()
                     .unwrap_or_else(|| owners.creates_admitted()),
             ),
+            // The delivery looked the name up itself and found no member:
+            // the roster is not asked again.
+            ReadAgainst::NoMember => return ReadUpTo::NoHolder,
             ReadAgainst::TheRoster => {
                 // Before the roster is read: a mob created under the id from
                 // here on is not the mob whose member and journal this read
@@ -2788,7 +2814,8 @@ impl EndedHolderFires {
                         (generation, &*roster_holds, admitted_before)
                     }
                     HeldNow::Unread => return ReadUpTo::HolderUnread,
-                    HeldNow::NoMember | HeldNow::NoRoster => return ReadUpTo::Read,
+                    HeldNow::NoMember => return ReadUpTo::NoHolder,
+                    HeldNow::NoRoster => return ReadUpTo::Read,
                 }
             }
         };
@@ -2912,7 +2939,9 @@ impl EndedHolderFires {
     ///
     /// The fire is read against the member the roster holds under the name
     /// now, which this read asks the mob for. A delivery that holds its
-    /// member in hand reads against that member ([`Self::read_in_hand`]).
+    /// member in hand reads against that member ([`Self::read_in_hand`]),
+    /// and one that looked the name up and found no member reads against
+    /// none ([`Self::read_with_no_member_in_hand`]).
     async fn read(
         &self,
         attempt: FireAttempt,
@@ -2950,6 +2979,34 @@ impl EndedHolderFires {
     ) -> FireRead {
         self.read_against(
             &ReadAgainst::InHand(in_hand),
+            fire.attempt,
+            schedules,
+            fire.schedule_id,
+            fire.occurrence_id,
+            mob_id,
+            member,
+        )
+        .await
+    }
+
+    /// [`Self::read`] for a delivery that has looked the name up and found
+    /// no member under it ([`ReadAgainst::NoMember`]). The delivery has no
+    /// member to deliver to under a runtime id and a fence: what it hands
+    /// on from here is delivered by name, to whichever member holds the
+    /// name when it is sent. So the fire is read once more, against no
+    /// member: one whose schedule was made or last changed under a member
+    /// private to a person is ended where the record has noted that
+    /// member's end, and kept where it has not; every other fire is let
+    /// through, to be handed on as before.
+    async fn read_with_no_member_in_hand(
+        &self,
+        fire: &FireOfALane<'_>,
+        schedules: &ScheduleService,
+        mob_id: &str,
+        member: &str,
+    ) -> FireRead {
+        self.read_against(
+            &ReadAgainst::NoMember,
             fire.attempt,
             schedules,
             fire.schedule_id,
@@ -3045,8 +3102,9 @@ impl EndedHolderFires {
             self.read_up_to_the_holder(&owners, mob_id, member, against),
         )
         .await;
-        match read_up {
-            Ok(ReadUpTo::Read) => {}
+        let no_holder = match read_up {
+            Ok(ReadUpTo::Read) => false,
+            Ok(ReadUpTo::NoHolder) => true,
             Ok(ReadUpTo::More) => {
                 return kept(
                     "the record of who held the name is still reading the mob's journal up to \
@@ -3065,11 +3123,34 @@ impl EndedHolderFires {
             Err(_not_in_time) => {
                 return kept("the mob did not say in time which member holds the name now");
             }
-        }
+        };
+        // Where no member holds the name now, a member private to a person
+        // that the record has not seen end keeps the fire: what goes on
+        // from here is delivered by name, to whichever member holds the
+        // name when it is sent. The guard's own read, against the roster,
+        // keeps it for an ephemeral member only: a long-term agent may
+        // stand without a member, its own delivery seats it, and the fire
+        // is read again there against the member in hand. A delivery that
+        // found no member has no such delivery left, and keeps it for
+        // either.
+        let keeps_unheld = |private: crate::private_owners::PrivateNotSeenToEnd| {
+            no_holder
+                && match against {
+                    ReadAgainst::NoMember => private.any(),
+                    ReadAgainst::TheRoster | ReadAgainst::InHand(_) => private.ephemeral,
+                }
+        };
+        let unheld = "no member holds the name now, and the record has not read the end of the \
+                      member, private to a person, that held it when the schedule was made or \
+                      last changed";
         // Ordinary fires can skip reading the schedule when no ended private
-        // member is known. An expiry uses the journal's answer for its whole
-        // interval, including whether that journal has been read.
-        if attempt != FireAttempt::ExpiryWake && !owners.knows_an_ended_private_member() {
+        // member is known and a member holds the name. An expiry uses the
+        // journal's answer for its whole interval, including whether that
+        // journal has been read.
+        if attempt != FireAttempt::ExpiryWake
+            && !no_holder
+            && !owners.knows_an_ended_private_member()
+        {
             return FireRead::Deliver;
         }
         let schedule = match schedules.get(schedule_id).await {
@@ -3098,13 +3179,25 @@ impl EndedHolderFires {
         // where it never touched the schedule: the read fails closed for
         // the one schedule. Nothing is deleted here (see above).
         if attempt == FireAttempt::ExpiryWake {
-            return match owners.holders_between(mob_id, member, made_ms, changed_ms.max(made_ms)) {
+            let (between, private) = owners.holders_between_noting_private(
+                mob_id,
+                member,
+                made_ms,
+                changed_ms.max(made_ms),
+            );
+            return match between {
                 // One answer says both whether the record has read the mob
                 // and what it says of the interval: a record that owes a
                 // read passes, and is never taken for a journal that cannot
                 // say.
                 HoldersBetween::NotReadYet => {
                     kept("the record of who held the name has not read the mob's journal yet")
+                }
+                // No member holds the name now, and a private member that
+                // held it in the interval is not seen to have ended: the
+                // record will read its end, so the wake passes.
+                HoldersBetween::Said(HolderThen::NoEndedPrivateMember) if keeps_unheld(private) => {
+                    kept(unheld)
                 }
                 HoldersBetween::Said(HolderThen::NoEndedPrivateMember) => FireRead::Deliver,
                 HoldersBetween::Said(HolderThen::NotKnown) => lasting(
@@ -3118,14 +3211,18 @@ impl EndedHolderFires {
                 )),
             };
         }
-        let made = owners.holder_then(mob_id, member, made_ms);
-        let changed = owners.holder_then(mob_id, member, changed_ms);
+        let (made, made_private) = owners.holder_then_noting_private(mob_id, member, made_ms);
+        let (changed, changed_private) =
+            owners.holder_then_noting_private(mob_id, member, changed_ms);
         if made != HolderThen::EndedPrivateMember && changed != HolderThen::EndedPrivateMember {
             if made == HolderThen::NotKnown || changed == HolderThen::NotKnown {
                 return kept(
                     "the record cannot say what became of the member that held the name when \
                      the schedule was made or last changed",
                 );
+            }
+            if keeps_unheld(made_private) || keeps_unheld(changed_private) {
+                return kept(unheld);
             }
             return FireRead::Deliver;
         }
@@ -3272,6 +3369,10 @@ enum ReadAgainst<'a> {
     TheRoster,
     /// The member a delivery holds in hand.
     InHand(InHand<'a>),
+    /// No member: a delivery looked the name up in its mob's roster and
+    /// found none under it
+    /// ([`EndedHolderFires::read_with_no_member_in_hand`]).
+    NoMember,
 }
 
 /// The member a delivery holds in hand when it has a fire read
@@ -3988,6 +4089,18 @@ impl SurfaceScheduleMobHost for EndedHolderGuardedMobHost {
     /// that delivery is read here as every delivery to a member is.
     async fn member_named(&self, mob_id: &str, name: &str) -> meerkat::surface::MobMemberNamed {
         self.inner.member_named(mob_id, name).await
+    }
+
+    /// The wrapped host's own answer, as for a name: which member the id of
+    /// a holder's member owner key names is not what this guard reads. A
+    /// wake the answer lets through is then delivered by the key, and that
+    /// delivery is read here as every delivery to a member is.
+    async fn member_keyed(
+        &self,
+        mob_id: &str,
+        member_id: &str,
+    ) -> meerkat::surface::MobMemberNamed {
+        self.inner.member_keyed(mob_id, member_id).await
     }
 
     /// A wake outside a fired occurrence is addressed to a member by name
@@ -5392,6 +5505,57 @@ async fn member_named_among_holders_of_work(
     }
 }
 
+/// Which member of the mob behind `handle` the id of a holder's member
+/// owner key names, among the members that can hold work themselves: the
+/// answer a holder's name gets ([`member_named_among_holders_of_work`]),
+/// by the same reading of the id.
+///
+/// A member that is private to a person, a member whose life ended and an
+/// id the mob holds nothing for are answered alike, as no member: the
+/// answer says nothing about which ids the mob holds. An identity entry
+/// with no seated member, and an archived one, is a member still: the
+/// delivery by the key decides for it, as before. Where the private fact
+/// cannot be read, that is no statement about the id, and it is asked for
+/// again.
+///
+/// The id is read in both forms a member id has, as a name is, and not as
+/// the one string the key holds. The lane's delivery reads it in both too
+/// ([`InternalDeliveryScheduleMobHost::deliver_on_internal_lane`]): it
+/// takes the name an encoded id spells (an id that is no encoding spells
+/// itself) and seats the delivery under that name's encoding, so a key
+/// written with a member's name reaches the member seated under the name's
+/// encoding, and a delivery the lane does not take is the wrapped host's,
+/// by the id as written. So wherever this answer names exactly one member,
+/// a delivery by the key reaches that member or nobody, and no member is
+/// reached that was not judged here; where the id's two readings are two
+/// members it names none, and nothing is delivered. That rests on three
+/// facts about [`crate::member_comms_id`]:
+///
+/// 1. the lane's encoding of a name into a roster id is the mob's one
+///    encoding ([`meerkat_mob::ids::member_id_for_name`]), the encoding
+///    this answer reads the id's second form by;
+/// 2. encoding the name an encoded id spells gives that id back;
+/// 3. the lane's alias step is that encoding's decode, or the id itself,
+///    and nothing else.
+///
+/// The first and the third hold by construction: the lane's encoding
+/// (`mob_member_id_str`) is that function, and its alias step
+/// (`runtime_alias_str`) is its inverse
+/// ([`meerkat_mob::ids::name_for_member_id`]). The row
+/// `a_lane_reads_a_member_id_by_the_mobs_one_encoding_and_its_inverse`
+/// holds all three for the forms of id the lane rows use, so that a change
+/// of either function that breaks one of them fails there.
+///
+/// An id in the generated form of one incarnation of an agent
+/// (`rt:<identity>:<generation>`) names no member here: no member is
+/// seated under it or under its encoding.
+async fn member_keyed_among_holders_of_work(
+    handle: &meerkat_mob::MobHandle,
+    member_id: &str,
+) -> meerkat::surface::MobMemberNamed {
+    member_named_among_holders_of_work(handle, member_id).await
+}
+
 impl InternalDeliveryScheduleMobHost {
     /// The internal lane a fire addressed to a member of `mob_id` takes:
     /// this host's, when `mob_id` names the mob it serves.
@@ -5466,6 +5630,14 @@ impl InternalDeliveryScheduleMobHost {
     /// is then submitted under that member's own runtime id and fence, so a
     /// member seated under the name since is never reached unread: Core
     /// refuses the submit, and the fire is deferred and read again.
+    ///
+    /// Where the lane finds no member under a plain member's name, it has
+    /// none to bind the delivery to, and what it answers `None` for is
+    /// delivered by the wrapped host by name. A lane that has its fires
+    /// read has the fire read once more first, against no member
+    /// ([`EndedHolderFires::read_with_no_member_in_hand`]): a fire whose
+    /// schedule was made or last changed under a member private to a person
+    /// is ended or kept there and is not handed on.
     async fn deliver_on_internal_lane(
         &self,
         fire: &FireOfALane<'_>,
@@ -5727,7 +5899,38 @@ impl InternalDeliveryScheduleMobHost {
         let member = crate::member_comms_id::mob_member_id(&member_alias);
         let entry = match lane.handle.get_member(&member).await {
             Ok(Some(entry)) => entry,
-            Ok(None) => return None,
+            Ok(None) => {
+                // No member holds the name. The lane has none to submit to
+                // under a runtime id and a fence: what it hands on from
+                // here the wrapped host delivers by name, to whichever
+                // member holds the name when that host sends. So the fire
+                // is read once more, against no member, and one made for a
+                // member private to a person is not handed on.
+                if let Some(read) = lane.fires.as_ref() {
+                    match Box::pin(read.fires.read_with_no_member_in_hand(
+                        fire,
+                        &read.schedules,
+                        mob_id,
+                        member_id,
+                    ))
+                    .await
+                    {
+                        FireRead::Deliver => {}
+                        FireRead::Kept(detail) => {
+                            return Some(Err(
+                                meerkat::ScheduleDomainError::DeliveryRepairDeferred { detail },
+                            ));
+                        }
+                        FireRead::Ended(detail) => {
+                            return Some(Ok(LaneDelivery::Ended { detail }));
+                        }
+                        FireRead::Refused(detail) => {
+                            return Some(Ok(LaneDelivery::Refused { detail }));
+                        }
+                    }
+                }
+                return None;
+            }
             Err(error) => {
                 return Some(Ok(LaneDelivery::failed(
                     format!("member lookup failed (member {member_id}): {error}"),
@@ -6132,6 +6335,24 @@ impl SurfaceScheduleMobHost for InternalDeliveryScheduleMobHost {
         }
     }
 
+    /// Which member of the mob this lane serves the id of a holder's member
+    /// owner key names, among the members that can hold work themselves,
+    /// read on the handle the lane holds as a holder's name is
+    /// ([`member_keyed_among_holders_of_work`]); a key of any other mob is
+    /// the wrapped host's to answer. A wake the answer lets through is
+    /// delivered by the key through this lane, as before. It is written to
+    /// no log.
+    async fn member_keyed(
+        &self,
+        mob_id: &str,
+        member_id: &str,
+    ) -> meerkat::surface::MobMemberNamed {
+        match self.lane_of(mob_id) {
+            Some(lane) => member_keyed_among_holders_of_work(&lane.handle, member_id).await,
+            None => self.inner.member_keyed(mob_id, member_id).await,
+        }
+    }
+
     /// Which session an identity is in. A member of the mob this lane serves
     /// keeps the provided answer (none here: the session host resolves it);
     /// an identity of any other mob, and one that names no member of a mob,
@@ -6258,6 +6479,9 @@ impl SurfaceScheduleMobHost for InternalDeliveryScheduleMobHost {
 /// message or a plain prompt for a member name the lane finds no identity
 /// and no roster entry for is handed to the wrapped host's delivery after
 /// the lookup, and its late unproven redelivery keeps the provided answer.
+/// The wrapped host delivers by name. A lane that has its fires read hands
+/// on no such fire of a schedule made or last changed under a member
+/// private to a person ([`EndedHolderFires::read_with_no_member_in_hand`]).
 struct HostMobsInternalDelivery {
     /// What a fire takes that names no mob of the host, and what a mob's
     /// lane falls back to.
@@ -6523,6 +6747,28 @@ impl SurfaceScheduleMobHost for HostMobsInternalDelivery {
             Ok(Some(host)) => host.member_named(mob_id, name).await,
             Ok(None) | Err(MobResolveError::NotHosted { .. }) => {
                 self.inner.member_named(mob_id, name).await
+            }
+            Err(MobResolveError::Unavailable { .. }) => meerkat::surface::MobMemberNamed::NotNow,
+        }
+    }
+
+    /// Which member of a mob the id of a holder's member owner key names,
+    /// routed as a holder's name is ([`Self::member_named`]): the lane of a
+    /// mob the host serves beside its launch mob answers, which loads a mob
+    /// the set has not loaded; a key of a mob the set says the host does
+    /// not serve is the wrapped host's; and where the mob could not be
+    /// served for the question, it is asked again. The answer is written
+    /// to no log.
+    async fn member_keyed(
+        &self,
+        mob_id: &str,
+        member_id: &str,
+    ) -> meerkat::surface::MobMemberNamed {
+        use crate::unified_runtime::MobResolveError;
+        match self.try_host_of(mob_id).await {
+            Ok(Some(host)) => host.member_keyed(mob_id, member_id).await,
+            Ok(None) | Err(MobResolveError::NotHosted { .. }) => {
+                self.inner.member_keyed(mob_id, member_id).await
             }
             Err(MobResolveError::Unavailable { .. }) => meerkat::surface::MobMemberNamed::NotNow,
         }

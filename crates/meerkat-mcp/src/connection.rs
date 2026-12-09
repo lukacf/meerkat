@@ -2046,6 +2046,7 @@ impl McpConnection {
                 match client
                     .serve(
                         ProtectedStdioTransport::new(stdout, stdin, protected_metadata.clone())
+                            .for_server(&config.name)
                             .with_end_record(custody.diagnostics_handle()),
                     )
                     .await
@@ -7505,3 +7506,7 @@ mod service_secret_tests;
 #[cfg(test)]
 #[path = "stdio_cwd_tests.rs"]
 mod stdio_cwd_tests;
+
+#[cfg(test)]
+#[path = "undecodable_answer_tests.rs"]
+pub(crate) mod undecodable_answer_tests;

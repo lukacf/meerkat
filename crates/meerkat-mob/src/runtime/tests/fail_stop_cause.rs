@@ -239,6 +239,108 @@ async fn a_quarantine_helpers_cause_is_recorded_and_replied() {
     assert_replied_with(&reply, cause);
 }
 
+/// A mob over the fault-injected runtime metadata store with one bound host
+/// stub: the ground of the two host facts refresh rows below.
+async fn mob_with_a_bound_host_stub(
+    label: &str,
+) -> (
+    MobHandle,
+    Arc<FaultInjectedRuntimeMetadataStore>,
+    HostDaemonStub,
+) {
+    let service = Arc::new(MockSessionService::new());
+    let _ = service.enable_runtime_adapter();
+    let runtime_metadata = Arc::new(FaultInjectedRuntimeMetadataStore::new());
+    let handle = MobBuilder::new(
+        with_unique_mob_id(sample_definition_with_external_backend(), label),
+        MobStorage::with_events_and_runtime_metadata(
+            Arc::new(InMemoryMobEventStore::new()),
+            runtime_metadata.clone(),
+        ),
+    )
+    .with_session_service(service)
+    .create()
+    .await
+    .expect("create mob");
+    let stub = spawn_host_daemon_stub(label, None).await;
+    handle
+        .bind_host(stub.bind_request())
+        .await
+        .expect("bind the host");
+    (handle, runtime_metadata, stub)
+}
+
+/// A host facts refresh ends the actor only from its durable write on. A
+/// read that fails before it (the store's record of the host, at a bind of
+/// an already bound host) wrote nothing: the bind's caller gets the store's
+/// own error, nothing is recorded, the actor lives, and the bind goes
+/// through once the read does.
+#[tokio::test]
+async fn a_host_facts_refresh_that_fails_before_its_write_records_nothing() {
+    let _serial = lock_real_comms_tests();
+    let (handle, runtime_metadata, stub) =
+        mob_with_a_bound_host_stub("host-facts-read-failure").await;
+
+    runtime_metadata.set_fail_load_host_authority(true);
+    let reply = handle
+        .bind_host(stub.bind_request())
+        .await
+        .expect_err("the replay's read of the host's record fails");
+    assert!(
+        matches!(&reply, MobError::StorageError(_))
+            && reply.to_string().contains("host authority read failure"),
+        "the bind's caller gets the store's own error: {reply:?}"
+    );
+    assert_eq!(
+        handle
+            .status()
+            .await
+            .expect("a refresh that failed before any write keeps the actor"),
+        MobState::Running
+    );
+    assert!(
+        handle.lifecycle_observation().failure.is_none(),
+        "a refresh that failed before any write records nothing"
+    );
+
+    runtime_metadata.set_fail_load_host_authority(false);
+    handle
+        .bind_host(stub.bind_request())
+        .await
+        .expect("the bind goes through once the read does");
+    crash_stop_and_release_routes(handle).await;
+}
+
+/// The control of the row above: a host facts refresh whose durable write
+/// failed (the compare-and-put of the record a bound host declares anew)
+/// may or may not have landed, so the refresh's own error is recorded and
+/// the actor ends.
+#[tokio::test]
+async fn a_host_facts_refresh_whose_write_failed_is_recorded() {
+    let _serial = lock_real_comms_tests();
+    let (handle, runtime_metadata, stub) =
+        mob_with_a_bound_host_stub("host-facts-write-failure").await;
+
+    stub.declare_engine_version("host-stub-0.2");
+    runtime_metadata.fail_next_compare_and_put_host_authority();
+    // The bind of the bound host below meets the declared record and the
+    // failing write, unless the status poll met them first: either way the
+    // refresh's write failed once, and the bind answers an error.
+    handle
+        .bind_host(stub.bind_request())
+        .await
+        .expect_err("a refresh whose durable write failed ends the actor");
+    let record = recorded_fail_stop(&handle).await;
+    let cause = cause_of(&handle, &record);
+    assert!(
+        matches!(cause.as_ref(), MobError::Internal(message)
+            if message.contains("could not converge durably")
+                && message.contains("host authority compare-and-put failure")),
+        "the record carries the refresh's own error: {cause:?}"
+    );
+    crash_stop_and_release_routes(handle).await;
+}
+
 // ---------------------------------------------------------------------------
 // The source guard: every fail-stop site goes through the one record, and
 // only the loop exit builds the record variant.

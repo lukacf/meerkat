@@ -3909,7 +3909,7 @@ async fn a_request_owed_when_the_first_part_of_the_wait_ends_runs_then() -> Cons
     let started = pass_started(&fixture, started_before, 5).await?;
     let waited = started.duration_since(fourth_failed);
     assert!(
-        waited >= Duration::from_millis(1_950) && waited <= Duration::from_millis(3_000),
+        waited >= Duration::from_millis(1_950) && waited <= Duration::from_secs(3),
         "the owed pass started {waited:?} after the fourth failed pass: at the end of the first \
          part of the wait (two seconds), not after the session's own part (fifteen sixteenths \
          of two seconds more)"

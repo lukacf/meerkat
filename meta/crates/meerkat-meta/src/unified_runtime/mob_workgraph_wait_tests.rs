@@ -6399,10 +6399,12 @@ async fn an_entry_in_custody_of_a_served_mob_private_to_a_person_with_no_seated_
 // ---- What the launch's mob host answers, with its guard, for such an agent ----
 
 /// The schedule mob host of `host`'s launch with the guard a gateway
-/// composes in front of its lanes
-/// ([`crate::gateway_composition::spawn_gateway_schedule_host`]): the lanes
-/// over `under` in place of the host of the mob set, and the guard over
-/// `record` as the record of whom the gateway's members are private to.
+/// composes in front of its lanes: the launch's own composition of the two
+/// ([`crate::schedule_wiring::guarded_launch_mob_host_over`]), handed what
+/// a gateway hands it
+/// ([`crate::gateway_composition::spawn_gateway_schedule_host`]) but for
+/// the two things a row sets: `under` in place of the host of the mob set,
+/// and `record` as the record of whom the gateway's members are private to.
 fn guarded_launch_mob_host(
     host: &UnifiedRuntime,
     schedules: &meerkat::ScheduleService,
@@ -6414,17 +6416,14 @@ fn guarded_launch_mob_host(
         crate::member_key::DefaultMob::new(host.mob_handle().mob_id().clone()),
     )
     .over_host_mobs(host.mob_resolver());
-    let lanes = crate::schedule_wiring::launch_mob_host_over(
+    crate::schedule_wiring::guarded_launch_mob_host_over(
         under,
         host.mob_handle(),
         host.identity_runtime_ref().cloned(),
         Some(host.mob_resolver()),
-        Some(crate::schedule_wiring::LaneFires::new(
-            fires.clone(),
-            schedules.clone(),
-        )),
-    );
-    crate::schedule_wiring::guard_mob_schedule_fires(lanes, fires, schedules.clone())
+        Some(fires),
+        schedules,
+    )
 }
 
 /// What a schedule mob host answers for one holder: which member the

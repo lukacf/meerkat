@@ -389,10 +389,11 @@ async fn what_the_declaration_does_not_name_is_refused_to_the_model() {
     assert_eq!(client.answer(4)["artifact"]["content"], GUIDE);
 }
 
-/// The declaration is the opt-in: a build without the builtin tools gets
-/// the two tools, and no other tool it did not have.
+/// The two tools are composed where a build composes the skill tool set.
+/// A build without the builtin tools has neither, declared or not: the
+/// host's switch and a build's own disable win over the declaration.
 #[tokio::test]
-async fn a_declaration_composes_only_the_two_tools_for_a_build_without_builtins() {
+async fn a_build_without_the_builtin_tools_composes_neither_tool() {
     let plugin = Plugin::new();
     let undeclared = ScriptedClient::new(Vec::new());
     run(
@@ -407,21 +408,56 @@ async fn a_declaration_composes_only_the_two_tools_for_a_build_without_builtins(
         "the build has no builtin tool: {without:?}"
     );
 
-    let client = ScriptedClient::new(vec![
-        list_call("alpha"),
-        read_call("beta", "shared/docs/conventions.md"),
-    ]);
-    run(plugin.factory(false), &plugin.declared(), &client).await;
-
-    let mut expected = without;
-    expected.extend([LIST.to_string(), READ.to_string()]);
-    expected.sort();
-    assert_eq!(client.offered(), expected);
+    let off = ScriptedClient::new(vec![list_call("alpha")]);
+    run(plugin.factory(false), &plugin.declared(), &off).await;
     assert_eq!(
-        artifact_paths(&client.answer(0)),
-        ["references/guide.md", "shared/docs/conventions.md"]
+        off.offered(),
+        without,
+        "a host that leaves the builtin tools off composes nothing for a declaration"
     );
-    assert_eq!(client.answer(1)["artifact"]["content"], CONVENTIONS);
+    off.refusal(0);
+
+    let disabled = ScriptedClient::new(vec![list_call("alpha")]);
+    run_with(
+        plugin.factory(true),
+        &plugin.declared(),
+        &disabled,
+        |build| {
+            build.override_builtins = meerkat_core::ToolCategoryOverride::Disable;
+        },
+    )
+    .await;
+    assert_eq!(
+        disabled.offered(),
+        without,
+        "a build that disables the builtin tools composes nothing for a declaration"
+    );
+    disabled.refusal(0);
+}
+
+/// Where the two tools are composed they also answer for the embedded
+/// skills, whose Markdown references the embedded source serves to every
+/// caller of the tools (the help session reads them the same way). No
+/// declaration names an embedded skill, and none is needed for it.
+#[tokio::test]
+async fn the_composed_tools_also_serve_the_references_of_the_embedded_skills() {
+    let plugin = Plugin::new();
+    let embedded = json!({
+        "source_uuid": SourceUuid::builtin().to_string(),
+        "skill_name": meerkat::help::MEERKAT_PLATFORM_SKILL_NAME,
+    });
+    let client = ScriptedClient::new(vec![(LIST, embedded)]);
+    run(plugin.factory(true), &plugin.declared(), &client).await;
+
+    let listing = client.answer(0);
+    let paths = artifact_paths(&listing);
+    assert!(
+        !paths.is_empty()
+            && paths
+                .iter()
+                .all(|path| path.starts_with("references/") && path.ends_with(".md")),
+        "{paths:?}"
+    );
 }
 
 /// The session's own tool policy applies to the two tools as to any
@@ -482,6 +518,79 @@ async fn the_sessions_tool_policy_applies_to_the_composed_tools() {
         "{offered:?}"
     );
     assert_eq!(read_only.answer(1)["artifact"]["content"], GUIDE);
+}
+
+/// The tools are composed by the configuration alone: a declaration whose
+/// key names no filesystem source still composes them, and they answer for
+/// that key as for a skill that is not found. What the declaration does
+/// not name is refused as before.
+#[tokio::test]
+async fn a_declaration_that_finds_no_source_still_composes_the_tools() {
+    let plugin = Plugin::new();
+    let absent = "e8df561d-d38f-4242-af55-3a6efb34c950";
+    let config = plugin.config(SkillResourcesConfig::new(
+        [SkillKey::new(
+            SourceUuid::parse(absent).unwrap(),
+            SkillName::parse("alpha").unwrap(),
+        )],
+        [],
+    ));
+    let client = ScriptedClient::new(vec![
+        (
+            LIST,
+            json!({ "source_uuid": absent, "skill_name": "alpha" }),
+        ),
+        list_call("alpha"),
+    ]);
+    run(plugin.factory(true), &config, &client).await;
+
+    let offered = client.offered();
+    assert!(
+        offered.iter().any(|tool| tool == LIST) && offered.iter().any(|tool| tool == READ),
+        "{offered:?}"
+    );
+    let not_found = client.refusal(0);
+    assert!(not_found.contains("not found"), "{not_found}");
+    client.refusal(1);
+}
+
+/// The browser runtime profile builds no filesystem skill source, so it
+/// serves no skill resource: a configuration that declares one meets the
+/// refusal a configured repository meets, for the skill runtime and for a
+/// session build. A configuration that declares nothing builds as before.
+#[tokio::test]
+async fn the_browser_profile_refuses_a_configuration_that_declares_a_skill_resource() {
+    let runtime_skills = |error: meerkat::BuildAgentError| {
+        matches!(
+            error,
+            meerkat::BuildAgentError::RuntimeProfile(refusal)
+                if refusal.data.capability
+                    == meerkat_capabilities::RuntimeProfileCapability::RuntimeSkills
+        )
+    };
+    let mut declared = Config::default();
+    declared.skills.resources = SkillResourcesConfig::new([key("alpha")], []);
+    let factory = AgentFactory::minimal().with_browser_runtime_profile();
+
+    let refused = match factory.build_skill_runtime(&declared).await {
+        Ok(_) => panic!("the browser profile built a skill runtime for a declared resource"),
+        Err(error) => error,
+    };
+    assert!(runtime_skills(refused), "the skill runtime is refused");
+
+    let client = ScriptedClient::new(Vec::new());
+    let mut build = AgentBuildConfig::new("claude-sonnet-4-5");
+    build.llm_client_override = Some(client.clone());
+    let refused = match factory.build_agent(build, &declared).await {
+        Ok(_) => panic!("the browser profile built a session for a declared resource"),
+        Err(error) => error,
+    };
+    assert!(runtime_skills(refused), "the session build is refused");
+
+    factory
+        .build_skill_runtime(&Config::default())
+        .await
+        .expect("a configuration that declares nothing builds the embedded runtime");
 }
 
 /// Nothing of a declaration is kept with a session: a session built again

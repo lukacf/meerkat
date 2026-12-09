@@ -5459,6 +5459,66 @@ unhealthy_failure_streak = 10
         assert!(chain(SkillResourcesConfig::default()).is_empty());
     }
 
+    /// A parent and a child that declare one plugin root and document for
+    /// different skills: the child composes both declarations, so both
+    /// skills are named for the document there, and the parent composes its
+    /// own alone. Only a declaration equal in root, document and skills is
+    /// kept once.
+    #[test]
+    fn realm_skill_resources_keep_each_declaration_of_one_document() {
+        use crate::skills_config::SkillResourcesConfig;
+
+        let parent_id = crate::connection::RealmId::parse("parent").expect("valid parent realm");
+        let child_id = crate::connection::RealmId::parse("child").expect("valid child realm");
+
+        let mut parent = Config::default();
+        parent.realm.insert(
+            parent_id.to_string(),
+            crate::connection::RealmConfigSection::default(),
+        );
+        parent.skills.resources =
+            SkillResourcesConfig::new([], [shared_document("/opt/plugins/team", &["alpha"])]);
+
+        let mut child = Config::default();
+        child.realm.insert(
+            child_id.to_string(),
+            crate::connection::RealmConfigSection {
+                parent: Some(parent_id.clone()),
+                ..Default::default()
+            },
+        );
+        child.skills.resources =
+            SkillResourcesConfig::new([], [shared_document("/opt/plugins/team", &["beta"])]);
+
+        let docs = std::collections::BTreeMap::from([
+            (parent_id.clone(), parent),
+            (child_id.clone(), child),
+        ]);
+        let compose = |head: &crate::connection::RealmId| {
+            compose_effective_config(&docs, &std::collections::BTreeMap::new(), head)
+                .expect("realm composition should succeed")
+                .skills
+                .resources
+        };
+
+        assert_eq!(
+            compose(&child_id),
+            SkillResourcesConfig::new(
+                [],
+                [
+                    shared_document("/opt/plugins/team", &["alpha"]),
+                    shared_document("/opt/plugins/team", &["beta"]),
+                ],
+            ),
+            "the child composes the parent's declaration and its own"
+        );
+        assert_eq!(
+            compose(&parent_id),
+            SkillResourcesConfig::new([], [shared_document("/opt/plugins/team", &["alpha"])]),
+            "the parent composes its own declaration alone"
+        );
+    }
+
     /// The layers of one realm's documents fold the same way
     /// (`Config::merge`): a layer adds to the one below it.
     #[test]

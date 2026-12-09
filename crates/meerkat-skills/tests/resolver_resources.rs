@@ -369,6 +369,45 @@ async fn a_shared_document_is_listed_and_read_under_each_named_key() {
     assert_eq!(warnings.lines(), Vec::<String>::new());
 }
 
+/// Two declarations of one plugin root and document, as the declarations
+/// of a parent realm and of a child realm fold: each names another skill,
+/// and the skills of both are served the document, once each.
+#[tokio::test]
+async fn two_declarations_of_one_document_serve_the_skills_of_both() {
+    let plugin = Plugin::new(&["alpha", "beta", "gamma"]);
+    plugin.write("docs/conventions.md", CONVENTIONS);
+    let config = skills_config(
+        vec![plugin.repository()],
+        SkillResourcesConfig::new(
+            [],
+            [
+                plugin.shared("docs/conventions.md", &[key(TEAM, "alpha")]),
+                plugin.shared("docs/conventions.md", &[key(TEAM, "beta")]),
+                // The first declaration again: nothing is listed twice.
+                plugin.shared("docs/conventions.md", &[key(TEAM, "alpha")]),
+            ],
+        ),
+    );
+
+    let warnings = Warnings::capture();
+    let composite = resolve(&config, None).await;
+    for skill in ["alpha", "beta"] {
+        assert_serves(
+            &composite,
+            &key(TEAM, skill),
+            &[("shared/docs/conventions.md", CONVENTIONS)],
+        )
+        .await;
+    }
+    assert_not_found(
+        &composite,
+        &key(TEAM, "gamma"),
+        "shared/docs/conventions.md",
+    )
+    .await;
+    assert_eq!(warnings.lines(), Vec::<String>::new());
+}
+
 /// A skill named for its own resources and in a shared document lists
 /// both: its own first, then the shared document.
 #[tokio::test]

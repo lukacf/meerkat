@@ -541,14 +541,25 @@ fn config_patch_declares_skill_resources_for_the_runs_after_it() {
 }
 
 /// A declaration that is wrong without a look at the file system is
-/// refused by `rkat config patch` and by `rkat config set`, by its
-/// configuration key, and the realm's document keeps its bytes.
+/// refused by `rkat config patch` and by `rkat config set`, which print
+/// its configuration key and the reason; the realm's document keeps its
+/// bytes and the configuration its generation.
 #[test]
 fn config_writes_refuse_a_wrong_skill_resource_declaration_by_its_key() {
     let loopback = Loopback::start();
     let roots = roots(loopback.port);
     let document = roots.state.join(REALM).join("config.toml");
     let before = std::fs::read_to_string(&document).unwrap();
+    let envelope = |roots: &Roots| {
+        let finished = rkat(
+            roots,
+            &["config", "get", "--format", "json", "--with-generation"],
+        );
+        assert_ok(&finished, "rkat config get --with-generation");
+        serde_json::from_str::<Value>(&finished.stdout).expect("the config envelope as JSON")
+    };
+    let envelope_before = envelope(&roots);
+    assert!(envelope_before["generation"].is_u64(), "{envelope_before}");
     let shared = |plugin_root: Value, document: &str, skills: &[&str]| {
         json!({
             "plugin_root": plugin_root,
@@ -567,7 +578,7 @@ fn config_writes_refuse_a_wrong_skill_resource_declaration_by_its_key() {
                 ],
             }),
             "skills.resources.shared_documents[1]",
-            "absolute path",
+            "plugin_root_not_absolute",
         ),
         (
             "a document path that leaves the plugin root",
@@ -575,7 +586,7 @@ fn config_writes_refuse_a_wrong_skill_resource_declaration_by_its_key() {
                 "shared_documents": [shared(root.clone(), "../conventions.md", &["alpha"])],
             }),
             "skills.resources.shared_documents[0]",
-            "shared document path '../conventions.md' is refused",
+            "document_path_refused",
         ),
         (
             "a shared document that names no skill",
@@ -583,7 +594,7 @@ fn config_writes_refuse_a_wrong_skill_resource_declaration_by_its_key() {
                 "shared_documents": [shared(root.clone(), "docs/conventions.md", &[])],
             }),
             "skills.resources.shared_documents[0]",
-            "names no skill",
+            "no_skill",
         ),
         (
             "one listed name for two files of a skill",
@@ -598,7 +609,7 @@ fn config_writes_refuse_a_wrong_skill_resource_declaration_by_its_key() {
                 ],
             }),
             "skills.resources.shared_documents[1]",
-            "shared document 'shared/docs/conventions.md' is refused",
+            "listing_name_taken",
         ),
     ];
     let stored = config(&roots);
@@ -642,5 +653,10 @@ fn config_writes_refuse_a_wrong_skill_resource_declaration_by_its_key() {
             );
         }
     }
+    assert_eq!(
+        envelope(&roots),
+        envelope_before,
+        "a refused write moves no generation"
+    );
     assert_eq!(loopback.request_count(), 0, "no write asks the model");
 }

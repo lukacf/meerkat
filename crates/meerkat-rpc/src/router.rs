@@ -15582,9 +15582,9 @@ mod tests {
     }
 
     /// `config/patch` declares skill resources, and a session created after
-    /// it has the two skill resource tools and reads what is declared under
-    /// each named key. A session built before the write keeps the tools it
-    /// was built with.
+    /// it with the builtin tools on has the two skill resource tools and
+    /// reads what is declared under each named key. A session built before
+    /// the write keeps the tools it was built with.
     #[tokio::test]
     async fn config_patch_declares_skill_resources_for_the_sessions_built_after_it() {
         let plugin = SkillResourcePlugin::new();
@@ -15597,18 +15597,25 @@ mod tests {
                 .filter(|tool| offered.iter().any(|name| name == *tool))
                 .count()
         };
+        // A session with the builtin tools on.
+        let create =
+            |prompt: String| serde_json::json!({ "prompt": prompt, "enable_builtins": true });
 
         // Before any declaration: no session has either tool.
         let earlier = skill_resource_call(
             &router,
             "session/create",
-            serde_json::json!({ "prompt": skill_list_prompt("alpha") }),
+            create(skill_list_prompt("alpha")),
         )
         .await["session_id"]
             .as_str()
             .expect("session id")
             .to_string();
         let undeclared = llm.last_offered();
+        assert!(
+            undeclared.iter().any(|tool| tool == "datetime"),
+            "the session has the builtin tools: {undeclared:?}"
+        );
         assert_eq!(offers(&undeclared), 0, "{undeclared:?}");
         assert!(llm.last_result().0, "an undeclared resource is not listed");
 
@@ -15624,7 +15631,7 @@ mod tests {
         let session = skill_resource_call(
             &router,
             "session/create",
-            serde_json::json!({ "prompt": skill_list_prompt("alpha") }),
+            create(skill_list_prompt("alpha")),
         )
         .await["session_id"]
             .as_str()
@@ -15704,14 +15711,18 @@ mod tests {
     }
 
     /// A declaration that is wrong without a look at the file system is
-    /// refused at the write as invalid params, by its configuration key, and
-    /// nothing is written.
+    /// refused at the write as invalid params whose typed data names the
+    /// configuration key and a reason code, through `config/patch` and
+    /// `config/set`; the realm document keeps its bytes and the
+    /// configuration its generation.
     #[tokio::test]
     async fn config_writes_refuse_a_wrong_skill_resource_declaration_by_its_key() {
         let plugin = SkillResourcePlugin::new();
-        let llm = Arc::new(SkillResourceScriptLlmClient::default());
-        let (router, _notif_rx, _temp) = test_router_reading_the_config_store(llm).await;
+        let temp = tempfile::tempdir().unwrap();
+        let (document, store) = stated_config_document(&temp).await;
+        let (router, _notif_rx) = test_router_with_config_store(store).await;
         let before = skill_resource_call(&router, "config/get", serde_json::json!({})).await;
+        let bytes_before = tokio::fs::read_to_string(&document).await.unwrap();
         let shared = |plugin_root: serde_json::Value, document: &str, skills: &[&str]| {
             serde_json::json!({
                 "plugin_root": plugin_root,
@@ -15730,7 +15741,7 @@ mod tests {
                     ],
                 }),
                 "skills.resources.shared_documents[1]",
-                "absolute path",
+                "plugin_root_not_absolute",
             ),
             (
                 "a document path that leaves the plugin root",
@@ -15738,7 +15749,7 @@ mod tests {
                     "shared_documents": [shared(root.clone(), "../conventions.md", &["alpha"])],
                 }),
                 "skills.resources.shared_documents[0]",
-                "shared document path '../conventions.md' is refused",
+                "document_path_refused",
             ),
             (
                 "a shared document that names no skill",
@@ -15746,7 +15757,7 @@ mod tests {
                     "shared_documents": [shared(root.clone(), "docs/conventions.md", &[])],
                 }),
                 "skills.resources.shared_documents[0]",
-                "names no skill",
+                "no_skill",
             ),
             (
                 "one listed name for two files of a skill",
@@ -15761,7 +15772,7 @@ mod tests {
                     ],
                 }),
                 "skills.resources.shared_documents[1]",
-                "shared document 'shared/docs/conventions.md' is refused",
+                "listing_name_taken",
             ),
         ];
         for (case, resources, key, reason) in cases {
@@ -15781,15 +15792,32 @@ mod tests {
                     error::INVALID_PARAMS,
                     "{case} through {method}: {response:?}"
                 );
+                assert_eq!(
+                    response.error.as_ref().and_then(|error| error.data.clone()),
+                    Some(serde_json::json!({
+                        "type": "skill_resource_declaration_refused",
+                        "key": key,
+                        "reason": reason,
+                    })),
+                    "{case} through {method}: the typed data names the key and the reason"
+                );
                 let message = error_message(&response);
                 assert!(
-                    message.contains(key) && message.contains(reason),
-                    "{case} through {method} names the key and the reason: {message}"
+                    message.contains(key),
+                    "{case} through {method}: the text names the key: {message}"
+                );
+                assert_eq!(
+                    tokio::fs::read_to_string(&document).await.unwrap(),
+                    bytes_before,
+                    "{case} through {method}: the realm document keeps its bytes"
                 );
             }
         }
         let after = skill_resource_call(&router, "config/get", serde_json::json!({})).await;
-        assert_eq!(after, before, "a refused write stores nothing");
+        assert_eq!(
+            after, before,
+            "a refused write stores nothing and moves no generation"
+        );
         assert!(
             after["config"]["skills"].get("resources").is_none(),
             "a config that declares nothing answers no resources member"

@@ -11,7 +11,7 @@
 //! The rows drive the router in process, composed as the binary composes
 //! it, over a realm document on disk.
 
-use super::allowed_origins_tests::{load_rest_state, send};
+use super::allowed_origins_tests::{REALM, load_rest_state, send};
 use super::*;
 use axum::body::Body;
 use axum::http::{Request, header};
@@ -246,11 +246,15 @@ async fn get_config(state: &AppState) -> Value {
     .await
 }
 
-/// A session created with `prompt`: its id.
+/// A session created with `prompt` and the builtin tools on: its id.
 async fn create_session(state: &AppState, prompt: String) -> String {
     ok(
         state,
-        json_request("POST", "/sessions", &json!({ "prompt": prompt })),
+        json_request(
+            "POST",
+            "/sessions",
+            &json!({ "prompt": prompt, "enable_builtins": true }),
+        ),
     )
     .await["session_id"]
         .as_str()
@@ -290,9 +294,9 @@ fn offered_resource_tools(offered: &[String]) -> usize {
 }
 
 /// `PATCH /config` declares skill resources, and a session created after
-/// it has the two skill resource tools and reads what is declared under
-/// each named key. A session built before the write keeps the tools it was
-/// built with.
+/// it with the builtin tools on has the two skill resource tools and reads
+/// what is declared under each named key. A session built before the write
+/// keeps the tools it was built with.
 #[tokio::test]
 async fn patch_config_declares_skill_resources_for_the_sessions_built_after_it() {
     let plugin = Plugin::new();
@@ -303,6 +307,10 @@ async fn patch_config_declares_skill_resources_for_the_sessions_built_after_it()
     // Before any declaration: no session has either tool.
     let earlier = create_session(&state, list_prompt("alpha")).await;
     let undeclared = llm.last_offered();
+    assert!(
+        undeclared.iter().any(|tool| tool == "datetime"),
+        "the session has the builtin tools: {undeclared:?}"
+    );
     assert_eq!(offered_resource_tools(&undeclared), 0, "{undeclared:?}");
     assert!(llm.last_result().0, "an undeclared resource is not listed");
 
@@ -368,15 +376,18 @@ async fn patch_config_declares_skill_resources_for_the_sessions_built_after_it()
 }
 
 /// A declaration that is wrong without a look at the file system is
-/// refused at the write with `400`, by its configuration key, through both
-/// routes, and nothing is written.
+/// refused at the write with `400`, whose typed details name the
+/// configuration key and a reason code, through both routes; the realm
+/// document keeps its bytes and the configuration its generation.
 #[tokio::test]
 async fn config_writes_refuse_a_wrong_skill_resource_declaration_by_its_key() {
     let plugin = Plugin::new();
     let temp = TempDir::new().unwrap();
     let llm = Arc::new(RecordingCallScript::default());
     let state = rest_state(&temp, &llm).await;
+    let document = temp.path().join("realms").join(REALM).join("config.toml");
     let before = get_config(&state).await;
+    let bytes_before = tokio::fs::read_to_string(&document).await.unwrap();
     let shared = |plugin_root: Value, document: &str, skills: &[&str]| {
         json!({
             "plugin_root": plugin_root,
@@ -395,7 +406,7 @@ async fn config_writes_refuse_a_wrong_skill_resource_declaration_by_its_key() {
                 ],
             }),
             "skills.resources.shared_documents[1]",
-            "absolute path",
+            "plugin_root_not_absolute",
         ),
         (
             "a document path that leaves the plugin root",
@@ -403,7 +414,7 @@ async fn config_writes_refuse_a_wrong_skill_resource_declaration_by_its_key() {
                 "shared_documents": [shared(root.clone(), "../conventions.md", &["alpha"])],
             }),
             "skills.resources.shared_documents[0]",
-            "shared document path '../conventions.md' is refused",
+            "document_path_refused",
         ),
         (
             "a shared document that names no skill",
@@ -411,7 +422,7 @@ async fn config_writes_refuse_a_wrong_skill_resource_declaration_by_its_key() {
                 "shared_documents": [shared(root.clone(), "docs/conventions.md", &[])],
             }),
             "skills.resources.shared_documents[0]",
-            "names no skill",
+            "no_skill",
         ),
         (
             "one listed name for two files of a skill",
@@ -426,7 +437,7 @@ async fn config_writes_refuse_a_wrong_skill_resource_declaration_by_its_key() {
                 ],
             }),
             "skills.resources.shared_documents[1]",
-            "shared document 'shared/docs/conventions.md' is refused",
+            "listing_name_taken",
         ),
     ];
     for (case, resources, key, reason) in cases {
@@ -444,15 +455,38 @@ async fn config_writes_refuse_a_wrong_skill_resource_declaration_by_its_key() {
                 "{case} through {method}: {}",
                 answer.body
             );
-            assert!(
-                answer.body.contains(key) && answer.body.contains(reason),
-                "{case} through {method} names the key and the reason: {}",
+            let refusal: Value = serde_json::from_str(&answer.body).expect("a JSON refusal");
+            assert_eq!(
+                refusal["code"], "CONFIG_WRITE_REFUSED",
+                "{case} through {method}: {}",
                 answer.body
+            );
+            assert_eq!(
+                refusal["details"],
+                json!({
+                    "type": "skill_resource_declaration_refused",
+                    "key": key,
+                    "reason": reason,
+                }),
+                "{case} through {method}: the typed details name the key and the reason"
+            );
+            assert!(
+                answer.body.contains(key),
+                "{case} through {method}: the text names the key: {}",
+                answer.body
+            );
+            assert_eq!(
+                tokio::fs::read_to_string(&document).await.unwrap(),
+                bytes_before,
+                "{case} through {method}: the realm document keeps its bytes"
             );
         }
     }
     let after = get_config(&state).await;
-    assert_eq!(after, before, "a refused write stores nothing");
+    assert_eq!(
+        after, before,
+        "a refused write stores nothing and moves no generation"
+    );
     assert!(
         after["config"]["skills"].get("resources").is_none(),
         "a config that declares nothing answers no resources member"

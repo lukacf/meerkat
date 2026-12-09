@@ -132,6 +132,22 @@ comms = true
             .filter(|id| wanted.contains(id))
             .collect()
     }
+
+    /// How many frames the log file holds whose source event is one of
+    /// `events`, read by a connection of the row's own.
+    fn frames_of(&self, events: &[ConsoleIdentityEventEnvelope]) -> usize {
+        let wanted: BTreeSet<String> = ids(events).into_iter().collect();
+        let conn = rusqlite::Connection::open(&self.log).expect("a second connection");
+        let mut statement = conn
+            .prepare("SELECT source_event_id FROM console_frames")
+            .expect("statement");
+        statement
+            .query_map([], |row| row.get::<_, Option<String>>(0))
+            .expect("rows")
+            .filter_map(|source| source.expect("source event"))
+            .filter(|source| wanted.contains(source))
+            .count()
+    }
 }
 
 /// The count a shutdown's warning gives for the console events it left.
@@ -175,6 +191,52 @@ async fn a_shutdown_stores_the_events_that_still_waited_for_the_projection() {
         stored,
         ids(&waited),
         "every event that waited when the shutdown began is in the log when it answers"
+    );
+    assert!(
+        !report.drain.timed_out,
+        "the shutdown's event drain ended inside its window"
+    );
+}
+
+/// A shutdown under load stores each event once. The hand-over starts from
+/// the last event the log holds while the live projection is still
+/// registered and still storing, so the two offer the same events to the
+/// log. The log takes a frame it does not hold and answers the one it
+/// holds, whichever of the two offers it first: every event appended before
+/// the shutdown has one frame, in the events' order.
+///
+/// The live projection is held in the middle of a thousand events and let
+/// go a fifth of a second into the shutdown, so that it stores beside the
+/// hand-over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shutdown_under_load_stores_each_event_once() {
+    let fixture = Fixture::with_drain_window(Duration::from_secs(30)).await;
+    let events = fixture.runtime.console_events();
+    let mut held = fixture.policy.hold_at("loaded-500");
+    let loaded: Vec<_> = (0..1_000)
+        .map(|index| event(&format!("loaded-{index}"), "alpha", "tool_call_requested"))
+        .collect();
+    for envelope in &loaded {
+        events.append_envelope(envelope.clone()).await;
+    }
+    held.reached().await;
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        held.let_go();
+    });
+
+    let report = fixture.runtime.shutdown().await;
+    release.await.expect("the projection is let go");
+
+    assert_eq!(
+        fixture.stored_of(&loaded),
+        ids(&loaded),
+        "every event appended before the shutdown is in the log, in the events' order"
+    );
+    assert_eq!(
+        fixture.frames_of(&loaded),
+        loaded.len(),
+        "each of them has one frame"
     );
     assert!(
         !report.drain.timed_out,

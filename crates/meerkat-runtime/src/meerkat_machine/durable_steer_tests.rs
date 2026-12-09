@@ -43,6 +43,11 @@ mod waits_across_a_restart;
 /// How long a test makes the runner's append record lag the boundary take.
 const APPEND_RECORD_LAG: Duration = Duration::from_millis(150);
 
+/// How long the rig waits for a step it started before it reports a hang:
+/// the module's hang guard. Every wait under it ends on its event, so a
+/// passing row waits no longer; it only has to outlast a busy host.
+const RIG_GUARD: Duration = super::tests::HANG_GUARD;
+
 /// What the simulated runner does next inside `apply`.
 #[derive(Debug, Clone, Copy)]
 enum RunnerStep {
@@ -192,7 +197,7 @@ impl RunnerScript {
     async fn step_and_wait(&self, step: RunnerStep) {
         let before = self.steps_done.load(Ordering::SeqCst);
         self.step(step);
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(RIG_GUARD, async {
             while self.steps_done.load(Ordering::SeqCst) <= before {
                 tokio::task::yield_now().await;
             }
@@ -665,15 +670,17 @@ impl DurableSteerRig {
             .await
             .expect("batch prompt accepted");
         assert!(outcome.is_accepted());
-        tokio::time::timeout(Duration::from_secs(5), self.script.apply_started.notified())
+        tokio::time::timeout(RIG_GUARD, self.script.apply_started.notified())
             .await
             .expect("batch apply starts");
         input_id
     }
 
     async fn admit(&self, input: Input) -> Option<crate::completion::CompletionHandle> {
+        // Where a delivery waits, it waits until its row drives the runner on,
+        // so an admission it held up would not answer: a hang guard.
         let (outcome, completion) = tokio::time::timeout(
-            Duration::from_secs(5),
+            RIG_GUARD,
             self.adapter
                 .accept_input_with_completion(&self.session_id, input),
         )
@@ -685,7 +692,7 @@ impl DurableSteerRig {
     }
 
     async fn wait_for_waiting_delivery(&self) {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(RIG_GUARD, async {
             while !self.state.has_waiting_delivery_for_test() {
                 tokio::task::yield_now().await;
             }
@@ -709,7 +716,7 @@ impl DurableSteerRig {
     }
 
     async fn wait_for_phase(&self, input_id: &InputId, expected: InputLifecycleState) {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(RIG_GUARD, async {
             loop {
                 if self.phase(input_id).await == Some(expected) {
                     return;
@@ -728,7 +735,7 @@ impl DurableSteerRig {
     /// which can be after the input already shows Staged, so a test asserting
     /// what was applied waits for the record, not for the phase.
     async fn wait_for_applied_durable(&self, expected: usize) {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(RIG_GUARD, async {
             while self.script.applied_durable().len() < expected {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
@@ -744,7 +751,7 @@ impl DurableSteerRig {
     /// before. A test that reads what one boundary delivered waits for that
     /// boundary's row.
     async fn wait_for_boundary_takes(&self, expected: usize) -> Vec<Vec<(InputId, String)>> {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(RIG_GUARD, async {
             loop {
                 let takes = self.script.boundary_takes();
                 if takes.len() >= expected {
@@ -763,7 +770,7 @@ impl DurableSteerRig {
     async fn wait_for_apply_calls(&self, expected: usize) {
         let mut observable = self.script.applies_observable.subscribe();
         tokio::time::timeout(
-            Duration::from_secs(5),
+            RIG_GUARD,
             observable.wait_for(|applies| *applies >= expected),
         )
         .await

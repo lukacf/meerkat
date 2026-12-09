@@ -64,16 +64,22 @@ const WAITER_ARGUMENT: &str = "waiter";
 /// response leaves is admitted. The calls of another session, which has an
 /// adapter of its own, and the tools outside the wrapped ones wait for none
 /// of this. A call that is dropped (its deadline passed, its run was
-/// aborted) lets the next one start at once; store work it had handed to a
-/// blocking thread may still complete behind it.
+/// aborted) lets the next one start at once, unless a write of it is under
+/// way in the store: that write keeps the call's place until it has been
+/// made and told, so the session's next call is applied after it. A write
+/// that waits for the file's write lock when its caller is dropped is such
+/// a write, and the next call then waits with it.
 pub struct CurrentSessionWorkGraphToolDispatcher {
     inner: Arc<dyn AgentToolDispatcher>,
     waiter: BoundWaiter,
     /// The place of a call among this session's calls: taken at the call's
     /// first poll, kept until the call has its answer, and given to the
     /// calls that wait in the order they asked for it (the lock is fair,
-    /// and only its write side is ever taken).
-    in_order: RwLock<()>,
+    /// and only its write side is ever taken). A write whose caller is
+    /// dropped keeps the place it was made in until it has ended
+    /// ([`crate::write_unit`]), which is why the place is owned and not
+    /// borrowed from this adapter.
+    in_order: Arc<RwLock<()>>,
 }
 
 /// Who the waits opened through one adapter wake. Set by the composition
@@ -110,7 +116,7 @@ impl CurrentSessionWorkGraphToolDispatcher {
         Self {
             inner,
             waiter: BoundWaiter::Session(current_session_id),
-            in_order: RwLock::new(()),
+            in_order: Arc::new(RwLock::new(())),
         }
     }
 
@@ -123,8 +129,14 @@ impl CurrentSessionWorkGraphToolDispatcher {
         Self {
             inner,
             waiter: BoundWaiter::Owner(owner_key),
-            in_order: RwLock::new(()),
+            in_order: Arc::new(RwLock::new(())),
         }
+    }
+
+    /// The place of one call among this session's calls, once every earlier
+    /// call through this adapter has given its own back.
+    async fn place(&self) -> crate::write_unit::PlaceOfACall {
+        crate::write_unit::PlaceOfACall::held(Arc::clone(&self.in_order).write_owned().await)
     }
 
     /// The arguments a `workgraph_wait` call reaches the wrapped tools with:
@@ -354,16 +366,20 @@ impl AgentToolDispatcher for CurrentSessionWorkGraphToolDispatcher {
     }
 
     async fn dispatch(&self, call: ToolCallView<'_>) -> Result<ToolDispatchOutcome, ToolError> {
-        let _place = self.in_order.write().await;
-        if !binds_waiter(call.name) {
-            return self.inner.dispatch(call).await;
-        }
-        let bound = self.bound_wait_arguments(&call)?;
-        self.inner
-            .dispatch(ToolCallView {
-                id: call.id,
-                name: call.name,
-                args: &bound,
+        let place = self.place().await;
+        place
+            .while_calling(async {
+                if !binds_waiter(call.name) {
+                    return self.inner.dispatch(call).await;
+                }
+                let bound = self.bound_wait_arguments(&call)?;
+                self.inner
+                    .dispatch(ToolCallView {
+                        id: call.id,
+                        name: call.name,
+                        args: &bound,
+                    })
+                    .await
             })
             .await
     }
@@ -373,20 +389,24 @@ impl AgentToolDispatcher for CurrentSessionWorkGraphToolDispatcher {
         call: ToolCallView<'_>,
         context: &ToolDispatchContext,
     ) -> Result<ToolDispatchOutcome, ToolError> {
-        let _place = self.in_order.write().await;
-        if !binds_waiter(call.name) {
-            return self.inner.dispatch_with_context(call, context).await;
-        }
-        let bound = self.bound_wait_arguments(&call)?;
-        self.inner
-            .dispatch_with_context(
-                ToolCallView {
-                    id: call.id,
-                    name: call.name,
-                    args: &bound,
-                },
-                context,
-            )
+        let place = self.place().await;
+        place
+            .while_calling(async {
+                if !binds_waiter(call.name) {
+                    return self.inner.dispatch_with_context(call, context).await;
+                }
+                let bound = self.bound_wait_arguments(&call)?;
+                self.inner
+                    .dispatch_with_context(
+                        ToolCallView {
+                            id: call.id,
+                            name: call.name,
+                            args: &bound,
+                        },
+                        context,
+                    )
+                    .await
+            })
             .await
     }
 
@@ -396,24 +416,28 @@ impl AgentToolDispatcher for CurrentSessionWorkGraphToolDispatcher {
         context: &ToolDispatchContext,
         plan: &meerkat_core::ResolvedToolExecutionPlan,
     ) -> Result<ToolDispatchOutcome, ToolError> {
-        let _place = self.in_order.write().await;
-        if !binds_waiter(call.name) {
-            return self
-                .inner
-                .dispatch_resolved_with_context(call, context, plan)
-                .await;
-        }
-        let bound = self.bound_wait_arguments(&call)?;
-        self.inner
-            .dispatch_resolved_with_context(
-                ToolCallView {
-                    id: call.id,
-                    name: call.name,
-                    args: &bound,
-                },
-                context,
-                plan,
-            )
+        let place = self.place().await;
+        place
+            .while_calling(async {
+                if !binds_waiter(call.name) {
+                    return self
+                        .inner
+                        .dispatch_resolved_with_context(call, context, plan)
+                        .await;
+                }
+                let bound = self.bound_wait_arguments(&call)?;
+                self.inner
+                    .dispatch_resolved_with_context(
+                        ToolCallView {
+                            id: call.id,
+                            name: call.name,
+                            args: &bound,
+                        },
+                        context,
+                        plan,
+                    )
+                    .await
+            })
             .await
     }
 

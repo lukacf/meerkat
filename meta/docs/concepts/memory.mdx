@@ -379,6 +379,11 @@ With or without a limit, a dream writes only into a scope it covers; a create in
 
 ## Promotion gates
 
+On main after Meta 0.9.21, a launch can name who decides its promotion
+gates and for how long, and a host can read the promotions that wait. The
+`promotion_gate` option, the stdio method named below and its SDK wrappers
+are not available in 0.9.21.
+
 A quarantined record, or a proposal an agent filed with `propose_to_mob`, never reaches a mob's shared memory on the steward's word alone. When a dream judges one fit for the shared scope (`promote_pending_gate`), the launch's steward stages the promotion and raises a [gating](/concepts/gating) request at risk tier `r3`, as actor `memory-steward:<realm>`. The promotion is committed only when that request is approved. A mob hosted beside the launch mob has no way to put a promotion before a person: its steward raises no gate, and such a verdict is skipped.
 
 `agent_memory.steward.promotion_gate` says who is asked and for how long:

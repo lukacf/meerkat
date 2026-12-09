@@ -144,7 +144,7 @@ Escalation goes to a configured successor approver. Withdrawing the original pen
 }
 ```
 
-Approval by the original `actor_id` is rejected. When `requested_approver` is set, every decision must come from that approver: a decision made as another id is refused and changes nothing, over stdio with `-32602` and `data.kind` `approver_mismatch`. Escalation creates a successor pending entry and returns its ID in `next_pending_id`; routing is described above.
+Approval by the original `actor_id` is rejected. When `requested_approver` is set, every decision must come from that approver: a decision made as another id is refused and changes nothing, over stdio with `-32602` (on main after Meta 0.9.21 with `data.kind` `approver_mismatch`). Escalation creates a successor pending entry and returns its ID in `next_pending_id`; routing is described above.
 
 ## Withdrawal
 

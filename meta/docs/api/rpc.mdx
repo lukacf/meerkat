@@ -5971,6 +5971,8 @@ A keep recorded as the member's (`resolver: "member"`) follows the rule of that 
 
 ### `meta/agent_memory/pending_promotions`
 
+`pending_promotions` below is a stdio gateway method on main after Meta 0.9.21, not a Console RPC method.
+
 List the promotions into shared memory that wait on a gating decision, oldest first, each with the gate it waits on and the source it would publish (see [Promotion gates](/concepts/memory#promotion-gates)). A gate's own text names little more than a note's title; this read gives the host that decides the steward's promotion gates what it takes to judge one. It is served over SDK/stdin and through `UnifiedRuntime::pending_agent_memory_promotions`, not on `POST /console/rpc` (the Console reviews the same queue in its Memory panel), and no agent reaches it. Advertised in `meta/capabilities`, after the methods earlier releases named, when the memory provider keeps gated promotions (the bundled SQLite store does).
 
 <Accordion title="Parameters">

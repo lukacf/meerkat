@@ -2730,8 +2730,12 @@ const SEATED: &str = "agent-0";
 
 impl AttemptReadFixture {
     async fn new() -> ConsoleLogResult<Self> {
+        Self::of_session(SessionId::new()).await
+    }
+
+    /// [`Self::new`] for a session of the row's choosing.
+    async fn of_session(session: SessionId) -> ConsoleLogResult<Self> {
         let (temp, runtime, service) = super::tests::build_stress_runtime(0, Duration::ZERO).await;
-        let session = SessionId::new();
         let store = Arc::new(ObservedStore::new(Vec::new(), None));
         let aggregator = MetaConsoleAggregator::new(store.clone());
         let target = Self::register(&aggregator, &runtime, &session)?;
@@ -3750,6 +3754,263 @@ async fn a_pass_kept_for_a_registration_is_not_run_for_the_one_that_takes_its_ke
         1,
         "the pass kept for the registration that ended is not run for the one that holds its \
          key now"
+    );
+    assert!(
+        inner.targeted_session_backfills.lock().await.is_empty(),
+        "the slot is free once its wait has ended"
+    );
+    runtime.mob_handle().stop().await?;
+    Ok(())
+}
+
+/// A slot of the session `session_id` whose pass the console log changes
+/// under `failures` times in a row: the fixture, how many passes its store
+/// had seen start before, and the slot's task. Each failed pass takes next
+/// to no time, so the slot's waits are a quarter of a second, doubled for
+/// each failure after the first.
+async fn failing_slot(
+    session_id: &str,
+    failures: usize,
+) -> ConsoleLogResult<(
+    AttemptReadFixture,
+    usize,
+    tokio::task::JoinHandle<ConsoleLogResult<()>>,
+)> {
+    const ATTEMPTS: usize = 3;
+    let session = SessionId::parse(session_id)
+        .map_err(|_| std::io::Error::other("the row's session id does not parse"))?;
+    let fixture = AttemptReadFixture::of_session(session).await?;
+    let session = fixture.session.to_string();
+    super::session_pass_floors::keep_for(&session);
+    crate::mob_handle_runtime::notice_attempt_reads::answer_finalized(&session);
+    fixture.append_attempts(0, ATTEMPTS as u128).await?;
+    fixture.pass().await?;
+    let started_before = fixture.store.pass_starts().len();
+    // Two reads of the revision a pass, each finding a commit.
+    fixture
+        .store
+        .commit_from_outside_before_reads(failures * 2, Duration::ZERO);
+    script_backfill_pages(
+        &fixture.service,
+        [
+            Some(event_pass_page(&fixture.session)?),
+            Some(event_pass_page(&fixture.session)?),
+        ],
+    );
+    let slot = tokio::spawn(run_targeted_session_history_backfill(
+        fixture.aggregator.inner.clone(),
+        fixture.target.clone(),
+        true,
+    ));
+    Ok((fixture, started_before, slot))
+}
+
+/// Wait until the fixture's store has seen `passes` passes start since
+/// `started_before`, and answer when the last of them started.
+async fn pass_started(
+    fixture: &AttemptReadFixture,
+    started_before: usize,
+    passes: usize,
+) -> ConsoleLogResult<tokio::time::Instant> {
+    let patience = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let starts = fixture.store.pass_starts();
+        if starts.len() >= started_before + passes {
+            return Ok(starts[started_before + passes - 1]);
+        }
+        if tokio::time::Instant::now() >= patience {
+            return Err(format!("pass {passes} of the slot did not start").into());
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// The pass a slot runs again waits a share of its wait more, fixed by its
+/// session's id (the id's last hexadecimal digit, in sixteenths of the
+/// wait), so the sessions whose passes failed together are not run again
+/// together. After two failures in a row the wait is half a second: a
+/// session whose id ends in 8 runs its pass again a quarter of a second
+/// later than one whose id ends in 0.
+#[tokio::test]
+async fn passes_that_fail_together_are_run_again_apart() -> ConsoleLogResult<()> {
+    let mut gaps = Vec::new();
+    for session_id in [
+        "0199f3c2-0000-7000-8000-0000000000a0",
+        "0199f3c2-0000-7000-8000-0000000000a8",
+    ] {
+        let (fixture, started_before, slot) = failing_slot(session_id, 2).await?;
+        let second_failed = pass_started(&fixture, started_before, 2).await?;
+        let run_again = pass_started(&fixture, started_before, 3).await?;
+        targeted_pass_ended(slot).await?;
+        fixture.runtime.mob_handle().stop().await?;
+        gaps.push(run_again.duration_since(second_failed));
+    }
+    assert!(
+        gaps[1] >= Duration::from_millis(750),
+        "the session whose id ends in 8 waits half of its half second more before its pass is \
+         run again: {gaps:?}"
+    );
+    assert!(
+        gaps[0] < gaps[1],
+        "the session whose id ends in 0 waits no share and its pass is run again first: {gaps:?}"
+    );
+    Ok(())
+}
+
+/// The session's own part of the wait holds nothing a person waits on: a
+/// forced request that arrives in it starts its pass at once. After three
+/// failures in a row the slot waits a second, and fifteen sixteenths of a
+/// second more for a session whose id ends in f.
+#[tokio::test]
+async fn a_forced_request_ends_the_sessions_own_part_of_the_wait() -> ConsoleLogResult<()> {
+    let (fixture, started_before, slot) =
+        failing_slot("0199f3c2-0000-7000-8000-0000000000af", 3).await?;
+    let third_failed = pass_started(&fixture, started_before, 3).await?;
+    tokio::time::sleep_until(third_failed + Duration::from_millis(1_250)).await;
+    assert_eq!(
+        fixture.store.pass_starts().len() - started_before,
+        3,
+        "the slot is in the session's own part of its wait: the pass is not run again yet"
+    );
+    let asked = tokio::time::Instant::now();
+    run_targeted_session_history_backfill(
+        fixture.aggregator.inner.clone(),
+        fixture.target.clone(),
+        true,
+    )
+    .await?;
+    let started = pass_started(&fixture, started_before, 4).await?;
+    let waited = started.duration_since(asked);
+    assert!(
+        waited <= Duration::from_millis(300),
+        "the forced request started its pass {waited:?} after it was asked"
+    );
+    targeted_pass_ended(slot).await?;
+    fixture.runtime.mob_handle().stop().await?;
+    Ok(())
+}
+
+/// A forced request that is owed when the first part of the wait ends runs
+/// then, not after the session's own part.
+#[tokio::test]
+async fn a_request_owed_when_the_first_part_of_the_wait_ends_runs_then() -> ConsoleLogResult<()> {
+    let (fixture, started_before, slot) =
+        failing_slot("0199f3c2-0000-7000-8000-0000000000af", 3).await?;
+    let third_failed = pass_started(&fixture, started_before, 3).await?;
+    tokio::time::sleep_until(third_failed + Duration::from_millis(300)).await;
+    run_targeted_session_history_backfill(
+        fixture.aggregator.inner.clone(),
+        fixture.target.clone(),
+        true,
+    )
+    .await?;
+    let started = pass_started(&fixture, started_before, 4).await?;
+    let waited = started.duration_since(third_failed);
+    assert!(
+        waited >= Duration::from_millis(950) && waited <= Duration::from_millis(1_500),
+        "the owed pass started {waited:?} after the third failed pass: at the end of the first \
+         part of the wait (a second), not after the session's own part (fifteen sixteenths \
+         of a second more)"
+    );
+    targeted_pass_ended(slot).await?;
+    fixture.runtime.mob_handle().stop().await?;
+    Ok(())
+}
+
+/// A registration that takes the key while a slot of the one before it
+/// still waits asks its passes of that slot. A forced request of the new
+/// registration is owed and runs for it once the wait has ended; the pass
+/// kept for the old one is not run; and a request of the new registration
+/// that is neither forced nor asks the settled read is not kept, as for any
+/// slot in use.
+#[tokio::test]
+async fn a_request_of_the_registration_that_takes_the_key_runs_for_it_after_the_wait()
+-> ConsoleLogResult<()> {
+    const ATTEMPTS: usize = 3;
+    const COMMITS: usize = 2;
+    const READ_TAKES: Duration = Duration::from_millis(250);
+    let fixture = AttemptReadFixture::new().await?;
+    let session = fixture.session.to_string();
+    super::session_pass_floors::keep_for(&session);
+    crate::mob_handle_runtime::notice_attempt_reads::answer_finalized(&session);
+    fixture.append_attempts(0, ATTEMPTS as u128).await?;
+    fixture.pass().await?;
+    let started_before = fixture.store.pass_starts().len();
+    fixture
+        .store
+        .commit_from_outside_before_reads(COMMITS, READ_TAKES);
+    script_backfill_pages(
+        &fixture.service,
+        [
+            Some(event_pass_page(&fixture.session)?),
+            Some(event_pass_page(&fixture.session)?),
+        ],
+    );
+    let AttemptReadFixture {
+        _temp,
+        runtime,
+        service,
+        store,
+        aggregator,
+        session,
+        target,
+    } = fixture;
+    let inner = aggregator.inner.clone();
+    let slot = targeted_session_history_active_key(&target);
+
+    let running = tokio::spawn(run_targeted_session_history_backfill(
+        inner.clone(),
+        target,
+        true,
+    ));
+    let read_twice = tokio::time::Instant::now() + Duration::from_secs(30);
+    while store.outside_commits_seen.load(Ordering::SeqCst) < COMMITS {
+        if tokio::time::Instant::now() >= read_twice {
+            return Err("the pass did not read the revision twice".into());
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // The registration ends and the runtime is registered again under the
+    // same key while the slot waits to run the old registration's pass.
+    aggregator.unregister_runtime(RUNTIME);
+    let successor = AttemptReadFixture::register(&aggregator, &runtime, &session)?;
+    let reads_before = service.read_calls();
+
+    let mut unforced = successor.clone();
+    unforced.assistant_refresh = AssistantHistoryRefreshReason::PositiveOnly;
+    run_targeted_session_history_backfill(inner.clone(), unforced, false).await?;
+    assert!(
+        inner
+            .targeted_session_backfills
+            .lock()
+            .await
+            .get(&slot)
+            .is_some_and(Option::is_none),
+        "a request that is neither forced nor asks the settled read is not kept while the slot \
+         is in use"
+    );
+    run_targeted_session_history_backfill(inner.clone(), successor, true).await?;
+    assert!(
+        inner
+            .targeted_session_backfills
+            .lock()
+            .await
+            .get(&slot)
+            .is_some_and(Option::is_some),
+        "a forced request of the new registration is owed"
+    );
+    targeted_pass_ended(running).await?;
+    assert_eq!(
+        store.pass_starts().len() - started_before,
+        2,
+        "the failed pass of the registration that ended, and the one pass the new registration \
+         asked"
+    );
+    assert_eq!(
+        service.read_calls(),
+        reads_before + 1,
+        "the pass that ran read the session: it ran for the registration that holds the key now"
     );
     assert!(
         inner.targeted_session_backfills.lock().await.is_empty(),

@@ -176,9 +176,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   output-token ceiling under both spellings, `maxOutputTokens` and
   `max_output_tokens`, with different values is refused by the builder,
   with an error that names the stage and the two keys. Such a call passed
-  until now: the Python builder took `max_output_tokens` and the TypeScript
-  builder `maxOutputTokens`, without a word. The same value under both
-  spellings is forwarded, and either spelling alone as before.
+  until now in the Python builder, which took `max_output_tokens`, and for
+  the steward and the hygienist in the TypeScript builder, which took
+  `maxOutputTokens`, each without a word. The TypeScript builder refused
+  the distiller's ceiling under either spelling (see Fixed). The same value
+  under both spellings is forwarded.
 - TypeScript SDK, `agentMemory`: the steward and the hygienist forward the
   ceiling under the snake spelling `max_output_tokens` too, as the Python
   builder does. The TypeScript builder let that spelling pass its check for

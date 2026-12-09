@@ -70,9 +70,10 @@
 - A stage of `agentMemory` (`distiller`, `steward`, `hygienist`) that is
   given `maxOutputTokens` and `max_output_tokens` with different values is
   refused (`agentMemory <stage> got maxOutputTokens and max_output_tokens
-  with different values`). Such a call passed until now, and
-  `maxOutputTokens` won without a word. The same value under both spellings
-  is forwarded.
+  with different values`). For the steward and the hygienist such a call
+  passed until now, and `maxOutputTokens` won without a word; the
+  distiller's ceiling was refused under either spelling (see Fixed). The
+  same value under both spellings is forwarded.
 - The steward and the hygienist forward the output-token ceiling under the
   snake spelling `max_output_tokens` too. That spelling passed the check
   for unknown options and was then left out, so a plain JavaScript caller's

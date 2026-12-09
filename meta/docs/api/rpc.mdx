@@ -20,12 +20,13 @@ before a call: where access rules are enforced, each listed agent's
 `can_send_message`, `can_manage_schedules`, `can_retire`, `can_respawn`,
 `can_reset`, `can_stop_run`, `can_change_identity` and
 `can_remove_identity` are narrowed by the caller's rules on that agent (see
-[What gets enforced](/concepts/access-control#what-gets-enforced)). For the
-other methods that act on one agent, those of an agent's memory and of its
-tools among them, no affordance says it: the call's own answer does, and
-for a change of an agent's tools the `can_change` of the
-`meta/identity/tools` read says beforehand whether this caller's change
-would be judged on its content.
+[What gets enforced](/concepts/access-control#what-gets-enforced) for the
+first six and [Experience metadata](/guides/console#experience-metadata)
+for the two of a long-term agent). For the other methods that act on one
+agent, those of an agent's memory and of its tools among them, no
+affordance says it: the call's own answer does, and for a change of an
+agent's tools the `can_change` of the `meta/identity/tools` read says
+beforehand whether this caller's change would be judged on its content.
 
 ## Protocol
 

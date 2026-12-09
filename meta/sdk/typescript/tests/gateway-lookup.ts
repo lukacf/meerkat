@@ -9,21 +9,27 @@
  *   there, and what CI builds with).
  *
  * The lookup asks each wrapper for its target root (`--print-env`) and takes
- * the first `debug/rpc_gateway` that is a file, Meta's lane before the
- * repository's. The repository's wrapper is asked only when Meta's lane holds
- * no gateway: its `--print-env` creates its lane directory, Meta's creates
- * nothing.
+ * the first `debug/rpc_gateway` that can be run, Meta's lane before the
+ * repository's. A file there that cannot be run is no gateway: the lookup
+ * goes on to the other lane. The repository's wrapper is asked only when
+ * Meta's lane holds no gateway: its `--print-env` creates its lane directory
+ * and a directory of toolchain shims, Meta's creates nothing. With
+ * `CARGO_TARGET_DIR` set both wrappers build into that one root: it is looked
+ * at once, and a gateway found there is said to be under it, not built with
+ * either wrapper.
  *
  * A lookup that finds nothing says every path it looked at and the command
  * that builds a gateway. `META_RPC_GATEWAY_BIN` is the caller's to read: the
  * rows of this suite that take a named gateway never look for a built one.
  */
 import { execFileSync } from "node:child_process";
-import { statSync } from "node:fs";
+import { accessSync, constants, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const BUILD_COMMAND = "./scripts/repo-cargo build -p meerkat-meta --bin rpc_gateway";
+/** Both wrappers build into this root when the caller sets it. */
+const SHARED_ROOT = "CARGO_TARGET_DIR";
 
 const metaRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 // (whose lane a row says it is, the wrapper, the directory it is run in)
@@ -33,9 +39,9 @@ const WRAPPERS: ReadonlyArray<readonly [string, string, string]> = [
 ];
 
 export interface BuiltGateway {
-  /** The built gateway, or "" where no lane holds one. */
+  /** The built gateway, a file that can be run, or "" where no lane holds one. */
   readonly path: string;
-  /** The wrapper whose lane holds it, or "". */
+  /** The wrapper whose lane holds it, `CARGO_TARGET_DIR` when the caller set that root, or "". */
   readonly source: string;
   /** Every place the lookup examined, in order: [whose, path]. */
   readonly lookedAt: ReadonlyArray<readonly [string, string]>;
@@ -59,12 +65,23 @@ function targetRoot(wrapper: string, cwd: string, env: NodeJS.ProcessEnv): strin
     .trim() ?? "";
 }
 
-function isFile(path: string): boolean {
-  return statSync(path, { throwIfNoEntry: false })?.isFile() ?? false;
+function canBeRun(path: string): boolean {
+  if (!(statSync(path, { throwIfNoEntry: false })?.isFile() ?? false)) return false;
+  try {
+    accessSync(path, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
-/** The gateway this tree built, Meta's lane before the repository's. */
+/**
+ * The gateway this tree built, Meta's lane before the repository's: the first
+ * `debug/rpc_gateway` that can be run.
+ */
 export function findBuiltGateway(env: NodeJS.ProcessEnv = process.env): BuiltGateway {
+  // A root the caller set is one place, whichever wrapper names it first.
+  const shared = Boolean(env[SHARED_ROOT]);
   const lookedAt: Array<readonly [string, string]> = [];
   const unread: string[] = [];
   for (const [whose, wrapper, cwd] of WRAPPERS) {
@@ -73,9 +90,11 @@ export function findBuiltGateway(env: NodeJS.ProcessEnv = process.env): BuiltGat
       unread.push(whose);
       continue;
     }
+    const place = shared ? SHARED_ROOT : whose;
     const candidate = join(root, "debug", "rpc_gateway");
-    if (lookedAt.every(([, path]) => path !== candidate)) lookedAt.push([whose, candidate]);
-    if (isFile(candidate)) return { path: candidate, source: whose, lookedAt, unread };
+    if (lookedAt.every(([, path]) => path !== candidate)) lookedAt.push([place, candidate]);
+    if (canBeRun(candidate)) return { path: candidate, source: place, lookedAt, unread };
+    if (shared) break;
   }
   return { path: "", source: "", lookedAt, unread };
 }

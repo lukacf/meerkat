@@ -280,6 +280,25 @@ the gating state follow the metadata store the same way: durable for
 `meta_gateway` with persistent sessions, kept for the process otherwise.
 Both reads report it as `retention`.
 
+### Session history during an active run
+
+A message or notice delivered during a run can be appended at a round
+boundary. In 0.9.21, background history reads asked the runtime store about
+every recorded append again. On main after 0.9.21, only unresolved appends
+need that lookup. Once a read sees a terminal input whose completion is
+finalized, its notice stays settled while the runtime remains registered
+and the member holds that session. A later failed lookup does not make it
+provisional again.
+
+Background reads for one session run one at a time, with at most one more
+pass queued. After a pass, the normal delay before another is four times the
+duration of the last pass, capped at five seconds. Consecutive retries because
+the Console log changed back off up to thirty seconds. These are delays
+between reads, not a deadline for a message to appear or for a tool round
+to finish. A restart still needs a first scan, evicted histories can be
+scanned again, and each pass still assembles the settled entries for its
+notice snapshots.
+
 ## Layout
 
 The console uses a configurable workbench layout built on the shared `ConsoleWorkbench` component:
@@ -1916,6 +1935,14 @@ Primary RPC methods on `/console/rpc`:
   writes its tool record, with the result and error codes of the stdio
   gateway's [`meta/identity/warm`](/api/rpc#meta%2Fidentity%2Fwarm). Gated by the
   `agent.respawn` action.
+- `meta/identity/launch_preview` - a preview, which promises nothing about a
+  later start, of what the next start of the mob would do with each listed
+  agent the caller may view (create it, keep it or change its role) and of
+  where each one's session stands, read without starting anything
+  (`agent.view`). An agent the caller is not shown is not in the answer, and
+  the revision of the stored definition is answered to an administrator
+  only. See
+  [`meta/identity/launch_preview`](/api/rpc#meta%2Fidentity%2Flaunch_preview).
 - `meta/retire`, `meta/respawn`, `meta/reset`, and `meta/reset_all` -
   operator lifecycle actions. Known issue, noted 2026-11-13: on Meta 0.9.9 through 0.9.14, respawning an identity on a gateway that keeps its state on disk, or on an embedding host that keeps its state on disk and uses identities, can destroy the mobs it created and its delegates. See the
   [known issue on the Meta 0.9.14 release page](https://github.com/lukacf/meerkat/releases/tag/meta-v0.9.14)

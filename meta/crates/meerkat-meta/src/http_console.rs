@@ -10954,6 +10954,9 @@ fn console_rpc_access_requirements(
         | crate::rpc::identity_methods::IDENTITY_DIRECTORY
         | crate::rpc::identity_methods::IDENTITY_OPERATION
         | crate::rpc::identity_methods::IDENTITY_WITHDRAW => one(ACTION_AGENT_VIEW, None),
+        // The preview of the mob's next start is a list too: it names no
+        // agent, and its handler answers the agents the caller may view.
+        crate::rpc::identity_methods::IDENTITY_LAUNCH_PREVIEW => one(ACTION_AGENT_VIEW, None),
         // Recovering a send answers only the caller's own sends to the
         // identity, so it needs exactly what sending there needs.
         "meta/console/send" | "meta/console/recover_send" => one(ACTION_AGENT_SEND, identity),
@@ -11476,7 +11479,8 @@ pub(crate) fn console_method_member_fields(method: &str) -> Option<&'static [Con
         | crate::rpc::identity_methods::IDENTITY_DIRECTORY
         | crate::rpc::identity_methods::IDENTITY_OPERATION
         | crate::rpc::identity_methods::IDENTITY_WITHDRAW
-        | crate::rpc::identity_methods::IDENTITY_CHANGES_HOLD => NO_MEMBER,
+        | crate::rpc::identity_methods::IDENTITY_CHANGES_HOLD
+        | crate::rpc::identity_methods::IDENTITY_LAUNCH_PREVIEW => NO_MEMBER,
         // The voice and live channel methods name the member they speak
         // for.
         method
@@ -14760,12 +14764,20 @@ async fn handle_memory_panel_dream_runs(
 /// action ("memories you might want to correct"). A verdict judges one
 /// record and its rationale describes it, so it is kept only when the caller
 /// may read that record ([`memory_panel_retain_readable_records`]).
+///
+/// Beside the open ones (`verdicts`) the answer lists the kept ones
+/// (`kept`): the verdicts a keep settled on records that are still active,
+/// the newest keep first, each with who kept it, when and for what reason,
+/// under the same per-record rule. A verdict that a rewrite or a forget of
+/// its record settled is in neither list.
 async fn handle_memory_panel_audit_verdicts(
     store: Option<&dyn crate::memory::capabilities::MemoryPanelStore>,
     caller: MemoryPanelCaller<'_>,
     params: &Value,
     response_id: Value,
 ) -> Value {
+    use crate::memory::verdicts::{ReadResolution, VerdictResolution};
+
     let Some(store) = store else {
         return memory_panel_unavailable(response_id);
     };
@@ -14776,6 +14788,7 @@ async fn handle_memory_panel_audit_verdicts(
         Err(err) => return memory_panel_store_error(response_id, err),
     };
     let mut verdicts = Vec::new();
+    let mut kept = Vec::new();
     for realm in &realms {
         let mut rows = match store.open_dream_audit_verdicts(realm, limit).await {
             Ok(rows) => rows,
@@ -14789,9 +14802,37 @@ async fn handle_memory_panel_audit_verdicts(
             return memory_panel_store_error(response_id, err);
         }
         verdicts.extend(rows.into_iter().map(|row| (realm.clone(), row)));
+
+        let mut rows = match store.kept_dream_audit_verdicts(realm, limit).await {
+            Ok(rows) => rows,
+            Err(err) => return memory_panel_store_error(response_id, err),
+        };
+        let readable =
+            memory_panel_retain_readable_records(store, caller, realm, &mut rows, |row| {
+                row.record_id.as_str()
+            });
+        if let Err(err) = readable.await {
+            return memory_panel_store_error(response_id, err);
+        }
+        // A row is listed as kept only when its stored resolution reads as
+        // a keep and it carries the keep's time: whatever else a store
+        // answers is left out, never shown as a keep.
+        kept.extend(rows.into_iter().filter_map(|row| {
+            let Some(ReadResolution::Typed(VerdictResolution::Kept {
+                reason,
+                resolved_by,
+            })) = ReadResolution::of_verdict(&row)
+            else {
+                return None;
+            };
+            let kept_at_ms = row.resolved_at_ms?;
+            Some((realm.clone(), row, kept_at_ms, resolved_by, reason))
+        }));
     }
     verdicts.sort_by_key(|(_, row)| std::cmp::Reverse(row.created_at_ms));
     verdicts.truncate(limit);
+    kept.sort_by_key(|(_, _, kept_at_ms, _, _)| std::cmp::Reverse(*kept_at_ms));
+    kept.truncate(limit);
     let rows: Vec<Value> = verdicts
         .iter()
         .map(|(realm, row)| {
@@ -14805,9 +14846,25 @@ async fn handle_memory_panel_audit_verdicts(
             })
         })
         .collect();
+    let kept: Vec<Value> = kept
+        .iter()
+        .map(|(realm, row, kept_at_ms, kept_by, reason)| {
+            json!({
+                "realm": realm,
+                "run_id": row.run_id,
+                "record_id": row.record_id,
+                "verdict": row.verdict,
+                "rationale": row.rationale,
+                "created_at_ms": row.created_at_ms,
+                "kept_at_ms": kept_at_ms,
+                "kept_by": kept_by,
+                "reason": reason,
+            })
+        })
+        .collect();
     response_value(
         response_id,
-        Some(json!({ "verdicts": rows, "realms": realms })),
+        Some(json!({ "verdicts": rows, "kept": kept, "realms": realms })),
         None,
     )
 }
@@ -20023,6 +20080,7 @@ async fn handle_console_runtime_rpc_with_visibility(
                     "meta/inspect_identity",
                     "meta/send_status",
                     "meta/input_facts",
+                    "meta/identity/launch_preview",
                 ]);
                 // The grant family, derived from its registry and split by its
                 // own classifier, as the member declarations are.
@@ -24449,6 +24507,34 @@ async fn handle_console_runtime_rpc_with_visibility(
                     Some(crate::rpc::identity_json_rpc_error(&err)),
                 ),
             }
+        })
+        .await,
+        // What the next start of the mob would do with each of its agents
+        // the caller may view, and where each one's session stands: a read
+        // that starts nothing, served by a candidate launch too. Its handler
+        // decides the agents on the caller's view and answers no trace of
+        // one the view does not show.
+        "meta/identity/launch_preview" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
+            let Some(identity_runtime) = &identity_runtime else {
+                return response_value(
+                    response_id,
+                    None,
+                    Some(JsonRpcError {
+                        code: -32601,
+                        message: "Method not found".to_string(),
+                        data: None,
+                    }),
+                );
+            };
+            let response = crate::rpc::identity_methods::handle_identity_launch_preview(
+                &runtime.handle(),
+                identity_runtime,
+                crate::rpc::identity_methods::LaunchPreviewCaller::Console(access_view),
+                response_id.clone(),
+                &request.params,
+            )
+            .await;
+            response_value(response_id, response.result, response.error)
         })
         .await,
         // The console plane carries its own dispatch; a method wired only in

@@ -288,9 +288,17 @@ impl HostStackBudget {
 
     /// Build a multi-thread Tokio runtime whose workers and blocking threads
     /// all get this budget, with the configured worker count.
+    ///
+    /// A task of this runtime that waits for an operations registry's
+    /// durable write hands its worker back to the runtime for the wait. The
+    /// `{name}-main` thread of [`Self::run`] is not one of the runtime's
+    /// threads and waits in place.
     pub fn build_runtime(&self, name: &str) -> Result<tokio::runtime::Runtime, HostStackError> {
         let mut builder = tokio::runtime::Builder::new_multi_thread();
-        builder.enable_all().thread_stack_size(self.bytes);
+        builder
+            .enable_all()
+            .thread_stack_size(self.bytes)
+            .on_thread_start(crate::worker_wait::mark_own_runtime_thread);
         if let Some(workers) = self.worker_threads {
             builder.worker_threads(workers.count.get());
         }
@@ -465,6 +473,58 @@ fn resolve_worker_threads(
 /// worker per available CPU; apply `Some` with `Builder::worker_threads`.
 pub fn worker_threads_from_env() -> Result<Option<NonZeroUsize>, HostStackError> {
     Ok(resolve_worker_threads(env_lookup)?.map(|workers| workers.count))
+}
+
+/// The thread-start hook for a host that builds its own multi-thread Tokio
+/// runtime instead of [`HostStackBudget::build_runtime`]: pass it as
+/// `Builder::on_thread_start`, and every thread the runtime starts, its
+/// workers and its blocking threads alike, is marked as one of its own. A
+/// builder keeps one thread-start hook: a host that has a hook of its own
+/// calls this function inside it.
+///
+/// A task on a marked thread that waits for an operations registry's durable
+/// write, or for its turn behind one, hands its worker back to the runtime
+/// for the wait, so the runtime keeps its number of workers and the tasks
+/// queued behind that worker go on. On a multi-thread runtime whose threads
+/// are not marked each such wait keeps its worker (it only moves the task
+/// queued behind it to the other workers), and so does every change to the
+/// same session's operations that queues behind it. When as many of them
+/// wait at once as the runtime has workers, the runtime runs nothing else,
+/// and it starts again only if the store can answer without it: a store
+/// whose answer needs a task of that runtime does not answer then, and the
+/// runtime stays stopped. The first such wait in a process is logged as a
+/// warning that names this function.
+///
+/// What a hand-back costs: the wait keeps its thread until the store has
+/// answered, and the worker goes on with another thread, so each wait in
+/// flight is one more thread of the runtime, up to its blocking-thread limit
+/// (`Builder::max_blocking_threads`, 512 unless the host sets it). A runtime
+/// with that many waits parked has no thread left for a worker that is
+/// handed back. A warning is logged when 256 such waits are parked in the
+/// process at once.
+///
+/// Limits:
+///
+/// - Use it for nothing but that hook. The hand-back is
+///   `tokio::task::block_in_place`, which panics on a thread that is no
+///   worker and polls a `LocalSet` from inside a `block_on` call. So the
+///   thread that drives the runtime from outside must not be marked, and a
+///   blocking task of the runtime must not reach a registry from a
+///   `LocalSet` it drives with `block_on`: the mark does not tell a
+///   blocking thread from a worker. A wait refused there has already handed
+///   an operation's end to the store, which can then hold an end the
+///   registry does not: the process goes on with the operation still
+///   running in the registry, whose next snapshot writes it as running
+///   over that end.
+/// - It changes nothing on a current-thread runtime, which has no worker to
+///   hand back. A wait made there ends only when the store answers without
+///   a task of that thread. A store that meets the contract of
+///   [`crate::store::RuntimeStore::persist_ops_lifecycle`] does; the host
+///   store adapter ([`crate::store::spi::SpiRuntimeStore`]) does not, so a
+///   host that keeps its state through that adapter runs its sessions on a
+///   multi-thread runtime.
+pub fn mark_runtime_thread() {
+    crate::worker_wait::mark_own_runtime_thread();
 }
 
 /// The hint a host adds to a fatal error caused by a refused thread or

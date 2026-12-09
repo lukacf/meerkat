@@ -1646,6 +1646,99 @@ async fn a_json_body_that_names_no_request_fails_its_call_as_before() {
     let _ = tokio::time::timeout(LIMIT, connection.close()).await;
 }
 
+/// The events the stream of a transport hands on of an event stream with
+/// the body `body`, served over a real socket.
+async fn handed_on(
+    body: String,
+    state: ProtectedMetadataState,
+    legacy: bool,
+) -> Vec<sse_stream::Sse> {
+    use futures::StreamExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/events", listener.local_addr().unwrap());
+    let app = axum::Router::new().fallback(move || {
+        let body = body.clone();
+        async move { ([("content-type", "text/event-stream")], body) }
+    });
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let response = reqwest::get(&url).await.unwrap();
+    let events: Vec<_> = tokio::time::timeout(
+        LIMIT,
+        crate::transport::protected::protected_sse_stream(response, state, legacy).collect(),
+    )
+    .await
+    .expect("the stream ends with its body");
+    events
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .expect("no event of the stream is an error")
+}
+
+/// What a stream hands on where the stream itself or the protocol library is
+/// the next to decode a message event: on a streamable HTTP stream, and on
+/// either stream once its connection has sent protected metadata. An answer
+/// that uses a reserved key is handed on as the fixed error for its request,
+/// an event that uses one and names no request is not handed on, and an
+/// answer that uses none is handed on as the message it is. (On a legacy SSE
+/// stream without protected metadata the transport asks for itself before it
+/// decodes; the rows above run that.)
+#[tokio::test]
+async fn a_stream_hands_on_no_message_event_that_uses_a_reserved_key_where_it_is_decoded_next() {
+    let (keyed_id, plain_id) = (json!(7), json!(8));
+    let keyed_answer = Place::StructuredContent.answer(Member::Json, &keyed_id);
+    let names_no_request = lines_that_end_no_request(&keyed_id)
+        .into_iter()
+        .find(|(name, _)| *name == "notification_of_the_server")
+        .expect("the table has the line")
+        .1;
+    let plain = plain_answer(&plain_id, "kept");
+    let mut body = String::new();
+    for line in [&keyed_answer, &names_no_request, &plain] {
+        body.push_str("event: message\ndata: ");
+        body.push_str(&String::from_utf8_lossy(line));
+        body.push_str("\n\n");
+    }
+    let having_sent_protected_metadata = || {
+        let state = ProtectedMetadataState::for_server(SERVER);
+        let metadata = serde_json::Map::from_iter([("example.test/key".to_string(), json!("v"))]);
+        state.register(&metadata).expect("the metadata is taken");
+        state
+    };
+    let streams = [
+        (
+            "streamable HTTP",
+            ProtectedMetadataState::for_server(SERVER),
+            false,
+        ),
+        (
+            "streamable HTTP, protected metadata sent",
+            having_sent_protected_metadata(),
+            false,
+        ),
+        (
+            "legacy SSE, protected metadata sent",
+            having_sent_protected_metadata(),
+            true,
+        ),
+    ];
+    for (stream, state, legacy) in streams {
+        let messages: Vec<Value> = handed_on(body.clone(), state, legacy)
+            .await
+            .into_iter()
+            .map(|event| serde_json::from_str(event.data.as_deref().unwrap_or_default()).unwrap())
+            .collect();
+        assert_eq!(messages.len(), 2, "{stream}: {messages:?}");
+        assert_eq!(fixed_error(&messages[0], &keyed_id), Ok(()), "{stream}");
+        assert_eq!(messages[1]["id"], plain_id, "{stream}");
+        assert_eq!(
+            messages[1]["result"]["content"][0]["text"], "kept",
+            "{stream}"
+        );
+    }
+}
+
 /// The decoder that a JSON body and a sanitized event go through. A message
 /// that uses a reserved key is refused undecoded, as is one that cannot be
 /// decoded for another reason. Read as an answer, such a message is the

@@ -101,16 +101,30 @@ impl<C: SseClient> Transport<RoleClient> for SseClientTransport<C> {
                 Some(Ok(event)) => {
                     let is_message = matches!(event.event.as_deref(), None | Some("" | "message"));
                     if let Some(data) = event.data {
-                        match serde_json::from_str::<ServerJsonRpcMessage>(&data) {
-                            Ok(message) => return Some(message),
+                        // Asked of the event's data before anything of it is
+                        // decoded. This transport decodes the data of every
+                        // event, whatever its kind, so it asks every event:
+                        // one that uses a key in the namespace the JSON
+                        // layer reserves for itself is not decoded.
+                        let refused =
+                            meerkat_core::ReservedJsonKey::in_request_bytes(data.as_bytes())
+                                .is_some();
+                        let decoded = if refused {
+                            None
+                        } else {
+                            serde_json::from_str::<ServerJsonRpcMessage>(&data).ok()
+                        };
+                        match decoded {
+                            Some(message) => return Some(message),
                             // An event of another kind, or one without data,
-                            // is no message: skipped, as before.
-                            Err(_) if !is_message || data.trim().is_empty() => {}
-                            // An answer this host could not decode ends its
+                            // whose data is no message: passed over, as
+                            // before.
+                            None if !refused && (!is_message || data.trim().is_empty()) => {}
+                            // An answer this host did not decode ends its
                             // request with the fixed error in its place. Any
-                            // other message it could not decode ends none
-                            // and is logged by its size.
-                            Err(_) => match answer_for_undecoded(data.as_bytes()) {
+                            // other message it did not decode ends none and
+                            // is logged by its size.
+                            None => match answer_for_undecoded(data.as_bytes()) {
                                 Some(error) => return Some(error),
                                 None => self.shared.log_refused("sse", data.len()),
                             },

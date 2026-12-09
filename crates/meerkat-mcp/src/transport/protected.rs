@@ -832,7 +832,9 @@ where
 
 /// Bound each SSE frame before the SSE parser buffers it. Once protected calls
 /// register metadata, sanitize JSON before rmcp can log or parse those events.
-/// A message event that uses a reserved key is never handed on as it is.
+/// A message event that uses a reserved key is never handed to rmcp as it is,
+/// and never decoded here; the legacy SSE transport (`preserve_endpoint`)
+/// asks every event for itself before it decodes one.
 pub(crate) fn protected_sse_stream(
     response: reqwest::Response,
     state: ProtectedMetadataState,
@@ -891,8 +893,16 @@ pub(crate) fn protected_sse_stream(
                 // namespace the JSON layer reserves for itself is not
                 // decoded at all. An answer ends its request with the fixed
                 // error in its place; any other such event ends no request
-                // and is dropped, logged by its size.
-                Ok(mut event) if carries_a_message(&event) && uses_a_reserved_key(&event) => {
+                // and is dropped, logged by its size. The legacy SSE
+                // transport decodes the data of its events itself and asks
+                // each one before it does, so on its stream this applies
+                // only once the connection has sent protected metadata,
+                // when this stream decodes a message event first.
+                Ok(mut event)
+                    if (!preserve_endpoint || state.has_protected_calls())
+                        && carries_a_message(&event)
+                        && uses_a_reserved_key(&event) =>
+                {
                     let data = event.data.take().unwrap_or_default();
                     let in_its_place = answer_for_undecoded(data.as_bytes())
                         .and_then(|error| serde_json::to_string(&error).ok());

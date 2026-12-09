@@ -65,9 +65,17 @@ const KEPT_FROM_THE_SCOUT: &str = "kept-from-the-scout@example.test";
 /// Views and changes [`SCOUT`] by a rule that names it, and is denied the
 /// change of every agent by a rule whose selector is `agents = ["*"]`.
 const KEPT_FROM_EVERY_NAME: &str = "kept-from-every-name@example.test";
+/// Views and removes [`SCOUT`], by a rule that names it.
+const REMOVER: &str = "remover@example.test";
+/// Views [`SCOUT`] by a rule that names it, and is denied the view of every
+/// agent by a rule with no selector.
+const BARRED_FROM_VIEWING: &str = "barred-from-viewing@example.test";
+/// Views [`SCOUT`] by a rule that names it, and is denied the view of every
+/// agent by a rule whose selector is `agents = ["*"]`.
+const KEPT_FROM_VIEWING_EVERY_NAME: &str = "kept-from-viewing-every-name@example.test";
 
 /// Every person of the rows.
-const PEOPLE: [&str; 14] = [
+const PEOPLE: [&str; 17] = [
     KEEPER,
     READER,
     STRANGER,
@@ -82,6 +90,19 @@ const PEOPLE: [&str; 14] = [
     ALL_OF_THE_SCOUT,
     KEPT_FROM_THE_SCOUT,
     KEPT_FROM_EVERY_NAME,
+    REMOVER,
+    BARRED_FROM_VIEWING,
+    KEPT_FROM_VIEWING_EVERY_NAME,
+];
+
+/// The methods of the family that name no agent: the list and the directory
+/// answer the agents their caller views, the operation read and the
+/// withdrawal their caller's own change.
+const OF_NO_ONE_AGENT: [&str; 4] = [
+    IDENTITY_LIST,
+    IDENTITY_DIRECTORY,
+    IDENTITY_OPERATION,
+    IDENTITY_WITHDRAW,
 ];
 
 /// The methods of the family that act on one agent.
@@ -248,6 +269,41 @@ fn rules_of_the_rows() -> Vec<AccessRule> {
             &[manage],
             &["*"],
         ),
+        rule(
+            "remover-of-the-scout",
+            REMOVER,
+            Allow,
+            &[view, remove],
+            &[SCOUT],
+        ),
+        rule(
+            "barred-from-viewing-views-the-scout",
+            BARRED_FROM_VIEWING,
+            Allow,
+            &[view],
+            &[SCOUT],
+        ),
+        rule(
+            "barred-from-viewing",
+            BARRED_FROM_VIEWING,
+            Deny,
+            &[view],
+            &[],
+        ),
+        rule(
+            "kept-from-viewing-every-name-views-the-scout",
+            KEPT_FROM_VIEWING_EVERY_NAME,
+            Allow,
+            &[view],
+            &[SCOUT],
+        ),
+        rule(
+            "kept-from-viewing-every-name",
+            KEPT_FROM_VIEWING_EVERY_NAME,
+            Deny,
+            &[view],
+            &["*"],
+        ),
     ]
 }
 
@@ -273,19 +329,38 @@ fn console_of_the_rows(
     host: &mut UnifiedRuntime,
     enforced: bool,
 ) -> (axum::Router, AccessController) {
-    let controller = AccessController::new(AccessControlConfig {
+    console_under(host, access_of_the_rows(enforced), "personal")
+}
+
+/// The access configuration of the rows: [`rules_of_the_rows`], enforced or
+/// not, with [`ADMIN`] its administrator.
+fn access_of_the_rows(enforced: bool) -> AccessControlConfig {
+    AccessControlConfig {
         enabled: enforced,
         admins: vec![ADMIN.to_string()],
         rules: rules_of_the_rows(),
         ..AccessControlConfig::default()
-    })
-    .expect("access configuration");
+    }
+}
+
+/// The reference application of `host` as a console under the access
+/// configuration `access`, whose sign-in's `accounts` are `accounts`:
+/// `"personal"`, where a caller is the verified person its token names, or
+/// `"shared"`, where a caller is the host on its console surface and no
+/// verified person. Either way the access rules judge the caller its token
+/// names. With it, the access controller the console reads.
+fn console_under(
+    host: &mut UnifiedRuntime,
+    access: AccessControlConfig,
+    accounts: &str,
+) -> (axum::Router, AccessController) {
+    let controller = AccessController::new(access).expect("access configuration");
     host.set_access_controller(controller.clone());
     let mut allowed = vec![ADMIN];
     allowed.extend(PEOPLE);
     let decisions = crate::console_auth_config::parse_console_auth_config(&serde_json::json!({
         "shared_secret": SIGNING_SECRET,
-        "accounts": "personal",
+        "accounts": accounts,
         "email_allowlist": allowed,
     }))
     .expect("console sign-in configuration");
@@ -967,4 +1042,558 @@ async fn a_console_with_no_access_configuration_lists_every_caller_the_same_meth
         OF_A_NEW_MEMBER,
         "{to_the_stranger:?}"
     );
+}
+
+// ---- The reads and the withdrawal that name no agent ----
+
+/// What an answer of the door carries where the access rules refused its
+/// request: the error's code, its kind, the action it names and the agent
+/// it names.
+fn refusal_of_the_rules(answer: &serde_json::Value) -> [serde_json::Value; 4] {
+    let error = &answer["error"];
+    [
+        error["code"].clone(),
+        error["data"]["kind"].clone(),
+        error["data"]["action"].clone(),
+        error["data"]["resource"].clone(),
+    ]
+}
+
+/// The refusal of a request that names no agent, to a caller who holds
+/// `agent.view` on no agent of the mob the request is for.
+fn the_view_refused() -> [serde_json::Value; 4] {
+    [
+        serde_json::json!(-32030),
+        serde_json::json!("access_denied"),
+        serde_json::json!(ACTION_AGENT_VIEW),
+        serde_json::Value::Null,
+    ]
+}
+
+/// The names of the peers a directory of the family names, sorted.
+fn peer_names(directory: &serde_json::Value) -> Vec<String> {
+    let mut names: Vec<String> = directory["peers"]
+        .as_array()
+        .map(|peers| {
+            peers
+                .iter()
+                .filter_map(|peer| peer["name"].as_str().map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// The profiles a directory of the family names, in its order; `None`
+/// where the answer has no list of profiles.
+fn profile_names(directory: &serde_json::Value) -> Option<Vec<String>> {
+    directory["profiles"].as_array().map(|profiles| {
+        profiles
+            .iter()
+            .filter_map(|entry| entry["profile"].as_str().map(ToString::to_string))
+            .collect()
+    })
+}
+
+/// A caller who views agents by a rule that names them reads the list of
+/// the mob's agents, cut to the agents it views. The list names no agent,
+/// and the door serves it to a caller who holds `agent.view` on some agent
+/// of the mob the request is for, by any rule. A caller whose rule has no
+/// selector reads every agent, as before; a caller no rule gives the view
+/// is refused, and so is one who may create agents and views none.
+#[tokio::test]
+async fn a_caller_who_views_agents_by_a_rule_that_names_them_reads_the_list_of_those_agents() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut host = launch_of_the_rows(&temp).await;
+    let (app, _controller) = console_of_the_rows(&mut host, true);
+    let created = scout_and_ledger_created(&app).await;
+    let list =
+        |person: &'static str| console_rpc(&app, person, IDENTITY_LIST, serde_json::json!({}));
+    let to_the_keeper = list(KEEPER).await;
+    let to_the_reader = list(READER).await;
+    let to_the_viewer = list(VIEWER).await;
+    let to_the_stranger = list(STRANGER).await;
+    let to_the_maker = list(MAKER).await;
+    shut_down(&host, &[]).await;
+    assert_eq!(created["result"]["outcome"], "done", "{created}");
+    assert_eq!(
+        listed_names(&to_the_keeper["result"]),
+        [LEDGER, SCOUT],
+        "a caller who views two agents, each by a rule that names it: {to_the_keeper}"
+    );
+    assert_eq!(
+        listed_names(&to_the_reader["result"]),
+        [SCOUT],
+        "a caller who views one agent by a rule that names it: {to_the_reader}"
+    );
+    assert_eq!(
+        listed_names(&to_the_viewer["result"]),
+        ["desk", "front", LEDGER, SCOUT],
+        "a caller who views every agent by a rule with no selector: {to_the_viewer}"
+    );
+    assert_eq!(
+        refusal_of_the_rules(&to_the_stranger),
+        the_view_refused(),
+        "a caller no rule gives the view: {to_the_stranger}"
+    );
+    assert_eq!(
+        refusal_of_the_rules(&to_the_maker),
+        the_view_refused(),
+        "a caller who may create agents and views none: {to_the_maker}"
+    );
+}
+
+/// Such a caller reads the directory, which a New agent form and an edit
+/// form read: the agents it views as the peers it may name, and no profile.
+/// The mob's profiles are named to a caller whose rule has no selector, as
+/// before, and to nobody a rule gives the view of some agents only. A
+/// caller who may create agents and views none is refused the directory.
+#[tokio::test]
+async fn such_a_caller_reads_the_directory_of_the_agents_it_views_and_no_profile() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut host = launch_of_the_rows(&temp).await;
+    let (app, _controller) = console_of_the_rows(&mut host, true);
+    let created = scout_and_ledger_created(&app).await;
+    let directory =
+        |person: &'static str| console_rpc(&app, person, IDENTITY_DIRECTORY, serde_json::json!({}));
+    let to_the_keeper = directory(KEEPER).await;
+    let to_the_reader = directory(READER).await;
+    let to_the_viewer = directory(VIEWER).await;
+    let to_the_administrator = directory(ADMIN).await;
+    let to_the_stranger = directory(STRANGER).await;
+    let to_the_maker = directory(MAKER).await;
+    shut_down(&host, &[]).await;
+    assert_eq!(created["result"]["outcome"], "done", "{created}");
+    let no_profile = Some(Vec::<String>::new());
+    let the_mobs_profiles = Some(vec!["worker".to_string()]);
+    assert_eq!(
+        (
+            peer_names(&to_the_keeper["result"]),
+            profile_names(&to_the_keeper["result"])
+        ),
+        (
+            vec![LEDGER.to_string(), SCOUT.to_string()],
+            no_profile.clone()
+        ),
+        "a caller who views two agents, each by a rule that names it: {to_the_keeper}"
+    );
+    assert_eq!(
+        (
+            peer_names(&to_the_reader["result"]),
+            profile_names(&to_the_reader["result"])
+        ),
+        (vec![SCOUT.to_string()], no_profile),
+        "a caller who views one agent by a rule that names it: {to_the_reader}"
+    );
+    let every_agent = vec![
+        "desk".to_string(),
+        "front".to_string(),
+        LEDGER.to_string(),
+        SCOUT.to_string(),
+    ];
+    for (who, answer) in [
+        ("a caller whose rule has no selector", &to_the_viewer),
+        ("an administrator", &to_the_administrator),
+    ] {
+        assert_eq!(
+            (
+                peer_names(&answer["result"]),
+                profile_names(&answer["result"])
+            ),
+            (every_agent.clone(), the_mobs_profiles.clone()),
+            "{who} reads every agent and the mob's profiles: {answer}"
+        );
+    }
+    assert_eq!(
+        refusal_of_the_rules(&to_the_stranger),
+        the_view_refused(),
+        "a caller no rule gives the view: {to_the_stranger}"
+    );
+    assert_eq!(
+        refusal_of_the_rules(&to_the_maker),
+        the_view_refused(),
+        "a caller who may create agents and views none: {to_the_maker}"
+    );
+}
+
+/// Such a caller reads the operation of its own change, by the id of its
+/// request and by the operation id its outcome named. Another caller's
+/// operation reads to it as one nobody asked, whichever way it is named,
+/// as it does to every caller who is no administrator. A caller no rule
+/// gives the view is refused the read.
+#[tokio::test]
+async fn such_a_caller_reads_the_operation_of_its_own_change_and_of_no_other_callers() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut host = launch_of_the_rows(&temp).await;
+    let (app, _controller) = console_of_the_rows(&mut host, true);
+    let created = scout_and_ledger_created(&app).await;
+    let digest = digest_of(&app, KEEPER, SCOUT).await;
+    let renamed = renamed_by(&app, KEEPER, SCOUT, "capability-rows-own", &digest).await;
+    let by_the_request = serde_json::json!({ "request_id": "capability-rows-own" });
+    let by_the_operation = serde_json::json!({ "operation_id": renamed["result"]["operation_id"] });
+    let operation = |person: &'static str, named: &serde_json::Value| {
+        console_rpc(&app, person, IDENTITY_OPERATION, named.clone())
+    };
+    let its_own_by_the_request = operation(KEEPER, &by_the_request).await;
+    let its_own_by_the_operation = operation(KEEPER, &by_the_operation).await;
+    let anothers_by_the_request = operation(READER, &by_the_request).await;
+    let anothers_by_the_operation = operation(READER, &by_the_operation).await;
+    let to_the_stranger = operation(STRANGER, &by_the_request).await;
+    shut_down(&host, &[]).await;
+    assert_eq!(created["result"]["outcome"], "done", "{created}");
+    assert_eq!(renamed["result"]["outcome"], "done", "{renamed}");
+    assert!(
+        renamed["result"]["operation_id"].is_string(),
+        "the change names its operation: {renamed}"
+    );
+    for (how, answer) in [
+        ("by the id of its request", &its_own_by_the_request),
+        ("by its operation id", &its_own_by_the_operation),
+    ] {
+        assert_eq!(
+            (
+                &answer["result"]["outcome"],
+                &answer["result"]["operation_id"]
+            ),
+            (
+                &serde_json::json!("done"),
+                &renamed["result"]["operation_id"]
+            ),
+            "the caller reads its own operation {how}: {answer}"
+        );
+    }
+    assert_eq!(
+        anothers_by_the_request["result"]["outcome"], "unknown",
+        "a request id names its caller's own request: {anothers_by_the_request}"
+    );
+    assert_eq!(
+        anothers_by_the_operation["result"],
+        serde_json::json!({
+            "outcome": "unknown",
+            "operation_id": renamed["result"]["operation_id"],
+        }),
+        "another caller's operation reads as one nobody asked: {anothers_by_the_operation}"
+    );
+    assert_eq!(
+        refusal_of_the_rules(&to_the_stranger),
+        the_view_refused(),
+        "a caller no rule gives the view: {to_the_stranger}"
+    );
+}
+
+/// Such a caller withdraws its own held change. A person who views and
+/// removes one agent by a rule that names it asks its removal, which a
+/// person decides: that caller reads the held operation and withdraws it.
+/// Another person who views the agent withdraws nothing: the change is not
+/// that person's, and the answer is the one for an operation nothing holds.
+#[tokio::test]
+async fn such_a_caller_withdraws_its_own_held_change() {
+    use meerkat_core::approval::decision::DecisionPhase;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (mut host, _roster, _definition, second_id) =
+        two_mobs_whose_removals_a_person_decides(&temp).await;
+    let created = scout_created_in(&host, None).await;
+    // The approver the rows' policy names is the administrator's to hold.
+    let mut access: AccessControlConfig = toml::from_str(&format!(
+        "enabled = true\nadmins = [\"{ADMIN}\"]\n\n[approvers.\"{APPROVERS}\"]\n\
+         subjects = [\"{ADMIN}\"]\n"
+    ))
+    .expect("the approver map");
+    access.rules = rules_of_the_rows();
+    let (app, _controller) = console_under(&mut host, access, "personal");
+    let digest = digest_of(&app, REMOVER, SCOUT).await;
+    let asked = console_rpc(
+        &app,
+        REMOVER,
+        IDENTITY_REMOVE,
+        serde_json::json!({
+            "request_id": "capability-rows-held",
+            "name": SCOUT,
+            "expected_spec_digest": digest,
+        }),
+    )
+    .await;
+    let read = console_rpc(
+        &app,
+        REMOVER,
+        IDENTITY_OPERATION,
+        serde_json::json!({ "request_id": "capability-rows-held" }),
+    )
+    .await;
+    let by_another = console_rpc(
+        &app,
+        READER,
+        IDENTITY_WITHDRAW,
+        serde_json::json!({ "operation_id": asked["result"]["operation_id"] }),
+    )
+    .await;
+    let held_still = asked["result"]["decision_id"]
+        .as_str()
+        .map(|decision_id| phase_of(&host, decision_id));
+    let withdrawn = console_rpc(
+        &app,
+        REMOVER,
+        IDENTITY_WITHDRAW,
+        serde_json::json!({ "request_id": "capability-rows-held" }),
+    )
+    .await;
+    let ended = asked["result"]["decision_id"]
+        .as_str()
+        .map(|decision_id| phase_of(&host, decision_id));
+    shut_down(&host, &[&second_id]).await;
+    assert!(created.is_ok(), "the agent is created: {created:?}");
+    assert_eq!(
+        asked["result"]["outcome"], "pending_decision",
+        "the person's removal of the agent its rule names is held: {asked}"
+    );
+    assert_eq!(
+        (&read["result"]["outcome"], &read["result"]["decision_id"]),
+        (
+            &serde_json::json!("pending_decision"),
+            &asked["result"]["decision_id"]
+        ),
+        "the caller reads its held operation: {read}"
+    );
+    assert_eq!(
+        refusal_kind(&by_another),
+        Some("decision_not_found"),
+        "another person who views the agent withdraws nothing: {by_another}"
+    );
+    assert_eq!(
+        held_still,
+        Some(Ok(DecisionPhase::Open)),
+        "and the change stays held"
+    );
+    assert_eq!(
+        withdrawn["result"]["decision_id"], asked["result"]["decision_id"],
+        "the caller withdraws its own held change: {withdrawn}"
+    );
+    assert_eq!(
+        ended,
+        Some(Ok(DecisionPhase::Withdrawn)),
+        "the held change is withdrawn"
+    );
+}
+
+/// On a Console whose sign-in names no persons every caller is the host on
+/// its console surface, so an operation asked there is no one caller's
+/// own. A caller of it who views agents by a rule that names them reads no
+/// such operation: the create the Console's administrator asked, which
+/// made an agent that caller may not view, reads to it as one nobody asked,
+/// and it withdraws nothing. It still reads the list of the agents it
+/// views. A caller whose rule has no selector reads the Console's
+/// operations, as before.
+#[tokio::test]
+async fn a_caller_who_is_no_signed_in_person_reads_no_operation_by_a_rule_that_names_agents() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut host = launch_of_the_rows(&temp).await;
+    let (app, _controller) = console_under(&mut host, access_of_the_rows(true), "shared");
+    let created = scout_and_ledger_created(&app).await;
+    let by_the_request = serde_json::json!({ "request_id": "capability-rows-create" });
+    let to_the_reader = console_rpc(&app, READER, IDENTITY_OPERATION, by_the_request.clone()).await;
+    let to_the_viewer = console_rpc(&app, VIEWER, IDENTITY_OPERATION, by_the_request.clone()).await;
+    let withdrawn_by_the_reader =
+        console_rpc(&app, READER, IDENTITY_WITHDRAW, by_the_request).await;
+    let listed_to_the_reader =
+        console_rpc(&app, READER, IDENTITY_LIST, serde_json::json!({})).await;
+    shut_down(&host, &[]).await;
+    assert_eq!(created["result"]["outcome"], "done", "{created}");
+    assert!(
+        created["result"]["operation_id"].is_string(),
+        "the create names its operation: {created}"
+    );
+    assert_eq!(
+        to_the_reader["result"],
+        serde_json::json!({
+            "outcome": "unknown",
+            "operation_id": created["result"]["operation_id"],
+        }),
+        "the Console's operation reads as one nobody asked to a caller who views by a rule \
+         that names agents: {to_the_reader}"
+    );
+    assert_eq!(
+        (
+            &to_the_viewer["result"]["outcome"],
+            &to_the_viewer["result"]["operation_id"]
+        ),
+        (
+            &serde_json::json!("done"),
+            &created["result"]["operation_id"]
+        ),
+        "a caller whose rule has no selector reads it, as before: {to_the_viewer}"
+    );
+    assert_eq!(
+        refusal_kind(&withdrawn_by_the_reader),
+        Some("decision_not_found"),
+        "a caller who is no signed-in person withdraws nothing: {withdrawn_by_the_reader}"
+    );
+    assert_eq!(
+        listed_names(&listed_to_the_reader["result"]),
+        [SCOUT],
+        "and it reads the list of the agents it views: {listed_to_the_reader}"
+    );
+}
+
+/// A rule that selects a mob beside the launch mob admits its holder to
+/// that mob's list and directory, and to no other mob's: the same caller
+/// is refused the four methods for the launch mob, where no rule gives it
+/// the view of an agent. Its directory of the mob names no profile: the
+/// rule is one with a selector. The Console has one list of methods, so
+/// that caller is listed the four. A caller whose rule names no mob reads
+/// the launch mob's agents, as before.
+#[tokio::test]
+async fn a_rule_that_selects_a_mob_admits_its_holder_to_that_mobs_reads_and_to_no_other_mobs() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (mut host, second_id) = two_mobs_under_one_identity_policy(&temp).await;
+    let app = console_of_persons_with_access(&mut host, &second_id);
+    let of_its_mob = serde_json::json!({ "mob_id": second_id.to_string() });
+    let listed_in_its_mob =
+        console_rpc(&app, OF_THE_SECOND_MOB, IDENTITY_LIST, of_its_mob.clone()).await;
+    let directory_of_its_mob =
+        console_rpc(&app, OF_THE_SECOND_MOB, IDENTITY_DIRECTORY, of_its_mob).await;
+    let mut for_the_launch_mob = Vec::new();
+    for (method, params) in [
+        (IDENTITY_LIST, serde_json::json!({})),
+        (IDENTITY_DIRECTORY, serde_json::json!({})),
+        (
+            IDENTITY_OPERATION,
+            serde_json::json!({ "request_id": "capability-rows-none" }),
+        ),
+        (
+            IDENTITY_WITHDRAW,
+            serde_json::json!({ "request_id": "capability-rows-none" }),
+        ),
+    ] {
+        for_the_launch_mob.push((
+            method,
+            console_rpc(&app, OF_THE_SECOND_MOB, method, params).await,
+        ));
+    }
+    let to_the_launch_mobs_person = console_rpc(
+        &app,
+        OF_THE_LAUNCH_MOB,
+        IDENTITY_LIST,
+        serde_json::json!({}),
+    )
+    .await;
+    let listed = listed_to(&app, OF_THE_SECOND_MOB).await;
+    shut_down(&host, &[&second_id]).await;
+    assert_eq!(
+        listed_names(&listed_in_its_mob["result"]),
+        ["back", "desk"],
+        "the caller reads the list of the mob its rule selects: {listed_in_its_mob}"
+    );
+    assert_eq!(
+        (
+            peer_names(&directory_of_its_mob["result"]),
+            profile_names(&directory_of_its_mob["result"])
+        ),
+        (
+            vec!["back".to_string(), "desk".to_string()],
+            Some(Vec::new())
+        ),
+        "and its directory, with no profile: {directory_of_its_mob}"
+    );
+    for (method, answer) in &for_the_launch_mob {
+        assert_eq!(
+            refusal_of_the_rules(answer),
+            the_view_refused(),
+            "{method} for the launch mob, where no rule gives the caller an agent: {answer}"
+        );
+    }
+    assert_eq!(
+        listed_names(&to_the_launch_mobs_person["result"]),
+        ["desk", "front"],
+        "a caller whose rule names no mob reads the launch mob's agents: \
+         {to_the_launch_mobs_person}"
+    );
+    assert_eq!(
+        among(&listed, &OF_NO_ONE_AGENT),
+        OF_NO_ONE_AGENT,
+        "the Console has one list: a caller who views agents of some mob is listed the four: \
+         {listed:?}"
+    );
+}
+
+/// A deny of the view decides these reads as it decides the read of an
+/// agent. One with no selector refuses the view of every agent, so its
+/// caller is refused the list and is not listed the four methods, whatever
+/// rule gives it the view of an agent. One that has a selector is not read
+/// when the request is admitted: its caller is listed the four and reads a
+/// list of the agents the deny leaves it, here none.
+#[tokio::test]
+async fn a_deny_of_the_view_with_no_selector_refuses_the_reads_that_name_no_agent() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut host = launch_of_the_rows(&temp).await;
+    let (app, _controller) = console_of_the_rows(&mut host, true);
+    let created = scout_and_ledger_created(&app).await;
+    let to_the_barred = console_rpc(
+        &app,
+        BARRED_FROM_VIEWING,
+        IDENTITY_LIST,
+        serde_json::json!({}),
+    )
+    .await;
+    let to_the_kept = console_rpc(
+        &app,
+        KEPT_FROM_VIEWING_EVERY_NAME,
+        IDENTITY_LIST,
+        serde_json::json!({}),
+    )
+    .await;
+    let listed_to_the_barred = listed_to(&app, BARRED_FROM_VIEWING).await;
+    let listed_to_the_kept = listed_to(&app, KEPT_FROM_VIEWING_EVERY_NAME).await;
+    shut_down(&host, &[]).await;
+    assert_eq!(created["result"]["outcome"], "done", "{created}");
+    assert_eq!(
+        refusal_of_the_rules(&to_the_barred),
+        the_view_refused(),
+        "a deny with no selector refuses the list: {to_the_barred}"
+    );
+    assert_eq!(
+        among(&listed_to_the_barred, &OF_NO_ONE_AGENT),
+        Vec::<&str>::new(),
+        "and keeps the four off the list: {listed_to_the_barred:?}"
+    );
+    assert_eq!(
+        to_the_kept["result"]["agents"],
+        serde_json::json!([]),
+        "a deny that has a selector leaves its caller admitted, to the agents it leaves: \
+         {to_the_kept}"
+    );
+    assert_eq!(
+        among(&listed_to_the_kept, &OF_NO_ONE_AGENT),
+        OF_NO_ONE_AGENT,
+        "and the four listed: {listed_to_the_kept:?}"
+    );
+}
+
+/// The four methods are listed to a caller who views some agent, by a rule
+/// that names agents as by one with no selector, and to no caller no rule
+/// gives the view: one no rule names, and one who may create agents and
+/// views none.
+#[tokio::test]
+async fn the_reads_that_name_no_agent_are_listed_to_a_caller_who_views_some_agent() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut host = launch_of_the_rows(&temp).await;
+    let (app, _controller) = console_of_the_rows(&mut host, true);
+    let mut listed = Vec::new();
+    for person in [READER, KEEPER, VIEWER, STRANGER, MAKER] {
+        listed.push((person, listed_to(&app, person).await));
+    }
+    shut_down(&host, &[]).await;
+    for (person, listed) in listed {
+        let views_some_agent = [READER, KEEPER, VIEWER].contains(&person);
+        assert_eq!(
+            among(&listed, &OF_NO_ONE_AGENT),
+            if views_some_agent {
+                OF_NO_ONE_AGENT.to_vec()
+            } else {
+                Vec::new()
+            },
+            "{person}: {listed:?}"
+        );
+    }
 }

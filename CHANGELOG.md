@@ -1894,12 +1894,15 @@ them.
   at least one of them, is given the revised text once: one skill-context
   block of about 2.4 KB at the head of the input of its next fresh run. A
   member that first resumes an interrupted run is given it at the run after.
-  The earlier text stays in the session's transcript, and the revised text
-  only narrows it. A session on a governed runtime, or one built without a
-  skill engine, is given nothing and keeps the earlier text. A new session
-  holds the revised text only, in its first prompt. Nothing fails and
-  nothing is configured: an operator sees one more block in the context of
-  each such session, once.
+  It is given once more after a compaction that folds that block away. The
+  earlier text stays in the session's transcript, and the revised text only
+  narrows it. A session on a governed runtime, or one built without a skill
+  engine, is given nothing and keeps the earlier text. A new session holds
+  the revised text only: in its first prompt, or, where that prompt is
+  pinned to a member's portable spec, as the same block at its first run.
+  Nothing fails and nothing is configured: an operator sees one more block
+  in the context of each such session, once, and once more after such a
+  compaction.
 
 - A mob that holds an unfinished host bind. With an earlier release a bind
   to an address that took no connection stopped the mob and left the bind

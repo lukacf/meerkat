@@ -12905,6 +12905,7 @@ async fn cursor_tokens_principals_and_failure_details_never_reach_logs_lists_sta
         .with_max_level(tracing::Level::TRACE)
         .with_writer(move || writer.clone())
         .finish();
+    let _anchor = crate::test_diagnostics::capture_anchor();
     let _logging = tracing::subscriber::set_default(subscriber);
 
     const SUBJECT: &str = "subject-secret-7f3a";
@@ -12990,7 +12991,11 @@ async fn cursor_tokens_principals_and_failure_details_never_reach_logs_lists_sta
         .map(|(delivery, _, _)| delivery.clone())
         .collect();
     assert_eq!(delivered.len(), 1, "the item was delivered");
+    // An empty capture must not satisfy the secret-absence assertions.
+    const CAPTURE_PROBE: &str = "source secret-absence capture probe";
+    tracing::trace!("{CAPTURE_PROBE}");
     let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(logged.matches(CAPTURE_PROBE).count(), 1, "{logged}");
     let seen = [
         ("the list", listed.to_string()),
         ("a refusal message", refused.message.clone()),

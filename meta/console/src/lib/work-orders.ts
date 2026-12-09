@@ -8,7 +8,8 @@
 // These rules hold everywhere in this file.
 //
 // A read is made for its reader: the gateway answers a caller about its own
-// orders and nobody else's. Which side of an order the caller is on is the
+// orders, and an operator of the host about every order of the team, as
+// that reader may have it. Which side of an order the caller is on is the
 // question that was asked (the orders offered TO me, the orders offered BY
 // me), never something worked out from the names in an answer. A member the
 // read does not carry is not shown, and nothing is filled in for it.
@@ -25,9 +26,10 @@
 // click, and carries the key of its act: the same act with the same content
 // sent again (after an answer that was lost) carries the same key, so it
 // changes nothing twice. A changed draft is another act, with a key of its
-// own. The keys live with the page: a reload of the page drops them, and an
-// offer sent again after a reload is a new offer (the lists, read first,
-// show whether the earlier one was taken).
+// own. The keys live with the page: a reload of the page drops them.
+//
+// The console offers no work. Agents make work orders, with their own
+// tools; a person answers an offer made to them and ends what they hold.
 //
 // What the console says of an answer is what the answer says. "Nothing was
 // changed" is said only where the door's answer says so; where the console
@@ -173,6 +175,11 @@ function decisionBy(decisions: unknown, input: string): Raw | null {
   return null;
 }
 
+/** A party as a read carries it: of an order, or of a step of its record. */
+export function parseWorkOrderParty(value: unknown): WorkOrderParty {
+  return partyOf(value);
+}
+
 function partyOf(value: unknown): WorkOrderParty {
   const raw = rawOf(value);
   if (raw?.kind === "local") {
@@ -260,45 +267,11 @@ export function parseWorkOrderRead(value: unknown): WorkOrderRead | null {
   };
 }
 
-/** The caller's orders as far as they were read. `unreadable` counts the
- * entries of the answers that are no order, `repeated` the entries that
- * name an order the list already holds: neither is shown, and both are
- * said. An order is listed once, so one row acts on it. */
-export interface WorkOrdersPage {
-  orders: WorkOrderRead[];
-  unreadable: number;
-  repeated: number;
-  /** Where the next page starts, where there is one. */
-  nextCursor?: string;
-}
-
-/** The answer of `orders/list` and `orders/pending`; null where it lists
- * nothing a list could be. `before` is what was read so far, where this
- * answer is the next page: its orders come first, and the cursor is the
- * new answer's. */
-export function parseWorkOrdersPage(value: unknown, before?: WorkOrdersPage): WorkOrdersPage | null {
-  const raw = rawOf(value);
-  if (!raw || !Array.isArray(raw.orders)) return null;
-  const orders: WorkOrderRead[] = before ? [...before.orders] : [];
-  const listed = new Set(orders.map((order) => order.id));
-  let unreadable = before?.unreadable ?? 0;
-  let repeated = before?.repeated ?? 0;
-  for (const entry of raw.orders) {
-    const order = parseWorkOrderRead(entry);
-    if (!order) unreadable += 1;
-    else if (listed.has(order.id)) repeated += 1;
-    else {
-      listed.add(order.id);
-      orders.push(order);
-    }
-  }
-  const nextCursor = textOf(raw.next_cursor);
-  return { orders, unreadable, repeated, ...(nextCursor ? { nextCursor } : {}) };
-}
-
-/** What a list says of the entries it does not show; nothing where it
- * shows every entry. */
-export function workOrdersNotShownWords(page: Pick<WorkOrdersPage, "unreadable" | "repeated">): { unreadable?: string; repeated?: string } {
+/** What a list says of the entries of its answers that it does not show:
+ * `unreadable` counts the entries that are no order, `repeated` the
+ * entries that name an order an answer already listed (an order is listed
+ * once, so one row acts on it). Nothing where it shows every entry. */
+export function workOrdersNotShownWords(page: { unreadable: number; repeated: number }): { unreadable?: string; repeated?: string } {
   return {
     ...(page.unreadable > 0
       ? { unreadable: page.unreadable === 1 ? "1 work order of the answer could not be read and is not shown." : `${page.unreadable} work orders of the answer could not be read and are not shown.` }
@@ -397,15 +370,19 @@ const DECLINE_REASON_WORDS: Readonly<Record<string, string>> = {
 };
 
 /** The line of an order that ended without a closure: the cause's or the
- * reason's where the read names one this console has words for, and the
- * state's own otherwise. */
-function endedLine(order: WorkOrderRead): string {
+ * reason's where the read names one this console has words for; the
+ * caller's own act, where the end is one side's act and the caller is that
+ * side; and the state's own otherwise. */
+function endedLine(order: WorkOrderRead, side: WorkOrderViewer): string {
   const named = order.state === "severed" && order.severCause
     ? severCauseWords(order, order.severCause)
     : order.state === "declined" && order.declineReason
       ? wordsOf(DECLINE_REASON_WORDS, order.declineReason)
       : undefined;
-  return named ?? wordsOf(ENDED_WORDS, order.state)?.line ?? "";
+  if (named) return named;
+  const own = wordsOf(OWN_END_WORDS, order.state);
+  if (own && own.side === side) return own.line;
+  return wordsOf(ENDED_WORDS, order.state)?.line ?? "";
 }
 
 const CLOSE_OUTCOME_WORDS: Readonly<Record<string, string>> = {
@@ -442,9 +419,11 @@ export interface WorkOrderShown {
 }
 
 /** Who looks at an order: a side of it, or an operator of the host that
- * read it by its id and is no party of it. */
+ * is no party of it. */
 export type WorkOrderViewer = WorkOrderSide | "operator";
 
+/** What an offer is, while it can be answered: what is asked, and what an
+ * acceptance does. */
 const KIND_WORDS: Readonly<Record<WorkOrderViewer, Readonly<Record<string, string>>>> = {
   operator: {
     transfer: "An item is offered, whole: an acceptance hands it over.",
@@ -458,6 +437,33 @@ const KIND_WORDS: Readonly<Record<WorkOrderViewer, Readonly<Record<string, strin
     transfer: "You offered this item, whole: an acceptance hands it over.",
     assign: "You asked for this work: an acceptance creates the item for the acceptor.",
   },
+};
+
+/** What was offered, for an order whose offer can no longer be answered
+ * (it was taken, it ended, its time ran out, or it stands in a way this
+ * console does not know): said in the past, with nothing of what an
+ * acceptance would do. What became of it is the next line's. */
+const KIND_WORDS_BEHIND: Readonly<Record<WorkOrderViewer, Readonly<Record<string, string>>>> = {
+  operator: {
+    transfer: "An item was offered, whole.",
+    assign: "New work was asked for.",
+  },
+  acceptor: {
+    transfer: "You were offered this item, whole.",
+    assign: "You were asked to take on this work.",
+  },
+  offerer: {
+    transfer: "You offered this item, whole.",
+    assign: "You asked for this work.",
+  },
+};
+
+/** An end that is one side's own act, said to that side as its own: the
+ * acceptor declines, the offerer withdraws. Whoever else looks reads the
+ * state's line, which names the side. */
+const OWN_END_WORDS: Readonly<Record<string, { side: WorkOrderViewer; line: string }>> = {
+  declined: { side: "acceptor", line: "You declined it." },
+  withdrawn: { side: "offerer", line: "You withdrew it." },
 };
 
 /** A span of seconds in words, in the largest unit that is whole. */
@@ -481,14 +487,16 @@ export function workOrderTermsLines(order: Pick<WorkOrderRead, "terms">, formatT
   return lines;
 }
 
-/**
- * What an order's row shows: one mark and the lines under it. `side` is
- * the side the caller asked about; `formatTime` writes an instant.
- */
-export function workOrderShown(order: WorkOrderRead, side: WorkOrderViewer, formatTime: (ms: number) => string): WorkOrderShown {
+/** What an order is and how it stands, in lines: only what the read
+ * carries. `withResult` adds the holder's own result of a completed
+ * closure. */
+function standingLines(order: WorkOrderRead, side: WorkOrderViewer, formatTime: (ms: number) => string, withResult: boolean): string[] {
   const mark = workOrderMark(order);
   const lines: string[] = [];
-  const kind = wordsOf(KIND_WORDS[side], order.kind);
+  // What the offer is while it can be answered, and what was offered once
+  // it cannot: an order that was taken or ended is not said to wait for an
+  // acceptance.
+  const kind = wordsOf((mark === "offered" ? KIND_WORDS : KIND_WORDS_BEHIND)[side], order.kind);
   if (kind) lines.push(kind);
   switch (mark) {
     case "offered":
@@ -507,7 +515,7 @@ export function workOrderShown(order: WorkOrderRead, side: WorkOrderViewer, form
       break;
     case "closed":
       lines.push(order.closure ? wordsOf(CLOSE_OUTCOME_WORDS, order.closure.outcome) ?? "Closed." : "Closed.");
-      if (order.closure?.outcome === "completed" && order.closure.result) lines.push(`Result from the holder: ${order.closure.result}`);
+      if (withResult && order.closure?.outcome === "completed" && order.closure.result) lines.push(`Result from the holder: ${order.closure.result}`);
       if (order.closure && order.closure.evidence > 0) {
         lines.push(order.closure.evidence === 1 ? "The closure names 1 piece of evidence." : `The closure names ${order.closure.evidence} pieces of evidence.`);
       }
@@ -516,11 +524,21 @@ export function workOrderShown(order: WorkOrderRead, side: WorkOrderViewer, form
       lines.push("How this order stands is not known to this console. Nothing is offered for it.");
       break;
     default:
-      lines.push(endedLine(order));
+      lines.push(endedLine(order, side));
   }
   if (order.state === "offered" && side !== "acceptor" && order.acceptor.kind === "counterpart" && order.carried !== undefined) {
     lines.push(typeof order.carried === "string" ? DELIVERY_LINES[order.carried] : "The host returned a delivery status this console does not recognize.");
   }
+  return lines;
+}
+
+/**
+ * What an order's row shows: one mark and the lines under it. `side` is
+ * the side the caller asked about; `formatTime` writes an instant.
+ */
+export function workOrderShown(order: WorkOrderRead, side: WorkOrderViewer, formatTime: (ms: number) => string): WorkOrderShown {
+  const mark = workOrderMark(order);
+  const lines = standingLines(order, side, formatTime, true);
   // The terms matter while the offer can still be answered, and are said
   // with a run-out offer's own line otherwise.
   if (mark === "offered") lines.push(...workOrderTermsLines(order, formatTime));
@@ -528,17 +546,17 @@ export function workOrderShown(order: WorkOrderRead, side: WorkOrderViewer, form
   return { mark, ...MARK_WORDS[mark], lines: lines.filter(Boolean) };
 }
 
-/** What a party is called where the console has no title for it. */
-export const PARTY_WITHOUT_A_TITLE = "Another party";
-
-/** A party in words: its title where `titleOf` has one for the owner's id,
- * and a neutral word otherwise. The id never leads: it stays a detail of
- * the row. */
-export function workOrderPartyWords(party: WorkOrderParty, titleOf: (ownerId: string) => string | undefined): string {
-  if (party.kind === "local") return titleOf(party.ownerId) || PARTY_WITHOUT_A_TITLE;
-  if (party.kind === "counterpart") return "Another team, through a declared exchange";
-  return "Not known";
+/** What an order is and how it stands, as {@link workOrderShown} says it,
+ * without the holder's result and the offer's terms: a detail view shows
+ * each of those in a place of its own. */
+export function workOrderStandingLines(order: WorkOrderRead, side: WorkOrderViewer, formatTime: (ms: number) => string): string[] {
+  return standingLines(order, side, formatTime, false).filter(Boolean);
 }
+
+/** What a party is called where the console has no name for it: an owner
+ * key never leads, it stays a technical detail (lib/work-orders-list.ts
+ * names a party). */
+export const PARTY_WITHOUT_A_TITLE = "Another party";
 
 /** What an order is about, in a title: the proposed item's own title, the
  * item's title where `titleOf` has one, and "A work item" otherwise (its
@@ -557,12 +575,13 @@ export function workOrderSubjectTitle(subject: WorkOrderSubject, titleOf: (itemI
  * accepted order whose holder is gone or holds the item no longer. */
 export type WorkOrderAction = "accept" | "decline" | "withdraw" | "close" | "sever";
 
-/** Everything the console can send: an offer, and the actions. */
-export type WorkOrderWrite = "offer" | WorkOrderAction;
+/** Everything the console can send: the actions on an order that exists.
+ * It sends no offer: agents make work orders. */
+export type WorkOrderWrite = WorkOrderAction;
 
-/** What this console's order door takes. The gateway's doors serve an
- * offer and the five actions to a console that may write; a console that
- * is read-only (a candidate launch is one) offers none of them. */
+/** What this console's order door takes. The gateway's doors serve the
+ * five actions to a console that may write; a console that is read-only (a
+ * candidate launch is one) offers none of them. */
 export interface WorkOrderDoor {
   readOnly: boolean;
   /** Whether the methods the gateway lists for this caller hold the order
@@ -576,7 +595,8 @@ export interface WorkOrderDoor {
    * the host: the Console's own access view (the runtime's admin
    * permission; every caller where access is not enforced). No read
    * carries it and nothing here works it out; only `true` counts. An
-   * operator may read one order by its id and end it though no party. */
+   * operator is listed every order of the team, and may end one it is no
+   * party of. */
   operator?: boolean;
 }
 
@@ -820,7 +840,7 @@ export function workOrderActionRequest(
 }
 
 // ---------------------------------------------------------------------------
-// An operator's end of an order by its id
+// An operator's end of an order it is no party of
 // ---------------------------------------------------------------------------
 
 /** Whether the door says the caller is an operator, on a console that may
@@ -830,7 +850,7 @@ export function workOrderOperatorDoor(door: WorkOrderDoor | null | undefined): b
 }
 
 /**
- * What an operator may do with an order it read by its id: end an accepted
+ * What an operator may do with an order it is no party of: end an accepted
  * order whose holder is gone, exactly as its offerer may (plainly where
  * the read says the holder holds the item no longer; as a question to the
  * host where it reads as current and the read carries the holder's seat).
@@ -842,7 +862,7 @@ export function workOrderOperatorActions(order: WorkOrderRead, door: WorkOrderDo
   return admitted(order, "offerer").filter((action) => action === "sever").map(() => severOffered(order));
 }
 
-/** What the operator's form says of an order that offers no end. */
+/** What an operator is told of an accepted order that offers it no end. */
 export const OPERATOR_NOTHING_TO_END = "Nothing can be ended for this work order as it reads: only an accepted work order whose holder is gone is ended here.";
 
 /** The request of an operator's end of an order: built only where
@@ -854,117 +874,6 @@ export function workOrderOperatorSeverRequest(order: WorkOrderRead, door: WorkOr
   const operationKey = keyOf(key, content);
   if (!operationKey) return { ok: false, why: NO_KEY };
   return { ok: true, params: { ...content, operation_key: operationKey } };
-}
-
-/** The id an operator typed, as the door reads it: without the space
- * around it; null where nothing was typed. */
-export function workOrderIdOf(typed: string): string | null {
-  const id = typed.trim();
-  return id.length > 0 ? id : null;
-}
-
-// ---------------------------------------------------------------------------
-// The offer form
-// ---------------------------------------------------------------------------
-
-/** What an offer form holds. */
-export interface OfferDraft {
-  /** `assign`: ask a member to take on new work. `transfer`: hand an item
-   * the caller holds over, whole. */
-  kind: "assign" | "transfer";
-  /** The member the work is offered to, by its name in the team. */
-  acceptor: string;
-  /** Assign: the proposed item. */
-  title: string;
-  description: string;
-  /** Transfer: the item, and its revision as the form showed it. */
-  itemId: string;
-  itemRevision: number | null;
-  /** When the offer runs out, as an instant in milliseconds; null for an
-   * offer that states no time. */
-  offerExpiresAtMs: number | null;
-  /** The lease the acceptor's claim gets, in whole seconds, as typed;
-   * empty for none. */
-  holderLeaseSeconds: string;
-  note: string;
-}
-
-export function emptyOfferDraft(): OfferDraft {
-  return { kind: "assign", acceptor: "", title: "", description: "", itemId: "", itemRevision: null, offerExpiresAtMs: null, holderLeaseSeconds: "", note: "" };
-}
-
-/** The fields of an offer form that can be at fault. */
-export type OfferField = "acceptor" | "title" | "item" | "offer_expires_at" | "holder_lease_seconds";
-
-/** The longest lease the host takes for a holder's claim: 365 days. */
-export const MAX_HOLDER_LEASE_SECONDS = 365 * 24 * 60 * 60;
-
-const LEASE_OUT_OF_BOUNDS = `The lease is a whole number of seconds, from 1 to ${MAX_HOLDER_LEASE_SECONDS} (365 days).`;
-
-/** An offer the console may send, or what is at fault in the form. */
-export type OfferRequest = { ok: true; params: Raw } | { ok: false; errors: Partial<Record<OfferField, string>>; why?: string };
-
-/** What the offer form says where this console cannot offer work: it is
- * read-only, or the caller may not change work orders. Null where it can. */
-export function offerClosedWords(door: WorkOrderDoor | null | undefined): string | null {
-  return doorClosedWords(door);
-}
-
-/**
- * The request of an offer: the kind, the acceptor as a member of this team
- * by name, the subject, and the terms the form states (none where it
- * states none). `nowMs` is the moment of sending: an offer whose stated
- * time has already passed is not sent. The item of a transfer is named
- * with the revision the form SHOWED.
- */
-export function offerRequest(draft: OfferDraft, door: WorkOrderDoor | null | undefined, key: WorkOrderKey, nowMs: number): OfferRequest {
-  const closed = offerClosedWords(door);
-  if (closed) return { ok: false, errors: {}, why: closed };
-  const errors: Partial<Record<OfferField, string>> = {};
-  const acceptor = draft.acceptor.trim();
-  if (!acceptor) errors.acceptor = "Choose who the work is offered to.";
-  let subject: Raw | null = null;
-  if (draft.kind === "assign") {
-    const title = draft.title.trim();
-    const description = draft.description.trim();
-    if (!title) errors.title = "Say what the work is, in a title.";
-    else subject = { proposed: { title, ...(description ? { description } : {}) } };
-  } else {
-    const itemId = draft.itemId.trim();
-    if (!itemId) errors.item = "Choose the item to hand over.";
-    else if (draft.itemRevision === null) errors.item = "The console did not show this item's version, so it cannot be offered. Read the item again.";
-    else subject = { item: { item_id: itemId, item_revision: draft.itemRevision } };
-  }
-  const terms: Raw = {};
-  if (draft.offerExpiresAtMs !== null) {
-    if (!Number.isFinite(draft.offerExpiresAtMs) || draft.offerExpiresAtMs <= nowMs) errors.offer_expires_at = "The time the offer stands until must be later than now.";
-    else terms.offer_expires_at = new Date(draft.offerExpiresAtMs).toISOString();
-  }
-  const lease = draft.holderLeaseSeconds.trim();
-  if (lease) {
-    if (!/^[1-9][0-9]*$/.test(lease) || !(Number(lease) <= MAX_HOLDER_LEASE_SECONDS)) errors.holder_lease_seconds = LEASE_OUT_OF_BOUNDS;
-    else terms.holder_lease_seconds = Number(lease);
-  }
-  const note = draft.note.trim();
-  if (note) terms.note = note;
-  if (Object.keys(errors).length > 0 || !subject) return { ok: false, errors };
-  const content: Raw = {
-    kind: draft.kind,
-    acceptor: { kind: "member", member: acceptor },
-    subject,
-    ...(Object.keys(terms).length ? { terms } : {}),
-  };
-  const operationKey = keyOf(key, content);
-  if (!operationKey) return { ok: false, errors: {}, why: NO_KEY };
-  return { ok: true, params: { operation_key: operationKey, ...content } };
-}
-
-/** What the offer form says of the time it states, before the offer is
- * sent: the instant itself. Null where the form states none. */
-export function offerStatedTimeWords(draft: Pick<OfferDraft, "offerExpiresAtMs">, formatTime: (ms: number) => string): string | null {
-  return draft.offerExpiresAtMs === null || !Number.isFinite(draft.offerExpiresAtMs)
-    ? null
-    : `The offer stands until ${formatTime(draft.offerExpiresAtMs)}. After that it can no longer be accepted.`;
 }
 
 // ---------------------------------------------------------------------------
@@ -997,7 +906,6 @@ export function parseWorkOrderOutcome(value: unknown): WorkOrderOutcome | null {
  * receipt gives the order. A write has the one state it leads to; the end
  * of an accepted order has two, and the receipt says which. */
 const DONE_WORDS: Readonly<Record<WorkOrderWrite, Readonly<Record<string, string>>>> = {
-  offer: { offered: "The work was offered. It waits for the acceptor's answer." },
   accept: { accepted: "Accepted. You hold the item under this work order." },
   decline: { declined: "Declined." },
   withdraw: { withdrawn: "Withdrawn. The offer no longer stands." },
@@ -1028,7 +936,7 @@ export const WORK_ORDER_KEY_CONFLICT = "The host already took another request un
 
 /**
  * What the console says of an outcome. `orderId` is the order the write
- * named (none for an offer, which names no order). A committed or replayed
+ * named. A committed or replayed
  * answer is said as done only where its receipt is of that order and gives
  * a state the write leads to; `settled` says whether the console knows what
  * came of the act (it does not for a receipt that does not match).
@@ -1142,7 +1050,7 @@ export const FORM_VALUE_NOT_TAKEN_WORDS = "The host did not take a value of the 
 export const FORM_VALUE_NOT_TAKEN_NO_DETAIL_WORDS = "The host did not take a value of the form. Nothing was changed: check the values, then send it again.";
 
 /** The writes that carry what a person typed. */
-const WRITES_WITH_TYPED_VALUES: readonly WorkOrderWrite[] = ["offer", "decline", "close"];
+const WRITES_WITH_TYPED_VALUES: readonly WorkOrderWrite[] = ["decline", "close"];
 
 function gatewayKindOf(refusal: WorkOrderRefusal): string {
   if (wordsOf(GATEWAY_WORDS, refusal.kind)) return refusal.kind;
@@ -1198,11 +1106,6 @@ export const REFUSALS_WITH_A_SENTENCE: readonly string[] = [...Object.keys(REFUS
 /** Where the same code says another thing of one write: the caller is the
  * party the plain sentence names, or the write stands on another fact. */
 const REFUSAL_WORDS_OF_A_WRITE: Readonly<Partial<Record<WorkOrderWrite, Readonly<Record<string, string>>>>> = {
-  offer: {
-    item_revision_moved: "The item changed since this form showed it. Nothing was changed: read the item again, then offer it as it is now.",
-    old_owner_mismatch: "You do not hold this item, so you cannot hand it over. Nothing was changed.",
-    old_owner_lease_expired: "Your hold on this item has run out, so you cannot hand it over. Nothing was changed.",
-  },
   accept: {
     attention_target_occupied: "You are attending to other work now. Nothing was changed: try again later.",
   },
@@ -1255,6 +1158,14 @@ export const WORK_ORDERS_READ_REFUSED = "The host did not answer this read of wo
  * be offered or changed there, and the panel offers no write. */
 export function workOrdersUnavailableBy(refusal: WorkOrderRefusal): boolean {
   return refusal.origin === "gateway" && gatewayKindOf(refusal) === "workgraph_unavailable";
+}
+
+/** Whether a refused read says that the host's access settings do not let
+ * the caller make it (the gateway's own answer, told by its kind or its
+ * code). The list of every order is refused so to a caller that is no
+ * operator at the door that was asked. */
+export function workOrdersAccessDeniedBy(refusal: WorkOrderRefusal): boolean {
+  return refusal.origin === "gateway" && gatewayKindOf(refusal) === "access_denied";
 }
 
 export function workOrderReadRefusalWords(refusal: WorkOrderRefusal): string {

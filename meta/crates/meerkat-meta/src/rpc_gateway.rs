@@ -28901,14 +28901,16 @@ mod gateway_session_not_held_jobs_tests {
 
         /// Collect this thread's log lines at WARN and above until the guard is
         /// dropped.
-        fn collect(&self) -> tracing::subscriber::DefaultGuard {
-            tracing::subscriber::set_default(
+        fn collect(&self) -> (tracing::subscriber::DefaultGuard, tracing::Dispatch) {
+            let anchor = crate::test_diagnostics::capture_anchor();
+            let guard = tracing::subscriber::set_default(
                 tracing_subscriber::fmt()
                     .with_writer(self.clone())
                     .with_ansi(false)
                     .with_max_level(tracing::Level::WARN)
                     .finish(),
-            )
+            );
+            (guard, anchor)
         }
     }
 
@@ -28932,6 +28934,33 @@ mod gateway_session_not_held_jobs_tests {
         fn make_writer(&'a self) -> Self::Writer {
             self.clone()
         }
+    }
+
+    #[test]
+    fn recovery_log_capture_records_a_callsite_another_thread_reached_first() {
+        const PROBE: &str = "job recovery warning capture probe";
+        const BELOW_WARN: &str = "job recovery capture excludes info";
+
+        fn warn_probe() {
+            tracing::warn!("{PROBE}");
+        }
+
+        let logged = Logged::default();
+        let _logging = logged.collect();
+        std::thread::spawn(|| {
+            tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
+                warn_probe();
+                tracing::callsite::rebuild_interest_cache();
+            });
+        })
+        .join()
+        .expect("the callsite probe thread completes");
+        warn_probe();
+        tracing::info!("{BELOW_WARN}");
+
+        let text = logged.text();
+        assert_eq!(text.matches(PROBE).count(), 1, "{text}");
+        assert!(!text.contains(BELOW_WARN), "{text}");
     }
 
     /// Which of the two listed sessions the session service does not hold.

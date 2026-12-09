@@ -16193,6 +16193,121 @@ async fn model_routing_status_proves_finite_turn_and_operation_precedence() {
     assert!(consumed.active_turn_override.is_none());
 }
 
+/// A consumed finite switch turn leaves its request id in the machine's
+/// State: the restore effect names the request it restored, and an effect
+/// reads the State the arm's updates leave. The routing status shows nothing
+/// of it. It reads the turn's request id only under a present turn override
+/// id, so after the restore it is the status of a session that was never
+/// switched.
+#[tokio::test]
+async fn model_routing_status_shows_no_request_after_a_consumed_finite_switch_turn() {
+    let adapter = Arc::new(MeerkatMachine::ephemeral());
+    let session_id = SessionId::new();
+    adapter
+        .register_session(session_id.clone())
+        .await
+        .expect("register session");
+    <MeerkatMachine as SessionServiceRuntimeExt>::configure_model_routing_baseline(
+        &adapter,
+        &session_id,
+        model("baseline"),
+        true,
+    )
+    .await
+    .expect("baseline should be configured");
+    let never_switched =
+        <MeerkatMachine as SessionServiceRuntimeExt>::session_model_routing_status(
+            &adapter,
+            &session_id,
+        )
+        .await
+        .expect("status should project");
+
+    let switch = finite_switch_request(
+        111,
+        "turn-target",
+        meerkat_core::image_generation::FiniteScopedTurnDuration::OneTurn,
+    );
+    let request_id = switch.request_id;
+    <MeerkatMachine as SessionServiceRuntimeExt>::request_switch_turn(
+        &adapter,
+        &session_id,
+        switch,
+    )
+    .await
+    .expect("finite switch_turn should be admitted");
+    <MeerkatMachine as SessionServiceRuntimeExt>::admit_model_routing_assistant_turn(
+        &adapter,
+        &session_id,
+    )
+    .await
+    .expect("assistant-turn boundary should activate the finite override");
+    let active = <MeerkatMachine as SessionServiceRuntimeExt>::session_model_routing_status(
+        &adapter,
+        &session_id,
+    )
+    .await
+    .expect("status should project");
+    let shown = active
+        .active_turn_override
+        .as_ref()
+        .map(|summary| &summary.kind);
+    assert!(
+        matches!(
+            shown,
+            Some(meerkat_core::image_generation::ScopedModelOverrideKind::FiniteSwitchTurn {
+                request_id: id,
+                ..
+            }) if *id == request_id
+        ),
+        "an active finite override shows its request: {shown:?}"
+    );
+
+    <MeerkatMachine as SessionServiceRuntimeExt>::admit_model_routing_assistant_turn(
+        &adapter,
+        &session_id,
+    )
+    .await
+    .expect("the next assistant turn should consume the one-turn override");
+    {
+        let authority = adapter
+            .session_dsl_authority(&session_id)
+            .await
+            .expect("a registered session has an authority");
+        let authority = authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = authority.state();
+        assert_eq!(
+            state.model_routing_turn_override_id, None,
+            "the consumed override is gone from the State"
+        );
+        assert_eq!(
+            state
+                .model_routing_turn_request_id
+                .as_deref()
+                .and_then(|key| uuid::Uuid::parse_str(key).ok()),
+            Some(request_id.0),
+            "the State keeps the id of the request its restore effect named"
+        );
+    }
+    let consumed = <MeerkatMachine as SessionServiceRuntimeExt>::session_model_routing_status(
+        &adapter,
+        &session_id,
+    )
+    .await
+    .expect("status should project");
+    assert_eq!(
+        consumed, never_switched,
+        "after the restore the status is that of a session that was never switched"
+    );
+    let text = serde_json::to_string(&consumed).expect("the status serializes");
+    assert!(
+        !text.contains(&request_id.0.to_string()),
+        "no field of the status carries the consumed request id: {text}"
+    );
+}
+
 #[tokio::test]
 async fn model_routing_denials_cover_approval_and_scoped_nesting_guards() {
     let adapter = Arc::new(MeerkatMachine::ephemeral());

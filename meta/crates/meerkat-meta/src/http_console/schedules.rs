@@ -1241,7 +1241,18 @@ impl crate::console_schedules::ConsoleScheduleDoor for ConsoleSendDoor {
     /// identity-first send or the member lane, deduplicated under
     /// `delivery_key` in the sender's send scope, so a redelivered occurrence
     /// never sends twice.
-    async fn send(&self, send: &ConsoleScheduledSend, delivery_key: &str) -> Result<(), String> {
+    ///
+    /// With `fire`, the lane that makes the send has the fire read against
+    /// the member it found for it, before it reserves or records anything
+    /// ([`crate::schedule_wiring::ConsoleFire`]), over the journal of this
+    /// send path's mob. A fire that read does not let through is not sent,
+    /// and the answer carries what the read said.
+    async fn send(
+        &self,
+        send: &ConsoleScheduledSend,
+        delivery_key: &str,
+        fire: Option<crate::schedule_wiring::ConsoleFireOf>,
+    ) -> Result<(), String> {
         // This send path reaches the agents of its runtime's mob. A send to
         // an agent of another mob is never delivered to the agent of the
         // same name here. The door's runtime is the launch mob's wrapper
@@ -1268,6 +1279,10 @@ impl crate::console_schedules::ConsoleScheduleDoor for ConsoleSendDoor {
             sender.principal(),
             private_owner_key.as_deref(),
         );
+        // The fire's read, over the journal of the mob this send path
+        // serves: the lane that makes the send asks it about the member it
+        // found.
+        let fire = fire.map(|fire| Arc::new(fire.over(self.runtime.handle().observer())));
         let governance = ConsoleSendGovernance {
             ingress: self.governed_ingress.current(),
             human: None,
@@ -1280,6 +1295,7 @@ impl crate::console_schedules::ConsoleScheduleDoor for ConsoleSendDoor {
             served_mob: ServedMob::default(),
             // A scheduled send is ordinary work: it carries no urgent notice.
             operator_notice: super::ConsoleSendNotice::Unmarked,
+            fire: fire.clone(),
         };
         let request = ConsoleSendRequest {
             identity: send.identity.clone(),
@@ -1298,15 +1314,20 @@ impl crate::console_schedules::ConsoleScheduleDoor for ConsoleSendDoor {
             identity_runtime: self.identity_runtime.as_ref(),
             console_events: Some(&self.console_events),
         };
-        Box::pin(send_as_admitted_console_caller(
+        let sent = Box::pin(send_as_admitted_console_caller(
             &path,
             Some(&access_view),
             &governance,
             request,
         ))
-        .await
-        .map(|_accepted| ())
-        .map_err(|error| scheduled_send_failure(&error))
+        .await;
+        // A fire its lane's read did not let through was not sent: the
+        // answer is what that read said, whatever the lane answered with.
+        if let Some(why) = fire.as_ref().and_then(|fire| fire.not_sent()) {
+            return Err(why);
+        }
+        sent.map(|_accepted| ())
+            .map_err(|error| scheduled_send_failure(&error))
     }
 }
 

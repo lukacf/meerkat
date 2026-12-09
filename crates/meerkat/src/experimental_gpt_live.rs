@@ -19151,12 +19151,19 @@ mod tests {
         }
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
         let writer = SharedLog(Arc::clone(&log));
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::WARN)
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let make_subscriber = |writer: SharedLog| {
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish()
+        };
+        // Keep a second dispatcher of the same concrete subscriber type alive:
+        // first registration on another thread must not cache no interest.
+        let _anchor = tracing::Dispatch::new(make_subscriber(SharedLog(Arc::new(
+            std::sync::Mutex::new(Vec::new()),
+        ))));
+        let _subscriber = tracing::subscriber::set_default(make_subscriber(writer));
 
         let transport = ExperimentalGptLiveWebrtcTransport::new();
         let binding = ProviderWebrtcBinding::new(
@@ -19198,6 +19205,31 @@ mod tests {
         assert!(text.contains("unmeasured_seals=Some(0)"), "{text:?}");
         assert!(text.contains("pending_projection=0"), "{text:?}");
         assert!(text.contains("forced-retirement-with-backlog"), "{text:?}");
+
+        // A callsite first reached on an unsubscribed thread must still be
+        // visible to this capture on its own thread.
+        fn capture_probe() {
+            tracing::warn!(
+                "facade capture probe: a_retired_pump_reports_the_observations_it_drops"
+            );
+        }
+        std::thread::spawn(capture_probe)
+            .join()
+            .expect("unsubscribed capture probe");
+        capture_probe();
+        let captured = String::from_utf8(
+            log.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+        )
+        .expect("capture probe is text");
+        assert_eq!(
+            captured
+                .matches("facade capture probe: a_retired_pump_reports_the_observations_it_drops")
+                .count(),
+            1,
+            "the capture sees the probe exactly once: {captured}"
+        );
     }
 
     /// #1821 diagnostics: a watched live await that stays pending is reported
@@ -19221,12 +19253,40 @@ mod tests {
         }
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
         let writer = SharedLog(Arc::clone(&log));
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::WARN)
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let make_subscriber = |writer: SharedLog| {
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish()
+        };
+        // Keep a second dispatcher of the same concrete subscriber type alive:
+        // first registration on another thread must not cache no interest.
+        let _anchor = tracing::Dispatch::new(make_subscriber(SharedLog(Arc::new(
+            std::sync::Mutex::new(Vec::new()),
+        ))));
+        let _subscriber = tracing::subscriber::set_default(make_subscriber(writer));
+        // Register the actual slow-await callsites from another thread
+        // while this capture is installed. Its warning must not decide
+        // whether this row sees its own later warnings.
+        std::thread::spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .expect("the unsubscribed thread's runtime")
+                .block_on(async {
+                    meerkat_core::slow_await::warn_if_slow(
+                        &meerkat_live::LiveChannelId::new("unsubscribed-stalled-channel"),
+                        "unsubscribed first await",
+                        Box::pin(tokio::time::sleep(std::time::Duration::from_secs(8))),
+                    )
+                    .await;
+                });
+        })
+        .join()
+        .expect("the unsubscribed slow await finished");
+
         let channel = meerkat_live::LiveChannelId::new("stalled-pump-channel");
 
         meerkat_core::slow_await::warn_if_slow(

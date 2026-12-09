@@ -36,7 +36,12 @@ impl ConsoleScheduleDoor for APersonDecides {
         false
     }
 
-    async fn send(&self, _send: &ConsoleScheduledSend, _delivery_key: &str) -> Result<(), String> {
+    async fn send(
+        &self,
+        _send: &ConsoleScheduledSend,
+        _delivery_key: &str,
+        _fire: Option<crate::schedule_wiring::ConsoleFireOf>,
+    ) -> Result<(), String> {
         Ok(())
     }
 }

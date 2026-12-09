@@ -3140,6 +3140,8 @@ rust_test(
         "tests/transition_arm_exclusivity/live_supersession_controls.rs",
         "tests/transition_arm_exclusivity/map_congruence_controls.rs",
         "tests/transition_arm_exclusivity/placed_completion_custody_controls.rs",
+        "tests/transition_arm_exclusivity/placed_kickoff_custody_controls.rs",
+        "tests/transition_arm_exclusivity/present_option_controls.rs",
         "tests/transition_arm_exclusivity/remote_turn_custody_controls.rs",
     ],
     visibility = ["//visibility:public"],

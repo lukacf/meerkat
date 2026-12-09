@@ -131,8 +131,17 @@ pub(crate) fn gating_ids_unavailable_rpc_error(
     }
 }
 
+/// The `data.kind` of the refusal of a `gating/decide` made as another
+/// approver than the one the request names
+/// ([`GatingDecideError::ApproverMismatch`]).
+pub(crate) const APPROVER_MISMATCH_KIND: &str = "approver_mismatch";
+
 /// JSON-RPC error for a failed `gating/decide`: owner infrastructure failures
-/// are internal errors; everything else is invalid params, as before.
+/// are internal errors; everything else is invalid params, as before. A
+/// decision made as another approver than the one the request names carries
+/// its kind in `data` ([`APPROVER_MISMATCH_KIND`]) and nothing else: the
+/// sentence names both ids, as it always did, and a caller that tells the
+/// refusal apart reads the kind, not the sentence.
 pub(super) fn gating_decide_rpc_error(err: GatingParamsError) -> JsonRpcError {
     match err {
         GatingParamsError::Decision(GatingDecideError::IdsUnavailable(reason)) => {
@@ -141,7 +150,11 @@ pub(super) fn gating_decide_rpc_error(err: GatingParamsError) -> JsonRpcError {
         err => JsonRpcError {
             code: -32602,
             message: format!("Invalid params: {}", err.message()),
-            data: None,
+            data: matches!(
+                err,
+                GatingParamsError::Decision(GatingDecideError::ApproverMismatch { .. })
+            )
+            .then(|| serde_json::json!({ "kind": APPROVER_MISMATCH_KIND })),
         },
     }
 }

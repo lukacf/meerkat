@@ -78,6 +78,10 @@ const HANDLER_FILES: &[(&str, &str)] = &[
         include_str!("operator_methods.rs"),
     ),
     ("rpc/params.rs", include_str!("params.rs")),
+    (
+        "rpc/pending_promotion_methods.rs",
+        include_str!("pending_promotion_methods.rs"),
+    ),
     ("rpc/purge_methods.rs", include_str!("purge_methods.rs")),
     (
         "rpc/question_set_methods.rs",
@@ -112,6 +116,7 @@ const HANDLER_FILES: &[(&str, &str)] = &[
         "rpc/topology_methods.rs",
         include_str!("topology_methods.rs"),
     ),
+    ("rpc/verdict_methods.rs", include_str!("verdict_methods.rs")),
     (
         "rpc/work_order_exchange_methods.rs",
         include_str!("work_order_exchange_methods.rs"),
@@ -2469,14 +2474,16 @@ fn literal_bindings(lines: &[&str], open: usize) -> std::collections::BTreeMap<S
 /// gives the launch mob's entry the three services a request needs beside
 /// the mob's identity context: nothing, when it gives them once, before it
 /// builds the context it hands the stdio dispatch, and by the bindings that
-/// context carries.
+/// context carries. The launch is the file's production code: a test
+/// module of the file that builds a dispatch context for a runtime it boots
+/// itself is not read.
 fn launch_request_services_findings(source: &str) -> Vec<String> {
     const SERVICES: [&str; 3] = [
         "agent_memory_provider",
         "compaction_floors",
         "transcript_edit_service",
     ];
-    let code = code_only(source);
+    let code = without_test_modules(&code_only(source));
     let lines: Vec<&str> = code.lines().collect();
     let opening = |text: &str| -> Vec<usize> {
         (0..lines.len())

@@ -4572,58 +4572,23 @@ impl ExperimentalLiveDelegationCoordinator {
                 "client delegation final does not match the exact started turn".to_string(),
             );
         }
-        let provider_correlation =
-            OpaqueProviderCorrelation::new(delegation.adapter_key(), turn.adapter_key())
-                .map_err(|error| error.to_string())?;
-        let correlation = LiveUserTurnCorrelation::new(
-            provider_binding.channel_id().clone(),
-            started.interaction_id(),
-            provider_correlation,
-        )
-        .map_err(|error| error.to_string())?;
-        let runtime_binding = self
-            .runtime
-            .live_delegation_runtime_binding(
-                provider_binding.session_id(),
-                correlation.channel_id(),
-            )
+        // The joined delegation is the provider's terminal observation for
+        // the channel's open user turn whether or not the delegation itself
+        // can be admitted. A delegation that is refused (it carries no
+        // request, or the machine refuses its admission) fails closed on its
+        // own; the turn it ended is still over, so the channel admits the
+        // turns that follow it.
+        let (operation, provisional, runtime_binding) = match self
+            .admit_joined_delegation(&started, turn, delegation, final_transcript)
             .await
-            .map_err(|error| error.to_string())?;
-        if runtime_binding.fence_token() != provider_binding.runtime_fence().get()
-            || runtime_binding.generation() != provider_binding.runtime_generation().get()
         {
-            return Err("delegation observation has a stale runtime binding".to_string());
-        }
-        let operation = ExactOperationIdentity::for_domain(OperationId::new(), correlation);
-        let provisional = ProvisionalLiveHandoff::new(
-            operation.domain_correlation().clone(),
-            final_transcript,
-            LiveHandoffInputProvenance::ProvisionalTranscriptSnapshot,
-        )
-        .map_err(|error| error.to_string())?;
-        // The provider can start its assistant acknowledgement immediately
-        // after the joined delegation turn. Admit the exact provisional join
-        // while the generated interaction is still active, then close the
-        // conversational turn. Earlier delegations on this channel keep
-        // running: arrival never cancels or supersedes them. Canonical
-        // transcript reconciliation and all executor authority remain
-        // control-owned below.
-        #[cfg(test)]
-        {
-            let gate = self
-                .delegation_admission_gate_for_test
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
-            if let Some((entered, resume)) = gate {
-                let _ = entered.send(());
-                let _ = resume.await;
+            Ok(admitted) => admitted,
+            Err(refusal) => {
+                self.end_user_turn_of_refused_delegation(observation, &channel_key)
+                    .await;
+                return Err(refusal);
             }
-        }
-        self.runtime
-            .admit_live_delegation(&runtime_binding, &operation, &provisional)
-            .await
-            .map_err(|error| error.to_string())?;
+        };
         let finished = self
             .runtime
             .observe_live_provider_turn_finished(observation)
@@ -4707,6 +4672,108 @@ impl ExperimentalLiveDelegationCoordinator {
         }
         self.runtime.wake_live_context_outbox(finished.binding());
         Ok(())
+    }
+
+    /// Admit the client delegation the provider joined to the channel's open
+    /// user turn `started`: build its exact provisional handoff from the
+    /// turn's final transcript and admit it while the turn's interaction is
+    /// still active. A refusal (a transcript without words is no request; the
+    /// machine refuses the admission) admits nothing.
+    async fn admit_joined_delegation(
+        &self,
+        started: &meerkat_runtime::meerkat_machine::LiveProviderTurnStartedAuthority,
+        turn: &LiveSidebandTurnRef,
+        delegation: &LiveSidebandDelegationRef,
+        final_transcript: &str,
+    ) -> Result<
+        (
+            ExactOperationIdentity<LiveUserTurnCorrelation>,
+            ProvisionalLiveHandoff,
+            meerkat_runtime::live_execution::LiveDelegationRuntimeBinding,
+        ),
+        String,
+    > {
+        let provider_correlation =
+            OpaqueProviderCorrelation::new(delegation.adapter_key(), turn.adapter_key())
+                .map_err(|error| error.to_string())?;
+        let correlation = LiveUserTurnCorrelation::new(
+            started.binding().channel_id().clone(),
+            started.interaction_id(),
+            provider_correlation,
+        )
+        .map_err(|error| error.to_string())?;
+        let runtime_binding = self
+            .runtime
+            .live_delegation_runtime_binding(
+                started.binding().session_id(),
+                correlation.channel_id(),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        if runtime_binding.fence_token() != started.binding().fence_token()
+            || runtime_binding.generation() != started.binding().generation()
+        {
+            return Err("delegation observation has a stale runtime binding".to_string());
+        }
+        let operation = ExactOperationIdentity::for_domain(OperationId::new(), correlation);
+        let provisional = ProvisionalLiveHandoff::new(
+            operation.domain_correlation().clone(),
+            final_transcript,
+            LiveHandoffInputProvenance::ProvisionalTranscriptSnapshot,
+        )
+        .map_err(|error| error.to_string())?;
+        // The provider can start its assistant acknowledgement immediately
+        // after the joined delegation turn. Admit the exact provisional join
+        // while the generated interaction is still active; the caller then
+        // closes the conversational turn. Earlier delegations on this channel
+        // keep running: arrival never cancels or supersedes them. Canonical
+        // transcript reconciliation and all executor authority remain
+        // control-owned.
+        #[cfg(test)]
+        {
+            let gate = self
+                .delegation_admission_gate_for_test
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some((entered, resume)) = gate {
+                let _ = entered.send(());
+                let _ = resume.await;
+            }
+        }
+        self.runtime
+            .admit_live_delegation(&runtime_binding, &operation, &provisional)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok((operation, provisional, runtime_binding))
+    }
+
+    /// End the provider user turn a refused client delegation was joined to.
+    /// The machine completes the exact turn, as it does for a turn a speaker
+    /// change finished, and the local started-turn projection goes with it.
+    /// A turn the machine does not complete (its channel unbound under the
+    /// observation) keeps its projection: the channel's close settles both.
+    async fn end_user_turn_of_refused_delegation(
+        &self,
+        observation: &LiveSidebandObservation,
+        channel_key: &ActiveChannelKey,
+    ) {
+        match self
+            .runtime
+            .observe_live_provider_turn_finished(observation)
+            .await
+        {
+            Ok(finished) => {
+                self.active_user_turns.lock().await.remove(channel_key);
+                self.runtime.wake_live_context_outbox(finished.binding());
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "the user turn a refused live delegation was joined to could not be ended"
+                );
+            }
+        }
     }
 
     /// Client-context capability only. The provider-final transcript remains

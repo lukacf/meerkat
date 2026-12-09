@@ -2967,10 +2967,19 @@ pub fn router(state: AppState) -> Router {
         .route("/sessions/{id}/system_context", post(append_system_context))
         .route("/sessions/{id}/system_prompt", post(update_system_prompt))
         .route("/sessions/{id}/messages", post(continue_session))
-        .route("/sessions/{id}/external-events", post(post_external_event))
+        .route(
+            "/sessions/{id}/external-events",
+            post(post_external_event).route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                webhook_secret_before_body,
+            )),
+        )
         .route(
             "/sessions/{id}/peer-response-terminal",
-            post(post_peer_response_terminal),
+            post(post_peer_response_terminal).route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                webhook_secret_before_body,
+            )),
         )
         .route("/sessions/{id}/events", get(session_events))
         .route("/schedule/tools", get(schedule_tools))
@@ -4435,17 +4444,77 @@ struct RestSessionExternalEventBody {
 
 use meerkat_contracts::wire::RestPeerResponseTerminalRequest as RestPeerResponseTerminalBody;
 
+/// Test support: which webhook requests reached their handler.
+///
+/// A handler runs only after its extractors did, the JSON body among them,
+/// so a request that is not on record here had no body parsed. A row names
+/// its request with the [`HEADER`](webhook_handler_probe::HEADER) header.
+#[cfg(test)]
+pub(crate) mod webhook_handler_probe {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock, PoisonError};
+
+    /// The header a row names its request with.
+    pub(crate) const HEADER: &str = "x-test-webhook-probe";
+
+    fn reached() -> &'static Mutex<HashSet<String>> {
+        static REACHED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+        REACHED.get_or_init(|| Mutex::new(HashSet::new()))
+    }
+
+    /// Called first thing by each webhook handler.
+    pub(crate) fn handler_entered(headers: &axum::http::HeaderMap) {
+        if let Some(name) = headers.get(HEADER).and_then(|value| value.to_str().ok()) {
+            reached()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(name.to_owned());
+        }
+    }
+
+    /// Whether the request a row named `name` reached its handler.
+    pub(crate) fn reached_handler(name: &str) -> bool {
+        reached()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(name)
+    }
+}
+
+/// Checks a webhook's secret before the request reaches its handler.
+///
+/// The two webhook routes carry this as a layer of their `POST` handler, so
+/// the check runs before any extractor of the handler does, the JSON body
+/// among them: a `POST` without the configured secret is answered `401`
+/// whatever its body holds, and its body is never read. With no secret
+/// configured every request passes, as it does in the handlers' own check.
+/// A request by another method does not reach this check: the route answers
+/// it `405`, naming the method it takes.
+async fn webhook_secret_before_body(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if let Err(message) = webhook::verify_webhook(request.headers(), &state.webhook_auth) {
+        return ApiError::Unauthorized(message.to_string()).into_response();
+    }
+    next.run(request).await
+}
+
 /// Queue an external event into the runtime without waking an idle session.
 ///
 /// Authentication is controlled by `RKAT_WEBHOOK_SECRET` env var:
 /// - If not set: no authentication (suitable for localhost/dev)
-/// - If set: requires `X-Webhook-Secret` header with matching value
+/// - If set: requires `X-Webhook-Secret` header with matching value, which
+///   is checked before the body is read
 async fn post_external_event(
     State(state): State<AppState>,
     Path(id): Path<String>,
     headers: axum::http::HeaderMap,
     Json(body): Json<RestSessionExternalEventBody>,
 ) -> Result<(StatusCode, Json<Value>), Response> {
+    #[cfg(test)]
+    webhook_handler_probe::handler_entered(&headers);
     // Webhook auth resolved once at startup, stored in AppState.
     webhook::verify_webhook(&headers, &state.webhook_auth)
         .map_err(|msg| ApiError::Unauthorized(msg.to_string()).into_response())?;
@@ -4490,6 +4559,8 @@ async fn post_peer_response_terminal(
     headers: axum::http::HeaderMap,
     Json(body): Json<RestPeerResponseTerminalBody>,
 ) -> Result<(StatusCode, Json<Value>), Response> {
+    #[cfg(test)]
+    webhook_handler_probe::handler_entered(&headers);
     webhook::verify_webhook(&headers, &state.webhook_auth)
         .map_err(|msg| ApiError::Unauthorized(msg.to_string()).into_response())?;
 
@@ -10052,6 +10123,7 @@ mod tests {
     mod copilot_sign_in_at_the_door_tests;
     mod default_context_root_tests;
     mod served_hosts_tests;
+    mod webhook_secret_order_tests;
     use futures::stream;
     use meerkat::{OccurrenceFailureClass, OccurrencePhase, ScheduleId};
     use meerkat_client::{LlmDoneOutcome, LlmError, LlmEvent, LlmRequest};

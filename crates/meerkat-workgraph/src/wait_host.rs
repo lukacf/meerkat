@@ -43,7 +43,10 @@ pub enum WorkWaitWakeTargetKind {
     /// A mob member, named by its [`WorkOwnerKey::mob_agent`] key.
     MobAgentOwner,
     /// Any other owner key: a principal, a label, a mob, or an agent key
-    /// that is not a mob member's.
+    /// that is not in a mob member's form (one that holds a name alone). A
+    /// host may still wake the member such a name names, where it can say
+    /// which member that is; the kind is read from the key's form and says
+    /// nothing of it.
     OtherOwner,
 }
 
@@ -85,8 +88,12 @@ impl WorkWaitWakeTargetKind {
 pub enum WorkWaitWakeDelivery {
     /// This host delivers the wake when it is owed.
     Delivered,
-    /// This host cannot reach the recipient: the wake is recorded as owed
-    /// and stays owed until a host that can reach the recipient delivers it.
+    /// This host cannot reach a recipient of this form: the wake is recorded
+    /// as owed and stays owed until a host that can reach the recipient
+    /// delivers it. One form has an end: an agent key that holds a name
+    /// alone is woken where a host can say which member it names, and its
+    /// wake otherwise ends as undeliverable once the wait's deadline plus
+    /// [`crate::WORK_WAIT_OWNER_NOT_FOUND_AGE`] has passed.
     OwedOnly,
 }
 
@@ -114,8 +121,12 @@ pub struct WorkWaitTimerArmed {
     pub timer_schedule_id: String,
     /// Whether this host can deliver the waiter's wake.
     pub waiter_wake: WorkWaitWakeDelivery,
-    /// The kinds of recipient this host delivers wakes to. A wake for any
-    /// other kind stays owed.
+    /// The kinds of recipient this host delivers wakes to by the form of
+    /// their key. A wake for a recipient of any other kind stays owed, with
+    /// one exception: an agent key that holds a name alone is woken where
+    /// the host can say which member it names, and its wake otherwise ends
+    /// as undeliverable at the wait's deadline plus
+    /// [`crate::WORK_WAIT_OWNER_NOT_FOUND_AGE`].
     pub delivered_recipient_kinds: Vec<WorkWaitWakeTargetKind>,
 }
 
@@ -443,10 +454,52 @@ impl WorkWaitHost {
     /// reduced wake. A recipient whose membership cannot be read belongs to
     /// no audience: it may receive the cause of an ordinary wait on a public
     /// item, but not checklist-wide facts on a store that keeps audiences.
-    async fn as_its_recipient_is_given(
+    async fn as_its_recipient_is_given(&self, wait: &WorkWait, wake: WorkWaitWake) -> WorkWaitWake {
+        self.as_a_reader_is_given(&wait.realm_id, &wait.namespace, wait.on, wake, None)
+            .await
+    }
+
+    /// An owed wake as the owner `reader` may be told it besides the
+    /// recipient the wait's record names.
+    ///
+    /// For a host that delivers a wake to somebody the record names by no
+    /// key of its own: the mob member an agent key that holds a name alone
+    /// names. [`Self::owed_wakes`] judged the wake for the recorded
+    /// recipient. This judges it once more, the same way, as `reader`: by
+    /// the audiences the host gives that key now, bound as its own tool
+    /// calls are. The answer says what both are given and nothing more: a
+    /// reason that withholds the cause is never given back, and a reader
+    /// that is not given the item gets
+    /// [`WorkWaitWakeReason::ItemNotReadable`]. On a store that keeps no
+    /// audiences the wake is answered as it is. Nothing is stored.
+    pub async fn owed_wake_as_also_given_to(
         &self,
-        wait: &WorkWait,
+        owed: &WorkWaitOwedWake,
+        reader: &WorkOwnerKey,
+    ) -> WorkWaitOwedWake {
+        let mut judged = owed.clone();
+        judged.wake = self
+            .as_a_reader_is_given(
+                &owed.realm_id,
+                &owed.namespace,
+                owed.on,
+                judged.wake,
+                Some(reader),
+            )
+            .await;
+        judged
+    }
+
+    /// The one judgment of what a wake tells: for the recipient the wake
+    /// names, or for `reader` in its place. A reason is only ever replaced
+    /// by one that tells less.
+    async fn as_a_reader_is_given(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        on: WorkWaitOn,
         mut wake: WorkWaitWake,
+        reader: Option<&WorkOwnerKey>,
     ) -> WorkWaitWake {
         // The store is asked in the form that keeps a failed read apart
         // from "keeps none": a store that could not say may hold an item
@@ -460,21 +513,22 @@ impl WorkWaitHost {
                     wake_key = %wake.wake_key,
                     "the store could not say whether it keeps named audiences; the wake says only that the wait ended"
                 );
-                wake.reason = WorkWaitWakeReason::DetailsNotReadable;
+                withhold(&mut wake, WorkWaitWakeReason::DetailsNotReadable);
                 return wake;
             }
         }
-        let reader = self.recipient_grant(&wake.recipient).await;
+        let reader = match reader {
+            Some(owner_key) => self.owner_grant(owner_key).await,
+            None => self.recipient_grant(&wake.recipient).await,
+        };
         match self
             .store
-            .reader_is_given_item(&wait.realm_id, &wait.namespace, &wait.item_id, &reader)
+            .reader_is_given_item(realm_id, namespace, &wake.item_id, &reader)
             .await
         {
-            Ok(false) => wake.reason = WorkWaitWakeReason::ItemNotReadable,
-            Ok(true)
-                if !wait.on.is_item() && reader.reads_checklist_waits(|| keeping) != Some(true) =>
-            {
-                wake.reason = WorkWaitWakeReason::DetailsNotReadable;
+            Ok(false) => withhold(&mut wake, WorkWaitWakeReason::ItemNotReadable),
+            Ok(true) if !on.is_item() && reader.reads_checklist_waits(|| keeping) != Some(true) => {
+                withhold(&mut wake, WorkWaitWakeReason::DetailsNotReadable);
             }
             Ok(true) => {}
             Err(error) => {
@@ -483,7 +537,7 @@ impl WorkWaitHost {
                     error = %error,
                     "whether a wake's recipient is given its item could not be decided; withholding wait details"
                 );
-                wake.reason = WorkWaitWakeReason::DetailsNotReadable;
+                withhold(&mut wake, WorkWaitWakeReason::DetailsNotReadable);
             }
         }
         wake
@@ -494,20 +548,36 @@ impl WorkWaitHost {
         &self,
         recipient: &WorkWaitWakeRecipient,
     ) -> crate::WorkGraphAudienceGrant {
-        let Some(host) = &self.recipients else {
-            return crate::WorkGraphAudienceGrant::outside_every_audience();
-        };
-        let bound = match recipient {
+        let session_id = match recipient {
             WorkWaitWakeRecipient::Waiter {
                 target: GoalAttentionTarget::Session { session_id },
-            } => host.for_session_caller(session_id).await,
+            } => session_id,
             WorkWaitWakeRecipient::Waiter {
                 target: GoalAttentionTarget::Owner { owner_key },
             }
             | WorkWaitWakeRecipient::Owner { owner_key } => {
-                host.for_caller(owner_key.clone()).await
+                return self.owner_grant(owner_key).await;
             }
         };
+        let Some(host) = &self.recipients else {
+            return crate::WorkGraphAudienceGrant::outside_every_audience();
+        };
+        Self::grant_of(host.for_session_caller(session_id).await)
+    }
+
+    /// The audiences the host gives the owner `owner_key` now.
+    async fn owner_grant(&self, owner_key: &WorkOwnerKey) -> crate::WorkGraphAudienceGrant {
+        let Some(host) = &self.recipients else {
+            return crate::WorkGraphAudienceGrant::outside_every_audience();
+        };
+        Self::grant_of(host.for_caller(owner_key.clone()).await)
+    }
+
+    /// The audiences of a caller the host bound, and none where it could
+    /// not be bound.
+    fn grant_of(
+        bound: Result<crate::WorkGraphService, WorkGraphError>,
+    ) -> crate::WorkGraphAudienceGrant {
         match bound {
             Ok(bound) => bound.audience_grant().clone(),
             Err(error) => {
@@ -713,12 +783,16 @@ impl WorkWaitHost {
             .map_or(WorkWaitWakeDeliveryOutcome::NotOwed, |(_, outcome)| outcome))
     }
 
-    /// Report, at `observed_at`, that this host holds the recipient of the
-    /// wake a wait owes to `recipient` and will never deliver the wake to
-    /// it: a typed fact this host holds about its own record. Another host
-    /// that serves the same store may still deliver the wake, so it stays
-    /// owed until the wait's deadline plus
-    /// [`crate::WORK_WAIT_OWNER_NOT_FOUND_AGE`] has passed at `observed_at`
+    /// Report, at `observed_at`, that this host will never deliver the wake
+    /// a wait owes to `recipient`. Either it holds the recipient and states
+    /// so by a typed fact about its own record; or the recipient is named
+    /// as a mob member and the host wakes no member for it: a name alone
+    /// under which the mob of the wait's realm holds no one member, or
+    /// which the host no longer resolves, or a holder's member owner key in
+    /// a realm that is not its mob's. Another host that serves the same
+    /// store may still deliver the wake, so it stays owed until the wait's
+    /// deadline plus [`crate::WORK_WAIT_OWNER_NOT_FOUND_AGE`] has passed at
+    /// `observed_at`
     /// ([`WorkWaitWakeDeliveryOutcome::NeverDeliveredHereTooEarly`]); from
     /// then on the report ends it as undeliverable
     /// ([`WorkWaitWakeDeliveryOutcome::EndedUndeliverable`]). A recipient
@@ -773,5 +847,15 @@ impl WorkWaitHost {
             .record_wait_wake_carrier_atomically(realm_id, namespace, wait_id, carrier_schedule_id)
             .await?
             .is_some())
+    }
+}
+
+/// Put `reduced` in the place of a wake's reason, unless the wake already
+/// tells less: a wake that says nothing of its item
+/// ([`WorkWaitWakeReason::ItemNotReadable`]) keeps saying nothing, whoever
+/// it is judged for next.
+fn withhold(wake: &mut WorkWaitWake, reduced: WorkWaitWakeReason) {
+    if wake.reason != WorkWaitWakeReason::ItemNotReadable {
+        wake.reason = reduced;
     }
 }

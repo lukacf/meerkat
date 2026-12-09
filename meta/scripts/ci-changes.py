@@ -260,6 +260,7 @@ LANE_INPUTS = (
     # vocabularies with the SDK's and name the module's directory, the
     # console's tests read its refusal kinds and the family's RPC methods.
     ("crates/meerkat-meta/src/identity_creation/", {"python"}),
+    ("crates/meerkat-meta/src/identity_first/runtime/launch_preview.rs", {"python"}),
     ("crates/meerkat-meta/src/identity_creation/refusal.rs", {"console"}),
     ("crates/meerkat-meta/src/rpc/identity_methods.rs", {"console"}),
     # Console and Python SDK contract tests read the correction wire enums.

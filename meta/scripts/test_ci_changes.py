@@ -774,6 +774,7 @@ class CiChangesTests(unittest.TestCase):
             ("crates/meerkat-meta/src/rpc/mob_methods.rs", {"python"}),
             # Sources the console and flow editor contract tests read.
             ("crates/meerkat-meta/src/ask_user/decide_field.rs", {"python", "console"}),
+            ("crates/meerkat-meta/src/identity_first/runtime/launch_preview.rs", {"python"}),
             ("crates/meerkat-meta/src/rpc/topology_methods.rs", {"python", "console"}),
             ("crates/meerkat-meta/src/unified_runtime/http.rs", {"flow_editor"}),
             ("crates/meerkat-meta/src/rpc_gateway.rs", {"python", "extension_state"}),
@@ -792,7 +793,8 @@ class CiChangesTests(unittest.TestCase):
         # Narrow: neighbours of a backend module are not its inputs.
         for path in ("crates/meerkat-meta/src/http_console_tests/mod.rs", "crates/meerkat-meta/src/rpc_types.rs",
                      "crates/meerkat-meta/src/bin/meta_gateway.rs", "crates/meerkat-meta/src/mobpack_helpers.rs",
-                     "crates/meerkat-meta/src/ask_user/alerts.rs"):
+                     "crates/meerkat-meta/src/ask_user/alerts.rs",
+                     "crates/meerkat-meta/src/identity_first/runtime/launch_preview_tests.rs"):
             with self.subTest(path=path):
                 self.assertEqual(self.lanes(path), RUST_PR_LANES)
 
@@ -824,6 +826,9 @@ class CiChangesTests(unittest.TestCase):
                       "crates/meerkat-meta/src/ask_user/decide_field.rs", reads[("console/", "crates/")])
         self.assertIn("sdk/python/tests/test_role_migrations.py -> "
                       "crates/meerkat-meta/tests/fixtures/role_migrations_init_params.json",
+                      reads[("sdk/python/", "crates/")])
+        self.assertIn("sdk/python/tests/test_identity_launch_preview.py -> "
+                      "crates/meerkat-meta/src/identity_first/runtime/launch_preview.rs",
                       reads[("sdk/python/", "crates/")])
         for (reader, area), found in sorted(reads.items()):
             required = CROSS_AREA_READS.get((reader, area), set())

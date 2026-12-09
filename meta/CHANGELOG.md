@@ -639,6 +639,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - Unchanged: an agent with no seated member and an archived agent are
     members still, and a wake for them stays owed until it can be
     delivered.
+- WorkGraph waits, a holder that is an identity entry with no seated
+  member, where the entry is private to a person, was seated through the
+  mob's own handle (an entry that an identity runtime neither registered
+  nor created) and its member was then retired. Before: its wake ended as
+  `undeliverable` at once. Now: it reads as a holder that names no member:
+  the wait is told, `owner_wake` reads `owed`, and the wake ends as
+  `undeliverable` at the wait's deadline plus seven days. A shared entry
+  of that kind is unchanged: no wake seats it, and its wake stays owed
+  until it can be delivered.
 - **A profile's own prompt bundle must hold each placeholder below the
   comment it opens with.** This concerns a host that loads a distiller or
   hygienist calibration profile from a file (`DistillerProfile::load`,
@@ -1254,6 +1263,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     holder is woken once the mob can say.
   - A waiter is woken as before, whoever it is, and so is a holder that is
     a session. The wake is judged whoever wrote the claim.
+- WorkGraph waits: the wake of a holder seats no agent that is private to a
+  person. This concerns a host whose roster declares an agent private to a
+  person on a mob with an identity runtime. Before, while no member was
+  seated for such an agent, a wait on an item that named it as its holder,
+  by its name or by its member owner key, seated the agent when the wait's
+  deadline passed and gave it a turn as the holder. Now nobody takes a turn
+  and nothing is seated: the wait is told, `owner_wake` reads `owed`, and
+  the wake ends as `undeliverable` at the wait's deadline plus seven days,
+  as for a name or a key that names no member of the mob. A member private
+  to a person in a mob that no lane of the launch serves (a mob a member
+  created) is not woken as a holder either. A shared agent with no seated
+  member is seated and woken once, as before. Where whose an agent is
+  cannot be read now, nothing ends and the host asks again after its pause.
 - Agent memory: a contextual recall reads words with letters outside
   ASCII as whole words, which changes the records it selects for such
   text. Until now every character outside ASCII ended a word. A query made

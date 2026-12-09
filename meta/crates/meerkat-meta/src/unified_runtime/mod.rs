@@ -534,6 +534,10 @@ pub struct UnifiedRuntimeCore {
     /// Sole reconnect task. Probes are observations only and are aborted and
     /// joined before the control listener and mob authority shut down.
     remote_host_reconnect_task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+    /// What the gateway's start found of the trust it is missing, set once
+    /// by the gateway when it became ready and read by `meta/status`. A
+    /// report only: nothing reads it to refuse, repair or send anything.
+    start_missing_trust: std::sync::OnceLock<cross_mob::StartMissingTrust>,
 
     // Optional ABAC enforcement shared by the console/SSE surfaces.
     access_controller: Option<crate::access::AccessController>,
@@ -1295,6 +1299,7 @@ impl UnifiedRuntime {
                 remote_host_lifecycle: std::sync::RwLock::new(None),
                 remote_host_lifecycle_error: std::sync::RwLock::new(None),
                 remote_host_reconnect_task: tokio::sync::Mutex::new(None),
+                start_missing_trust: std::sync::OnceLock::new(),
                 access_controller: None,
                 durable_decisions: crate::durable_decisions::RuntimeDecisions::unavailable(),
                 console_session_fences: crate::auth::session_fence::ConsoleSessionFences::detached(

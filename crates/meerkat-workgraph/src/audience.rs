@@ -489,7 +489,9 @@ impl<'a, O: AudienceObservation> ReaderJudgment<'a, O> {
     /// a row whose key is its event's item; it only spares the payload of
     /// an event that is closed already. `true` gives nothing: the event is
     /// still judged whole. A row filed under no item says nothing either
-    /// way.
+    /// way. Its callers are the SQLite store's reads, which are not built
+    /// for wasm32.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn row_leaves_event_open(&self, item: Option<&str>) -> Result<bool, O::Error> {
         if self.grant.reads_every_audience() {
             return Ok(true);

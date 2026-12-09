@@ -1,0 +1,2068 @@
+#![allow(clippy::expect_used, clippy::panic, clippy::print_stdout)]
+//! Contract: a transition reads the value of a state option only where the
+//! transition itself shows the option to be present.
+//!
+//! `self.field.get("value")` on a state field of type `Option<T>` is a
+//! lenient read. Where the option is absent the three executors of a machine
+//! do not agree: the generated authority takes the default of the payload
+//! type (an empty string, zero), the kernel interpreter refuses the
+//! transition with an evaluation error, and the TLA+ model reads its own
+//! "none" value. A guard's value-projected map read was made strict for the
+//! same reason (#1811); a state option's read was not, in any section.
+//!
+//! This test walks every transition of `canonical_machine_schemas()` in the
+//! order the executors evaluate it and asks, for each such read, whether the
+//! transition proves the option present at that point. What it knows at a
+//! point is a list of cases, each naming options that are present and
+//! options that are absent there; a read is proved when every case holds its
+//! option present.
+//!
+//! * Guards are one conjunction, evaluated in declaration order: a later
+//!   guard, and a later conjunct of the same guard, sees what the earlier
+//!   ones established. `x != None` and `x == Some(..)` establish presence
+//!   (`is_some()` lowers to the first), `x == None` absence. `||` leaves one
+//!   case for each disjunct, and a later test that contradicts a case
+//!   removes it; `!` exchanges the true and the false reading; a boolean
+//!   `if/else` is read as its two paths; a call of a helper the schema
+//!   defines is read as its body with the arguments substituted.
+//! * Updates apply in order to one state. `self.x = Some(..)` makes `x`
+//!   present, `self.x = None` clears it, `self.x = self.y` copies what is
+//!   known of `y`, and any other assignment leaves `x` unknown.
+//! * `if c { .. } else { .. }` in an update list runs its then side with
+//!   what `c` establishes and its else side with what `!c` establishes, and
+//!   leaves the cases of both sides. Inside one expression `&&`, `||` and
+//!   `if/else` evaluate in order and stop early, so
+//!   `x == None || x.get("value") == y` proves its read.
+//! * A loop body and a quantifier body prove their own reads: nothing known
+//!   before the loop counts inside it, and an option the body assigns is
+//!   unknown after it.
+//! * A helper's arguments are evaluated before its body, so a read inside an
+//!   argument is judged at the call site; a read of a parameter is judged in
+//!   the body with the caller's knowledge. A native helper (typed Rust
+//!   beside the definition) takes its arguments as values and holds no
+//!   lenient read: only its arguments are judged.
+//! * An effect payload reads the state the updates leave. It is judged
+//!   against that state, never against the guards alone.
+//!
+//! A read of an option that an update of the same transition has just
+//! cleared is refused outright: no declared invariant can make it present,
+//! and the baseline cannot accept it. `RestoreConsumedFiniteSwitchTurn` had
+//! that shape (its effect read the request id its update had cleared).
+//!
+//! What does not count as proof: a comparison of the read value itself
+//! (`x.get("value") > 1` says nothing in an executor that defaults), a
+//! sibling option that is always written together with this one, and a
+//! declared invariant. A read that rests on one of these is listed in
+//! `BASELINE`, one line for each transition and reason, with the options it
+//! reads. The reason is `invariant:<name>` (`+` joins several), where every
+//! name must be an invariant the machine declares and one of them must
+//! mention the option; or `unproven`, a read nothing declared supports. The
+//! test checks that the named invariant exists and mentions the option, not
+//! that it implies presence: the comment on `BASELINE` gives that argument
+//! for each reason. The baseline can only shrink: a read it does not list
+//! fails, and so does an entry whose read is proved, gone, or renamed.
+//!
+//! Outside this test: value reads of map lookups in updates and effects
+//! (`self.m.get_cloned(k).get("value")`), reads of option-typed input
+//! bindings, and reads inside invariants. The test also does not make the
+//! executors agree on an absent read; it keeps absent reads out.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use meerkat_machine_schema::identity::FieldId;
+use meerkat_machine_schema::{
+    Expr, Guard, HelperSchema, MachineSchema, TransitionSchema, TypeRef, Update,
+    canonical_machine_schemas,
+};
+
+const UNPROVEN: &str = "unproven";
+const INVARIANT_PREFIX: &str = "invariant:";
+const MAX_INLINE_DEPTH: usize = 8;
+/// Past this many cases the walk keeps only what all of them hold.
+const MAX_CASES: usize = 64;
+const OPTION_PAYLOAD_KEY: &str = "value";
+
+/// The section of a transition a read stands in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Section {
+    Guard,
+    Update,
+    Effect,
+}
+
+/// What the transition itself establishes about one read, weakest last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Verdict {
+    /// The option is present whenever the read is evaluated.
+    Proved,
+    /// Nothing in the transition says the option is present.
+    Unproved,
+    /// An update of this transition left the option absent on a path that
+    /// reaches the read.
+    Cleared,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Read {
+    section: Section,
+    field: String,
+    verdict: Verdict,
+}
+
+/// One way the options can stand at a point of a transition.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Case {
+    present: BTreeSet<String>,
+    absent: BTreeSet<String>,
+}
+
+impl Case {
+    fn present(field: &str) -> Self {
+        Self {
+            present: BTreeSet::from([field.to_owned()]),
+            absent: BTreeSet::new(),
+        }
+    }
+
+    fn absent(field: &str) -> Self {
+        Self {
+            present: BTreeSet::new(),
+            absent: BTreeSet::from([field.to_owned()]),
+        }
+    }
+
+    /// Both cases at once, unless one holds present what the other holds
+    /// absent.
+    fn and(&self, other: &Self) -> Option<Self> {
+        let mut joined = self.clone();
+        joined.present.extend(other.present.iter().cloned());
+        joined.absent.extend(other.absent.iter().cloned());
+        joined.present.is_disjoint(&joined.absent).then_some(joined)
+    }
+
+    fn forget(&mut self, field: &str) {
+        self.present.remove(field);
+        self.absent.remove(field);
+    }
+}
+
+/// The one case that says nothing.
+fn nothing_known() -> Vec<Case> {
+    vec![Case::default()]
+}
+
+/// Past `MAX_CASES`, the one case that holds what every case holds.
+fn bounded(cases: Vec<Case>) -> Vec<Case> {
+    if cases.len() <= MAX_CASES {
+        return cases;
+    }
+    let mut rest = cases.into_iter();
+    let first = rest.next().unwrap_or_default();
+    vec![rest.fold(first, |common, next| {
+        Case {
+            present: common
+                .present
+                .intersection(&next.present)
+                .cloned()
+                .collect(),
+            absent: common.absent.intersection(&next.absent).cloned().collect(),
+        }
+    })]
+}
+
+/// Every case of `left` together with every case of `right`.
+fn both(left: &[Case], right: &[Case]) -> Vec<Case> {
+    let mut joined = BTreeSet::new();
+    for a in left {
+        for b in right {
+            if let Some(case) = a.and(b) {
+                joined.insert(case);
+            }
+        }
+    }
+    bounded(joined.into_iter().collect())
+}
+
+/// The cases of `left` and the cases of `right`.
+fn either(left: Vec<Case>, right: Vec<Case>) -> Vec<Case> {
+    let cases: BTreeSet<Case> = left.into_iter().chain(right).collect();
+    bounded(cases.into_iter().collect())
+}
+
+/// What is known at one point of a transition.
+#[derive(Debug, Clone)]
+struct Known {
+    /// The cases that can stand here. No case at all means the walk found
+    /// the point unreachable; nothing is taken as proved there.
+    cases: Vec<Case>,
+    /// The options an update of this transition may have left absent.
+    cleared: BTreeSet<String>,
+    /// Whether this point stands inside a loop or quantifier body.
+    in_a_body: bool,
+}
+
+impl Known {
+    fn at_entry() -> Self {
+        Self {
+            cases: nothing_known(),
+            cleared: BTreeSet::new(),
+            in_a_body: false,
+        }
+    }
+
+    fn with(&self, more: &[Case]) -> Self {
+        Self {
+            cases: both(&self.cases, more),
+            cleared: self.cleared.clone(),
+            in_a_body: self.in_a_body,
+        }
+    }
+
+    /// What a loop or quantifier body starts from: nothing present.
+    fn for_a_body(&self) -> Self {
+        Self {
+            cases: nothing_known(),
+            cleared: self.cleared.clone(),
+            in_a_body: true,
+        }
+    }
+
+    fn proves(&self, field: &str) -> bool {
+        !self.cases.is_empty() && self.cases.iter().all(|case| case.present.contains(field))
+    }
+}
+
+/// One machine's transitions, walked in evaluation order.
+struct Walker<'a> {
+    helpers: Vec<&'a HelperSchema>,
+    /// The state fields of type `Option<T>`.
+    options: BTreeSet<&'a str>,
+    reads: Vec<Read>,
+    /// How many of the reads stand inside a loop or quantifier body.
+    reads_in_a_body: usize,
+    /// Calls of a helper the schema defines whose body could not be read
+    /// (wrong argument count, or nesting past `MAX_INLINE_DEPTH`): a read
+    /// inside them would go unseen, so the contract refuses them.
+    opaque_calls: BTreeSet<String>,
+}
+
+impl<'a> Walker<'a> {
+    fn new(machine: &'a MachineSchema) -> Self {
+        Self {
+            helpers: machine.helpers.iter().chain(&machine.derived).collect(),
+            options: machine
+                .state
+                .fields
+                .iter()
+                .filter(|field| matches!(field.ty, TypeRef::Option(_)))
+                .map(|field| field.name.as_str())
+                .collect(),
+            reads: Vec::new(),
+            reads_in_a_body: 0,
+            opaque_calls: BTreeSet::new(),
+        }
+    }
+
+    fn option_field<'e>(&self, expr: &'e Expr) -> Option<&'e str> {
+        match expr {
+            Expr::Field(field) if self.options.contains(field.as_str()) => Some(field.as_str()),
+            _ => None,
+        }
+    }
+
+    /// The option whose value `expr` reads, when it is such a read.
+    fn value_read<'e>(&self, expr: &'e Expr) -> Option<&'e str> {
+        let Expr::MapGet { map, key } = expr else {
+            return None;
+        };
+        match &**key {
+            Expr::String(name) if name == OPTION_PAYLOAD_KEY => self.option_field(map),
+            _ => None,
+        }
+    }
+
+    fn inline(&self, helper: &str, args: &[Expr], depth: usize) -> Option<Expr> {
+        if depth >= MAX_INLINE_DEPTH {
+            return None;
+        }
+        let schema = self.helpers.iter().find(|schema| schema.name == helper)?;
+        (schema.params.len() == args.len()).then(|| {
+            let params: Vec<(String, Expr)> = schema
+                .params
+                .iter()
+                .zip(args)
+                .map(|(param, arg)| (param.name.as_str().to_owned(), arg.clone()))
+                .collect();
+            substitute(&schema.body, &params)
+        })
+    }
+
+    /// The cases in which the boolean `expr` has the value `truth`.
+    fn established(&self, expr: &Expr, truth: bool, depth: usize) -> Vec<Case> {
+        match expr {
+            // A literal has its own value and never the other one.
+            Expr::Bool(literal) => {
+                if *literal == truth {
+                    nothing_known()
+                } else {
+                    Vec::new()
+                }
+            }
+            Expr::Eq(left, right) | Expr::Neq(left, right) => {
+                let equality = matches!(expr, Expr::Eq(..));
+                // `b == true` is `b`, `b == false` is `!b`; `!=` the reverse.
+                match (&**left, &**right) {
+                    (other, Expr::Bool(literal)) | (Expr::Bool(literal), other) => {
+                        let value = if equality {
+                            *literal == truth
+                        } else {
+                            *literal != truth
+                        };
+                        return self.established(other, value, depth);
+                    }
+                    _ => {}
+                }
+                let compared = self
+                    .option_field(left)
+                    .map(|field| (field, &**right))
+                    .or_else(|| self.option_field(right).map(|field| (field, &**left)));
+                let Some((field, other)) = compared else {
+                    return nothing_known();
+                };
+                // Whether the comparison holds as an equality.
+                let equal = equality == truth;
+                match other {
+                    Expr::None if equal => vec![Case::absent(field)],
+                    Expr::None => vec![Case::present(field)],
+                    Expr::Some(_) if equal => vec![Case::present(field)],
+                    // Not that value: absent, or another value.
+                    _ => nothing_known(),
+                }
+            }
+            Expr::Not(inner) => self.established(inner, !truth, depth),
+            Expr::And(terms) | Expr::Or(terms) => {
+                let parts = terms
+                    .iter()
+                    .map(|term| self.established(term, truth, depth));
+                if matches!(expr, Expr::And(..)) == truth {
+                    // A true `&&` and a false `||` fix every term.
+                    parts.fold(nothing_known(), |all, next| both(&all, &next))
+                } else {
+                    // The other two readings fix one term, which one is not
+                    // known: one case for each.
+                    parts.fold(Vec::new(), either)
+                }
+            }
+            Expr::IfElse {
+                condition,
+                then_expr,
+                else_expr,
+            } => either(
+                both(
+                    &self.established(condition, true, depth),
+                    &self.established(then_expr, truth, depth),
+                ),
+                both(
+                    &self.established(condition, false, depth),
+                    &self.established(else_expr, truth, depth),
+                ),
+            ),
+            Expr::Call { helper, args } => self
+                .inline(helper, args, depth)
+                .map_or_else(nothing_known, |body| {
+                    self.established(&body, truth, depth + 1)
+                }),
+            _ => nothing_known(),
+        }
+    }
+
+    /// How the option value `expr` stands in `case`: present, absent, or
+    /// (`None`) not known.
+    fn standing(&self, expr: &Expr, case: &Case, depth: usize) -> Option<bool> {
+        match expr {
+            Expr::Some(_) => Some(true),
+            Expr::None => Some(false),
+            Expr::Field(field) => {
+                if case.present.contains(field.as_str()) {
+                    Some(true)
+                } else if case.absent.contains(field.as_str()) {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            Expr::IfElse {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                let here = std::slice::from_ref(case);
+                let then_cases = both(here, &self.established(condition, true, depth));
+                let else_cases = both(here, &self.established(condition, false, depth));
+                let mut standings = then_cases
+                    .iter()
+                    .map(|sub| self.standing(then_expr, sub, depth))
+                    .chain(
+                        else_cases
+                            .iter()
+                            .map(|sub| self.standing(else_expr, sub, depth)),
+                    );
+                let first = standings.next()?;
+                standings.all(|next| next == first).then_some(first)?
+            }
+            Expr::Call { helper, args } => self
+                .inline(helper, args, depth)
+                .and_then(|body| self.standing(&body, case, depth + 1)),
+            _ => None,
+        }
+    }
+
+    /// Records every read `expr` evaluates, each with what is known where it
+    /// is evaluated.
+    fn scan(&mut self, expr: &Expr, known: &Known, section: Section, depth: usize) {
+        if let Some(field) = self.value_read(expr) {
+            let verdict = if known.proves(field) {
+                Verdict::Proved
+            } else if known.cleared.contains(field) {
+                Verdict::Cleared
+            } else {
+                Verdict::Unproved
+            };
+            self.reads_in_a_body += usize::from(known.in_a_body);
+            self.reads.push(Read {
+                section,
+                field: field.to_owned(),
+                verdict,
+            });
+            return;
+        }
+        match expr {
+            Expr::And(terms) | Expr::Or(terms) => {
+                // A later term is evaluated only where every earlier one was
+                // true (`&&`) or false (`||`).
+                let earlier = matches!(expr, Expr::And(..));
+                let mut running = known.clone();
+                for term in terms {
+                    self.scan(term, &running, section, depth);
+                    running = running.with(&self.established(term, earlier, depth));
+                }
+            }
+            Expr::IfElse {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                self.scan(condition, known, section, depth);
+                let then_known = known.with(&self.established(condition, true, depth));
+                self.scan(then_expr, &then_known, section, depth);
+                let else_known = known.with(&self.established(condition, false, depth));
+                self.scan(else_expr, &else_known, section, depth);
+            }
+            Expr::Call { helper, args } => {
+                for arg in args {
+                    self.scan(arg, known, section, depth);
+                }
+                match self.inline(helper, args, depth) {
+                    Some(body) => self.scan(&body, known, section, depth + 1),
+                    // A helper the schema does not define is a native one:
+                    // typed Rust that takes its arguments as values, with no
+                    // lenient read in it. A defined helper must be readable.
+                    None => {
+                        if self.helpers.iter().any(|schema| schema.name == *helper) {
+                            self.opaque_calls.insert(helper.clone());
+                        }
+                    }
+                }
+            }
+            Expr::Quantified { over, body, .. } => {
+                self.scan(over, known, section, depth);
+                self.scan(body, &known.for_a_body(), section, depth);
+            }
+            other => {
+                for child in children(other) {
+                    self.scan(child, known, section, depth);
+                }
+            }
+        }
+    }
+
+    /// Applies `updates` in order to what is `known`.
+    fn apply(&mut self, updates: &[Update], known: &mut Known) {
+        for update in updates {
+            match update {
+                Update::Assign { field, expr } => {
+                    self.scan(expr, known, Section::Update, 0);
+                    let name = field.as_str();
+                    if !self.options.contains(name) {
+                        continue;
+                    }
+                    let mut left_absent = false;
+                    let mut cases = BTreeSet::new();
+                    for case in &known.cases {
+                        let mut next = case.clone();
+                        next.forget(name);
+                        match self.standing(expr, case, 0) {
+                            Some(true) => {
+                                next.present.insert(name.to_owned());
+                            }
+                            Some(false) => {
+                                next.absent.insert(name.to_owned());
+                                left_absent = true;
+                            }
+                            None => {}
+                        }
+                        cases.insert(next);
+                    }
+                    known.cases = cases.into_iter().collect();
+                    if left_absent {
+                        known.cleared.insert(name.to_owned());
+                    } else {
+                        known.cleared.remove(name);
+                    }
+                }
+                Update::Increment { .. }
+                | Update::Decrement { .. }
+                | Update::SeqPopFront { .. } => {}
+                Update::MapInsert { key, value, .. } => {
+                    self.scan(key, known, Section::Update, 0);
+                    self.scan(value, known, Section::Update, 0);
+                }
+                Update::MapIncrement { key: expr, .. }
+                | Update::MapDecrement { key: expr, .. }
+                | Update::MapRemove { key: expr, .. }
+                | Update::SetInsert { value: expr, .. }
+                | Update::SetRemove { value: expr, .. }
+                | Update::SeqAppend { value: expr, .. }
+                | Update::SeqRemoveValue { value: expr, .. }
+                | Update::SeqPrepend { values: expr, .. }
+                | Update::SeqRemoveAll { values: expr, .. } => {
+                    self.scan(expr, known, Section::Update, 0);
+                }
+                Update::Conditional {
+                    condition,
+                    then_updates,
+                    else_updates,
+                } => {
+                    self.scan(condition, known, Section::Update, 0);
+                    let mut then_known = known.with(&self.established(condition, true, 0));
+                    self.apply(then_updates, &mut then_known);
+                    let mut else_known = known.with(&self.established(condition, false, 0));
+                    self.apply(else_updates, &mut else_known);
+                    known.cases = either(then_known.cases, else_known.cases);
+                    known.cleared = then_known
+                        .cleared
+                        .union(&else_known.cleared)
+                        .cloned()
+                        .collect();
+                }
+                Update::ForEach { over, updates, .. } => {
+                    self.scan(over, known, Section::Update, 0);
+                    let mut body = known.for_a_body();
+                    self.apply(updates, &mut body);
+                    // The body may run any number of times, zero included:
+                    // what it assigns is unknown after it.
+                    let mut assigned = BTreeSet::new();
+                    assigned_options(updates, &self.options, &mut assigned);
+                    let mut cases = BTreeSet::new();
+                    for case in &known.cases {
+                        let mut next = case.clone();
+                        for name in &assigned {
+                            next.forget(name);
+                        }
+                        cases.insert(next);
+                    }
+                    known.cases = cases.into_iter().collect();
+                    known.cleared.extend(body.cleared);
+                }
+            }
+        }
+    }
+
+    fn walk(&mut self, transition: &TransitionSchema) {
+        let mut known = Known::at_entry();
+        for guard in &transition.guards {
+            self.scan(&guard.expr, &known, Section::Guard, 0);
+            known = known.with(&self.established(&guard.expr, true, 0));
+        }
+        self.apply(&transition.updates, &mut known);
+        for emit in &transition.emit {
+            for payload in emit.fields.values() {
+                self.scan(payload, &known, Section::Effect, 0);
+            }
+        }
+    }
+}
+
+/// The state options `updates` assign, on any path.
+fn assigned_options(updates: &[Update], options: &BTreeSet<&str>, out: &mut BTreeSet<String>) {
+    for update in updates {
+        match update {
+            Update::Assign { field, .. } if options.contains(field.as_str()) => {
+                out.insert(field.as_str().to_owned());
+            }
+            Update::Conditional {
+                then_updates,
+                else_updates,
+                ..
+            } => {
+                assigned_options(then_updates, options, out);
+                assigned_options(else_updates, options, out);
+            }
+            Update::ForEach { updates, .. } => assigned_options(updates, options, out),
+            _ => {}
+        }
+    }
+}
+
+/// The direct subexpressions of `expr`.
+fn children(expr: &Expr) -> Vec<&Expr> {
+    match expr {
+        Expr::Bool(_)
+        | Expr::U64(_)
+        | Expr::U64Max
+        | Expr::String(_)
+        | Expr::NamedVariant { .. }
+        | Expr::EmptySet
+        | Expr::EmptyMap
+        | Expr::CurrentPhase
+        | Expr::Phase(_)
+        | Expr::Field(_)
+        | Expr::Binding(_)
+        | Expr::Variant(_)
+        | Expr::None => Vec::new(),
+        Expr::FieldAccess { base: inner, .. }
+        | Expr::EnumVariantIs { value: inner, .. }
+        | Expr::EnumStringSetPayload { value: inner, .. }
+        | Expr::Not(inner)
+        | Expr::Some(inner)
+        | Expr::SeqElements(inner)
+        | Expr::Len(inner)
+        | Expr::Head(inner)
+        | Expr::MapKeys(inner) => vec![inner],
+        Expr::Eq(a, b)
+        | Expr::Neq(a, b)
+        | Expr::Add(a, b)
+        | Expr::Sub(a, b)
+        | Expr::Gt(a, b)
+        | Expr::Gte(a, b)
+        | Expr::Lt(a, b)
+        | Expr::Lte(a, b)
+        | Expr::Contains {
+            collection: a,
+            value: b,
+        }
+        | Expr::Count {
+            collection: a,
+            value: b,
+        }
+        | Expr::MapContainsKey { map: a, key: b }
+        | Expr::MapGet { map: a, key: b }
+        | Expr::MapValue { map: a, key: b }
+        | Expr::SeqStartsWith { seq: a, prefix: b } => vec![a, b],
+        Expr::IfElse {
+            condition,
+            then_expr,
+            else_expr,
+        } => vec![condition, then_expr, else_expr],
+        Expr::And(items)
+        | Expr::Or(items)
+        | Expr::SeqLiteral(items)
+        | Expr::Call { args: items, .. } => items.iter().collect(),
+        Expr::MapLiteral(entries) => entries
+            .iter()
+            .flat_map(|(key, value)| [key, value])
+            .collect(),
+        Expr::Quantified { over, body, .. } => vec![over, body],
+    }
+}
+
+// The two functions below are copied from `transition_arm_exclusivity.rs`,
+// unchanged: helper inlining needs the same capture-avoiding substitution.
+
+/// Any binding spelling, free or bound, when choosing an alpha-renamed local.
+fn mentions_binding_name(expr: &Expr, name: &str) -> bool {
+    let uses = |expr: &Expr| mentions_binding_name(expr, name);
+    match expr {
+        Expr::Binding(binding) => binding == name,
+        Expr::FieldAccess { base, .. }
+        | Expr::EnumVariantIs { value: base, .. }
+        | Expr::EnumStringSetPayload { value: base, .. }
+        | Expr::Not(base)
+        | Expr::Some(base)
+        | Expr::Len(base)
+        | Expr::Head(base)
+        | Expr::MapKeys(base)
+        | Expr::SeqElements(base) => uses(base),
+        Expr::Eq(a, b)
+        | Expr::Neq(a, b)
+        | Expr::Lt(a, b)
+        | Expr::Lte(a, b)
+        | Expr::Gt(a, b)
+        | Expr::Gte(a, b)
+        | Expr::Add(a, b)
+        | Expr::Sub(a, b)
+        | Expr::MapGet { map: a, key: b }
+        | Expr::MapValue { map: a, key: b }
+        | Expr::MapContainsKey { map: a, key: b }
+        | Expr::Contains {
+            collection: a,
+            value: b,
+        }
+        | Expr::Count {
+            collection: a,
+            value: b,
+        }
+        | Expr::SeqStartsWith { seq: a, prefix: b } => uses(a) || uses(b),
+        Expr::And(terms)
+        | Expr::Or(terms)
+        | Expr::SeqLiteral(terms)
+        | Expr::Call { args: terms, .. } => terms.iter().any(uses),
+        Expr::IfElse {
+            condition,
+            then_expr,
+            else_expr,
+        } => uses(condition) || uses(then_expr) || uses(else_expr),
+        Expr::MapLiteral(entries) => entries.iter().any(|(key, value)| uses(key) || uses(value)),
+        Expr::Quantified {
+            binding,
+            over,
+            body,
+            ..
+        } => binding == name || uses(over) || uses(body),
+        Expr::Bool(_)
+        | Expr::U64(_)
+        | Expr::U64Max
+        | Expr::String(_)
+        | Expr::NamedVariant { .. }
+        | Expr::EmptySet
+        | Expr::EmptyMap
+        | Expr::CurrentPhase
+        | Expr::Phase(_)
+        | Expr::Field(_)
+        | Expr::Variant(_)
+        | Expr::None => false,
+    }
+}
+
+/// `expr` with each named parameter replaced by its argument, never inside
+/// a quantifier that rebinds the name.
+fn substitute(expr: &Expr, params: &[(String, Expr)]) -> Expr {
+    let sub = |inner: &Expr| Box::new(substitute(inner, params));
+    let all = |items: &[Expr]| items.iter().map(|item| substitute(item, params)).collect();
+    match expr {
+        Expr::Binding(name) => params
+            .iter()
+            .find(|(param, _)| param == name)
+            .map_or_else(|| expr.clone(), |(_, arg)| arg.clone()),
+        Expr::Bool(_)
+        | Expr::U64(_)
+        | Expr::U64Max
+        | Expr::String(_)
+        | Expr::NamedVariant { .. }
+        | Expr::EmptySet
+        | Expr::EmptyMap
+        | Expr::CurrentPhase
+        | Expr::Phase(_)
+        | Expr::Field(_)
+        | Expr::Variant(_)
+        | Expr::None => expr.clone(),
+        Expr::FieldAccess { base, field } => Expr::FieldAccess {
+            base: sub(base),
+            field: field.clone(),
+        },
+        Expr::EnumVariantIs {
+            value,
+            enum_name,
+            variant,
+        } => Expr::EnumVariantIs {
+            value: sub(value),
+            enum_name: enum_name.clone(),
+            variant: variant.clone(),
+        },
+        Expr::EnumStringSetPayload {
+            value,
+            enum_name,
+            variant,
+            field,
+        } => Expr::EnumStringSetPayload {
+            value: sub(value),
+            enum_name: enum_name.clone(),
+            variant: variant.clone(),
+            field: field.clone(),
+        },
+        Expr::SeqLiteral(items) => Expr::SeqLiteral(all(items)),
+        Expr::IfElse {
+            condition,
+            then_expr,
+            else_expr,
+        } => Expr::IfElse {
+            condition: sub(condition),
+            then_expr: sub(then_expr),
+            else_expr: sub(else_expr),
+        },
+        Expr::Not(inner) => Expr::Not(sub(inner)),
+        Expr::And(terms) => Expr::And(all(terms)),
+        Expr::Or(terms) => Expr::Or(all(terms)),
+        Expr::Eq(a, b) => Expr::Eq(sub(a), sub(b)),
+        Expr::Neq(a, b) => Expr::Neq(sub(a), sub(b)),
+        Expr::Add(a, b) => Expr::Add(sub(a), sub(b)),
+        Expr::Sub(a, b) => Expr::Sub(sub(a), sub(b)),
+        Expr::Gt(a, b) => Expr::Gt(sub(a), sub(b)),
+        Expr::Gte(a, b) => Expr::Gte(sub(a), sub(b)),
+        Expr::Lt(a, b) => Expr::Lt(sub(a), sub(b)),
+        Expr::Lte(a, b) => Expr::Lte(sub(a), sub(b)),
+        Expr::Contains { collection, value } => Expr::Contains {
+            collection: sub(collection),
+            value: sub(value),
+        },
+        Expr::MapContainsKey { map, key } => Expr::MapContainsKey {
+            map: sub(map),
+            key: sub(key),
+        },
+        Expr::SeqStartsWith { seq, prefix } => Expr::SeqStartsWith {
+            seq: sub(seq),
+            prefix: sub(prefix),
+        },
+        Expr::SeqElements(inner) => Expr::SeqElements(sub(inner)),
+        Expr::Len(inner) => Expr::Len(sub(inner)),
+        Expr::Count { collection, value } => Expr::Count {
+            collection: sub(collection),
+            value: sub(value),
+        },
+        Expr::Head(inner) => Expr::Head(sub(inner)),
+        Expr::MapKeys(inner) => Expr::MapKeys(sub(inner)),
+        Expr::MapGet { map, key } => Expr::MapGet {
+            map: sub(map),
+            key: sub(key),
+        },
+        Expr::MapValue { map, key } => Expr::MapValue {
+            map: sub(map),
+            key: sub(key),
+        },
+        Expr::MapLiteral(entries) => Expr::MapLiteral(
+            entries
+                .iter()
+                .map(|(key, value)| (substitute(key, params), substitute(value, params)))
+                .collect(),
+        ),
+        Expr::Some(inner) => Expr::Some(sub(inner)),
+        Expr::Call { helper, args } => Expr::Call {
+            helper: helper.clone(),
+            args: all(args),
+        },
+        Expr::Quantified {
+            quantifier,
+            binding,
+            over,
+            body,
+        } => {
+            let unshadowed: Vec<(String, Expr)> = params
+                .iter()
+                .filter(|(param, _)| param != binding)
+                .cloned()
+                .collect();
+            // An argument's free name must not become bound by the helper's
+            // quantifier. Avoid both free names and nested binders when
+            // choosing the replacement, then rename before substituting.
+            let captures_argument = unshadowed
+                .iter()
+                .any(|(_, arg)| mentions_binding_name(arg, binding));
+            let (binding, body) = if captures_argument {
+                let mut suffix = 0;
+                let fresh = loop {
+                    let candidate = format!("{binding}__inline_{suffix}");
+                    if !mentions_binding_name(body, &candidate)
+                        && !mentions_binding_name(over, &candidate)
+                        && !unshadowed.iter().any(|(param, arg)| {
+                            param == &candidate || mentions_binding_name(arg, &candidate)
+                        })
+                    {
+                        break candidate;
+                    }
+                    suffix += 1;
+                };
+                let renamed = substitute(body, &[(binding.clone(), Expr::Binding(fresh.clone()))]);
+                (fresh, renamed)
+            } else {
+                (binding.clone(), (**body).clone())
+            };
+            Expr::Quantified {
+                quantifier: quantifier.clone(),
+                binding,
+                over: sub(over),
+                body: Box::new(substitute(&body, &unshadowed)),
+            }
+        }
+    }
+}
+
+/// One option a transition reads without proving it present.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct OpenRead {
+    machine: String,
+    transition: String,
+    field: String,
+}
+
+impl std::fmt::Display for OpenRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {} {}", self.machine, self.transition, self.field)
+    }
+}
+
+/// The value reads of state options in the canonical machines.
+#[derive(Debug, Default)]
+struct Census {
+    /// Every such read, in any section, counted once per transition.
+    reads: usize,
+    proved: usize,
+    /// How many of them stand inside a loop or quantifier body.
+    in_a_body: usize,
+    /// Transition and option of every read the transition does not prove.
+    open: BTreeSet<OpenRead>,
+    /// Those among them whose option an update of the transition cleared.
+    cleared: BTreeSet<OpenRead>,
+    /// Helper calls the walk could not read, as `machine transition helper`.
+    opaque: BTreeSet<String>,
+}
+
+fn census(machines: &[MachineSchema]) -> Census {
+    let mut census = Census::default();
+    for machine in machines {
+        let mut walker = Walker::new(machine);
+        for transition in &machine.transitions {
+            walker.walk(transition);
+            for read in std::mem::take(&mut walker.reads) {
+                census.reads += 1;
+                if read.verdict == Verdict::Proved {
+                    census.proved += 1;
+                    continue;
+                }
+                let open = OpenRead {
+                    machine: machine.machine.as_str().to_owned(),
+                    transition: transition.name.as_str().to_owned(),
+                    field: read.field,
+                };
+                if read.verdict == Verdict::Cleared {
+                    census.cleared.insert(open.clone());
+                }
+                census.open.insert(open);
+            }
+            for helper in std::mem::take(&mut walker.opaque_calls) {
+                census
+                    .opaque
+                    .insert(format!("{} {} {helper}", machine.machine, transition.name));
+            }
+        }
+        census.in_a_body += walker.reads_in_a_body;
+    }
+    census
+}
+
+/// The baseline entries: each open read with its reason. One line names a
+/// machine, a transition, the options the transition reads without proof
+/// (joined by `,`) and the reason they share. A line that starts with `#`
+/// is a comment.
+fn parse_baseline(baseline: &str) -> Vec<(OpenRead, String)> {
+    let mut entries = Vec::new();
+    let mut listed = BTreeSet::new();
+    for line in baseline
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+    {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let [machine, transition, options, reason] = fields[..] else {
+            panic!("baseline line must have 4 fields: {line}");
+        };
+        for option in options.split(',') {
+            let read = OpenRead {
+                machine: machine.to_owned(),
+                transition: transition.to_owned(),
+                field: option.to_owned(),
+            };
+            assert!(
+                listed.insert(read.clone()),
+                "baseline lists a read twice: {read}"
+            );
+            entries.push((read, reason.to_owned()));
+        }
+    }
+    entries
+}
+
+/// Whether `expr`, or a helper it calls, names the state field `field`.
+fn mentions_field(helpers: &[HelperSchema], expr: &Expr, field: &str, depth: usize) -> bool {
+    match expr {
+        Expr::Field(name) => name.as_str() == field,
+        Expr::Call { helper, args } => {
+            args.iter()
+                .any(|arg| mentions_field(helpers, arg, field, depth))
+                || (depth < MAX_INLINE_DEPTH
+                    && helpers
+                        .iter()
+                        .find(|schema| schema.name == *helper)
+                        .is_some_and(|schema| {
+                            mentions_field(helpers, &schema.body, field, depth + 1)
+                        }))
+        }
+        other => children(other)
+            .into_iter()
+            .any(|child| mentions_field(helpers, child, field, depth)),
+    }
+}
+
+/// `reason` names invariants the machine declares, each once, and at least
+/// one of them mentions the option.
+fn invariants_support(machine: &MachineSchema, field: &str, reason: &str) -> bool {
+    let Some(names) = reason.strip_prefix(INVARIANT_PREFIX) else {
+        return false;
+    };
+    let names: Vec<&str> = names.split('+').collect();
+    let distinct: BTreeSet<&str> = names.iter().copied().collect();
+    if names.len() != distinct.len() {
+        return false;
+    }
+    let helpers: Vec<HelperSchema> = machine
+        .helpers
+        .iter()
+        .chain(&machine.derived)
+        .cloned()
+        .collect();
+    let mut mentioned = false;
+    for name in names {
+        let Some(invariant) = machine
+            .invariants
+            .iter()
+            .find(|invariant| invariant.name == name)
+        else {
+            return false;
+        };
+        mentioned |= mentions_field(&helpers, &invariant.expr, field, 0);
+    }
+    mentioned
+}
+
+/// What the contract refuses.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Drift {
+    /// Reads the transition does not prove and the baseline does not list.
+    new: Vec<String>,
+    /// Baseline lines whose read is proved now, or whose transition or
+    /// option is gone.
+    stale: Vec<String>,
+    /// Baseline reasons that are neither `unproven` nor declared invariants
+    /// of the machine of which one mentions the option.
+    unjustified: Vec<String>,
+    /// Reads of an option an update of the same transition cleared. No
+    /// baseline line accepts one.
+    cleared: Vec<String>,
+    /// Helper calls the walk could not read.
+    opaque: Vec<String>,
+}
+
+fn definedness_drift(machines: &[MachineSchema], baseline: &str) -> Drift {
+    let census = census(machines);
+    let entries = parse_baseline(baseline);
+    let listed: BTreeSet<&OpenRead> = entries.iter().map(|(read, _)| read).collect();
+    let mut drift = Drift {
+        new: census
+            .open
+            .iter()
+            .filter(|read| !listed.contains(read) && !census.cleared.contains(read))
+            .map(ToString::to_string)
+            .collect(),
+        cleared: census.cleared.iter().map(ToString::to_string).collect(),
+        opaque: census.opaque.iter().cloned().collect(),
+        ..Drift::default()
+    };
+    for (read, reason) in &entries {
+        if !census.open.contains(read) {
+            drift.stale.push(read.to_string());
+        }
+        let justified = reason == UNPROVEN
+            || machines
+                .iter()
+                .find(|machine| machine.machine.as_str() == read.machine)
+                .is_some_and(|machine| invariants_support(machine, &read.field, reason));
+        if !justified {
+            drift.unjustified.push(format!("{read} {reason}"));
+        }
+    }
+    drift
+}
+
+#[test]
+fn state_option_reads_are_proved_or_baselined() {
+    let machines = canonical_machine_schemas();
+    let census = census(&machines);
+    assert!(
+        census.proved > census.open.len() && !census.open.is_empty(),
+        "positive control: of {} reads the walk proves {} and leaves some open",
+        census.reads,
+        census.proved
+    );
+    assert_eq!(definedness_drift(&machines, BASELINE), Drift::default());
+}
+
+/// Prints the current open reads in baseline form (reason `unproven` where
+/// the baseline has none), for a reviewed baseline update.
+#[test]
+#[ignore = "prints the baseline for a reviewed update"]
+fn print_definedness_baseline() {
+    let machines = canonical_machine_schemas();
+    let total = census(&machines);
+    let reasons: BTreeMap<OpenRead, String> = parse_baseline(BASELINE).into_iter().collect();
+    // Under `--nocapture` libtest has already printed `test <name> ... `
+    // without a newline: start the entries on a line of their own.
+    println!();
+    eprintln!(
+        "# {} reads of a state option's value, {} proved, {} open (transition, option) entries, {} cleared, {} unreadable helper calls, {} reads inside a loop or quantifier body",
+        total.reads,
+        total.proved,
+        total.open.len(),
+        total.cleared.len(),
+        total.opaque.len(),
+        total.in_a_body
+    );
+    for machine in &machines {
+        let count = census(std::slice::from_ref(machine));
+        if count.reads > 0 {
+            eprintln!(
+                "# {}: {} reads, {} proved, {} open entries",
+                machine.machine,
+                count.reads,
+                count.proved,
+                count.open.len()
+            );
+        }
+    }
+    for read in &total.cleared {
+        eprintln!("# cleared: {read}");
+    }
+    for call in &total.opaque {
+        eprintln!("# unreadable: {call}");
+    }
+    // One line for each transition and reason, its options in name order.
+    let mut lines: BTreeMap<(&str, &str, &str), Vec<&str>> = BTreeMap::new();
+    for read in &total.open {
+        let reason = reasons.get(read).map_or(UNPROVEN, String::as_str);
+        lines
+            .entry((&read.machine, &read.transition, reason))
+            .or_default()
+            .push(&read.field);
+    }
+    for ((machine, transition, reason), options) in lines {
+        println!("{machine} {transition} {} {reason}", options.join(","));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rows. Each builds one transition over two real options of MeerkatMachine
+// and reads its verdicts, or changes one real arm and reads the contract.
+// ---------------------------------------------------------------------------
+
+const MEERKAT: &str = "MeerkatMachine";
+/// The arm the synthetic rows are built in: its effect reads `REQUEST`,
+/// `TARGET` and `TURNS`.
+const HOST_ARM: &str = "AdmitPendingFiniteSwitchTurnIdle";
+const REQUEST: &str = "model_routing_turn_request_id";
+const TARGET: &str = "model_routing_turn_target_model";
+const TURNS: &str = "model_routing_turn_remaining_turns";
+const PENDING: &str = "model_routing_pending_switch_request_id";
+
+fn machine<'a>(machines: &'a mut [MachineSchema], name: &str) -> &'a mut MachineSchema {
+    machines
+        .iter_mut()
+        .find(|machine| machine.machine.as_str() == name)
+        .unwrap_or_else(|| panic!("{name}"))
+}
+
+fn arm<'a>(machine: &'a mut MachineSchema, name: &str) -> &'a mut TransitionSchema {
+    machine
+        .transitions
+        .iter_mut()
+        .find(|transition| transition.name.as_str() == name)
+        .unwrap_or_else(|| panic!("{name}"))
+}
+
+fn field(name: &str) -> Expr {
+    Expr::Field(FieldId::parse(name).expect("field id"))
+}
+
+fn value_of(name: &str) -> Expr {
+    Expr::MapGet {
+        map: Box::new(field(name)),
+        key: Box::new(Expr::String(OPTION_PAYLOAD_KEY.into())),
+    }
+}
+
+fn is_present(name: &str) -> Expr {
+    Expr::Neq(Box::new(field(name)), Box::new(Expr::None))
+}
+
+fn is_absent(name: &str) -> Expr {
+    Expr::Eq(Box::new(field(name)), Box::new(Expr::None))
+}
+
+fn text(value: &str) -> Expr {
+    Expr::String(value.into())
+}
+
+fn some(value: Expr) -> Expr {
+    Expr::Some(Box::new(value))
+}
+
+fn equals(a: Expr, b: Expr) -> Expr {
+    Expr::Eq(Box::new(a), Box::new(b))
+}
+
+fn guard(expr: Expr) -> Guard {
+    Guard {
+        name: String::new(),
+        expr,
+    }
+}
+
+fn assign(name: &str, expr: Expr) -> Update {
+    Update::Assign {
+        field: FieldId::parse(name).expect("field id"),
+        expr,
+    }
+}
+
+fn when(condition: Expr, then_updates: Vec<Update>, else_updates: Vec<Update>) -> Update {
+    Update::Conditional {
+        condition,
+        then_updates,
+        else_updates,
+    }
+}
+
+/// The weakest verdict among the reads of each option in each section of a
+/// transition with the host arm's trigger and effect and the given guards
+/// and updates.
+fn verdicts(guards: Vec<Expr>, updates: Vec<Update>) -> BTreeMap<(Section, &'static str), Verdict> {
+    verdicts_with_helpers(guards, updates, Vec::new()).0
+}
+
+fn verdicts_with_helpers(
+    guards: Vec<Expr>,
+    updates: Vec<Update>,
+    helpers: Vec<HelperSchema>,
+) -> (BTreeMap<(Section, &'static str), Verdict>, BTreeSet<String>) {
+    let mut machines = canonical_machine_schemas();
+    let meerkat = machine(&mut machines, MEERKAT);
+    meerkat.helpers.extend(helpers);
+    let mut transition = arm(meerkat, HOST_ARM).clone();
+    transition.guards = guards.into_iter().map(guard).collect();
+    transition.updates = updates;
+    let mut walker = Walker::new(meerkat);
+    walker.walk(&transition);
+    let mut weakest = BTreeMap::new();
+    for read in &walker.reads {
+        let name = [REQUEST, TARGET, TURNS, PENDING]
+            .into_iter()
+            .find(|name| *name == read.field)
+            .unwrap_or_else(|| panic!("a row reads only its four options: {}", read.field));
+        let verdict = weakest.entry((read.section, name)).or_insert(read.verdict);
+        *verdict = (*verdict).max(read.verdict);
+    }
+    (weakest, walker.opaque_calls)
+}
+
+/// The host arm's effect reads three options. With no guard and no update
+/// nothing proves them; the rows below start from here.
+#[test]
+fn a_read_nothing_supports_is_open() {
+    let verdicts = verdicts(Vec::new(), Vec::new());
+    assert_eq!(
+        verdicts,
+        BTreeMap::from([
+            ((Section::Effect, REQUEST), Verdict::Unproved),
+            ((Section::Effect, TARGET), Verdict::Unproved),
+            ((Section::Effect, TURNS), Verdict::Unproved),
+        ])
+    );
+}
+
+#[test]
+fn guards_are_one_conjunction_in_declaration_order() {
+    // The second guard reads what the first established; the first guard's
+    // own read comes before anything is known.
+    let verdicts = verdicts(
+        vec![
+            equals(value_of(PENDING), text("x")),
+            is_present(PENDING),
+            equals(value_of(PENDING), text("x")),
+            Expr::And(vec![
+                is_present(REQUEST),
+                equals(value_of(REQUEST), text("x")),
+            ]),
+            Expr::And(vec![
+                equals(value_of(TARGET), text("x")),
+                is_present(TARGET),
+            ]),
+        ],
+        Vec::new(),
+    );
+    assert_eq!(verdicts[&(Section::Guard, PENDING)], Verdict::Unproved);
+    assert_eq!(verdicts[&(Section::Guard, REQUEST)], Verdict::Proved);
+    // A conjunct does not prove a read that stands before it, though the
+    // guard as a whole proves the effect's read.
+    assert_eq!(verdicts[&(Section::Guard, TARGET)], Verdict::Unproved);
+    assert_eq!(verdicts[&(Section::Effect, TARGET)], Verdict::Proved);
+    assert_eq!(verdicts[&(Section::Effect, REQUEST)], Verdict::Proved);
+}
+
+#[test]
+fn a_comparison_of_the_read_value_proves_nothing() {
+    let verdicts = verdicts(
+        vec![
+            equals(value_of(REQUEST), text("x")),
+            Expr::Gt(Box::new(value_of(TURNS)), Box::new(Expr::U64(1))),
+        ],
+        Vec::new(),
+    );
+    assert_eq!(verdicts[&(Section::Effect, REQUEST)], Verdict::Unproved);
+    assert_eq!(verdicts[&(Section::Effect, TURNS)], Verdict::Unproved);
+}
+
+#[test]
+fn equality_with_some_proves_and_a_disjunction_keeps_only_what_every_side_gives() {
+    let verdicts = verdicts(
+        vec![
+            equals(field(REQUEST), some(text("x"))),
+            Expr::Or(vec![is_present(TARGET), is_present(TURNS)]),
+        ],
+        Vec::new(),
+    );
+    assert_eq!(verdicts[&(Section::Effect, REQUEST)], Verdict::Proved);
+    assert_eq!(verdicts[&(Section::Effect, TARGET)], Verdict::Unproved);
+    assert_eq!(verdicts[&(Section::Effect, TURNS)], Verdict::Unproved);
+
+    let both = verdicts_of_guard(Expr::Or(vec![
+        Expr::And(vec![is_present(TARGET), is_present(TURNS)]),
+        is_present(TARGET),
+    ]));
+    assert_eq!(both[&(Section::Effect, TARGET)], Verdict::Proved);
+    assert_eq!(both[&(Section::Effect, TURNS)], Verdict::Unproved);
+}
+
+fn verdicts_of_guard(expr: Expr) -> BTreeMap<(Section, &'static str), Verdict> {
+    verdicts(vec![expr], Vec::new())
+}
+
+#[test]
+fn negation_exchanges_the_two_readings() {
+    let negated_absent = verdicts_of_guard(Expr::Not(Box::new(Expr::Or(vec![
+        is_absent(REQUEST),
+        is_absent(TARGET),
+    ]))));
+    assert_eq!(negated_absent[&(Section::Effect, REQUEST)], Verdict::Proved);
+    assert_eq!(negated_absent[&(Section::Effect, TARGET)], Verdict::Proved);
+
+    let negated_present = verdicts_of_guard(Expr::Not(Box::new(is_present(REQUEST))));
+    assert_eq!(
+        negated_present[&(Section::Effect, REQUEST)],
+        Verdict::Unproved
+    );
+
+    // `!(a && b)` says one of them fails, not which.
+    let negated_both = verdicts_of_guard(Expr::Not(Box::new(Expr::And(vec![
+        is_absent(REQUEST),
+        is_absent(TARGET),
+    ]))));
+    assert_eq!(negated_both[&(Section::Effect, REQUEST)], Verdict::Unproved);
+    assert_eq!(negated_both[&(Section::Effect, TARGET)], Verdict::Unproved);
+}
+
+/// `||` leaves one case for each side, and a later test removes the cases
+/// it contradicts: with "both present or both absent" and then "the first
+/// is present", the second is present too.
+#[test]
+fn a_later_test_removes_the_cases_it_contradicts() {
+    let together = || {
+        Expr::Or(vec![
+            Expr::And(vec![is_present(REQUEST), is_present(TARGET)]),
+            Expr::And(vec![is_absent(REQUEST), is_absent(TARGET)]),
+        ])
+    };
+    let alone = verdicts_of_guard(together());
+    assert_eq!(alone[&(Section::Effect, REQUEST)], Verdict::Unproved);
+    assert_eq!(alone[&(Section::Effect, TARGET)], Verdict::Unproved);
+
+    let then_one_present = verdicts(vec![together(), is_present(REQUEST)], Vec::new());
+    assert_eq!(
+        then_one_present[&(Section::Effect, REQUEST)],
+        Verdict::Proved
+    );
+    assert_eq!(
+        then_one_present[&(Section::Effect, TARGET)],
+        Verdict::Proved
+    );
+
+    // Inside one guard too: behind `request == None ||` only the case with
+    // both present is left.
+    let behind_the_test = verdicts(
+        vec![
+            together(),
+            Expr::Or(vec![
+                is_absent(REQUEST),
+                equals(value_of(TARGET), text("x")),
+            ]),
+        ],
+        Vec::new(),
+    );
+    assert_eq!(behind_the_test[&(Section::Guard, TARGET)], Verdict::Proved);
+
+    // The other way round nothing follows: "the first is absent" leaves the
+    // case with both absent.
+    let then_one_absent = verdicts(vec![together(), is_absent(REQUEST)], Vec::new());
+    assert_eq!(
+        then_one_absent[&(Section::Effect, TARGET)],
+        Verdict::Unproved
+    );
+}
+
+#[test]
+fn one_expression_evaluates_in_order_and_stops_early() {
+    let behind_the_test = verdicts_of_guard(Expr::Or(vec![
+        is_absent(PENDING),
+        equals(value_of(PENDING), text("x")),
+    ]));
+    assert_eq!(behind_the_test[&(Section::Guard, PENDING)], Verdict::Proved);
+
+    let before_the_test = verdicts_of_guard(Expr::Or(vec![
+        equals(value_of(PENDING), text("x")),
+        is_absent(PENDING),
+    ]));
+    assert_eq!(
+        before_the_test[&(Section::Guard, PENDING)],
+        Verdict::Unproved
+    );
+
+    let in_a_conditional = verdicts_of_guard(Expr::IfElse {
+        condition: Box::new(is_present(PENDING)),
+        then_expr: Box::new(equals(value_of(PENDING), text("x"))),
+        else_expr: Box::new(Expr::Bool(true)),
+    });
+    assert_eq!(
+        in_a_conditional[&(Section::Guard, PENDING)],
+        Verdict::Proved
+    );
+
+    let in_the_other_branch = verdicts_of_guard(Expr::IfElse {
+        condition: Box::new(is_present(PENDING)),
+        then_expr: Box::new(Expr::Bool(true)),
+        else_expr: Box::new(equals(value_of(PENDING), text("x"))),
+    });
+    assert_eq!(
+        in_the_other_branch[&(Section::Guard, PENDING)],
+        Verdict::Unproved
+    );
+}
+
+/// The two shapes the evaluation order decides. The effect reads the state
+/// the updates leave: an option the arm's own update set is present there
+/// whatever the guards say, and one it cleared is absent there whatever the
+/// guards say.
+#[test]
+fn an_effect_reads_the_state_its_updates_leave() {
+    let set_by_the_update = verdicts(Vec::new(), vec![assign(REQUEST, some(text("x")))]);
+    assert_eq!(
+        set_by_the_update[&(Section::Effect, REQUEST)],
+        Verdict::Proved
+    );
+
+    let cleared_by_the_update =
+        verdicts(vec![is_present(REQUEST)], vec![assign(REQUEST, Expr::None)]);
+    assert_eq!(
+        cleared_by_the_update[&(Section::Effect, REQUEST)],
+        Verdict::Cleared
+    );
+}
+
+#[test]
+fn updates_apply_in_order() {
+    let verdicts = verdicts(
+        vec![is_present(PENDING)],
+        vec![
+            // Before its own assignment the option is unknown.
+            assign(TARGET, some(value_of(REQUEST))),
+            // A copy takes over what is known of its source.
+            assign(REQUEST, field(PENDING)),
+            assign(TURNS, some(Expr::U64(1))),
+            // An assignment of anything else leaves the option unknown.
+            assign(PENDING, Expr::Binding("unknown".into())),
+            assign(TARGET, some(value_of(PENDING))),
+        ],
+    );
+    assert_eq!(verdicts[&(Section::Update, REQUEST)], Verdict::Unproved);
+    assert_eq!(verdicts[&(Section::Update, PENDING)], Verdict::Unproved);
+    assert_eq!(verdicts[&(Section::Effect, REQUEST)], Verdict::Proved);
+    assert_eq!(verdicts[&(Section::Effect, TARGET)], Verdict::Proved);
+    assert_eq!(verdicts[&(Section::Effect, TURNS)], Verdict::Proved);
+}
+
+#[test]
+fn a_conditional_update_keeps_what_holds_on_both_sides() {
+    // The shape of RunFailed: set where absent, known present otherwise.
+    let set_where_absent = verdicts(
+        Vec::new(),
+        vec![when(
+            is_absent(REQUEST),
+            vec![assign(REQUEST, some(text("x")))],
+            Vec::new(),
+        )],
+    );
+    assert_eq!(
+        set_where_absent[&(Section::Effect, REQUEST)],
+        Verdict::Proved
+    );
+
+    let set_on_one_side = verdicts(
+        Vec::new(),
+        vec![when(
+            is_absent(PENDING),
+            vec![assign(REQUEST, some(text("x")))],
+            Vec::new(),
+        )],
+    );
+    assert_eq!(
+        set_on_one_side[&(Section::Effect, REQUEST)],
+        Verdict::Unproved
+    );
+
+    let cleared_on_one_side = verdicts(
+        vec![is_present(REQUEST)],
+        vec![when(
+            is_absent(PENDING),
+            vec![assign(REQUEST, Expr::None)],
+            Vec::new(),
+        )],
+    );
+    assert_eq!(
+        cleared_on_one_side[&(Section::Effect, REQUEST)],
+        Verdict::Cleared
+    );
+
+    // Inside a branch the condition counts.
+    let read_in_the_branch = verdicts(
+        Vec::new(),
+        vec![when(
+            is_present(PENDING),
+            vec![assign(TARGET, some(value_of(PENDING)))],
+            vec![assign(TARGET, some(value_of(PENDING)))],
+        )],
+    );
+    assert_eq!(
+        read_in_the_branch[&(Section::Update, PENDING)],
+        Verdict::Unproved,
+        "the else side reads it where the condition says it is absent"
+    );
+    let read_on_the_proving_side = verdicts(
+        Vec::new(),
+        vec![when(
+            is_present(PENDING),
+            vec![assign(TARGET, some(value_of(PENDING)))],
+            Vec::new(),
+        )],
+    );
+    assert_eq!(
+        read_on_the_proving_side[&(Section::Update, PENDING)],
+        Verdict::Proved
+    );
+}
+
+#[test]
+fn a_loop_body_proves_its_own_reads() {
+    let each = |updates: Vec<Update>| Update::ForEach {
+        binding: "item".into(),
+        over: Expr::SeqLiteral(vec![text("a")]),
+        updates,
+    };
+    let guarded_outside = verdicts(
+        vec![is_present(PENDING)],
+        vec![each(vec![assign(TARGET, some(value_of(PENDING)))])],
+    );
+    assert_eq!(
+        guarded_outside[&(Section::Update, PENDING)],
+        Verdict::Unproved
+    );
+
+    let guarded_inside = verdicts(
+        Vec::new(),
+        vec![each(vec![when(
+            is_present(PENDING),
+            vec![assign(TARGET, some(value_of(PENDING)))],
+            Vec::new(),
+        )])],
+    );
+    assert_eq!(guarded_inside[&(Section::Update, PENDING)], Verdict::Proved);
+
+    // The body may not run: what it sets is unknown after it, and what was
+    // known before it of an option the body assigns is unknown too.
+    let set_in_the_body = verdicts(
+        vec![is_present(TARGET)],
+        vec![each(vec![
+            assign(REQUEST, some(text("x"))),
+            assign(TARGET, Expr::Binding("unknown".into())),
+        ])],
+    );
+    assert_eq!(
+        set_in_the_body[&(Section::Effect, REQUEST)],
+        Verdict::Unproved
+    );
+    assert_eq!(
+        set_in_the_body[&(Section::Effect, TARGET)],
+        Verdict::Unproved
+    );
+}
+
+#[test]
+fn a_quantifier_body_proves_its_own_reads() {
+    use meerkat_machine_schema::Quantifier;
+    let any = |body: Expr| Expr::Quantified {
+        quantifier: Quantifier::Any,
+        binding: "item".into(),
+        over: Box::new(Expr::SeqLiteral(vec![text("a")])),
+        body: Box::new(body),
+    };
+    let verdicts = verdicts(
+        vec![
+            is_present(PENDING),
+            any(equals(value_of(PENDING), Expr::Binding("item".into()))),
+            any(Expr::And(vec![
+                is_present(REQUEST),
+                equals(value_of(REQUEST), Expr::Binding("item".into())),
+            ])),
+        ],
+        Vec::new(),
+    );
+    assert_eq!(verdicts[&(Section::Guard, PENDING)], Verdict::Unproved);
+    assert_eq!(verdicts[&(Section::Guard, REQUEST)], Verdict::Proved);
+}
+
+#[test]
+fn a_helper_is_read_at_each_call_site() {
+    use meerkat_machine_schema::{FieldDisclosure, FieldSchema, TypeRef};
+    let parameter = |name: &str| FieldSchema {
+        name: FieldId::parse(name).expect("parameter"),
+        ty: TypeRef::Option(Box::new(TypeRef::String)),
+        disclosure: FieldDisclosure::Visible,
+    };
+    let read_parameter = || Expr::MapGet {
+        map: Box::new(Expr::Binding("option".into())),
+        key: Box::new(Expr::String(OPTION_PAYLOAD_KEY.into())),
+    };
+    let helpers = || {
+        vec![
+            // Reads its parameter without a test of its own.
+            HelperSchema {
+                name: "row_payload".into(),
+                params: vec![parameter("option")],
+                returns: TypeRef::String,
+                body: read_parameter(),
+            },
+            // Tests its parameter before it reads it.
+            HelperSchema {
+                name: "row_payload_or_empty".into(),
+                params: vec![parameter("option")],
+                returns: TypeRef::String,
+                body: Expr::IfElse {
+                    condition: Box::new(Expr::Neq(
+                        Box::new(Expr::Binding("option".into())),
+                        Box::new(Expr::None),
+                    )),
+                    then_expr: Box::new(read_parameter()),
+                    else_expr: Box::new(text("")),
+                },
+            },
+            // Never reads its parameter's value.
+            HelperSchema {
+                name: "row_ignores".into(),
+                params: vec![FieldSchema {
+                    name: FieldId::parse("ignored").expect("parameter"),
+                    ty: TypeRef::String,
+                    disclosure: FieldDisclosure::Visible,
+                }],
+                returns: TypeRef::Bool,
+                body: Expr::Bool(true),
+            },
+        ]
+    };
+    let call = |helper: &str, arg: Expr| Expr::Call {
+        helper: helper.into(),
+        args: vec![arg],
+    };
+
+    // A read of a parameter is judged with the caller's knowledge.
+    let (unguarded_caller, opaque) = verdicts_with_helpers(
+        vec![equals(call("row_payload", field(PENDING)), text("x"))],
+        Vec::new(),
+        helpers(),
+    );
+    assert!(opaque.is_empty());
+    assert_eq!(
+        unguarded_caller[&(Section::Guard, PENDING)],
+        Verdict::Unproved
+    );
+    let (guarded_caller, _) = verdicts_with_helpers(
+        vec![
+            is_present(PENDING),
+            equals(call("row_payload", field(PENDING)), text("x")),
+        ],
+        Vec::new(),
+        helpers(),
+    );
+    assert_eq!(guarded_caller[&(Section::Guard, PENDING)], Verdict::Proved);
+
+    // A test inside the body proves the body's read.
+    let (tested_in_the_body, _) = verdicts_with_helpers(
+        vec![equals(
+            call("row_payload_or_empty", field(PENDING)),
+            text("x"),
+        )],
+        Vec::new(),
+        helpers(),
+    );
+    assert_eq!(
+        tested_in_the_body[&(Section::Guard, PENDING)],
+        Verdict::Proved
+    );
+
+    // An argument is evaluated before the body, whatever the body does with
+    // it.
+    let (read_in_an_argument, _) = verdicts_with_helpers(
+        vec![call("row_ignores", value_of(PENDING))],
+        Vec::new(),
+        helpers(),
+    );
+    assert_eq!(
+        read_in_an_argument[&(Section::Guard, PENDING)],
+        Verdict::Unproved
+    );
+
+    // A helper the schema does not define is native Rust: it takes values
+    // and holds no lenient read, so only its arguments are judged.
+    let (native, opaque) = verdicts_with_helpers(
+        vec![
+            is_present(PENDING),
+            call("row_not_declared", value_of(PENDING)),
+        ],
+        Vec::new(),
+        helpers(),
+    );
+    assert!(opaque.is_empty());
+    assert_eq!(native[&(Section::Guard, PENDING)], Verdict::Proved);
+
+    // A defined helper whose body cannot be read is reported, not passed
+    // over: here a call with the wrong number of arguments.
+    let (_, opaque) = verdicts_with_helpers(
+        vec![Expr::Call {
+            helper: "row_payload".into(),
+            args: vec![field(PENDING), field(PENDING)],
+        }],
+        Vec::new(),
+        helpers(),
+    );
+    assert_eq!(opaque, BTreeSet::from(["row_payload".to_owned()]));
+}
+
+fn assigns(update: &Update, name: &str) -> bool {
+    matches!(update, Update::Assign { field, .. } if field.as_str() == name)
+}
+
+/// The arm that had the defect. Its effect names the request it restored;
+/// with the clearing update back, the contract refuses the arm, and the
+/// baseline line that lists the read does not accept it.
+#[test]
+fn the_restore_arm_with_its_clearing_update_back_is_refused() {
+    let mut machines = canonical_machine_schemas();
+    let restore = arm(
+        machine(&mut machines, MEERKAT),
+        "RestoreConsumedFiniteSwitchTurnIdle",
+    );
+    assert!(
+        !restore
+            .updates
+            .iter()
+            .any(|update| assigns(update, REQUEST)),
+        "the arm leaves the request id in place"
+    );
+    restore.updates.push(assign(REQUEST, Expr::None));
+    let drift = definedness_drift(&machines, BASELINE);
+    assert_eq!(
+        drift.cleared,
+        [format!(
+            "{MEERKAT} RestoreConsumedFiniteSwitchTurnIdle {REQUEST}"
+        )]
+    );
+    assert!(drift.new.is_empty() && drift.stale.is_empty());
+}
+
+/// The activation sets what its effect reads. Without the update that sets
+/// the request id, that read is open and the contract refuses it.
+#[test]
+fn the_activation_arm_without_its_setting_update_is_refused() {
+    let mut machines = canonical_machine_schemas();
+    assert_eq!(definedness_drift(&machines, BASELINE), Drift::default());
+    arm(machine(&mut machines, MEERKAT), HOST_ARM)
+        .updates
+        .retain(|update| !assigns(update, REQUEST));
+    assert_eq!(
+        definedness_drift(&machines, BASELINE).new,
+        [format!("{MEERKAT} {HOST_ARM} {REQUEST}")]
+    );
+}
+
+/// The destroy arm announces a runtime by its id and its fence. Without the
+/// guard that requires both, its effect reads two options nothing proves.
+#[test]
+fn the_destroy_arm_without_its_binding_guard_is_refused() {
+    let mut machines = canonical_machine_schemas();
+    arm(machine(&mut machines, MEERKAT), "Destroy")
+        .guards
+        .retain(|guard| guard.name != "runtime_binding_present");
+    assert_eq!(
+        definedness_drift(&machines, BASELINE).new,
+        [
+            format!("{MEERKAT} Destroy active_fence_token"),
+            format!("{MEERKAT} Destroy active_runtime_id"),
+        ]
+    );
+}
+
+/// The adoption arm compares the current fence and generation behind
+/// `active_runtime_id == None ||`. Its consistency guard (the three binding
+/// options are all present or all absent) is what makes them present there:
+/// without it both reads are open.
+#[test]
+fn the_adoption_arm_without_its_consistency_guard_is_refused() {
+    let mut machines = canonical_machine_schemas();
+    let adoption = "AuthorizeInteractionTerminalOutboxAdoptionIdle";
+    arm(machine(&mut machines, MEERKAT), adoption)
+        .guards
+        .retain(|guard| guard.name != "current_runtime_binding_consistent");
+    assert_eq!(
+        definedness_drift(&machines, BASELINE).new,
+        [
+            format!("{MEERKAT} {adoption} active_fence_token"),
+            format!("{MEERKAT} {adoption} active_runtime_generation"),
+        ]
+    );
+}
+
+fn first_baseline_line() -> &'static str {
+    BASELINE
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .expect("the baseline has an entry")
+}
+
+#[test]
+fn a_dropped_baseline_line_is_refused() {
+    let machines = canonical_machine_schemas();
+    let dropped = first_baseline_line();
+    let shorter = BASELINE.replacen(dropped, "", 1);
+    let reads: Vec<String> = parse_baseline(dropped)
+        .into_iter()
+        .map(|(read, _)| read.to_string())
+        .collect();
+    assert_eq!(definedness_drift(&machines, &shorter).new, reads);
+}
+
+#[test]
+fn a_stale_baseline_entry_is_refused() {
+    let machines = canonical_machine_schemas();
+    // The activation proves this read itself.
+    let stale = format!("{MEERKAT} {HOST_ARM} {REQUEST}");
+    let longer = format!("{BASELINE}\n{stale} {UNPROVEN}\n");
+    assert_eq!(definedness_drift(&machines, &longer).stale, [stale]);
+}
+
+#[test]
+fn a_baseline_reason_must_be_a_declared_invariant_that_mentions_the_option() {
+    let machines = canonical_machine_schemas();
+    let line = first_baseline_line();
+    let (head, _) = line.rsplit_once(' ').expect("a line ends in its reason");
+    let with_reason = |reason: &str| {
+        let baseline = BASELINE.replacen(line, &format!("{head} {reason}"), 1);
+        definedness_drift(&machines, &baseline).unjustified
+    };
+    let refused = |reason: &str| -> Vec<String> {
+        parse_baseline(line)
+            .into_iter()
+            .map(|(read, _)| format!("{read} {reason}"))
+            .collect()
+    };
+    assert_eq!(
+        with_reason("invariant:no_such_invariant"),
+        refused("invariant:no_such_invariant")
+    );
+    assert_eq!(with_reason("because"), refused("because"));
+    assert!(with_reason(UNPROVEN).is_empty());
+
+    // A declared invariant that says nothing of the option is no reason,
+    // alone. Beside one that mentions the option it may stand, once.
+    let read = format!("{MEERKAT} CancelAfterBoundary current_run_id");
+    let listed = format!("{read} invariant:running_has_current_run");
+    assert!(BASELINE.contains(&listed));
+    let with_reason = |reason: &str| {
+        let baseline = BASELINE.replacen(&listed, &format!("{read} {reason}"), 1);
+        definedness_drift(&machines, &baseline).unjustified
+    };
+    let silent = "invariant:supervisor_binding_consistency";
+    assert_eq!(with_reason(silent), [format!("{read} {silent}")]);
+    assert!(
+        with_reason("invariant:running_has_current_run+supervisor_binding_consistency").is_empty()
+    );
+    let twice = "invariant:running_has_current_run+running_has_current_run";
+    assert_eq!(with_reason(twice), [format!("{read} {twice}")]);
+}
+
+/// The reads the walk leaves open: `machine transition option[,option]
+/// reason`, one line for each transition and reason. Why each reason stands
+/// where it is listed:
+///
+/// * `invariant:supervisor_binding_consistency`: every listed arm has the
+///   guard `supervisor_bound` (the binding kind is `Bound`), and the
+///   invariant holds all five bound options present in a bound binding.
+/// * `invariant:supervisor_rotation_receipt_consistency`: every listed arm
+///   requires the rotation's operation id to equal its input's, so it is
+///   present, and the invariant holds every previous and next option present
+///   beside a present operation id.
+/// * `invariant:supervisor_revoke_pending_consistency`: the arm requires the
+///   pending revoke's peer id to equal its input's, and the invariant holds
+///   the pending revoke's options present together.
+/// * `invariant:running_has_current_run`: the arm's phase is `Running`.
+/// * `invariant:active_execution_requires_attempt_authority`: the arm's
+///   phase is `RetryScheduled`.
+/// * `invariant:evidence_projection_is_typed`: each arm's phase is one of
+///   the four evidence projection phases.
+/// * `invariant:ended_wait_records_its_end`: each arm's phase is `Satisfied`,
+///   `TimedOut` or `ItemClosed`, none of them `Waiting`.
+/// * `unproven`, the switch turn arms of `MeerkatMachine`: a pending
+///   switch's request id, target model and realtime mark are written
+///   together, and an active turn override's id is written with its request
+///   id and its turns left. The guards test one option of each group, and no
+///   invariant says that it brings the others.
+/// * `unproven`, the launch arms of `WorkExecutionLifecycleMachine`: the
+///   phases of a failed, uncertain or quarantined launch are entered with a
+///   failure detail, and no invariant says so.
+const BASELINE: &str = r"
+DetachedJobMachine ClaimRetryScheduled current_attempt_id invariant:active_execution_requires_attempt_authority
+MeerkatMachine AdmitPendingFiniteSwitchTurnAttached model_routing_pending_switch_realtime,model_routing_pending_switch_target_model unproven
+MeerkatMachine AdmitPendingFiniteSwitchTurnIdle model_routing_pending_switch_realtime,model_routing_pending_switch_target_model unproven
+MeerkatMachine AdmitPendingFiniteSwitchTurnRunning model_routing_pending_switch_realtime,model_routing_pending_switch_target_model unproven
+MeerkatMachine AuthorizeSupervisorAttached supervisor_bound_epoch invariant:supervisor_binding_consistency
+MeerkatMachine AuthorizeSupervisorIdle supervisor_bound_epoch invariant:supervisor_binding_consistency
+MeerkatMachine AuthorizeSupervisorRetired supervisor_bound_epoch invariant:supervisor_binding_consistency
+MeerkatMachine AuthorizeSupervisorRunning supervisor_bound_epoch invariant:supervisor_binding_consistency
+MeerkatMachine AuthorizeSupervisorStopped supervisor_bound_epoch invariant:supervisor_binding_consistency
+MeerkatMachine CancelAfterBoundary current_run_id invariant:running_has_current_run
+MeerkatMachine CompleteUntilChangedSwitchTurnReconfigureAttached model_routing_pending_switch_realtime,model_routing_pending_switch_target_model unproven
+MeerkatMachine CompleteUntilChangedSwitchTurnReconfigureIdle model_routing_pending_switch_realtime,model_routing_pending_switch_target_model unproven
+MeerkatMachine CompleteUntilChangedSwitchTurnReconfigureRetired model_routing_pending_switch_realtime,model_routing_pending_switch_target_model unproven
+MeerkatMachine CompleteUntilChangedSwitchTurnReconfigureRunning model_routing_pending_switch_realtime,model_routing_pending_switch_target_model unproven
+MeerkatMachine CompleteUntilChangedSwitchTurnReconfigureStopped model_routing_pending_switch_realtime,model_routing_pending_switch_target_model unproven
+MeerkatMachine DecrementFiniteSwitchTurnAttached model_routing_turn_remaining_turns unproven
+MeerkatMachine DecrementFiniteSwitchTurnIdle model_routing_turn_remaining_turns unproven
+MeerkatMachine DecrementFiniteSwitchTurnRunning model_routing_turn_remaining_turns unproven
+MeerkatMachine ResolveSupervisorAuthorizeAdmissionIdentityChangeRejectedAttached supervisor_bound_epoch invariant:supervisor_binding_consistency
+MeerkatMachine ResolveSupervisorAuthorizeAdmissionIdentityChangeRejectedIdle supervisor_bound_epoch invariant:supervisor_binding_consistency
+MeerkatMachine ResolveSupervisorAuthorizeAdmissionIdentityChangeRejectedRunning supervisor_bound_epoch invariant:supervisor_binding_consistency
+MeerkatMachine ResolveSupervisorAuthorizeAdmissionProceedAttached supervisor_bound_address,supervisor_bound_epoch,supervisor_bound_name invariant:supervisor_binding_consistency
+MeerkatMachine ResolveSupervisorAuthorizeAdmissionProceedIdle supervisor_bound_address,supervisor_bound_epoch,supervisor_bound_name invariant:supervisor_binding_consistency
+MeerkatMachine ResolveSupervisorAuthorizeAdmissionProceedRunning supervisor_bound_address,supervisor_bound_epoch,supervisor_bound_name invariant:supervisor_binding_consistency
+MeerkatMachine ResolveSupervisorAuthorizeAdmissionRotationNotAllowedDestroyed supervisor_bound_epoch invariant:supervisor_binding_consistency
+MeerkatMachine ResolveSupervisorAuthorizeAdmissionRotationNotAllowedRetired supervisor_bound_epoch invariant:supervisor_binding_consistency
+MeerkatMachine ResolveSupervisorAuthorizeAdmissionRotationNotAllowedStopped supervisor_bound_epoch invariant:supervisor_binding_consistency
+MeerkatMachine ResolveSupervisorAuthorizeAdmissionSenderMismatchAttached supervisor_bound_epoch invariant:supervisor_binding_consistency
+MeerkatMachine ResolveSupervisorAuthorizeAdmissionSenderMismatchDestroyed supervisor_bound_epoch invariant:supervisor_binding_consistency
+MeerkatMachine ResolveSupervisorAuthorizeAdmissionSenderMismatchIdle supervisor_bound_epoch invariant:supervisor_binding_consistency
+MeerkatMachine ResolveSupervisorAuthorizeAdmissionSenderMismatchRetired supervisor_bound_epoch invariant:supervisor_binding_consistency
+MeerkatMachine ResolveSupervisorAuthorizeAdmissionSenderMismatchRunning supervisor_bound_epoch invariant:supervisor_binding_consistency
+MeerkatMachine ResolveSupervisorAuthorizeAdmissionSenderMismatchStopped supervisor_bound_epoch invariant:supervisor_binding_consistency
+MeerkatMachine ResolveSupervisorAuthorizeAdmissionStaleSupervisorAttached supervisor_bound_epoch invariant:supervisor_binding_consistency
+MeerkatMachine ResolveSupervisorAuthorizeAdmissionStaleSupervisorDestroyed supervisor_bound_epoch invariant:supervisor_binding_consistency
+MeerkatMachine ResolveSupervisorAuthorizeAdmissionStaleSupervisorIdle supervisor_bound_epoch invariant:supervisor_binding_consistency
+MeerkatMachine ResolveSupervisorAuthorizeAdmissionStaleSupervisorRetired supervisor_bound_epoch invariant:supervisor_binding_consistency
+MeerkatMachine ResolveSupervisorAuthorizeAdmissionStaleSupervisorRunning supervisor_bound_epoch invariant:supervisor_binding_consistency
+MeerkatMachine ResolveSupervisorAuthorizeAdmissionStaleSupervisorStopped supervisor_bound_epoch invariant:supervisor_binding_consistency
+MeerkatMachine RestoreConsumedFiniteSwitchTurnAttached model_routing_turn_remaining_turns,model_routing_turn_request_id unproven
+MeerkatMachine RestoreConsumedFiniteSwitchTurnIdle model_routing_turn_remaining_turns,model_routing_turn_request_id unproven
+MeerkatMachine RestoreConsumedFiniteSwitchTurnRunning model_routing_turn_remaining_turns,model_routing_turn_request_id unproven
+MeerkatMachine ResumeSupervisorRotationNextPublishAttached supervisor_rotation_next_address,supervisor_rotation_next_epoch,supervisor_rotation_next_name,supervisor_rotation_next_peer_id,supervisor_rotation_next_signing_public_key invariant:supervisor_rotation_receipt_consistency
+MeerkatMachine ResumeSupervisorRotationNextPublishDestroyed supervisor_rotation_next_address,supervisor_rotation_next_epoch,supervisor_rotation_next_name,supervisor_rotation_next_peer_id,supervisor_rotation_next_signing_public_key invariant:supervisor_rotation_receipt_consistency
+MeerkatMachine ResumeSupervisorRotationNextPublishIdle supervisor_rotation_next_address,supervisor_rotation_next_epoch,supervisor_rotation_next_name,supervisor_rotation_next_peer_id,supervisor_rotation_next_signing_public_key invariant:supervisor_rotation_receipt_consistency
+MeerkatMachine ResumeSupervisorRotationNextPublishRetired supervisor_rotation_next_address,supervisor_rotation_next_epoch,supervisor_rotation_next_name,supervisor_rotation_next_peer_id,supervisor_rotation_next_signing_public_key invariant:supervisor_rotation_receipt_consistency
+MeerkatMachine ResumeSupervisorRotationNextPublishRunning supervisor_rotation_next_address,supervisor_rotation_next_epoch,supervisor_rotation_next_name,supervisor_rotation_next_peer_id,supervisor_rotation_next_signing_public_key invariant:supervisor_rotation_receipt_consistency
+MeerkatMachine ResumeSupervisorRotationNextPublishStopped supervisor_rotation_next_address,supervisor_rotation_next_epoch,supervisor_rotation_next_name,supervisor_rotation_next_peer_id,supervisor_rotation_next_signing_public_key invariant:supervisor_rotation_receipt_consistency
+MeerkatMachine ResumeSupervisorRotationPreviousRevokeAttached supervisor_rotation_previous_epoch,supervisor_rotation_previous_peer_id invariant:supervisor_rotation_receipt_consistency
+MeerkatMachine ResumeSupervisorRotationPreviousRevokeDestroyed supervisor_rotation_previous_epoch,supervisor_rotation_previous_peer_id invariant:supervisor_rotation_receipt_consistency
+MeerkatMachine ResumeSupervisorRotationPreviousRevokeIdle supervisor_rotation_previous_epoch,supervisor_rotation_previous_peer_id invariant:supervisor_rotation_receipt_consistency
+MeerkatMachine ResumeSupervisorRotationPreviousRevokeRetired supervisor_rotation_previous_epoch,supervisor_rotation_previous_peer_id invariant:supervisor_rotation_receipt_consistency
+MeerkatMachine ResumeSupervisorRotationPreviousRevokeRunning supervisor_rotation_previous_epoch,supervisor_rotation_previous_peer_id invariant:supervisor_rotation_receipt_consistency
+MeerkatMachine ResumeSupervisorRotationPreviousRevokeStopped supervisor_rotation_previous_epoch,supervisor_rotation_previous_peer_id invariant:supervisor_rotation_receipt_consistency
+MeerkatMachine RevokeSupervisorAttached supervisor_bound_address,supervisor_bound_name,supervisor_bound_signing_public_key invariant:supervisor_binding_consistency
+MeerkatMachine RevokeSupervisorDestroyed supervisor_bound_address,supervisor_bound_name,supervisor_bound_signing_public_key invariant:supervisor_binding_consistency
+MeerkatMachine RevokeSupervisorIdle supervisor_bound_address,supervisor_bound_name,supervisor_bound_signing_public_key invariant:supervisor_binding_consistency
+MeerkatMachine RevokeSupervisorRetired supervisor_bound_address,supervisor_bound_name,supervisor_bound_signing_public_key invariant:supervisor_binding_consistency
+MeerkatMachine RevokeSupervisorRunning supervisor_bound_address,supervisor_bound_name,supervisor_bound_signing_public_key invariant:supervisor_binding_consistency
+MeerkatMachine RevokeSupervisorStopped supervisor_bound_address,supervisor_bound_name,supervisor_bound_signing_public_key invariant:supervisor_binding_consistency
+MeerkatMachine SubmitSupervisorRotationNewAttached supervisor_bound_address,supervisor_bound_epoch,supervisor_bound_name,supervisor_bound_peer_id,supervisor_bound_signing_public_key invariant:supervisor_binding_consistency
+MeerkatMachine SubmitSupervisorRotationNewIdle supervisor_bound_address,supervisor_bound_epoch,supervisor_bound_name,supervisor_bound_peer_id,supervisor_bound_signing_public_key invariant:supervisor_binding_consistency
+MeerkatMachine SubmitSupervisorRotationNewRunning supervisor_bound_address,supervisor_bound_epoch,supervisor_bound_name,supervisor_bound_peer_id,supervisor_bound_signing_public_key invariant:supervisor_binding_consistency
+MeerkatMachine SubmitSupervisorRotationPersistPreflightRejectedAttached supervisor_bound_address,supervisor_bound_epoch,supervisor_bound_name,supervisor_bound_peer_id,supervisor_bound_signing_public_key invariant:supervisor_binding_consistency
+MeerkatMachine SubmitSupervisorRotationPersistPreflightRejectedIdle supervisor_bound_address,supervisor_bound_epoch,supervisor_bound_name,supervisor_bound_peer_id,supervisor_bound_signing_public_key invariant:supervisor_binding_consistency
+MeerkatMachine SubmitSupervisorRotationPersistPreflightRejectedRunning supervisor_bound_address,supervisor_bound_epoch,supervisor_bound_name,supervisor_bound_peer_id,supervisor_bound_signing_public_key invariant:supervisor_binding_consistency
+MeerkatMachine SubmitSupervisorRotationPersistRejectedAttached supervisor_bound_address,supervisor_bound_epoch,supervisor_bound_name,supervisor_bound_peer_id,supervisor_bound_signing_public_key invariant:supervisor_binding_consistency
+MeerkatMachine SubmitSupervisorRotationPersistRejectedIdle supervisor_bound_address,supervisor_bound_epoch,supervisor_bound_name,supervisor_bound_peer_id,supervisor_bound_signing_public_key invariant:supervisor_binding_consistency
+MeerkatMachine SubmitSupervisorRotationPersistRejectedRunning supervisor_bound_address,supervisor_bound_epoch,supervisor_bound_name,supervisor_bound_peer_id,supervisor_bound_signing_public_key invariant:supervisor_binding_consistency
+MeerkatMachine SupervisorRotationNextPublishedAttached supervisor_rotation_next_address,supervisor_rotation_next_name,supervisor_rotation_next_signing_public_key,supervisor_rotation_previous_address,supervisor_rotation_previous_epoch,supervisor_rotation_previous_name,supervisor_rotation_previous_peer_id,supervisor_rotation_previous_signing_public_key invariant:supervisor_rotation_receipt_consistency
+MeerkatMachine SupervisorRotationNextPublishedDestroyed supervisor_rotation_next_address,supervisor_rotation_next_name,supervisor_rotation_next_signing_public_key,supervisor_rotation_previous_address,supervisor_rotation_previous_epoch,supervisor_rotation_previous_name,supervisor_rotation_previous_peer_id,supervisor_rotation_previous_signing_public_key invariant:supervisor_rotation_receipt_consistency
+MeerkatMachine SupervisorRotationNextPublishedIdle supervisor_rotation_next_address,supervisor_rotation_next_name,supervisor_rotation_next_signing_public_key,supervisor_rotation_previous_address,supervisor_rotation_previous_epoch,supervisor_rotation_previous_name,supervisor_rotation_previous_peer_id,supervisor_rotation_previous_signing_public_key invariant:supervisor_rotation_receipt_consistency
+MeerkatMachine SupervisorRotationNextPublishedRetired supervisor_rotation_next_address,supervisor_rotation_next_name,supervisor_rotation_next_signing_public_key,supervisor_rotation_previous_address,supervisor_rotation_previous_epoch,supervisor_rotation_previous_name,supervisor_rotation_previous_peer_id,supervisor_rotation_previous_signing_public_key invariant:supervisor_rotation_receipt_consistency
+MeerkatMachine SupervisorRotationNextPublishedRunning supervisor_rotation_next_address,supervisor_rotation_next_name,supervisor_rotation_next_signing_public_key,supervisor_rotation_previous_address,supervisor_rotation_previous_epoch,supervisor_rotation_previous_name,supervisor_rotation_previous_peer_id,supervisor_rotation_previous_signing_public_key invariant:supervisor_rotation_receipt_consistency
+MeerkatMachine SupervisorRotationNextPublishedStopped supervisor_rotation_next_address,supervisor_rotation_next_name,supervisor_rotation_next_signing_public_key,supervisor_rotation_previous_address,supervisor_rotation_previous_epoch,supervisor_rotation_previous_name,supervisor_rotation_previous_peer_id,supervisor_rotation_previous_signing_public_key invariant:supervisor_rotation_receipt_consistency
+MeerkatMachine SupervisorRotationPreviousRevokedAttached supervisor_rotation_next_address,supervisor_rotation_next_epoch,supervisor_rotation_next_name,supervisor_rotation_next_peer_id,supervisor_rotation_next_signing_public_key invariant:supervisor_rotation_receipt_consistency
+MeerkatMachine SupervisorRotationPreviousRevokedDestroyed supervisor_rotation_next_address,supervisor_rotation_next_epoch,supervisor_rotation_next_name,supervisor_rotation_next_peer_id,supervisor_rotation_next_signing_public_key invariant:supervisor_rotation_receipt_consistency
+MeerkatMachine SupervisorRotationPreviousRevokedIdle supervisor_rotation_next_address,supervisor_rotation_next_epoch,supervisor_rotation_next_name,supervisor_rotation_next_peer_id,supervisor_rotation_next_signing_public_key invariant:supervisor_rotation_receipt_consistency
+MeerkatMachine SupervisorRotationPreviousRevokedRetired supervisor_rotation_next_address,supervisor_rotation_next_epoch,supervisor_rotation_next_name,supervisor_rotation_next_peer_id,supervisor_rotation_next_signing_public_key invariant:supervisor_rotation_receipt_consistency
+MeerkatMachine SupervisorRotationPreviousRevokedRunning supervisor_rotation_next_address,supervisor_rotation_next_epoch,supervisor_rotation_next_name,supervisor_rotation_next_peer_id,supervisor_rotation_next_signing_public_key invariant:supervisor_rotation_receipt_consistency
+MeerkatMachine SupervisorRotationPreviousRevokedStopped supervisor_rotation_next_address,supervisor_rotation_next_epoch,supervisor_rotation_next_name,supervisor_rotation_next_peer_id,supervisor_rotation_next_signing_public_key invariant:supervisor_rotation_receipt_consistency
+MeerkatMachine SupervisorTrustEdgeRevokedAttached supervisor_revoke_pending_signing_public_key invariant:supervisor_revoke_pending_consistency
+MeerkatMachine SupervisorTrustEdgeRevokedDestroyed supervisor_revoke_pending_signing_public_key invariant:supervisor_revoke_pending_consistency
+MeerkatMachine SupervisorTrustEdgeRevokedIdle supervisor_revoke_pending_signing_public_key invariant:supervisor_revoke_pending_consistency
+MeerkatMachine SupervisorTrustEdgeRevokedRetired supervisor_revoke_pending_signing_public_key invariant:supervisor_revoke_pending_consistency
+MeerkatMachine SupervisorTrustEdgeRevokedRunning supervisor_revoke_pending_signing_public_key invariant:supervisor_revoke_pending_consistency
+MeerkatMachine SupervisorTrustEdgeRevokedStopped supervisor_revoke_pending_signing_public_key invariant:supervisor_revoke_pending_consistency
+WorkExecutionLifecycleMachine CommitLaunchFailureEvidenceProjection last_failure_detail unproven
+WorkExecutionLifecycleMachine RecoverEvidenceProjection evidence_kind invariant:evidence_projection_is_typed
+WorkExecutionLifecycleMachine RecoverFlowCancellationEvidenceProjection evidence_kind invariant:evidence_projection_is_typed
+WorkExecutionLifecycleMachine RecoverFlowFailureEvidenceProjection evidence_kind invariant:evidence_projection_is_typed
+WorkExecutionLifecycleMachine RecoverLaunchFailure last_failure_detail unproven
+WorkExecutionLifecycleMachine RecoverLaunchFailureEvidenceProjection evidence_kind invariant:evidence_projection_is_typed
+WorkExecutionLifecycleMachine RecoverLaunchFailureEvidenceProjection last_failure_detail unproven
+WorkExecutionLifecycleMachine RecoverQuarantinedLaunch last_failure_detail unproven
+WorkExecutionLifecycleMachine RecoverUncertainLaunch last_failure_detail unproven
+WorkWaitLifecycleMachine NeverDeliveredHereOwnerWakeEndedTimedOut deadline_utc_ms invariant:ended_wait_records_its_end
+WorkWaitLifecycleMachine NeverDeliveredHereOwnerWakeTooEarlyTimedOut deadline_utc_ms invariant:ended_wait_records_its_end
+WorkWaitLifecycleMachine NeverDeliveredHereWaiterWakeEndedItemClosed deadline_utc_ms invariant:ended_wait_records_its_end
+WorkWaitLifecycleMachine NeverDeliveredHereWaiterWakeEndedSatisfied deadline_utc_ms invariant:ended_wait_records_its_end
+WorkWaitLifecycleMachine NeverDeliveredHereWaiterWakeEndedTimedOut deadline_utc_ms invariant:ended_wait_records_its_end
+WorkWaitLifecycleMachine NeverDeliveredHereWaiterWakeTooEarlyItemClosed deadline_utc_ms invariant:ended_wait_records_its_end
+WorkWaitLifecycleMachine NeverDeliveredHereWaiterWakeTooEarlySatisfied deadline_utc_ms invariant:ended_wait_records_its_end
+WorkWaitLifecycleMachine NeverDeliveredHereWaiterWakeTooEarlyTimedOut deadline_utc_ms invariant:ended_wait_records_its_end
+WorkWaitLifecycleMachine OwnerNotFoundOwnerWakeEndedTimedOut deadline_utc_ms invariant:ended_wait_records_its_end
+WorkWaitLifecycleMachine OwnerNotFoundOwnerWakeTooEarlyTimedOut deadline_utc_ms invariant:ended_wait_records_its_end
+WorkWaitLifecycleMachine OwnerNotFoundWaiterWakeEndedItemClosed deadline_utc_ms invariant:ended_wait_records_its_end
+WorkWaitLifecycleMachine OwnerNotFoundWaiterWakeEndedSatisfied deadline_utc_ms invariant:ended_wait_records_its_end
+WorkWaitLifecycleMachine OwnerNotFoundWaiterWakeEndedTimedOut deadline_utc_ms invariant:ended_wait_records_its_end
+WorkWaitLifecycleMachine OwnerNotFoundWaiterWakeTooEarlyItemClosed deadline_utc_ms invariant:ended_wait_records_its_end
+WorkWaitLifecycleMachine OwnerNotFoundWaiterWakeTooEarlySatisfied deadline_utc_ms invariant:ended_wait_records_its_end
+WorkWaitLifecycleMachine OwnerNotFoundWaiterWakeTooEarlyTimedOut deadline_utc_ms invariant:ended_wait_records_its_end
+";

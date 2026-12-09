@@ -1689,6 +1689,44 @@ Rust dispatch would use the unguarded arm as a final fallback. Write an explicit
 complementary guard when the arms must be exclusive. This verification feature
 supplements bounded TLC exploration with checks of concrete Rust executions.
 
+### State option reads
+
+`self.field.get("value")` on a state field of type `Option<T>` is a lenient
+read. Where the option is absent the executors of a machine do not agree: the
+generated authority takes the default of the payload type, the kernel
+interpreter refuses the transition, and the TLA+ model reads its own "none"
+value. The contract test
+`crates/meerkat-machine-schema/tests/option_read_definedness.rs` keeps such
+reads out of the canonical machines. It walks every transition in the order
+the executors evaluate it (the guards in declaration order, the updates in
+order, the effect payloads against the state the updates leave) and requires
+each read's option to be present at that point by the transition's own guards
+and updates.
+
+A comparison of the read value, a sibling option that is written together
+with this one, and a declared invariant are not proof for this test. A read
+that rests on one of these is listed in the test's baseline, one line for each
+transition and reason: `invariant:<name>` for an invariant the machine
+declares and that mentions the option, or `unproven`. The baseline can only
+shrink: a read it does not list fails the test, and so does an entry whose
+read is proved or gone. A read of an option that an update of the same
+transition has cleared is refused outright; no baseline line accepts it. The
+ways to take an entry off the baseline are a guard that tests the option, an
+option-typed payload field in place of the read, or a declared invariant for
+the line to name.
+
+Print the current entries and counts with:
+
+```bash
+./scripts/repo-cargo test -p meerkat-machine-schema \
+  --features transition-exclusivity-checks --test option_read_definedness \
+  -- --ignored --nocapture print_definedness_baseline
+```
+
+The test covers state options only. Value reads of map lookups in updates and
+effects, reads of option-typed input bindings and reads inside invariants are
+outside it, and it does not make the executors agree on an absent read.
+
 ### What the models do not check
 
 The exclusivity check does not verify the values an effect carries. A

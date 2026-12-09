@@ -681,7 +681,35 @@ async fn a_frame_with_no_member_witness_is_shown_to_an_administrator_only() {
             .contains(&made)
     })
     .await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // What a pass derives from a call it writes with the call's own frame,
+    // before the frames of the messages after it, and the passes of one
+    // session run one at a time. The reply to the last spawn turn stands
+    // after every call in the side chat's history: once it is on the page
+    // from that history, the passes that wrote the calls have written all
+    // they derive from them. The turn's live terminal follows every console
+    // event of the turn in the same way. No fixed wait stands for either: a
+    // pass may wait five seconds behind the one before it.
+    let last_reply = format!("spawned-{UNSEATED}");
+    eventually(
+        "the side chat's page holds its reply to the last spawn turn, saved and live",
+        || async {
+            let frames =
+                serde_json::from_str::<Value>(&window(&app, Some(&root), Some(SIDE)).await)
+                    .ok()
+                    .and_then(|page| page["frames"].as_array().cloned())
+                    .unwrap_or_default();
+            let saved = frames.iter().any(|frame| {
+                frame["payload"]["source_event_type"] == json!("session_history")
+                    && frame.to_string().contains(&last_reply)
+            });
+            let live_terminal = frames.iter().any(|frame| {
+                frame["kind"] == json!("interaction_complete")
+                    && frame.to_string().contains(&last_reply)
+            });
+            saved && live_terminal
+        },
+    )
+    .await;
 
     // The spawn that ran: the outcome of `mob_spawn_member` names no
     // session, so no kickoff record is written. The member it made shows its
@@ -759,7 +787,10 @@ async fn a_frame_with_no_member_witness_is_shown_to_an_administrator_only() {
             })
     })
     .await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // The saved reply stands last in the side chat's history, and a pass
+    // writes the frames of its messages in their order: the pass that wrote
+    // the reply had by then written whatever it derives from the messages
+    // before it, the spawn calls among them when it read those again.
     let kickoffs = serde_json::from_str::<Value>(&window(&app, Some(&root), Some(HELPER)).await)
         .ok()
         .and_then(|page| page["frames"].as_array().cloned())

@@ -106,6 +106,23 @@ WorkGraph: no host answers for a member's orders there, so every call
 that offers, decides or ends an order would be refused. The WorkGraph's
 item tools are not affected.
 
+**Review your deny lists when you move a gateway to a release with work
+orders.** The nine are new names, and a profile's `deny` list works by
+name. A list written for an earlier release names none of them, so a
+profile that denies the WorkGraph write tools to keep a role to reading
+does not deny these: until the list names them, its members are offered
+all nine and can offer work, accept or decline an offer, take one back,
+and close or end an order. `workgraph_order_get`, `workgraph_order_list`
+and `workgraph_order_pending` read; the other six write. Add the names a
+role should not have to its `deny` list (see
+[Mob profile tools](/reference/configuration#mob-profile-tools)) with the
+upgrade: a member is offered the tools from its first build on the new
+release. An earlier release does not know the names and refuses to build
+a member whose list names one (unless that check is deferred, as for a
+profile that declares an MCP server without a tool list: see
+[Denying individual tools](https://docs.rkat.ai/guides/mobs#denying-individual-tools)),
+so take them out again before stepping back.
+
 A member that the exchange declaration names also sends new work to a
 member of another mob, with the same offer tool: see
 [Orders between two mobs](#orders-between-two-mobs).

@@ -10,8 +10,9 @@
  *
  * Writes: `create` (1 to 256 agents, all or nothing), `update`, `archive`,
  * `unarchive`, `remove`, `adopt`, `settlePreparation`, `withdraw` and
- * `changesHold`. Reads: `list`, `get`, `operation`, `directory`, `plan` and
- * `tools`. A read never wakes an agent.
+ * `changesHold`. Reads: `list`, `get`, `operation`, `directory`, `plan`,
+ * `tools` and `launchPreview` (what the next start of the mob would do with
+ * each agent, {@link LaunchPreview}). A read never wakes an agent.
  *
  * Requests are spelled once, here, as every surface writes them: a create
  * names `agents: [{name, profile, ...}]` ({@link AgentSpec}), a change of
@@ -39,7 +40,10 @@
  * a seat ({@link AGENT_SEATS}) and the reasons a tool may not be added to an
  * agent or handed back ({@link AGENT_TOOL_REASONS}) are closed: a new value
  * is a breaking change, and each list is checked against the gateway's
- * own. A gateway newer than this SDK may still send one this SDK does not
+ * own. So are a launch preview's words and reasons
+ * ({@link LAUNCH_CHANGE_KINDS}, {@link LAUNCH_CHANGE_REASONS},
+ * {@link LAUNCH_SESSION_STATES}, {@link LAUNCH_SESSION_REASONS}). A gateway
+ * newer than this SDK may still send one this SDK does not
  * list: it reaches you as its token, never as a throw. Advisory values (an
  * agent's `readiness`, a change's `state`, a provenance's `entered` and
  * consent, a directory verdict, a plan's `outcome` and `change`, an agent's
@@ -1376,5 +1380,178 @@ export function parseAgentToolsPage(raw: unknown): AgentToolsPage {
     accessConfigured: flag(data, "access_configured", what),
     removal: text(data, "removal", what),
     units: data.units.map(parseAgentToolUnit),
+  };
+}
+
+// -- The preview of the mob's next start (`meta/identity/launch_preview`) ----
+
+/**
+ * What a start would do with an agent, in a word: a closed vocabulary
+ * ({@link LaunchChange}).
+ */
+export const LAUNCH_CHANGE_KINDS = ["create", "keep", "change_role", "refused", "unknown"] as const;
+/** One word of the closed {@link LAUNCH_CHANGE_KINDS} vocabulary. */
+export type LaunchChangeKind = (typeof LAUNCH_CHANGE_KINDS)[number];
+/**
+ * Why a start would do it, a closed vocabulary ({@link LaunchChange}): the
+ * verdict the stored mob gives the agent's declaration, its refusal or note
+ * of it, or the cause that kept it from deciding.
+ */
+export const LAUNCH_CHANGE_REASONS = [
+  "kept",
+  "seat_owed",
+  "hosted_on_first_use",
+  "await_held_creation",
+  "preparation_pending",
+  "runtime_mode_restamp",
+  "role_migrate",
+  "role_rotate",
+  "role_migration_held",
+  "lifecycle_in_flight",
+  "name_held_by_worker",
+  "host_adopted",
+  "record_only",
+  "duplicate_declaration",
+  "name_removed",
+  "name_unreadable",
+  "owned_by_store",
+  "first_boot_row_refused",
+  "reserved_name",
+  "undecided",
+] as const;
+/** One reason of the closed {@link LAUNCH_CHANGE_REASONS} vocabulary. */
+export type LaunchChangeReason = (typeof LAUNCH_CHANGE_REASONS)[number];
+/**
+ * Where an agent's session stands, in a word: a closed vocabulary
+ * ({@link LaunchSession}).
+ */
+export const LAUNCH_SESSION_STATES = [
+  "resumable",
+  "fresh",
+  "unrestorable",
+  "unknown_until_launch",
+] as const;
+/** One word of the closed {@link LAUNCH_SESSION_STATES} vocabulary. */
+export type LaunchSessionState = (typeof LAUNCH_SESSION_STATES)[number];
+/** Why an agent's session stands there, a closed vocabulary ({@link LaunchSession}). */
+export const LAUNCH_SESSION_REASONS = [
+  "durable_copy_held",
+  "session_never_built",
+  "no_stored_session",
+  "first_boot_fresh",
+  "rotation",
+  "durable_copy_missing",
+  "member_broken",
+  "no_local_session",
+  "session_not_read",
+  "not_decided",
+] as const;
+/** One reason of the closed {@link LAUNCH_SESSION_REASONS} vocabulary. */
+export type LaunchSessionReason = (typeof LAUNCH_SESSION_REASONS)[number];
+
+/**
+ * What a start would do with one agent. `kind` is the word
+ * ({@link LAUNCH_CHANGE_KINDS}): `create` (the stored mob holds no life of
+ * the agent to continue), `keep` (it holds the agent under the role the
+ * roster names), `change_role` (it holds the agent under another role),
+ * `refused` (the start would refuse the agent) or `unknown` (it cannot be
+ * told before the start). `reason` says why ({@link LAUNCH_CHANGE_REASONS})
+ * and `detail` says it as a sentence a person can read. A gateway newer
+ * than this SDK may send a word or a reason this SDK does not list: it is
+ * kept as its token.
+ */
+export interface LaunchChange {
+  readonly kind: LaunchChangeKind | (string & {});
+  readonly reason: LaunchChangeReason | (string & {});
+  readonly detail: string;
+}
+
+/**
+ * The role the stored mob holds an agent under (`stored`; `null` where it
+ * records none or the record did not read) and the role the launch's roster
+ * names (`requested`).
+ */
+export interface LaunchRole {
+  readonly stored: string | null;
+  readonly requested: string;
+}
+
+/**
+ * Where an agent's session stands. `state` is the word
+ * ({@link LAUNCH_SESSION_STATES}): `resumable` (a durable copy of the
+ * session the agent would continue on is held), `fresh` (the agent would
+ * start on a session with no history), `unrestorable` (the session the
+ * agent was on cannot be continued) or `unknown_until_launch`. `reason`
+ * says why ({@link LAUNCH_SESSION_REASONS}) and `detail` says it as a
+ * sentence.
+ */
+export interface LaunchSession {
+  readonly state: LaunchSessionState | (string & {});
+  readonly reason: LaunchSessionReason | (string & {});
+  readonly detail: string;
+}
+
+/**
+ * One agent of a launch preview: its `name`, what the start would do with
+ * it (`change`), its roles (`role`) and where its session stands
+ * (`session`).
+ */
+export interface LaunchPreviewAgent {
+  readonly name: string;
+  readonly change: LaunchChange;
+  readonly role: LaunchRole;
+  readonly session: LaunchSession;
+}
+
+/**
+ * What the next start of the mob would do with each agent the launch
+ * registered, read without starting anything.
+ *
+ * A preview promises nothing about a later start: that start decides again
+ * on the state it finds. It names the agents the launch's roster lists (and
+ * the ones served from their own records) and no other: a stored agent the
+ * roster no longer lists is not in it. `identities` is in name order.
+ * `revision` is the revision of the mob's stored definition the preview was
+ * read over; the Console answers it to an administrator only, so it is
+ * `null` for any other Console caller, and for a mob whose store holds no
+ * definition.
+ */
+export interface LaunchPreview {
+  readonly identities: readonly LaunchPreviewAgent[];
+  readonly revision: number | null;
+}
+
+/** @internal What `meta/identity/launch_preview` answers. */
+export function parseLaunchPreview(raw: unknown): LaunchPreview {
+  const data = object(raw, "a launch preview");
+  if (!Array.isArray(data.identities)) {
+    throw new ContractMismatchError("a launch preview has no identities");
+  }
+  return {
+    identities: data.identities.map((entry) => {
+      const what = "a previewed agent";
+      const agent = object(entry, what);
+      const change = object(agent.change, "a previewed change");
+      const role = object(agent.role, "a previewed role");
+      const session = object(agent.session, "a previewed session");
+      return {
+        name: text(agent, "name", what),
+        change: {
+          kind: text(change, "kind", "a previewed change"),
+          reason: text(change, "reason", "a previewed change"),
+          detail: text(change, "detail", "a previewed change"),
+        },
+        role: {
+          stored: optionalText(role, "stored"),
+          requested: text(role, "requested", "a previewed role"),
+        },
+        session: {
+          state: text(session, "state", "a previewed session"),
+          reason: text(session, "reason", "a previewed session"),
+          detail: text(session, "detail", "a previewed session"),
+        },
+      };
+    }),
+    revision: optionalInteger(data, "revision"),
   };
 }

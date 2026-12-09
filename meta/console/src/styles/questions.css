@@ -76,6 +76,17 @@
   cursor: default;
 }
 .cc-question:disabled .cc-question__choice:hover { background: none; }
+/* The question whose answer the gateway named in a reply it refused: its
+   choices in the negative border, and under the prompt what to correct. */
+.cc-question[data-refused="true"] .cc-question__choices { border-color: var(--_cc-negative); }
+.cc-question__refused {
+  margin: 0 0 6px;
+  font-size: var(--_cc-text-xs);
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--_cc-negative-ink);
+  overflow-wrap: anywhere;
+}
 
 /* The person's own answer: shown once "Something else" is chosen. */
 .cc-question__free {

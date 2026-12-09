@@ -12,7 +12,8 @@
 use super::identity_change::ChangeAdmission;
 use super::*;
 use crate::runtime::declared_apply::{
-    DecidedDeclaration, DeclarationStep, DeclarationVerdict, IdentityDeclaration, SealAnswer,
+    DecidedDeclaration, DeclarationPreview, DeclarationStep, DeclarationVerdict,
+    IdentityDeclaration, PreviewedDeclaration, PreviewedVerdict, SealAnswer,
 };
 use crate::runtime::identity_change::{
     DeclaredChangeAnswer, DeclaredChangeKind, DeclaredChangeWrite, IdentityChangeRefusal,
@@ -55,24 +56,9 @@ impl MobActor {
         let mut role_modes: BTreeMap<ProfileName, crate::MobRuntimeMode> = BTreeMap::new();
         let mut resolved = Vec::with_capacity(declarations.len());
         for declaration in declarations {
-            let runtime_mode = match declaration.runtime_mode {
-                Some(runtime_mode) => Ok(runtime_mode),
-                None => match role_modes.get(&declaration.profile_name) {
-                    Some(runtime_mode) => Ok(*runtime_mode),
-                    None => self
-                        .definition
-                        .resolve_profile(
-                            &declaration.profile_name,
-                            self.realm_profile_store.as_ref(),
-                        )
-                        .await
-                        .map(|profile| {
-                            role_modes
-                                .insert(declaration.profile_name.clone(), profile.runtime_mode);
-                            profile.runtime_mode
-                        }),
-                },
-            };
+            let runtime_mode = self
+                .declared_runtime_mode(&declaration, &mut role_modes)
+                .await;
             resolved.push((declaration, runtime_mode));
         }
 
@@ -491,6 +477,250 @@ impl MobActor {
             verdicts,
             change: Some(DeclaredChangeAnswer::Committed(receipt)),
         })
+    }
+
+    /// The runtime mode `declaration` is decided with: its own, or its
+    /// role's for a spec that names none. `role_modes` keeps each role the
+    /// caller's step resolved, so a role is resolved once per step.
+    async fn declared_runtime_mode(
+        &self,
+        declaration: &IdentityDeclaration,
+        role_modes: &mut BTreeMap<ProfileName, crate::MobRuntimeMode>,
+    ) -> Result<crate::MobRuntimeMode, MobError> {
+        if let Some(runtime_mode) = declaration.runtime_mode {
+            return Ok(runtime_mode);
+        }
+        if let Some(runtime_mode) = role_modes.get(&declaration.profile_name) {
+            return Ok(*runtime_mode);
+        }
+        let profile = self
+            .definition
+            .resolve_profile(&declaration.profile_name, self.realm_profile_store.as_ref())
+            .await?;
+        role_modes.insert(declaration.profile_name.clone(), profile.runtime_mode);
+        Ok(profile.runtime_mode)
+    }
+
+    /// Decide `declarations` as a declared apply of the same roster would,
+    /// on a copy of the machine authority that is dropped with this step
+    /// (`MobHandle::preview_declared_roster`): each identity's verdict is
+    /// MobMachine's own (`DeclareIdentityEntry`), read from the copy's
+    /// transitions. Nothing is committed: no machine state, no journal row,
+    /// no open fact of an apply, no member step.
+    ///
+    /// A mob that reads Stopped is decided as after its resume: the copy
+    /// takes the machine's own `Resume` first, so the verdicts are the ones
+    /// the roster's apply gets once the mob runs. A resume the machine does
+    /// not admit now (one in progress, a Stop that has not finished) answers
+    /// an invalid transition, as a resume of the mob itself does, and so
+    /// does a mob that is neither running nor stopped.
+    ///
+    /// A listed legacy member the roster's apply offers MobMachine's
+    /// adoption first is offered it on the copy, every one before the first
+    /// declaration as the apply does, so its declaration is decided on what
+    /// the adoption leaves. A candidate composition adopts and declares
+    /// nothing on the copy either: its refusal reports the verdict an
+    /// authoritative composition gives the same declaration over the same
+    /// state (`would_be`), which is the verdict answered.
+    pub(super) async fn preview_declared_entries(
+        &self,
+        declarations: Vec<PreviewedDeclaration>,
+    ) -> Result<DeclarationPreview, MobError> {
+        let mut role_modes: BTreeMap<ProfileName, crate::MobRuntimeMode> = BTreeMap::new();
+        let mut resolved = Vec::with_capacity(declarations.len());
+        for previewed in declarations {
+            let runtime_mode = self
+                .declared_runtime_mode(&previewed.declaration, &mut role_modes)
+                .await;
+            resolved.push((previewed, runtime_mode));
+        }
+
+        let mut authority = self.dsl_authority.fork();
+        let decided_as_resumed = match authority.state().lifecycle_phase {
+            mob_dsl::MobPhase::Running => false,
+            mob_dsl::MobPhase::Stopped => {
+                match mob_dsl::MobMachineMutator::apply(
+                    &mut authority,
+                    mob_dsl::MobMachineInput::Resume,
+                ) {
+                    // The copy's resume names what a resume of the mob
+                    // realizes (its journal row, the release of the run
+                    // starts its Stop held, the reopening of its members'
+                    // peer ingress): none of it is realized here.
+                    Ok(transition) => self.drop_preview_effects(transition.effects()),
+                    Err(error) => {
+                        tracing::debug!(
+                            mob_id = %self.definition.id,
+                            %error,
+                            "MobMachine does not admit the stopped mob's resume now: its \
+                             declared roster is not previewed"
+                        );
+                        return Err(self.invalid_transition_to(MobState::Running));
+                    }
+                }
+                true
+            }
+            mob_dsl::MobPhase::Completed | mob_dsl::MobPhase::Destroyed => {
+                return Err(self.invalid_transition_to(MobState::Running));
+            }
+        };
+
+        // The adoptions the apply offers first, on the copy. One that the
+        // copy rejects, or that it answers for another incarnation than the
+        // one observed, leaves its identity undecided.
+        let mut undecided: BTreeMap<AgentIdentity, MobError> = BTreeMap::new();
+        for (previewed, _) in &resolved {
+            let declaration = &previewed.declaration;
+            let Some(observed) = declaration.legacy else {
+                continue;
+            };
+            let dsl_identity = mob_dsl::AgentIdentity::from_domain(&declaration.agent_identity);
+            let adoption = mob_dsl::MobMachineMutator::apply(
+                &mut authority,
+                mob_dsl::MobMachineInput::AdoptLegacyIdentityEntry {
+                    agent_identity: dsl_identity.clone(),
+                    generation: mob_dsl::Generation::from_domain(observed.generation),
+                    durable_identity_marker: observed.marks.durable_identity,
+                    own_identity_label: observed.marks.own_identity_label,
+                    listed: true,
+                    intent_row: previewed.legacy_intent_row,
+                },
+            )
+            .map_err(|error| MobError::MobMachineRejected {
+                context: "declared_roster_preview",
+                reason: format!("the adoption of '{}': {error}", declaration.agent_identity),
+            })
+            .and_then(|transition| {
+                self.drop_preview_effects(transition.effects());
+                transition
+                    .effects()
+                    .iter()
+                    .find_map(|effect| match effect {
+                        mob_dsl::MobMachineEffect::LegacyIdentityEntryAdoptionResolved {
+                            agent_identity,
+                            verdict,
+                        } if agent_identity == &dsl_identity => Some(*verdict),
+                        _ => None,
+                    })
+                    .ok_or_else(|| {
+                        MobError::Internal(format!(
+                            "MobMachine answered no adoption verdict for member '{}'",
+                            declaration.agent_identity
+                        ))
+                    })
+            });
+            match adoption {
+                Ok(verdict)
+                    if crate::runtime::identity_entry::legacy_adoption_answer(verdict)
+                        .is_some() => {}
+                Ok(_) => {
+                    undecided.insert(
+                        declaration.agent_identity.clone(),
+                        MobError::LifecycleOperationPending {
+                            intent: format!(
+                                "preview the declaration of '{}', whose member's incarnation \
+                                 moved while it was observed",
+                                declaration.agent_identity
+                            ),
+                        },
+                    );
+                }
+                Err(error) => {
+                    undecided.insert(declaration.agent_identity.clone(), error);
+                }
+            }
+        }
+
+        let mut verdicts = Vec::with_capacity(resolved.len());
+        for (previewed, runtime_mode) in resolved {
+            let declaration = previewed.declaration;
+            let agent_identity = declaration.agent_identity.clone();
+            if let Some(error) = undecided.remove(&agent_identity) {
+                verdicts.push(PreviewedVerdict {
+                    agent_identity,
+                    verdict: Err(error),
+                });
+                continue;
+            }
+            let runtime_mode = match runtime_mode {
+                Ok(runtime_mode) => runtime_mode,
+                Err(error) => {
+                    verdicts.push(PreviewedVerdict {
+                        agent_identity,
+                        verdict: Err(error),
+                    });
+                    continue;
+                }
+            };
+            let dsl_identity = mob_dsl::AgentIdentity::from_domain(&agent_identity);
+            let verdict = mob_dsl::MobMachineMutator::apply(
+                &mut authority,
+                declaration.machine_input(runtime_mode),
+            )
+            .map_err(|error| MobError::MobMachineRejected {
+                context: "declared_roster_preview",
+                reason: format!("'{agent_identity}': {error}"),
+            })
+            .and_then(|transition| {
+                self.drop_preview_effects(transition.effects());
+                transition
+                    .effects()
+                    .iter()
+                    .find_map(|effect| match effect {
+                        mob_dsl::MobMachineEffect::IdentityEntryDeclared {
+                            agent_identity,
+                            verdict,
+                            would_be,
+                            ..
+                        } if agent_identity == &dsl_identity => Some((*verdict, *would_be)),
+                        _ => None,
+                    })
+                    .ok_or_else(|| {
+                        MobError::Internal(format!(
+                            "MobMachine answered no declared apply verdict for '{agent_identity}'"
+                        ))
+                    })
+            })
+            .and_then(|(verdict, would_be)| match (verdict, would_be) {
+                // A candidate composition's refusal: the verdict it reports an
+                // authoritative composition would give.
+                (mob_dsl::IdentityEntryVerdict::RefusedNonAuthoritative, Some(would_be)) => {
+                    Ok(would_be)
+                }
+                (mob_dsl::IdentityEntryVerdict::RefusedNonAuthoritative, None) => {
+                    Err(MobError::Internal(format!(
+                        "MobMachine refused '{agent_identity}' as a candidate's declaration \
+                         without the verdict it would give"
+                    )))
+                }
+                (verdict, _) => Ok(verdict),
+            });
+            verdicts.push(PreviewedVerdict {
+                agent_identity,
+                verdict,
+            });
+        }
+        Ok(DeclarationPreview {
+            verdicts,
+            decided_as_resumed,
+        })
+    }
+
+    /// The effects of one step a roster preview took on its copy of the
+    /// machine authority: dropped with the copy, none is realized (no
+    /// journal row, no store write, no session or member step, nothing
+    /// sent). A test reads which effects the copy's steps produced.
+    fn drop_preview_effects(&self, effects: &[mob_dsl::MobMachineEffect]) {
+        tracing::trace!(
+            mob_id = %self.definition.id,
+            effects = effects.len(),
+            "a roster preview's step drops its effects with its copy of the machine authority"
+        );
+        #[cfg(test)]
+        crate::runtime::declared_apply::record_preview_dropped_effects_for_test(
+            &self.definition.id,
+            effects,
+        );
     }
 
     /// Open a declared apply (`OpenDeclaredApply`): MobMachine's verdict,

@@ -20,6 +20,30 @@
 # xtask (no package depends on it, no build script or Bazel rule builds it,
 # and the Turbo S targets carry its files only as workspace runfiles), so a
 # change there cannot change a scenario's result.
+#
+# Inside crates/meerkat-workgraph/ the work order store's slot is not live
+# state: the store calls the slot an open order holds on its item "live" (the
+# column live_slot, the identifiers built on that name, the type
+# WorkOrderLiveSlot). Those names are taken out of a changed line of that
+# crate before it is matched, so a line that names live state beside them is
+# still live, and so is every other line of the crate (its dispatcher forwards
+# the live bridge's effect kind). Outside the crate the same letters are read
+# as before: the runtime calls a member's live host its live slot.
+#
+# A Rust file that is in no program a scenario runs is judged by the path
+# rule alone. A scenario runs the harness's artifact runner and its
+# gpt_live_public_e2e test, each with the libraries it links, and a library
+# is built for them as a dependency: without cfg(test) and without its
+# package's tests, benches or examples. A module declared under cfg(test) and
+# a file of such a target are therefore in neither program, whatever their
+# lines name. (The Turbo S targets also carry other packages' test binaries
+# as data, for other scenarios; the scenarios of this gate start none of
+# them.) scripts/live-gate-test-only reads that off the tree and answers
+# "compiled" wherever it cannot; a tree that mounts files in a way it does
+# not read it refuses, and every file is then read as compiled. A file is
+# left out only when it is out of the build both at the merge base and at
+# the head. Renames are read as a removal and an addition, so that code which
+# moves out of a compiled file is still read where it was compiled.
 set -euo pipefail
 
 if [[ $# -ne 2 ]]; then
@@ -33,29 +57,79 @@ merge_base="$(git merge-base "$base" "$head")" || {
   echo "error: no merge base between $base and $head" >&2
   exit 2
 }
-changed="$(git diff --name-only "$merge_base" "$head")" || exit 2
+changed="$(git diff --name-only --no-renames "$merge_base" "$head")" || exit 2
 
 live_path_pattern='^(crates/meerkat-live/|crates/meerkat-openai/src/(public_live|gpt_live|live|realtime)|crates/meerkat/src/(experimental_gpt_live|live_close|surface/live_|session_runtime/live_)|crates/meerkat-mob-mcp/src/live_delegation|crates/meerkat-runtime/src/live_execution|tests/integration/tests/gpt_live_|tests/integration/tests/support/gpt_live_|tests/live_smoke/browser/|scripts/buildbuddy-(bazel-poc|ci-lane|dev|e2e-smoke-remote-test)$|scripts/live-gate-|\.github/workflows/(live-gate|release-turbo-s)\.yml$)'
 live_content_pattern='live_|Live[A-Z]|gpt_live|GptLive|realtime|Realtime'
+# The work order slot's names, each matched as the whole identifier that
+# holds it, so that taking one out leaves the rest of the line as it was.
+order_slot_names='[A-Za-z0-9_]*(live_slot|WorkOrderLiveSlot)[A-Za-z0-9_]*'
 
-matched=0
+# The changed lines of one path as the content rule reads them. The whole
+# diff is read before matching (grep -q under pipefail would end the pipe
+# early and report git's SIGPIPE as "no match").
+changed_lines() {
+  local path="$1"
+  if [[ "$path" == crates/meerkat-workgraph/* ]]; then
+    git diff --unified=0 "$merge_base" "$head" -- "$path" \
+      | grep -E '^[+-]' | grep -vE '^(\+\+\+|---) ' | sed -E "s/${order_slot_names}//g"
+  else
+    git diff --unified=0 "$merge_base" "$head" -- "$path" \
+      | grep -E '^[+-]' | grep -vE '^(\+\+\+|---) '
+  fi
+}
+
+# Every hit in the diff's order: "path <file>" by the path rule, "name <file>"
+# for a Rust file whose changed lines name live state.
+hits=()
+named=()
 while IFS= read -r path; do
   [[ -z "$path" ]] && continue
   [[ "$path" == crates/xtask/* ]] && continue
   if [[ "$path" =~ $live_path_pattern ]]; then
-    echo "$path"
-    matched=1
+    hits+=("path $path")
     continue
   fi
-  # Read the whole diff before matching (grep -q under pipefail would end
-  # the pipe early and report git's SIGPIPE as "no match").
   if [[ "$path" == *.rs ]] \
-    && git diff --unified=0 "$merge_base" "$head" -- "$path" \
-      | grep -E '^[+-]' | grep -vE '^(\+\+\+|---) ' | grep -cE "$live_content_pattern" >/dev/null; then
-    echo "$path"
-    matched=1
+    && changed_lines "$path" | grep -cE "$live_content_pattern" >/dev/null; then
+    hits+=("name $path")
+    named+=("$path")
   fi
 done <<<"$changed"
+
+# The named files that only tests compile, at the head and at the merge base.
+# If the helper fails or refuses the tree, none is: every named file is then
+# read as compiled.
+out_of_build_at_head=""
+out_of_build_at_base=""
+if [[ ${#named[@]} -gt 0 ]]; then
+  test_only="$(dirname "$0")/live-gate-test-only"
+  if ! out_of_build_at_head="$("$test_only" "$head" "${named[@]}")" \
+    || ! out_of_build_at_base="$("$test_only" "$merge_base" "${named[@]}")"; then
+    echo "warning: ${test_only} failed; every file that names live state is read as compiled" >&2
+    out_of_build_at_head=""
+    out_of_build_at_base=""
+  fi
+fi
+
+# out_of_build <rev> <the helper's answer for rev> <file>: the file does not
+# exist at <rev>, or <rev> compiles it only into tests.
+out_of_build() {
+  git cat-file -e "$1:$3" 2>/dev/null || return 0
+  grep -qxF -- "$3" <<<"$2"
+}
+
+matched=0
+for hit in ${hits[@]+"${hits[@]}"}; do
+  path="${hit#* }"
+  if [[ "$hit" == "name "* ]] \
+    && out_of_build "$head" "$out_of_build_at_head" "$path" \
+    && out_of_build "$merge_base" "$out_of_build_at_base" "$path"; then
+    continue
+  fi
+  echo "$path"
+  matched=1
+done
 
 if [[ "$matched" -eq 1 ]]; then
   exit 0

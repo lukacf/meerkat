@@ -45,6 +45,8 @@ struct ScriptedClient {
     gates: std::sync::Mutex<HashMap<usize, Arc<tokio::sync::Semaphore>>>,
     /// Calls that answer with one tool call (by tool name) instead of text.
     tool_calls: std::sync::Mutex<HashMap<usize, String>>,
+    /// Calls that end the turn without any text.
+    wordless: std::sync::Mutex<std::collections::HashSet<usize>>,
 }
 
 impl ScriptedClient {
@@ -62,6 +64,7 @@ impl ScriptedClient {
                 cancelled: cancelled_tx,
                 gates: std::sync::Mutex::new(HashMap::new()),
                 tool_calls: std::sync::Mutex::new(HashMap::new()),
+                wordless: std::sync::Mutex::new(std::collections::HashSet::new()),
             }),
             entered_rx,
             cancelled_rx,
@@ -75,6 +78,14 @@ impl ScriptedClient {
             .lock()
             .expect("tool call map")
             .insert(index, name.to_string());
+    }
+
+    /// Let call `index`, once released, end the turn without any text.
+    fn answer_without_text(&self, index: usize) {
+        self.wordless
+            .lock()
+            .expect("wordless call set")
+            .insert(index);
     }
 
     fn gate(&self, index: usize) -> Arc<tokio::sync::Semaphore> {
@@ -172,6 +183,11 @@ impl meerkat_client::LlmClient for ScriptedClient {
                 .lock()
                 .expect("tool call map")
                 .remove(&index);
+            let wordless = self
+                .wordless
+                .lock()
+                .expect("wordless call set")
+                .remove(&index);
             let events = match tool_call {
                 Some(name) => vec![
                     meerkat_client::LlmEvent::ToolCallComplete {
@@ -186,6 +202,11 @@ impl meerkat_client::LlmClient for ScriptedClient {
                         ),
                     },
                 ],
+                None if wordless => vec![meerkat_client::LlmEvent::Done {
+                    outcome: meerkat_client::LlmDoneOutcome::success(
+                        meerkat_core::StopReason::EndTurn,
+                    ),
+                }],
                 None => vec![
                     meerkat_client::LlmEvent::TextDelta {
                         delta: format!("completed:{index}"),
@@ -727,6 +748,28 @@ impl Fixture {
                     );
             }
             all
+        })
+        .await;
+    }
+
+    /// Wait until the schedule pass that follows `operation`'s blocked
+    /// hand-back has run and found nothing to start: the request is back in
+    /// the queue as blocked, and the pass marked it as told that it waits.
+    /// The machine holds the request Blocked before that pass runs, so a row
+    /// that changes what the request waits on reads this first.
+    async fn wait_for_settled_hand_back(&self, operation: &OperationId) {
+        wait_until(WAIT, || async {
+            self.coordinator
+                .schedules
+                .lock()
+                .await
+                .values()
+                .any(|schedule| {
+                    schedule
+                        .pending
+                        .get(operation)
+                        .is_some_and(|pending| pending.blocked && pending.queued_narrated)
+                })
         })
         .await;
     }
@@ -3127,6 +3170,20 @@ impl Fixture {
         &self,
         key: &str,
     ) -> (LiveSidebandTurnRef, LiveSidebandDelegationRef) {
+        self.try_seam_turn_started(key)
+            .await
+            .expect("user turn starts through the seam")
+    }
+
+    /// [`Self::seam_turn_started`], returning the seam's refusal instead of
+    /// failing the test on it.
+    async fn try_seam_turn_started(
+        &self,
+        key: &str,
+    ) -> Result<
+        (LiveSidebandTurnRef, LiveSidebandDelegationRef),
+        ExperimentalLiveLifecycleObservationError,
+    > {
         let turn = LiveSidebandTurnRef::__from_provider_observation(
             self.binding.channel_id(),
             format!("{key}-turn"),
@@ -3146,9 +3203,54 @@ impl Fixture {
                     role: meerkat_live::LiveSidebandTurnRole::User,
                 },
             ))
+            .await?;
+        Ok((turn, delegation))
+    }
+
+    /// A provider user turn finished through the lifecycle seam with its
+    /// final transcript, as a speaker change finishes it.
+    async fn seam_turn_finished(
+        &self,
+        turn: &LiveSidebandTurnRef,
+        transcript: &str,
+    ) -> Result<(), ExperimentalLiveLifecycleObservationError> {
+        self.coordinator
+            .observe_provider_lifecycle(&LiveSidebandObservation::new(
+                self.provider_binding.clone(),
+                LiveSidebandObservationKind::TurnFinished {
+                    turn: turn.clone(),
+                    role: meerkat_live::LiveSidebandTurnRole::User,
+                    transcript: transcript.to_string(),
+                },
+            ))
             .await
-            .expect("user turn starts through the seam");
-        (turn, delegation)
+    }
+
+    /// The model's turn started. The machine admits it for the host that
+    /// owns the assistant-turn correlation, which passes it to this seam only
+    /// afterwards; the refusal returned is the machine's own.
+    async fn assistant_turn_started(&self, key: &str) -> Result<(), String> {
+        let turn = LiveSidebandTurnRef::__from_provider_observation(
+            self.binding.channel_id(),
+            format!("{key}-turn"),
+            format!("{key}-provider-turn"),
+        )
+        .expect("turn");
+        let observation = LiveSidebandObservation::new(
+            self.provider_binding.clone(),
+            LiveSidebandObservationKind::TurnStarted {
+                turn,
+                role: meerkat_live::LiveSidebandTurnRole::Assistant,
+            },
+        );
+        self.runtime
+            .observe_live_assistant_turn_started(&observation)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.coordinator
+            .observe_provider_lifecycle(&observation)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     /// The provider's joined delegation for `turn`, on its own task through
@@ -3300,6 +3402,145 @@ async fn a_delegation_whose_custody_lands_after_the_close_sweeps_is_cancelled() 
         Some(State::Cancelled),
         "the admission whose custody landed after the close is settled cancelled"
     );
+    fx.unbind_and_shut_down().await;
+}
+
+/// The provider can join a client delegation to a user turn that holds no
+/// words. That delegation is refused: it carries no request a worker could
+/// act on. The provider's user turn still ended with it, so the refusal ends
+/// that turn too: the model's next turn and the user's next turns are
+/// admitted, and a later delegation on the channel runs. Left open, the
+/// wordless turn stayed the channel's active user turn, and the machine
+/// refused every later turn of the call until the channel closed.
+#[tokio::test]
+async fn a_refused_delegation_still_ends_the_user_turn_it_was_joined_to() {
+    let mut fx = fixture(true).await;
+    fx.run_bound_channel_custody().await;
+
+    // An ordinary user turn, which the model answers itself.
+    let (spoken, _) = fx.seam_turn_started("spoken").await;
+    fx.seam_turn_finished(&spoken, "make it Thursday instead")
+        .await
+        .expect("the spoken user turn finishes");
+    fx.assistant_turn_started("native-answer")
+        .await
+        .expect("the model's own answer starts");
+
+    // A user turn without words, and the delegation the provider joins to
+    // it: the words the delegation means are in the turn that finished.
+    let (wordless, stray) = fx.seam_turn_started("wordless").await;
+    let refused = fx
+        .coordinator
+        .observe_provider_lifecycle(&LiveSidebandObservation::new(
+            fx.provider_binding.clone(),
+            LiveSidebandObservationKind::DelegationRequested {
+                turn: wordless,
+                delegation: stray,
+                final_transcript: " ".to_string(),
+                request_transcript: "make it Thursday instead".to_string(),
+                assistant_context: String::new(),
+                represented_user_rows: Vec::new(),
+            },
+        ))
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(ExperimentalLiveLifecycleObservationError::Refused(_))
+        ),
+        "a delegation without a request is refused and the channel keeps its custody: {refused:?}"
+    );
+    assert!(
+        !fx.completed_turn_custody_left().await,
+        "nothing is admitted for the refused delegation"
+    );
+
+    // The refused delegation ended the wordless turn: the call goes on.
+    fx.assistant_turn_started("after-refusal")
+        .await
+        .expect("the model's next turn is admitted after the refused delegation");
+    let (next, _) = fx
+        .try_seam_turn_started("next")
+        .await
+        .expect("the user's next turn starts after the refused delegation");
+    fx.seam_turn_finished(&next, "actually make it Friday")
+        .await
+        .expect("the user's next turn finishes after the refused delegation");
+    fx.assistant_turn_started("friday-answer")
+        .await
+        .expect("the model answers the user's next turn");
+    assert!(
+        fx.coordinator.active_user_turns.lock().await.is_empty(),
+        "no user turn is left open on the channel"
+    );
+
+    // A later delegation on the same channel is admitted and runs.
+    let request = "move the kickoff to Friday afternoon";
+    let (turn, delegation) = fx
+        .try_seam_turn_started("edit")
+        .await
+        .expect("the delegating user turn starts");
+    fx.coordinator
+        .observe_provider_lifecycle(&LiveSidebandObservation::new(
+            fx.provider_binding.clone(),
+            LiveSidebandObservationKind::DelegationRequested {
+                turn: turn.clone(),
+                delegation: delegation.clone(),
+                final_transcript: request.to_string(),
+                request_transcript: request.to_string(),
+                assistant_context: String::new(),
+                represented_user_rows: Vec::new(),
+            },
+        ))
+        .await
+        .expect("a later delegation is admitted");
+    let operation = fx
+        .coordinator
+        .completed_delegation_turns
+        .lock()
+        .await
+        .get(&(
+            fx.session_id.clone(),
+            fx.binding.channel_id().clone(),
+            turn.adapter_key().to_string(),
+        ))
+        .expect("the later delegation holds completed-turn custody")
+        .operation
+        .operation_id()
+        .clone();
+    let control: Arc<dyn ExperimentalGptLiveControlPlane> =
+        Arc::clone(&fx.control) as Arc<dyn ExperimentalGptLiveControlPlane>;
+    fx.coordinator
+        .start_client_context_delegation(
+            &fx.provider_binding,
+            control,
+            turn,
+            delegation,
+            request.to_string(),
+            Vec::new(),
+            LiveDelegationExecutorInput {
+                request_transcript: request.to_string(),
+                assistant_context: String::new(),
+            },
+        )
+        .await
+        .expect("the later delegation is scheduled");
+    let call = fx.next_call().await;
+    assert!(
+        call.task_text.contains(request),
+        "the worker acts on the later request: {call:?}"
+    );
+    fx.client.release(call.index);
+    fx.wait_for_completed(std::slice::from_ref(&operation))
+        .await;
+    fx.wait_for_retired(1).await;
+    fx.assert_nothing_cancelled();
+    wait_until(WAIT, || async {
+        fx.coordinator.retained.lock().await.is_empty()
+            && fx.coordinator.result_delivery_tasks.lock().await.is_empty()
+    })
+    .await;
+    fx.retire_bound_channel_custody().await;
     fx.unbind_and_shut_down().await;
 }
 
@@ -3561,6 +3802,204 @@ async fn failed_worker_is_narrated_as_failed_and_releases_no_result() {
             .await
             .status,
         meerkat::WorkStatus::Failed
+    );
+    fx.assert_nothing_cancelled();
+    fx.close().await;
+}
+
+/// A worker can end its turn without an answer: the agent loop accepts an
+/// empty last reply once a tool call of the run succeeded. When the worker
+/// also left its work item open, nothing says the work was done, and the
+/// delegation has no result to release: it ends Failed and the voice is told
+/// that the request ended without an answer and may have acted before it
+/// ended, which is true whether or not it did. Dropped without a word, the
+/// user heard the request acknowledged and then nothing.
+#[tokio::test]
+async fn a_worker_that_ends_without_an_answer_is_narrated_as_failed() {
+    use meerkat_runtime::live_execution::LiveDelegationScheduleState as State;
+    let mut fx = fixture(true).await;
+    // The worker's first model call asks for a tool the worker holds, which
+    // succeeds; its second ends the turn without any text.
+    fx.client.answer_with_tool_call(0, "workgraph_list");
+    fx.client.answer_without_text(1);
+    let request = "print your working directory";
+    let operation = fx.delegate("silent", request).await;
+    let head = fx.next_call().await;
+    assert_eq!(head.index, 0);
+    fx.client.release(0);
+    let tail = fx.next_call().await;
+    assert_eq!(tail.index, 1);
+    fx.client.release(1);
+
+    // The worker's turn has ended and the delegation is settled.
+    fx.wait_for_retired(1).await;
+    wait_until(WAIT, || async {
+        fx.coordinator.retained.lock().await.is_empty()
+    })
+    .await;
+    let narrations = fx.narrations().await;
+    assert_eq!(
+        kinds(&narrations),
+        vec![
+            LiveDelegationNarrationKind::Claimed,
+            LiveDelegationNarrationKind::Failed,
+        ],
+        "the voice is told how the request ended: {narrations:?}"
+    );
+    assert_eq!(
+        narrations[1].1,
+        format!(
+            "Voice request \"{request}\" ended without an answer; it may have acted before it ended."
+        ),
+        "the sentence does not say the request could not be completed: the worker may have acted"
+    );
+    assert!(
+        fx.control.releases.lock().await.is_empty(),
+        "a worker without an answer releases no result"
+    );
+    assert_eq!(
+        fx.schedule_state(&operation).await,
+        Some(State::Failed),
+        "no result is held as eligible for a release that cannot happen"
+    );
+    wait_until(WAIT, || async {
+        fx.voice_item_titled(request).await.status == meerkat::WorkStatus::Failed
+    })
+    .await;
+    fx.assert_nothing_cancelled();
+    fx.close().await;
+}
+
+/// A worker that closed its own work item as completed and then ended its
+/// turn without an answer did the work. Its delegation stays completed, and
+/// one host sentence stands in for the missing answer: it is released as the
+/// result behind the usual finished sentence, so the voice does not say that
+/// finished work could not be done. A request that waited on it restarts
+/// with that result and is not told its dependency ended without one.
+#[tokio::test]
+async fn a_worker_that_completed_its_item_without_an_answer_releases_a_host_sentence() {
+    use meerkat_runtime::live_execution::LiveDelegationScheduleState as State;
+    let mut fx = fixture(true).await;
+    let first_request = "collect the quarterly numbers";
+    let second_request = "write the summary from the numbers";
+    let sentence = format!(
+        "Voice request \"{first_request}\" was completed; the worker gave no further answer."
+    );
+    let first = fx.delegate("first", first_request).await;
+    let second = fx.delegate("second", second_request).await;
+    let first_call = fx.next_call().await;
+    let second_call = fx.next_call().await;
+    let first_call_index = if first_call.task_text.contains("quarterly") {
+        first_call.index
+    } else {
+        second_call.index
+    };
+    let second_call_index = 1 - first_call_index;
+
+    // The second worker declares its dependency on the first request the way
+    // its briefing says, and hands back.
+    let workgraph = fx.workgraph.clone().expect("workgraph");
+    let first_item = fx.voice_item_titled(first_request).await;
+    let second_item = fx.voice_item_titled(second_request).await;
+    workgraph
+        .link(meerkat::LinkWorkItemsRequest {
+            realm_id: None,
+            namespace: None,
+            kind: meerkat::WorkEdgeKind::Blocks,
+            from_id: first_item.id.clone(),
+            to_id: second_item.id.clone(),
+        })
+        .await
+        .expect("blocks edge");
+    let second_item = fx.voice_item_titled(second_request).await;
+    workgraph
+        .release(meerkat::ReleaseWorkItemRequest {
+            id: second_item.id.clone(),
+            realm_id: None,
+            namespace: None,
+            expected_revision: second_item.revision,
+        })
+        .await
+        .expect("release behind the blocker");
+    fx.client.release(second_call_index);
+    fx.wait_for_schedule_state(&second, State::Blocked).await;
+    // The hand-back is settled before the first worker closes its item: a
+    // schedule pass that ran after that close and before the first worker's
+    // terminal would restart the waiting request without the result.
+    fx.wait_for_settled_hand_back(&second).await;
+
+    // The first worker makes a tool call that succeeds, closes its own item
+    // as completed, and ends its turn without any text.
+    fx.client
+        .answer_with_tool_call(first_call_index, "workgraph_list");
+    fx.client.release(first_call_index);
+    let last = fx.next_call().await;
+    assert_eq!(last.index, 2, "{last:?}");
+    fx.client.answer_without_text(2);
+    fx.close_item_as(first_request, meerkat::WorkStatus::Completed)
+        .await;
+    fx.client.release(2);
+
+    // The request that waited restarts with the host sentence as the result
+    // of its dependency.
+    let restarted = fx.next_call().await;
+    assert_eq!(restarted.index, 3, "{restarted:?}");
+    assert!(
+        restarted
+            .user_text
+            .contains("Results of the voice requests this one waited for"),
+        "the waiting request is given its dependency's result: {}",
+        restarted.user_text
+    );
+    assert!(
+        restarted.user_text.contains(&sentence),
+        "{}",
+        restarted.user_text
+    );
+    assert!(
+        !restarted.user_text.contains("ended without a result"),
+        "a completed dependency is not reported as ended without a result: {}",
+        restarted.user_text
+    );
+    fx.client.release(3);
+    fx.wait_for_completed(&[first.clone(), second.clone()])
+        .await;
+
+    // The voice gets the finished sentence and, as the result, the host
+    // sentence; nothing says the request could not be completed.
+    wait_until(WAIT, || async {
+        fx.control
+            .releases
+            .lock()
+            .await
+            .iter()
+            .any(|(key, _)| key == "first-delegation")
+    })
+    .await;
+    let releases = fx.control.releases.lock().await.clone();
+    assert!(
+        releases
+            .iter()
+            .any(|(key, text)| key == "first-delegation" && text == &sentence),
+        "{releases:?}"
+    );
+    let first_narrations = fx
+        .narrations()
+        .await
+        .into_iter()
+        .filter(|(_, text)| text.contains(first_request) && !text.contains(second_request))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        kinds(&first_narrations),
+        vec![
+            LiveDelegationNarrationKind::Claimed,
+            LiveDelegationNarrationKind::Completed,
+        ],
+        "{first_narrations:?}"
+    );
+    assert_eq!(
+        fx.voice_item_titled(first_request).await.status,
+        meerkat::WorkStatus::Completed
     );
     fx.assert_nothing_cancelled();
     fx.close().await;

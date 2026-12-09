@@ -11,7 +11,17 @@
 # retention only after a passed gate.
 #
 # Offline and file-only: the fake cache layout lives under a temp root.
+#
+# The test runs from the push hook, so it holds on a host it shares
+# (scripts/test-pre-push-lane-retention-shared-host.sh): it takes neither
+# retention setting from the shell that runs it, and it names its lanes for
+# this run only.
 set -euo pipefail
+
+# The pruner and the dispatcher take the lane budget and the idle window from
+# these two settings, and the shell that pushes may hold either. Every command
+# below gives the pruner what its case needs, and nothing of the caller's.
+unset MEERKAT_PRE_PUSH_KEEP_LANES MEERKAT_PRE_PUSH_LANE_IDLE_SECS
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PRUNER="${REPO_ROOT}/scripts/pre-push-prune-lanes.sh"
@@ -138,15 +148,33 @@ git -C "$SOURCE_REPO" -c user.name=Meerkat -c user.email=meerkat@example.invalid
 
 mkdir -p "$WORKTREES" "$TOOLCHAIN_OLD" "$TOOLCHAIN_NEW" "$OUTSIDE_ROOT"
 
+# Each run names its lanes for itself. The pruner keeps a lane that any live
+# process on the host names, by its path or by its bare lane id, so two runs
+# that named their lanes alike (two pushes at once on one host) would keep
+# each other's. The first twelve hex digits of an id are this run's own; the
+# last four tell the run's lanes apart. No lane id is written out in this
+# file, the lane-shaped names that are no lanes included.
+RUN_ID="$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
+[[ "$RUN_ID" =~ ^[0-9a-f]{12}$ ]] ||
+  fail "could not draw twelve hex digits for this run's lane ids" "drawn: ${RUN_ID}"
+lane_id() {
+  printf 'pre-push-%s%s' "$RUN_ID" "$1"
+}
+
 # Idle window is 6 hours (360 min) by default; "old" below means well past it.
-LANE_A="pre-push-aaaaaaaaaaaaaaaa" # oldest orphan
-LANE_B="pre-push-bbbbbbbbbbbbbbbb" # second-oldest orphan
-LANE_C="pre-push-cccccccccccccccc" # newest peer: used 10 min ago, unlocked
-LANE_D="pre-push-dddddddddddddddd" # the caller's own lane, stamped old on purpose
-LANE_E="pre-push-eeeeeeeeeeeeeeee" # oldest of all, but its dispatcher lock is live
-LANE_F="pre-push-ffffffffffffffff" # old stamp, but a build artifact changed 1 min ago
-LANE_G="pre-push-1111111111111111" # old, unlocked, but a live process names it
-LANE_H="pre-push-2222222222222222" # old, unlocked, but a live process has cwd inside
+LANE_A="$(lane_id aaaa)" # oldest orphan
+LANE_B="$(lane_id bbbb)" # second-oldest orphan
+LANE_C="$(lane_id cccc)" # newest peer: used 10 min ago, unlocked
+LANE_D="$(lane_id dddd)" # the caller's own lane, stamped old on purpose
+LANE_E="$(lane_id eeee)" # oldest of all, but its dispatcher lock is live
+LANE_F="$(lane_id ffff)" # old stamp, but a build artifact changed 1 min ago
+LANE_G="$(lane_id 1111)" # old, unlocked, but a live process names it
+LANE_H="$(lane_id 2222)" # old, unlocked, but a live process has cwd inside
+# Lane-shaped names that are no lanes.
+SHAPED_FILE="$(lane_id 3333)"     # a file
+SHAPED_LINK="$(lane_id 4444)"     # a symlink
+RESIDUE_OF_DEAD="$(lane_id 5555)" # with .pruning.<pid>: left by a pruner that is gone
+RESIDUE_OF_LIVE="$(lane_id 6666)" # with .pruning.<pid>: staged by a live pruner
 
 # Targets: two toolchain generations under one repo; retention ranks across
 # both so a toolchain bump still bounds the total.
@@ -172,8 +200,8 @@ for untouchable in "${UNTOUCHABLES[@]}"; do
   touch_at 9000 "${TOOLCHAIN_NEW}/${untouchable}" "${WORKTREES}/${untouchable}"
 done
 # A lane-shaped file (not a directory) and a lane-shaped symlink are not lanes.
-: > "${TOOLCHAIN_NEW}/pre-push-3333333333333333"
-ln -s "${TOOLCHAIN_NEW}/${LANE_C}" "${TOOLCHAIN_NEW}/pre-push-4444444444444444"
+: > "${TOOLCHAIN_NEW}/${SHAPED_FILE}"
+ln -s "${TOOLCHAIN_NEW}/${LANE_C}" "${TOOLCHAIN_NEW}/${SHAPED_LINK}"
 # Lane-shaped directories outside the given roots are somebody else's.
 mkdir -p "${OUTSIDE_ROOT}/${LANE_A}"
 touch_at 9000 "${OUTSIDE_ROOT}/${LANE_A}"
@@ -212,8 +240,8 @@ sleep 0.2
 
 # Abandoned rename residue from a pruner that died mid-delete must be swept;
 # residue owned by a live pruner must not.
-mkdir -p "${TOOLCHAIN_NEW}/pre-push-5555555555555555.pruning.999999999"
-mkdir -p "${TOOLCHAIN_NEW}/pre-push-6666666666666666.pruning.${LOCK_HOLDER_PID}"
+mkdir -p "${TOOLCHAIN_NEW}/${RESIDUE_OF_DEAD}.pruning.999999999"
+mkdir -p "${TOOLCHAIN_NEW}/${RESIDUE_OF_LIVE}.pruning.${LOCK_HOLDER_PID}"
 
 run_pruner() {
   LAST_LOG="${TEST_ROOT}/last-pruner.log"
@@ -235,7 +263,7 @@ for lane in "$LANE_A" "$LANE_B" "$LANE_C" "$LANE_D" "$LANE_E"; do
   assert_present "${WORKTREES}/${lane}" "dry run removed a worktree"
 done
 assert_present "${TOOLCHAIN_OLD}/${LANE_A}" "dry run removed a target"
-assert_present "${TOOLCHAIN_NEW}/pre-push-5555555555555555.pruning.999999999" \
+assert_present "${TOOLCHAIN_NEW}/${RESIDUE_OF_DEAD}.pruning.999999999" \
   "dry run removed abandoned residue"
 
 # 2. Budget 3: current lane D and live-locked lane E are exempt and count
@@ -276,7 +304,10 @@ assert_absent "${WORKTREES}/${LANE_B}" "second-oldest hook worktree survived"
 assert_present "${WORKTREES}/${LANE_C}" "newest peer hook worktree was pruned"
 assert_present "${WORKTREES}/${LANE_D}" "the caller's own hook worktree was pruned"
 assert_present "${WORKTREES}/${LANE_E}" "a live-locked hook worktree was pruned"
-if git -C "$SOURCE_REPO" worktree list --porcelain | grep -Fq "${WORKTREES}/${LANE_A}"; then
+# grep counts to the end of git's list: one that left at its first match
+# could end git while it still writes, and under pipefail a worktree that is
+# still registered would then read as gone.
+if git -C "$SOURCE_REPO" worktree list --porcelain | grep -Fc "${WORKTREES}/${LANE_A}" >/dev/null; then
   fail "pruned hook worktree is still registered with git"
 fi
 
@@ -284,12 +315,12 @@ for untouchable in "${UNTOUCHABLES[@]}"; do
   assert_present "${TOOLCHAIN_NEW}/${untouchable}" "non-lane target name was removed"
   assert_present "${WORKTREES}/${untouchable}" "non-lane worktree name was removed"
 done
-[[ -f "${TOOLCHAIN_NEW}/pre-push-3333333333333333" ]] || fail "lane-shaped file was removed"
-[[ -L "${TOOLCHAIN_NEW}/pre-push-4444444444444444" ]] || fail "lane-shaped symlink was removed"
+[[ -f "${TOOLCHAIN_NEW}/${SHAPED_FILE}" ]] || fail "lane-shaped file was removed"
+[[ -L "${TOOLCHAIN_NEW}/${SHAPED_LINK}" ]] || fail "lane-shaped symlink was removed"
 assert_present "${OUTSIDE_ROOT}/${LANE_A}" "a lane outside the given roots was removed"
-assert_absent "${TOOLCHAIN_NEW}/pre-push-5555555555555555.pruning.999999999" \
+assert_absent "${TOOLCHAIN_NEW}/${RESIDUE_OF_DEAD}.pruning.999999999" \
   "abandoned prune residue survived"
-assert_present "${TOOLCHAIN_NEW}/pre-push-6666666666666666.pruning.${LOCK_HOLDER_PID}" \
+assert_present "${TOOLCHAIN_NEW}/${RESIDUE_OF_LIVE}.pruning.${LOCK_HOLDER_PID}" \
   "a live pruner's staged directory was removed"
 for own_residue in "${TOOLCHAIN_OLD}"/*.pruning.* "${TOOLCHAIN_NEW}"/*.pruning.* "${WORKTREES}"/*.pruning.*; do
   [[ -e "$own_residue" ]] || continue
@@ -392,9 +423,9 @@ dispatch_lane_target="$(cd "$DISPATCH_REPO" && XDG_CACHE_HOME="$DISPATCH_CACHE" 
 [[ "$dispatch_lane_target" == "${DISPATCH_CACHE}/"* ]] ||
   fail "dispatcher fixture escaped its temporary cache" "$dispatch_lane_target"
 dispatch_toolchain_dir="$(dirname "$dispatch_lane_target")"
-PEER_X="pre-push-7777777777777777"
-PEER_Y="pre-push-8888888888888888"
-PEER_Z="pre-push-9999999999999999"
+PEER_X="$(lane_id 7777)"
+PEER_Y="$(lane_id 8888)"
+PEER_Z="$(lane_id 9999)"
 make_target "$dispatch_toolchain_dir" "$PEER_X" 9000
 make_target "$dispatch_toolchain_dir" "$PEER_Y" 8000
 make_target "$dispatch_toolchain_dir" "$PEER_Z" 7000
@@ -453,4 +484,6 @@ assert_present "$dispatch_lane_target" "a passed gate pruned the dispatcher's ow
 assert_absent "${dispatch_hook_cache}/dispatcher-${dispatch_lane}.lock" \
   "the dispatcher left its lane lock behind after pruning"
 
-echo "pre-push lane retention contract holds"
+# The verdict names the digits this run's lanes start with: the shared-host
+# test reads them from two runs at once, which have to differ.
+echo "pre-push lane retention contract holds (the lanes of this run: pre-push-${RUN_ID}...)"

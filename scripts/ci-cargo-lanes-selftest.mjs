@@ -385,6 +385,23 @@ function jobLines(workflow, job) {
     .slice(start + 1, end)
     .filter((line) => line.trim() !== "" && (!line.trim().startsWith("#") || line.trim().startsWith("# shellcheck ")));
 }
+// The lines of one step of a job, after the line that names it.
+function stepLines(workflow, job, name) {
+  const lines = jobLines(workflow, job);
+  const start = lines.indexOf(`      - name: ${name}`);
+  assert.ok(start >= 0, `${job} has the step "${name}"`);
+  let end = start + 1;
+  while (end < lines.length && !lines[end].startsWith("      - name: ")) end += 1;
+  return lines.slice(start + 1, end);
+}
+// The rule that gives a row of meerkat-meta its build-job count, in a step's
+// lines: from the line that asks whether the row is one to the end of that
+// block. Where the step has none, `start` is -1 and `lines` is empty.
+function metaRowRule(step) {
+  const start = step.indexOf('          if [[ "${META_ROW}" == "true" ]]; then');
+  const end = start < 0 ? -1 : step.indexOf("          fi", start);
+  return { start: end < 0 ? -1 : start, lines: end < 0 ? [] : step.slice(start, end + 1) };
+}
 function assertUnitJobsMatch(workflow, label) {
   const unit = jobLines(workflow, "unit");
   const main = jobLines(workflow, "main-unit");
@@ -2644,11 +2661,14 @@ if (section()) {
   // The integration suites, the example web suites and the confinement lane
   // compile cold on the first push or dispatch of a tree that changes
   // meerkat-core: a pull request keeps its caps, a push or dispatch gets
-  // caps sized from the cold runs (the comments beside each job).
+  // caps sized from the cold runs (the comments beside each job). The
+  // published floor compiles cold on the first push after a Core release,
+  // when the registry copies of the new version are in no cache yet.
   for (const [job, pullRequest, push] of [
     ["integration", 30, 110],
     ["example-web", 25, 100],
     ["mcp-confinement-positive", 40, 50],
+    ["published-floor", 60, 180],
   ]) {
     const timeout = jobLines(workflow, job).find((line) => /^    timeout-minutes: /.test(line));
     assert.equal(
@@ -2658,12 +2678,13 @@ if (section()) {
     );
   }
   // The Clippy jobs' limit is a row's, not the job's. A row that names
-  // meerkat-meta and lints every target runs one build job (the swap step
-  // and the lint step's META_ROW select it), so its two long checks, the
-  // library and the library test target, run one after the other; that row
-  // gets 300 minutes on every event. Every other row keeps a pull request's
-  // 90 minutes and a push's or a dispatch's 120. The rows are the planner's
-  // own, and both waves carry the same line.
+  // meerkat-meta and lints every target (the swap step and the lint step's
+  // META_ROW select it) runs one build job on a runner with less than 48 GiB
+  // of memory, so its two long checks, the library and the library test
+  // target, run one after the other there; that row gets 300 minutes on
+  // every event. Every other row keeps a pull request's 90 minutes and a
+  // push's or a dispatch's 120. The rows are the planner's own, and both
+  // waves carry the same line.
   {
     const selects = "contains(matrix.packages, '-p meerkat-meta') && contains(matrix.targets, '--all-targets')";
     const matrixRow = (args, name) => {
@@ -2706,7 +2727,83 @@ if (section()) {
       );
       assert.equal(perRow?.[1], selects, `${job}: the limit selects its row by the condition of the swap step and of the lint step`);
       assert.ok(lines.includes(`        if: \${{ ${selects} }}`), `${job}: the swap step runs for the rows the limit selects`);
-      assert.ok(lines.includes(`          META_ROW: \${{ ${selects} }}`), `${job}: the lint step runs one build job for the rows the limit selects`);
+      assert.ok(lines.includes(`          META_ROW: \${{ ${selects} }}`), `${job}: the lint step sets the build jobs of the rows the limit selects`);
+      // The lint step itself, run with a stub scripts/repo-cargo that prints
+      // its arguments and, before them, the build-job limit it was given. A
+      // row the limit selects gets its job count from the runner's memory,
+      // which the step reads from the file its MEMINFO names: one job below
+      // 48 GiB, so that meerkat-meta's library and its library test target
+      // are checked one after the other (a hosted runner has 15 GiB), and
+      // eight from 48 GiB on. A memory the step cannot read counts as small.
+      // Every other row keeps Cargo's own job count, and the lint command is
+      // the same on every runner.
+      {
+        const step = lines.indexOf("      - name: Clippy (changed packages, the shard's targets, all features)");
+        assert.ok(step >= 0, `${job}: the job has its lint step`);
+        const script = lines.indexOf("        run: |", step);
+        assert.ok(script > step, `${job}: the lint step runs a script`);
+        const body = [];
+        for (const line of lines.slice(script + 1)) {
+          if (!line.startsWith("          ")) break;
+          body.push(line.slice(10));
+        }
+        assert.ok(
+          lines.slice(step, script).includes("          MEMINFO: /proc/meminfo"),
+          `${job}: the lint step reads the runner's memory from /proc/meminfo`,
+        );
+        const scratch = mkdtempSync(join(tmpdir(), "clippy-lint-step-"));
+        try {
+          mkdirSync(join(scratch, "scripts"));
+          writeFileSync(
+            join(scratch, "scripts", "repo-cargo"),
+            '#!/usr/bin/env bash\necho "${CARGO_BUILD_JOBS:+CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS} }$*"\n',
+            { mode: 0o755 },
+          );
+          const meminfo = (name, text) => {
+            const path = join(scratch, name);
+            writeFileSync(path, text);
+            return path;
+          };
+          const total = (kib) => `MemTotal:       ${kib} kB\nMemFree:          1234 kB\n`;
+          // The caller's own job count, if it has one, is not the step's.
+          const callerEnv = { ...process.env };
+          delete callerEnv.CARGO_BUILD_JOBS;
+          const command = (metaRow, memory) => {
+            const result = spawnSync("bash", ["-c", body.join("\n")], {
+              cwd: scratch,
+              encoding: "utf8",
+              env: { ...callerEnv, PACKAGES: "-p a -p b", TARGETS: "--all-targets", META_ROW: String(metaRow), MEMINFO: memory },
+            });
+            assert.equal(result.status, 0, `${job}: the lint step failed: ${result.stderr}`);
+            return result.stdout.trim().split("\n").at(-1);
+          };
+          const lint = "clippy -p a -p b --no-deps --all-targets --all-features -- -D warnings";
+          const gib = 1024 * 1024;
+          const hosted = meminfo("hosted", total(16379872));
+          const large = meminfo("large", total(123633908));
+          const memories = [
+            ["a hosted runner's 15.6 GiB", hosted, 1],
+            ["a runner of 117.9 GiB", large, 8],
+            ["exactly 48 GiB", meminfo("at", total(48 * gib)), 8],
+            ["one KiB under 48 GiB", meminfo("under", total(48 * gib - 1)), 1],
+            ["a file without a MemTotal line", meminfo("none", "MemFree:          1234 kB\n"), 1],
+            ["a MemTotal that is no number", meminfo("words", "MemTotal:       much kB\n"), 1],
+            ["a file that is not there", join(scratch, "absent"), 1],
+          ];
+          for (const [label, memory, jobs] of memories) {
+            assert.equal(
+              command(true, memory),
+              `CARGO_BUILD_JOBS=${jobs} ${lint}`,
+              `${job}: the row the limit selects, on ${label}, lints with ${jobs} build job${jobs === 1 ? "" : "s"}`,
+            );
+          }
+          for (const memory of [hosted, large]) {
+            assert.equal(command(false, memory), lint, `${job}: a row the limit does not select keeps Cargo's own job count`);
+          }
+        } finally {
+          rmSync(scratch, { recursive: true, force: true });
+        }
+      }
     }
   }
   // A pull request that leaves the web wasm to the push still runs the Web
@@ -2811,12 +2908,16 @@ if (section()) {
   }
   // The check step itself, run with a stub scripts/repo-cargo that prints
   // its arguments, and before them the build-job limit it was given: each
-  // row checks its part's targets with its features. One row gets one build
-  // job: Meta's part with every target and every feature, whose two long
-  // checks, meerkat-meta's library and its library test target, then run one
-  // after the other. META_ROW is the step's own condition, read from the
-  // workflow and evaluated on a row as GitHub evaluates it (contains() and
-  // == on strings, without regard to case), and the rows are the planner's.
+  // row checks its part's targets with its features. One row gets a
+  // build-job count: Meta's part with every target and every feature. The
+  // count follows the runner's memory, which the step reads from the file
+  // its MEMINFO names (the rule is pinned with the unit jobs' steps, further
+  // down): one job on a hosted runner, whose two long checks, meerkat-meta's
+  // library and its library test target, then run one after the other, and
+  // eight on a runner of 48 GiB or more. META_ROW is the step's own
+  // condition, read from the workflow and evaluated on a row as GitHub
+  // evaluates it (contains() and == on strings, without regard to case),
+  // and the rows are the planner's.
   {
     const step = closureCheck.indexOf("      - name: Check the reverse-dependency closure");
     assert.ok(step >= 0, "the closure-check job has its check step");
@@ -2854,9 +2955,9 @@ if (section()) {
     assert.deepEqual(
       afterCore.filter(selected).map(shape),
       [["meta", "all", "all"]],
-      "after a Core change one closure-check row gets one build job: Meta's part, every target, every feature",
+      "after a Core change one closure-check row gets a build-job count: Meta's part, every target, every feature",
     );
-    assert.ok(afterCore.filter(selected).every((row) => row.packages.split(" ").includes("meerkat-meta")), "the row with one build job checks meerkat-meta");
+    assert.ok(afterCore.filter(selected).every((row) => row.packages.split(" ").includes("meerkat-meta")), "the row with a build-job count checks meerkat-meta");
     assert.deepEqual(
       afterCore.filter((row) => !selected(row)).map(shape).sort(),
       [["connect", "all", "all"], ["connect", "all", "default"], ["core", "lib", "all"], ["meta", "all", "default"]],
@@ -2868,7 +2969,7 @@ if (section()) {
     for (const path of ["meta/crates/meerkat-meta/src/lib.rs", "connect/crates/meerkat-connect/src/lib.rs"]) {
       const rows = plannedRows(path);
       assert.ok(rows.length > 0 && rows.every((row) => row.targets === "lib"), `${path}: a push without a Core change checks lib and bin targets`);
-      assert.deepEqual(rows.filter(selected).map((row) => row.name), [], `${path}: no closure-check row gets the one-job limit`);
+      assert.deepEqual(rows.filter(selected).map((row) => row.name), [], `${path}: no closure-check row gets a build-job count`);
     }
     const scratch = mkdtempSync(join(tmpdir(), "closure-check-step-"));
     try {
@@ -2878,10 +2979,17 @@ if (section()) {
         '#!/usr/bin/env bash\necho "${CARGO_BUILD_JOBS:+CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS} }$*"\n',
         { mode: 0o755 },
       );
+      const meminfo = (name, kib) => {
+        const path = join(scratch, name);
+        writeFileSync(path, `MemTotal:       ${kib} kB\nMemFree:          1234 kB\n`);
+        return path;
+      };
+      const hosted = meminfo("hosted", 16379872);
+      const large = meminfo("large", 123633908);
       // The caller's own job count, if it has one, is not the step's.
       const callerEnv = { ...process.env };
       delete callerEnv.CARGO_BUILD_JOBS;
-      const command = (row) => {
+      const command = (row, memory = hosted) => {
         const result = spawnSync("bash", ["-c", body.join("\n")], {
           cwd: scratch,
           encoding: "utf8",
@@ -2891,28 +2999,37 @@ if (section()) {
             ROW_TARGETS: row.targets,
             ROW_FEATURES: row.features,
             META_ROW: String(selected(row)),
+            MEMINFO: memory,
             CLOSURE_CHECK_TARGETS: "lib",
           },
         });
         assert.equal(result.status, 0, `the check step failed: ${result.stderr}`);
-        return result.stdout.trim();
+        // The check is the step's last line: a row that is given a job
+        // count prints the count and the memory it read before it.
+        return result.stdout.trim().split("\n").at(-1);
       };
       const part = (targets, features) => ({ packages: "-p a -p b", targets, features });
       assert.equal(command(part("lib", "all")), "check -p a -p b --all-features", "Core's part: lib and bin targets, every feature");
       assert.equal(command(part("all", "all")), "check -p a -p b --all-targets --all-features", "a product's part after a Core change: every target, every feature");
       assert.equal(command(part("all", "default")), "check -p a -p b --all-targets", "and every target with the product's default features");
-      // The planner's own rows: the selected one runs with one build job, and
-      // no other row's command is given a job count.
-      assert.deepEqual(
-        afterCore.map((row) => command(row)),
-        afterCore.map(
-          (row) =>
-            `${shape(row).join(",") === "meta,all,all" ? "CARGO_BUILD_JOBS=1 " : ""}check ${row.packages}` +
-            `${row.targets === "all" ? " --all-targets" : ""}${row.features === "all" ? " --all-features" : ""}`,
-        ),
-        "after a Core change only Meta's every-target, every-feature part runs with one build job",
-      );
-      assert.equal(afterCore.map((row) => command(row)).filter((line) => line.includes("CARGO_BUILD_JOBS")).length, 1, "one row of five is given a job count");
+      // The planner's own rows: the selected one runs with the job count of
+      // its runner's memory, and no other row's command is given one.
+      for (const [label, memory, jobs] of [
+        ["a hosted runner's 15.6 GiB", hosted, 1],
+        ["a runner of 117.9 GiB", large, 8],
+      ]) {
+        const commands = afterCore.map((row) => command(row, memory));
+        assert.deepEqual(
+          commands,
+          afterCore.map(
+            (row) =>
+              `${shape(row).join(",") === "meta,all,all" ? `CARGO_BUILD_JOBS=${jobs} ` : ""}check ${row.packages}` +
+              `${row.targets === "all" ? " --all-targets" : ""}${row.features === "all" ? " --all-features" : ""}`,
+          ),
+          `after a Core change, on ${label}, only Meta's every-target, every-feature part is given a job count: ${jobs}`,
+        );
+        assert.equal(commands.filter((line) => line.includes("CARGO_BUILD_JOBS")).length, 1, `on ${label} one row of five is given a job count`);
+      }
     } finally {
       rmSync(scratch, { recursive: true, force: true });
     }
@@ -2921,6 +3038,60 @@ if (section()) {
     workflow.includes("      closure_check_matrix: ${{ steps.plan.outputs.closure_check_matrix }}\n"),
     "the classification job exports closure_check_matrix",
   );
+}
+
+// A job that sets up sccache through the repository's action names its
+// compiler wrapper itself, in a RUSTC_WRAPPER of the job: sccache, or, in the
+// two Clippy jobs, scripts/ci-clippy-sccache-wrapper. The action reads that
+// name when it has to leave a job without sccache (the release could not be
+// downloaded, or its server did not start): sccache becomes an empty wrapper,
+// and the Clippy jobs' wrapper stays, over a pass-through, because the lint
+// of meerkat-meta's library test target aborts without the dependency graph
+// that wrapper gives it (scripts/test-setup-sccache-ci.sh runs both). So a
+// third kind of wrapper fails here until the action's fallback knows it, the
+// two Clippy jobs must name the Clippy wrapper, and no step of a workflow
+// that uses the action may write a RUSTC_WRAPPER of its own.
+if (section()) {
+  const workflows = resolve(root, ".github/workflows");
+  const clippyWrapper = "${{ github.workspace }}/scripts/ci-clippy-sccache-wrapper";
+  const users = readdirSync(workflows)
+    .filter((name) => /\.ya?ml$/.test(name))
+    .map((name) => ({ name, text: readFileSync(join(workflows, name), "utf8") }))
+    .filter(({ text }) => text.includes("uses: ./.github/actions/setup-sccache-ci"));
+  assert.ok(users.some(({ name }) => name === "ci.yml"), "ci.yml sets up sccache through the repository's action");
+  for (const { name, text } of users) {
+    const lines = text.split("\n").filter((line) => !line.trim().startsWith("#"));
+    const wrappers = lines
+      .filter((line) => /^\s*RUSTC_WRAPPER:/.test(line))
+      .map((line) => line.trim().slice("RUSTC_WRAPPER:".length).trim());
+    assert.ok(wrappers.length > 0, `${name}: a job that sets up sccache names its RUSTC_WRAPPER`);
+    assert.deepEqual(
+      [...new Set(wrappers.filter((wrapper) => wrapper !== "sccache" && wrapper !== clippyWrapper))],
+      [],
+      `${name}: a RUSTC_WRAPPER beside the sccache action is sccache or the Clippy wrapper`,
+    );
+    assert.deepEqual(
+      lines.filter((line) => line.includes("RUSTC_WRAPPER=")).map((line) => line.trim()),
+      [],
+      `${name}: no step of a workflow that uses the sccache action writes RUSTC_WRAPPER itself`,
+    );
+  }
+  const ci = users.find(({ name }) => name === "ci.yml").text;
+  for (const job of ["clippy", "clippy-rest"]) {
+    const lines = jobLines(ci, job);
+    assert.ok(lines.includes(`      RUSTC_WRAPPER: ${clippyWrapper}`), `${job}: the job's RUSTC_WRAPPER is the Clippy wrapper`);
+    // Once, for the whole job: a step that named a wrapper of its own, were
+    // it sccache itself, would lint without the Clippy wrapper.
+    assert.deepEqual(
+      lines.filter((line) => /^\s*RUSTC_WRAPPER:/.test(line)),
+      [`      RUSTC_WRAPPER: ${clippyWrapper}`],
+      `${job}: the job names its RUSTC_WRAPPER once, for the whole job, and no step of it names another`,
+    );
+    assert.ok(
+      lines.includes("        uses: ./.github/actions/setup-sccache-ci"),
+      `${job}: the job sets up sccache through the repository's action`,
+    );
+  }
 }
 
 // Format + governance ends with the Mintlify parse and link check of the docs
@@ -3557,8 +3728,9 @@ if (section()) {
 // was such a push, and the row's runner was lost 82 minutes into the job's
 // test step, without a log. So the integration job gives a row whose
 // packages name meerkat-meta what the unit jobs give one: swap before the
-// build, one build job, and the memory readings after it, selected by the
-// same condition, which the planner's row meets. (A row that builds Meta's
+// build, the unit job's build-job count (one job on a hosted runner; the
+// next block), and the memory readings after it, selected by the same
+// condition, which the planner's row meets. (A row that builds Meta's
 // library only as a dependency of another package is not selected, here or
 // in the unit jobs.)
 if (section()) {
@@ -3603,9 +3775,12 @@ if (section()) {
   );
   const tests = stepOf("integration", "Integration tests (tests/*.rs binaries of the suite package, its named targets, or a reader row's targets)");
   assert.ok(tests.includes(`          META_ROW: \${{ ${selects} }}`), "the integration job's test step knows a row whose packages name meerkat-meta");
-  const oneJob = tests.indexOf('          if [[ "${META_ROW}" == "true" ]]; then');
-  assert.ok(oneJob >= 0 && tests[oneJob + 1] === "            export CARGO_BUILD_JOBS=1" && tests[oneJob + 2] === "          fi", "and builds it with one build job");
-  assert.ok(oneJob < tests.findIndex((line) => line.includes("./scripts/repo-cargo nextest run ")), "before the build starts");
+  // Such a row's build-job count is the unit job's, by the unit job's rule
+  // in the unit job's text (the next block says what the rule gives).
+  const rule = metaRowRule(tests);
+  assert.ok(rule.start >= 0, "and gives it a build-job count");
+  assert.deepEqual(rule.lines, metaRowRule(stepOf("unit", "Unit tests (changed packages, lib and bin targets)")).lines, "the unit job's, by the unit job's rule");
+  assert.ok(rule.start < tests.findIndex((line) => line.includes("./scripts/repo-cargo nextest run ")), "before the build starts");
   // The steps sit around the test step in the unit job's order.
   const names = jobLines(ciWorkflow, "integration").filter((line) => line.startsWith("      - name: ")).map((line) => line.slice("      - name: ".length));
   assert.deepEqual(
@@ -3618,6 +3793,221 @@ if (section()) {
     ],
     "swap, the tests, the memory readings, then the diagnostics upload",
   );
+}
+
+// A row of meerkat-meta's own gets a build-job count in seven steps: the
+// Clippy jobs' lint step, the three unit jobs' test step, the integration
+// job's test step and the closure check's step. Every one takes it from the
+// runner's memory, with one rule in one text: the rule reads MemTotal from
+// the file the step's MEMINFO names (/proc/meminfo) and gives the row one
+// build job below 48 GiB, so that on a hosted runner (15 GiB) meerkat-meta's
+// library and its library test target still build one after the other;
+// eight from 48 GiB on; and one when it cannot read the memory. No line of
+// the workflow outside the seven rules names a build-job count.
+// The Clippy jobs' step and the closure check's are run over stubs in their
+// own blocks above. The unit jobs' and the integration job's are run here,
+// each with a stub scripts/repo-cargo that prints the job count it was given
+// before its arguments, and with the two helper scripts printing nothing, as
+// they do for a row that needs neither. A row the step selects prints its
+// count and the memory it read, then runs nextest with that count; any other
+// row keeps Cargo's own job count; the nextest command is the same on every
+// runner.
+if (section()) {
+  const ciWorkflow = readFileSync(resolve(root, ".github/workflows/ci.yml"), "utf8");
+  const lint = "Clippy (changed packages, the shard's targets, all features)";
+  const mainUnitTests = "Unit tests (workspace shard, lib and bin targets)";
+  const unitRow = { PACKAGES: "-p a", TARGETS: "--lib --bins", MIN_STACK: "", PARTITION: "", FILTER: "", KNOWN_REDS: "", KNOWN_RED_COUNT: "" };
+  const unitCommand = "nextest run -p a --lib --bins --profile ci-pr --no-tests=pass --no-fail-fast --status-level fail --final-status-level fail";
+  const steps = [
+    { job: "clippy", name: lint },
+    { job: "clippy-rest", name: lint },
+    { job: "unit", name: "Unit tests (changed packages, lib and bin targets)", row: unitRow, command: unitCommand },
+    { job: "main-unit", name: mainUnitTests, row: unitRow, command: unitCommand },
+    { job: "main-unit-rest", name: mainUnitTests, row: unitRow, command: unitCommand },
+    {
+      job: "integration",
+      name: "Integration tests (tests/*.rs binaries of the suite package, its named targets, or a reader row's targets)",
+      row: { PACKAGES: "-p a", TESTS: "--lib", TRANSITION_EXCLUSIVITY_MODE: "" },
+      command: "nextest run -p a --lib --profile ci-pr --no-tests=fail --no-fail-fast --status-level slow --final-status-level slow",
+    },
+    { job: "closure-check", name: "Check the reverse-dependency closure" },
+  ].map((step) => ({ ...step, lines: stepLines(ciWorkflow, step.job, step.name) }));
+  const reference = metaRowRule(steps[0].lines);
+  assert.ok(reference.start >= 0, "the clippy job's lint step gives a row of meerkat-meta a build-job count");
+  for (const { job, lines } of steps) {
+    const script = lines.indexOf("        run: |");
+    assert.ok(script >= 0, `${job}: the step runs a script`);
+    assert.ok(
+      lines.slice(0, script).includes("          MEMINFO: /proc/meminfo"),
+      `${job}: the step reads the runner's memory from /proc/meminfo`,
+    );
+    const rule = metaRowRule(lines);
+    assert.deepEqual(
+      rule.lines,
+      reference.lines,
+      `${job}: a row of meerkat-meta gets its build jobs from the runner's memory, by the clippy job's rule in the clippy job's text`,
+    );
+    const cargo = lines.findIndex((line) => line.includes("./scripts/repo-cargo "));
+    assert.ok(rule.start > script && rule.start < cargo, `${job}: the rule stands in the step's script, before its first Cargo command`);
+  }
+  assert.equal(
+    ciWorkflow.split("\n").filter((line) => !line.trim().startsWith("#") && line.includes("CARGO_BUILD_JOBS")).length,
+    steps.length * reference.lines.filter((line) => line.includes("CARGO_BUILD_JOBS")).length,
+    "no line of ci.yml outside the seven rules names a build-job count",
+  );
+  const scratch = mkdtempSync(join(tmpdir(), "meta-row-steps-"));
+  try {
+    mkdirSync(join(scratch, "scripts"));
+    const stub = (name, script) => writeFileSync(join(scratch, "scripts", name), `#!/usr/bin/env bash\n${script}\n`, { mode: 0o755 });
+    stub("repo-cargo", 'echo "${CARGO_BUILD_JOBS:+CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS} }$*"');
+    // Each prints a path for a row that needs it, and nothing for any other.
+    stub("mcp-test-server-fixture", "exit 0");
+    stub("connect-test-python", "exit 0");
+    const meminfo = (name, kib) => {
+      const path = join(scratch, name);
+      writeFileSync(path, `MemTotal:       ${kib} kB\nMemFree:          1234 kB\n`);
+      return path;
+    };
+    const gib = 1024 * 1024;
+    const memories = [
+      ["a hosted runner's 15.6 GiB", meminfo("hosted", 16379872), 1, "16379872"],
+      ["a runner of 117.9 GiB", meminfo("large", 123633908), 8, "123633908"],
+      ["exactly 48 GiB", meminfo("at", 48 * gib), 8, String(48 * gib)],
+      ["one KiB under 48 GiB", meminfo("under", 48 * gib - 1), 1, String(48 * gib - 1)],
+      ["a memory file that is not there", join(scratch, "absent"), 1, "not read"],
+    ];
+    // The caller's own settings, if it has any, are not the step's.
+    const callerEnv = { ...process.env };
+    for (const name of ["CARGO_BUILD_JOBS", "MEMINFO", "META_ROW"]) delete callerEnv[name];
+    for (const { job, lines, row, command } of steps.filter((step) => step.row)) {
+      const body = [];
+      for (const line of lines.slice(lines.indexOf("        run: |") + 1)) {
+        if (!line.startsWith("          ")) break;
+        body.push(line.slice(10));
+      }
+      const output = (metaRow, memory) => {
+        const result = spawnSync("bash", ["-c", body.join("\n")], {
+          cwd: scratch,
+          encoding: "utf8",
+          env: { ...callerEnv, RUNNER_TEMP: scratch, ...row, META_ROW: String(metaRow), MEMINFO: memory },
+        });
+        assert.equal(result.status, 0, `${job}: the step failed: ${result.stderr}`);
+        return result.stdout.trim().split("\n");
+      };
+      for (const [label, memory, jobs, read] of memories) {
+        assert.deepEqual(
+          output(true, memory),
+          [`meerkat-meta row: ${jobs} build job(s), by the runner's memory (${read} KiB)`, `CARGO_BUILD_JOBS=${jobs} ${command}`],
+          `${job}: a row of meerkat-meta, on ${label}, builds with ${jobs} build job${jobs === 1 ? "" : "s"}`,
+        );
+        assert.deepEqual(output(false, memory), [command], `${job}: any other row, on ${label}, keeps Cargo's own job count`);
+      }
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+// The step after a Meta row's tests, or its lint, prints the most memory the
+// row held, from the vmstat log its swap step started: "Most memory in use:
+// X GiB of Y GiB", on every runner. Above 14 GiB it also warns, on a runner
+// with less than 48 GiB only. 14 GiB is a hosted runner's figure (15 GiB of
+// memory, the size on which such rows were lost), and the warning's advice
+// is to add a unit part. From 48 GiB on the row builds with eight jobs (the
+// block above) and holds more by design: 19.51 GiB when the build of a part
+// 1 row was measured with eight. There the line is printed and no warning.
+// The six copies of the step's reading are run here, each with the runner's
+// memory file and the vmstat log replaced by files of this test's own.
+if (section()) {
+  const ciWorkflow = readFileSync(resolve(root, ".github/workflows/ci.yml"), "utf8");
+  const afterLint = "Show memory after the lint (meerkat-meta rows)";
+  const afterUnitTests = "Show memory after the unit tests (meerkat-meta rows)";
+  const steps = [
+    ["clippy", afterLint],
+    ["clippy-rest", afterLint],
+    ["unit", afterUnitTests],
+    ["main-unit", afterUnitTests],
+    ["main-unit-rest", afterUnitTests],
+    ["integration", "Show memory after the tests (meerkat-meta rows)"],
+  ];
+  const scratch = mkdtempSync(join(tmpdir(), "meta-row-memory-"));
+  try {
+    // Sizes in KiB, as /proc/meminfo and vmstat give them.
+    const gib = 1024 * 1024;
+    const file = (name, text) => {
+      const path = join(scratch, name);
+      writeFileSync(path, text);
+      return path;
+    };
+    const meminfo = (name, total) => file(name, `MemTotal:       ${total} kB\nMemFree:          1234 kB\n`);
+    // A vmstat log of two samples on a runner of `total`: 4 GiB in use, then
+    // `peak` in use with `swap` of it in swap. In use is the runner's memory
+    // less what is free, in buffers and in the cache, plus what is in swap.
+    const vmstat = (name, total, peak, swap) => {
+      const sample = (used, swpd) =>
+        ` 1  0 ${swpd} ${total - 400000 - used + swpd} 100000 300000    0    0     0     0    0    0  0  0 100  0  0  0 2026-12-08 18:02:45`;
+      return file(
+        name,
+        [
+          "procs -----------memory---------- ---swap-- -----io---- -system-- -------cpu------- -----timestamp-----",
+          " r  b   swpd   free   buff  cache   si   so    bi    bo   in   cs us sy id wa st gu                 UTC",
+          sample(4 * gib, 0),
+          sample(peak, swap),
+          "",
+        ].join("\n"),
+      );
+    };
+    const hosted = 16379872;
+    const large = 123633908;
+    const cases = [
+      ["a hosted runner's 15.6 GiB with 15 GiB in use", hosted, 15 * gib, 0, true],
+      ["a hosted runner's 15.6 GiB with 15.5 GiB in use, 1 GiB of it in swap", hosted, 15.5 * gib, gib, true],
+      ["a hosted runner's 15.6 GiB with 13 GiB in use", hosted, 13 * gib, 0, false],
+      ["a runner of 117.9 GiB with 19.51 GiB in use", large, 20457718, 0, false],
+      ["a runner of 117.9 GiB with 100 GiB in use", large, 100 * gib, 0, false],
+      ["exactly 48 GiB with 20 GiB in use", 48 * gib, 20 * gib, 0, false],
+      ["one KiB under 48 GiB with 20 GiB in use", 48 * gib - 1, 20 * gib, 0, true],
+    ].map(([label, total, peak, swap, warns], index) => ({
+      label,
+      warns,
+      memory: meminfo(`meminfo-${index}`, total),
+      log: vmstat(`vmstat-${index}`, total, peak, swap),
+      reading: `Most memory in use: ${(peak / gib).toFixed(2)} GiB of ${(total / gib).toFixed(2)} GiB (free, buffers and cache left out, swap added).`,
+      warning:
+        `::warning title=Meta row memory::${(peak / gib).toFixed(2)} GiB in use at the peak, above 14 GiB on a runner of ${(total / gib).toFixed(2)} GiB: ` +
+        "a compile of meerkat-meta grows with the crate; for a unit row add a part (UNIT_SPLIT_PACKAGES) before a row is lost",
+    }));
+    const noTotal = file("meminfo-none", "MemFree:          1234 kB\n");
+    const noSamples = file("vmstat-none", "");
+    for (const [job, name] of steps) {
+      const lines = stepLines(ciWorkflow, job, name);
+      const start = lines.indexOf(`            awk -v total="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)" '`);
+      assert.ok(start >= 0, `${job}: the step reads the runner's memory from /proc/meminfo for its reading of the vmstat log`);
+      const end = lines.indexOf(`            ' "\${vmstat_log}"`, start);
+      assert.ok(end > start, `${job}: the reading is one awk program over the vmstat log`);
+      const reading = lines.slice(start, end + 1).map((line) => line.slice(12)).join("\n");
+      assert.equal(reading.split("/proc/meminfo").length, 2, `${job}: the reading names /proc/meminfo once`);
+      const output = (memory, log) => {
+        const result = spawnSync("bash", ["-c", `set -euo pipefail\nvmstat_log='${log}'\n${reading.replace("/proc/meminfo", `'${memory}'`)}`], {
+          cwd: scratch,
+          encoding: "utf8",
+        });
+        assert.equal(result.status, 0, `${job}: the reading failed: ${result.stderr}`);
+        return result.stdout.split("\n").filter((line) => line !== "");
+      };
+      for (const { label, warns, memory, log, reading: line, warning } of cases) {
+        assert.deepEqual(
+          output(memory, log),
+          warns ? [line, warning] : [line],
+          `${job}: on ${label}, the step prints the reading ${warns ? "and the warning" : "and no warning"}`,
+        );
+      }
+      assert.deepEqual(output(noTotal, cases[0].log), [], `${job}: a memory file without a MemTotal line gives no reading`);
+      assert.deepEqual(output(cases[0].memory, noSamples), [], `${job}: a vmstat log without a sample gives no reading`);
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 }
 
 // A reader row of a package whose library test binary compiles in parts

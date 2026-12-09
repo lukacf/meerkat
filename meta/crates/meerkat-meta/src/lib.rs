@@ -150,6 +150,8 @@ pub mod storage_provider;
 #[cfg(test)]
 mod test_diagnostics;
 #[cfg(test)]
+mod test_store_dump;
+#[cfg(test)]
 mod test_wait;
 #[cfg(test)]
 mod tool_application_test_support;
@@ -292,7 +294,7 @@ pub use identity_first::{
     AgentMemoryOperatorScope, AgentMemoryPerTurnInjection, AgentMemoryProvider,
     AgentMemoryRecallFailurePolicy, AgentMemoryRecallRequest, AgentMemoryRecord,
     AgentMemoryRuntimeInjector, AgentMemorySelection, AuthoredWriteReceipt, MEMORY_TOOL_NAME,
-    NewAgentMemory,
+    NewAgentMemory, RecordReviewBy, ReviewByOutcome,
 };
 pub use live_contracts::{
     ActiveLiveChannelHandle, ExperimentalLiveChannelStatus, FeatureCapability,
@@ -312,17 +314,18 @@ pub use member_mcp_custody::{
 };
 pub use memory::{
     CompactionResetSink, ContentTrustConfig, DispatchTaintSlot, DistillCause, DistillerConfig,
-    DistillerEngine, DreamOutcome, DreamRun, HygieneCause, HygieneOutcome, HygienistConfig,
-    HygienistEngine, ManifestTier, MemberAgentEventSink, MemoryConflictBridge, MemoryEventSink,
-    MemoryGatingBridge, MemoryKind, MemoryPanelStore, MemoryRecord, MemoryScope,
+    DistillerEngine, DistillerOptions, DreamOutcome, DreamRun, HygieneCause, HygieneOutcome,
+    HygienistConfig, HygienistEngine, ManifestTier, MemberAgentEventSink, MemoryConflictBridge,
+    MemoryEventSink, MemoryGatingBridge, MemoryKind, MemoryPanelStore, MemoryRecord, MemoryScope,
     MemorySpawnCustomizer, MemoryTimelineEvent, MobPurposeSource, NewMemoryRecord,
-    PromotionGateResolver, QuarantineDecision, QuarantineReviewError, QuarantineReviewOutcome,
-    QuarantineReviewRefusal, QuarantineReviewRequest, QuarantineReviewer, RecordMeta,
-    ReviewDecision, ReviewedRecordReceipt, SessionStoreEvidenceResolver, SessionTaintTracker,
-    SqliteAgentMemoryStore, StagedMemoryStore, StagedMutationBatch, StagedOp, StewardConfig,
-    StewardEngine, StewardStore, StewardTriggers, StewardWriteScopes, TaintLlmWriteGate,
-    TaintObserverGuard, TaintableStore, TrustTier, spawn_member_event_observer,
-    spawn_taint_observer,
+    PendingMemoryPromotion, PendingMemoryPromotions, PendingPromotionGate, PendingPromotionSource,
+    PromotionGateResolver, PromotionSourceForm, QuarantineDecision, QuarantineReviewError,
+    QuarantineReviewOutcome, QuarantineReviewRefusal, QuarantineReviewRequest, QuarantineReviewer,
+    RecordMeta, ReviewDecision, ReviewedRecordReceipt, SessionStoreEvidenceResolver,
+    SessionTaintTracker, SqliteAgentMemoryStore, StageGuidance, StageGuidanceError,
+    StagedMemoryStore, StagedMutationBatch, StagedOp, StewardConfig, StewardEngine, StewardOptions,
+    StewardStore, StewardTriggers, StewardWriteScopes, TaintLlmWriteGate, TaintObserverGuard,
+    TaintableStore, TrustTier, spawn_member_event_observer, spawn_taint_observer,
 };
 pub use mob_handle_runtime::{
     AfterCreateHook, CapabilityFlags, MobBootstrapOptions, MobBootstrapSpec, MobRuntime,

@@ -98,8 +98,8 @@ use crate::identity_first::local_store::HeadCanonicalBackfillReport;
 use crate::memory::sqlite_store::SqliteAgentMemoryStore;
 use crate::runtime::SqliteMetadataStore;
 use crate::storage_doctor::{
-    self, DATABASE_FAMILIES, MEMORY_LEDGER_DOMAIN, MEMORY_ROOT_SPELLINGS, memory_store_dirs,
-    realm_databases_in,
+    self, DATABASE_FAMILIES, MEMORY_LEDGER_DOMAIN, MEMORY_REVIEW_BY_LEDGER_DOMAIN,
+    MEMORY_ROOT_SPELLINGS, memory_store_dirs, realm_databases_in,
 };
 use crate::storage_layout::{
     DatabaseProvenance, DatabaseSlot, MetaStorageLayout, RUNTIME_REGISTRY_FILE_NAME,
@@ -1109,17 +1109,27 @@ pub fn migrate_state_dir_with_session_db(
                 .to_string(),
         );
     }
-    if report
-        .ledger
-        .iter()
-        .any(|entry| entry.action == LedgerBaselineAction::ReportOnly)
-    {
+    if report.ledger.iter().any(|entry| {
+        entry.action == LedgerBaselineAction::ReportOnly
+            && entry.domain != MEMORY_REVIEW_BY_LEDGER_DOMAIN
+    }) {
         report.notes.push(
             "sessions / runtime / schedule / workgraph are meerkat-owned stores: their ledgers \
              are reported read-only here and converge through the owning meerkat store's next \
              open (normal gateway boot)"
                 .to_string(),
         );
+    }
+    if report
+        .ledger
+        .iter()
+        .any(|entry| entry.domain == MEMORY_REVIEW_BY_LEDGER_DOMAIN)
+    {
+        report.notes.push(format!(
+            "agent memory review-by times are kept in a ledger domain of their own \
+             ({MEMORY_REVIEW_BY_LEDGER_DOMAIN}), which the memory store makes when the first \
+             time is set: it is reported read-only here, and a realm file without it is in order"
+        ));
     }
 
     // Cases 4 and 6 (continuity checkpoint adoption, digest-format marker
@@ -1189,6 +1199,12 @@ fn ledger_domain_class(domain: &str) -> LedgerDomainClass {
         }
         "meta-workgraph-admission" => LedgerDomainClass::Exempt,
         _ if domain == MEMORY_LEDGER_DOMAIN => LedgerDomainClass::Stampable,
+        // The review-by times beside a realm's memory tables: Meta's own
+        // domain, which the memory store makes at the first time that is
+        // set. This verb never makes it and never moves it: a realm file
+        // that holds it is reported as it is, with a note of its own, and
+        // one that does not is in order and has no row for it.
+        _ if domain == MEMORY_REVIEW_BY_LEDGER_DOMAIN => LedgerDomainClass::ReportOnly,
         _ => LedgerDomainClass::ReportOnly,
     }
 }
@@ -2584,6 +2600,13 @@ fn age_days(path: &Path) -> u64 {
         .and_then(|modified| std::time::SystemTime::now().duration_since(modified).ok())
         .map(|age| age.as_secs() / 86_400)
         .unwrap_or(0)
+}
+
+/// The size in bytes (recursive for a directory) and the age in whole days
+/// (from the modification time) of the registered artifact at `path`: the
+/// two numbers `storage-prune` reports for it.
+pub(crate) fn artifact_size_and_age_days(path: &Path) -> (u64, u64) {
+    (recursive_size(path), age_days(path))
 }
 
 fn artifact_kind(name: &str) -> Option<PruneArtifactKind> {
@@ -3983,6 +4006,123 @@ mod tests {
             state.join("continuity.db").is_file(),
             "dry-run must not rename"
         );
+    }
+
+    /// A realm file that holds review-by times carries their ledger domain
+    /// beside the memory tables' own. The verb reports that row as it is,
+    /// read-only and with a note of its own, and neither makes the domain
+    /// nor moves it, on a dry run or with `--apply`: the realm file that
+    /// holds no times has no row for it and is in order, and the memory
+    /// tables' own domain is reported for both files as it always was.
+    #[test]
+    fn a_realm_files_review_by_domain_is_reported_and_never_made_or_moved() {
+        use crate::identity_first::AgentMemoryProvider as _;
+        use crate::memory::records::{MemoryAuthor, MemoryKind, MemoryScope, NewMemoryRecord};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state = temp.path();
+        let root = state.join("agent-memory");
+        let desk_of = |realm: &str| MemoryScope::Identity {
+            realm: realm.to_string(),
+            identity: "identity:desk".to_string(),
+        };
+        let fixture = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime for the store's calls");
+        fixture.block_on(async {
+            let store = SqliteAgentMemoryStore::open(&root).expect("a memory store");
+            for (realm, holds_a_time) in [("alpha", true), ("beta", false)] {
+                let scope = desk_of(realm);
+                let written = store
+                    .remember_authored(
+                        &scope,
+                        NewMemoryRecord {
+                            kind: MemoryKind::Fact,
+                            title: "Harbour office".to_string(),
+                            description: String::new(),
+                            body: "The harbour office opens at nine.".to_string(),
+                            tags: Vec::new(),
+                            evidence: Vec::new(),
+                            verification: None,
+                        },
+                        MemoryAuthor::Application,
+                    )
+                    .await
+                    .expect("a record");
+                if holds_a_time {
+                    store
+                        .set_review_by(
+                            &scope,
+                            &written.memory_id,
+                            Some(1_000),
+                            MemoryAuthor::Application,
+                        )
+                        .await
+                        .expect("a time");
+                }
+            }
+        });
+        drop(fixture);
+        let review_by_version = |realm_file: &str| {
+            let probe = Connection::open(root.join(realm_file)).expect("probe");
+            meerkat_sqlite::domain_version(&probe, MEMORY_REVIEW_BY_LEDGER_DOMAIN).expect("ledger")
+        };
+        assert_eq!(review_by_version("alpha.sqlite3"), Some(1));
+        assert_eq!(review_by_version("beta.sqlite3"), None);
+
+        for (mode, of_the_memory_tables) in [
+            (MigrateMode::DryRun, LedgerBaselineAction::Recorded),
+            (MigrateMode::Apply, LedgerBaselineAction::AlreadyCurrent),
+        ] {
+            let report = migrate_state_dir(state, mode, None);
+            assert!(!report.has_errors(), "{:?}", report.errors);
+            let rows: Vec<&LedgerBaselineEntry> = report
+                .ledger
+                .iter()
+                .filter(|entry| entry.domain == MEMORY_REVIEW_BY_LEDGER_DOMAIN)
+                .collect();
+            assert_eq!(
+                rows.len(),
+                1,
+                "one row, of the realm file that holds the domain: {:?}",
+                report.ledger
+            );
+            assert!(rows[0].database.ends_with("alpha.sqlite3"), "{rows:?}");
+            assert_eq!(rows[0].action, LedgerBaselineAction::ReportOnly);
+            assert_eq!((rows[0].before, rows[0].after), (Some(1), None));
+            for realm_file in ["alpha.sqlite3", "beta.sqlite3"] {
+                assert_eq!(
+                    ledger_entry(&report, realm_file, MEMORY_LEDGER_DOMAIN).action,
+                    of_the_memory_tables,
+                    "{realm_file}: the memory tables' own domain is reported as it always was"
+                );
+            }
+            assert!(
+                report
+                    .notes
+                    .iter()
+                    .any(|note| note.contains(MEMORY_REVIEW_BY_LEDGER_DOMAIN)),
+                "the domain has a note of its own: {:?}",
+                report.notes
+            );
+            assert!(
+                !report
+                    .notes
+                    .iter()
+                    .any(|note| note.contains("meerkat-owned stores")),
+                "the note about stores that are not Meta's is not about this domain: {:?}",
+                report.notes
+            );
+            assert_eq!(
+                (
+                    review_by_version("alpha.sqlite3"),
+                    review_by_version("beta.sqlite3")
+                ),
+                (Some(1), None),
+                "the run neither moved the domain nor made it"
+            );
+        }
     }
 
     #[test]

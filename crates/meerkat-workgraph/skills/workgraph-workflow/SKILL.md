@@ -105,9 +105,20 @@ scratch space and not semantic memory.
   never blocks the turn. You are the waiter; the tool takes none. When the
   item closes first you are woken once; when the deadline passes first you are
   woken once. If somebody holds the item at the deadline, WorkGraph also
-  owes that owner one wake. The stock host routes owner wakes to a session
-  or to an agent owner identified by both mob and agent. With only a bare
-  agent name, the wake stays owed rather than being delivered. The tool is
+  owes that holder one wake. The host wakes a holder that is a session or a
+  mob member. A member is woken whether the claim names it by its member
+  owner key (`mob/<mob_id>/agent/<agent_identity>`) or by its name alone
+  (`{"kind": "agent", "id": "<name>"}`), which is how `workgraph_claim`
+  records you when you claim an item as yourself: the item is in the realm
+  of your mob, and the member of that mob the name names is woken, if the
+  host can name it within seven days after the deadline. The claim decides
+  who that is: the member the claim names, not the member that made the
+  call. Any other holder is not woken, and `workgraph_wait_status` shows its
+  `owner_wake` as `owed`: for a name no member of the mob has, and for a
+  member of another mob, as `undeliverable` from seven days after the
+  deadline on; for a principal or a label it stays `owed`. So when
+  your deadline wake comes and the work still matters, read the wait, and
+  ask the holder yourself unless its `owner_wake` is `delivered`. The tool is
   listed only while a schedule host serves the waits of your WorkGraph store;
   where it is absent no wait can be opened.
 - `workgraph_wait` also waits for evidence: `until: "evidence"` wakes you
@@ -164,7 +175,10 @@ scratch space and not semantic memory.
   `truncated: true` has more matching items (`total_items` counts them all);
   pass its `next_cursor` back as `cursor` to read the next page rather than
   raising `limit`. `workgraph_events` pages forward with `after_seq` set to
-  the previous page's `next_after_seq`.
+  the previous page's `next_after_seq`, until `truncated` is false. With
+  `exclude_own` or `labels` one call reads a bounded stretch of the history,
+  so a page can say `truncated: true` with fewer events than `limit`, or
+  with none: that is not the end of the feed.
 - `workgraph_list` and `workgraph_ready` answer one short row for each item,
   as `rows`: its `id`, `title`, `status`, `priority`, `owner`, `revision`,
   `due_at`, `finish_by` (when it has that target), labels, `evidence_count`

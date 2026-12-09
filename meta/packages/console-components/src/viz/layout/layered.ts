@@ -1,9 +1,12 @@
 // The layered layout (WorkGraph, design spec A3.9 and B2): a DAG laid out
 // left to right inside frames. Rank is the longest path over `blocks` edges
 // among the items of one frame; two barycentre sweeps order each rank; rows
-// follow the predecessors so chains run straight. Frames stack vertically,
+// follow the predecessors so chains run straight, and a link that skips a
+// rank keeps its row clear in the ranks between. Frames stack vertically,
 // nest up to depth 2 (their child frames sit below their own items) and
 // collapse to their header. A node's `rank` pins its column (fixed columns).
+// With `wrapLoose`, cards that have no link to another card of their block
+// wrap into a grid at the layout's width, under the block's linked cards.
 
 import { frameHeaderHeight, itemCardSize } from "./geometry";
 import type {
@@ -31,6 +34,12 @@ export const LAYERED = {
   /** A mark's label to its right, in fixed-column layouts (Routing). */
   markLabelGap: 8,
   minMarkRow: 24,
+  /** Between two columns of wrapped cards: no link runs there. */
+  wrapGap: 16,
+  /** Between a block's linked cards and its wrapped ones. */
+  wrapTop: 16,
+  /** Columns of wrapped cards when the layout is given no width. */
+  wrapColumns: 4,
 } as const;
 
 interface Block {
@@ -142,12 +151,22 @@ export function orderRanks(
   return layers.map((layer) => layer.map((node) => node.id));
 }
 
-function layoutBlock(items: readonly LayoutNode[], edges: readonly LayoutEdge[]): Block {
+const isCard = (node: LayoutNode) => node.kind === "item" || node.kind === "goal";
+
+/**
+ * The linked part of a block: ranks left to right, rows following the
+ * predecessors. With `clearSkips`, a link that skips ranks runs straight
+ * along its lower end's row: the node it leads to follows that end, and the
+ * ranks between leave that row free.
+ */
+function layoutLinked(items: readonly LayoutNode[], edges: readonly LayoutEdge[], clearSkips: boolean): Block {
   if (items.length === 0) return { centres: new Map(), w: 0, h: 0 };
   const rank = rankItems(items, edges);
   const layers = orderRanks(items, edges, rank);
   const byId = new Map(items.map((node) => [node.id, node]));
   const preds = new Map<string, string[]>();
+  /** For each rank, the lower ends of the links that pass over it. */
+  const passing = new Map<number, string[]>();
   for (const edge of edges) {
     if (!byId.has(edge.from) || !byId.has(edge.to) || edge.from === edge.to) continue;
     const a = rank.get(edge.from) ?? 0;
@@ -155,20 +174,37 @@ function layoutBlock(items: readonly LayoutNode[], edges: readonly LayoutEdge[])
     if (a === b) continue;
     const [lo, hi] = a < b ? [edge.from, edge.to] : [edge.to, edge.from];
     (preds.get(hi) ?? preds.set(hi, []).get(hi)!).push(lo);
+    if (!clearSkips) continue;
+    for (let between = Math.min(a, b) + 1; between < Math.max(a, b); between += 1) {
+      (passing.get(between) ?? passing.set(between, []).get(between)!).push(lo);
+    }
   }
-  // Rows: follow the mean row of the predecessors, keeping the rank's order.
+  // Rows: follow the mean row of the predecessors (of the ones furthest
+  // back, when links that skip ranks are kept clear), keeping the rank's order.
   const row = new Map<string, number>();
-  for (const layer of layers) {
+  layers.forEach((layer, r) => {
+    const reserved = new Set<number>();
+    for (const lo of passing.get(r) ?? []) {
+      const value = row.get(lo);
+      if (value !== undefined) reserved.add(value);
+    }
     let previous = -1;
     for (const id of layer) {
-      const placed = (preds.get(id) ?? []).map((pred) => row.get(pred)).filter((value): value is number => value !== undefined);
-      const desired = placed.length > 0 ? Math.round(placed.reduce((sum, value) => sum + value, 0) / placed.length) : previous + 1;
-      const value = Math.max(desired, previous + 1);
+      let placed = (preds.get(id) ?? []).filter((pred) => row.has(pred));
+      if (clearSkips && placed.length > 1) {
+        let far = Number.POSITIVE_INFINITY;
+        for (const pred of placed) far = Math.min(far, rank.get(pred) ?? 0);
+        placed = placed.filter((pred) => (rank.get(pred) ?? 0) === far);
+      }
+      const desired = placed.length > 0
+        ? Math.round(placed.reduce((sum, pred) => sum + row.get(pred)!, 0) / placed.length)
+        : previous + 1;
+      let value = Math.max(desired, previous + 1);
+      while (reserved.has(value)) value += 1;
       row.set(id, value);
       previous = value;
     }
-  }
-  const isCard = (node: LayoutNode) => node.kind === "item" || node.kind === "goal";
+  });
   const colWidth = layers.map((layer) =>
     Math.max(0, ...layer.map((id) => {
       const node = byId.get(id)!;
@@ -196,6 +232,53 @@ function layoutBlock(items: readonly LayoutNode[], edges: readonly LayoutEdge[])
     }
   });
   return { centres, w: x, h: (maxRow + 1) * rowHeight + maxRow * LAYERED.rowGap };
+}
+
+/**
+ * One block (a frame's items, or the items outside every frame). With a
+ * `wrapWidth`, the cards that have no link to another node of the block
+ * wrap into a grid that wide, in reading order, under the linked ones;
+ * marks and pinned nodes keep their columns.
+ */
+function layoutBlock(
+  items: readonly LayoutNode[],
+  edges: readonly LayoutEdge[],
+  wrapWidth: number | null,
+  clearSkips: boolean,
+): Block {
+  if (items.length === 0) return { centres: new Map(), w: 0, h: 0 };
+  if (wrapWidth === null) return layoutLinked(items, edges, clearSkips);
+  const ids = new Set(items.map((node) => node.id));
+  const linked = new Set<string>();
+  for (const edge of edges) {
+    if (edge.from === edge.to || !ids.has(edge.from) || !ids.has(edge.to)) continue;
+    linked.add(edge.from);
+    linked.add(edge.to);
+  }
+  const stays = (node: LayoutNode) => linked.has(node.id) || !isCard(node) || typeof node.rank === "number";
+  const loose = items.filter((node) => !stays(node)).sort(compareNodes);
+  const block = layoutLinked(items.filter(stays), edges, clearSkips);
+  if (loose.length === 0) return block;
+  const cellW = Math.max(...loose.map((node) => node.w));
+  const cellH = Math.max(LAYERED.minMarkRow, ...loose.map((node) => node.h));
+  const columns = Math.max(1, Math.floor((wrapWidth + LAYERED.wrapGap) / (cellW + LAYERED.wrapGap)));
+  const top = block.h > 0 ? block.h + LAYERED.wrapTop : 0;
+  const centres = new Map(block.centres);
+  loose.forEach((node, index) => {
+    const column = index % columns;
+    const line = Math.floor(index / columns);
+    centres.set(node.id, {
+      x: column * (cellW + LAYERED.wrapGap) + node.w / 2,
+      y: top + line * (cellH + LAYERED.rowGap) + cellH / 2,
+    });
+  });
+  const across = Math.min(columns, loose.length);
+  const lines = Math.ceil(loose.length / columns);
+  return {
+    centres,
+    w: Math.max(block.w, across * cellW + (across - 1) * LAYERED.wrapGap),
+    h: top + lines * cellH + (lines - 1) * LAYERED.rowGap,
+  };
 }
 
 interface FrameTree {
@@ -253,6 +336,17 @@ export function layoutLayered(
   if (nodes.length === 0) return layout;
   const header = frameHeaderHeight(options.density);
   const card = itemCardSize(options.density);
+  const clearSkips = options.clearSkippedRows === true;
+  /**
+   * The width cards wrap in at a frame depth (0: outside every frame), or
+   * null when the layout does not wrap: the view's width less the frames'
+   * padding, or a fixed number of cards when no width is given.
+   */
+  const wrapWidthAt = (depth: number): number | null => {
+    if (!options.wrapLoose) return null;
+    if (!(options.width > 0)) return LAYERED.wrapColumns * card.w + (LAYERED.wrapColumns - 1) * LAYERED.wrapGap;
+    return Math.max(card.w, options.width - 2 * LAYERED.padX * depth);
+  };
 
   // The frame tree, with depth capped: a deeper frame merges into its
   // depth-2 ancestor, whose items it joins.
@@ -374,7 +468,7 @@ export function layoutLayered(
         },
       };
     }
-    const block = layoutBlock(tree.items, edges);
+    const block = layoutBlock(tree.items, edges, wrapWidthAt(tree.depth), clearSkips);
     const children = tree.children.map(measureFrame);
     const contentW = Math.max(block.w, ...children.map((child) => child.w), card.w);
     const childrenH = children.reduce((sum, child) => sum + child.h, 0) + Math.max(0, children.length - 1) * LAYERED.nestedGap;
@@ -416,7 +510,7 @@ export function layoutLayered(
     };
   };
 
-  const rootBlock = layoutBlock(rootItems, edges);
+  const rootBlock = layoutBlock(rootItems, edges, wrapWidthAt(0), clearSkips);
   const measured = roots.map(measureFrame);
   // Frames fill the width the view gives them (items stay left-aligned in them).
   const width = Math.max(rootBlock.w, ...measured.map((frame) => frame.w), measured.length > 0 && options.width > 0 ? options.width : 0);

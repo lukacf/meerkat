@@ -31,19 +31,19 @@ use crate::{CreateWorkItemRequest, SqliteWorkGraphStore, WorkGraphService, WorkN
 /// How long a row gives a task with no store work to run while store calls
 /// wait: far longer than a free worker needs, far shorter than a row holds
 /// the lock.
-const PROMPTLY: Duration = Duration::from_secs(10);
+pub(crate) const PROMPTLY: Duration = Duration::from_secs(10);
 /// How long a row gives a store call to reach its wait.
-const SETTLE: Duration = Duration::from_millis(750);
+pub(crate) const SETTLE: Duration = Duration::from_millis(750);
 /// The bound on a row's own steps, under the store's wait for the lock.
-const HANG_GUARD: Duration = Duration::from_secs(45);
+pub(crate) const HANG_GUARD: Duration = Duration::from_secs(45);
 
 /// The file's write lock, taken by a connection of the row's own and held
 /// until it is released: what a writer in another process, or one long
 /// transaction, is to every other store call.
-struct HeldWriteLock(rusqlite::Connection);
+pub(crate) struct HeldWriteLock(rusqlite::Connection);
 
 impl HeldWriteLock {
-    fn take(path: &Path) -> Self {
+    pub(crate) fn take(path: &Path) -> Self {
         let connection = rusqlite::Connection::open(path).expect("the row's own connection");
         connection
             .execute_batch("BEGIN IMMEDIATE")
@@ -51,18 +51,18 @@ impl HeldWriteLock {
         Self(connection)
     }
 
-    fn release(self) {
+    pub(crate) fn release(self) {
         self.0
             .execute_batch("ROLLBACK")
             .expect("the row releases the write lock");
     }
 }
 
-fn opened(path: &Path) -> Arc<SqliteWorkGraphStore> {
+pub(crate) fn opened(path: &Path) -> Arc<SqliteWorkGraphStore> {
     Arc::new(SqliteWorkGraphStore::open(path).expect("the store opens"))
 }
 
-fn service_over(store: &Arc<SqliteWorkGraphStore>) -> WorkGraphService {
+pub(crate) fn service_over(store: &Arc<SqliteWorkGraphStore>) -> WorkGraphService {
     WorkGraphService::with_scope(store.clone(), "realm", WorkNamespace::default())
 }
 
@@ -276,6 +276,12 @@ fn polled_once<F: Future>(future: F) -> Poll<F::Output> {
 /// An operation of the store, as it runs on the thread it was handed to,
 /// is answered at its first poll: nothing awaits inside its transaction,
 /// so no caller that leaves can leave a transaction open half way.
+///
+/// The row polls six operations once each. Every other store call of this
+/// library's rows is held to the same by the driver of the hand-over: in a
+/// test build it fails a call whose operation is not answered at its first
+/// poll, where the product build parks until the operation's wake
+/// (`store/sqlite_hand_over.rs`, with a row of its own).
 #[test]
 fn an_operation_of_the_store_is_answered_in_one_poll() {
     use crate::WorkGraphStore as _;
@@ -335,30 +341,113 @@ fn an_operation_of_the_store_is_answered_in_one_poll() {
     );
 }
 
-/// A caller that is dropped while its store call runs does not stop the
-/// call: the transaction runs to its end on its blocking thread, and the
-/// caller's store work owner counts it until then.
+/// The reads an agent makes most are handed to a blocking thread: a read by
+/// key, the read of the orders behind `workgraph_order_pending`, and a list
+/// of items. A lock cannot show it, because a read does not wait for the
+/// file's write lock. So the row takes the runtime's one blocking thread: a
+/// call that is handed over then waits for that thread, where a call that
+/// ran on the caller's thread would be answered at its first poll.
 #[test]
-fn a_store_call_whose_caller_is_dropped_runs_to_its_end_and_is_counted_until_then() {
-    use meerkat_core::store_work::{StoreWorkOwner, with_store_work_owner};
+fn the_reads_an_agent_makes_most_are_handed_to_a_blocking_thread() {
+    use crate::WorkGraphStore as _;
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
         .enable_all()
         .build()
-        .expect("a runtime of two workers");
+        .expect("a runtime with one blocking thread");
     let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("workgraph.sqlite3");
-    let store = opened(&path);
-    let held = HeldWriteLock::take(&path);
+    let store = opened(&dir.path().join("workgraph.sqlite3"));
+    let item = driven_with_no_runtime(service_over(&store).create(titled("read by key")))
+        .expect("an item to read");
+    let namespace = WorkNamespace::default();
 
+    // The runtime's one blocking thread, taken until the row lets it go.
+    let (let_go, taken) = mpsc::channel::<()>();
+    let the_one_thread = runtime.spawn_blocking(move || {
+        let _ = taken.recv();
+    });
+
+    let _in_the_runtime = runtime.enter();
+    let mut by_key = pin!(store.get_item("realm", &namespace, &item.id));
+    let mut orders = pin!(store.list_orders(crate::WorkOrderQuery::new(
+        "realm".to_string(),
+        namespace.clone(),
+    )));
+    let mut items = pin!(store.list_items(crate::WorkItemFilter::default()));
+    let mut first_poll = Context::from_waker(Waker::noop());
+    assert!(
+        by_key.as_mut().poll(&mut first_poll).is_pending(),
+        "a read by key waits for the blocking thread"
+    );
+    assert!(
+        orders.as_mut().poll(&mut first_poll).is_pending(),
+        "the read of the orders waits for the blocking thread"
+    );
+    assert!(
+        items.as_mut().poll(&mut first_poll).is_pending(),
+        "a list of items waits for the blocking thread"
+    );
+
+    let_go.send(()).expect("the blocking thread is let go");
+    runtime
+        .block_on(the_one_thread)
+        .expect("the task that had the blocking thread");
+    assert!(
+        matches!(runtime.block_on(by_key), Ok(Some(_))),
+        "the read by key is answered"
+    );
+    assert!(
+        matches!(runtime.block_on(orders), Ok(orders) if orders.is_empty()),
+        "the read of the orders is answered"
+    );
+    assert!(
+        runtime.block_on(items).is_ok(),
+        "the list of items is answered"
+    );
+}
+
+/// What a row makes the write it cuts through: it decides how much of the
+/// write its caller's store work owner counts once the caller is gone.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Through {
+    /// The store itself. The call's work on its blocking thread is counted.
+    TheStore,
+    /// The service. The store call is counted, and so is the rest of the
+    /// write's unit, which goes on to tell of the write.
+    TheService,
+}
+
+impl Through {
+    fn counted_once_cut(self) -> usize {
+        match self {
+            Self::TheStore => 1,
+            Self::TheService => 2,
+        }
+    }
+}
+
+/// Starts `write` on `runtime` under a store work owner while the row holds
+/// the write lock of the file at `path`, and drops its caller once the
+/// write waits on its blocking thread. The write is counted for the caller
+/// that left, as much as a write made through `through` is; the row then
+/// gives the lock back and waits until the store work that caller started
+/// has ended, and with it the rest of a service write's unit: its notices
+/// are given by then.
+pub(crate) fn cut_while_its_write_waits<W>(
+    runtime: &tokio::runtime::Runtime,
+    path: &Path,
+    through: Through,
+    write: W,
+) where
+    W: Future + Send + 'static,
+    W::Output: Send + 'static,
+{
+    use meerkat_core::store_work::{StoreWorkOwner, with_store_work_owner};
+
+    let held = HeldWriteLock::take(path);
     let owner = StoreWorkOwner::new();
-    let service = service_over(&store);
-    let caller = runtime.spawn(with_store_work_owner(owner.clone(), async move {
-        service
-            .create(titled("written for a caller that left"))
-            .await
-    }));
+    let caller = runtime.spawn(with_store_work_owner(owner.clone(), write));
     let began = std::time::Instant::now();
     while owner.in_flight() == 0 {
         assert!(
@@ -367,8 +456,8 @@ fn a_store_call_whose_caller_is_dropped_runs_to_its_end_and_is_counted_until_the
         );
         std::thread::sleep(Duration::from_millis(5));
     }
-    // What the create reads before it writes is done by now; the write
-    // waits for the lock.
+    // What a call reads before it writes is done by now; the write waits
+    // for the lock.
     std::thread::sleep(SETTLE);
     assert_eq!(
         owner.in_flight(),
@@ -385,25 +474,149 @@ fn a_store_call_whose_caller_is_dropped_runs_to_its_end_and_is_counted_until_the
     );
     assert_eq!(
         owner.in_flight(),
-        1,
-        "the write of the caller that left is still counted"
+        through.counted_once_cut(),
+        "the write of the caller that left is still counted, as a write through {through:?} is"
     );
 
     held.release();
     runtime
         .block_on(async { tokio::time::timeout(HANG_GUARD, owner.settled()).await })
         .expect("the write ends once the lock is free");
-    let titles: Vec<String> = runtime
+}
+
+/// A caller that is dropped while its store call runs does not stop the
+/// call: the transaction runs to its end on its blocking thread, and the
+/// caller's store work owner counts it until then. The write is then in
+/// the store, whole and once, although nobody read its answer: what a
+/// caller holds after a crash right after a commit. The row cuts a create,
+/// a claim and an order step, and for the claim and the step it makes the
+/// repeat of a caller that does not know whether its write was made.
+#[test]
+fn a_store_call_whose_caller_is_dropped_runs_to_its_end_and_is_counted_until_then() {
+    use crate::WorkGraphEventKind::{Claimed, Created};
+    use crate::WorkGraphStore as _;
+    use crate::order_store_tests::{offer_step, offered, proposed};
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("a runtime of two workers");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("workgraph.sqlite3");
+    let store = opened(&path);
+    let events_of = |item: &crate::WorkItemId| -> Vec<crate::WorkGraphEventKind> {
+        runtime
+            .block_on(store.list_events(crate::WorkGraphEventFilter::default()))
+            .expect("the events")
+            .into_iter()
+            .filter(|event| event.item_id.as_ref() == Some(item))
+            .map(|event| event.kind)
+            .collect()
+    };
+
+    // A create.
+    let service = service_over(&store);
+    cut_while_its_write_waits(&runtime, &path, Through::TheService, async move {
+        service
+            .create(titled("written for a caller that left"))
+            .await
+    });
+    let mut items = runtime
         .block_on(service_over(&store).list(crate::WorkItemFilter::default()))
-        .expect("the list")
-        .into_iter()
-        .map(|item| item.title)
-        .collect();
+        .expect("the list");
+    let titles: Vec<&str> = items.iter().map(|item| item.title.as_str()).collect();
     assert_eq!(
         titles,
         ["written for a caller that left"],
-        "the write was made"
+        "the create was made"
     );
+    let created = items.pop().expect("the item");
+    // The whole write is there, and nothing of it twice: the item and the
+    // event of its creation are one commit.
+    assert_eq!(
+        events_of(&created.id),
+        [Created],
+        "with the one event of its creation"
+    );
+
+    // A claim, at the revision its caller read.
+    let claim: crate::ClaimWorkItemRequest = serde_json::from_value(serde_json::json!({
+        "id": created.id,
+        "expected_revision": created.revision,
+        "owner": { "key": { "kind": "label", "id": "a-worker" } },
+    }))
+    .expect("a claim request");
+    {
+        let store = store.clone();
+        let claim = claim.clone();
+        let (realm_id, namespace) = (created.realm_id.clone(), created.namespace.clone());
+        cut_while_its_write_waits(&runtime, &path, Through::TheStore, async move {
+            store
+                .claim_item_atomically(&realm_id, &namespace, claim, chrono::Utc::now())
+                .await
+        });
+    }
+    let claimed = runtime
+        .block_on(service_over(&store).get(None, None, created.id.clone()))
+        .expect("the claimed item");
+    assert!(
+        claimed
+            .claim
+            .as_ref()
+            .is_some_and(|held| held.owner.key == claim.owner.key),
+        "the claim was made: {claimed:?}"
+    );
+    let its_events = events_of(&created.id);
+    assert_eq!(
+        (
+            its_events.iter().filter(|kind| **kind == Created).count(),
+            its_events.iter().filter(|kind| **kind == Claimed).count(),
+        ),
+        (1, 1),
+        "the claim is recorded once: {its_events:?}"
+    );
+    // The caller that left does not know that its claim was made. Its
+    // repeat names the revision it read and is refused as stale.
+    let repeated = runtime.block_on(service_over(&store).claim(claim));
+    assert!(
+        matches!(
+            repeated,
+            Err(crate::WorkGraphError::StaleRevision { expected, actual, .. })
+                if expected == created.revision && actual == claimed.revision
+        ),
+        "{repeated:?}"
+    );
+
+    // An order step.
+    let order = offered("order-1", "key-1", proposed(), 5);
+    let orders_stored = || {
+        runtime
+            .block_on(store.list_orders(crate::WorkOrderQuery::new(
+                order.realm_id.clone(),
+                order.namespace.clone(),
+            )))
+            .expect("the orders")
+            .len()
+    };
+    {
+        let store = store.clone();
+        let step = offer_step(&order);
+        cut_while_its_write_waits(&runtime, &path, Through::TheStore, async move {
+            store.commit_order_step(step).await
+        });
+    }
+    assert_eq!(orders_stored(), 1, "the step was made");
+    // The repeat under the step's key writes nothing and is answered the
+    // receipt recorded first.
+    let repeated = runtime
+        .block_on(store.commit_order_step(offer_step(&order)))
+        .expect("the repeat of the step");
+    assert!(
+        matches!(repeated, crate::WorkOrderStepOutcome::KeyRecorded(_)),
+        "{repeated:?}"
+    );
+    assert_eq!(orders_stored(), 1, "and the order is stored once");
 }
 
 /// A fence that records the thread it was run on.
@@ -442,6 +655,49 @@ async fn a_fence_of_the_host_runs_on_the_thread_the_host_called_from() {
         .expect("the fenced create");
     assert_eq!(
         *fence.ran_on.lock().expect("the fence's record"),
+        Some(std::thread::current().id())
+    );
+}
+
+/// A hold that records the thread it was asked on and lets the step run.
+#[derive(Default)]
+struct HoldOnItsThread {
+    asked_on: std::sync::Mutex<Option<std::thread::ThreadId>>,
+}
+
+impl crate::WorkOrderCommitHold for HoldOnItsThread {
+    fn commit_if_current(&self, commit: &mut dyn FnMut()) -> bool {
+        *self.asked_on.lock().expect("the hold's record") = Some(std::thread::current().id());
+        commit();
+        true
+    }
+}
+
+/// An order step committed under a hold runs on the thread the host called
+/// from, as before: the hold is the host's answer, borrowed for the step,
+/// and it is asked where the host stands.
+#[tokio::test]
+async fn an_order_step_under_a_hold_runs_on_the_thread_the_host_called_from() {
+    use crate::WorkGraphStore as _;
+    use crate::order_store_tests::{offer_step, offered, proposed};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = opened(&dir.path().join("workgraph.sqlite3"));
+    let hold = HoldOnItsThread::default();
+    let order = offered("order-1", "key-1", proposed(), 5);
+    let outcome = store
+        .commit_order_step_while(offer_step(&order), &hold)
+        .await
+        .expect("the held step");
+    assert!(
+        matches!(
+            outcome,
+            crate::WorkOrderHeldStepOutcome::Step(crate::WorkOrderStepOutcome::Committed(_))
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        *hold.asked_on.lock().expect("the hold's record"),
         Some(std::thread::current().id())
     );
 }
@@ -495,6 +751,11 @@ impl tracing::Subscriber for WarnLines {
     fn event(&self, event: &tracing::Event<'_>) {
         let mut line = WarnLine::default();
         event.record(&mut line);
+        // The thread that wrote the line.
+        line.0.insert(
+            WRITTEN_ON_THREAD.to_string(),
+            format!("{:?}", std::thread::current().id()),
+        );
         self.0.lock().expect("the lines").push(line);
     }
 
@@ -502,6 +763,9 @@ impl tracing::Subscriber for WarnLines {
 
     fn exit(&self, _span: &tracing::span::Id) {}
 }
+
+/// What the rows' subscriber adds to a line: the thread that wrote it.
+const WRITTEN_ON_THREAD: &str = "written on thread";
 
 /// A store call that took longer than the threshold says so in the host's
 /// log once it has ended, with the time of each of its parts: the wait for
@@ -542,6 +806,7 @@ fn a_store_call_that_was_slow_says_so_with_the_time_of_each_part() {
         std::thread::sleep(slow + Duration::from_millis(300));
         held.release();
     });
+    let callers_thread = format!("{:?}", std::thread::current().id());
     runtime
         .block_on(service.create(titled("the write that waited")))
         .expect("the write is made once the lock is free");
@@ -550,6 +815,13 @@ fn a_store_call_that_was_slow_says_so_with_the_time_of_each_part() {
     let said = said(&lines);
     assert_eq!(said.len(), 1, "one line for the one slow call: {said:?}");
     let line = &said[0];
+    // The line is written by the thread the call was handed to, to the
+    // caller's subscriber.
+    assert_ne!(
+        line.text(WRITTEN_ON_THREAD),
+        Some(callers_thread.as_str()),
+        "{line:?}"
+    );
     let slow_ms = u64::try_from(slow.as_millis()).expect("milliseconds");
     assert_eq!(line.text("call"), Some("write"), "{line:?}");
     assert_eq!(line.text("ended_in"), Some("body"), "{line:?}");
@@ -670,5 +942,295 @@ mod why_the_work_is_not_blocked_in_place {
             beside_handed_over < handed_over_ended,
             "handed to a blocking thread, the wait left the future beside it to go on"
         );
+    }
+}
+
+/// The store's own implementation of its trait, read as text.
+///
+/// Each of its methods hands the same method of the view to a blocking
+/// thread, or calls it on the caller's thread. The compiler holds a
+/// forwarder to its signature and to nothing else: a forwarder that calls
+/// another method of the same shape, or passes two arguments of one type in
+/// the other order, compiles. So the row reads the file: every method names
+/// its own operation, passes its parameters in the order they are declared,
+/// and is handed over unless it is one of the methods listed here.
+mod the_forwarders_of_the_store {
+    /// `store/sqlite_hand_over.rs`, as written.
+    const SOURCE: &str = include_str!("store/sqlite_hand_over.rs");
+
+    /// The methods that run on the caller's thread: the synchronous ones,
+    /// the calls that carry a callback of the host's, the host's own start,
+    /// opt-in and reconciliation, and the store's clock. Every other method
+    /// is handed over.
+    const ON_THE_CALLERS_THREAD: [&str; 16] = [
+        "attention_ledger_host_start",
+        "attention_ledger_host_stated",
+        "attention_weighing_ledger",
+        "attributed",
+        "audience_keeping",
+        "commit_order_step_while",
+        "get_store_time_utc",
+        "holds_order_steps",
+        "insert_item_admitted_with_fence",
+        "keeps_audiences",
+        "keeps_item_targets",
+        "kind",
+        "opt_into_named_audiences",
+        "reads_items_with_their_targets_at_once",
+        "reconcile_attention_ledger_record_for_host",
+        "wait_timer_slot",
+    ];
+
+    /// One method of the implementation: its name, the names of its
+    /// parameters in the order declared, and its body.
+    struct Method<'a> {
+        name: &'a str,
+        parameters: Vec<&'a str>,
+        body: &'a str,
+    }
+
+    /// The index just past the bracket that closes the round bracket
+    /// opened at `open`.
+    fn closed(text: &str, open: usize) -> usize {
+        let mut depth = 0usize;
+        for (at, byte) in text.bytes().enumerate().skip(open) {
+            match byte {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return at + 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("a round bracket that is never closed: {}", &text[open..]);
+    }
+
+    /// The parts of a list between its commas, where a comma inside any
+    /// bracket does not divide.
+    fn parts(list: &str) -> Vec<&str> {
+        let mut parts = Vec::new();
+        let (mut depth, mut from, mut before) = (0usize, 0usize, b' ');
+        for (at, byte) in list.bytes().enumerate() {
+            match byte {
+                b'(' | b'[' | b'{' | b'<' => depth += 1,
+                // The `>` of an arrow closes nothing.
+                b')' | b']' | b'}' => depth -= 1,
+                b'>' if before != b'-' => depth -= 1,
+                b',' if depth == 0 => {
+                    parts.push(&list[from..at]);
+                    from = at + 1;
+                }
+                _ => {}
+            }
+            before = byte;
+        }
+        parts.push(&list[from..]);
+        parts
+            .into_iter()
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .collect()
+    }
+
+    /// The name a part of an argument list begins with: `&name`,
+    /// `name.as_ref()` and `name` all begin with `name`.
+    fn begins_with(argument: &str) -> &str {
+        let argument = argument
+            .trim_start_matches('&')
+            .trim_start()
+            .trim_start_matches("mut ");
+        let end = argument
+            .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+            .unwrap_or(argument.len());
+        &argument[..end]
+    }
+
+    /// The methods of `impl WorkGraphStore for SqliteWorkGraphStore`.
+    fn methods() -> Vec<Method<'static>> {
+        let block = &SOURCE[SOURCE
+            .find("impl WorkGraphStore for SqliteWorkGraphStore {")
+            .expect("the store's implementation of its trait")..];
+        let block = &block[..block.find("\n}\n").expect("the end of the implementation")];
+        let mut methods = Vec::new();
+        // A method ends at a closing bracket of its own indentation.
+        for text in block.split("\n    }") {
+            let Some(start) = ["\n    async fn ", "\n    fn "]
+                .iter()
+                .filter_map(|opening| text.find(opening).map(|at| at + opening.len()))
+                .min()
+            else {
+                continue;
+            };
+            let text = &text[start..];
+            let open = text.find('(').expect("a parameter list");
+            let name = &text[..open];
+            let close = closed(text, open);
+            let parameters = parts(&text[open + 1..close - 1])
+                .into_iter()
+                .filter(|parameter| {
+                    !parameter
+                        .trim_start_matches("&mut ")
+                        .trim_start_matches('&')
+                        .starts_with("self")
+                })
+                .map(|parameter| {
+                    let name = parameter.split(':').next().expect("a parameter's name");
+                    name.trim().trim_start_matches("mut ")
+                })
+                .collect();
+            let body_starts = close + text[close..].find("{\n").expect("a body") + 2;
+            methods.push(Method {
+                name,
+                parameters,
+                body: &text[body_starts..],
+            });
+        }
+        methods
+    }
+
+    /// The calls of the view's operations in `body`: for each, the name of
+    /// the operation and what each argument begins with. `opening` is what
+    /// stands in front of the operation's name, in parts that white space
+    /// may separate.
+    fn operations<'a>(body: &'a str, opening: &[&str]) -> Vec<(&'a str, Vec<&'a str>)> {
+        let mut found = Vec::new();
+        let mut rest = body;
+        'calls: while let Some(at) = rest.find(opening[0]) {
+            rest = &rest[at + opening[0].len()..];
+            let mut call = rest;
+            for part in &opening[1..] {
+                match call.trim_start().strip_prefix(part) {
+                    Some(after) => call = after,
+                    None => continue 'calls,
+                }
+            }
+            let Some(after_the_dot) = call.trim_start().strip_prefix('.') else {
+                continue;
+            };
+            let open = after_the_dot.find('(').expect("an argument list");
+            let close = closed(after_the_dot, open);
+            found.push((
+                &after_the_dot[..open],
+                parts(&after_the_dot[open + 1..close - 1])
+                    .into_iter()
+                    .map(begins_with)
+                    .collect(),
+            ));
+            rest = &after_the_dot[close..];
+        }
+        found
+    }
+
+    /// Every method of the store's implementation goes to its own
+    /// operation of the view, with its own parameters in their order, and
+    /// off the caller's thread unless it is listed.
+    #[test]
+    fn every_method_of_the_store_goes_to_its_own_operation_in_its_declared_form() {
+        let methods = methods();
+        assert_eq!(
+            methods.len(),
+            96,
+            "the methods of the trait this store implements"
+        );
+
+        let mut on_the_callers_thread = Vec::new();
+        for method in &methods {
+            let handed_over = operations(method.body, &["answered(", "store"]);
+            let on_this_thread = operations(method.body, &["OnThisThread(self)"]);
+            for (operation, arguments) in handed_over.iter().chain(&on_this_thread) {
+                assert_eq!(
+                    operation, &method.name,
+                    "`{}` goes to another operation",
+                    method.name
+                );
+                assert_eq!(
+                    arguments, &method.parameters,
+                    "`{}` passes its parameters in another order, or others",
+                    method.name
+                );
+            }
+            // What a forwarder keeps of an argument it does not own is a
+            // copy made from that argument and named as it: a copy made
+            // from another argument would hand the operation that one under
+            // this one's name.
+            for (name, made_from) in owned_copies(method.body) {
+                assert_eq!(
+                    name, made_from,
+                    "`{}` makes its copy of `{name}` from another argument",
+                    method.name
+                );
+            }
+            // A method that is handed over hands over once, inside the
+            // hand-over; the fenced branch of the keyed create with targets
+            // is the one call that stays on the caller's thread beside it.
+            let hands_over = method.body.matches("hand_over(self, move |store|").count();
+            assert_eq!(
+                hands_over,
+                handed_over.len(),
+                "`{}` drives an operation outside a hand-over",
+                method.name
+            );
+            match (hands_over, on_this_thread.len()) {
+                (1, 0) => {}
+                (1, 1) if method.name == "insert_item_admitted_with_targets" => {
+                    // The whole condition, and the branch it guards: a
+                    // create that carries a fence returns the inline call.
+                    let fenced = method
+                        .body
+                        .find("        if fence.is_some() {\n")
+                        .expect("the fenced branch, on a fence alone");
+                    let first_statement = method.body[fenced..]
+                        .lines()
+                        .skip(1)
+                        .map(str::trim)
+                        .find(|line| !line.starts_with("//"))
+                        .expect("the branch's body");
+                    assert!(
+                        first_statement.starts_with("return OnThisThread(self)"),
+                        "a keyed create that carries a fence returns the call made on the \
+                         caller's thread"
+                    );
+                    let handed = method.body.find("hand_over(").expect("the hand-over");
+                    assert!(
+                        fenced < handed,
+                        "a keyed create that carries a fence stays on the caller's thread"
+                    );
+                }
+                (0, _) => on_the_callers_thread.push(method.name),
+                other => panic!("`{}` is in neither form: {other:?}", method.name),
+            }
+        }
+        on_the_callers_thread.sort_unstable();
+        assert_eq!(
+            on_the_callers_thread, ON_THE_CALLERS_THREAD,
+            "the methods that are not handed over"
+        );
+    }
+
+    /// The owned copies a forwarder's body makes: for each `let`, the name
+    /// it binds and what the value it is made from begins with.
+    fn owned_copies(body: &str) -> Vec<(&str, &str)> {
+        let mut copies = Vec::new();
+        for statement in body.split(';') {
+            let Some(binding) = statement.trim_start().strip_prefix("let ") else {
+                continue;
+            };
+            let (name, made_from) = binding
+                .split_once('=')
+                .expect("a `let` of a forwarder binds a value");
+            let name = name.trim().trim_start_matches("mut ");
+            assert!(
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_'),
+                "a `let` of a forwarder binds one plain name: `{name}`"
+            );
+            copies.push((name, begins_with(made_from.trim_start())));
+        }
+        copies
     }
 }

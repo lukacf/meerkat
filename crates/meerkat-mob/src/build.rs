@@ -264,6 +264,36 @@ pub struct BuildResumedAgentConfigParams<'a> {
 pub async fn build_agent_config(
     params: BuildAgentConfigParams<'_>,
 ) -> Result<AgentBuildConfig, MobError> {
+    build_agent_config_reading(params, None).await
+}
+
+/// [`build_agent_config`] for a member whose local tool sources were
+/// composed first: the build carries the tool discovery choice that
+/// composition was handed ([`member_tool_discovery`]) and converts no second
+/// read of the role for it. The composition and the build then hold one
+/// choice, whatever is written to the role's realm profile between the two.
+/// The role's current profile is still read here for the mob author's tool
+/// restriction, which is the newest the build can see.
+///
+/// A plain function that returns the build's own future: a handed build is
+/// polled at the depth [`build_agent_config`] had before the handing, with
+/// no future of its own around it on its site's worker stack.
+pub(crate) fn build_agent_config_under<'a>(
+    params: BuildAgentConfigParams<'a>,
+    tool_discovery: &'a MemberToolDiscovery,
+) -> impl Future<Output = Result<AgentBuildConfig, MobError>> + 'a {
+    build_agent_config_reading(params, Some(tool_discovery))
+}
+
+/// The build of [`build_agent_config`] (`handed` is `None`: the role's
+/// current profile states the tool discovery choice) and of
+/// [`build_agent_config_under`] (the build carries `handed`). A site inside
+/// this crate that builds with no composition before it calls this with
+/// `None`, for the same depth.
+pub(crate) async fn build_agent_config_reading(
+    params: BuildAgentConfigParams<'_>,
+    handed: Option<&MemberToolDiscovery>,
+) -> Result<AgentBuildConfig, MobError> {
     let BuildAgentConfigParams {
         mob_id,
         profile_name,
@@ -436,9 +466,15 @@ pub async fn build_agent_config(
     // binding with no store to read it) does the profile the build runs on
     // state the choice. This build only carries it: what it does is decided
     // where the build's tools are composed. The site that composes the
-    // member's local tool sources before this build is handed the same
-    // choice by the same conversion ([`member_tool_discovery`]).
-    config.tool_discovery = MemberToolDiscovery::of(role_profile.as_ref(), profile).0;
+    // member's local tool sources before this build resolves the choice by
+    // the same conversion ([`member_tool_discovery`]) and hands it to this
+    // build, which then carries that value: one read of the role serves
+    // both, so they hold one choice whatever is written to the role's realm
+    // profile between them.
+    config.tool_discovery = match handed {
+        Some(handed) => handed.as_build().clone(),
+        None => MemberToolDiscovery::of(role_profile.as_ref(), profile).0,
+    };
 
     // The member's tool grant gate: its own gate (from the profile this
     // build runs on) joined with its role's current gate, at every build. A
@@ -603,11 +639,13 @@ pub async fn build_agent_config(
 /// [`current_role_profile`]).
 ///
 /// Only this module makes one, by the one conversion in
-/// [`MemberToolDiscovery::of`]: [`build_agent_config`] for the member's
-/// build, and [`member_tool_discovery`] for the site that composes the
-/// member's local tool sources before that build. A site that is handed one
-/// therefore holds the choice the member's build carries, and cannot read a
-/// profile's sub-table in its place.
+/// [`MemberToolDiscovery::of`]. A site that composes a member's local tool
+/// sources resolves it once ([`member_tool_discovery`]), hands it to that
+/// composition and then to the member's build
+/// ([`build_agent_config_under`]), which carries it: the two hold one
+/// choice from one read of the role, and neither can read a profile's
+/// sub-table in its place. A build that no composition precedes resolves it
+/// itself ([`build_agent_config`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MemberToolDiscovery(meerkat_core::ToolDiscovery);
 
@@ -641,10 +679,11 @@ impl MemberToolDiscovery {
 /// The tool discovery choice the build of a member of `role` carries when it
 /// runs on `profile`, for the site that composes the member's local tool
 /// sources before that build. It resolves the role as
-/// [`build_agent_config`] does and converts as it does, so the two hold the
-/// same choice: a role whose current profile asks for the deferred catalog
-/// over a recorded profile that states nothing answers deferred, and the
-/// reverse answers nothing.
+/// [`build_agent_config`] does and converts as it does: a role whose current
+/// profile asks for the deferred catalog over a recorded profile that
+/// states nothing answers deferred, and the reverse answers nothing. The
+/// site hands the answer to the composition and then to the build
+/// ([`build_agent_config_under`]), so the role is read once for both.
 ///
 /// # Errors
 /// As [`current_role_profile`]: a failure to read the role's realm profile
@@ -774,6 +813,26 @@ fn enabled_tool_families(tools: &crate::profile::ToolConfig) -> Vec<String> {
 pub async fn build_resumed_agent_config(
     params: BuildResumedAgentConfigParams<'_>,
 ) -> Result<AgentBuildConfig, MobError> {
+    build_resumed_agent_config_reading(params, None).await
+}
+
+/// [`build_resumed_agent_config`] for a member whose local tool sources
+/// were composed first: the build carries the tool discovery choice that
+/// composition was handed, as [`build_agent_config_under`] does, and like it
+/// returns the build's own future.
+pub(crate) fn build_resumed_agent_config_under<'a>(
+    params: BuildResumedAgentConfigParams<'a>,
+    tool_discovery: &'a MemberToolDiscovery,
+) -> impl Future<Output = Result<AgentBuildConfig, MobError>> + 'a {
+    build_resumed_agent_config_reading(params, Some(tool_discovery))
+}
+
+/// The build of [`build_resumed_agent_config`] (`handed` is `None`) and of
+/// [`build_resumed_agent_config_under`] (the build carries `handed`).
+pub(crate) async fn build_resumed_agent_config_reading(
+    params: BuildResumedAgentConfigParams<'_>,
+    handed: Option<&MemberToolDiscovery>,
+) -> Result<AgentBuildConfig, MobError> {
     let BuildResumedAgentConfigParams {
         base,
         expected_session_id,
@@ -788,7 +847,7 @@ pub async fn build_resumed_agent_config(
             resumed_session.id()
         )));
     }
-    let mut config = build_agent_config(base).await?;
+    let mut config = build_agent_config_reading(base, handed).await?;
     // A rebuild that supplies no application context keeps the context the
     // session's current build ran with. The factory persists every build's
     // context in the session's durable build state, so rebuilding with `None`
@@ -2261,6 +2320,99 @@ pub(crate) mod tests {
             MemberToolDiscovery::of_profile_alone(&with_choice).as_build(),
             &deferred_with_a_pin().to_build()
         );
+    }
+
+    /// One read of the role serves the composition of a member's local tool
+    /// sources and the member's build. The site resolves the choice, hands
+    /// it to the composition and then to the build
+    /// ([`build_agent_config_under`]). When the role's realm profile is
+    /// rewritten between the two, the build still carries the choice the
+    /// composition was made under, in both directions (a choice the rewrite
+    /// drops, and a choice it adds). A build that no composition precedes
+    /// reads the rewritten profile, and so does the handed build for the
+    /// role's deny list, which is read at the build.
+    #[tokio::test]
+    async fn a_build_carries_the_discovery_choice_its_composition_was_handed_across_a_rewrite() {
+        let lead = ProfileName::from("lead");
+        let (_, stating) = definition_with_lead_discovery(deferred_with_a_pin());
+        let (mut def, unstating) = definition_with_lead_discovery(no_choice());
+        def.profiles.insert(
+            lead.clone(),
+            ProfileBinding::RealmRef {
+                realm_profile: "team-lead".to_string(),
+            },
+        );
+        // The profile the build runs on: a record that states nothing.
+        let recorded = unstating.clone();
+        for (before, after) in [(&stating, &unstating), (&unstating, &stating)] {
+            // The rewrite also denies a tool, to show what the build reads.
+            let mut after = after.clone();
+            after.tools.deny = vec!["task_create".to_string()];
+            let store: Arc<dyn crate::store::RealmProfileStore> =
+                Arc::new(crate::store::InMemoryRealmProfileStore::new());
+            let stored = store
+                .create("team-lead", before)
+                .await
+                .expect("store the realm profile");
+
+            let handed = member_tool_discovery(&def, &lead, &recorded, Some(&store))
+                .await
+                .expect("the realm profile is read");
+            assert_eq!(handed.as_build(), &before.tools.discovery.to_build());
+
+            store
+                .update("team-lead", &after, stored.revision)
+                .await
+                .expect("rewrite the realm profile");
+
+            let built = build_agent_config_under(
+                BuildAgentConfigParams {
+                    mob_id: &def.id,
+                    profile_name: &lead,
+                    agent_identity: &AgentIdentity::from("lead-1"),
+                    profile: &recorded,
+                    definition: &def,
+                    realm_profile_store: Some(&store),
+                    external_tools: None,
+                    compaction_curator_override: None,
+                    context: None,
+                    labels: None,
+                    additional_instructions: None,
+                    shell_env: None,
+                    mob_tool_authority_context: None,
+                    mob_incarnation: Some(crate::tests::fresh_live_incarnation()),
+                    tool_access_policy: None,
+                    inherited_tool_filter: None,
+                    system_prompt_override: None,
+                },
+                &handed,
+            )
+            .await
+            .expect("build_agent_config_under");
+            assert_eq!(
+                &built.tool_discovery,
+                handed.as_build(),
+                "the build carries the choice its composition was handed"
+            );
+            assert!(
+                built
+                    .declared_tool_restriction
+                    .as_ref()
+                    .is_some_and(|restriction| denied(restriction).contains("task_create")),
+                "the deny list is the rewritten profile's: {:?}",
+                built.declared_tool_restriction
+            );
+
+            // CONTROL. A build that no composition precedes reads the role
+            // itself, and so carries the rewritten profile's choice.
+            assert_eq!(
+                lead_build_reading(&def, &recorded, Some(&store))
+                    .await
+                    .tool_discovery,
+                after.tools.discovery.to_build(),
+                "a build that is handed nothing reads the rewritten profile"
+            );
+        }
     }
 
     /// A profile that names an auth binding builds its member through it; a

@@ -514,11 +514,7 @@ tools (`mob = true`) are such a source.
   profile of its own, a member whose build recorded a profile for it, and
   the member of an adopted identity all follow the table of the profile they
   were spawned under, as they follow its deny list. A change of that table
-  reaches a member at its next build. A role bound to a realm profile that
-  is rewritten while one of its members is being built can give that one
-  build a tool composition made under the old sub-table and a session built
-  under the new one, or the reverse; the member's next build reads once
-  more. Only a member whose profile is no
+  reaches a member at its next build. Only a member whose profile is no
   longer in the definition (or names a realm profile that is gone, or that
   no store is there to read) keeps what the profile it was built from says.
   A profile without the sub-table is stored as it was, without the key.
@@ -571,8 +567,9 @@ tools (`mob = true`) are such a source.
   hold realtime sessions can set `mode = "inline"`, or pin the tools those
   sessions must call. A tool that is kept in the request this way counts
   for a live bridge's admission like any other tool the member is offered:
-  the bridge admits a member only when each of them has a Fast-only
-  execution contract, under `mode = "inline"` as under a pin of the tool.
+  where the member's catalog is exact, the bridge admits the member only
+  when each of them has a Fast-only execution contract, under
+  `mode = "inline"` as under a pin of the tool.
 - **An earlier release.** A release that does not know the key reports
   `tools.discovery` as an unknown key when it parses a TOML definition and
   offers the member its tools as a member of a profile without the sub-table.
@@ -2213,6 +2210,12 @@ Nested output lookups also depend on the producer step's `output_format`:
 | `"output_format": "json"` | Parsed JSON, allowing field/index lookup when the value has the corresponding object/array shape |
 | Format omitted, `expected_schema_ref` present | `json` |
 | Both omitted | `text` |
+
+A `json` output in which an object uses a key that begins with
+`$serde_json::private::`, a namespace the JSON layer keeps for itself, or
+whose arrays and objects nest more than 96 deep, is the step's
+malformed-output fault, as output that is no JSON is: the step fails closed
+and the run record keeps nothing of that output as a value.
 
 An explicit format always wins over the schema-aware default. A profile's
 `output_schema` constrains the member's structured response; it does not

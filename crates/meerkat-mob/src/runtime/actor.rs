@@ -4165,6 +4165,19 @@ async fn run_member_readiness_step(
     drain_required: bool,
 ) -> Result<(), MobError> {
     let work = async {
+        #[cfg(test)]
+        wait_for_bounded_readiness_release_for_test(
+            &context.mob_id,
+            agent_identity,
+            BoundedReadinessHoldPoint::BeforeWork,
+        )
+        .await;
+        #[cfg(test)]
+        if bounded_readiness_fault_for_test(&context.mob_id, agent_identity) {
+            return Err(MobError::Internal(
+                "injected member readiness failure".to_string(),
+            ));
+        }
         match stage {
             super::state::LifecycleProgressStage::AutonomousRuntimeReadiness => {
                 context
@@ -4181,6 +4194,17 @@ async fn run_member_readiness_step(
                     .await
             }
         }
+    };
+    #[cfg(test)]
+    let work = async {
+        let result = work.await;
+        wait_for_bounded_readiness_release_for_test(
+            &context.mob_id,
+            agent_identity,
+            BoundedReadinessHoldPoint::AfterWork,
+        )
+        .await;
+        result
     };
     match tokio::time::timeout(
         RESUME_MEMBER_READINESS_BOUND,
@@ -4203,6 +4227,144 @@ async fn run_member_readiness_step(
                 pending_member_ids: vec![AgentIdentity::from(agent_identity.as_str())],
             })
         }
+    }
+}
+
+/// Whether `error` says that a member's bounded readiness step
+/// ([`run_member_readiness_step`]) outlasted
+/// [`RESUME_MEMBER_READINESS_BOUND`]. Of everything a readiness outcome
+/// carries, only the step's own bound answers
+/// [`MobError::ReadyWaitTimedOut`]: none of the step's work does.
+///
+/// A step that did not finish in time, on a slow host, says nothing about
+/// the member, so no caller records the member Broken for it. A member held
+/// Waking for its first readiness is left Dormant with its session kept: its
+/// next wake binds that session, and the mob retries the wake itself where
+/// the member owes its boot work. A Live member is woken again on its live
+/// session. Every other readiness failure stays the member's own.
+fn readiness_step_outlasted_its_bound(error: &MobError) -> bool {
+    matches!(error, MobError::ReadyWaitTimedOut { .. })
+}
+
+/// Test seam: members whose bounded readiness step
+/// ([`run_member_readiness_step`]) answers a failure of its own, which is
+/// not its bound, after the first `skip` steps (the third member of an
+/// entry).
+#[cfg(test)]
+static BOUNDED_READINESS_FAULTS_FOR_TEST: std::sync::Mutex<Vec<(MobId, AgentIdentity, usize)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Make the bounded readiness step of `identity` in mob `mob_id` answer a
+/// failure of its own, after its first `skip` steps: every later step of
+/// the member fails the same way.
+#[cfg(test)]
+pub(in crate::runtime) fn fail_bounded_member_readiness_for_test(
+    mob_id: &MobId,
+    identity: &AgentIdentity,
+    skip: usize,
+) {
+    BOUNDED_READINESS_FAULTS_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((mob_id.clone(), identity.clone(), skip));
+}
+
+#[cfg(test)]
+fn bounded_readiness_fault_for_test(mob_id: &MobId, identity: &AgentIdentity) -> bool {
+    let mut faults = BOUNDED_READINESS_FAULTS_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match faults
+        .iter_mut()
+        .find(|(fault_mob, fault_identity, _)| fault_mob == mob_id && fault_identity == identity)
+    {
+        Some((_, _, skip)) if *skip > 0 => {
+            *skip -= 1;
+            false
+        }
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// Test seam: members whose bounded readiness step
+/// ([`run_member_readiness_step`]) waits until the test releases it, so a
+/// row can hold one member's readiness past
+/// [`RESUME_MEMBER_READINESS_BOUND`]. An entry lets its first `skip` steps
+/// through and holds every later one at its `point`.
+#[cfg(test)]
+static BOUNDED_READINESS_HOLDS_FOR_TEST: std::sync::Mutex<Vec<BoundedReadinessHoldForTest>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Where a held bounded readiness step waits.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum BoundedReadinessHoldPoint {
+    /// Before the step does any of its work.
+    BeforeWork,
+    /// After the step did all of its work, before it answers.
+    AfterWork,
+}
+
+#[cfg(test)]
+struct BoundedReadinessHoldForTest {
+    mob_id: MobId,
+    identity: AgentIdentity,
+    point: BoundedReadinessHoldPoint,
+    /// The steps still let through before the hold applies.
+    skip: usize,
+    released: crate::tokio::sync::watch::Receiver<bool>,
+}
+
+/// Hold the bounded readiness step of `identity` in mob `mob_id` at `point`,
+/// after its first `skip` steps, until the returned sender sends `true`.
+#[cfg(test)]
+pub(in crate::runtime) fn hold_bounded_member_readiness_for_test(
+    mob_id: &MobId,
+    identity: &AgentIdentity,
+    skip: usize,
+    point: BoundedReadinessHoldPoint,
+) -> crate::tokio::sync::watch::Sender<bool> {
+    let (released_tx, released_rx) = crate::tokio::sync::watch::channel(false);
+    BOUNDED_READINESS_HOLDS_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(BoundedReadinessHoldForTest {
+            mob_id: mob_id.clone(),
+            identity: identity.clone(),
+            point,
+            skip,
+            released: released_rx,
+        });
+    released_tx
+}
+
+#[cfg(test)]
+async fn wait_for_bounded_readiness_release_for_test(
+    mob_id: &MobId,
+    identity: &AgentIdentity,
+    point: BoundedReadinessHoldPoint,
+) {
+    let held = {
+        let mut holds = BOUNDED_READINESS_HOLDS_FOR_TEST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        holds
+            .iter_mut()
+            .find(|hold| {
+                &hold.mob_id == mob_id && &hold.identity == identity && hold.point == point
+            })
+            .and_then(|hold| {
+                if hold.skip > 0 {
+                    hold.skip -= 1;
+                    None
+                } else {
+                    Some(hold.released.clone())
+                }
+            })
+    };
+    if let Some(mut released) = held {
+        let _ = released.wait_for(|released| *released).await;
     }
 }
 
@@ -6449,6 +6611,30 @@ pub(super) fn startup_recovery_failures_for_test(mob_id: &MobId, member: &AgentI
         .and_then(|counts| counts.get(&(mob_id.clone(), member.clone())).copied())
         .unwrap_or_default()
 }
+
+/// How many times a member's readiness step that outlasted its bound left
+/// the member wakeable (not broken), per mob.
+#[cfg(test)]
+static READINESS_BOUND_WAKEABLE_FOR_TEST: std::sync::Mutex<BTreeMap<(MobId, AgentIdentity), u64>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+fn record_readiness_bound_wakeable_for_test(mob_id: &MobId, member: &AgentIdentity) {
+    if let Ok(mut counts) = READINESS_BOUND_WAKEABLE_FOR_TEST.lock() {
+        *counts.entry((mob_id.clone(), member.clone())).or_default() += 1;
+    }
+}
+
+/// Test read: how many times `member`'s readiness step in `mob_id` outlasted
+/// its bound and left the member wakeable.
+#[cfg(test)]
+pub(super) fn readiness_bound_wakeable_for_test(mob_id: &MobId, member: &AgentIdentity) -> u64 {
+    READINESS_BOUND_WAKEABLE_FOR_TEST
+        .lock()
+        .ok()
+        .and_then(|counts| counts.get(&(mob_id.clone(), member.clone())).copied())
+        .unwrap_or_default()
+}
 #[cfg(test)]
 static FAIL_AFTER_DESTROY_MEMBER_ARCHIVE_FOR_IDENTITY: std::sync::Mutex<Option<AgentIdentity>> =
     std::sync::Mutex::new(None);
@@ -8167,6 +8353,10 @@ struct DeferredResumeProvision {
     agent_identity: AgentIdentity,
     profile: crate::profile::Profile,
     external_tools: Option<Arc<dyn AgentToolDispatcher>>,
+    /// The tool discovery choice `external_tools` was composed under. The
+    /// build carries it, so the composition and the build hold one choice
+    /// whatever is written to the role's realm profile before the build.
+    tool_discovery: crate::build::MemberToolDiscovery,
     /// The deny vocabularies of the bundles the profile resolved when
     /// `external_tools` was composed, for the declared tool restriction.
     bundle_tools:
@@ -8298,6 +8488,7 @@ impl DeferredResumeProvision {
             agent_identity,
             profile,
             external_tools,
+            tool_discovery,
             bundle_tools,
             compaction_curator_override,
             context,
@@ -8339,30 +8530,33 @@ impl DeferredResumeProvision {
             tool_handoff.for_session(&authorized_resume.session, &resume_id)?;
         let stored_session = *authorized_resume.session.clone();
 
-        let mut config = build::build_resumed_agent_config(build::BuildResumedAgentConfigParams {
-            base: build::BuildAgentConfigParams {
-                mob_id: &definition.id,
-                profile_name: &profile_name,
-                agent_identity: &agent_identity,
-                profile: &profile,
-                definition: &definition,
-                realm_profile_store: realm_profile_store.as_ref(),
-                external_tools,
-                compaction_curator_override,
-                context,
-                labels,
-                additional_instructions,
-                shell_env,
-                mob_tool_authority_context: None,
-                mob_incarnation: Some(mob_incarnation),
-                inherited_tool_filter,
-                tool_access_policy,
-                system_prompt_override,
+        let mut config = build::build_resumed_agent_config_under(
+            build::BuildResumedAgentConfigParams {
+                base: build::BuildAgentConfigParams {
+                    mob_id: &definition.id,
+                    profile_name: &profile_name,
+                    agent_identity: &agent_identity,
+                    profile: &profile,
+                    definition: &definition,
+                    realm_profile_store: realm_profile_store.as_ref(),
+                    external_tools,
+                    compaction_curator_override,
+                    context,
+                    labels,
+                    additional_instructions,
+                    shell_env,
+                    mob_tool_authority_context: None,
+                    mob_incarnation: Some(mob_incarnation),
+                    inherited_tool_filter,
+                    tool_access_policy,
+                    system_prompt_override,
+                },
+                expected_session_id: &resume_id,
+                resume_from_role: resume_from_role.as_ref(),
+                resumed_session: stored_session,
             },
-            expected_session_id: &resume_id,
-            resume_from_role: resume_from_role.as_ref(),
-            resumed_session: stored_session,
-        })
+            &tool_discovery,
+        )
         .await?;
         super::tools::attach_declared_bundle_tools(&mut config, bundle_tools);
         config.tool_dispatch_admission = tool_dispatch_admission;
@@ -38616,6 +38810,20 @@ impl MobActor {
         }
         let entry = outcome.entry.clone();
         if let Err(error) = self.apply_member_readiness_outcomes(vec![outcome]).await {
+            // The recovery's own readiness step outlasted its bound: the
+            // member it revived is Live and is woken again on its live
+            // session, as the readiness passes wake such a member. Where
+            // MobMachine authorizes no revival, the failure is recorded as
+            // any other.
+            if readiness_step_outlasted_its_bound(&error)
+                && self.wake_live_member_again_after_readiness_bound(
+                    &entry,
+                    &error,
+                    "right after the start",
+                )
+            {
+                return;
+            }
             self.record_startup_recovery_failure(cause, &entry, &error)
                 .await;
         }
@@ -40104,7 +40312,7 @@ impl MobActor {
                         agent_identity.as_str(),
                     )?;
 
-                    let (external_tools, bundle_tools) = mounts
+                    let (local_tools, bundle_tools) = mounts
                         .resolve(
                             &preparation_context.definition,
                             preparation_context.realm_profile_store.as_ref(),
@@ -40113,7 +40321,10 @@ impl MobActor {
                         )
                         .await;
                     if matches!(&selected_binding, crate::RuntimeBinding::Session) {
-                        let external_tools = external_tools?;
+                        let spawn_preparation::LocalTools {
+                            external_tools,
+                            tool_discovery,
+                        } = local_tools?;
                         let deferred = DeferredResumeProvision {
                             definition: preparation_context.definition.clone(),
                             mob_incarnation: preparation_context.incarnation,
@@ -40122,6 +40333,7 @@ impl MobActor {
                             agent_identity: agent_identity.clone(),
                             profile,
                             external_tools,
+                            tool_discovery,
                             bundle_tools,
                             compaction_curator_override: compaction_curator_override.clone(),
                             context,
@@ -40197,8 +40409,11 @@ impl MobActor {
                     let inherited_tool_filter = tool_handoff.for_session(&authorized_resume.session, &resume_id)?;
                     let stored_session = *authorized_resume.session.clone();
 
-                    let external_tools = external_tools?;
-                    let mut config = build::build_resumed_agent_config(
+                    let spawn_preparation::LocalTools {
+                        external_tools,
+                        tool_discovery,
+                    } = local_tools?;
+                    let mut config = build::build_resumed_agent_config_under(
                         build::BuildResumedAgentConfigParams {
                             base: build::BuildAgentConfigParams {
                                 mob_id: &preparation_context.definition.id,
@@ -40225,6 +40440,7 @@ impl MobActor {
                             resume_from_role: resume_from_role.as_ref(),
                             resumed_session: stored_session,
                         },
+                        &tool_discovery,
                     )
                     .await?;
                     super::tools::attach_declared_bundle_tools(&mut config, bundle_tools);
@@ -40298,7 +40514,7 @@ impl MobActor {
                 )));
             }
 
-            let (external_tools, bundle_tools) = mounts
+            let (local_tools, bundle_tools) = mounts
                 .resolve(
                     &preparation_context.definition,
                     preparation_context.realm_profile_store.as_ref(),
@@ -40306,32 +40522,38 @@ impl MobActor {
                     &profile,
                 )
                 .await;
-            let external_tools = external_tools?;
+            let spawn_preparation::LocalTools {
+                external_tools,
+                tool_discovery,
+            } = local_tools?;
             tracing::debug!(
                 mob_id = %preparation_context.definition.id,
                 agent_identity = %agent_identity,
                 profile = %profile_name,
                 "MobActor::enqueue_spawn external tools resolved"
             );
-            let mut config = build::build_agent_config(build::BuildAgentConfigParams {
-                mob_id: &preparation_context.definition.id,
-                profile_name: &profile_name,
-                agent_identity: &agent_identity,
-                profile: &profile,
-                definition: &preparation_context.definition,
-                realm_profile_store: preparation_context.realm_profile_store.as_ref(),
-                external_tools,
-                compaction_curator_override,
-                context,
-                labels: labels.clone(),
-                additional_instructions,
-                shell_env,
-                mob_tool_authority_context: None,
-                mob_incarnation: Some(preparation_context.incarnation),
-                inherited_tool_filter,
-                tool_access_policy,
-                system_prompt_override,
-            })
+            let mut config = build::build_agent_config_under(
+                build::BuildAgentConfigParams {
+                    mob_id: &preparation_context.definition.id,
+                    profile_name: &profile_name,
+                    agent_identity: &agent_identity,
+                    profile: &profile,
+                    definition: &preparation_context.definition,
+                    realm_profile_store: preparation_context.realm_profile_store.as_ref(),
+                    external_tools,
+                    compaction_curator_override,
+                    context,
+                    labels: labels.clone(),
+                    additional_instructions,
+                    shell_env,
+                    mob_tool_authority_context: None,
+                    mob_incarnation: Some(preparation_context.incarnation),
+                    inherited_tool_filter,
+                    tool_access_policy,
+                    system_prompt_override,
+                },
+                &tool_discovery,
+            )
             .await?;
             super::tools::attach_declared_bundle_tools(&mut config, bundle_tools);
             config.tool_dispatch_admission = tool_dispatch_admission.clone();
@@ -44151,25 +44373,28 @@ impl MobActor {
             &profile,
         )
         .await?;
-        let mut config = build::build_agent_config(build::BuildAgentConfigParams {
-            mob_id: &self.definition.id,
-            profile_name: &profile_name,
-            agent_identity,
-            profile: &build_profile,
-            definition: &self.definition,
-            realm_profile_store: self.realm_profile_store.as_ref(),
-            external_tools,
-            compaction_curator_override,
-            context,
-            labels: Some(labels.clone()),
-            additional_instructions,
-            shell_env,
-            mob_tool_authority_context: None,
-            mob_incarnation: Some(self.incarnation),
-            inherited_tool_filter,
-            tool_access_policy,
-            system_prompt_override,
-        })
+        let mut config = build::build_agent_config_under(
+            build::BuildAgentConfigParams {
+                mob_id: &self.definition.id,
+                profile_name: &profile_name,
+                agent_identity,
+                profile: &build_profile,
+                definition: &self.definition,
+                realm_profile_store: self.realm_profile_store.as_ref(),
+                external_tools,
+                compaction_curator_override,
+                context,
+                labels: Some(labels.clone()),
+                additional_instructions,
+                shell_env,
+                mob_tool_authority_context: None,
+                mob_incarnation: Some(self.incarnation),
+                inherited_tool_filter,
+                tool_access_policy,
+                system_prompt_override,
+            },
+            &tool_discovery,
+        )
         .await?;
         super::tools::attach_declared_bundle_tools(
             &mut config,

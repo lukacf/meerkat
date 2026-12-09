@@ -1033,10 +1033,20 @@ where
     /// as one exact adjacent `ToolResults` set, followed by staged assistant
     /// blocks, and then replaces the durable staging record with an
     /// idempotency receipt.
+    ///
+    /// A callback's result is a tool result entering the session. One the
+    /// session cannot keep (structured data or host data that uses a
+    /// reserved JSON key, nests deeper than a value is kept, or cannot be
+    /// written) is replaced by the tool error that answers its call, as in
+    /// a round, and the batch is completed with that.
     pub fn apply_pending_callback_tool_results(
         &mut self,
         results: Vec<crate::types::ToolResult>,
     ) -> Result<bool, AgentError> {
+        let results: Vec<crate::types::ToolResult> = results
+            .into_iter()
+            .map(crate::reserved_json_key::UnkeptToolResult::kept_or_tool_error)
+            .collect();
         let resolution = self
             .session
             .resolve_pending_callback_tool_results(results)

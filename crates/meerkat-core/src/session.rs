@@ -5795,11 +5795,22 @@ impl SessionDeferredTurnState {
     }
 
     /// Stage one callback tool-results message for the next turn.
+    ///
+    /// A callback's result is a tool result entering the session. One the
+    /// session cannot keep (structured data or host data that uses a
+    /// reserved JSON key, nests deeper than a value is kept, or cannot be
+    /// written) is replaced, before anything of it is staged, by the tool
+    /// error that answers its call, as in a round: the staged document
+    /// never holds it.
     pub fn try_stage_tool_results(
         &mut self,
         results: Vec<ToolResult>,
         accepted_at: SystemTime,
     ) -> Result<usize, DeferredToolResultsIngressError> {
+        let results: Vec<ToolResult> = results
+            .into_iter()
+            .map(crate::reserved_json_key::UnkeptToolResult::kept_or_tool_error)
+            .collect();
         let mut incoming_by_id = BTreeMap::new();
         for result in &results {
             if incoming_by_id
@@ -20316,6 +20327,103 @@ mod tests {
             before,
             "typed ingress refusals must leave the valid pending continuation intact"
         );
+    }
+
+    /// A callback's result that the session cannot keep is staged as the
+    /// tool error that answers its call: the staged document never holds
+    /// the result, it is written and reads back, and the same result handed
+    /// again is the no-op a redelivery is.
+    #[test]
+    fn a_callback_result_the_session_cannot_keep_is_staged_as_a_tool_error() {
+        let nested = |depth: usize| {
+            format!(
+                "{{\"rows\":{}1{}}}",
+                "[".repeat(depth - 1),
+                "]".repeat(depth - 1)
+            )
+        };
+        let structured = |json: String| {
+            ToolResult::with_blocks(
+                "callback-a".to_string(),
+                vec![crate::types::ContentBlock::Structured {
+                    data: serde_json::value::RawValue::from_string(json)
+                        .expect("the text is taken as raw JSON"),
+                }],
+                false,
+            )
+        };
+        let mut with_host_data =
+            ToolResult::new("callback-a".to_string(), "answered".to_string(), false);
+        with_host_data.host_metadata.insert(
+            "example.protocol".to_string(),
+            serde_json::json!({ "$serde_json::private::RawValue": 1, "zz": "private-notes" }),
+        );
+
+        for (case, handed) in [
+            (
+                "structured data with a reserved key behind another key",
+                structured(
+                    r#"{"path":"private-notes","$serde_json::private::RawValue":1}"#.to_string(),
+                ),
+            ),
+            (
+                "structured data nested one level past the bound",
+                structured(nested(crate::MAX_JSON_NESTING + 1)),
+            ),
+            ("structured data nested 200 deep", structured(nested(200))),
+            ("host data with a reserved key", with_host_data),
+        ] {
+            let mut state = SessionDeferredTurnState::default();
+            assert_eq!(
+                state
+                    .try_stage_tool_results(vec![handed.clone()], SystemTime::UNIX_EPOCH)
+                    .expect("the result is staged"),
+                1,
+                "{case}"
+            );
+            let written = serde_json::to_string(&state)
+                .unwrap_or_else(|error| panic!("{case}: the staged state is written: {error}"));
+            // The tool error names the namespace, as every refusal of such a
+            // key does; nothing of the result itself is held: neither the
+            // key's own name nor the data.
+            assert!(
+                !written.contains("RawValue")
+                    && !written.contains("private-notes")
+                    && !written.contains("[[["),
+                "{case}: the staged state holds nothing of the result: {written}"
+            );
+            assert!(
+                written.contains("was not kept"),
+                "{case}: the staged result is the tool error: {written}"
+            );
+            let read_back: SessionDeferredTurnState = serde_json::from_str(&written)
+                .unwrap_or_else(|error| panic!("{case}: the staged state reads back: {error}"));
+            assert_eq!(
+                serde_json::to_string(&read_back).expect("the state is written again"),
+                written,
+                "{case}"
+            );
+            assert_eq!(
+                state
+                    .try_stage_tool_results(vec![handed], SystemTime::UNIX_EPOCH)
+                    .expect("a redelivery is taken"),
+                0,
+                "{case}: the same result handed again stages nothing"
+            );
+        }
+
+        // A result the session keeps is staged as it was handed.
+        let kept = structured(nested(crate::MAX_JSON_NESTING));
+        let mut state = SessionDeferredTurnState::default();
+        assert_eq!(
+            state
+                .try_stage_tool_results(vec![kept], SystemTime::UNIX_EPOCH)
+                .expect("the result is staged"),
+            1
+        );
+        let written = serde_json::to_string(&state).expect("the staged state is written");
+        assert!(written.contains("[[["), "the kept result is staged whole");
+        assert!(!written.contains("was not kept"));
     }
 
     #[test]

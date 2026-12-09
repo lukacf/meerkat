@@ -380,6 +380,36 @@ class TestBuilderChain:
 
         assert "console_list_nested_mobs" not in params["runtime_options"]
 
+    def test_console_log_retention_sets_runtime_option(self):
+        thirty_days_ms = 30 * 24 * 60 * 60 * 1_000
+        b = Meta.builder().console_log(retention_ms=thirty_days_ms)
+        params = MetaRuntime(b._config)._build_init_params()
+
+        assert params["runtime_options"]["console_log"] == {
+            "retention_ms": thirty_days_ms
+        }
+
+    def test_console_log_takes_one_hour_the_shortest_retention(self):
+        b = Meta.builder().console_log(retention_ms=3_600_000)
+        params = MetaRuntime(b._config)._build_init_params()
+
+        assert params["runtime_options"]["console_log"] == {"retention_ms": 3_600_000}
+
+    def test_console_log_defaults_to_omitted(self):
+        params = MetaRuntime(Meta.builder()._config)._build_init_params()
+
+        assert "console_log" not in params["runtime_options"]
+
+    @pytest.mark.parametrize("retention_ms", [0, 1, 3_599_999, -3_600_000])
+    def test_console_log_refuses_a_retention_below_one_hour(self, retention_ms):
+        with pytest.raises(ValueError, match="at least 3600000"):
+            Meta.builder().console_log(retention_ms=retention_ms)
+
+    @pytest.mark.parametrize("retention_ms", ["30d", 3_600_000.5, None, True])
+    def test_console_log_refuses_a_retention_that_is_no_integer(self, retention_ms):
+        with pytest.raises(ValueError, match="whole number of milliseconds"):
+            Meta.builder().console_log(retention_ms=retention_ms)
+
     def test_console_auth_defaults_to_omitted(self):
         params = MetaRuntime(Meta.builder()._config)._build_init_params()
 

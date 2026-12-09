@@ -487,6 +487,27 @@ pub(super) async fn dispatch_host_tool_call<T: AgentToolDispatcher + ?Sized + 's
             if outcome.result.tool_use_id.is_empty() {
                 outcome.result.tool_use_id = call.id;
             }
+            // A result whose structured data a session cannot keep is not
+            // handed on, for every caller of this dispatch: the tool has
+            // run, and its call is answered with a tool error that says so.
+            // The assistant blocks the outcome appends are held to the same
+            // check, and with a fault in one they are dropped from it. What
+            // the tool did, the work it started and its other session
+            // effects stand.
+            if let Some(unkept) = crate::reserved_json_key::UnkeptToolResult::of_outcome(
+                &outcome.result,
+                &mut outcome.session_effects,
+            ) {
+                let tool_use_id = outcome.result.tool_use_id.clone();
+                let settlement_failures = std::mem::take(&mut outcome.result.settlement_failures);
+                outcome.result = crate::ops::terminal_tool_outcome_for_error(
+                    tool_use_id,
+                    unkept
+                        .into_tool_error()
+                        .with_settlement_failures(settlement_failures),
+                )
+                .result;
+            }
             Ok(outcome)
         }
         Err(error) if error.is_callback_pending() => {

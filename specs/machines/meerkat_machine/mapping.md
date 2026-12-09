@@ -10757,6 +10757,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `live_channel_state_requires_registered_session`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `live_closed_channels_are_revoked_and_unbound`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `live_close_settlement_deferral_is_for_closed_channels`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -10824,6 +10827,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `runtime_binding_identity_is_typed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `finite_pending_switch_excludes_active_turn`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `running_has_current_run`

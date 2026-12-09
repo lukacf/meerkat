@@ -2495,6 +2495,10 @@ fn a_start_that_mints_its_key_over_a_used_state_directory_says_so() {
         warnings[0].contains("gateway_key_minted_over_existing_state"),
         "{warnings:?}"
     );
+    assert!(
+        !warnings[0].contains(&key.display().to_string()),
+        "the warning carries the kind and its count, not the key's path: {warnings:?}"
+    );
     again.stop();
 
     let third = home.boot("init-mt1-third", 3, json!({}), false);
@@ -2633,6 +2637,166 @@ fn a_candidate_launch_names_the_same_missing_trust_and_leaves_the_trust_files_as
         production.settled
     );
     production.stop();
+}
+
+/// The kinds of the two entries that name what a later build wrote into the
+/// file of paired runtime hosts: the file's own members beside its table of
+/// hosts, and a record's.
+const PAIRINGS_MEMBERS_UNKNOWN: &str = "runtime_host_pairings_members_unknown";
+const PAIRING_MEMBERS_UNKNOWN: &str = "runtime_host_pairing_members_unknown";
+
+/// Write a file of paired runtime hosts into `state` as a later build would
+/// leave it: a member of its own beside its table of hosts, one record with
+/// a member this build does not know, and one record this build wrote.
+/// Answers the two host keys, the first record's first.
+fn write_paired_hosts_with_members_of_a_later_build(state: &std::path::Path) -> (String, String) {
+    let with_members = meerkat_meta::GatewayPeerKeys::ephemeral().pubkey_b64();
+    let plain = meerkat_meta::GatewayPeerKeys::ephemeral().pubkey_b64();
+    let mut hosts = serde_json::Map::new();
+    hosts.insert(
+        with_members.clone(),
+        json!({
+            "endpoint": "tcp://127.0.0.1:1",
+            "host_label": "a host a later build paired",
+            "paired_at_unix_secs": 1,
+            "pairing_generation": 1,
+            "a_member_of_a_later_form": { "anything": true },
+        }),
+    );
+    hosts.insert(
+        plain.clone(),
+        json!({
+            "endpoint": "tcp://127.0.0.1:2",
+            "host_label": "a host this build reads",
+            "paired_at_unix_secs": 2,
+            "pairing_generation": 1,
+        }),
+    );
+    std::fs::write(
+        state.join(PAIRED_HOSTS_FILE),
+        serde_json::to_vec_pretty(&json!({ "format_of_a_later_build": 2, "hosts": hosts }))
+            .expect("encode the pairing file"),
+    )
+    .expect("write the pairing file");
+    (with_members, plain)
+}
+
+/// A pairing record that holds a member this build does not know reads, as
+/// before: its pairing is in force and the file is not refused. The start
+/// now says what it holds and does not honour. The ready report and
+/// `meta/status` name the file with the names of its own members beside its
+/// table of hosts, and the record by its host key with the names of its
+/// members, and never a value; the record this build wrote is not named.
+/// The gateway warns once, with kinds and counts. The start is not refused,
+/// its agents are restored, and the file is left as it was.
+///
+/// The same record without a member this build requires does not decode, as
+/// before: the file is refused whole, and the record is named with the
+/// decode's reason, which says the member it lacks.
+#[test]
+fn a_start_names_the_paired_host_whose_record_holds_members_this_build_does_not_know() {
+    let home = ReadyReportHome::new();
+    let state = home.root.path().join("state");
+    home.boot("init-mt7-seat", 3, json!({}), false).stop();
+    let (with_members, plain) = write_paired_hosts_with_members_of_a_later_build(&state);
+    let file = state.join(PAIRED_HOSTS_FILE);
+    let written = std::fs::read(&file).expect("the pairing file");
+
+    let mut again = home.boot("init-mt7-again", 3, json!({}), false);
+    let settled = again.settled.clone();
+    assert_eq!(
+        missing_trust_kinds(&settled),
+        [PAIRINGS_MEMBERS_UNKNOWN, PAIRING_MEMBERS_UNKNOWN],
+        "the ready report names the file and the one record: {settled}"
+    );
+    let whole = &settled["missing_trust"][0];
+    assert_eq!(object_keys(whole), ["kind", "members", "path"], "{whole}");
+    assert_eq!(whole["path"], json!(file.display().to_string()), "{whole}");
+    assert_eq!(
+        whole["members"],
+        json!(["format_of_a_later_build"]),
+        "{whole}"
+    );
+    let one = &settled["missing_trust"][1];
+    assert_eq!(object_keys(one), ["host_key", "kind", "members"], "{one}");
+    assert_eq!(one["host_key"], json!(with_members), "{one}");
+    assert_eq!(one["members"], json!(["a_member_of_a_later_form"]), "{one}");
+    assert!(
+        !settled["missing_trust"].to_string().contains(&plain),
+        "the record this build wrote is not named: {settled}"
+    );
+    assert!(
+        !settled["missing_trust"].to_string().contains("anything"),
+        "a member's value is not in the report: {settled}"
+    );
+    let status = again.call("status", "meta/status", json!({}));
+    assert_eq!(
+        status["result"]["missing_trust"], settled["missing_trust"],
+        "meta/status says the same: {status}"
+    );
+    assert_eq!(
+        members_listed_not_broken(&mut again),
+        roster_identities(3)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        "the roster's members are restored and none is broken"
+    );
+    let warnings = again.stderr_lines_with(MISSING_TRUST_LOG_MESSAGE);
+    assert_eq!(warnings.len(), 1, "one ready-time warning: {warnings:?}");
+    assert!(
+        !warnings[0].contains(&with_members) && !warnings[0].contains("a_member_of_a_later_form"),
+        "the warning carries kinds and counts only: {warnings:?}"
+    );
+    again.stop();
+    assert_eq!(
+        std::fs::read(&file).expect("the pairing file"),
+        written,
+        "the start left the pairing file byte for byte"
+    );
+
+    // The same record without a member this build requires.
+    let mut hosts = serde_json::Map::new();
+    hosts.insert(
+        with_members.clone(),
+        json!({
+            "endpoint": "tcp://127.0.0.1:1",
+            "paired_at_unix_secs": 1,
+            "pairing_generation": 1,
+        }),
+    );
+    hosts.insert(
+        plain,
+        json!({
+            "endpoint": "tcp://127.0.0.1:2",
+            "host_label": "a host this build reads",
+            "paired_at_unix_secs": 2,
+            "pairing_generation": 1,
+        }),
+    );
+    std::fs::write(
+        &file,
+        serde_json::to_vec_pretty(&json!({ "hosts": hosts })).expect("encode the pairing file"),
+    )
+    .expect("write the pairing file");
+    let third = home.boot("init-mt7-required", 3, json!({}), false);
+    assert_eq!(
+        missing_trust_kinds(&third.settled),
+        [
+            "runtime_host_pairings_unreadable",
+            "runtime_host_pairing_unreadable"
+        ],
+        "a record without a required member refuses the file whole: {}",
+        third.settled
+    );
+    let one = &third.settled["missing_trust"][1];
+    assert_eq!(one["host_key"], json!(with_members), "{one}");
+    assert!(
+        one["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("host_label")),
+        "the record's entry names the member it lacks: {one}"
+    );
+    third.stop();
 }
 
 /// The gateway's ready-time warning when its store refused the list of the
@@ -2790,6 +2954,21 @@ fn a_start_names_the_recorded_link_this_build_cannot_read() {
     assert!(
         status["result"].get("missing_trust_error").is_none(),
         "{status}"
+    );
+    // The health summary counts the entry, names nothing of it, and does
+    // not read `degraded` for it: missing trust is a report.
+    let health = health_summary(&settled);
+    assert_eq!(
+        health["missing_trust_count"], 1,
+        "the health summary counts the one entry: {health}"
+    );
+    assert_eq!(
+        health["status"], "ok",
+        "the health summary's status is not changed for it: {health}"
+    );
+    assert!(
+        !health.to_string().contains(peer_name) && !health.to_string().contains(&key_rest),
+        "the health summary names nothing of the entry: {health}"
     );
     assert_eq!(
         members_listed_not_broken(&mut again),
@@ -2950,6 +3129,60 @@ fn a_start_whose_store_refuses_a_recorded_link_says_that_it_does_not_know() {
         written,
         "the start left the rows byte for byte"
     );
+}
+
+/// A candidate launch over a recorded link this build cannot read reports
+/// it as the authoritative launch does, in its ready report and in
+/// `meta/status`, and saying it changes no link document: the rows are byte
+/// for byte what they were. The production launch after it says the same.
+#[test]
+fn a_candidate_launch_names_the_recorded_link_it_cannot_read_and_changes_none() {
+    let home = ReadyReportHome::new();
+    let state = home.root.path().join("state");
+    home.boot("init-mt6-seat", 3, json!({}), false).stop();
+    let member = roster_identities(3).remove(0);
+    let key_rest = link_document_key_rest(&member, "another-mob/worker/remote");
+    write_a_link_document_row(
+        &state,
+        key_rest.as_bytes(),
+        a_link_document_of_a_later_form(),
+    );
+    let written = link_document_rows(&state);
+    assert_eq!(written.len(), 1, "the one document: {written:?}");
+
+    let mut candidate = home.boot(
+        "init-mt6-candidate",
+        3,
+        json!({ "mob_composition": { "authority": "candidate" } }),
+        false,
+    );
+    let settled = candidate.settled.clone();
+    let status = candidate.call("status", "meta/status", json!({}));
+    candidate.stop();
+    let rows_kept = link_document_rows(&state) == written;
+
+    assert_eq!(
+        missing_trust_kinds(&settled),
+        ["cross_gateway_link_unreadable"],
+        "a candidate's ready report names the link (the candidate left the link documents byte \
+         for byte: {rows_kept}): {settled}"
+    );
+    assert_eq!(
+        status["result"]["missing_trust"], settled["missing_trust"],
+        "a candidate's meta/status says the same: {status}"
+    );
+    assert!(
+        rows_kept,
+        "the candidate left the link documents byte for byte"
+    );
+
+    let production = home.boot("init-mt6-production", 3, json!({}), false);
+    assert_eq!(
+        production.settled["missing_trust"], settled["missing_trust"],
+        "the production launch after it says the same: {}",
+        production.settled
+    );
+    production.stop();
 }
 
 #[test]
@@ -3631,6 +3864,165 @@ fn init_binds_its_listener_then_claims_the_directory_then_opens_stores() {
         "a refused claim created nothing in the directory"
     );
     drop(claim);
+}
+
+/// The kind of the journal row a later build wrote: a word no released
+/// build knows.
+const JOURNAL_KIND_OF_A_LATER_BUILD: &str = "kind_this_build_does_not_know";
+
+/// Append to the launch mob's store under `state` one row of a kind this
+/// build does not know, as a later build's append leaves it: the envelope of
+/// the journal's last event row with the kind replaced, at a cursor that
+/// leaves a gap of four after the journal's next cursor, so that the row's
+/// cursor is not its place in the journal. Answers that cursor.
+fn append_a_journal_row_of_an_unknown_kind(state: &std::path::Path) -> i64 {
+    let store = rusqlite::Connection::open(state.join("event_log.sqlite3"))
+        .expect("the store the first launch left");
+    let next_cursor: i64 = store
+        .query_row(
+            "SELECT value FROM mob_event_meta WHERE key = 'next_cursor'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("the journal's next cursor");
+    let (mob_id, bytes): (String, Vec<u8>) = store
+        .query_row(
+            "SELECT mob_id, event_json FROM mob_events
+             WHERE json_extract(CAST(event_json AS TEXT), '$.event.kind.type') IS NOT NULL
+             ORDER BY cursor DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("the journal's last event row");
+    let cursor = next_cursor + 4;
+    let mut row: Value = serde_json::from_slice(&bytes).expect("the stored row is JSON");
+    row["event"]["cursor"] = Value::from(cursor);
+    row["event"]["kind"] = json!({ "type": JOURNAL_KIND_OF_A_LATER_BUILD });
+    let appended = store
+        .execute(
+            "INSERT INTO mob_events (cursor, mob_id, event_json) VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                cursor,
+                mob_id,
+                serde_json::to_vec(&row).expect("encode the row")
+            ],
+        )
+        .expect("append the row of the unknown kind");
+    assert_eq!(appended, 1, "one row appended");
+    store
+        .execute(
+            "UPDATE mob_event_meta SET value = ?1 WHERE key = 'next_cursor'",
+            rusqlite::params![cursor + 1],
+        )
+        .expect("advance the journal's cursor");
+    cursor
+}
+
+/// How many rows the journal of the launch mob's store under `state` holds
+/// at `cursor`.
+fn journal_rows_at(state: &std::path::Path, cursor: i64) -> i64 {
+    rusqlite::Connection::open(state.join("event_log.sqlite3"))
+        .expect("the launch mob's store")
+        .query_row(
+            "SELECT COUNT(*) FROM mob_events WHERE cursor = ?1",
+            rusqlite::params![cursor],
+            |row| row.get(0),
+        )
+        .expect("count the journal's rows at the cursor")
+}
+
+/// The refusal of a start over a journal whose row at `cursor` this build
+/// cannot decode: the check of the state directory refuses, and its text is
+/// the store's own, with the decode's words and the row's cursor last.
+fn assert_refused_for_the_journal_row(
+    launch: &str,
+    code: i64,
+    text: &str,
+    state: &std::path::Path,
+    cursor: i64,
+) {
+    assert_eq!(code, -32014, "{launch}: {text}");
+    assert!(
+        text.starts_with(&format!(
+            "cannot check state directory {} before startup ({}): ",
+            state.display(),
+            state.join("event_log.sqlite3").display()
+        )),
+        "{launch}: the check of the state directory refuses the start: {text}"
+    );
+    assert!(
+        text.contains(JOURNAL_KIND_OF_A_LATER_BUILD),
+        "{launch}: the refusal carries the decode's own text: {text}"
+    );
+    assert!(
+        text.ends_with(&format!("(journal row at cursor {cursor})")),
+        "{launch}: the refusal ends with the row's cursor: {text}"
+    );
+}
+
+/// A start over a launch mob's journal that holds a row this build cannot
+/// decode is refused before the mob is resumed, by the check of the state
+/// directory every persistent start makes, and the refusal carries the
+/// store's own text, which ends with the row's cursor: the row is found
+/// without reading the journal by hand. The gateway exits with status 1 and
+/// the row is still in the journal. Twice: a plain launch, and a launch with
+/// a roster provider.
+#[test]
+fn a_start_over_a_journal_row_this_build_cannot_decode_is_refused_with_the_rows_cursor() {
+    // A plain launch.
+    let mut first = Gateway::spawn();
+    first.init(json!({}));
+    let response = first.next("the legacy init response");
+    assert!(
+        response["result"]["http_base_url"].is_string(),
+        "{response}"
+    );
+    let state = first.state.path().to_path_buf();
+    shut_down(&mut first);
+    let cursor = append_a_journal_row_of_an_unknown_kind(&state);
+
+    let mut second = Gateway::spawn();
+    second.init_at(
+        json!({ "init_protocol": "accepted_then_settled", "init_id": "init-journal-row" }),
+        &state,
+    );
+    let (code, text) = init_refusal(&mut second);
+    assert_refused_for_the_journal_row("a plain launch", code, &text, &state, cursor);
+    assert_eq!(second.wait_exit().code(), Some(1));
+    assert_eq!(
+        journal_rows_at(&state, cursor),
+        1,
+        "a plain launch: the refused start left the row in the journal"
+    );
+
+    // A launch with a roster provider.
+    let mut first = Gateway::spawn();
+    let state = first.state.path().to_path_buf();
+    let settled = identity_first_init(&mut first, &state, "journal-row-roster-fresh");
+    assert_identity_bootstrap_ready(&settled);
+    shut_down_served(&mut first);
+    let cursor = append_a_journal_row_of_an_unknown_kind(&state);
+
+    let mut second = Gateway::spawn();
+    second.send(json!({
+        "jsonrpc": "2.0", "id": "init", "method": "meta/init",
+        "params": {
+            "init_protocol": "accepted_then_settled",
+            "init_id": "journal-row-roster-again",
+            "mob_config": IDENTITY_FIRST_MOB_CONFIG,
+            "persistent_state": state,
+            "has_roster_provider": true,
+            "runtime_options": { "demo_llm": true },
+        },
+    }));
+    let (code, text) = init_refusal(&mut second);
+    assert_refused_for_the_journal_row("a roster launch", code, &text, &state, cursor);
+    assert_eq!(second.wait_exit().code(), Some(1));
+    assert_eq!(
+        journal_rows_at(&state, cursor),
+        1,
+        "a roster launch: the refused start left the row in the journal"
+    );
 }
 
 /// A served gateway holds its state directory; a clean shutdown answers

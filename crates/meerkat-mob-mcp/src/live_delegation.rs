@@ -5641,10 +5641,6 @@ impl ExperimentalLiveDelegationCoordinator {
             .await;
     }
 
-    /// [`Self::narrate`] for a caller that already holds the channel's
-    /// delegation append lane. The machine refuses kinds that do not match
-    /// the item's schedule state and repeats of the last released kind; a
-    /// refusal is not an error here.
     /// Route one utterance continuation to its delegation's worker: steer a
     /// started worker now, hold it for a delegation still queued for a
     /// worker, and leave it an ordinary turn when the delegation has no live
@@ -6186,6 +6182,10 @@ impl ExperimentalLiveDelegationCoordinator {
         }
     }
 
+    /// [`Self::narrate`] for a caller that already holds the channel's
+    /// delegation append lane. The machine refuses kinds that do not match
+    /// the item's schedule state and repeats of the last released kind; a
+    /// refusal is not an error here.
     async fn narrate_on_held_lane(
         &self,
         subject: &NarrationSubject,

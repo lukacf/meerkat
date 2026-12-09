@@ -1439,7 +1439,7 @@ them.
   nothing was released and nothing was said, so the user heard the request
   acknowledged and then nothing, while the request was recorded as completed
   with a result still to deliver. What follows now depends on the request's
-  work item. Where the worker closed it as completed, the work was done and
+  work item. Where the item is closed as completed, the work was done and
   the request stays completed: the voice announces it as finished and gets
   `Voice request "<title>" was completed; the worker gave no further
   answer.` as its result, and so does a request that waited on it. In every

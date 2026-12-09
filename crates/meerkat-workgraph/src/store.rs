@@ -80,6 +80,16 @@ pub(crate) use attention_weighing::AttentionWitnessCondition;
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(unused_imports)]
 pub(crate) use attention_weighing::AttentionWitnessHoldRefusal;
+// How a call on the SQLite store is run: the store's operations are the
+// view's, on the thread that calls them, and the store hands each one to a
+// blocking thread.
+#[cfg(not(target_arch = "wasm32"))]
+mod sqlite_hand_over;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use sqlite_hand_over::OnThisThread;
+// The line the SQLite store writes when one of its calls was slow.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod slow_call;
 // What the rows of another module of this crate need to stand in for the
 // host's continuity witness with a witness of their own.
 #[cfg(test)]
@@ -5937,6 +5947,14 @@ pub(crate) mod wait_read_probe {
             WAIT_ROW_READS.with(|reads| reads.replace(0)),
         )
     }
+
+    /// Count on this thread what another thread counted: a store operation
+    /// that ran on a blocking thread is read by the row that awaited it.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn add((graph_reads, wait_table_reads): (usize, usize)) {
+        GRAPH_READS.with(|reads| reads.set(reads.get() + graph_reads));
+        WAIT_ROW_READS.with(|reads| reads.set(reads.get() + wait_table_reads));
+    }
 }
 
 fn execution_binding_key(
@@ -6439,6 +6457,10 @@ pub struct SqliteWorkGraphStore {
     /// with every event a write through it appends. `None` on the store
     /// itself. Set only by [`WorkGraphAttributedStore::for_actor`].
     actor: Option<WorkOwnerKey>,
+    /// When this store last said in the host's log that a call was slow.
+    /// Shared with every view, so that the store and its views write that
+    /// line as one.
+    slow_calls: Arc<slow_call::SlowCallNotices>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -6450,6 +6472,7 @@ impl SqliteWorkGraphStore {
             built_for_an_opted_in_host: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             wait_timer: WorkWaitTimerSlot::new(),
             actor: None,
+            slow_calls: Arc::new(slow_call::SlowCallNotices::new()),
         };
         let legacy_tables = pre_namespace_tables_with_rows(&store.path)?;
         if !legacy_tables.is_empty() {
@@ -6534,10 +6557,14 @@ impl SqliteWorkGraphStore {
         &self,
         f: impl FnOnce(&Connection) -> Result<T, WorkGraphError>,
     ) -> Result<T, WorkGraphError> {
+        // Declared first, so dropped last: the call is timed until its
+        // connection is closed, however it ends.
+        let times = slow_call::StoreCallTimes::begin(&self.path, &self.slow_calls, "read");
         let _guard = self.operation_guard()?;
         let mut conn =
             meerkat_sqlite::open(&self.path, meerkat_sqlite::ConnectionProfile::ReadOnly)
                 .map_err(|err| self.backing_store_unavailable(err))?;
+        times.opened();
         let tx = conn
             .transaction()
             .map_err(|err| WorkGraphError::Store(err.to_string()))?;
@@ -6552,6 +6579,7 @@ impl SqliteWorkGraphStore {
         meerkat_sqlite::preflight_lazy_domain_version(&tx, &WORKGRAPH_LAZY_STEPS).map_err(
             |err| workgraph_schema_error(err, |err| WorkGraphError::Store(err.to_string())),
         )?;
+        times.checked();
         let result = f(&tx)?;
         tx.commit()
             .map_err(|err| WorkGraphError::Store(err.to_string()))?;
@@ -6668,6 +6696,9 @@ impl SqliteWorkGraphStore {
         schema_preflight: &'static [&'static meerkat_sqlite::SchemaDomain],
         f: impl FnOnce(&mut Connection) -> Result<T, WorkGraphError>,
     ) -> Result<T, WorkGraphError> {
+        // Declared first, so dropped last: the call is timed until its
+        // connection is closed, however it ends.
+        let times = slow_call::StoreCallTimes::begin(&self.path, &self.slow_calls, "write");
         // Per-operation fence guard: lives exactly as long as the connection
         // it admits.
         let _guard = self.operation_guard()?;
@@ -6681,6 +6712,7 @@ impl SqliteWorkGraphStore {
             &[&WORKGRAPH_LAZY_STEPS],
         )
         .map_err(|err| workgraph_schema_error(err, |err| self.backing_store_unavailable(err)))?;
+        times.opened();
         let version = meerkat_sqlite::domain_version(&conn, WORKGRAPH_DOMAIN.name)
             .map_err(|err| WorkGraphError::Store(err.to_string()))?;
         if !is_current_workgraph_version(version) {
@@ -6689,6 +6721,7 @@ impl SqliteWorkGraphStore {
                 WORKGRAPH_DOMAIN.supported_version(),
             )));
         }
+        times.checked();
         f(&mut conn)
     }
 }
@@ -7015,9 +7048,12 @@ impl SqliteWorkGraphStore {
     }
 }
 
+// The store's operations, on the thread that calls them: what the store
+// hands to a blocking thread (`sqlite_hand_over`). No operation here waits
+// for a wake.
 #[cfg(not(target_arch = "wasm32"))]
 #[async_trait]
-impl WorkGraphStore for SqliteWorkGraphStore {
+impl WorkGraphStore for OnThisThread<'_> {
     fn kind(&self) -> WorkGraphStoreKind {
         WorkGraphStoreKind::Sqlite
     }
@@ -9187,7 +9223,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         &self,
     ) -> Option<crate::attention_turn_start::AttentionLedgerHandle<'_>> {
         Some(crate::attention_turn_start::AttentionLedgerHandle::new(
-            self,
+            self.0,
         ))
     }
 
@@ -9331,7 +9367,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
     }
 
     fn attributed(&self) -> Option<&dyn WorkGraphAttributedStore> {
-        Some(self)
+        Some(self.0)
     }
 }
 
@@ -9348,6 +9384,7 @@ impl WorkGraphAttributedStore for SqliteWorkGraphStore {
             // timer as a write through the handle does.
             wait_timer: self.wait_timer.clone(),
             actor: Some(actor),
+            slow_calls: Arc::clone(&self.slow_calls),
         })
     }
 
@@ -9355,6 +9392,34 @@ impl WorkGraphAttributedStore for SqliteWorkGraphStore {
         self.actor.as_ref()
     }
 
+    async fn list_public_event_records(
+        &self,
+        filter: WorkGraphEventFilter,
+    ) -> Result<Vec<WorkGraphEventRecord>, WorkGraphError> {
+        sqlite_hand_over::hand_over(self, move |store| {
+            sqlite_hand_over::answered(store.list_public_event_records(filter))
+        })
+        .await
+    }
+
+    async fn list_public_event_records_for_reader(
+        &self,
+        filter: WorkGraphEventFilter,
+        reader: &crate::WorkGraphAudienceGrant,
+    ) -> Result<Vec<WorkGraphEventRecord>, WorkGraphError> {
+        let reader = reader.clone();
+        sqlite_hand_over::hand_over(self, move |store| {
+            sqlite_hand_over::answered(store.list_public_event_records_for_reader(filter, &reader))
+        })
+        .await
+    }
+}
+
+// The two reads of event records, on the thread that calls them: what the
+// attributed face above hands to a blocking thread, and what the view's
+// own reads call.
+#[cfg(not(target_arch = "wasm32"))]
+impl OnThisThread<'_> {
     async fn list_public_event_records(
         &self,
         filter: WorkGraphEventFilter,

@@ -385,9 +385,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     that item alone with everything that blocks it and everything it
     blocks, across goals. The picture opens as Fit shows it. On a pane too
     narrow to hold the drawer beside the picture (under 900 px) the drawer
-    closes as the picture opens. The keyboard focus follows: to the item's
-    card, or to the drawer where one opens with the picture. A click on a
-    card, or Enter on it, opens that item's drawer again. Fit shows the
+    closes as the picture opens. "Back to all work" returns, with the item
+    brought back into view. The keyboard focus follows each way: to the
+    item's card, or to the drawer where one opens with the picture. A click
+    on a card, or Enter on it, opens that item's drawer again. Fit shows the
     whole picture down to a quarter of full size, and the top of a picture
     that is taller than that. The wheel scrolls
     the picture, and zooms with Ctrl or Cmd held; the plain wheel zoomed

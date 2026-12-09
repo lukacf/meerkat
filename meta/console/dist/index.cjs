@@ -54464,7 +54464,7 @@ var GraphView = import_react48.default.forwardRef(function GraphView2(props, ref
     setViewport((current) => zoomAt(current, factor, size.width / 2, size.height / 2), true);
   }, [setViewport, size.width, size.height]);
   const reveal = import_react48.default.useCallback((id) => {
-    const box = boxesRef.current.get(id);
+    const box = layoutRef.current.nodes.get(id) ?? boxesRef.current.get(id);
     if (!box || size.width <= 0) return;
     setViewport((current) => revealViewport(current, { x: box.x, y: box.y, w: Math.max(box.w, 24 / current.scale), h: Math.max(box.h, 24 / current.scale) }, size.width, size.height), false);
   }, [setViewport, size.width, size.height]);
@@ -90518,17 +90518,22 @@ function WorkGraphGraphView({
   const shownFocus = import_react93.default.useRef(null);
   import_react93.default.useEffect(() => {
     if (shownFocus.current === focusKey) return void 0;
+    const from = shownFocus.current;
     const leaving = focusKey === null;
     shownFocus.current = focusKey;
+    const focusLost = () => typeof document !== "undefined" && (document.activeElement === null || document.activeElement === document.body);
     if (leaving) {
       graphRef.current?.fit();
-      if (selectedId) pendingReveal.current = selectedId;
+      const back = selectedId ?? (from && graph.nodes.some((node2) => node2.id === from) ? from : null);
+      if (back) {
+        pendingReveal.current = back;
+        if (focusLost()) graphRef.current?.focusNode(back);
+      }
       return void 0;
     }
     const show = () => {
       graphRef.current?.fitAll();
-      const focusLost = typeof document !== "undefined" && (document.activeElement === null || document.activeElement === document.body);
-      if (focusLost) graphRef.current?.focusNode(focusKey);
+      if (focusLost()) graphRef.current?.focusNode(focusKey);
     };
     show();
     if (typeof requestAnimationFrame !== "function") return void 0;
@@ -101999,7 +102004,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "5406e3562537".trim() : "";
+  const named = true ? "abdd2d3c328c".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

@@ -1016,26 +1016,36 @@ export function WorkGraphGraphView({
   const shownFocus = React.useRef<string | null>(null);
   React.useEffect(() => {
     if (shownFocus.current === focusKey) return undefined;
+    const from = shownFocus.current;
     const leaving = focusKey === null;
     shownFocus.current = focusKey;
+    // The button that was pressed is gone when the other picture is shown,
+    // and the keyboard focus went with it: "Back to all work" stood in the
+    // bar of the picture that was left; "Show its dependencies" in a drawer
+    // that gave way, or that stays and no longer offers it for the item the
+    // picture is of. A card takes the lost focus, as when a drawer is
+    // closed, so Enter opens that item's drawer again. A focus that rests on
+    // something that is still there (a control, a drawer that was just
+    // built) is left alone.
+    const focusLost = () => typeof document !== "undefined"
+      && (document.activeElement === null || document.activeElement === document.body);
     if (leaving) {
       graphRef.current?.fit();
-      if (selectedId) pendingReveal.current = selectedId;
+      // The item the person came from: the one whose drawer is open, else
+      // the one the picture was of, whose drawer gave way to it or was
+      // closed there.
+      const back = selectedId ?? (from && graph.nodes.some((node) => node.id === from) ? from : null);
+      if (back) {
+        pendingReveal.current = back;
+        if (focusLost()) graphRef.current?.focusNode(back);
+      }
       return undefined;
     }
-    // The button that was pressed is gone when the picture is shown: the
-    // drawer that held it gave way, or it stays and no longer offers a
-    // button for the item the picture is of. The keyboard focus went with
-    // it. The item's own card takes the focus, as when a drawer is closed,
-    // so Enter opens the drawer again. A focus that rests on something that
-    // is still there (a control, a drawer that was just built) is left
-    // alone. A view that was just built draws its cards a frame later: the
-    // frames below try again.
+    // A view that was just built draws its cards a frame later: the frames
+    // below fit and hand the focus over again.
     const show = () => {
       graphRef.current?.fitAll();
-      const focusLost = typeof document !== "undefined"
-        && (document.activeElement === null || document.activeElement === document.body);
-      if (focusLost) graphRef.current?.focusNode(focusKey);
+      if (focusLost()) graphRef.current?.focusNode(focusKey);
     };
     show();
     if (typeof requestAnimationFrame !== "function") return undefined;

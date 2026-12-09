@@ -718,13 +718,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   read; where a refresh was asked for during it (the page became visible
   again, or a host asked), its refusal was shown while the list was read
   once more, with the same dead buttons, and that is repaired with it.
-  Left as it was: a reply whose answer was lost reads as not confirmed at
-  once, and so does a retry of it that was not sent, and until the list
-  has been read again the buttons of such a card do nothing. On a slow
-  read the words of a refusal that waits come as late as the read. A host
-  that embeds the Console's question set or alert resource (the
-  `console-core` package of this repository) sees the decision's `phase`
-  stay `submitting` until then, and `refused` after it.
+  The same is repaired for a reply whose answer was lost, and for a retry
+  of it that was not sent: the card read "Not confirmed" at once, with
+  buttons that did nothing until the list had been read again, and it now
+  reads as sending until then. Where that read fails too, as it often does
+  when an answer is lost, the list is out of date and nothing is sent on
+  it: a card that says "Not confirmed" then offers no button until a read
+  succeeds, where it offered buttons that did nothing. On a slow read the
+  words of a refusal that waits, and "Not confirmed", come as late as the
+  read. A host that embeds the Console's question set or alert resource
+  (the `console-core` package of this repository) sees the decision's
+  `phase` stay `submitting` until then, and `refused` or `failed` after
+  it.
 
 - **A scheduled fire addressed to a member by name is read against the
   member that holds the name now.** A launch reads such a fire against its

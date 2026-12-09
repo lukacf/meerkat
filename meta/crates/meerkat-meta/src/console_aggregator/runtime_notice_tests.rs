@@ -4664,10 +4664,16 @@ async fn a_block_compacted_below_a_passs_place_leaves_the_place() -> ConsoleLogR
     );
     log.commit_of_the_other_connection(&session).await?;
     let observed = observe(&aggregator, &session).await?;
-    assert_eq!(
-        log.pages_read()?,
-        vec![Some(first.observed_through)],
-        "delta rows the console's own compaction removed do not cost the pass its place"
+    // Behind the place lie the complete row and, after it, nothing of the
+    // member: the pass may ask for a page after each.
+    let pages = log.pages_read()?;
+    assert!(
+        !pages.is_empty()
+            && pages
+                .iter()
+                .all(|after| after.is_some_and(|after| after >= first.observed_through)),
+        "delta rows the console's own compaction removed do not cost the pass its place: \
+         {pages:?}"
     );
     assert_eq!(
         observed.assistant_frontier,
@@ -4847,6 +4853,94 @@ async fn a_pass_another_connection_commits_under_goes_on() -> ConsoleLogResult<(
     assert!(
         !pages.is_empty() && pages.iter().all(Option::is_some),
         "and it read the member's frames only behind its place: {pages:?}"
+    );
+    runtime.mob_handle().stop().await?;
+    Ok(())
+}
+
+/// The two changes together, as a gateway beside another holder of its
+/// console log file meets them: a forced pass of a session nothing moved
+/// in, after a commit of another connection that stored nothing of the
+/// session's member. The pass keeps its place and what it verified there,
+/// reads its member's status and ends: no document, and no page of the
+/// member's frames from the first.
+///
+/// RED before a pass kept its place: the commit drops what the pass
+/// verified, and the pass reads the session's whole document.
+#[tokio::test]
+async fn a_forced_pass_of_an_unchanged_session_ends_early_after_another_connections_commit()
+-> ConsoleLogResult<()> {
+    let durable: Arc<dyn meerkat_runtime::RuntimeStore> =
+        Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
+    let (_temp, runtime, service) = super::tests::build_stress_runtime_with_durable_runtime_store(
+        0,
+        Duration::ZERO,
+        Some(durable.clone()),
+    )
+    .await;
+    let session = SessionId::new();
+    super::tests::commit_fixture_session_boundary(
+        durable.as_ref(),
+        &session.to_string(),
+        "committed",
+    )
+    .await;
+    let dir = tempfile::tempdir()?;
+    let log = SharedSqliteLog::open(dir.path().join("console.sqlite"))?;
+    let aggregator = MetaConsoleAggregator::new(log.clone());
+    let target = AttemptReadFixture::register(&aggregator, &runtime, &session)?;
+    // Built once: a message made again carries another creation time, and
+    // is another document.
+    let document = event_pass_page(&session)?;
+    let status_reads = Arc::new(AtomicUsize::new(0));
+    let pass = || {
+        script_backfill_pages(&service, [Some(document.clone())]);
+        let status_reads = status_reads.clone();
+        backfill_one_session_history_with_refresh_observer(
+            aggregator.inner.clone(),
+            target.clone(),
+            true,
+            move |_, _, _, _| {
+                status_reads.fetch_add(1, Ordering::SeqCst);
+                Box::pin(std::future::ready(RefreshGate::Settled))
+            },
+        )
+    };
+    // Until a pass stores nothing: nothing of the session has moved since
+    // its last pass then.
+    for _ in 0..4 {
+        let newest = log.held.latest_cursor().await?;
+        pass().await?;
+        if log.held.latest_cursor().await? == newest {
+            break;
+        }
+    }
+    let documents = service.read_calls();
+    pass().await?;
+    assert_eq!(
+        service.read_calls(),
+        documents,
+        "precondition: a forced pass of the session as it stands reads no document"
+    );
+    log.pages_read()?;
+
+    log.commit_of_the_other_connection(&session).await?;
+    let statuses = status_reads.load(Ordering::SeqCst);
+    pass().await?;
+    assert_eq!(
+        service.read_calls(),
+        documents,
+        "the pass after a commit of another connection reads no document"
+    );
+    assert_eq!(
+        status_reads.load(Ordering::SeqCst),
+        statuses + 1,
+        "it asks for its member's status once"
+    );
+    let pages = log.pages_read()?;
+    assert!(
+        pages.iter().all(Option::is_some),
+        "and it reads no page of its member's frames from the first: {pages:?}"
     );
     runtime.mob_handle().stop().await?;
     Ok(())

@@ -704,11 +704,17 @@ impl MaterializePreflightProbe for ScriptedPreflightProbe {
 /// call typed. Everything the materialize/release arc touches delegates; only
 /// the logical create operation is intercepted, regardless of which exact
 /// actor/boundary-aware trait entry point carries it.
+pub type MemberBuildCustomizer =
+    Arc<dyn Fn(&mut meerkat_core::service::SessionBuildOptions) + Send + Sync>;
+
 pub struct FailingOnceSessionService {
     inner: Arc<dyn meerkat_mob::MobSessionService>,
     fail_create_call: Option<u64>,
     create_calls: AtomicU64,
     failed_once: AtomicBool,
+    /// The error the next create answers instead of reaching the inner
+    /// service, once ([`Self::fail_next_create_with`]).
+    next_create_error: std::sync::Mutex<Option<fn() -> meerkat_core::service::SessionError>>,
     corrupt_create_result_call: Option<u64>,
     corrupted_create_result_once: AtomicBool,
     actual_session_id: std::sync::Mutex<Option<meerkat_core::SessionId>>,
@@ -718,6 +724,7 @@ pub struct FailingOnceSessionService {
     fail_projection_drain: bool,
     projection_drain_failed_once: AtomicBool,
     recorded_creates: std::sync::Mutex<Vec<RecordedMemberCreate>>,
+    build_customizer: std::sync::Mutex<Option<MemberBuildCustomizer>>,
     recorded_instruction_records: std::sync::Mutex<Vec<RecordedInstructionRecord>>,
     instruction_record_gate: std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     instruction_records_held: AtomicU64,
@@ -829,6 +836,7 @@ impl FailingOnceSessionService {
             fail_create_call,
             create_calls: AtomicU64::new(0),
             failed_once: AtomicBool::new(false),
+            next_create_error: std::sync::Mutex::new(None),
             corrupt_create_result_call,
             corrupted_create_result_once: AtomicBool::new(false),
             actual_session_id: std::sync::Mutex::new(None),
@@ -838,6 +846,7 @@ impl FailingOnceSessionService {
             fail_projection_drain,
             projection_drain_failed_once: AtomicBool::new(false),
             recorded_creates: std::sync::Mutex::new(Vec::new()),
+            build_customizer: std::sync::Mutex::new(None),
             recorded_instruction_records: std::sync::Mutex::new(Vec::new()),
             instruction_record_gate: std::sync::Mutex::new(None),
             instruction_records_held: AtomicU64::new(0),
@@ -852,6 +861,17 @@ impl FailingOnceSessionService {
             runtime_turn_refusals_remaining: AtomicU64::new(0),
             runtime_turns_refused: AtomicU64::new(0),
         })
+    }
+
+    /// Answer the next create with `make`'s error instead of reaching the
+    /// inner service, once: a create the session service cannot serve now.
+    /// The inner service sees nothing of that create, so what the stores
+    /// hold of it afterwards is what its caller prepared before it asked.
+    pub fn fail_next_create_with(&self, make: fn() -> meerkat_core::service::SessionError) {
+        *self
+            .next_create_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(make);
     }
 
     /// Answer the next `count` runtime turns with a refused reasoning effort
@@ -933,7 +953,16 @@ impl FailingOnceSessionService {
             .clone()
     }
 
-    fn record_create(&self, req: &meerkat_core::service::CreateSessionRequest) {
+    /// Host-owned build inputs, forwarded through the real factory unchanged.
+    /// Only test fixtures opt into this hook; no authority is forged here.
+    pub fn set_build_customizer(&self, customizer: MemberBuildCustomizer) {
+        *self.build_customizer.lock().unwrap() = Some(customizer);
+    }
+
+    fn record_create(&self, req: &mut meerkat_core::service::CreateSessionRequest) {
+        if let Some(customizer) = self.build_customizer.lock().unwrap().as_ref() {
+            customizer(req.build.as_mut().expect("member create has build options"));
+        }
         self.recorded_creates
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1086,6 +1115,14 @@ impl FailingOnceSessionService {
 
     fn begin_create_call(&self) -> Result<u64, meerkat_core::service::SessionError> {
         let call = self.create_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(make) = self
+            .next_create_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            return Err(make());
+        }
         if self.fail_create_call == Some(call) && !self.failed_once.swap(true, Ordering::SeqCst) {
             return Err(meerkat_core::service::SessionError::FailedWithData {
                 message: format!("injected test create_session call {call} failure"),
@@ -1127,7 +1164,8 @@ impl meerkat_core::service::SessionService for FailingOnceSessionService {
         &self,
         req: meerkat_core::service::CreateSessionRequest,
     ) -> Result<meerkat_core::RunResult, meerkat_core::service::SessionError> {
-        self.record_create(&req);
+        let mut req = req;
+        self.record_create(&mut req);
         let call = self.begin_create_call()?;
         let result = self.inner.create_session(req).await?;
         Ok(self.finish_create_call(call, result))
@@ -1475,7 +1513,8 @@ impl meerkat_mob::MobSessionService for FailingOnceSessionService {
         &self,
         req: meerkat_core::service::CreateSessionRequest,
     ) -> Result<meerkat_core::RunResult, meerkat_core::service::SessionError> {
-        self.record_create(&req);
+        let mut req = req;
+        self.record_create(&mut req);
         let call = self.begin_create_call()?;
         let result = self
             .inner
@@ -1490,7 +1529,8 @@ impl meerkat_mob::MobSessionService for FailingOnceSessionService {
         resume_preparation: Option<meerkat_mob::SessionResumePreparationReceipt>,
         actor_witness_slot: &meerkat_session::LiveSessionActorWitnessSlot,
     ) -> Result<meerkat_core::RunResult, meerkat_core::service::SessionError> {
-        self.record_create(&req);
+        let mut req = req;
+        self.record_create(&mut req);
         let call = self.begin_create_call()?;
         let result = self
             .inner
@@ -1508,7 +1548,8 @@ impl meerkat_mob::MobSessionService for FailingOnceSessionService {
         req: meerkat_core::service::CreateSessionRequest,
         authorization: meerkat_runtime::ArchivedSessionActorMaterializationAuthorization,
     ) -> Result<meerkat_core::RunResult, meerkat_core::service::SessionError> {
-        self.record_create(&req);
+        let mut req = req;
+        self.record_create(&mut req);
         let call = self.begin_create_call()?;
         let result = self
             .inner
@@ -1522,7 +1563,8 @@ impl meerkat_mob::MobSessionService for FailingOnceSessionService {
         req: meerkat_core::service::CreateSessionRequest,
         authorization: meerkat_runtime::ArchivedSessionActorMaterializationAuthorization,
     ) -> Result<meerkat_core::RunResult, meerkat_core::service::SessionError> {
-        self.record_create(&req);
+        let mut req = req;
+        self.record_create(&mut req);
         let call = self.begin_create_call()?;
         let result = self
             .inner
@@ -1541,7 +1583,8 @@ impl meerkat_mob::MobSessionService for FailingOnceSessionService {
         resume_preparation: meerkat_mob::SessionResumePreparationReceipt,
         actor_witness_slot: &meerkat_session::LiveSessionActorWitnessSlot,
     ) -> Result<meerkat_core::RunResult, meerkat_core::service::SessionError> {
-        self.record_create(&req);
+        let mut req = req;
+        self.record_create(&mut req);
         let call = self.begin_create_call()?;
         let result = self
             .inner

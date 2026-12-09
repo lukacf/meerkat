@@ -4049,6 +4049,8 @@ rkat --realm team-alpha mob bind-host release-triage \
 rkat --realm team-alpha mob hosts release-triage --json
 ```
 
+The address of a starting member host refuses connections until the host is ready; its descriptor is written before that, so an immediate bind can return `HostUnreachable` (`host_unavailable`): nothing was sent, and the bind can be retried once the host listens.
+
 If `bind-host` cannot connect to the descriptor's address (nothing listens
 there, the host does not answer within the send's wait, or the address has no
 port), nothing was sent to the host. The command fails with `host_unavailable`,
@@ -4074,6 +4076,23 @@ live-channel operations for the members placed on that host are refused. Run
 process restarts first, it takes the revoke up again by itself and retries it
 until it goes through, pausing longer between tries (up to one minute) while
 the host stays unreachable. No command gives a started revoke up.
+
+That retry waits only for a host whose address takes no connection. A host
+that takes the connection and does not answer leaves the revoke's outcome
+unknown, and the mob's actor stops, at a start as for a caller: about 30
+seconds after each start of the controlling process, for as long as the host
+hangs. End the hung host process. Its address then refuses connections, the mob
+runs, and the revoke stays started until the host answers.
+
+A mob that is stopped or completed keeps its bound hosts. `revoke-host` works
+on a stopped mob as on a running one: the host is revoked and the mob stays
+stopped. A controlling process that restarts with a revoke still started
+finishes it while the mob is stopped, before anyone resumes the mob. A
+completed mob takes no `revoke-host`: the command is refused (`invalid state
+transition: Completed -> Running`) before anything is recorded or sent, and the
+host stays bound. Free its host by destroying the mob, or by resetting the mob
+and running `revoke-host` then. A destroy of a stopped or of a completed mob
+revokes its bound hosts first.
 
 The same holds for every command a mob sends to a member host or to an
 external member: one whose send made no connection is reported as not sent. A

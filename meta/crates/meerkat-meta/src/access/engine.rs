@@ -547,6 +547,54 @@ pub(crate) fn principal_may_perform_on_some_agent(
     !denied_on_every_agent && principal_may_perform(config, principal, action)
 }
 
+/// True when the principal could perform `action` on at least one agent of
+/// the mob `mob`, as far as the rules alone tell: some allow rule that
+/// matches the principal (by subject or group) names the action and selects
+/// that mob ([`AccessRule::selects_mob`]: an allow that lists no `mobs`
+/// selects the default mob, one that lists mobs selects those), and no deny
+/// rule without a resource selector names the action for the principal.
+///
+/// It is [`principal_may_perform_on_some_agent`] for one mob. No allow's
+/// `agents`, `roles` or `match_labels` is read, and no deny that has a
+/// selector. So the answer may be true for a principal no agent of the mob
+/// is given to, and is never false for a principal some agent of the mob is
+/// given to: an agent is given by an allow that selects its mob, and under
+/// no deny without a selector. An administrator is never denied. Always
+/// true when enforcement is disabled. Per-resource checks still apply at
+/// call time.
+pub(crate) fn principal_may_perform_on_some_agent_of_mob(
+    config: &AccessControlConfig,
+    principal: &AccessPrincipal,
+    action: &str,
+    mob: &AccessResourceMob<'_>,
+) -> bool {
+    if !config.enabled {
+        return true;
+    }
+    if let Some(subject) = principal.subject.as_deref()
+        && config.admins.iter().any(|admin| admin == subject)
+    {
+        return true;
+    }
+    let names_the_action_for_the_principal = |rule: &AccessRule| {
+        rule.actions
+            .iter()
+            .any(|pattern| action_matches(pattern, action))
+            && subject_matches(rule, principal)
+    };
+    let denied_on_every_agent = config.rules.iter().any(|rule| {
+        matches!(rule.effect, AccessEffect::Deny)
+            && !rule.has_resource_selector()
+            && names_the_action_for_the_principal(rule)
+    });
+    !denied_on_every_agent
+        && config.rules.iter().any(|rule| {
+            matches!(rule.effect, AccessEffect::Allow)
+                && names_the_action_for_the_principal(rule)
+                && rule.selects_mob(mob)
+        })
+}
+
 /// The names the allow rules that name `action` for `principal` list in
 /// `agents`, `"*"` left out, in rule order.
 ///
@@ -1847,6 +1895,169 @@ mod tests {
         assert!(
             given > 0 && over_listed > 0 && not_listed > 0,
             "given {given}, over-listed {over_listed}, not listed {not_listed}"
+        );
+    }
+
+    /// The coarse answer for one mob: an allow gives its action on some
+    /// agent of the mobs it selects, whatever else it selects. An allow
+    /// that lists no mob selects the default mob, and one that lists mobs
+    /// selects those: one by its id, or every mob with `"*"`.
+    #[test]
+    fn an_allow_gives_its_action_on_some_agent_of_the_mobs_it_selects() {
+        let bob = principal("bob@example.test", &[]);
+        let launch = AccessResourceMob::Default(Some("launch-mob"));
+        let another = AccessResourceMob::Other("another-mob");
+        let third = AccessResourceMob::Other("a-third-mob");
+        let in_the_mob = |rules: Vec<AccessRule>, mob: &AccessResourceMob<'_>| {
+            principal_may_perform_on_some_agent_of_mob(&config_with_rules(rules), &bob, MANAGE, mob)
+        };
+
+        assert!(!in_the_mob(vec![], &launch), "no rule gives nothing");
+        assert!(
+            !in_the_mob(vec![allow_of("views", "agent.view")], &launch),
+            "an allow of another action gives nothing"
+        );
+        let [by_name, by_role, by_label, of_another_mob, of_every_mob] =
+            with_each_selector(&allow_of("manages-some", MANAGE));
+        for allow in [allow_of("manages", MANAGE), by_name, by_role, by_label] {
+            assert!(
+                in_the_mob(vec![allow.clone()], &launch),
+                "an allow that lists no mob is the default mob's: {allow:?}"
+            );
+            assert!(
+                !in_the_mob(vec![allow.clone()], &another),
+                "and no other mob's: {allow:?}"
+            );
+        }
+        assert!(in_the_mob(vec![of_another_mob.clone()], &another));
+        assert!(
+            !in_the_mob(vec![of_another_mob.clone()], &launch)
+                && !in_the_mob(vec![of_another_mob], &third),
+            "an allow that lists a mob gives nothing in any other"
+        );
+        for mob in [&launch, &another, &third] {
+            assert!(in_the_mob(vec![of_every_mob.clone()], mob), "{mob:?}");
+        }
+
+        // The default mob is selected by its id too, where the host knows
+        // it. Where it does not, an allow that lists an id gives nothing
+        // there, and one that lists no mob still does.
+        let of_the_launch_mob = AccessRule {
+            mobs: vec!["launch-mob".to_string()],
+            ..allow_of("manages-the-launch-mob", MANAGE)
+        };
+        let of_no_known_id = AccessResourceMob::Default(None);
+        assert!(in_the_mob(vec![of_the_launch_mob.clone()], &launch));
+        assert!(!in_the_mob(vec![of_the_launch_mob.clone()], &another));
+        assert!(!in_the_mob(vec![of_the_launch_mob], &of_no_known_id));
+        assert!(in_the_mob(
+            vec![allow_of("manages", MANAGE)],
+            &of_no_known_id
+        ));
+
+        // A deny with no selector takes the action in every mob; one that
+        // has a selector is not read.
+        let allowed_everywhere = AccessRule {
+            mobs: vec!["*".to_string()],
+            ..allow_of("manages-everywhere", MANAGE)
+        };
+        for mob in [&launch, &another] {
+            assert!(
+                !in_the_mob(
+                    vec![allowed_everywhere.clone(), deny_of("no-manage", MANAGE)],
+                    mob
+                ),
+                "{mob:?}"
+            );
+            for deny in with_each_selector(&deny_of("no-manage-of-some", MANAGE)) {
+                assert!(
+                    in_the_mob(vec![allowed_everywhere.clone(), deny.clone()], mob),
+                    "a deny that selects is not read: {deny:?} in {mob:?}"
+                );
+            }
+        }
+    }
+
+    /// The answer for one mob never under-admits: wherever the full
+    /// decision gives a principal the action on an agent of a mob, the
+    /// answer for that mob is true. Every pair of one allow and one deny or
+    /// none, each with no selector and with each kind of selector, for a
+    /// named person, an administrator and a caller with no token, over
+    /// agents of the default mob and of another mob.
+    #[test]
+    fn the_answer_for_a_mob_is_true_wherever_the_full_decision_gives_an_agent_of_that_mob() {
+        let labels = BTreeMap::from([("team".to_string(), "blue".to_string())]);
+        let mobs = [
+            AccessResourceMob::Default(Some("launch-mob")),
+            AccessResourceMob::Other("another-mob"),
+        ];
+        let mut agents = Vec::new();
+        for mob in mobs {
+            for identity in ["scout", "ledger"] {
+                for role in [None, Some("worker")] {
+                    agents.push(
+                        AccessResource {
+                            identity: Some(identity),
+                            role,
+                            labels: Some(&labels),
+                            ..AccessResource::default()
+                        }
+                        .in_mob(mob),
+                    );
+                }
+            }
+        }
+        let allows: Vec<AccessRule> = std::iter::once(allow_of("allow", MANAGE))
+            .chain(with_each_selector(&allow_of("allow", MANAGE)))
+            .collect();
+        let denies: Vec<Option<AccessRule>> = [None, Some(deny_of("deny", MANAGE))]
+            .into_iter()
+            .chain(
+                with_each_selector(&deny_of("deny", MANAGE))
+                    .into_iter()
+                    .map(Some),
+            )
+            .collect();
+        let callers = [
+            principal("bob@example.test", &[]),
+            principal("root@example.test", &[]),
+            AccessPrincipal::anonymous(),
+        ];
+
+        let (mut given, mut over_admitted, mut not_admitted) = (0, 0, 0);
+        for allow in &allows {
+            for deny in &denies {
+                let config =
+                    config_with_rules(std::iter::once(allow.clone()).chain(deny.clone()).collect());
+                for caller in &callers {
+                    for mob in mobs {
+                        let given_an_agent =
+                            agents.iter().filter(|agent| agent.mob == mob).any(|agent| {
+                                evaluate_access(&config, caller, MANAGE, agent).is_allow()
+                            });
+                        let admitted = principal_may_perform_on_some_agent_of_mob(
+                            &config, caller, MANAGE, &mob,
+                        );
+                        assert!(
+                            admitted || !given_an_agent,
+                            "under-admitted in {mob:?}: {caller:?} under {allow:?} and {deny:?}"
+                        );
+                        match (admitted, given_an_agent) {
+                            (true, true) => given += 1,
+                            (true, false) => over_admitted += 1,
+                            (false, _) => not_admitted += 1,
+                        }
+                    }
+                }
+            }
+        }
+        // Each side of the answer is met: a principal given an agent of the
+        // mob, one the answer is true for while a deny with a selector
+        // leaves it no agent of the mob here, and one the answer is false
+        // for.
+        assert!(
+            given > 0 && over_admitted > 0 && not_admitted > 0,
+            "given {given}, over-admitted {over_admitted}, not admitted {not_admitted}"
         );
     }
 

@@ -137,6 +137,29 @@ impl StoredHost {
         Arc<meerkat_runtime::MeerkatMachine>,
         T,
     ) {
+        self.spec_over_with_room(Self::LIVE_SESSIONS, prepare)
+    }
+
+    /// How many sessions the session service of a launch keeps live at
+    /// once. The launch mob and every mob the set serves beside it share
+    /// them: a seated member holds one from its spawn until its mob
+    /// releases it, and a member's turn holds one while it runs.
+    pub(crate) const LIVE_SESSIONS: usize = 8;
+
+    /// [`Self::spec_over`] for a launch whose session service keeps
+    /// `live_sessions` sessions live at once, for a row that seats more
+    /// members in one launch than [`Self::LIVE_SESSIONS`] and is not about
+    /// that limit.
+    pub(crate) fn spec_over_with_room<T>(
+        &self,
+        live_sessions: usize,
+        prepare: impl FnOnce(&FactoryAgentBuilder) -> T,
+    ) -> (
+        MobBootstrapSpec,
+        Sessions,
+        Arc<meerkat_runtime::MeerkatMachine>,
+        T,
+    ) {
         let machine = Arc::new(
             meerkat_runtime::MeerkatMachine::persistent(
                 Arc::clone(&self.runtime_store),
@@ -155,7 +178,7 @@ impl StoredHost {
         let sessions: Arc<meerkat_store::MemoryStore> = Arc::clone(&self.sessions);
         let service = Arc::new(meerkat_session::PersistentSessionService::new(
             builder,
-            8,
+            live_sessions,
             sessions,
             Arc::clone(&self.runtime_store),
             Arc::clone(&self.blobs),

@@ -618,6 +618,18 @@ check "lint-env-missing: an ACTIONLINT that is no executable is refused" exit_is
 check "lint-env-missing: and named" has_line stderr "workflow-lint: ACTIONLINT=$TEST_ROOT/no-such-binary is not an executable"
 check "lint-env-missing: the binary on PATH is not used instead" never_ran
 
+# The lint reads a workflow file with mapfile, which Bash has had since 4.0
+# (macOS ships 3.2 as /bin/bash). A bash without it checks nothing and says
+# so: here one with the builtin switched off, by a file bash reads before
+# the script.
+printf 'enable -n mapfile\n' > "$TEST_ROOT/no-mapfile.bash"
+run_lint lint-no-mapfile plain "$STANDINS/pinned" BASH_ENV="$TEST_ROOT/no-mapfile.bash"
+check "lint-no-mapfile: a bash without mapfile is refused with exit 2" exit_is 2
+check "lint-no-mapfile: it says what is missing and what the lint needs" \
+  grep -q -E '^workflow-lint: this bash, .+, has no mapfile: the lint needs Bash 4 or newer$' "$case_dir/stderr"
+check "lint-no-mapfile: it says nothing was checked" not_checked
+check "lint-no-mapfile: no binary ran" never_ran
+
 # No cache directory to look in (neither XDG_CACHE_HOME nor HOME): the
 # binary on PATH is still taken, and without one the refusal says so.
 run_lint lint-no-home plain "$STANDINS/pinned" HOME=

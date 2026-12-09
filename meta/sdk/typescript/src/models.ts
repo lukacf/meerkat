@@ -205,6 +205,27 @@ export function parseToolArtifactRef(raw: unknown): ToolArtifactRef {
   });
 }
 
+/**
+ * How a callback tool is offered to the member's model. `"deferred"` lets the
+ * tool wait behind the member's deferred tool catalog: its definition is sent
+ * to the model only after the model has found the tool with
+ * `tool_catalog_search` and loaded it with `tool_catalog_load`. `"inline"`
+ * sends the definition with every request, which is also what a tool that
+ * says nothing gets. It changes how the tool is offered, never who may use
+ * it.
+ */
+export type ToolDiscovery = "inline" | "deferred";
+
+/** Validate a {@link ToolDiscovery}; throws on any other value. */
+export function validateToolDiscovery(discovery: ToolDiscovery): ToolDiscovery {
+  if (discovery !== "inline" && discovery !== "deferred") {
+    throw new Error(
+      `discovery must be "inline" or "deferred", got ${JSON.stringify(discovery)}`,
+    );
+  }
+  return discovery;
+}
+
 /** The one origin a member auth binding may name. */
 export const CONFIGURED_AUTH_BINDING_ORIGIN = "configured" as const;
 
@@ -440,6 +461,9 @@ export class SessionBuildOptions {
    *
    * `options.inputSchema` is the JSON Schema for the tool arguments; when
    * omitted the gateway advertises the permissive `{"type": "object"}`.
+   * `options.discovery: "deferred"` lets the tool wait behind the member's
+   * deferred tool catalog (see {@link ToolDiscovery}); without it the tool is
+   * sent with every request, as before.
    */
   registerTool(
     name: string,
@@ -450,6 +474,8 @@ export class SessionBuildOptions {
       execution?: DetachedJobExecution;
       /** Installed artifact this handler came from; verified by the gateway. */
       artifact?: ToolArtifactRef;
+      /** Whether the tool may wait behind the deferred tool catalog. */
+      discovery?: ToolDiscovery;
     },
   ): void {
     if (typeof name !== "string") {
@@ -472,9 +498,11 @@ export class SessionBuildOptions {
     ) {
       throw new TypeError("execution must be a DetachedJobExecution");
     }
+    const discovery =
+      options?.discovery !== undefined ? validateToolDiscovery(options.discovery) : undefined;
     // Registering a name again replaces its handler AND all of its metadata:
     // a registration without an artifact never inherits the previous
-    // handler's artifact (or description, schema, execution).
+    // handler's artifact (or description, schema, execution, discovery).
     if (!this._tools.includes(name)) this._tools.push(name);
     this._toolDefs.delete(name);
     this._jobExecutions.delete(name);
@@ -483,7 +511,8 @@ export class SessionBuildOptions {
       options?.description !== undefined ||
       options?.inputSchema !== undefined ||
       options?.execution !== undefined ||
-      artifact !== undefined
+      artifact !== undefined ||
+      discovery !== undefined
     ) {
       const def: Record<string, unknown> = { name };
       if (options?.description !== undefined) def.description = options.description;
@@ -493,6 +522,7 @@ export class SessionBuildOptions {
         this._jobExecutions.set(name, options.execution);
       }
       if (artifact !== undefined) def.artifact = toolArtifactRefToWire(artifact);
+      if (discovery !== undefined) def.discovery = discovery;
       this._toolDefs.set(name, def);
     }
   }

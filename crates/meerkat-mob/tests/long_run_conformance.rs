@@ -41,6 +41,7 @@ use long_run_support::{
     read_killed_member, read_plan, restart, restart_deploy, restart_workers,
     run_resumed_until_killed, run_until_killed, settled_run_report, wait_converged, write_plan,
 };
+use meerkat_core::host_store::SessionDocumentLayout;
 use meerkat_core::types::SessionId;
 use meerkat_store_conformance::{
     BeforeResume, ConformanceFailure, DurableWorkerHarness, KillPoint, KilledRun, KilledWorker,
@@ -82,6 +83,8 @@ enum Backend {
 /// The Core harness of both chapters over one backend.
 struct Harness {
     backend: Backend,
+    /// What a host store row's store declares for Core's session documents.
+    documents: SessionDocumentLayout,
     base: tempfile::TempDir,
     rows: AtomicU32,
     /// The row between its kill and its restart.
@@ -107,6 +110,7 @@ impl Harness {
     fn new(backend: Backend) -> Self {
         Self {
             backend,
+            documents: SessionDocumentLayout::Whole,
             base: tempfile::Builder::new()
                 .prefix("meerkat-long-run-")
                 .tempdir()
@@ -114,6 +118,20 @@ impl Harness {
             rows: AtomicU32::new(0),
             current: Mutex::new(None),
         }
+    }
+
+    /// The reference host store, declaring segmented session documents.
+    fn segmented_host() -> Self {
+        Self {
+            documents: SessionDocumentLayout::Segmented,
+            ..Self::new(Backend::Host)
+        }
+    }
+
+    /// A fresh reference host store for a row, declaring this harness's
+    /// session document layout.
+    fn fresh_host(&self, root: PathBuf) -> Store {
+        Store::fresh_host_declaring(root, self.documents)
     }
 
     /// Run a fresh row's first incarnation until its kill point, kill it,
@@ -127,7 +145,7 @@ impl Harness {
                 store
             }
             Backend::Host => {
-                let store = Store::fresh_host(root.clone());
+                let store = self.fresh_host(root.clone());
                 Self::kill_in_process(&store, plan).await?;
                 store
             }
@@ -313,7 +331,7 @@ impl Harness {
         deploy.write(&root);
         let store = match self.backend {
             Backend::Sqlite => Store::Sqlite { root: root.clone() },
-            Backend::Host => Store::fresh_host(root.clone()),
+            Backend::Host => self.fresh_host(root.clone()),
         };
         match self.backend {
             Backend::Sqlite => Self::kill_child(&store, plan).await?,
@@ -450,6 +468,122 @@ async fn compacted_long_run_over_the_reference_host_store() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn durable_worker_over_the_reference_host_store() {
     pass(chapters::durable_worker(&Harness::new(Backend::Host)).await);
+}
+
+// The same three chapters over the reference host store when it declares
+// segmented session documents: every kill point, resume, compaction and
+// durable worker row then runs with the session's documents kept as
+// segments and manifests in the session's own scope.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn long_run_over_the_reference_host_store_with_segmented_documents() {
+    pass(chapters::long_run(&Harness::segmented_host()).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compacted_long_run_over_the_reference_host_store_with_segmented_documents() {
+    pass(chapters::compacted_long_run(&Harness::segmented_host()).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn durable_worker_over_the_reference_host_store_with_segmented_documents() {
+    pass(chapters::durable_worker(&Harness::segmented_host()).await);
+}
+
+/// Whether a session scope of `host` holds a segment of a segmented session
+/// document: a row that names an entry `sg/` followed by a SHA-256 in hex.
+/// A row writes an entry's key with the key's length before it, so the
+/// entry's name cannot be met inside a document's own text.
+async fn holds_a_document_segment(host: &meerkat_store_conformance::InMemoryHostStore) -> bool {
+    use meerkat_core::host_store::{HostStore, RowIndex, ScopeKind, ScopeRef};
+
+    const DIGEST: usize = 64;
+    const KEY: &[u8] = b"sg/";
+    let length = ((KEY.len() + DIGEST) as u32).to_le_bytes();
+    let page = host
+        .list_heads(ScopeKind::Session, None, 1024)
+        .await
+        .expect("the session scopes list");
+    for head in page.heads {
+        let scope = ScopeRef::new(ScopeKind::Session, head.name);
+        // A scope whose first rows were dropped answers nothing here: these
+        // rows are far too short for that.
+        let rows = host
+            .read_rows(&scope, RowIndex::new(0), 1024)
+            .await
+            .unwrap_or_default();
+        for row in rows {
+            let names_a_segment = row
+                .as_bytes()
+                .windows(length.len() + KEY.len() + DIGEST)
+                .any(|window| {
+                    let (prefix, key) = window.split_at(length.len());
+                    prefix == length
+                        && key.starts_with(KEY)
+                        && key[KEY.len()..]
+                            .iter()
+                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+                });
+            if names_a_segment {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The declaration reaches the store through the host store provider, and a
+/// run killed over it resumes from its segmented candidate. The process is
+/// killed during the tools of a round after two committed rounds, so the
+/// session's scope holds the committed document and the run's candidate:
+/// over a store that declares segments its rows name segment entries, over
+/// one that declares nothing they name none. The restart then resumes the
+/// same run and settles its input.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_killed_run_resumes_from_its_segmented_documents_over_the_reference_host_store() {
+    let plan = DISCARDED_TAIL_PLAN;
+    for (harness, segmented) in [
+        (Harness::new(Backend::Host), false),
+        (Harness::segmented_host(), true),
+    ] {
+        let killed = harness
+            .kill_row(&plan)
+            .await
+            .unwrap_or_else(|failure| panic!("{failure}"));
+        let (store, _) = harness
+            .current
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the killed row");
+        let Store::Host { host, .. } = &store else {
+            unreachable!("a host store row");
+        };
+        assert_eq!(
+            holds_a_document_segment(host).await,
+            segmented,
+            "the killed incarnation's session is on the host in the form the store declares"
+        );
+        let gate = HarnessGate::new(ResumeGate::Continue, true);
+        let restarted = restart(&store, plan, Some(gate), &killed, true)
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(
+            restarted
+                .report
+                .resumed
+                .as_ref()
+                .map(|resumed| resumed.run_id.clone()),
+            Some(killed.run.run_id.clone()),
+            "the killed run resumes"
+        );
+        assert!(restarted.report.inputs_settled, "its input is settled");
+        assert_eq!(
+            holds_a_document_segment(host).await,
+            segmented,
+            "the finished run's session is on the host in the form the store declares"
+        );
+    }
 }
 
 /// Bound within which a restart takes a killed process's identity lease:

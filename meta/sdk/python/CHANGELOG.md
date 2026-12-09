@@ -24,6 +24,12 @@ All notable changes to the Python SDK are documented here.
   - `usage` is the last field in each class, so existing positional
     arguments and positional patterns keep their meaning.
   - See the Meta changelog for what to add up and what not to.
+- `.agent_memory(distiller={...}, steward={...})` takes `guidance` in both
+  blocks: a deployment's text, at most 4096 bytes of UTF-8, on what belongs
+  in agent memory and what belongs in another system. The builder sends
+  the value as written; the gateway checks it at init and refuses a text
+  that is longer, empty, no string or holds a marker of its own section.
+  See the Meta changelog.
 - `handle.list_agent_memory_verdicts(identity, *, realm=None, cursor=None, limit=None)`
   reads the records of an identity that an open usage-audit verdict of the
   memory steward stands against (`meta/agent_memory/verdicts`). It returns
@@ -77,6 +83,20 @@ All notable changes to the Python SDK are documented here.
   start, and it names the listed agents only: a stored agent the roster no
   longer lists is not in it. The call takes no roster. A candidate launch
   answers it too; it wakes no agent and writes nothing.
+- `DecisionFieldInvalidError`: `gating_answer()`, `gating_dismiss()` and
+  `gating_acknowledge()` raise it when the gateway refuses a request for an
+  open question set or alert that is at fault in one field (`-32602` with
+  data `kind` `decision_field_invalid`). `field` names the field (one of
+  `DECISION_FIELD_NAMES`), `question_id` the question an `answer` belongs
+  to (`None` for every other field), and `reason` the rule the field breaks
+  (one of `DECISION_FIELD_REASONS`). Nothing was decided or recorded:
+  correct the field and call again with the same `pending_id`. It is an
+  `RpcError` with the same code and message, so code that catches
+  `RpcError` is unaffected. Both vocabularies are closed and the error is
+  raised only for a field and a rule of them: a gateway that names another,
+  and a gateway that does not name fields yet, raise the plain `RpcError`
+  with the gateway's `data` kept. A set or an alert that is no longer open
+  names no field and raises as before.
 
 ### Changed
 

@@ -1763,3 +1763,670 @@ async fn bind_host_failure_leaves_window_requested_and_retry_is_idempotent() {
 
     scripted.shutdown();
 }
+
+// ===========================================================================
+// A host whose address takes no connection: nothing was sent
+// ===========================================================================
+//
+// A bind or a revoke whose send made no connection to the host's address (the
+// dial was refused, or the address is one that is never dialled) cannot have
+// reached the host. It is refused typed and the mob keeps running. A bind
+// whose frame the host's address took stays what it was: its outcome is
+// uncertain, and the mob's actor stops until a cold restart.
+
+/// The bind phase the controlling mob's host roster shows for `host_id`.
+fn host_bind_phase(
+    controlling: &support::ControllingMob,
+    host_id: &str,
+) -> Option<meerkat_contracts::wire::WireHostBindPhase> {
+    controlling
+        .handle
+        .hosts()
+        .expect("host roster projection")
+        .hosts
+        .iter()
+        .find(|row| row.host_id.0 == host_id)
+        .map(|row| row.bind_phase)
+}
+
+/// A loopback address at which nothing listens: a dial to it is refused.
+fn an_address_nothing_listens_on() -> String {
+    format!("tcp://127.0.0.1:{}", support::reserve_loopback_port())
+}
+
+/// What a host command answers when the host's address took no connection:
+/// the host-unavailable refusal naming the host, with the address in its
+/// text.
+fn assert_refused_as_unreachable(
+    error: &meerkat_mob::MobError,
+    host_id: &str,
+    address: &str,
+    what: &str,
+) {
+    let detail = error.wire_detail();
+    assert!(
+        matches!(
+            &detail,
+            Some(meerkat_contracts::wire::WireMobErrorDetail::HostUnavailable(unavailable))
+                if unavailable.host.as_ref().map(|host| host.0.as_str()) == Some(host_id)
+        ),
+        "{what}: the host's address took no connection, so nothing was sent and the answer \
+         is the host-unavailable refusal naming the host; got {detail:?} for: {error}"
+    );
+    assert!(
+        error.to_string().contains(address),
+        "{what}: the refusal names the address that took no connection ({address}): {error}"
+    );
+}
+
+/// The mob's actor still answers, and the mob is running.
+async fn assert_mob_running(controlling: &support::ControllingMob, after: &str) {
+    let status = controlling.handle.status().await;
+    assert!(
+        matches!(status, Ok(meerkat_mob::MobState::Running)),
+        "the mob keeps running after {after}; got {status:?}"
+    );
+}
+
+/// What listens in place of a host and takes whole frames without ever
+/// answering one: each connection is read to the end of its first frame and
+/// closed with nothing written to it.
+struct TakesFramesAndNeverAnswers {
+    address: String,
+    taken: Arc<std::sync::atomic::AtomicU64>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl TakesFramesAndNeverAnswers {
+    async fn listening_at(socket: std::net::SocketAddr) -> Self {
+        let listener = tokio::net::TcpListener::bind(socket)
+            .await
+            .expect("listen in place of the host");
+        let address = format!(
+            "tcp://{}",
+            listener.local_addr().expect("the listener's address")
+        );
+        let taken = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counter = Arc::clone(&taken);
+        let task = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt as _;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut prefix = [0u8; 4];
+                if stream.read_exact(&mut prefix).await.is_err() {
+                    continue;
+                }
+                let mut frame = vec![0u8; u32::from_be_bytes(prefix) as usize];
+                if stream.read_exact(&mut frame).await.is_ok() {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        });
+        Self {
+            address,
+            taken,
+            task,
+        }
+    }
+
+    fn frames_taken(&self) -> u64 {
+        self.taken.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Stop listening: the address refuses every later dial.
+    async fn stop(self) {
+        self.task.abort();
+        let _ = self.task.await;
+    }
+}
+
+/// A bind to an address at which nothing listens sent nothing. It is refused
+/// typed, its window stays requested and the mob keeps running; the same
+/// bind is refused the same way again, and the host binds through the open
+/// window at its real address, with no restart in between.
+#[tokio::test(flavor = "multi_thread")]
+async fn bind_host_to_an_address_nothing_listens_on_is_refused_and_the_mob_keeps_running() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let fixture = spawn_host_daemon_fixture(HostFixtureOptions::named("unreachable-bind-host"))
+        .await
+        .expect("spawn host daemon fixture");
+    let controlling = create_controlling_mob("unreachable-bind").await;
+    let honest = descriptor_to_bind_request(&fixture.current_descriptor());
+    let host_peer_id = honest.expected_peer_id.to_string();
+
+    // The descriptor the operator holds names an address at which nothing
+    // listens.
+    let wrong_address = an_address_nothing_listens_on();
+    let mut wrong = honest.clone();
+    wrong.address = wrong_address.clone();
+
+    for attempt in ["first", "repeated"] {
+        let error = controlling
+            .handle
+            .bind_host(wrong.clone())
+            .await
+            .expect_err("a bind to an address at which nothing listens cannot succeed");
+        assert_refused_as_unreachable(
+            &error,
+            &host_peer_id,
+            &wrong_address,
+            &format!("the {attempt} bind to an address at which nothing listens"),
+        );
+        assert_mob_running(
+            &controlling,
+            &format!("the {attempt} bind to an address at which nothing listens"),
+        )
+        .await;
+        assert_eq!(
+            host_bind_phase(&controlling, &host_peer_id),
+            Some(meerkat_contracts::wire::WireHostBindPhase::Requested),
+            "the {attempt} refused bind leaves its window requested"
+        );
+        assert!(
+            controlling
+                .storage_metadata
+                .list_mob_host_authorities(&controlling.mob_id)
+                .await
+                .expect("host authority records after a refused bind")
+                .is_empty(),
+            "the {attempt} refused bind persists no host authority record"
+        );
+    }
+    assert!(
+        fixture.host_binding_records().await.is_empty(),
+        "nothing reached the host"
+    );
+
+    // The same host, at the address it really listens on, binds through the
+    // open window.
+    let report = controlling
+        .handle
+        .bind_host(honest)
+        .await
+        .expect("the host binds at its real address, with no restart in between");
+    assert_eq!(report.host_id, host_peer_id);
+    assert_eq!(
+        host_bind_phase(&controlling, &host_peer_id),
+        Some(meerkat_contracts::wire::WireHostBindPhase::Bound)
+    );
+    assert_eq!(
+        fixture.host_binding_records().await.len(),
+        1,
+        "the host recorded exactly one binding"
+    );
+
+    fixture.shutdown().await;
+}
+
+/// An address that names no port is never dialled. The bind is refused the
+/// same way, and a revoke clears the window it left requested.
+#[tokio::test(flavor = "multi_thread")]
+async fn bind_host_to_an_address_with_no_port_is_refused_and_a_revoke_clears_its_window() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let scripted = spawn_scripted_host_peer("no-port-host").await;
+    let controlling = create_controlling_mob("no-port-bind").await;
+    let mut request = descriptor_to_bind_request(&scripted.descriptor);
+    let host_peer_id = request.expected_peer_id.to_string();
+    let no_port = "tcp://127.0.0.1".to_string();
+    request.address = no_port.clone();
+
+    let error = controlling
+        .handle
+        .bind_host(request)
+        .await
+        .expect_err("a bind to an address with no port cannot succeed");
+    assert_refused_as_unreachable(
+        &error,
+        &host_peer_id,
+        &no_port,
+        "a bind to an address with no port",
+    );
+    assert_mob_running(&controlling, "a bind to an address with no port").await;
+    assert_eq!(
+        host_bind_phase(&controlling, &host_peer_id),
+        Some(meerkat_contracts::wire::WireHostBindPhase::Requested)
+    );
+    assert_eq!(scripted.bind_count(), 0, "nothing reached the host");
+
+    controlling
+        .handle
+        .revoke_host(&host_peer_id)
+        .await
+        .expect("a requested window that reached no host clears locally");
+    assert_eq!(host_bind_phase(&controlling, &host_peer_id), None);
+    assert_mob_running(&controlling, "the revoke of a requested window").await;
+
+    scripted.shutdown();
+}
+
+/// A revoke of a bound host whose address takes no connection (the host is
+/// down) sent nothing. It is refused typed, the binding stays as it was and
+/// the mob keeps running. The refused revoke stays started: until it went
+/// through, a bind of that host is refused. Once the host is back at its
+/// address the same revoke goes through.
+#[tokio::test(flavor = "multi_thread")]
+async fn revoke_host_whose_address_takes_no_connection_is_refused_and_the_mob_keeps_running() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let fixture = spawn_host_daemon_fixture(HostFixtureOptions::named("unreachable-revoke-host"))
+        .await
+        .expect("spawn host daemon fixture");
+    let controlling = create_controlling_mob("unreachable-revoke").await;
+    let report = controlling.bind_fixture(&fixture).await;
+    let address = fixture.advertised_address();
+    let bind_again = descriptor_to_bind_request(&fixture.current_descriptor());
+
+    // The host goes away: nothing listens at its address.
+    let partitioned = fixture.partition().await;
+
+    for attempt in ["first", "repeated"] {
+        let error = controlling
+            .handle
+            .revoke_host(&report.host_id)
+            .await
+            .expect_err("a revoke that reaches no host cannot succeed");
+        assert_refused_as_unreachable(
+            &error,
+            &report.host_id,
+            &address,
+            &format!("the {attempt} revoke of a host that is down"),
+        );
+        assert_mob_running(
+            &controlling,
+            &format!("the {attempt} revoke of a host that is down"),
+        )
+        .await;
+        assert_eq!(
+            host_bind_phase(&controlling, &report.host_id),
+            Some(meerkat_contracts::wire::WireHostBindPhase::Bound),
+            "the {attempt} refused revoke leaves the host bound"
+        );
+        assert_eq!(
+            controlling
+                .storage_metadata
+                .list_mob_host_authorities(&controlling.mob_id)
+                .await
+                .expect("host authority records after a refused revoke")
+                .len(),
+            1,
+            "the {attempt} refused revoke keeps the host authority record"
+        );
+    }
+
+    // The refused revoke stays started. Until it went through, the host
+    // cannot be bound again.
+    let bind_behind_revoke = controlling
+        .handle
+        .bind_host(bind_again)
+        .await
+        .expect_err("a bind of a host whose revoke is unfinished is refused");
+    assert!(
+        bind_behind_revoke
+            .to_string()
+            .contains("unconfirmed revoke operation"),
+        "a refused revoke stays started, and a bind of its host waits for it: {bind_behind_revoke}"
+    );
+    assert_mob_running(&controlling, "the bind refused behind a started revoke").await;
+
+    // The host is back at its address: the revoke goes through.
+    let fixture = partitioned.restore().await;
+    controlling
+        .handle
+        .revoke_host(&report.host_id)
+        .await
+        .expect("the revoke goes through once the host answers at its address");
+    assert_eq!(host_bind_phase(&controlling, &report.host_id), None);
+    assert!(
+        controlling
+            .storage_metadata
+            .list_mob_host_authorities(&controlling.mob_id)
+            .await
+            .expect("host authority records after the revoke")
+            .is_empty()
+    );
+    assert_mob_running(&controlling, "the revoke that went through").await;
+
+    fixture.shutdown().await;
+}
+
+/// A refused revoke stays started across a restart of the controlling mob,
+/// which takes it up again with nobody asking. While the host is down its
+/// tries are refused and the mob keeps running with the host bound; once the
+/// host is back at its address the revoke goes through.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_revoke_is_retried_after_a_restart_and_goes_through_once_the_host_is_back() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let fixture = spawn_host_daemon_fixture(HostFixtureOptions::named("revoke-after-restart-host"))
+        .await
+        .expect("spawn host daemon fixture");
+    let controlling = create_controlling_mob("revoke-after-restart").await;
+    let report = controlling.bind_fixture(&fixture).await;
+    let address = fixture.advertised_address();
+
+    // The host goes away, and its revoke is refused: it stays started.
+    let partitioned = fixture.partition().await;
+    let error = controlling
+        .handle
+        .revoke_host(&report.host_id)
+        .await
+        .expect_err("a revoke that reaches no host cannot succeed");
+    assert_refused_as_unreachable(
+        &error,
+        &report.host_id,
+        &address,
+        "the revoke of a host that is down",
+    );
+
+    // The controlling mob restarts with the host still down. It takes the
+    // started revoke up again; its tries reach nobody and stop nothing.
+    let controlling = controlling.restart().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_mob_running(
+        &controlling,
+        "a restart that took up the revoke of a host that is down",
+    )
+    .await;
+    assert_eq!(
+        host_bind_phase(&controlling, &report.host_id),
+        Some(meerkat_contracts::wire::WireHostBindPhase::Bound),
+        "the host stays bound while its revoke reaches nobody"
+    );
+
+    // The host is back at its address: the revoke goes through with nobody
+    // asking for it.
+    let fixture = partitioned.restore().await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while host_bind_phase(&controlling, &report.host_id).is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the restart's own retry revokes the host once it answers at its address");
+    assert!(
+        controlling
+            .storage_metadata
+            .list_mob_host_authorities(&controlling.mob_id)
+            .await
+            .expect("host authority records after the revoke")
+            .is_empty()
+    );
+    assert!(
+        fixture.host_binding_records().await.is_empty(),
+        "the host holds no binding after the revoke"
+    );
+    assert_mob_running(&controlling, "the revoke that the restart finished").await;
+
+    fixture.shutdown().await;
+}
+
+/// A destroy of a mob whose bound host is down sent the host nothing. It
+/// answers incomplete with the refusal of the host's revoke, and the same
+/// destroy goes through once the host is back at its address, with no
+/// restart in between.
+#[tokio::test(flavor = "multi_thread")]
+async fn destroy_with_a_bound_host_that_is_down_is_incomplete_and_goes_through_once_it_is_back() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let fixture = spawn_host_daemon_fixture(HostFixtureOptions::named("unreachable-destroy-host"))
+        .await
+        .expect("spawn host daemon fixture");
+    let controlling = create_controlling_mob("unreachable-destroy").await;
+    controlling.bind_fixture(&fixture).await;
+    let address = fixture.advertised_address();
+
+    // The host goes away: nothing listens at its address.
+    let partitioned = fixture.partition().await;
+    let error = controlling
+        .handle
+        .destroy()
+        .await
+        .expect_err("a destroy whose host revoke reaches no host cannot complete");
+    let meerkat_mob::MobDestroyError::Incomplete { report: incomplete } = &error else {
+        panic!("a destroy whose bound host is down is incomplete, got {error:?}");
+    };
+    assert!(
+        incomplete.errors.iter().any(|line| {
+            line.contains("revoke during destroy failed")
+                && line.contains("nothing was sent to it")
+                && line.contains(&address)
+        }),
+        "the incomplete destroy names the host's revoke and the address that took no \
+         connection: {incomplete:?}"
+    );
+    assert_eq!(
+        controlling
+            .storage_metadata
+            .list_mob_host_authorities(&controlling.mob_id)
+            .await
+            .expect("host authority records after the incomplete destroy")
+            .len(),
+        1,
+        "the incomplete destroy keeps the host authority record"
+    );
+
+    // The host is back at its address: the same destroy goes through.
+    let fixture = partitioned.restore().await;
+    controlling
+        .handle
+        .destroy()
+        .await
+        .expect("the destroy goes through once the host answers at its address");
+    assert!(
+        fixture.host_binding_records().await.is_empty(),
+        "the host holds no binding after the destroy"
+    );
+
+    fixture.shutdown().await;
+}
+
+/// Once the host's address took the connection and the revoke's frame, the
+/// revoke may have reached the host. Without an answer its outcome is
+/// uncertain: the reply says which command, for which host, and that the
+/// mob's actor stopped, which it does until a cold restart, as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn revoke_host_whose_frame_was_taken_and_not_answered_still_stops_the_actor() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let fixture = spawn_host_daemon_fixture(HostFixtureOptions::named("frame-taken-revoke-host"))
+        .await
+        .expect("spawn host daemon fixture");
+    let controlling = create_controlling_mob("frame-taken-revoke").await;
+    let report = controlling.bind_fixture(&fixture).await;
+    let socket: std::net::SocketAddr = fixture
+        .advertised_address()
+        .strip_prefix("tcp://")
+        .expect("the host advertises a tcp address")
+        .parse()
+        .expect("the host advertises a socket address");
+
+    // The host's daemon is away. What listens at its address takes the
+    // revoke's frame and never answers.
+    let partitioned = fixture.partition().await;
+    let taker = TakesFramesAndNeverAnswers::listening_at(socket).await;
+
+    let error = controlling
+        .handle
+        .revoke_host(&report.host_id)
+        .await
+        .expect_err("a revoke that got no answer cannot succeed");
+    let text = error.to_string();
+    assert!(
+        text.contains("RevokeHost outcome for host") && text.contains("is uncertain"),
+        "a revoke whose frame was taken and not answered has an uncertain outcome: {text}"
+    );
+    let Some(data) = error.structured_data() else {
+        panic!("the reply of an uncertain revoke carries its kind as data: {error}");
+    };
+    assert_eq!(data["kind"], "mob_host_command_outcome_uncertain");
+    assert_eq!(data["command"], "revoke_host");
+    assert_eq!(data["host_id"], report.host_id.as_str());
+    assert_eq!(data["actor_stopped"], true);
+    assert_eq!(
+        taker.frames_taken(),
+        1,
+        "the revoke's frame was taken whole"
+    );
+
+    let status = controlling.handle.status().await;
+    assert!(
+        status.is_err(),
+        "an uncertain revoke stops the mob's actor until a cold restart, got {status:?}"
+    );
+    controlling
+        .handle
+        .revoke_host(&report.host_id)
+        .await
+        .expect_err("the stopped actor takes no second revoke");
+    assert_eq!(
+        taker.frames_taken(),
+        1,
+        "no second revoke left the stopped actor"
+    );
+
+    taker.stop().await;
+    let fixture = partitioned.restore().await;
+    fixture.shutdown().await;
+}
+
+/// Once the host's address took the connection and the frame, the bind may
+/// have reached the host. Without an answer its outcome is uncertain, and the
+/// mob's actor stops until a cold restart, as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn bind_host_whose_frame_was_taken_and_not_answered_still_stops_the_actor() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let scripted = spawn_scripted_host_peer("frame-taken-host").await;
+    let controlling = create_controlling_mob("frame-taken-bind").await;
+    let taker =
+        TakesFramesAndNeverAnswers::listening_at(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await;
+    let mut request = descriptor_to_bind_request(&scripted.descriptor);
+    request.address = taker.address.clone();
+
+    let error = controlling
+        .handle
+        .bind_host(request.clone())
+        .await
+        .expect_err("a bind that got no answer cannot succeed");
+    assert!(
+        error.to_string().contains("uncertain after request send"),
+        "a bind whose frame was taken and not answered has an uncertain outcome: {error}"
+    );
+    let data = error.structured_data();
+    assert_eq!(
+        data.as_ref()
+            .and_then(|data| data.get("kind"))
+            .and_then(serde_json::Value::as_str),
+        Some("mob_host_command_outcome_uncertain"),
+        "the reply of an uncertain bind says so in its data: {data:?}"
+    );
+    assert_eq!(
+        data.as_ref()
+            .and_then(|data| data.get("actor_stopped"))
+            .and_then(serde_json::Value::as_bool),
+        Some(true),
+        "the reply of an uncertain bind says that the actor stopped: {data:?}"
+    );
+    assert_eq!(taker.frames_taken(), 1, "the bind's frame was taken whole");
+
+    let status = controlling.handle.status().await;
+    assert!(
+        status.is_err(),
+        "an uncertain bind stops the mob's actor until a cold restart, got {status:?}"
+    );
+    controlling
+        .handle
+        .bind_host(request)
+        .await
+        .expect_err("the stopped actor takes no second bind");
+    assert_eq!(
+        taker.frames_taken(),
+        1,
+        "no second bind left the stopped actor"
+    );
+
+    taker.stop().await;
+    scripted.shutdown();
+}
+
+/// A bind left uncertain keeps its anchor across the cold restart. A retry of
+/// it that finds nothing listening at the host's address sent nothing: it is
+/// refused typed and the mob keeps running, with the anchor as the restart
+/// left it (a revoke is still refused as unfinished). Once the host answers
+/// at that address, the same bind converges the anchor.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_of_an_uncertain_bind_that_finds_nothing_listening_keeps_the_mob_and_the_anchor() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let fixture = spawn_host_daemon_fixture(HostFixtureOptions::named("uncertain-then-down-host"))
+        .await
+        .expect("spawn host daemon fixture");
+    let controlling = create_controlling_mob("uncertain-then-down").await;
+    let request = descriptor_to_bind_request(&fixture.current_descriptor());
+    let host_peer_id = request.expected_peer_id.to_string();
+    let address = fixture.advertised_address();
+    let socket: std::net::SocketAddr = address
+        .strip_prefix("tcp://")
+        .expect("the host advertises a tcp address")
+        .parse()
+        .expect("the host advertises a socket address");
+
+    // The host's daemon is away. What listens at its address takes the
+    // bind's frame and never answers: the first bind's outcome is uncertain.
+    let partitioned = fixture.partition().await;
+    let taker = TakesFramesAndNeverAnswers::listening_at(socket).await;
+    let uncertain = controlling
+        .handle
+        .bind_host(request.clone())
+        .await
+        .expect_err("a bind that got no answer cannot succeed");
+    assert!(
+        uncertain
+            .to_string()
+            .contains("uncertain after request send"),
+        "a bind whose frame was taken and not answered has an uncertain outcome: {uncertain}"
+    );
+    assert_eq!(taker.frames_taken(), 1, "the bind's frame was taken whole");
+    let controlling = controlling.restart_after_actor_fail_stop().await;
+
+    // Now nothing listens at the host's address at all.
+    taker.stop().await;
+    for attempt in ["first", "repeated"] {
+        let error = controlling
+            .handle
+            .bind_host(request.clone())
+            .await
+            .expect_err("a retry that reaches no host cannot succeed");
+        assert_refused_as_unreachable(
+            &error,
+            &host_peer_id,
+            &address,
+            &format!("the {attempt} retry of an uncertain bind that finds nothing listening"),
+        );
+        assert_mob_running(
+            &controlling,
+            &format!("the {attempt} retry of an uncertain bind that finds nothing listening"),
+        )
+        .await;
+    }
+
+    // The uncertain bind's anchor is as the restart left it.
+    let revoke = controlling
+        .handle
+        .revoke_host(&host_peer_id)
+        .await
+        .expect_err("an unfinished bind still refuses a revoke");
+    assert!(
+        revoke.to_string().contains("unfinished"),
+        "the uncertain bind's anchor stays open: {revoke}"
+    );
+
+    // The host answers at its address again: the bind converges the anchor.
+    let fixture = partitioned.restore().await;
+    let report = controlling
+        .handle
+        .bind_host(descriptor_to_bind_request(&fixture.current_descriptor()))
+        .await
+        .expect("the retained anchor converges once the host answers at its address");
+    assert_eq!(report.host_id, host_peer_id);
+    assert_eq!(
+        host_bind_phase(&controlling, &host_peer_id),
+        Some(meerkat_contracts::wire::WireHostBindPhase::Bound)
+    );
+
+    fixture.shutdown().await;
+}

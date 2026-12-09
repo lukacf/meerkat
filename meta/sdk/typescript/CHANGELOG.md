@@ -21,6 +21,12 @@
     counter above `Number.MAX_SAFE_INTEGER` does not fit: `JSON.parse` has
     already rounded it. The SDK computes nothing.
   - See the Meta changelog for what to add up and what not to.
+- `agentMemory({ distiller: {...}, steward: {...} })` takes `guidance` in
+  both blocks: a deployment's text, at most 4096 bytes of UTF-8, on what
+  belongs in agent memory and what belongs in another system. The builder
+  sends the value as written; the gateway checks it at init and refuses a
+  text that is longer, empty, no string or holds a marker of its own
+  section. See the Meta changelog.
 - `handle.listAgentMemoryVerdicts(identity, { realm?, cursor?, limit? })`
   reads the records of an identity that an open usage-audit verdict of the
   memory steward stands against (`meta/agent_memory/verdicts`). It resolves
@@ -77,6 +83,22 @@
   agents only: a stored agent the roster no longer lists is not in it. The
   call takes no roster. A candidate launch answers it too; it wakes no
   agent and writes nothing.
+- `DecisionFieldInvalidError`: `gatingAnswer()`, `gatingDismiss()` and
+  `gatingAcknowledge()` reject with it when the gateway refuses a request
+  for an open question set or alert that is at fault in one field
+  (`-32602` with data `kind` `decision_field_invalid`). `field` names the
+  field (`DecisionFieldName`, one of `DECISION_FIELD_NAMES`), `questionId`
+  the question an `answer` belongs to (`null` for every other field), and
+  `reason` the rule the field breaks (`DecisionFieldReason`, one of
+  `DECISION_FIELD_REASONS`); `refusal` holds the three, and
+  `parseDecisionFieldRefusal(data)` reads them from an error's data.
+  Nothing was decided or recorded: correct the field and call again with
+  the same `pendingId`. It is an `RpcError` with the same code and message,
+  so code that catches `RpcError` is unaffected. Both vocabularies are
+  closed and the error is raised only for a field and a rule of them: a
+  gateway that names another, and a gateway that does not name fields yet,
+  reject with the plain `RpcError` with the gateway's `data` kept. A set or
+  an alert that is no longer open names no field and rejects as before.
 
 ### Changed
 

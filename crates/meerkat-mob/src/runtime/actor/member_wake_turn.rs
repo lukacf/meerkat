@@ -50,6 +50,7 @@ use crate::runtime::builder::{
     SeatedMemberRestoreOutcome, append_recovered_session_binding, apply_member_restore_plan,
     member_endpoint_broken_reason, member_endpoint_mismatch_detail, member_restore_failure,
     provision_durable_member_restore, restore_error_is_retryable, restore_resumed_member,
+    retryable_restore_cause_name,
 };
 
 /// The wake one turn runs.
@@ -931,6 +932,14 @@ impl MobActor {
                 return;
             }
             MemberRestorePlan::Seated {
+                outcome: SeatedMemberRestoreOutcome::Retryable { reason, cause },
+                ..
+            } => {
+                self.end_member_wake_for_restore_retry(&run, reason, *cause)
+                    .await;
+                return;
+            }
+            MemberRestorePlan::Seated {
                 outcome: SeatedMemberRestoreOutcome::Provision(provision),
                 ..
             } => match &provision.outcome {
@@ -939,24 +948,8 @@ impl MobActor {
                     return;
                 }
                 MemberRestoreProvisionOutcome::Retryable { reason, cause } => {
-                    tracing::info!(
-                        mob_id = %self.definition.id,
-                        agent_identity = %run.identity,
-                        ?cause,
-                        %reason,
-                        "the member's wake is to be retried"
-                    );
-                    self.member_wakes.running.remove(&run.attempt);
-                    meerkat_runtime::stack_relief::box_in_own_frame(|| {
-                        self.resolve_member_wake_retryable(
-                            &run.identity,
-                            run.attempt,
-                            cause.wake_kind(),
-                            cause.wake_refusal(),
-                            "member_wake_restore_retryable",
-                        )
-                    })
-                    .await;
+                    self.end_member_wake_for_restore_retry(&run, reason, *cause)
+                        .await;
                     return;
                 }
                 // A session another materialization made live is kept: the
@@ -1893,13 +1886,20 @@ impl MobActor {
     /// the work still in flight), and its callers get the typed retryable
     /// refusal. An explicit resume that waits on the member takes that as
     /// the member's own outcome.
+    ///
+    /// The member is not recorded broken for such an error, so the line
+    /// written here is where its host reads it: a warning each time, with
+    /// the member, the cause and the error's text.
     async fn end_member_wake_retryable(&mut self, run: &WakeRun, error: MobError) {
-        tracing::info!(
+        tracing::warn!(
             mob_id = %self.definition.id,
             agent_identity = %run.identity,
             attempt = run.attempt,
+            cause = retryable_restore_cause_name(&error),
             %error,
-            "the member's restore waits on work in flight or an unavailable store; its wake is retried"
+            "the member's restore could not finish now (work in flight on its session, or a \
+             session service that cannot serve it): its wake is refused for a retry and the \
+             member stays dormant, not broken"
         );
         let cause = RetryableRestoreCause::RestoreUnavailable;
         self.member_wakes.running.remove(&run.attempt);
@@ -1917,6 +1917,52 @@ impl MobActor {
             self.finish_closed_member_wake(&run.identity, run.attempt)
                 .await;
         }
+    }
+
+    /// End `run`'s attempt retryable for a restore whose plan says it is to
+    /// be retried (`cause`): nothing was provisioned, the member is Dormant
+    /// again, and its callers get the cause's typed retryable refusal.
+    ///
+    /// The member is not recorded broken for such a cause, and the refusal
+    /// its callers get names no cause, so the line written here is where the
+    /// member's host reads it: a warning each time, with the member, the
+    /// cause and the error's text. The host's own request to prepare the
+    /// build later is its decision, not a fault, and stays at INFO.
+    async fn end_member_wake_for_restore_retry(
+        &mut self,
+        run: &WakeRun,
+        reason: &str,
+        cause: RetryableRestoreCause,
+    ) {
+        if cause == RetryableRestoreCause::BuildPreparation {
+            tracing::info!(
+                mob_id = %self.definition.id,
+                agent_identity = %run.identity,
+                ?cause,
+                %reason,
+                "the member's wake is to be retried"
+            );
+        } else {
+            tracing::warn!(
+                mob_id = %self.definition.id,
+                agent_identity = %run.identity,
+                ?cause,
+                %reason,
+                "the member's restore could not finish now: its wake is refused for a retry \
+                 and the member stays dormant, not broken"
+            );
+        }
+        self.member_wakes.running.remove(&run.attempt);
+        meerkat_runtime::stack_relief::box_in_own_frame(|| {
+            self.resolve_member_wake_retryable(
+                &run.identity,
+                run.attempt,
+                cause.wake_kind(),
+                cause.wake_refusal(),
+                "member_wake_restore_retryable",
+            )
+        })
+        .await;
     }
 
     /// Resolve `run`'s attempt Broken with `diagnostic` and answer its

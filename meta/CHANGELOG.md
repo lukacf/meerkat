@@ -299,6 +299,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     construction and positional patterns keep their meaning. See
     [Token usage on completion events](docs/sdks/python.mdx#token-usage-on-completion-events)
     and [Token usage payload](docs/concepts/events.mdx#token-usage-payload).
+
+- Console: the Work orders panel is one list of the work orders the gateway
+  shows you, with one order in a detail view beside it, in place of three
+  stacked lists. A row says what the work is, who offered it and who took
+  it, how it stands and when it last changed. The detail view adds the
+  holder's result, the work that was asked for, the terms of the offer and
+  the order's history, and holds what you may do to the order, which is
+  unchanged: accept or decline an offer, take back an offer, close what you
+  accepted, end an order whose holder is gone. The list filters by how an
+  order stands. The detail says how an order stands in step with it: an
+  order that was taken or ended says what was offered and what became of
+  it, and no longer what accepting it would do. People and agents are
+  named, an agent that left the roster
+  by its own name, and ids are technical details. An order about a work
+  item is named by the item's title also where the Console does not hold
+  the item (a page that never showed WorkGraph, an item of another team, a
+  finished item, which WorkGraph reads only while finished items are shown
+  there): the panel reads that one
+  item from the gateway by its id, once in the session of the page, right
+  after it read the orders it lists, and an order's detail shows the item's
+  description as the work. See
+  [Work orders](docs/guides/console.mdx#work-orders) in the Console guide.
+  - An operator of the host is listed every order of the team beside its
+    own, and ends one whose holder is gone from the order's detail: the form
+    that took an order's id by hand is gone. An operator is the caller that
+    could already read any one order by its id: the host on the stdio
+    gateway, a Console caller with `runtime.admin`, and every Console caller
+    where the host enforces no access control. Nobody else is shown an order
+    between two other parties, in the panel or over RPC, as before.
+  - `meta/workgraph/orders/list` takes `all: true` for that list, on the
+    stdio gateway and on `POST /console/rpc`: every order of the mob, newest
+    first, each as `meta/workgraph/orders/get` reads it for the caller,
+    filtered and paged by the list's other members. A Console caller that is
+    no operator is refused (`-32030`, `access denied: runtime.admin`).
+    Without `all` the list answers as before, and no other method takes the
+    member. `meta/capabilities` names the feature `work_orders.all.v1` to a
+    caller the list is served to. The list writes nothing: a read-only
+    console and a candidate launch serve it.
+  - A deployment that configures nothing: on a Console whose host enforces
+    no access control, every signed-in person now sees every work order of
+    the team in the panel, where each could already read any one of them by
+    its id. With access control enforced a person sees their own orders, as
+    before, unless they hold `runtime.admin`.
+
 - Host tools: the time limit of a host tool call is stated and readable.
   The gateway waits 120 seconds for the host's answer to
   `callback/call_tool`, as before. It now advertises that limit as
@@ -492,7 +536,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     that item alone with everything that blocks it and everything it
     blocks, across goals. The picture opens as Fit shows it. On a pane too
     narrow to hold the drawer beside the picture (under 900 px) the drawer
-    closes as the picture opens. "Back to all work" returns, with the item
+    closes as the picture opens. An item that finishes while its picture is
+    shown there is hidden with the finished items, and the picture ends at
+    the next refresh; where its drawer is open the item stays, and the
+    picture with it. "Back to all work" returns, with the item
     brought back into view. The keyboard focus follows each way: to the
     item's card, or to the drawer where one opens with the picture. A click
     on a card, or Enter on it, opens that item's drawer again. Fit shows the
@@ -551,6 +598,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     refresh button and a person's own change read at once.
   - See the WorkGraph panel section of the
     [Console guide](docs/guides/console.mdx).
+
+- Console: the Work orders panel no longer has a form to offer work. Agents
+  make work orders, with their own tools, and the panel is where a person
+  inspects orders and answers the ones that involve them. What a person
+  does to an order they are a party of stays as it was: accept or decline
+  an offer, take back an offer, close what was accepted, end an order whose
+  holder is gone. Nothing changes in the gateway or in the SDKs:
+  `meta/workgraph/orders/offer` is served as before on the stdio gateway
+  and on `POST /console/rpc`, under the same grant (`workgraph.manage`), so
+  a client that offers work keeps working, and an offer a person made
+  before the upgrade is still listed and can still be taken back. A
+  deployment whose people offered work to an agent in the panel now asks
+  an agent to offer it, or calls the method.
 
 - Storage doctor: the finding for a registered backup
   (`*.pre-<version>-<timestamp>`) or a quarantined file
@@ -1478,6 +1538,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     releases or carries is written there, and its event pump releases
     none.
   - An authoritative launch behaves as before.
+- A candidate launch no longer contacts the runtime hosts its gateway is
+  paired with, and no longer mints the gateway's signing key.
+  - Every launch started the task that probes each paired host when it is
+    due, as the gateway, and saves the whole pairing file after a probe
+    that is answered. A candidate started it too: it sent to every paired
+    host, and a candidate of a later release could rewrite the pairing
+    file of the directory the authoritative launch runs from. A candidate
+    now reads the pairings, probes no host and never saves the file. One
+    `candidate launch census` warning counts the pairings it leaves
+    unprobed. Through the Rust API a candidate refuses to pair a host
+    (`pair_runtime_host`), and a placement on a paired host
+    (`runtime_host_placement`) answers `NotAuthenticatedThisBoot` for as
+    long as the candidate runs, as it does on any launch before the host
+    has answered a probe.
+  - Over a state directory without a signing key a candidate minted one
+    and wrote it. It now mints none and runs with no signing identity
+    (one `candidate launch census` warning); the authoritative launch
+    mints the key at its next start.
+- A candidate launch refuses `meta/routing/resolve` with `-32047`
+  `candidate_launch`. A resolution is one call to the host's router
+  module, which a candidate no longer makes. `meta/routing/routes/list`
+  still answers.
+- A candidate launch writes no frame to the Console log of its own accord
+  and prunes no page of the Console audit log.
+  - Its registration with the Console projected its own Console events
+    into the log (a frame for its start, and the position of the event
+    source) and started the session-history pass over its members. It
+    starts none of that now: the Console's reads answer from the log as
+    the authoritative launch left it. One `candidate launch census`
+    warning says so.
+  - Not stopped yet: the pass over a session's history that a read of the
+    identity list, or of one identity, through the Console asks for. Where
+    a candidate's Console asks for one (for a member that is live in the
+    candidate), it runs as the authoritative launch's would and writes
+    what that pass writes.
+  - A change a person tries on a candidate's Console is still recorded in
+    the Console audit log, as a refusal. The append that closes a page no
+    longer removes older pages there: only the authoritative launch
+    prunes them.
+- The timeout of an approval whose deadline passed while no launch ran now
+  reaches the observers of gating resolutions. A launch applies such a
+  timeout as it restores its gating state, before any observer is
+  registered, and the notice was delivered to nobody. The notices of the
+  restore are now held for the first observer. It is told of them as it is
+  told of every end: once the state that records them is written, where
+  the launch keeps its gating state across restarts, and inside its
+  registration where the launch keeps that state in memory only.
 
 ### Security
 
@@ -1511,10 +1618,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Candidate launches. A gateway launched as a candidate
   (`mob_composition.authority = "candidate"`) refuses `meta/gating/evaluate`
-  in every risk tier with `-32047` (`candidate_launch`); it used to answer
-  every evaluation but an R3 action that named an approval route. A tool
-  that evaluates gating actions against a candidate gateway now gets that
-  refusal: send the evaluation to the authoritative launch.
+  in every risk tier, and `meta/routing/resolve`, with `-32047`
+  (`candidate_launch`); it used to answer every evaluation but an R3
+  action that named an approval route, and every resolution. A tool that
+  evaluates gating actions or resolves routes against a candidate gateway
+  now gets that refusal: send those calls to the authoritative launch.
 
 - Stdio gateways with members. A persistent `rpc_gateway` now keeps a
   record of every process a member's tool starts, in `tool_process_custody`

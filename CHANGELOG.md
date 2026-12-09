@@ -227,6 +227,22 @@ them.
   failure: it leaves the mob created and not started, and a retry is
   `MobBuilder::resume`.
 
+- `WorkGraphService::operator_orders_page` (`meerkat-workgraph`): the list
+  of every work order of the service's scope, newest first, for an operator
+  the host marked (`as_order_operator`). Each row is the read `get_order`
+  answers the operator for that order's id, so the page reaches no order
+  that read does not: an order whose item an item audience hides from the
+  operator is no row. The filter selects and pages as it does for
+  `orders_page`, over every order of the scope. A service the host bound
+  and did not mark, and one whose bound actor is no host principal, is
+  refused as invalid input, in words that name the mark, whatever the
+  filter says; a service bound to no actor is refused `actor_required`, as
+  everywhere. Under the mark a filter that says `mine` is served the
+  actor's own part. Nothing is written for the page.
+  `orders_page` is unchanged: an operator's mark widens nothing there.
+  Nothing changes on the wire, in a store or in the agent-facing tools: a
+  member's `workgraph_order_list` lists its own orders as before.
+
 - The SQLite WorkGraph store says in the host's log when one of its calls
   was slow. A call that took one second or longer writes one WARN line once
   it has ended, `workgraph store call was slow`, with `call` (`read` or
@@ -562,6 +578,47 @@ them.
   audiences. A keyed create under a host's admission fence runs on the
   caller's thread as before, and so does a call made with no tokio runtime;
   the attention ledger is not handed over. Nothing stored changes.
+- Tool calls: the deadline of a tool call counts from one start for all the
+  tool calls of one answer of the model, and a call is started only while it
+  has time. Two things change in the agent loop's dispatch:
+  - **One start for a batch.** The deadline of every call the loop
+    dispatches together counts from the dispatch of the batch. The deadline
+    is the narrowest of `tools.default_timeout` (10 minutes by default), the
+    tool's `[tools.tool_timeouts]` entry, and a shorter deadline of the tool
+    or of the caller the session runs for. It used to count from the moment
+    the loop first polled that call, which for the second and later calls of
+    a batch was later by what the calls before it did before they first
+    yielded. Measured with a dispatcher that resolves the default plan, in a
+    debug build: 16 to 17 microseconds for each earlier call, so 0.15
+    milliseconds for the tenth call of a batch, and 0.67 milliseconds in a
+    process's first batch; more where an earlier call's plan resolution or
+    the synchronous start of its tool takes longer. The first call of a
+    batch and a call dispatched alone do not move.
+    `ToolDispatchContext::dispatch_started` names that one instant for every
+    call of the batch, so a tool that owns its wait (`delegate`) counts from
+    it.
+  - **A floor at the dispatch slot.** A call that waits for a dispatch slot
+    (`tools.max_concurrent`, 10 by default) and gets it with less than one
+    second of its deadline left, or less than a tenth of a deadline shorter
+    than ten seconds, is not started: it is answered with the tool `timeout`
+    of its deadline at that moment, and the next call that waits gets the
+    slot. The answer names the deadline (`Tool '<tool>' timed out after
+    <N>ms`, and `timeout_ms` in `tool_execution_timed_out`) although up to
+    the floor less than that has passed; the `duration_ms` of the call's
+    `tool_execution_completed` event is the time that did pass, so it can be
+    below the deadline by up to the floor. Such a call used to be started
+    with what was left: it was cut at its deadline unless it finished
+    first, so a tool quick enough to finish in that remainder used to be
+    answered with its result and is now answered with the `timeout`. Under a
+    per-tool timeout of two seconds the floor is 200 milliseconds. A call
+    whose deadline passes while it waits is answered with that `timeout` at
+    its deadline, as before; a call that gets its slot at once, and a call
+    with no deadline, are unaffected.
+
+  The defect this closes is under Fixed (a call queued behind a call that
+  times out). A call that is not started is answered with the same
+  `timeout` as a call that was started and cut: the answer does not say
+  which of the two it was.
 - SQLite realms: opening a stored session reads less of it. A load checks
   the session's stored head against its rows, and that check read some of
   the session's compaction records twice: the ones made since the head's
@@ -771,6 +828,39 @@ them.
 
   A create whose process ends before it answered may still have created
   the mob: the next start restores it, and a retry answers that it exists.
+
+- A released member whose next wake arrives while its previous session is
+  still ending is woken. A release (`MobHandle::release_member`, the
+  `mob_release_member` tool) answers once the member's registration is
+  closed, and the member's session actor ends a moment later; until then
+  its agent holds the session's identity. A wake in that stretch, such as a
+  scheduled delivery to a member that had just been released, restored the
+  member cold: its build was refused with `Session identity already active`,
+  the member was left Broken, and every later wake of it answered that
+  recorded failure. A scheduled delivery answered `DeliveryRepairDeferred`,
+  a retry of it met the same refusal, and the member stayed Broken until it
+  was respawned or the host was restarted. The restore now waits for the
+  previous session actor to end before it reads the session. The wait has a
+  bound, a retirement's budget of 30 seconds. A restore still waiting
+  there, on a wake or at a mob's start, ends for a retry, and so does a
+  build that is refused the identity while no session of it is live: the
+  wake's caller gets the retryable `ResumeGateUnavailable` refusal
+  (`WakeTimedOut` when the mob's wake bound,
+  `MobBuilder::with_member_wake_timeout`, ends first), a start goes on and
+  answers, a warning names the member and the session, and the member
+  stays Dormant with no restore failure recorded: its next wake asks again.
+  Where the previous session actor never ends (a session task parks its
+  actor when its shutdown or its teardown authorization is refused), every
+  wake of that member now waits the bound, 30 seconds, and is then refused
+  for a retry (`MemberWakeRefused` with `ResumeGateUnavailable`); where
+  another holder keeps the identity the refusal comes at once. The member
+  reads Dormant with no error where it read Broken with a reason before.
+  Nothing in the member's status says so: the refusal and one warning for
+  each wake are the trace at the member, and the mob's idle observation
+  (`MobHandle::observe_idle`) counts a session actor that is still exiting:
+  its `standing()` does not answer idle while that actor has not exited.
+  That actor ends only with the process, so a restart of the host clears
+  it. In 0.9.21 and earlier.
 
 - A mob created for an owner session is stored with its owner or not at
   all. A create that binds its mob to an owner session (a session's own
@@ -1170,6 +1260,17 @@ them.
   `$serde_json::private::RawValue`, are not carried at all: the provider
   response that holds them fails with a stream parse error, as arguments
   that are not JSON do, at every provider.
+- Tool calls: a call queued behind a call that times out is no longer
+  started in the moment its own deadline comes due. Where one answer of the
+  model holds more tool calls than `tools.max_concurrent` runs at once, a
+  call waits for a dispatch slot. When the call before it ran into the
+  deadline the two shared, its timeout freed the slot, and the queued call,
+  whose own clock had started a moment later, was started with a fraction
+  of a millisecond left and cut: a command was spawned and killed, a host
+  was asked for a call whose timeout its agent was given in the same
+  moment. The queued call is now answered with its `timeout` and is not
+  started. See Changed (one start for a batch, a floor at the dispatch
+  slot).
 - Mob work-submission refusal guards no longer overlap when a request names
   a stale session and the member is retiring or lacks a delivery route.
   Callers keep the existing answers: `MemberNotFound` for retirement and
@@ -1266,6 +1367,41 @@ them.
   where a store call can be dropped while it waits without having begun
   its write (the Memory store waiting for its own lock), the write of a cut
   call is now made and told, where it was not made before.
+- An item write on the SQLite WorkGraph store reads what its item is joined
+  to, and no longer every item and edge of its namespace. A create, an
+  update, a claim, a release, added evidence, an observation of readiness, a
+  close and an order step that rewrites or makes an item each read and
+  decoded the whole realm and namespace inside their write transaction,
+  with the file's write lock held. One write cost more with every finished
+  item the namespace kept, every other writer of the file waited for it,
+  and one stored record that the build could not decode (an item or an edge
+  written by a later release) failed every write in its namespace. A write
+  now reads the edges that end at its item and the items they start from,
+  its blockers and its children, and a close also each parent of the item
+  with that parent's own children and blockers. An item or an edge the
+  write is not joined to is not read: it adds nothing to the write's cost,
+  and a record of it that cannot be decoded fails a read of it, a write
+  joined to it, and the close that would end the work of its namespace,
+  and no other write. The facts a write records (`item_ready`,
+  `lease_expired`, `namespace_terminal`) are the same. `namespace_terminal`
+  needs the rest of the namespace and is asked only by a write that makes
+  its own item terminal and is joined to no open item: a child closed under
+  a parent that is still open does not ask. The store then reads the items
+  from the most recently updated back until it finds one that is not
+  terminal, and passes over a record it cannot read. A close beside work
+  that is going on reads a few items; a close that ends the work of its
+  namespace reads every item of it, as before, and so does the close of an
+  item joined to nothing where every open item was last written before the
+  finished ones. What a write is joined to is still read whole: a write of
+  a parent reads each of its children, and the close of a child each child
+  of its parent, so such a write costs more with the children of that one
+  parent and not with the namespace (measured on one machine with records
+  of about 2 KB: 13 to 17 ms beside 500 finished children of one parent,
+  31 to 77 ms beside 2,000 and 105 to 223 ms beside 5,000). Two writes
+  still read their whole namespace: a new link, and an order step that
+  makes an item under a parent, which are judged by what can be reached
+  from the link's ends. The Memory store reads what it holds, as before,
+  and nothing stored changes.
 - A wait's deadline now wakes the holder of the item when the holder's claim
   names it by its name alone. A member that claims an item as itself writes
   an agent owner key that holds its name and no mob
@@ -1371,7 +1507,7 @@ them.
   nothing was released and nothing was said, so the user heard the request
   acknowledged and then nothing, while the request was recorded as completed
   with a result still to deliver. What follows now depends on the request's
-  work item. Where the worker closed it as completed, the work was done and
+  work item. Where the item is closed as completed, the work was done and
   the request stays completed: the voice announces it as finished and gets
   `Voice request "<title>" was completed; the worker gave no further
   answer.` as its result, and so does a request that waited on it. In every
@@ -1380,6 +1516,15 @@ them.
   work item the worker left open is closed as failed, and requests that
   waited on it are told it ended without a result. A worker that hands its
   request back as blocked, or whose answer has text, is treated as before.
+
+- A voice request that waited on another gets that request's result when it
+  restarts. A worker closes its own work item as completed before it gives
+  its last answer. From that moment the request that waited on it counted as
+  ready, and anything that made the schedule look again before the worker's
+  turn had ended (the waiting request's own hand-back, a new request, another
+  worker finishing) restarted it without the result it had waited for and
+  without a word that the result was missing. It now restarts when the
+  worker it waited on has ended.
 
 - The deferred catalog notice, and the typed delta beside it, name only tools
   offered to the model. A deferred-eligible tool whose audience leaves the

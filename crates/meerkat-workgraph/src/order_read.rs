@@ -11,9 +11,10 @@
 //! and whose end no commit has recorded, is read with that standing.
 //!
 //! No read is served to an actor that is no party of the order, with two
-//! exceptions the host makes at binding: an operator it marked reads one
-//! order by its id as a party does, and an observer it marked for one
-//! exchange reads the orders this graph sent under that exchange, reduced
+//! exceptions the host makes at binding: an operator it marked reads an
+//! order of its scope as a party does, one by its id or each of them in a
+//! page of their own, and an observer it marked for one exchange reads the
+//! orders this graph sent under that exchange, reduced
 //! ([`WorkOrderObservation`], [`read_for_observer`]).
 
 use chrono::{DateTime, Utc};

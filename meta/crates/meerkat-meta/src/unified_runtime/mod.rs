@@ -1124,10 +1124,20 @@ impl UnifiedRuntime {
             )
             .map(|policy| Arc::new(policy) as Arc<dyn EdgeDiscovery>);
         let state_dir_claims = mob_runtime.state_dir_claim_refs();
+        // A candidate launch appends its own audit rows and prunes no page:
+        // the pages are the authoritative launch's.
+        let prunes_the_console_audit = mob_runtime.speaks_for_composition();
         let console_audit = crate::console_audit::ConsoleAuditLog::over(
             Arc::clone(&persistent_metadata),
             crate::console_audit::ConsoleAuditLimits::default(),
         )
+        .map(|log| {
+            if prunes_the_console_audit {
+                log
+            } else {
+                log.pruning_nothing()
+            }
+        })
         .map(Arc::new);
         let console_attention =
             crate::console_replies::ConsoleAttention::over(Arc::clone(&persistent_metadata))
@@ -1887,6 +1897,12 @@ impl UnifiedRuntime {
     /// that does not speak for its composition (a candidate): the stored
     /// state is another launch's, no write of it is made for an observer
     /// there, and the launch says so in its log when one is registered.
+    ///
+    /// The first observer is also told of the timeouts the launch applied
+    /// when it restored its gating state: that restore runs before any
+    /// observer exists, and its notices are held for this one. They are
+    /// told as every end is: once the state that records them is written
+    /// where the runtime keeps it, and inside this call where it does not.
     pub async fn register_gating_resolution_observer(
         &self,
         observer: Arc<dyn crate::runtime::GatingResolutionObserver>,
@@ -1898,10 +1914,14 @@ impl UnifiedRuntime {
                  before it is told or afterwards"
             );
         }
-        self.module_runtime
-            .lock()
-            .await
-            .register_gating_resolution_observer(observer);
+        let due = {
+            let mut owner = self.module_runtime.lock().await;
+            owner.register_gating_resolution_observer(observer);
+            owner.gating_notices_due()
+        };
+        // Delivered after the owner's lock is released: an observer may
+        // take other owners.
+        due.deliver();
     }
 
     /// Test builds only: how many gating-resolution observers are

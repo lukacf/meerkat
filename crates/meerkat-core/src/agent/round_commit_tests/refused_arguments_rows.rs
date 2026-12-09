@@ -621,12 +621,28 @@ async fn a_staged_call_with_a_reserved_key_is_refused_when_its_run_is_resumed() 
         assert!(!commits.is_empty(), "{case}: the resumed run commits");
         for (index, (session, _)) in commits.iter().enumerate() {
             let written = serde_json::to_string(session).expect("the committed session serializes");
+            // The refusal's own result names the reserved namespace; the
+            // refused arguments' keys and values are what must be absent.
             assert!(
-                !written.contains("$serde_json::private::") && !written.contains("private-notes"),
+                !written.contains("private-notes")
+                    && !written.contains("private::RawValue")
+                    && !written.contains("private::Other"),
                 "{case}: commit {index} of the resumed run holds nothing of the refused arguments"
             );
-            let _: Session = serde_json::from_str(&written)
+            let read_back: Session = serde_json::from_str(&written)
                 .unwrap_or_else(|error| panic!("{case}: commit {index} reads back: {error}"));
+            read_back
+                .try_run_cursor()
+                .unwrap_or_else(|error| panic!("{case}: the cursor of commit {index}: {error:?}"));
+            for row in assistant_rows(&read_back) {
+                for call in row.tool_calls() {
+                    assert!(
+                        !call.args.get().contains("$serde_json::private::"),
+                        "{case}: commit {index} keeps no reserved key in the arguments of {}",
+                        call.id
+                    );
+                }
+            }
         }
 
         let logged = warnings.logged();

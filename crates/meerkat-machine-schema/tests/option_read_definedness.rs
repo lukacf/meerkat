@@ -13,9 +13,10 @@
 //! This test walks every transition of `canonical_machine_schemas()` in the
 //! order the executors evaluate it and asks, for each such read, whether the
 //! transition proves the option present at that point. What it knows at a
-//! point is a list of cases, each naming options that are present and
-//! options that are absent there; a read is proved when every case holds its
-//! option present.
+//! point is a list of cases. A case names options that are present and
+//! options that are absent there, and what a field or the phase equals or
+//! does not equal; a read is proved when every case holds its option
+//! present.
 //!
 //! * Guards are one conjunction, evaluated in declaration order: a later
 //!   guard, and a later conjunct of the same guard, sees what the earlier
@@ -25,6 +26,12 @@
 //!   removes it; `!` exchanges the true and the false reading; a boolean
 //!   `if/else` is read as its two paths; a call of a helper the schema
 //!   defines is read as its body with the arguments substituted.
+//! * A comparison of a field or of the phase with a constant (a phase, an
+//!   enum variant, a text, a number) proves no read. It removes the cases a
+//!   comparison with another constant of the same kind contradicts. The
+//!   guards start in a phase the transition leaves. What is known of a field
+//!   ends where the field is written, and what is known of the phase ends
+//!   with the guards.
 //! * Updates apply in order to one state. `self.x = Some(..)` makes `x`
 //!   present, `self.x = None` clears it, `self.x = self.y` copies what is
 //!   known of `y`, and any other assignment leaves `x` unknown, as does an
@@ -53,18 +60,25 @@
 //! and the baseline cannot accept it. `RestoreConsumedFiniteSwitchTurn` had
 //! that shape (its effect read the request id its update had cleared).
 //!
-//! What does not count as proof: a comparison of the read value itself
-//! (`x.get("value") > 1` says nothing in an executor that defaults), a
-//! sibling option that is always written together with this one, and a
-//! declared invariant. A read that rests on one of these is listed in
-//! `BASELINE`, one line for each transition and reason, with the options it
-//! reads. The reason is `invariant:<name>` (`+` joins several), where every
-//! name must be an invariant the machine declares and one of them must
-//! mention the option; or `unproven`, a read nothing declared supports. The
-//! test checks that the named invariant exists and mentions the option, not
-//! that it implies presence: the comment on `BASELINE` gives that argument
-//! for each reason. The baseline can only shrink: a read it does not list
-//! fails, and so does an entry whose read is proved, gone, or renamed.
+//! What does not count as proof by the transition: a comparison of the read
+//! value itself (`x.get("value") > 1` says nothing in an executor that
+//! defaults), a sibling option that is always written together with this
+//! one, and a declared invariant. A read that rests on one of these is
+//! listed in `BASELINE`, one line for each transition and reason, with the
+//! options it reads. The reason is checked:
+//!
+//! * `invariant:<name>` (`+` joins several): every name is an invariant the
+//!   machine declares, named once. Started from a state in which the named
+//!   invariants hold, the walk proves every read of the option in the
+//!   transition; with any one of them left out it does not. So the line
+//!   holds wherever the invariant holds, and an arm that does not meet the
+//!   invariant's own condition cannot be listed under it.
+//! * `unproven`: no invariant the machine declares proves the read by
+//!   itself. Nothing declared supports the read.
+//!
+//! The baseline can only shrink: a read it does not list fails, and so does
+//! an entry whose read is proved, gone, or renamed. The printer proposes a
+//! reason for a read the baseline does not list.
 //!
 //! Outside this test: value reads of what can be no state option. The walk
 //! counts them by what they read (an input, loop or quantifier binding; a
@@ -77,7 +91,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use meerkat_machine_schema::identity::FieldId;
+use meerkat_machine_schema::identity::{EnumTypeId, EnumVariantId, FieldId, PhaseId};
 use meerkat_machine_schema::{
     Expr, Guard, HelperSchema, MachineSchema, TransitionSchema, TypeRef, Update,
     canonical_machine_schemas,
@@ -117,40 +131,113 @@ struct Read {
     verdict: Verdict,
 }
 
-/// One way the options can stand at a point of a transition.
+/// What the phase is called where a case says what it equals.
+const PHASE: &str = "<phase>";
+
+/// A constant that a field or the phase is compared with. Two constants of
+/// one kind with different values are different values; of two constants of
+/// different kinds nothing is known.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Constant {
+    /// `phase`, `text`, `number`, or the enum of a variant.
+    kind: String,
+    value: String,
+}
+
+impl Constant {
+    fn of(expr: &Expr) -> Option<Self> {
+        let (kind, value) = match expr {
+            Expr::Phase(phase) => ("phase".to_owned(), phase.as_str().to_owned()),
+            Expr::NamedVariant { enum_name, variant } => (
+                format!("enum {}", enum_name.as_str()),
+                variant.as_str().to_owned(),
+            ),
+            Expr::String(text) => ("text".to_owned(), text.clone()),
+            Expr::U64(number) => ("number".to_owned(), number.to_string()),
+            _ => return None,
+        };
+        Some(Self { kind, value })
+    }
+
+    fn excludes(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.value != other.value
+    }
+}
+
+/// One way the state can stand at a point of a transition: the options that
+/// are present and absent, and what a field or the phase equals or does not
+/// equal. The second pair proves no read; it removes the cases a later test
+/// contradicts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct Case {
     present: BTreeSet<String>,
     absent: BTreeSet<String>,
+    equals: BTreeMap<String, Constant>,
+    differs: BTreeSet<(String, Constant)>,
 }
 
 impl Case {
     fn present(field: &str) -> Self {
         Self {
             present: BTreeSet::from([field.to_owned()]),
-            absent: BTreeSet::new(),
+            ..Self::default()
         }
     }
 
     fn absent(field: &str) -> Self {
         Self {
-            present: BTreeSet::new(),
             absent: BTreeSet::from([field.to_owned()]),
+            ..Self::default()
         }
     }
 
-    /// Both cases at once, unless one holds present what the other holds
-    /// absent.
+    /// `subject` equals `constant`, or does not.
+    fn compared(subject: &str, constant: Constant, equal: bool) -> Self {
+        let mut case = Self::default();
+        if equal {
+            case.equals.insert(subject.to_owned(), constant);
+        } else {
+            case.differs.insert((subject.to_owned(), constant));
+        }
+        case
+    }
+
+    /// Both cases at once, unless they contradict each other: an option
+    /// present in one and absent in the other, a subject equal to two
+    /// different constants, or equal to the constant it differs from.
     fn and(&self, other: &Self) -> Option<Self> {
         let mut joined = self.clone();
         joined.present.extend(other.present.iter().cloned());
         joined.absent.extend(other.absent.iter().cloned());
-        joined.present.is_disjoint(&joined.absent).then_some(joined)
+        if !joined.present.is_disjoint(&joined.absent) {
+            return None;
+        }
+        for (subject, constant) in &other.equals {
+            match joined.equals.get(subject) {
+                Some(held) if held.excludes(constant) => return None,
+                // The same constant, or one of another kind: the one held
+                // stays.
+                Some(_) => {}
+                None => {
+                    joined.equals.insert(subject.clone(), constant.clone());
+                }
+            }
+        }
+        joined.differs.extend(other.differs.iter().cloned());
+        let contradicted = joined
+            .differs
+            .iter()
+            .any(|(subject, constant)| joined.equals.get(subject) == Some(constant));
+        (!contradicted).then_some(joined)
     }
 
+    /// Nothing is known of `field` any more: neither its presence nor what
+    /// it equals.
     fn forget(&mut self, field: &str) {
         self.present.remove(field);
         self.absent.remove(field);
+        self.equals.remove(field);
+        self.differs.retain(|(subject, _)| subject != field);
     }
 }
 
@@ -174,6 +261,16 @@ fn bounded(cases: Vec<Case>) -> Vec<Case> {
                 .cloned()
                 .collect(),
             absent: common.absent.intersection(&next.absent).cloned().collect(),
+            equals: common
+                .equals
+                .into_iter()
+                .filter(|(subject, constant)| next.equals.get(subject) == Some(constant))
+                .collect(),
+            differs: common
+                .differs
+                .intersection(&next.differs)
+                .cloned()
+                .collect(),
         }
     })]
 }
@@ -210,9 +307,20 @@ struct Known {
 }
 
 impl Known {
-    fn at_entry() -> Self {
+    /// Before the guards: the transition leaves one of its `from` phases.
+    fn at_entry(from: &[PhaseId]) -> Self {
+        let cases = from
+            .iter()
+            .map(|phase| {
+                let constant = Constant {
+                    kind: "phase".to_owned(),
+                    value: phase.as_str().to_owned(),
+                };
+                Case::compared(PHASE, constant, true)
+            })
+            .collect();
         Self {
-            cases: nothing_known(),
+            cases: either(cases, Vec::new()),
             cleared: BTreeSet::new(),
             in_a_body: false,
         }
@@ -233,6 +341,18 @@ impl Known {
             cleared: self.cleared.clone(),
             in_a_body: true,
         }
+    }
+
+    /// Nothing is known of `field` any more in any case.
+    fn forget(&mut self, field: &str) {
+        let cases: BTreeSet<Case> = std::mem::take(&mut self.cases)
+            .into_iter()
+            .map(|mut case| {
+                case.forget(field);
+                case
+            })
+            .collect();
+        self.cases = cases.into_iter().collect();
     }
 
     fn proves(&self, field: &str) -> bool {
@@ -428,11 +548,11 @@ impl<'a> Walker<'a> {
                     .option_field(left)
                     .map(|field| (field, &**right))
                     .or_else(|| self.option_field(right).map(|field| (field, &**left)));
-                let Some((field, other)) = compared else {
-                    return nothing_known();
-                };
                 // Whether the comparison holds as an equality.
                 let equal = equality == truth;
+                let Some((field, other)) = compared else {
+                    return Self::compared_with_a_constant(left, right, equal);
+                };
                 match other {
                     Expr::None if equal => vec![Case::absent(field)],
                     Expr::None => vec![Case::present(field)],
@@ -475,6 +595,23 @@ impl<'a> Walker<'a> {
                     self.established(&body, truth, depth + 1)
                 }),
             _ => nothing_known(),
+        }
+    }
+
+    /// What a comparison of a state field or the phase with a constant
+    /// says, where `equal` tells whether the two are equal.
+    fn compared_with_a_constant(left: &Expr, right: &Expr, equal: bool) -> Vec<Case> {
+        let subject = |expr: &Expr| match expr {
+            Expr::CurrentPhase => Some(PHASE.to_owned()),
+            Expr::Field(field) => Some(field.as_str().to_owned()),
+            _ => None,
+        };
+        let compared = subject(left)
+            .zip(Constant::of(right))
+            .or_else(|| subject(right).zip(Constant::of(left)));
+        match compared {
+            Some((subject, constant)) => vec![Case::compared(&subject, constant, equal)],
+            None => nothing_known(),
         }
     }
 
@@ -588,6 +725,8 @@ impl<'a> Walker<'a> {
                     self.scan(expr, known, Section::Update, 0);
                     let name = field.as_str();
                     if !self.options.contains(name) {
+                        // What the field was known to equal is gone.
+                        known.forget(name);
                         continue;
                     }
                     let mut left_absent = false;
@@ -654,41 +793,46 @@ impl<'a> Walker<'a> {
                     let mut body = known.for_a_body();
                     self.apply(updates, &mut body);
                     // The body may run any number of times, zero included:
-                    // what it assigns is unknown after it.
-                    let mut assigned = BTreeSet::new();
-                    assigned_options(updates, &self.options, &mut assigned);
-                    let mut cases = BTreeSet::new();
-                    for case in &known.cases {
-                        let mut next = case.clone();
-                        for name in &assigned {
-                            next.forget(name);
-                        }
-                        cases.insert(next);
+                    // what it writes is unknown after it.
+                    let mut written = BTreeSet::new();
+                    written_fields(updates, &mut written);
+                    for name in &written {
+                        known.forget(name);
                     }
-                    known.cases = cases.into_iter().collect();
                     known.cleared.extend(body.cleared);
                 }
             }
-            // An update of another kind says nothing of presence the walk
-            // can use: an option it names is unknown after it.
-            if let Some(field) = written_in_place(update)
-                && self.options.contains(field.as_str())
-            {
-                for case in &mut known.cases {
-                    case.forget(field.as_str());
-                }
+            // An update of another kind says nothing the walk can use: the
+            // field it names is unknown after it.
+            if let Some(field) = written_in_place(update) {
+                known.forget(field.as_str());
                 known.cleared.remove(field.as_str());
             }
         }
     }
 
     fn walk(&mut self, transition: &TransitionSchema) {
-        let mut known = Known::at_entry();
+        self.walk_assuming(transition, &[]);
+    }
+
+    /// Walks `transition` from a state in which every one of `invariants`
+    /// holds.
+    fn walk_assuming(&mut self, transition: &TransitionSchema, invariants: &[&Expr]) {
+        let mut known = Known::at_entry(&transition.from);
+        for invariant in invariants {
+            known = known.with(&self.established(invariant, true, 0));
+        }
         for guard in &transition.guards {
             self.scan(&guard.expr, &known, Section::Guard, 0);
             known = known.with(&self.established(&guard.expr, true, 0));
         }
+        // The guards are evaluated in the phase the transition leaves. What
+        // an update or an effect payload reads as the phase is not assumed,
+        // and what an update's own test says of it does not reach the
+        // effects.
+        known.forget(PHASE);
         self.apply(&transition.updates, &mut known);
+        known.forget(PHASE);
         for emit in &transition.emit {
             for payload in emit.fields.values() {
                 self.scan(payload, &known, Section::Effect, 0);
@@ -717,8 +861,8 @@ fn written_in_place(update: &Update) -> Option<&FieldId> {
     }
 }
 
-/// The state options `updates` write, on any path.
-fn assigned_options(updates: &[Update], options: &BTreeSet<&str>, out: &mut BTreeSet<String>) {
+/// The state fields `updates` write, on any path.
+fn written_fields(updates: &[Update], out: &mut BTreeSet<String>) {
     for update in updates {
         let written = match update {
             Update::Assign { field, .. } => Some(field),
@@ -727,19 +871,17 @@ fn assigned_options(updates: &[Update], options: &BTreeSet<&str>, out: &mut BTre
                 else_updates,
                 ..
             } => {
-                assigned_options(then_updates, options, out);
-                assigned_options(else_updates, options, out);
+                written_fields(then_updates, out);
+                written_fields(else_updates, out);
                 None
             }
             Update::ForEach { updates, .. } => {
-                assigned_options(updates, options, out);
+                written_fields(updates, out);
                 None
             }
             in_place => written_in_place(in_place),
         };
-        if let Some(field) = written
-            && options.contains(field.as_str())
-        {
+        if let Some(field) = written {
             out.insert(field.as_str().to_owned());
         }
     }
@@ -1136,30 +1278,32 @@ fn parse_baseline(baseline: &str) -> Vec<(OpenRead, String)> {
     entries
 }
 
-/// Whether `expr`, or a helper it calls, names the state field `field`.
-fn mentions_field(helpers: &[HelperSchema], expr: &Expr, field: &str, depth: usize) -> bool {
-    match expr {
-        Expr::Field(name) => name.as_str() == field,
-        Expr::Call { helper, args } => {
-            args.iter()
-                .any(|arg| mentions_field(helpers, arg, field, depth))
-                || (depth < MAX_INLINE_DEPTH
-                    && helpers
-                        .iter()
-                        .find(|schema| schema.name == *helper)
-                        .is_some_and(|schema| {
-                            mentions_field(helpers, &schema.body, field, depth + 1)
-                        }))
-        }
-        other => children(other)
-            .into_iter()
-            .any(|child| mentions_field(helpers, child, field, depth)),
-    }
+/// Whether the walk proves every read of `field` in `transition` when it
+/// starts from a state in which `invariants` hold.
+fn proved_assuming(
+    machine: &MachineSchema,
+    transition: &TransitionSchema,
+    field: &str,
+    invariants: &[&Expr],
+) -> bool {
+    let mut walker = Walker::new(machine);
+    walker.walk_assuming(transition, invariants);
+    walker
+        .reads
+        .iter()
+        .filter(|read| read.field == field)
+        .all(|read| read.verdict == Verdict::Proved)
 }
 
-/// `reason` names invariants the machine declares, each once, and at least
-/// one of them mentions the option.
-fn invariants_support(machine: &MachineSchema, field: &str, reason: &str) -> bool {
+/// `reason` names invariants the machine declares, each once. From a state
+/// in which all of them hold the walk proves every read of the option in the
+/// transition, and without any one of them it does not.
+fn invariants_prove(
+    machine: &MachineSchema,
+    transition: &TransitionSchema,
+    field: &str,
+    reason: &str,
+) -> bool {
     let Some(names) = reason.strip_prefix(INVARIANT_PREFIX) else {
         return false;
     };
@@ -1168,13 +1312,7 @@ fn invariants_support(machine: &MachineSchema, field: &str, reason: &str) -> boo
     if names.len() != distinct.len() {
         return false;
     }
-    let helpers: Vec<HelperSchema> = machine
-        .helpers
-        .iter()
-        .chain(&machine.derived)
-        .cloned()
-        .collect();
-    let mut mentioned = false;
+    let mut named = Vec::new();
     for name in names {
         let Some(invariant) = machine
             .invariants
@@ -1183,9 +1321,40 @@ fn invariants_support(machine: &MachineSchema, field: &str, reason: &str) -> boo
         else {
             return false;
         };
-        mentioned |= mentions_field(&helpers, &invariant.expr, field, 0);
+        named.push(&invariant.expr);
     }
-    mentioned
+    proved_assuming(machine, transition, field, &named)
+        && (0..named.len()).all(|left_out| {
+            let others: Vec<&Expr> = named
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != left_out)
+                .map(|(_, invariant)| *invariant)
+                .collect();
+            !proved_assuming(machine, transition, field, &others)
+        })
+}
+
+/// The reason the walk itself finds for an open read: the first invariant
+/// the machine declares under which it proves the read, or `unproven` when
+/// no declared invariant does so alone.
+fn found_reason(machines: &[MachineSchema], read: &OpenRead) -> String {
+    machines
+        .iter()
+        .find(|machine| machine.machine.as_str() == read.machine)
+        .and_then(|machine| {
+            let transition = machine
+                .transitions
+                .iter()
+                .find(|transition| transition.name.as_str() == read.transition)?;
+            machine.invariants.iter().find(|invariant| {
+                proved_assuming(machine, transition, &read.field, &[&invariant.expr])
+            })
+        })
+        .map_or_else(
+            || UNPROVEN.to_owned(),
+            |invariant| format!("{INVARIANT_PREFIX}{}", invariant.name),
+        )
 }
 
 /// What the contract refuses.
@@ -1197,7 +1366,8 @@ struct Drift {
     /// option is gone.
     stale: Vec<String>,
     /// Baseline reasons that are neither `unproven` nor declared invariants
-    /// of the machine of which one mentions the option.
+    /// of the machine under which the walk proves the read, each of them
+    /// needed.
     unjustified: Vec<String>,
     /// Reads of an option an update of the same transition cleared. No
     /// baseline line accepts one.
@@ -1227,12 +1397,24 @@ fn definedness_drift(machines: &[MachineSchema], baseline: &str) -> Drift {
     for (read, reason) in &entries {
         if !census.open.contains(read) {
             drift.stale.push(read.to_string());
+            continue;
         }
-        let justified = reason == UNPROVEN
-            || machines
+        let justified = if reason == UNPROVEN {
+            found_reason(machines, read) == UNPROVEN
+        } else {
+            machines
                 .iter()
                 .find(|machine| machine.machine.as_str() == read.machine)
-                .is_some_and(|machine| invariants_support(machine, &read.field, reason));
+                .is_some_and(|machine| {
+                    machine
+                        .transitions
+                        .iter()
+                        .find(|transition| transition.name.as_str() == read.transition)
+                        .is_some_and(|transition| {
+                            invariants_prove(machine, transition, &read.field, reason)
+                        })
+                })
+        };
         if !justified {
             drift.unjustified.push(format!("{read} {reason}"));
         }
@@ -1253,8 +1435,8 @@ fn state_option_reads_are_proved_or_baselined() {
     assert_eq!(definedness_drift(&machines, BASELINE), Drift::default());
 }
 
-/// Prints the current open reads in baseline form (reason `unproven` where
-/// the baseline has none), for a reviewed baseline update.
+/// Prints the current open reads in baseline form (with the reason the walk
+/// finds where the baseline has none), for a reviewed baseline update.
 #[test]
 #[ignore = "prints the baseline for a reviewed update"]
 fn print_definedness_baseline() {
@@ -1297,10 +1479,14 @@ fn print_definedness_baseline() {
     for (reads, count) in &total.outside {
         eprintln!("# outside the contract: {count} value reads of {reads}");
     }
-    // One line for each transition and reason, its options in name order.
-    let mut lines: BTreeMap<(&str, &str, &str), Vec<&str>> = BTreeMap::new();
+    // One line for each transition and reason, its options in name order. A
+    // read the baseline does not list gets the reason the walk finds.
+    let mut lines: BTreeMap<(&str, &str, String), Vec<&str>> = BTreeMap::new();
     for read in &total.open {
-        let reason = reasons.get(read).map_or(UNPROVEN, String::as_str);
+        let reason = reasons
+            .get(read)
+            .cloned()
+            .unwrap_or_else(|| found_reason(&machines, read));
         lines
             .entry((&read.machine, &read.transition, reason))
             .or_default()
@@ -1697,6 +1883,128 @@ fn an_update_in_place_leaves_its_option_unknown() {
         cleared_then_inserted_in_place[&(Section::Update, PENDING)],
         Verdict::Unproved
     );
+}
+
+/// `self.supervisor_binding_kind == SupervisorBindingKind::<variant>`.
+fn kind_is(variant: &str) -> Expr {
+    equals(
+        field("supervisor_binding_kind"),
+        Expr::NamedVariant {
+            enum_name: EnumTypeId::parse("SupervisorBindingKind").expect("enum"),
+            variant: EnumVariantId::parse(variant).expect("variant"),
+        },
+    )
+}
+
+/// A comparison of a field with a constant proves no read. It removes the
+/// cases that a later comparison of the same field contradicts, until the
+/// field is written.
+#[test]
+fn a_comparison_with_a_constant_removes_the_cases_it_contradicts() {
+    // The option is absent with one kind and present with the other.
+    let by_kind = || {
+        Expr::Or(vec![
+            Expr::And(vec![kind_is("Unbound"), is_absent(REQUEST)]),
+            Expr::And(vec![kind_is("Bound"), is_present(REQUEST)]),
+        ])
+    };
+    let read_after = |test: Expr| {
+        let read = equals(value_of(REQUEST), text("x"));
+        verdicts(vec![by_kind(), test, read], Vec::new())[&(Section::Guard, REQUEST)]
+    };
+    assert_eq!(read_after(kind_is("Bound")), Verdict::Proved);
+    assert_eq!(
+        read_after(Expr::Not(Box::new(kind_is("Unbound")))),
+        Verdict::Proved
+    );
+    assert_eq!(read_after(kind_is("Unbound")), Verdict::Unproved);
+    assert_eq!(read_after(Expr::Bool(true)), Verdict::Unproved);
+    // Of two constants of different kinds nothing is known.
+    assert_eq!(
+        read_after(equals(field("supervisor_binding_kind"), text("Bound"))),
+        Verdict::Unproved
+    );
+
+    let read_where_bound = || {
+        when(
+            kind_is("Bound"),
+            vec![assign(TARGET, some(value_of(REQUEST)))],
+            Vec::new(),
+        )
+    };
+    let kept = verdicts(vec![by_kind()], vec![read_where_bound()]);
+    assert_eq!(kept[&(Section::Update, REQUEST)], Verdict::Proved);
+    let written = verdicts(
+        vec![by_kind()],
+        vec![
+            assign("supervisor_binding_kind", Expr::Binding("unknown".into())),
+            read_where_bound(),
+        ],
+    );
+    assert_eq!(written[&(Section::Update, REQUEST)], Verdict::Unproved);
+}
+
+/// `CurrentPhase == <phase>`.
+fn phase_is(phase: &str) -> Expr {
+    equals(
+        Expr::CurrentPhase,
+        Expr::Phase(PhaseId::parse(phase).expect("phase")),
+    )
+}
+
+/// The guards are evaluated in a phase the transition leaves, so a test of
+/// the phase there removes the cases of every other phase. An update and an
+/// effect payload do not take the phase from the guards.
+#[test]
+fn the_guards_know_the_phase_the_transition_leaves() {
+    // The host arm leaves `Idle`.
+    let read_where_present_in = |phase: &str| {
+        let present_in_the_phase = Expr::Or(vec![
+            Expr::Not(Box::new(phase_is(phase))),
+            is_present(REQUEST),
+        ]);
+        let read = equals(value_of(REQUEST), text("x"));
+        verdicts(vec![present_in_the_phase, read], Vec::new())[&(Section::Guard, REQUEST)]
+    };
+    assert_eq!(read_where_present_in("Idle"), Verdict::Proved);
+    assert_eq!(read_where_present_in("Running"), Verdict::Unproved);
+
+    // An arm that leaves two phases, with the option present in one and
+    // absent in the other.
+    let mut machines = canonical_machine_schemas();
+    let meerkat = machine(&mut machines, MEERKAT);
+    let mut transition = arm(meerkat, HOST_ARM).clone();
+    transition.from = ["Idle", "Running"]
+        .map(|phase| PhaseId::parse(phase).expect("phase"))
+        .to_vec();
+    transition.guards = vec![
+        guard(Expr::Or(vec![
+            Expr::And(vec![phase_is("Idle"), is_present(REQUEST)]),
+            Expr::And(vec![phase_is("Running"), is_absent(REQUEST)]),
+        ])),
+        guard(Expr::Or(vec![
+            Expr::Not(Box::new(phase_is("Idle"))),
+            equals(value_of(REQUEST), text("x")),
+        ])),
+    ];
+    transition.updates = vec![when(
+        phase_is("Idle"),
+        vec![assign(TARGET, some(value_of(REQUEST)))],
+        Vec::new(),
+    )];
+    transition.emit = Vec::new();
+    let mut walker = Walker::new(meerkat);
+    walker.walk(&transition);
+    let weakest = |section: Section| {
+        walker
+            .reads
+            .iter()
+            .filter(|read| read.section == section && read.field == REQUEST)
+            .map(|read| read.verdict)
+            .max()
+    };
+    assert_eq!(weakest(Section::Guard), Some(Verdict::Proved));
+    assert_eq!(weakest(Section::Update), Some(Verdict::Unproved));
 }
 
 #[test]
@@ -2224,7 +2532,7 @@ fn a_stale_baseline_entry_is_refused() {
 }
 
 #[test]
-fn a_baseline_reason_must_be_a_declared_invariant_that_mentions_the_option() {
+fn a_baseline_reason_must_be_declared_invariants_that_prove_the_read() {
     let machines = canonical_machine_schemas();
     let line = first_baseline_line();
     let (head, _) = line.rsplit_once(' ').expect("a line ends in its reason");
@@ -2243,40 +2551,125 @@ fn a_baseline_reason_must_be_a_declared_invariant_that_mentions_the_option() {
         refused("invariant:no_such_invariant")
     );
     assert_eq!(with_reason("because"), refused("because"));
-    assert!(with_reason(UNPROVEN).is_empty());
+    // The first line names an invariant that proves its read.
+    assert!(line.contains(INVARIANT_PREFIX));
+    assert_eq!(with_reason(UNPROVEN), refused(UNPROVEN));
 
-    // A declared invariant that says nothing of the option is no reason,
-    // alone. Beside one that mentions the option it may stand, once.
+    // A declared invariant under which the walk does not prove the read is
+    // no reason. Beside the one that proves it, it is not needed, and a
+    // reason names only what its proof needs, once.
     let read = format!("{MEERKAT} CancelAfterBoundary current_run_id");
-    let listed = format!("{read} invariant:running_has_current_run");
+    let proving = "invariant:running_has_current_run";
+    let listed = format!("{read} {proving}");
     assert!(BASELINE.contains(&listed));
     let with_reason = |reason: &str| {
         let baseline = BASELINE.replacen(&listed, &format!("{read} {reason}"), 1);
         definedness_drift(&machines, &baseline).unjustified
     };
-    let silent = "invariant:supervisor_binding_consistency";
-    assert_eq!(with_reason(silent), [format!("{read} {silent}")]);
-    assert!(
-        with_reason("invariant:running_has_current_run+supervisor_binding_consistency").is_empty()
+    assert!(with_reason(proving).is_empty());
+    for reason in [
+        "invariant:supervisor_binding_consistency",
+        "invariant:running_has_current_run+supervisor_binding_consistency",
+        "invariant:running_has_current_run+running_has_current_run",
+    ] {
+        assert_eq!(with_reason(reason), [format!("{read} {reason}")]);
+    }
+}
+
+/// `unproven` says that no declared invariant proves the read by itself. A
+/// line that says so of a read an invariant proves is refused, and the
+/// printer proposes that invariant.
+#[test]
+fn unproven_is_refused_where_a_declared_invariant_proves_the_read() {
+    let machines = canonical_machine_schemas();
+    let read = OpenRead {
+        machine: MEERKAT.into(),
+        transition: "CancelAfterBoundary".into(),
+        field: "current_run_id".into(),
+    };
+    let proving = "invariant:running_has_current_run";
+    assert_eq!(found_reason(&machines, &read), proving);
+    let listed = format!("{read} {proving}");
+    assert!(BASELINE.contains(&listed));
+    let baseline = BASELINE.replacen(&listed, &format!("{read} {UNPROVEN}"), 1);
+    assert_eq!(
+        definedness_drift(&machines, &baseline),
+        Drift {
+            unjustified: vec![format!("{read} {UNPROVEN}")],
+            ..Drift::default()
+        }
     );
-    let twice = "invariant:running_has_current_run+running_has_current_run";
-    assert_eq!(with_reason(twice), [format!("{read} {twice}")]);
+
+    let nothing_declared = OpenRead {
+        machine: MEERKAT.into(),
+        transition: HOST_ARM.into(),
+        field: "model_routing_pending_switch_target_model".into(),
+    };
+    assert_eq!(found_reason(&machines, &nothing_declared), UNPROVEN);
+}
+
+/// An invariant proves a read only on an arm that meets the invariant's own
+/// condition. The run invariant speaks of the `Running` phase: on the same
+/// arm leaving another phase it proves nothing, and the line is refused.
+#[test]
+fn an_invariant_is_no_reason_on_an_arm_outside_its_phase() {
+    let mut machines = canonical_machine_schemas();
+    assert_eq!(definedness_drift(&machines, BASELINE), Drift::default());
+    arm(machine(&mut machines, MEERKAT), "CancelAfterBoundary").from =
+        vec![PhaseId::parse("Idle").expect("phase")];
+    assert_eq!(
+        definedness_drift(&machines, BASELINE),
+        Drift {
+            unjustified: vec![format!(
+                "{MEERKAT} CancelAfterBoundary current_run_id invariant:running_has_current_run"
+            )],
+            ..Drift::default()
+        }
+    );
+}
+
+/// The pending revoke's invariant holds its options present together or
+/// absent together. The arm's guards compare two of them with its input,
+/// which makes the group present. Without those guards the two are open
+/// reads themselves, and the invariant alone proves nothing of the key the
+/// effect reads: its line is refused.
+#[test]
+fn an_invariant_is_no_reason_on_an_arm_without_the_guard_that_selects_its_case() {
+    let mut machines = canonical_machine_schemas();
+    let revoked = "SupervisorTrustEdgeRevokedIdle";
+    arm(machine(&mut machines, MEERKAT), revoked)
+        .guards
+        .retain(|guard| !guard.name.ends_with("_matches_pending_revoke"));
+    assert_eq!(
+        definedness_drift(&machines, BASELINE),
+        Drift {
+            new: vec![
+                format!("{MEERKAT} {revoked} supervisor_revoke_pending_epoch"),
+                format!("{MEERKAT} {revoked} supervisor_revoke_pending_peer_id"),
+            ],
+            unjustified: vec![format!(
+                "{MEERKAT} {revoked} supervisor_revoke_pending_signing_public_key invariant:supervisor_revoke_pending_consistency"
+            )],
+            ..Drift::default()
+        }
+    );
 }
 
 /// The reads the walk leaves open: `machine transition option[,option]
-/// reason`, one line for each transition and reason. Why each reason stands
-/// where it is listed:
+/// reason`, one line for each transition and reason. The test checks every
+/// reason by walking the transition under the named invariant. In words,
+/// what that walk finds:
 ///
-/// * `invariant:supervisor_binding_consistency`: every listed arm has the
-///   guard `supervisor_bound` (the binding kind is `Bound`), and the
-///   invariant holds all five bound options present in a bound binding.
-/// * `invariant:supervisor_rotation_receipt_consistency`: every listed arm
-///   requires the rotation's operation id to equal its input's, so it is
-///   present, and the invariant holds every previous and next option present
-///   beside a present operation id.
-/// * `invariant:supervisor_revoke_pending_consistency`: the arm requires the
-///   pending revoke's peer id to equal its input's, and the invariant holds
-///   the pending revoke's options present together.
+/// * `invariant:supervisor_binding_consistency`: the invariant has an unbound
+///   case, all five bound options absent, and a bound case, all five
+///   present. The arm's guards leave the bound case: they test the binding
+///   kind for `Bound`, or compare a bound option with an input.
+/// * `invariant:supervisor_rotation_receipt_consistency`: the arm requires
+///   the rotation's operation id to equal its input's, which leaves the
+///   cases of the invariant that hold the options it reads present.
+/// * `invariant:supervisor_revoke_pending_consistency`: the arm compares the
+///   pending revoke's peer id and epoch with its input's, which leaves the
+///   case that holds the pending revoke's options present together.
 /// * `invariant:running_has_current_run`: the arm's phase is `Running`.
 /// * `invariant:active_execution_requires_attempt_authority`: the arm's
 ///   phase is `RetryScheduled`.

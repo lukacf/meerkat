@@ -1,6 +1,6 @@
 //! InMemoryRuntimeStore — in-memory implementation for testing/ephemeral.
 //!
-//! The image is behind [`image_lock::ImageLock`], a std mutex taken for one
+//! The image is behind `image_lock::ImageLock`, a std mutex taken for one
 //! step at a time. All mutations complete inside one step, and no step
 //! awaits: the step's guard is not `Send`, so a step that awaited would not
 //! compile.
@@ -803,7 +803,7 @@ impl HeldMachineLifecycleCommit {
 }
 
 /// In-memory runtime store. Thread-safe: the image is behind its
-/// [`ImageLock`], taken for one step at a time, and the ops lifecycle state
+/// `ImageLock`, taken for one step at a time, and the ops lifecycle state
 /// is behind its own std mutex (see `OpsLifecycleState`).
 #[derive(Debug, Clone)]
 pub struct InMemoryRuntimeStore {

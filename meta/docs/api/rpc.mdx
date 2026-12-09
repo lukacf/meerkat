@@ -7531,9 +7531,10 @@ descriptor that names the right address.
 
 A `revoke` refused `-32026` is owed: the host is down, and the mob ends a
 binding only with the host's answer. Until it has gone through, a `bind` of
-that host is refused. Send the same `revoke` again once the host listens at
-its address. A gateway that is started again sends the owed revoke itself,
-and tries again while the host does not answer.
+that host is refused. Send the same `revoke` again once the host serves at
+its address again (a host that was started again has written its descriptor
+again). A gateway that is started again while the host is down still lists
+the host `bound`, and the revoke is still owed.
 
 ### When the outcome is not known
 

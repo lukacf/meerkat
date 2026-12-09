@@ -412,6 +412,18 @@ class MemberHost:
             assert time.monotonic() < deadline, "the member host wrote no descriptor"
             await asyncio.sleep(0.05)
 
+    async def start_again(self) -> dict:
+        """Start the stopped host again and return the descriptor it then
+        wrote. A host mints a bootstrap token at every start and writes its
+        descriptor as the last thing before it answers for its identity, so
+        a descriptor with another token than the one the host left says that
+        the host serves again. Its address takes connections a little
+        earlier: a request sent as soon as something listens there can reach
+        the host before it answers."""
+        left = json.loads(self.descriptor_path.read_text())["bootstrap_token"]
+        self.start()
+        return await self.descriptor(other_than=left)
+
     def stop(self) -> None:
         if self.process is None:
             return
@@ -437,19 +449,6 @@ def member_host(home: Path, *, address: str | None = None):
         yield host
     finally:
         host.stop()
-
-
-async def _listening(address: str) -> None:
-    """Wait until something accepts a connection at ``address``."""
-    name, port = address.removeprefix("tcp://").rsplit(":", 1)
-    deadline = time.monotonic() + 60
-    while True:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-            probe.settimeout(1)
-            if probe.connect_ex((name, int(port))) == 0:
-                return
-        assert time.monotonic() < deadline, f"nothing listens at {address}"
-        await asyncio.sleep(0.1)
 
 
 @needs_a_member_host
@@ -764,7 +763,7 @@ async def test_a_revoke_of_a_host_that_is_down_is_refused_and_the_host_stays_bou
     """A revoke needs the host's answer. While the host is down the revoke
     is refused with the mob's host-unavailable answer: nothing was sent, the
     host stays bound and the mob keeps running. The revoke is then still
-    owed, so a bind of that host is refused. Once the host listens at its
+    owed, so a bind of that host is refused. Once the host serves at its
     address again, the same revoke ends the binding."""
     address = _closed_loopback_address()
     with member_host(scratch / "member-host", address=address) as host:
@@ -793,8 +792,7 @@ async def test_a_revoke_of_a_host_that_is_down_is_refused_and_the_host_stays_bou
             assert listed.bound
             assert await _the_mob_as_it_stands(runtime) == before
 
-            host.start()
-            await _listening(address)
+            await host.start_again()
             revoked = await mob.revoke_host(bound.host_id)
             assert revoked == MobRevokeHostResult(host_id=bound.host_id, released_members=())
             assert await mob.hosts() == []
@@ -838,11 +836,11 @@ async def test_a_bind_to_a_wrong_address_reaches_no_host_and_the_right_descripto
 
 
 @needs_a_member_host
-async def test_a_gateway_started_again_sends_an_owed_revoke_once_the_host_is_back(scratch):
+async def test_a_revoke_that_is_owed_is_still_owed_when_the_gateway_starts_again(scratch):
     """A revoke refused because the host was down is owed. A gateway started
-    again on that state still lists the host bound while it is down, and
-    sends the owed revoke itself once the host listens again: the binding
-    ends with no revoke from the caller, and the host can be bound again."""
+    again on that state while the host is still down lists the host bound,
+    its mob runs, and the revoke is as owed as it was: a bind of the host is
+    refused, and the same revoke is refused for the same reason."""
     address = _closed_loopback_address()
     with member_host(scratch / "member-host", address=address) as host:
         descriptor = await host.descriptor()
@@ -858,18 +856,20 @@ async def test_a_gateway_started_again_sends_an_owed_revoke_once_the_host_is_bac
             mob = runtime.mob_handle()
             (listed,) = await mob.hosts()
             assert listed.host_id == bound.host_id and listed.bound
+            assert sorted(member.agent_identity for member in await mob.list_members()) == sorted(_AGENTS)
 
-            host.start()
-            await _listening(address)
-            deadline = time.monotonic() + 150
-            while await mob.hosts():
-                assert time.monotonic() < deadline, "the owed revoke did not go through"
-                await asyncio.sleep(1)
+            with pytest.raises(RpcError) as raised:
+                await mob.bind_host(json.loads(host.descriptor_path.read_text()))
+            assert raised.value.code == -32602, raised.value
+            assert not isinstance(raised.value, MobHostOutcomeUncertainError)
 
-            again = await mob.bind_host(await host.descriptor())
-            assert again.host_id == bound.host_id
-            await mob.revoke_host(again.host_id)
-            assert await mob.hosts() == []
+            with pytest.raises(RpcError) as raised:
+                await mob.revoke_host(bound.host_id)
+            refused = raised.value
+            assert (refused.code, refused.data) == (-32026, {"host": bound.host_id}), refused
+            assert not isinstance(refused, MobHostOutcomeUncertainError)
+            (listed,) = await mob.hosts()
+            assert listed.host_id == bound.host_id and listed.bound
 
 
 @needs_a_member_host

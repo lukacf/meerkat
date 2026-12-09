@@ -338,8 +338,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     the mob's entry names (`-32028`). After a refused bind the host is
     listed as `requested` and a revoke clears it. A revoke of a bound host
     that is down is refused the same way (`-32026`): the host stays bound
-    and the revoke stays owed, and a gateway that is started again sends it
-    once the host is back.
+    and the revoke stays owed, also after the gateway is started again
+    while the host is down. The same revoke goes through once the host
+    serves again.
   - An outcome that is not known is not a refusal. When the host's address
     took a bind or a revoke and no usable answer came, the answer is
     `-32602` with the mob's data `kind`

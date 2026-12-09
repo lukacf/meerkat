@@ -8485,8 +8485,9 @@ export class MobHandle {
    * with the host's answer. The revoke is refused `-32026` with `data`
    * `{host: hostId}`, nothing was sent, the host stays `bound` and the mob
    * keeps running. The revoke is then owed: a bind of that host is refused
-   * until it has gone through. Call this again once the host listens at its
-   * address; a gateway that is started again sends the owed revoke itself.
+   * until it has gone through. Call this again once the host serves at its
+   * address again. A gateway that is started again while the host is down
+   * still lists the host as bound, and the revoke is still owed.
    *
    * When the host's address took the revoke and no usable answer came, the
    * outcome is not known and this throws `MobHostOutcomeUncertainError`: the

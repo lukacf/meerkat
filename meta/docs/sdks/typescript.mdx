@@ -1417,8 +1417,9 @@ was refused or is unfinished, has `null` for all of them.
     host listens, with the descriptor it then holds, or with the descriptor
     that names the right address. After a revoke the host stays `bound` and
     the revoke is owed: a bind of that host is refused until it has gone
-    through, so send the same `revokeHost` again once the host listens (a
-    gateway that is started again sends the owed revoke itself).
+    through, so send the same `revokeHost` again once the host serves again
+    (a gateway that is started again while the host is down still lists it
+    `bound`, with the revoke still owed).
   - `-32602` with no data, for a bind the host rejected: the token is not
     the host's or was already used, or another mob of the same id holds the
     host. The host is listed as `requested`; `revokeHost` clears it.

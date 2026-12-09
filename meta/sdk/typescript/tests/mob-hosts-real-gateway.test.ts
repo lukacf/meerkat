@@ -53,7 +53,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { connect, createServer } from "node:net";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 
@@ -413,6 +413,21 @@ class MemberHost {
     }
   }
 
+  /**
+   * Start the stopped host again and resolve the descriptor it then wrote. A
+   * host mints a bootstrap token at every start and writes its descriptor as
+   * the last thing before it answers for its identity, so a descriptor with
+   * another token than the one the host left says that the host serves
+   * again. Its address takes connections a little earlier: a request sent as
+   * soon as something listens there can reach the host before it answers.
+   */
+  async startAgain(): Promise<Record<string, unknown>> {
+    const left = this.lastDescriptor().bootstrap_token;
+    assert.equal(typeof left, "string");
+    this.start();
+    return this.descriptor(left as string);
+  }
+
   async stop(): Promise<void> {
     const child = this.process;
     if (child === null || this.ended !== null) return;
@@ -435,25 +450,6 @@ async function withMemberHost(
     await run(host);
   } finally {
     await host.stop();
-  }
-}
-
-/** Wait until something accepts a connection at `address` (`tcp://host:port`). */
-async function listening(address: string): Promise<void> {
-  const [name, port] = address.replace(/^tcp:\/\//, "").split(":");
-  const deadline = Date.now() + 60_000;
-  for (;;) {
-    const accepted = await new Promise<boolean>((resolve) => {
-      const socket = connect({ host: name, port: Number(port) });
-      socket.once("connect", () => {
-        socket.destroy();
-        resolve(true);
-      });
-      socket.once("error", () => resolve(false));
-    });
-    if (accepted) return;
-    assert.ok(Date.now() < deadline, `nothing listens at ${address}`);
-    await new Promise((resolve) => setTimeout(resolve, 100));
   }
 }
 
@@ -968,7 +964,7 @@ describe("a mob's member hosts on a real gateway", () => {
       // A revoke needs the host's answer. While the host is down the revoke
       // is refused with the mob's host-unavailable answer: nothing was sent,
       // the host stays bound and the mob keeps running. The revoke is then
-      // still owed, so a bind of that host is refused. Once the host listens
+      // still owed, so a bind of that host is refused. Once the host serves
       // at its address again, the same revoke ends the binding.
       await inScratch(async (dir) => {
         const address = await closedLoopbackAddress();
@@ -1001,8 +997,7 @@ describe("a mob's member hosts on a real gateway", () => {
               assert.equal(listed[0].bound, true);
               assert.deepEqual(await theMobAsItStands(runtime), before);
 
-              host.start();
-              await listening(address);
+              await host.startAgain();
               const revoked = await mob.revokeHost(bound.hostId);
               assert.equal(revoked.hostId, bound.hostId);
               assert.deepEqual(revoked.releasedMembers, []);
@@ -1064,13 +1059,14 @@ describe("a mob's member hosts on a real gateway", () => {
   );
 
   it(
-    "a gateway started again sends an owed revoke once the host is back",
+    "a revoke that is owed is still owed when the gateway starts again",
     { skip: skipMemberHost },
     async () => {
       // A revoke refused because the host was down is owed. A gateway started
-      // again on that state still lists the host bound while it is down, and
-      // sends the owed revoke itself once the host listens again: the binding
-      // ends with no revoke from the caller, and the host can be bound again.
+      // again on that state while the host is still down lists the host
+      // bound, its mob runs, and the revoke is as owed as it was: a bind of
+      // the host is refused, and the same revoke is refused for the same
+      // reason.
       await inScratch(async (dir) => {
         const address = await closedLoopbackAddress();
         await withMemberHost(
@@ -1089,23 +1085,27 @@ describe("a mob's member hosts on a real gateway", () => {
 
             await withGateway(dir, async (runtime) => {
               const mob = runtime.mobHandle();
-              const listed = await mob.hosts();
+              let listed = await mob.hosts();
               assert.equal(listed.length, 1);
               assert.equal(listed[0].hostId, hostId);
               assert.equal(listed[0].bound, true);
+              assert.deepEqual(
+                (await mob.listMembers()).map((member) => member.agentIdentity).sort(),
+                [...AGENTS].sort(),
+              );
 
-              host.start();
-              await listening(address);
-              const deadline = Date.now() + 150_000;
-              while ((await mob.hosts()).length > 0) {
-                assert.ok(Date.now() < deadline, "the owed revoke did not go through");
-                await new Promise((resolve) => setTimeout(resolve, 1000));
-              }
+              const owed = await refused(mob.bindHost(host.lastDescriptor()));
+              assert.equal(owed.code, -32602, String(owed));
+              assert.equal(owed instanceof MobHostOutcomeUncertainError, false);
 
-              const again = await mob.bindHost(await host.descriptor());
-              assert.equal(again.hostId, hostId);
-              await mob.revokeHost(again.hostId);
-              assert.deepEqual(await mob.hosts(), []);
+              const down = await refused(mob.revokeHost(hostId));
+              assert.equal(down.code, -32026, String(down));
+              assert.deepEqual(down.data, { host: hostId });
+              assert.equal(down instanceof MobHostOutcomeUncertainError, false);
+              listed = await mob.hosts();
+              assert.equal(listed.length, 1);
+              assert.equal(listed[0].hostId, hostId);
+              assert.equal(listed[0].bound, true);
             });
           },
           address,

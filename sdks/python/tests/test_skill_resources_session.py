@@ -35,7 +35,7 @@ from typing import Any
 
 import pytest
 
-from meerkat import MeerkatClient
+from meerkat import MeerkatClient, Session
 from meerkat.errors import MeerkatError
 from meerkat.types import SessionToolResult
 
@@ -90,6 +90,11 @@ def _sse(value: dict[str, Any]) -> str:
     return f"data: {json.dumps(value)}\n\n"
 
 
+def _call_id(plan: int, index: int) -> str:
+    """The id of the ``index``-th tool call of the plan numbered ``plan``."""
+    return f"call_{plan}_{index}"
+
+
 class _ScriptedChat:
     """An OpenAI-compatible chat-completions server with a scripted model.
 
@@ -101,7 +106,8 @@ class _ScriptedChat:
 
     def __init__(self) -> None:
         self.offered: list[list[str]] = []
-        self._plans: list[list[_Call]] = []
+        self._plans: list[tuple[int, list[_Call]]] = []
+        self._planned = 0
         self._server: asyncio.AbstractServer | None = None
         self.port = 0
 
@@ -114,8 +120,14 @@ class _ScriptedChat:
             self._server.close()
             await self._server.wait_closed()
 
-    def plan(self, calls: list[_Call]) -> None:
-        self._plans.append(calls)
+    def plan(self, calls: list[_Call]) -> int:
+        """Queue the tool calls of the next turn. Returns the plan's number,
+        which its call ids carry: a session that takes two turns holds no id
+        twice."""
+        number = self._planned
+        self._planned += 1
+        self._plans.append((number, calls))
+        return number
 
     async def _serve(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -149,14 +161,15 @@ class _ScriptedChat:
                 {"choices": [{"delta": {"content": "Done."}, "finish_reason": None}]}
             ) + _sse({"choices": [{"delta": {}, "finish_reason": "stop"}]})
         else:
+            number, planned = self._plans.pop(0)
             calls = [
                 {
                     "index": index,
-                    "id": f"call_{index}",
+                    "id": _call_id(number, index),
                     "type": "function",
                     "function": {"name": name, "arguments": json.dumps(arguments)},
                 }
-                for index, (name, arguments) in enumerate(self._plans.pop(0))
+                for index, (name, arguments) in enumerate(planned)
             ]
             chunks = _sse(
                 {"choices": [{"delta": {"tool_calls": calls}, "finish_reason": None}]}
@@ -261,23 +274,24 @@ class _Scene:
             ],
         }
 
-    async def turn(
+    async def open(
         self,
         client: MeerkatClient,
         calls: list[_Call],
         *,
         builtins: bool | None = None,
-    ) -> _Turn:
-        """Run one session turn in which the model makes ``calls``.
+    ) -> tuple[Session, _Turn]:
+        """Create a session whose first turn makes ``calls``.
 
         The session is created as the SDK creates one when nothing is said
         about the builtin tools, which ``rkat-rpc`` then offers; ``builtins``
         states the choice. The two resource tools are builtin tools. Returns
-        the tool names the model was offered and the result of each call, in
-        the order of ``calls``, as the session's history holds them.
+        the session, the tool names the model was offered and the result of
+        each call, in the order of ``calls``, as the session's history holds
+        them.
         """
         seen = len(self.chat.offered)
-        self.chat.plan(calls)
+        plan = self.chat.plan(calls)
         session = await asyncio.wait_for(
             client.create_session(
                 "Use the skill resources.",
@@ -287,13 +301,41 @@ class _Scene:
             ),
             timeout=_TURN_SECONDS,
         )
+        return session, await self._turn_of(client, session, seen, plan, len(calls))
+
+    async def again(
+        self, client: MeerkatClient, session: Session, calls: list[_Call]
+    ) -> _Turn:
+        """Run a further turn of ``session`` in which the model makes
+        ``calls``: the session is the one that was built, not a new one."""
+        seen = len(self.chat.offered)
+        plan = self.chat.plan(calls)
+        await asyncio.wait_for(
+            session.turn("Use the skill resources again."), timeout=_TURN_SECONDS
+        )
+        return await self._turn_of(client, session, seen, plan, len(calls))
+
+    async def turn(
+        self,
+        client: MeerkatClient,
+        calls: list[_Call],
+        *,
+        builtins: bool | None = None,
+    ) -> _Turn:
+        """Run one turn of a new session in which the model makes ``calls``."""
+        _, turn = await self.open(client, calls, builtins=builtins)
+        return turn
+
+    async def _turn_of(
+        self, client: MeerkatClient, session: Session, seen: int, plan: int, calls: int
+    ) -> _Turn:
         history = await client.read_session_history(session.id)
         by_call = {
             result.tool_use_id: result
             for message in history.messages
             for result in message.results
         }
-        results = [by_call[f"call_{index}"] for index in range(len(calls))]
+        results = [by_call[_call_id(plan, index)] for index in range(calls)]
         return self.chat.offered[seen], results
 
 
@@ -497,23 +539,27 @@ async def test_a_removed_declaration_is_served_to_no_later_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A merge patch of ``None`` takes the declaration back: the stored
-    configuration holds none, and the next session is offered neither tool."""
+    configuration holds none, and the next session is offered neither tool.
+
+    A write reaches the sessions built after it, in both directions: a
+    session built before the declaration is not offered the tools by it, and
+    a session built with the declaration keeps them after it is taken back,
+    for as long as that session is not built again."""
     async with _scene(tmp_path, monkeypatch) as scene:
         realm = "removed"
+        listing = [(_LIST, _key("alpha"))]
         client = await scene.connect(realm)
         try:
             await client.patch_config(scene.scripted_model(realm))
-            await client.patch_config(
-                {
-                    "skills": {
-                        "repositories": [scene.repository()],
-                        "resources": scene.declaration(),
-                    }
-                }
-            )
-            declared, _ = await scene.turn(client, [(_LIST, _key("alpha"))])
+            await client.patch_config({"skills": {"repositories": [scene.repository()]}})
+            early, (before, _) = await scene.open(client, listing)
+
+            await client.patch_config({"skills": {"resources": scene.declaration()}})
+            still_without, _ = await scene.again(client, early, listing)
+            served, (declared, _) = await scene.open(client, listing)
 
             removed = await client.patch_config({"skills": {"resources": None}})
+            still_with, kept = await scene.again(client, served, listing)
             offered, results = await scene.turn(
                 client,
                 [(_LIST, _key("alpha")), (_READ, {**_key("alpha"), "path": _SHARED})],
@@ -521,7 +567,15 @@ async def test_a_removed_declaration_is_served_to_no_later_session(
         finally:
             await client.close()
 
+    # Built before the declaration: not offered the tools, then or later.
+    assert _LIST not in before and _READ not in before, before
+    assert _LIST not in still_without and _READ not in still_without, still_without
+    # Built with the declaration: offered both, and still served after the
+    # declaration is taken back.
     assert {_LIST, _READ} <= set(declared), declared
+    assert {_LIST, _READ} <= set(still_with), still_with
+    assert _listed(kept[0]) == ["references/notes.md", _SHARED]
+    # Built after it is taken back: offered neither.
     assert not removed["config"]["skills"].get("resources"), removed["config"]["skills"]
     assert _LIST not in offered and _READ not in offered, offered
     for result in results:

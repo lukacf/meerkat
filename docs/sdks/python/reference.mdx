@@ -176,10 +176,12 @@ written with `patch_config` or `set_config` and read with `get_config`.
   afterwards. `{"skills": {"resources": None}}` removes the declaration.
 
 A declaration is in force for the next session the server builds: nothing is
-restarted, and a session built before the write keeps the tools it was built
-with. The two tools are builtin tools. `rkat-rpc` offers a session the
-builtin tools unless it is created with `enable_builtins=False`; such a
-session is offered neither tool.
+restarted. A write reaches the sessions built after it, in both directions: a
+session built before the declaration is not offered the tools by it, and a
+session built with the declaration keeps them after it is taken back, until
+that session is built again. The two tools are builtin tools. `rkat-rpc`
+offers a session the builtin tools unless it is created with
+`enable_builtins=False`; such a session is offered neither tool.
 `list_skills()` answers from the skill sources the process started with: the
 keys of a repository added in this process are listed from the next process
 on. A declaration can be written without listing, since a key is the

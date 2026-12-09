@@ -65,6 +65,8 @@ const options = { skip: notRun && !required ? notRun : false };
 
 const key = (skill) => ({ source_uuid: SOURCE, skill_name: skill });
 const sse = (value) => `data: ${JSON.stringify(value)}\n\n`;
+/** The id of the `index`-th tool call of the plan numbered `plan`. */
+const callId = (plan, index) => `call_${plan}_${index}`;
 
 /**
  * An OpenAI-compatible chat-completions server with a scripted model.
@@ -77,6 +79,7 @@ const sse = (value) => `data: ${JSON.stringify(value)}\n\n`;
 async function scriptedChat() {
   const offered = [];
   const plans = [];
+  let planned = 0;
   const reply = (request) => {
     const messages = request.messages ?? [];
     offered.push((request.tools ?? []).map((tool) => tool.function.name));
@@ -87,9 +90,10 @@ async function scriptedChat() {
         sse({ choices: [{ delta: { content: "Done." }, finish_reason: null }] }) +
         sse({ choices: [{ delta: {}, finish_reason: "stop" }] });
     } else {
-      const calls = plans.shift().map(([name, args], index) => ({
+      const { number, calls: plannedCalls } = plans.shift();
+      const calls = plannedCalls.map(([name, args], index) => ({
         index,
-        id: `call_${index}`,
+        id: callId(number, index),
         type: "function",
         function: { name, arguments: JSON.stringify(args) },
       }));
@@ -117,7 +121,16 @@ async function scriptedChat() {
   return {
     offered,
     port: server.address().port,
-    plan: (calls) => plans.push(calls),
+    /**
+     * Queue the tool calls of the next turn. Returns the plan's number, which
+     * its call ids carry: a session that takes two turns holds no id twice.
+     */
+    plan: (calls) => {
+      const number = planned;
+      planned += 1;
+      plans.push({ number, calls });
+      return number;
+    },
     stop: () =>
       new Promise((resolve) => {
         server.close(resolve);
@@ -232,38 +245,62 @@ async function withScene(row) {
       ],
     }),
     /**
-     * Run one session turn in which the model makes `calls`. The session is
+     * Create a session whose first turn makes `calls`. The session is
      * created as the SDK creates one when nothing is said about the builtin
      * tools, which `rkat-rpc` then offers; `builtins` states the choice. The
-     * two resource tools are builtin tools. Returns the tool names the model
-     * was offered and the result of each call, in the order of `calls`, as
-     * the session's history holds them.
+     * two resource tools are builtin tools. Returns the session, the tool
+     * names the model was offered and the result of each call, in the order
+     * of `calls`, as the session's history holds them.
      */
-    async turn(client, calls, { builtins } = {}) {
+    async open(client, calls, { builtins } = {}) {
       const seen = chat.offered.length;
-      chat.plan(calls);
-      let timer;
-      const session = await Promise.race([
+      const plan = chat.plan(calls);
+      const session = await inTime(
         client.createSession("Use the skill resources.", {
           model: MODEL,
           provider: "self_hosted",
           enableBuiltins: builtins,
         }),
-        new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error("the turn did not end")), TURN_MILLISECONDS);
-        }),
-      ]).finally(() => clearTimeout(timer));
-      const history = await client.readSessionHistory(session.id);
-      const byCall = new Map(
-        history.messages.flatMap((message) =>
-          message.results.map((result) => [result.toolUseId, result]),
-        ),
       );
-      return {
-        offered: chat.offered[seen],
-        results: calls.map((_, index) => byCall.get(`call_${index}`)),
-      };
+      return { session, ...(await turnOf(client, session, seen, plan, calls.length)) };
     },
+    /**
+     * Run a further turn of `session` in which the model makes `calls`: the
+     * session is the one that was built, not a new one.
+     */
+    async again(client, session, calls) {
+      const seen = chat.offered.length;
+      const plan = chat.plan(calls);
+      await inTime(session.turn("Use the skill resources again."));
+      return turnOf(client, session, seen, plan, calls.length);
+    },
+    /** Run one turn of a new session in which the model makes `calls`. */
+    async turn(client, calls, options = {}) {
+      const { offered, results } = await scene.open(client, calls, options);
+      return { offered, results };
+    },
+  };
+
+  const inTime = (turn) => {
+    let timer;
+    return Promise.race([
+      turn,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("the turn did not end")), TURN_MILLISECONDS);
+      }),
+    ]).finally(() => clearTimeout(timer));
+  };
+  const turnOf = async (client, session, seen, plan, calls) => {
+    const history = await client.readSessionHistory(session.id);
+    const byCall = new Map(
+      history.messages.flatMap((message) =>
+        message.results.map((result) => [result.toolUseId, result]),
+      ),
+    );
+    return {
+      offered: chat.offered[seen],
+      results: Array.from({ length: calls }, (_, index) => byCall.get(callId(plan, index))),
+    };
   };
 
   setEnvironment(environment);
@@ -458,21 +495,40 @@ describe("skill resources against a real rkat-rpc", () => {
     // A merge patch of `null` takes the declaration back: the stored
     // configuration holds none, and the next session is offered neither
     // tool.
+    //
+    // A write reaches the sessions built after it, in both directions: a
+    // session built before the declaration is not offered the tools by it,
+    // and a session built with the declaration keeps them after it is taken
+    // back, for as long as that session is not built again.
     await withScene(async (scene) => {
       const realm = "removed";
+      const listing = [[LIST, key("alpha")]];
       const client = await scene.connect(realm);
+      let before;
+      let stillWithout;
       let declared;
+      let stillWith;
+      let kept;
       let removed;
       let offered;
       let results;
       try {
         await client.patchConfig(scene.scriptedModel(realm));
-        await client.patchConfig({
-          skills: { repositories: [scene.repository()], resources: scene.declaration() },
-        });
-        ({ offered: declared } = await scene.turn(client, [[LIST, key("alpha")]]));
+        await client.patchConfig({ skills: { repositories: [scene.repository()] } });
+        const early = await scene.open(client, listing);
+        before = early.offered;
+
+        await client.patchConfig({ skills: { resources: scene.declaration() } });
+        ({ offered: stillWithout } = await scene.again(client, early.session, listing));
+        const served = await scene.open(client, listing);
+        declared = served.offered;
 
         removed = await client.patchConfig({ skills: { resources: null } });
+        ({ offered: stillWith, results: kept } = await scene.again(
+          client,
+          served.session,
+          listing,
+        ));
         ({ offered, results } = await scene.turn(client, [
           [LIST, key("alpha")],
           [READ, { ...key("alpha"), path: SHARED }],
@@ -481,7 +537,18 @@ describe("skill resources against a real rkat-rpc", () => {
         await client.close();
       }
 
+      // Built before the declaration: not offered the tools, then or later.
+      assert.ok(!before.includes(LIST) && !before.includes(READ), String(before));
+      assert.ok(
+        !stillWithout.includes(LIST) && !stillWithout.includes(READ),
+        String(stillWithout),
+      );
+      // Built with the declaration: offered both, and still served after the
+      // declaration is taken back.
       assert.ok(declared.includes(LIST) && declared.includes(READ), String(declared));
+      assert.ok(stillWith.includes(LIST) && stillWith.includes(READ), String(stillWith));
+      assert.deepEqual(listed(kept[0]), ["references/notes.md", SHARED]);
+      // Built after it is taken back: offered neither.
       assert.ok(!removed.config.skills.resources, JSON.stringify(removed.config.skills));
       assert.ok(!offered.includes(LIST) && !offered.includes(READ), String(offered));
       for (const result of results) {

@@ -725,10 +725,12 @@ plain mapping.
 </Tabs>
 
 - **Effect.** The declaration is in force for the next session the server
-  builds, with no restart. A session built before the write keeps the tools
-  it was built with. A session created through an SDK has the builtin tools,
-  as above, unless it is created with `enable_builtins=False`
-  (`enableBuiltins: false`).
+  builds, with no restart. A write reaches the sessions built after it, in
+  both directions: a session built before the declaration is not offered the
+  tools by it, and a session built with the declaration keeps them after it
+  is taken back, until that session is built again. A session created
+  through an SDK has the builtin tools, as above, unless it is created with
+  `enable_builtins=False` (`enableBuiltins: false`).
 - **Keys.** A key is the mapping `{"source_uuid": ..., "skill_name": ...}`.
   In Python a listed key is a dataclass, so the mapping holds
   `dataclasses.asdict(entry.key)`; a key object left in the mapping is the

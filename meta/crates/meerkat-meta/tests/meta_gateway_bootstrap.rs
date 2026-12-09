@@ -2375,6 +2375,154 @@ fn both_gateways_say_the_same_of_the_trust_a_start_is_missing() {
     );
 }
 
+/// `meta_gateway` counts the trust its start is missing in its health
+/// summary and warns of it at ready, as the stdio gateway does. Its start
+/// mints a key over a state directory in use and meets one link it cannot
+/// read and one its store refuses to read; the gateway is kept alive. Its
+/// `/healthz` JSON summary counts the two entries, names neither, and keeps
+/// its `status`; the plain answer stays `ok`. Its stderr, with no log
+/// filter set, carries one warning with each kind and its count and nothing
+/// of a path or a name, and one warning for the read its store refused.
+#[test]
+fn meta_gateway_counts_the_missing_trust_in_its_health_summary_and_warns_at_ready() {
+    let gateway = TrustGateway::Http;
+    let root = TempDir::new().expect("root tempdir");
+    let trust_dir = gateway.trust_dir(root.path());
+    let state_dir = gateway.state_dir(root.path());
+    let created = gateway.start(root.path());
+    assert!(
+        created.get("error").is_none() && created["result"]["http_base_url"].is_string(),
+        "the first start creates: {created}"
+    );
+    std::fs::remove_file(trust_dir.join(TRUST_KEY_FILE)).expect("remove the signing key");
+    write_trust_link_documents(&state_dir);
+
+    let workspace = root.path().join("workspace");
+    let host_config = write_keyless_host_config(&workspace);
+    let init = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "meta/init",
+        "params": {
+            "workspace_root": workspace.to_string_lossy(),
+            "store_path": state_dir.to_string_lossy(),
+            "persistent_sessions": true,
+            "meerkat_config_path": host_config,
+        },
+    });
+    let mut command = Command::new(env!("CARGO_BIN_EXE_meta_gateway"));
+    command
+        .current_dir(&workspace)
+        .env("XDG_STATE_HOME", root.path().join("xdg-state"))
+        .env_remove("RUST_LOG")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for name in PROVIDER_KEY_VARIABLES {
+        command.env_remove(name);
+    }
+    let mut child = command.spawn().expect("spawn meta_gateway");
+    let mut stdin = child.stdin.take().expect("stdin");
+    writeln!(stdin, "{init}").expect("write init");
+    stdin.flush().expect("flush");
+    let stderr_pipe = child.stderr.take().expect("stderr");
+    let stderr_drain = std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut buffer = Vec::new();
+        let mut reader = stderr_pipe;
+        let _ = reader.read_to_end(&mut buffer);
+        buffer
+    });
+    let stdout = child.stdout.take().expect("stdout");
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let _ = reader.read_line(&mut line);
+        let _ = tx.send(line);
+    });
+    let line = rx
+        .recv_timeout(Duration::from_secs(90))
+        .expect("meta_gateway did not answer meta/init in time");
+    let answer: Value = serde_json::from_str(line.trim()).expect("the init answer is JSON");
+    let base = answer["result"]["http_base_url"]
+        .as_str()
+        .unwrap_or_else(|| panic!("an HTTP base URL: {answer}"))
+        .to_string();
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("HTTP client");
+    let health: Value = client
+        .get(format!("{base}/healthz"))
+        .header("accept", "application/json")
+        .send()
+        .expect("the health summary")
+        .error_for_status()
+        .expect("the health summary's status")
+        .json()
+        .expect("the health summary is JSON");
+    let plain = client
+        .get(format!("{base}/healthz"))
+        .send()
+        .expect("the liveness answer")
+        .text()
+        .expect("the liveness answer's text");
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    let stderr = String::from_utf8_lossy(&stderr_drain.join().expect("stderr drain")).to_string();
+    let of_entries: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains("the start found trust it is missing"))
+        .collect();
+    let of_a_refused_read: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains("link documents could not be read at ready"))
+        .collect();
+
+    assert_eq!(
+        missing_trust_kinds(&answer),
+        [
+            "gateway_key_minted_over_existing_state",
+            "cross_gateway_link_unreadable"
+        ],
+        "the init answer names the minted key and the link: {answer}"
+    );
+    assert_eq!(
+        health["missing_trust_count"], 2,
+        "the health summary counts the two entries: {health}"
+    );
+    assert_eq!(
+        health["status"], "ok",
+        "the summary's status is not changed for it: {health}"
+    );
+    assert!(
+        !health.to_string().contains(TRUST_LINK_PEER_OF_A_LATER_FORM)
+            && !health.to_string().contains(TRUST_KEY_FILE)
+            && health.get("missing_trust").is_none(),
+        "the health summary names nothing: {health}"
+    );
+    assert_eq!(plain, "ok", "the plain liveness answer");
+    assert_eq!(
+        of_entries.len(),
+        1,
+        "one warning of entries on meta_gateway's stderr: {of_entries:?}"
+    );
+    assert!(
+        of_entries[0].contains("gateway_key_minted_over_existing_state=1")
+            && of_entries[0].contains("cross_gateway_link_unreadable=1")
+            && !of_entries[0].contains(TRUST_LINK_PEER_OF_A_LATER_FORM)
+            && !of_entries[0].contains(TRUST_KEY_FILE),
+        "the warning carries kinds and counts only: {of_entries:?}"
+    );
+    assert_eq!(
+        of_a_refused_read.len(),
+        1,
+        "one warning of the read the store refused: {of_a_refused_read:?}"
+    );
+}
+
 /// The keys of a composition manifest as the released gateways write it
 /// (0.9.15 and 0.9.16 alike), sorted.
 const RELEASED_MANIFEST_KEYS: [&str; 5] = [

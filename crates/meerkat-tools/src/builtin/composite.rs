@@ -178,7 +178,7 @@ struct KeptDefinitions {
 impl CompositeDispatcher {
     /// The definition a listing shows for the local tool `tool`, where
     /// `owner` is the local tool that owns its name
-    /// ([`Self::resolve_tool_owner`]).
+    /// ([`Self::local_tool_owner`]).
     ///
     /// The owner's definition is built once in a registration generation.
     /// Two definitions are built at every listing, as before: the image
@@ -824,24 +824,26 @@ impl CompositeDispatcher {
         let mut out = String::from("# Available Tools\n\n");
         for tool in &self.builtin_tools {
             if matches!(
-                self.resolve_tool_owner(tool.name()),
-                ResolvedToolOwner::Builtin(_)
+                self.local_tool_owner(tool.name()),
+                Some(ResolvedToolOwner::Builtin(_))
             ) {
                 use std::fmt::Write;
                 let _ = write!(out, "## {}\n{}\n\n", tool.name(), tool.def().description);
             }
         }
         if let Some(ref ext) = self.external {
+            let advertised = Self::external_advertised_names(ext.as_ref());
             let mut wrote_external_header = false;
             for tool in ext
                 .tools()
                 .iter()
                 .filter(|tool| tool.audience.allows_model())
             {
-                if !matches!(
-                    self.resolve_tool_owner(&tool.name),
-                    ResolvedToolOwner::External
-                ) {
+                if self.local_tool_owner(&tool.name).is_some()
+                    || advertised
+                        .as_ref()
+                        .is_some_and(|names| !names.contains(tool.name.as_str()))
+                {
                     continue;
                 }
                 if !wrote_external_header {
@@ -875,26 +877,8 @@ impl CompositeDispatcher {
     /// disabled local tool resolve to [`ResolvedToolOwner::PolicyDenied`]
     /// (a 403-shaped fault, distinct from 404).
     fn resolve_tool_owner(&self, name: &str) -> ResolvedToolOwner<'_> {
-        let builtin = self
-            .builtin_tools
-            .iter()
-            .find(|tool| tool.name() == name)
-            .map(Arc::as_ref);
-        if let Some(tool) = builtin
-            && self.allowed_tools.contains(name)
-        {
-            return ResolvedToolOwner::Builtin(tool);
-        }
-        #[cfg(feature = "skills")]
-        let skill = self
-            .skill_tools
-            .as_ref()
-            .and_then(|set| set.tools().into_iter().find(|tool| tool.name() == name));
-        #[cfg(feature = "skills")]
-        if let Some(tool) = skill
-            && self.allowed_tools.contains(name)
-        {
-            return ResolvedToolOwner::Skill(tool);
+        if let Some(owner) = self.local_tool_owner(name) {
+            return owner;
         }
         if let Some(ref ext) = self.external {
             let advertised = if ext.tool_catalog_capabilities().exact_catalog {
@@ -908,14 +892,53 @@ impl CompositeDispatcher {
                 return ResolvedToolOwner::External;
             }
         }
-        let local_exists = builtin.is_some();
+        let local_exists = self.builtin_tools.iter().any(|tool| tool.name() == name);
         #[cfg(feature = "skills")]
-        let local_exists = local_exists || skill.is_some();
+        let local_exists = local_exists
+            || self
+                .skill_tools
+                .as_ref()
+                .is_some_and(|set| set.tools().into_iter().any(|tool| tool.name() == name));
         if local_exists {
             ResolvedToolOwner::PolicyDenied
         } else {
             ResolvedToolOwner::NotFound
         }
+    }
+
+    /// The policy-allowed builtin or skill tool that wins `name` ahead of
+    /// the external side: the first two steps of [`Self::resolve_tool_owner`],
+    /// which asks nothing of the external side. A listing that already holds
+    /// the external side's names decides each of them with this, so it lists
+    /// the external side once, not once per name.
+    fn local_tool_owner(&self, name: &str) -> Option<ResolvedToolOwner<'_>> {
+        if !self.allowed_tools.contains(name) {
+            return None;
+        }
+        if let Some(tool) = self.builtin_tools.iter().find(|tool| tool.name() == name) {
+            return Some(ResolvedToolOwner::Builtin(tool.as_ref()));
+        }
+        #[cfg(feature = "skills")]
+        if let Some(tool) = self
+            .skill_tools
+            .as_ref()
+            .and_then(|set| set.tools().into_iter().find(|tool| tool.name() == name))
+        {
+            return Some(ResolvedToolOwner::Skill(tool));
+        }
+        None
+    }
+
+    /// The names the external side advertises, read the way
+    /// [`Self::resolve_tool_owner`] reads them: its catalog when it states an
+    /// exact one, its list otherwise. `None` when the list is that reading.
+    fn external_advertised_names(ext: &dyn AgentToolDispatcher) -> Option<HashSet<String>> {
+        ext.tool_catalog_capabilities().exact_catalog.then(|| {
+            ext.tool_catalog()
+                .iter()
+                .map(|entry| entry.tool.name.to_string())
+                .collect()
+        })
     }
 
     /// Execute a locally-owned (builtin or skill) tool and convert its output
@@ -1071,10 +1094,11 @@ impl AgentToolDispatcher for CompositeDispatcher {
         let mut tools = Vec::new();
 
         // Each source advertises exactly the names it wins per the single
-        // precedence owner (`resolve_tool_owner`), so advertisement can never
-        // disagree with dispatch about who handles a colliding name.
+        // precedence owner (`resolve_tool_owner`, whose local steps are
+        // `local_tool_owner`), so advertisement can never disagree with
+        // dispatch about who handles a colliding name.
         for tool in &self.builtin_tools {
-            if let ResolvedToolOwner::Builtin(owner) = self.resolve_tool_owner(tool.name()) {
+            if let Some(ResolvedToolOwner::Builtin(owner)) = self.local_tool_owner(tool.name()) {
                 tools.push(self.listed_definition(tool.as_ref(), owner));
             }
         }
@@ -1082,7 +1106,7 @@ impl AgentToolDispatcher for CompositeDispatcher {
         #[cfg(feature = "skills")]
         if let Some(ref skill) = self.skill_tools {
             for tool in skill.tools() {
-                if let ResolvedToolOwner::Skill(owner) = self.resolve_tool_owner(tool.name()) {
+                if let Some(ResolvedToolOwner::Skill(owner)) = self.local_tool_owner(tool.name()) {
                     tools.push(self.listed_definition(tool, owner));
                 }
             }
@@ -1090,14 +1114,17 @@ impl AgentToolDispatcher for CompositeDispatcher {
 
         if let Some(ref ext) = self.external {
             // Intra-source dedup only; precedence against local tools is
-            // owned by `resolve_tool_owner`.
+            // owned by `resolve_tool_owner`. The external side is listed
+            // once here, and each of its names is decided against that one
+            // listing: it wins unless a local tool does.
+            let advertised = Self::external_advertised_names(ext.as_ref());
             let mut seen_external = HashSet::new();
             for tool in ext.tools().iter() {
                 if seen_external.insert(tool.name.to_string())
-                    && matches!(
-                        self.resolve_tool_owner(&tool.name),
-                        ResolvedToolOwner::External
-                    )
+                    && self.local_tool_owner(&tool.name).is_none()
+                    && advertised
+                        .as_ref()
+                        .is_none_or(|names| names.contains(tool.name.as_str()))
                 {
                     tools.push(Arc::clone(tool));
                 }
@@ -1182,9 +1209,10 @@ impl AgentToolDispatcher for CompositeDispatcher {
         let mut catalog = Vec::new();
 
         // Each source contributes exactly the names it wins per the single
-        // precedence owner (`resolve_tool_owner`).
+        // precedence owner (`resolve_tool_owner`, whose local steps are
+        // `local_tool_owner`).
         for tool in &self.builtin_tools {
-            if let ResolvedToolOwner::Builtin(owner) = self.resolve_tool_owner(tool.name()) {
+            if let Some(ResolvedToolOwner::Builtin(owner)) = self.local_tool_owner(tool.name()) {
                 catalog.push(
                     ToolCatalogEntry::session_inline(
                         self.listed_definition(tool.as_ref(), owner),
@@ -1198,7 +1226,7 @@ impl AgentToolDispatcher for CompositeDispatcher {
         #[cfg(feature = "skills")]
         if let Some(ref skill) = self.skill_tools {
             for tool in skill.tools() {
-                if let ResolvedToolOwner::Skill(owner) = self.resolve_tool_owner(tool.name()) {
+                if let Some(ResolvedToolOwner::Skill(owner)) = self.local_tool_owner(tool.name()) {
                     catalog.push(
                         ToolCatalogEntry::session_inline(self.listed_definition(tool, owner), true)
                             .with_execution_contract(tool.execution_contract()),
@@ -1209,28 +1237,44 @@ impl AgentToolDispatcher for CompositeDispatcher {
 
         if let Some(ref ext) = self.external {
             // Intra-source dedup only; precedence against local tools is
-            // owned by `resolve_tool_owner`.
+            // owned by `resolve_tool_owner`. The external side is listed
+            // once, the way `resolve_tool_owner` reads it, so every name of
+            // that listing is one it advertises: it wins unless a local tool
+            // does.
             let mut seen_external = HashSet::new();
             if ext.tool_catalog_capabilities().exact_catalog {
                 for entry in ext.tool_catalog().iter() {
                     if seen_external.insert(entry.tool.name.to_string())
-                        && matches!(
-                            self.resolve_tool_owner(&entry.tool.name),
-                            ResolvedToolOwner::External
-                        )
+                        && self.local_tool_owner(&entry.tool.name).is_none()
                     {
                         catalog.push(entry.clone());
                     }
                 }
             } else {
+                // An external side that is not exact is listed from its
+                // `tools()`; each tool keeps the execution contract its own
+                // catalog entry of that name states (the default where it
+                // states none), and nothing else of that entry: the rule the
+                // composing gateways apply to such a child.
+                let stated = ext.tool_catalog();
+                let mut contracts: std::collections::HashMap<
+                    &str,
+                    &meerkat_core::ToolExecutionContract,
+                > = std::collections::HashMap::new();
+                for entry in stated.iter() {
+                    contracts
+                        .entry(entry.tool.name.as_str())
+                        .or_insert(&entry.execution);
+                }
                 for tool in ext.tools().iter() {
                     if seen_external.insert(tool.name.to_string())
-                        && matches!(
-                            self.resolve_tool_owner(&tool.name),
-                            ResolvedToolOwner::External
-                        )
+                        && self.local_tool_owner(&tool.name).is_none()
                     {
-                        catalog.push(ToolCatalogEntry::session_inline(Arc::clone(tool), true));
+                        let entry = ToolCatalogEntry::session_inline(Arc::clone(tool), true);
+                        catalog.push(match contracts.get(tool.name.as_str()) {
+                            Some(contract) => entry.with_execution_contract((*contract).clone()),
+                            None => entry,
+                        });
                     }
                 }
             }

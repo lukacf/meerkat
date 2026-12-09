@@ -379,6 +379,20 @@ impl Harness {
     }
 }
 
+async fn unregister_before_rebuild(adapter: &MeerkatMachine, session_id: &SessionId) {
+    // Rebuilding needs terminal teardown, while plain unregister may return
+    // UnregisterInProgress with coordinator-owned cleanup still underway.
+    // An already-absent registration (Ok(false)) is also safe to rebuild.
+    adapter
+        .unregister_current_session_registration_until_terminal(session_id)
+        .await
+        .expect("tear down the runtime attachment");
+    assert!(
+        !adapter.contains_session(session_id).await,
+        "the runtime attachment must be gone before rebuilding"
+    );
+}
+
 /// Two turns on the explicit binding, a `Clear` swap to model B, two turns,
 /// then a cold recreation and two more turns. The lease is present after
 /// every turn, and the persisted identity names the resolved binding.
@@ -430,11 +444,7 @@ async fn clear_swap_keeps_the_resolved_account(attach: Attach<'_>) {
 
     // Cold recreation from the persisted session keeps the same route.
     let session_id = harness.session_id.clone();
-    harness
-        .adapter
-        .unregister_session(&session_id)
-        .await
-        .expect("tear down the runtime attachment");
+    unregister_before_rebuild(&harness.adapter, &session_id).await;
     drop(harness);
     let restarted = attach(Some(session_id.clone())).await;
     assert_eq!(restarted.session_id, session_id);
@@ -473,6 +483,89 @@ async fn clearing_the_binding_to_the_same_default_account_keeps_its_lease() {
         })
     }))
     .await;
+}
+
+#[tokio::test]
+async fn rebuild_cleanup_joins_teardown_after_the_bounded_caller_returns() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let lease = Arc::new(ResolvedLeaseView::default());
+    let mut factory = AgentFactory::new(temp.path().join("factory-sessions"))
+        .without_provider_auth_persistence()
+        .builtins(false);
+    factory.provider_registry = Arc::new(ProviderRuntimeRegistry::empty().with_runtime(Arc::new(
+        LeaseRecordingRuntime {
+            lease: Arc::clone(&lease),
+        },
+    )));
+    let mut config = test_config();
+    // This control must not share the other scenario's process-wide lease.
+    config
+        .realm
+        .get_mut(TEST_REALM)
+        .expect("test realm")
+        .binding
+        .get_mut(TEST_BINDING)
+        .expect("test binding")
+        .credential_account = Some(
+        meerkat_core::CredentialAccountId::parse("hot_swap_teardown_control")
+            .expect("valid distinct account"),
+    );
+    let (service, adapter) = build_service(&temp, factory, config);
+    let session_id = materialize(&service, &adapter, None).await;
+    let harness = Harness {
+        service,
+        adapter: Arc::clone(&adapter),
+        session_id: session_id.clone(),
+        lease_present: Box::new(move || lease.lease_present()),
+    };
+    harness.run_turn("turn before held teardown").await;
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        use meerkat_runtime::UnregisterTeardownWaitWitness;
+
+        adapter.test_set_unregister_caller_wait_grace(std::time::Duration::ZERO);
+        let (held, release) = adapter.test_hold_next_unregister_saga();
+        let bounded_wait = adapter.test_witness_next_unregister_wait();
+        let error = adapter
+            .unregister_session(&session_id)
+            .await
+            .expect_err("the bounded caller returns while teardown is held");
+        assert!(matches!(
+            error,
+            meerkat_runtime::RuntimeDriverError::UnregisterInProgress { runtime_id }
+                if runtime_id == meerkat_runtime::LogicalRuntimeId::for_session(&session_id)
+        ));
+        assert_eq!(
+            bounded_wait.await.expect("bounded wait dispatch"),
+            UnregisterTeardownWaitWitness::CallerGrace
+        );
+        held.await.expect("coordinator reached the teardown hold");
+        assert!(adapter.contains_session(&session_id).await);
+
+        let terminal_wait = adapter.test_witness_next_unregister_wait();
+        let cleanup = tokio::spawn({
+            let adapter = Arc::clone(&adapter);
+            let session_id = session_id.clone();
+            async move { unregister_before_rebuild(&adapter, &session_id).await }
+        });
+        assert_eq!(
+            terminal_wait.await.expect("terminal wait dispatch"),
+            UnregisterTeardownWaitWitness::UntilTerminal
+        );
+        assert!(
+            !cleanup.is_finished(),
+            "the shared helper must wait while teardown is held"
+        );
+        release
+            .send(())
+            .expect("release coordinator-owned teardown");
+        cleanup.await.expect("terminal cleanup task");
+
+        // Pin the helper's idempotent already-absent success as well.
+        unregister_before_rebuild(&adapter, &session_id).await;
+    })
+    .await
+    .expect("held teardown completes after release");
 }
 
 /// The same scenario on the real OpenAI runtime: the real resolver constructs

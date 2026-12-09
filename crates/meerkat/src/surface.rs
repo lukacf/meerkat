@@ -5738,12 +5738,35 @@ reasoning_effort_levels = ["low", "high"]
         let scene = StartedTurnScene::new().await;
         let plain = NotOptedInScene::new().await;
         let lines = LoggedLines::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(lines.clone())
-            .with_ansi(false)
-            .with_max_level(tracing::Level::INFO)
-            .finish();
-        let _logging = tracing::subscriber::set_default(subscriber);
+        let make_subscriber = |lines: LoggedLines| {
+            tracing_subscriber::fmt()
+                .with_writer(lines)
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .finish()
+        };
+        // Register both dispatchers through the same concrete subscriber factory.
+        let _anchor = tracing::Dispatch::new(make_subscriber(LoggedLines::default()));
+        let _logging = tracing::subscriber::set_default(make_subscriber(lines.clone()));
+
+        // Another test may reach this production callsite first with no
+        // subscriber. Finish that check on a separate runtime before this
+        // row judges the absence and exact count of its own log lines.
+        std::thread::spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("the unsubscribed thread's runtime")
+                .block_on(async {
+                    let other = StartedTurnScene::new().await;
+                    other
+                        .check(&other.overlay, WorkGraphAttentionTurnDispatch::First)
+                        .await
+                        .expect("the other thread's started turn passes");
+                });
+        })
+        .join()
+        .expect("the unsubscribed first dispatch finished");
 
         // Refused, and a turn that carries no start: no line.
         scene

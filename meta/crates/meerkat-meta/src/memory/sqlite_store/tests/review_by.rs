@@ -230,8 +230,10 @@ fn files_of(dir: &Path) -> Result<Vec<String>, Box<dyn Error>> {
 /// release wrote leaves that file as it was. The file here is written by
 /// this build, so whatever its open makes is in the file before the bytes
 /// are read for the comparison: a build whose open made the side storage
-/// would pass this row. That an open and a read make no side storage is
-/// held by `a_store_that_never_set_a_time_creates_no_side_storage_and_answers_as_before`,
+/// would pass this row. The row over a store that release wrote is
+/// `opening_and_reading_a_released_store_leaves_its_file_byte_for_byte`.
+/// That an open and a read make no side storage is also held by
+/// `a_store_that_never_set_a_time_creates_no_side_storage_and_answers_as_before`,
 /// which reads the catalog and the ledger of such a store.
 #[tokio::test]
 async fn opening_again_and_reading_a_store_without_times_leaves_its_file_byte_for_byte()
@@ -265,6 +267,284 @@ async fn opening_again_and_reading_a_store_without_times_leaves_its_file_byte_fo
     assert!(
         fs::read(&realm_file)? == written,
         "the realm file differs from the file that was written"
+    );
+    Ok(())
+}
+
+/// The realm database of the release before review-by times, as its
+/// published stdio gateway wrote it: three records of one identity, the
+/// first of them edited once. This is the dump of that database in the form
+/// Python's `sqlite3` module gives (`Connection.iterdump()`), taken from a
+/// copy of the realm file and its write-ahead log. The file was in WAL mode
+/// with pages of 4096 bytes, and its user version, application id,
+/// auto-vacuum mode and encoding were SQLite's defaults.
+///
+/// Provenance: the `rpc_gateway` binary of Meerkat Meta 0.9.21 for
+/// `x86_64-unknown-linux-gnu`
+/// (sha256 `e80deef8a5d66d54d1a2f72fa77c1d9962697736bd203b40869e0f4389af4dde`),
+/// started on an empty state directory and driven through the Python SDK:
+/// `remember_agent_memory` three times, then `update_agent_memory` on the
+/// first record. Dumped by Python's `sqlite3` module over SQLite 3.53.1.
+const RELEASED_REALM_DUMP: &str = r#"
+BEGIN TRANSACTION;
+CREATE TABLE audit (
+    audit_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    stage_token   TEXT NOT NULL,
+    op_index      INTEGER NOT NULL,
+    op_kind       TEXT NOT NULL,
+    memory_id     TEXT,
+    detail        TEXT NOT NULL,
+    applied_at_ms INTEGER NOT NULL
+);
+INSERT INTO "audit" VALUES(1,'set-aside-first-start/review-by-two-builds',0,'set_aside_summary',NULL,'{"author":{"author":"application"},"mob":"review-by-two-builds","names":0,"op":"set_aside_summary","records":0}',1796767197337);
+INSERT INTO "audit" VALUES(2,'direct-1796767197387192013-a3dc4-0',0,'create','mem-1796767197387230281-a3dc4-0-873bcdb963c0d8a3','{"author":{"author":"application"},"op":"create","quarantined":null,"rationale":null}',1796767197387);
+INSERT INTO "audit" VALUES(3,'direct-1796767197391772985-a3dc4-1',0,'create','mem-1796767197391831542-a3dc4-1-cc39624cdc3d9298','{"author":{"author":"application"},"op":"create","quarantined":null,"rationale":null}',1796767197391);
+INSERT INTO "audit" VALUES(4,'direct-1796767197396913205-a3dc4-2',0,'create','mem-1796767197396955128-a3dc4-2-9ae02a10388dea30','{"author":{"author":"application"},"op":"create","quarantined":null,"rationale":null}',1796767197396);
+INSERT INTO "audit" VALUES(5,'direct-1796767197401259294-a3dc4-3',0,'supersede','mem-1796767197401359064-a3dc4-3-bde3cfcc39822934','{"author":{"author":"application"},"op":"supersede","quarantined":null,"rationale":null}',1796767197401);
+CREATE TABLE dream_audit_verdicts (
+    run_id         TEXT NOT NULL,
+    record_id      TEXT NOT NULL,
+    verdict        TEXT NOT NULL,
+    rationale      TEXT NOT NULL,
+    created_at_ms  INTEGER NOT NULL,
+    resolved_at_ms INTEGER,
+    resolution     TEXT,
+    PRIMARY KEY (run_id, record_id)
+);
+CREATE TABLE dream_runs (
+    run_id          TEXT PRIMARY KEY,
+    partition_label TEXT NOT NULL DEFAULT 'realm',
+    started_at_ms   INTEGER NOT NULL,
+    completed_at_ms INTEGER NOT NULL,
+    ops_committed   INTEGER NOT NULL,
+    detail          TEXT NOT NULL
+);
+CREATE TABLE injections (
+    injection_id  INTEGER PRIMARY KEY AUTOINCREMENT,
+    record_id     TEXT NOT NULL,
+    identity      TEXT NOT NULL,
+    session_key   TEXT,
+    surface       TEXT NOT NULL,
+    at_ms         INTEGER NOT NULL
+);
+CREATE TABLE meerkat_schema (
+    domain TEXT PRIMARY KEY,
+    version INTEGER NOT NULL
+);
+INSERT INTO "meerkat_schema" VALUES('meta-memory',3);
+CREATE TABLE pending_harvests (
+    identity      TEXT NOT NULL,
+    session_key   TEXT,
+    cause         TEXT NOT NULL,
+    retired_at_ms INTEGER NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'pending',
+    PRIMARY KEY (identity, retired_at_ms)
+);
+CREATE TABLE pending_promotions (
+    pending_id     TEXT PRIMARY KEY,
+    stage_token    TEXT NOT NULL,
+    record_id      TEXT NOT NULL,
+    scope_kind     TEXT NOT NULL,
+    scope_key      TEXT NOT NULL,
+    rationale      TEXT,
+    status         TEXT NOT NULL DEFAULT 'pending',
+    created_at_ms  INTEGER NOT NULL,
+    resolved_at_ms INTEGER
+);
+CREATE TABLE proposals (
+    proposal_id   TEXT PRIMARY KEY,
+    scope_kind    TEXT NOT NULL,
+    scope_key     TEXT NOT NULL,
+    record        TEXT NOT NULL,
+    author        TEXT NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'pending',
+    created_at_ms INTEGER NOT NULL,
+    -- §10.1: quarantine decision captured AT PROPOSE TIME (the taint
+    -- tracker is in-memory and session-sticky; re-deriving at dream time
+    -- both under- and over-quarantines). NULL = clean at propose time.
+    taint         TEXT
+);
+CREATE TABLE records (
+    memory_id       TEXT PRIMARY KEY,
+    scope_kind      TEXT NOT NULL,
+    scope_key       TEXT NOT NULL,
+    kind            TEXT NOT NULL,
+    title           TEXT NOT NULL,
+    description     TEXT NOT NULL DEFAULT '',
+    body            TEXT NOT NULL,
+    tags            TEXT NOT NULL DEFAULT '[]',
+    provenance      TEXT NOT NULL,
+    trust           TEXT NOT NULL,
+    status_kind     TEXT NOT NULL,
+    status_detail   TEXT,
+    supersedes      TEXT,
+    derived_from    TEXT NOT NULL DEFAULT '[]',
+    working_set_rank INTEGER,
+    rank_set_at_ms  INTEGER,
+    content_hash    TEXT NOT NULL,
+    created_at_ms   INTEGER NOT NULL,
+    updated_at_ms   INTEGER NOT NULL,
+    usage_stats     TEXT NOT NULL DEFAULT '{}',
+    tombstoned_at_ms INTEGER,
+    -- §10.2 durable taint marker: 1 when the record landed quarantined or
+    -- descends from a record that did. Survives the tombstone that a
+    -- quarantine release applies to the origin (which erases the
+    -- `quarantined` status), so the transitive ceiling holds forever.
+    ever_quarantined INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO "records" VALUES('mem-1796767197387230281-a3dc4-0-873bcdb963c0d8a3','identity','identity:harbour-desk','fact','Harbour crane','','The harbour crane is serviced in May.','[]','{"evidence":[],"author":{"author":"application"}}','agent_observed','superseded','mem-1796767197401359064-a3dc4-3-bde3cfcc39822934',NULL,'[]',NULL,NULL,'96ec8b82303284ff1a4b7c2ef37d14cd9818b6f95b335c13c4c75810a45882d1',1796767197387,1796767197401,'{"injected_count":0,"explicit_recall_count":0,"judged_useful_count":0}',NULL,0);
+INSERT INTO "records" VALUES('mem-1796767197391831542-a3dc4-1-cc39624cdc3d9298','identity','identity:harbour-desk','fact','Harbour ferry','','The harbour ferry leaves at ten.','[]','{"evidence":[],"author":{"author":"application"}}','agent_observed','active',NULL,NULL,'[]',NULL,NULL,'dbd515c48a5ab2132d8b5e519c406765f9f90a2c4c047aca3e0f1cd7537c2009',1796767197391,1796767197391,'{"injected_count":0,"explicit_recall_count":0,"judged_useful_count":0}',NULL,0);
+INSERT INTO "records" VALUES('mem-1796767197396955128-a3dc4-2-9ae02a10388dea30','identity','identity:harbour-desk','fact','Harbour office','','The harbour office opens at nine.','[]','{"evidence":[],"author":{"author":"application"}}','agent_observed','active',NULL,NULL,'[]',NULL,NULL,'280e200892f0750d18e21b2aed9f5bb5118afc5b26272349758c679af34dfcfc',1796767197396,1796767197396,'{"injected_count":0,"explicit_recall_count":0,"judged_useful_count":0}',NULL,0);
+INSERT INTO "records" VALUES('mem-1796767197401359064-a3dc4-3-bde3cfcc39822934','identity','identity:harbour-desk','fact','Harbour crane','','The harbour crane is serviced in June.','[]','{"evidence":[],"author":{"author":"application"}}','agent_observed','active',NULL,'mem-1796767197387230281-a3dc4-0-873bcdb963c0d8a3','[]',NULL,NULL,'7e52481e894299f0bd35b8a4fe5fd5fae0c9b5abb3964d3e1dd72b14ac1d55af',1796767197401,1796767197401,'{"injected_count":0,"explicit_recall_count":0,"judged_useful_count":0}',NULL,0);
+CREATE TABLE stage (
+    token         TEXT PRIMARY KEY,
+    batch         TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX records_scope_idx
+    ON records(scope_kind, scope_key, status_kind);
+CREATE INDEX records_scope_hash_idx
+    ON records(scope_kind, scope_key, content_hash);
+CREATE INDEX injections_record_idx
+    ON injections(record_id, at_ms);
+CREATE INDEX dream_runs_completed
+    ON dream_runs(completed_at_ms DESC);
+CREATE INDEX dream_audit_verdicts_open
+    ON dream_audit_verdicts(record_id, resolved_at_ms);
+DELETE FROM "sqlite_sequence";
+INSERT INTO "sqlite_sequence" VALUES('audit',5);
+COMMIT;
+"#;
+
+/// The realm and the identity of [`RELEASED_REALM_DUMP`].
+const RELEASED_REALM: &str = "default";
+const RELEASED_IDENTITY: &str = "identity:harbour-desk";
+
+/// The store directory of that release in `dir`: the realm file with every
+/// object and row of [`RELEASED_REALM_DUMP`], in WAL mode with its log
+/// merged, and the lock file that release keeps beside it. The pages are
+/// laid out by this build's SQLite; what they hold is the release's.
+///
+/// The release's gateway leaves its log beside the realm file when it shuts
+/// down: the file this dump was taken from stood at 4,096 bytes beside a
+/// log of 218,392. The fixture merges the log, so that a close cannot
+/// change the realm file by merging it.
+fn released_store_dir(dir: &Path) -> Result<std::path::PathBuf, Box<dyn Error>> {
+    let realm_file = dir.join(format!("{RELEASED_REALM}.sqlite3"));
+    {
+        let conn = rusqlite::Connection::open(&realm_file)?;
+        let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+        assert_eq!(mode, "wal");
+        conn.execute_batch(RELEASED_REALM_DUMP)?;
+    }
+    fs::write(dir.join(format!("{RELEASED_REALM}.sqlite3.mfence")), b"")?;
+    Ok(realm_file)
+}
+
+/// A store of the release before review-by times, opened and read by this
+/// build, is byte for byte the file it was, and its directory holds no file
+/// it did not hold. So a build that only opens and reads a directory that
+/// release still runs from leaves that release its store.
+///
+/// The store is not written by this build: it holds what the published
+/// gateway of that release wrote ([`RELEASED_REALM_DUMP`]). So a build in
+/// which this open made the side storage, or changed anything else in the
+/// file, fails here. That the comparison sees the side storage is shown at
+/// the end: the first stored time makes it, and the file is then another.
+///
+/// The open is that of a store no launch has told what it serves, which is
+/// the open a candidate launch's store makes: it settles no usage-audit
+/// verdict as it opens. The store of the launch that speaks for its
+/// composition (`serve_a_launch(true)`) settles them at its open, and no
+/// row here opens a released store that way.
+#[tokio::test]
+async fn opening_and_reading_a_released_store_leaves_its_file_byte_for_byte()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let realm_file = released_store_dir(dir.path())?;
+    let written = fs::read(&realm_file)?;
+    let files = files_of(dir.path())?;
+    assert_eq!(
+        files,
+        vec![
+            format!("{RELEASED_REALM}.sqlite3"),
+            format!("{RELEASED_REALM}.sqlite3.mfence"),
+        ],
+        "the realm file with its log merged, and the lock file"
+    );
+    let scope = MemoryScope::Identity {
+        realm: RELEASED_REALM.to_string(),
+        identity: RELEASED_IDENTITY.to_string(),
+    };
+    let request = AgentMemoryRecallRequest {
+        identity: AgentIdentity::parse(RELEASED_IDENTITY)?,
+        realm: RELEASED_REALM.to_string(),
+        query_text: None,
+        query_terms: Vec::new(),
+        selection: AgentMemorySelection::Always,
+        max_entries: 8,
+    };
+
+    let crane = {
+        let reader = SqliteAgentMemoryStore::open(dir.path())?;
+        assert_eq!(reader.path_for_realm(RELEASED_REALM), realm_file);
+        let recalled = reader.recall_in_scope(&scope, request.clone()).await?;
+        assert_eq!(
+            recalled
+                .iter()
+                .map(|record| (record.title.as_str(), record.body.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("Harbour crane", "The harbour crane is serviced in June."),
+                ("Harbour office", "The harbour office opens at nine."),
+                ("Harbour ferry", "The harbour ferry leaves at ten."),
+            ],
+            "the release's records, the one it edited last first"
+        );
+        assert_eq!(
+            reader
+                .manifest(std::slice::from_ref(&scope), ManifestTier::Full)
+                .await?
+                .len(),
+            3
+        );
+        assert_eq!(
+            reader
+                .manifest(std::slice::from_ref(&scope), ManifestTier::WorkingSet(4))
+                .await?
+                .len(),
+            3
+        );
+        assert!(
+            reader
+                .read_whole(&scope, &recalled[0].memory_id)
+                .await?
+                .is_some()
+        );
+        assert_eq!(
+            reader.review_by_of(&scope).await?,
+            Vec::<RecordReviewBy>::new()
+        );
+        recalled[0].memory_id.clone()
+    };
+
+    assert_eq!(files_of(dir.path())?, files, "no file was made");
+    assert!(
+        fs::read(&realm_file)? == written,
+        "the realm file differs from the file the release left"
+    );
+
+    // The comparison is one the side storage fails: the first stored time
+    // makes it, and the file is no longer the release's.
+    {
+        let writer = SqliteAgentMemoryStore::open(dir.path())?;
+        set(writer
+            .set_review_by(&scope, &crane, Some(FUTURE), MemoryAuthor::Application)
+            .await?)?;
+    }
+    assert!(
+        fs::read(&realm_file)? != written,
+        "a file that holds the side storage is told from the release's"
     );
     Ok(())
 }

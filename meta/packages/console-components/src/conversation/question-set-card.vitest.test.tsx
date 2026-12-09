@@ -603,6 +603,31 @@ describe("QuestionSetCard", () => {
     expect(send(cut.view).disabled).toBe(true);
   });
 
+  it("offers no button in Not confirmed while the list is out of date: nothing is sent on such a list", () => {
+    const decision = { phase: "failed", action: "answer", error: "network" } as const;
+    // The list was read: the card takes a changed answer and offers both buttons.
+    const ready = show({ decision });
+    expect(ready.card.dataset.state).toBe("failed");
+    fireEvent.click(radio(ready.view, /^Europe/));
+    expect(send(ready.view).disabled).toBe(false);
+    expect(dismiss(ready.view).disabled).toBe(false);
+    cleanup();
+    // The read after the lost answer failed too, or no list was read for a
+    // while: the card still says that the reply is not confirmed, and it
+    // offers nothing whose press would do nothing.
+    for (const readFailed of [true, false]) {
+      const stale = show({ decision, resourceStatus: "stale", readFailed });
+      expect(stale.card.dataset.state).toBe("failed");
+      expect(stale.view.getByRole("status").textContent).toBe("Not confirmed");
+      expect(stale.view.getByTestId(`question-set-sentence:${PENDING_ID}`).textContent)
+        .toBe("The Console could not confirm that your answer arrived. If this question is still listed after the next refresh, send your answer again.");
+      expect(send(stale.view).disabled).toBe(true);
+      expect(dismiss(stale.view).disabled).toBe(true);
+      expect((stale.view.getAllByRole("radio") as HTMLInputElement[]).every((input) => input.disabled)).toBe(true);
+      cleanup();
+    }
+  });
+
   it("says why the list may be out of date: a read that failed, or a list not read for a while, and what a person who can answer may do", () => {
     const sentence = (view: ReturnType<typeof render>) => view.getByTestId(`question-set-sentence:${PENDING_ID}`).textContent;
     // A read failed, and this person can answer.

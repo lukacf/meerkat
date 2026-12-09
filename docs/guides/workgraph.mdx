@@ -308,7 +308,10 @@ member in the mob that owns the realm, within seven days of the deadline.
 A host without a name resolver cannot deliver it. On upgrade, the same rule
 applies to wakes already owed: a recent one can arrive late. Check the
 current item before acting. The seven-day limit for a bare name is not a
-blanket deadline for session wakes or fully qualified member keys.
+blanket deadline for session wakes or fully qualified member keys: the wake
+of a member owner key ends at that time only where the mob host states that
+the key's id names no member it wakes as a holder, and the stock mob hosts
+state nothing of a key.
 
 What you receive when the wait ends:
 
@@ -330,8 +333,11 @@ What you receive when the wait ends:
   is: the member the claim names is woken, not the member that made the
   call. A name no member of that mob has, and a member of another mob, are
   not woken: such a wake ends as `undeliverable` seven days after the
-  deadline. A holder that is a principal or a label is not woken either, and
-  its wake stays `owed`. If the work still matters when your deadline wake
+  deadline. Where a mob host states which members it wakes as holders, a
+  name or a member owner key that names none of them is not woken and ends
+  in the same way. A holder that is a principal or a label is not woken
+  either, and its wake stays `owed`. If the work still matters when your
+  deadline wake
   comes, read the wait with `workgraph_wait_status`, and ask the holder
   yourself unless its `owner_wake` is `delivered`.
 

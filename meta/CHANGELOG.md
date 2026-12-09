@@ -303,8 +303,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   earlier release reads it as such.
 - WorkGraph waits, a holder named by a member owner key
   (`mob/<mob_id>/agent/<id>`) in the launch's mob or in a mob the host
-  serves beside it: two answers change for a key whose id names no member
-  of the mob that can hold work.
+  serves beside it: three answers change, each for a key whose id names
+  no one member of the mob that can hold work.
   - A key whose id the mob never held. Before: its wake stayed owed with
     no end, and the host asked again after a pause that grew to fifteen
     minutes. Now: the wait is told, `owner_wake` reads `owed`, and the
@@ -312,7 +312,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - A key whose member's life ended. Before: its wake ended as
     `undeliverable` at once. Now: it reads `owed` until the wait's
     deadline plus seven days and ends as `undeliverable` then.
-  - The two read alike. Until such a wake ends, the mob is asked again
+  - A key whose id begins with the marker of an encoded member id
+    (`mk--`), in a mob that holds one member under that id and another
+    under the encoding of that id as a name (an agent whose own name
+    begins with the marker). Before: the wake was delivered to one of the
+    two. Now: the id names none, as a holder's name with two readings
+    does, and the wake ends as that of a key that names no member.
+  - The three read alike. Until such a wake ends, the mob is asked again
     only by an occurrence of the wait's own schedules: at the deadline,
     once at each start of a host, and at the time the wake may end at. An
     occurrence of another wait's schedule asks nothing.

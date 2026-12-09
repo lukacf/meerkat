@@ -2834,8 +2834,9 @@ fn meerkat_kept_finite_switch_request_id_enables_nothing() {
     let mut absent = consumed.clone();
     absent.model_routing_turn_request_id = None;
     let mut typed_ends = Vec::new();
-    for (label, start) in [(KEPT, consumed), (ABSENT, absent)] {
-        let mut authority = Authority::recover_from_state(start)
+    // Each whole State is boxed: the pair is no large array on the stack.
+    for (label, start) in [(KEPT, Box::new(consumed)), (ABSENT, Box::new(absent))] {
+        let mut authority = Authority::recover_from_state(*start)
             .unwrap_or_else(|error| panic!("typed authority, {label}: it loads: {error:?}"));
         authority
             .apply(request("second"))

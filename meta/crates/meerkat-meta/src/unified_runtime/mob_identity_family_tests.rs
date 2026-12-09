@@ -904,8 +904,8 @@ async fn a_console_caller_who_may_not_address_a_second_mob_learns_nothing_of_its
         }
     }
     // A caller whose rule selects the second mob reads an agent of it. (A
-    // read that names no agent, a list for one, is judged with no
-    // resource, which a rule that selects mobs never grants.)
+    // read that names no agent, a list for one, is served to that caller
+    // for that mob too: the rows of `console_capability_list` ask it.)
     let to_its_own_person = console_rpc(
         &app,
         OF_THE_SECOND_MOB,

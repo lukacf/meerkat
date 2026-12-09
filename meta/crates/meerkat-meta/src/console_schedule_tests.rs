@@ -452,9 +452,10 @@ fn enforced(
 #[test]
 fn console_schedules_are_gated_as_view_and_send_on_their_agent() {
     let params = json!({ "identity": "alpha", "schedule_id": "not-read-here" });
+    let alpha = ConsoleRequirementTarget::from("alpha");
     assert_eq!(
         console_rpc_access_requirements("meta/schedule/list", &params),
-        Some(vec![(ACTION_AGENT_VIEW, Some("alpha".to_string()))])
+        Some(vec![(ACTION_AGENT_VIEW, alpha.clone())])
     );
     assert!(!is_console_mutating_rpc_method("meta/schedule/list"));
     assert!(!crate::rpc::CANDIDATE_LAUNCH_REFUSED_METHODS.contains(&"meta/schedule/list"));
@@ -462,8 +463,8 @@ fn console_schedules_are_gated_as_view_and_send_on_their_agent() {
         assert_eq!(
             console_rpc_access_requirements(method, &params),
             Some(vec![
-                (ACTION_AGENT_SEND, Some("alpha".to_string())),
-                (ACTION_SCHEDULE_MANAGE, Some("alpha".to_string())),
+                (ACTION_AGENT_SEND, alpha.clone()),
+                (ACTION_SCHEDULE_MANAGE, alpha.clone()),
             ]),
             "{method}"
         );

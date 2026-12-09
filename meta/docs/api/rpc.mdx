@@ -3355,7 +3355,9 @@ peers, next?}`: each profile of the mob with whether the caller may create
 an agent of it, and each agent with whether the caller may list it as a
 peer. A verdict is `allowed`, `needs_decision` (with `lines`) or
 `not_allowed` (with `reason`, when the rule gives one). It is advisory: the
-change itself is judged when it is asked.
+change itself is judged when it is asked. On the Console, a caller who
+views agents only through a rule with a resource selector reads `profiles`
+empty (see [on the Console](#on-the-console)).
 
 `meta/identity/plan` takes a change's own params and `change` (`create`,
 `update`, `archive`, `unarchive`, `remove` or `adopt`) and answers what the
@@ -4033,7 +4035,8 @@ by its `operation_id`, reads as `unknown` unless the caller has
 asked for the change: a caller the Console could not verify withdraws
 nothing. A `get` names the peers the caller may view, and no page's `next`
 names an agent the caller may not view. The reads need
-`agent.view`: `get` on the named agent, and a list and the directory leave
+`agent.view`: `get` on the named agent, and a list and the directory on
+some agent of the mob (see below), and those two leave
 out the agents the caller may not view. A `get`, a `plan` and a change of
 one agent (`update`, `archive`, `unarchive`, `remove`, `adopt`) that name an
 agent the caller may not view answer exactly as for a name no agent holds
@@ -4058,6 +4061,35 @@ A caller who holds a change on an agent it may not view (a caller who views
 no agent, for one) is listed the change, and each such call is answered as
 for a name no agent holds, as said above. See
 [What gets enforced](/concepts/access-control#what-gets-enforced).
+
+On main after Meta 0.9.21, the four methods that name no agent (`list`,
+`directory`, `operation` and `withdraw`) are served, for the mob a request
+is for, to a caller who holds `agent.view` on some agent of that mob as far
+as the rules tell: by a rule with no resource selector, or by an allow rule
+that names the action for the caller and selects that mob (a rule with no
+`mobs` selects the default mob, one with `mobs` the mobs it lists), unless
+a deny rule with no resource selector takes the view. In 0.9.21 only a rule
+with no resource selector passed them, so a caller whose rule selects
+agents was refused the directory an edit form reads. A caller who views
+agents of one mob only is refused the four for another mob. What they
+answer is cut to the caller as before: a list and the directory leave out
+the agents the caller may not view, so a caller whom a scoped deny keeps
+from every agent reads an empty list, and an operation read and a
+withdrawal are the caller's own. The directory names the mob's `profiles`
+to an administrator and to a caller who views agents by a rule with no
+resource selector. A caller served through a selector reads `profiles`
+empty, a rule that selects a whole mob with `mobs` included. In the stock
+Console that person's edit form shows the agent's own profile and the peers
+that person views, and the New agent form lists no profile; a move to
+another profile is made by naming the profile in `meta/identity/update`. On
+a Console that signs nobody in, every caller is the host on its `console`
+surface, so an operation asked there is no one caller's own: a caller
+served through a selector reads it as `unknown`, since its outcome may name
+an agent that caller may not view, and a caller who views agents by a rule
+with no resource selector reads it as before. The Console lists the four to
+a caller an allow rule gives `agent.view`, whatever the rule selects,
+unless a deny rule with no resource selector takes it. A caller who may
+create agents and views none is refused the directory, as in 0.9.21.
 
 The caller is the requester the policy judges: a signed-in person
 (`{"kind": "human"}`), or the host on its `console` surface for a Console

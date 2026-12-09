@@ -679,7 +679,8 @@ async fn a_rule_that_lists_a_mob_lists_its_holder_the_reads_of_one_agent() {
 ///
 /// And the rule adds nothing else to a list: beyond what a caller no rule
 /// names is listed, that caller is listed exactly the methods that act on
-/// one agent and the methods that make a member. (The topology family is
+/// one agent, the methods that make a member, and the four that name no
+/// agent and answer what is their caller's. (The topology family is
 /// left out of the comparison: it lists its three reads by a rule of its
 /// own, which this caller's rule passes with or without this one, and the
 /// door serves them to that caller, each cut to the ends the caller's rules
@@ -739,15 +740,16 @@ async fn a_method_the_door_serves_a_caller_for_an_agent_is_listed_to_that_caller
         .map(String::as_str)
         .filter(|method| !method.starts_with("meta/topology/"))
         .collect();
-    let of_one_agent_or_a_new_member: BTreeSet<&str> = OF_ONE_AGENT
+    let added_by_the_rule: BTreeSet<&str> = OF_ONE_AGENT
         .iter()
         .chain(&OF_A_NEW_MEMBER)
+        .chain(&OF_NO_ONE_AGENT)
         .copied()
         .collect();
     assert_eq!(
-        beyond_a_strangers, of_one_agent_or_a_new_member,
-        "a rule that names an agent adds the methods that act on one agent and the methods \
-         that make a member to a list, and no other method"
+        beyond_a_strangers, added_by_the_rule,
+        "a rule that names an agent adds the methods that act on one agent, the methods that \
+         make a member and the four that name no agent to a list, and no other method"
     );
     assert!(
         to_the_stranger.is_subset(&to_the_caller),

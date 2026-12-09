@@ -9777,6 +9777,197 @@ comms = true
         );
     }
 
+    /// One planned occurrence of a schedule made now, and its delivery
+    /// identity: what a lane is handed with a fire.
+    fn a_fire_made_now() -> (Occurrence, meerkat::ScheduleDeliveryIdentity) {
+        let schedule = Schedule::new(CreateScheduleRequest {
+            name: Some("identity-read".to_string()),
+            description: None,
+            trigger: TriggerSpec::Interval(IntervalTriggerSpec {
+                start_at_utc: chrono::Utc::now(),
+                every_seconds: 60,
+                end_at_utc: None,
+            }),
+            target: TargetBinding::session(SessionTargetBinding::ExactSession {
+                session_id: SessionId::new(),
+                action: ScheduledSessionAction::Prompt {
+                    prompt: meerkat_core::ContentInput::Text("deliver".to_string()),
+                    system_prompt: None,
+                    render_metadata: None,
+                    skill_refs: Vec::new(),
+                    additional_instructions: Vec::new(),
+                },
+            }),
+            misfire_policy: meerkat::MisfirePolicy::default(),
+            overlap_policy: meerkat::OverlapPolicy::default(),
+            missing_target_policy: meerkat::MissingTargetPolicy::default(),
+            labels: BTreeMap::new(),
+            planning_horizon_days: None,
+            planning_horizon_occurrences: None,
+        })
+        .expect("schedule");
+        let occurrence = Occurrence::planned_from_schedule(
+            &schedule,
+            meerkat::OccurrenceOrdinal(0),
+            chrono::Utc::now(),
+        )
+        .expect("occurrence");
+        let delivery = meerkat::ScheduleDeliveryIdentity::for_occurrence(&occurrence);
+        (occurrence, delivery)
+    }
+
+    /// What a lane of the mob `mob_id` has its fires read by, over the
+    /// record `owners` of who held each name.
+    fn fires_read_over(owners: &crate::private_owners::PrivateOwners, mob_id: &str) -> LaneFires {
+        LaneFires::new(
+            EndedHolderFires::new(
+                owners,
+                crate::member_key::DefaultMob::new(meerkat_mob::MobId::from(mob_id)),
+            ),
+            ScheduleService::new(Arc::new(meerkat::MemoryScheduleStore::new())),
+        )
+    }
+
+    /// The identity runtime's lane has a fire read before anything is
+    /// prepared or admitted for it, against the member Core holds for the
+    /// identity. A fire the read cannot decide (the record has read nothing
+    /// of the mob) is deferred with what the read said, the member's model
+    /// is not asked, and so is the wake that tells of a schedule's expiry.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_identity_lane_defers_a_fire_its_read_cannot_decide() {
+        let mob_id = "schedule-created-read-kept";
+        let CreatedMemberHost {
+            runtime,
+            mut host,
+            llm_calls,
+            _temp_dir,
+        } = created_member_host(mob_id).await;
+        // A record that has read nothing of the mob: it cannot say who held
+        // a name, so every read of a fire keeps it.
+        let cannot_say = crate::private_owners::PrivateOwners::default();
+        host.lane.fires = Some(fires_read_over(&cannot_say, mob_id));
+        let baseline_llm_calls = llm_calls.load(Ordering::SeqCst);
+        let (occurrence, delivery) = a_fire_made_now();
+        let content = meerkat_core::ContentInput::Text("deliver".to_string());
+
+        let answer = host
+            .deliver_internal_member_prompt(
+                &occurrence,
+                &delivery,
+                mob_id,
+                "sched-keeper",
+                &content,
+            )
+            .await
+            .expect("the identity's lane answers the fire");
+        match answer {
+            Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred { detail }) => assert!(
+                detail.contains("has not read the mob's journal yet"),
+                "the fire is deferred with what its read said: {detail}"
+            ),
+            Err(other) => panic!("the fire is deferred by its read: {other:?}"),
+            Ok(_) => panic!("a fire its read cannot decide is not delivered"),
+        }
+
+        // The wake that tells of a schedule's expiry takes the same lane.
+        let binding = meerkat::IdentityTargetBinding::resumable(
+            meerkat::surface::mob_member_schedule_identity(&meerkat_core::MobMemberBinding {
+                mob_id: mob_id.to_string(),
+                role: String::new(),
+                member: "sched-keeper".to_string(),
+            }),
+            ScheduledSessionAction::Prompt {
+                prompt: meerkat_core::ContentInput::Text("the schedule expired".to_string()),
+                system_prompt: None,
+                render_metadata: None,
+                skill_refs: Vec::new(),
+                additional_instructions: Vec::new(),
+            },
+        );
+        let schedule_id = meerkat::ScheduleId::new();
+        let key = format!("schedule-expired:{schedule_id}:2");
+        let identity = meerkat::ScheduleDeliveryIdentity {
+            correlation_id: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes())
+                .to_string(),
+            idempotency_key: key,
+        };
+        match host
+            .deliver_identity_wake(&schedule_id, &identity, &binding)
+            .await
+        {
+            Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred { detail }) => assert!(
+                detail.contains("has not read the mob's journal yet"),
+                "the wake is deferred with what its read said: {detail}"
+            ),
+            other => panic!("a wake its read cannot decide is deferred: {other:?}"),
+        }
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            llm_calls.load(Ordering::SeqCst),
+            baseline_llm_calls,
+            "nothing reached the identity's member"
+        );
+        runtime.shutdown().await;
+    }
+
+    /// The identity runtime's lane delivers a fire its read lets through:
+    /// read against the launch's own record of who held each name, which
+    /// follows the mob's journal, the fire reaches the member Core holds
+    /// for the identity.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_identity_lane_delivers_a_fire_its_read_lets_through() {
+        let mob_id = "schedule-created-read-through";
+        let CreatedMemberHost {
+            runtime,
+            mut host,
+            llm_calls,
+            _temp_dir,
+        } = created_member_host(mob_id).await;
+        let owners = runtime.mob_runtime().private_owners().clone();
+        // The launch's record reads its mob's journal in the background.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !owners.reads_who_held_names_in(mob_id) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the launch's record reads who held the names of its mob"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        host.lane.fires = Some(fires_read_over(&owners, mob_id));
+        let baseline_llm_calls = llm_calls.load(Ordering::SeqCst);
+        let (occurrence, delivery) = a_fire_made_now();
+        let content = meerkat_core::ContentInput::Text("deliver".to_string());
+
+        let dispatch = host
+            .deliver_internal_member_prompt(
+                &occurrence,
+                &delivery,
+                mob_id,
+                "sched-keeper",
+                &content,
+            )
+            .await
+            .expect("the identity's lane answers the fire")
+            .expect("a fire its read lets through is not deferred");
+        let terminal = dispatch.completion.await.expect("delivery terminal");
+        assert_eq!(
+            terminal.phase,
+            OccurrencePhase::Completed,
+            "the fire goes through the identity's door: {:?}",
+            terminal.detail
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while llm_calls.load(Ordering::SeqCst) <= baseline_llm_calls {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the fire reaches the identity's member"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        runtime.shutdown().await;
+    }
+
     /// A schedule fire's internal door over a real Core mob `mob_id`: the
     /// runtime, an identity runtime over the production `MobSessionBridge`
     /// that has run no roster pass (it registered nothing), the internal

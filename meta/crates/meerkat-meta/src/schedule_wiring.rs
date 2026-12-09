@@ -2825,42 +2825,59 @@ impl EndedHolderFires {
     /// Whose the member `member` of the mob `mob_id` is, read without
     /// seating it.
     ///
-    /// First the record of whom the gateway's members are private to. It
-    /// holds every member this process built and every member the
-    /// journals it read name, of every mob, a mob no lane serves included.
+    /// What the mob holds now comes first, for a mob the host serves
+    /// ([`Self::holders_person_by_its_mob`]): the roster labels of a member
+    /// seated under the name, else the agent's own record where Core holds
+    /// an identity entry for the name.
     ///
-    /// Then, for a mob the host serves, the agent's own record, where the
-    /// roster holds no member under the name and Core holds an identity
-    /// entry for it: the agent's row in the mob's identity store where its
-    /// record is that row, else the row the mob's identity runtime
-    /// registered for it, as the Console's access rules read an agent no
-    /// member is seated for. A row that cannot be read, an entry Core
-    /// cannot read and a mob the host could not serve for the question are
-    /// not read now. An entry that is neither a row nor registered has no
-    /// record of its own: the record above is its one reader.
+    /// The record of whom the gateway's members are private to is asked
+    /// only where nothing of the mob's own says whose the name is: for an
+    /// entry that is neither a row nor registered, which has no record of
+    /// its own, so that the record is its one reader; for a name the mob
+    /// holds no entry for; and for a mob the host does not serve (a mob a
+    /// member created). The record holds what a build under a name
+    /// recorded, also after that member ended, so it does not outrank what
+    /// the mob holds under the name now. A guard composed without the
+    /// resolver of the host's mobs reads no mob and judges by the record
+    /// alone.
     async fn holders_person(&self, mob_id: &str, member: &str) -> HoldersPerson {
         use crate::mob_announcements::MemberPerson;
-        use crate::unified_runtime::MobResolveError;
         let roster_id = crate::member_comms_id::roster_member_id_for_supplied_id(member);
-        if let Some(owners) = self.owners.upgrade() {
-            for name in [member, roster_id.as_str()] {
-                if matches!(owners.person_of(mob_id, name), MemberPerson::Private(_)) {
-                    return HoldersPerson::Private;
-                }
-            }
+        if let Some(held_by_its_mob) = self.holders_person_by_its_mob(mob_id, &roster_id).await {
+            return held_by_its_mob;
         }
-        let Some(host_mobs) = self.host_mobs.as_ref() else {
-            return HoldersPerson::NotPrivate;
-        };
-        let resolved = match host_mobs
-            .resolve(Some(&meerkat_mob::MobId::from(mob_id)))
-            .await
-        {
-            Ok(resolved) => resolved,
-            Err(MobResolveError::NotHosted { .. }) => return HoldersPerson::NotPrivate,
-            Err(MobResolveError::Unavailable { .. }) => return HoldersPerson::NotReadNow,
-        };
-        let handle = resolved.mob_runtime().handle();
+        let recorded_as_private = self.owners.upgrade().is_some_and(|owners| {
+            [member, roster_id.as_str()]
+                .into_iter()
+                .any(|name| matches!(owners.person_of(mob_id, name), MemberPerson::Private(_)))
+        });
+        if recorded_as_private {
+            HoldersPerson::Private
+        } else {
+            HoldersPerson::NotPrivate
+        }
+    }
+
+    /// Whose the member under the roster id `roster_id` of the mob `mob_id`
+    /// is, by what the mob itself holds now. `None` where nothing of the
+    /// mob's own says: the host does not serve the mob, the mob holds no
+    /// entry for the name, or its entry is neither a row nor registered.
+    ///
+    /// A member the roster holds under the name: its roster labels, as its
+    /// lane read them. No such member, and an identity entry of Core's for
+    /// the name: the agent's own record, as the Console's access rules read
+    /// an agent no member is seated for: its row in the mob's identity
+    /// store where its record is that row, else the row the mob's identity
+    /// runtime registered for it. A roster, an entry or a row that cannot
+    /// be read, a registered row whose read fails, and a mob the host could
+    /// not serve for the question are not read now.
+    async fn holders_person_by_its_mob(
+        &self,
+        mob_id: &str,
+        roster_id: &meerkat_mob::AgentIdentity,
+    ) -> Option<HoldersPerson> {
+        use crate::identity_first::{IdentityRuntime, IdentityRuntimeError};
+        use crate::unified_runtime::MobResolveError;
         let of_labels = |labels: &BTreeMap<String, String>| {
             if crate::access::private_owner(labels).is_some() {
                 HoldersPerson::Private
@@ -2868,40 +2885,48 @@ impl EndedHolderFires {
                 HoldersPerson::NotPrivate
             }
         };
-        match handle.get_member(&roster_id).await {
-            Ok(Some(entry)) => return of_labels(&entry.labels),
+        let resolved = match self
+            .host_mobs
+            .as_ref()?
+            .resolve(Some(&meerkat_mob::MobId::from(mob_id)))
+            .await
+        {
+            Ok(resolved) => resolved,
+            Err(MobResolveError::NotHosted { .. }) => return None,
+            Err(MobResolveError::Unavailable { .. }) => return Some(HoldersPerson::NotReadNow),
+        };
+        let handle = resolved.mob_runtime().handle();
+        match handle.get_member(roster_id).await {
+            Ok(Some(entry)) => return Some(of_labels(&entry.labels)),
             Ok(None) => {}
-            Err(_) => return HoldersPerson::NotReadNow,
+            Err(_) => return Some(HoldersPerson::NotReadNow),
         }
-        let view = match handle.identity_entry(&roster_id) {
+        let view = match handle.identity_entry(roster_id) {
             Ok(meerkat_mob::IdentityEntryRead::Entry(view)) => view,
             Ok(meerkat_mob::IdentityEntryRead::Unreadable { .. }) | Err(_) => {
-                return HoldersPerson::NotReadNow;
+                return Some(HoldersPerson::NotReadNow);
             }
-            Ok(_) => return HoldersPerson::NotPrivate,
+            Ok(_) => return None,
         };
         let name = crate::identity_creation::identity_name_of_member(&view.identity);
-        if crate::identity_first::IdentityRuntime::entry_record_is_row(&view) {
-            let mut rows = crate::identity_first::IdentityRuntime::read_unseated_records(
+        if IdentityRuntime::entry_record_is_row(&view) {
+            let mut rows = IdentityRuntime::read_unseated_records(
                 &handle,
                 &[(name.clone(), view.identity.clone())],
             )
             .await;
-            return match rows.remove(&name).flatten() {
+            return Some(match rows.remove(&name).flatten() {
                 Some(record) => of_labels(&record.labels),
                 None => HoldersPerson::NotReadNow,
-            };
+            });
         }
-        let registered = match (
-            resolved.identity_runtime_ref(),
-            crate::identity_first::AgentIdentity::parse(&name),
-        ) {
-            (Some(identities), Ok(identity)) => identities.registered_spec(&identity).await.ok(),
-            _ => None,
-        };
-        match registered {
-            Some(registered) => of_labels(&registered.spec.labels),
-            None => HoldersPerson::NotPrivate,
+        let identities = resolved.identity_runtime_ref()?;
+        let identity = crate::identity_first::AgentIdentity::parse(&name).ok()?;
+        match identities.registered_spec(&identity).await {
+            Ok(registered) => Some(of_labels(&registered.spec.labels)),
+            // Not registered: the entry has no record of its own.
+            Err(IdentityRuntimeError::UnknownIdentity(_)) => None,
+            Err(_) => Some(HoldersPerson::NotReadNow),
         }
     }
 

@@ -90,6 +90,7 @@ tests = [
     "agent::runner::skill_activation_effect_tests::a_declaration_in_an_application_call_is_refused_typed",
     "agent::runner::skill_activation_effect_tests::a_start_dropped_mid_send_owes_the_stream_no_terminal",
     "agent::runner::skill_activation_effect_tests::a_terminal_dropped_mid_send_is_owed_to_the_stream_only",
+    "agent::runner::skill_activation_effect_tests::an_application_call_with_a_reserved_key_in_its_arguments_is_answered_by_a_tool_error_naming_the_reserved_key",
     "agent::runner::skill_activation_effect_tests::an_external_tool_call_refusal_reaches_the_host_observer",
     "agent::runner::skill_activation_effect_tests::an_unreadable_fork_seed_is_dropped_with_one_notice_and_runs_go_on",
     "agent::runner::skill_activation_effect_tests::an_unreadable_fork_seed_keeps_copied_skill_bodies_from_the_model",

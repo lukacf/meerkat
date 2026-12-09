@@ -171,6 +171,27 @@ async fn schedule_for(
     every: u64,
     first_in: i64,
 ) -> String {
+    schedule_with(
+        launch,
+        name,
+        text,
+        every,
+        first_in,
+        meerkat::MisfirePolicy::default(),
+    )
+    .await
+}
+
+/// [`schedule_for`] under the misfire policy `misfire_policy`: a fire that
+/// is deferred is asked again while its misfire window is open.
+async fn schedule_with(
+    launch: &Launch,
+    name: &str,
+    text: &str,
+    every: u64,
+    first_in: i64,
+    misfire_policy: meerkat::MisfirePolicy,
+) -> String {
     let trigger: meerkat::TriggerSpec = serde_json::from_value(json!({
         "type": "interval",
         "start_at_utc": (chrono::Utc::now() + chrono::Duration::seconds(first_in)).to_rfc3339(),
@@ -192,7 +213,7 @@ async fn schedule_for(
                     render_metadata: None,
                 },
             })),
-            misfire_policy: meerkat::MisfirePolicy::default(),
+            misfire_policy,
             overlap_policy: meerkat::OverlapPolicy::default(),
             missing_target_policy: meerkat::MissingTargetPolicy::default(),
             labels: std::collections::BTreeMap::new(),

@@ -221,9 +221,22 @@ async fn a_fire_whose_member_is_replaced_before_its_submit_is_read_again_and_del
     let owners = launch.mob().private_owners().clone();
 
     // The schedule's fire stands still between its lane's read against the
-    // member in hand and the lane's submit.
+    // member in hand and the lane's submit. A deferred fire is asked again
+    // while its misfire window is open, half a minute by default: the row
+    // gives its schedule ten minutes, so that the time the member's end and
+    // the next member's seating take on a busy host decides nothing.
     owners.stand_the_next_fire_read_in_hand_still_in_tests();
-    let schedule = schedule_for(&launch, NAME, TEXT, 3600, 0).await;
+    let schedule = schedule_with(
+        &launch,
+        NAME,
+        TEXT,
+        3600,
+        0,
+        meerkat::MisfirePolicy::CatchUpWithin {
+            window_seconds: 600,
+        },
+    )
+    .await;
     let stood = owners
         .a_fire_read_in_hand_stands_still_in_tests(NEVER)
         .await;

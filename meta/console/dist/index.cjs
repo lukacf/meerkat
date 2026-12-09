@@ -87885,9 +87885,12 @@ function severCauseWords(order2, cause) {
 var DECLINE_REASON_WORDS = {
   offer_expired: "It was declined; the reason given: the offer's time ran out."
 };
-function endedLine(order2) {
+function endedLine(order2, side) {
   const named = order2.state === "severed" && order2.severCause ? severCauseWords(order2, order2.severCause) : order2.state === "declined" && order2.declineReason ? wordsOf2(DECLINE_REASON_WORDS, order2.declineReason) : void 0;
-  return named ?? wordsOf2(ENDED_WORDS, order2.state)?.line ?? "";
+  if (named) return named;
+  const own8 = wordsOf2(OWN_END_WORDS, order2.state);
+  if (own8 && own8.side === side) return own8.line;
+  return wordsOf2(ENDED_WORDS, order2.state)?.line ?? "";
 }
 var CLOSE_OUTCOME_WORDS = {
   completed: "Closed as completed.",
@@ -87922,6 +87925,24 @@ var KIND_WORDS2 = {
     assign: "You asked for this work: an acceptance creates the item for the acceptor."
   }
 };
+var KIND_WORDS_BEHIND = {
+  operator: {
+    transfer: "An item was offered, whole.",
+    assign: "New work was asked for."
+  },
+  acceptor: {
+    transfer: "You were offered this item, whole.",
+    assign: "You were asked to take on this work."
+  },
+  offerer: {
+    transfer: "You offered this item, whole.",
+    assign: "You asked for this work."
+  }
+};
+var OWN_END_WORDS = {
+  declined: { side: "acceptor", line: "You declined it." },
+  withdrawn: { side: "offerer", line: "You withdrew it." }
+};
 function spanWords(seconds) {
   const units = [[86400, "day"], [3600, "hour"], [60, "minute"]];
   for (const [size, name2] of units) {
@@ -87940,7 +87961,7 @@ function workOrderTermsLines(order2, formatTime2) {
 function standingLines(order2, side, formatTime2, withResult) {
   const mark2 = workOrderMark(order2);
   const lines = [];
-  const kind = wordsOf2(KIND_WORDS2[side], order2.kind);
+  const kind = wordsOf2((mark2 === "offered" ? KIND_WORDS2 : KIND_WORDS_BEHIND)[side], order2.kind);
   if (kind) lines.push(kind);
   switch (mark2) {
     case "offered":
@@ -87966,7 +87987,7 @@ function standingLines(order2, side, formatTime2, withResult) {
       lines.push("How this order stands is not known to this console. Nothing is offered for it.");
       break;
     default:
-      lines.push(endedLine(order2));
+      lines.push(endedLine(order2, side));
   }
   if (order2.state === "offered" && side !== "acceptor" && order2.acceptor.kind === "counterpart" && order2.carried !== void 0) {
     lines.push(typeof order2.carried === "string" ? DELIVERY_LINES[order2.carried] : "The host returned a delivery status this console does not recognize.");
@@ -100961,7 +100982,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "79eeebcc6e17".trim() : "";
+  const named = true ? "5b59ee001957".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

@@ -3671,6 +3671,123 @@ mod tests {
         );
     }
 
+    /// The registered maintenance artifacts beside the stores of the mobs a
+    /// launch hosts (the `mobs` directory of the state directory) are
+    /// listed, and pruned, as those at the state directory's root are. The
+    /// doctor reports them there, and its finding names this verb.
+    ///
+    /// Listed: a backup and a quarantined copy of one mob's store, and a
+    /// backup of the realm's profile database. Not listed, though each
+    /// carries a registered name or a part of one: a directory in that
+    /// directory (no migration archives a directory there, so none is the
+    /// listing's to delete), a file below it, and a file whose name only
+    /// holds `.pre-`. A dry run deletes nothing, a prune by age deletes the
+    /// old artifacts and keeps the young one, and a prune of everything
+    /// deletes the listed files alone: every store and every unlisted entry
+    /// stays.
+    #[test]
+    fn the_registered_artifacts_beside_the_hosted_mobs_stores_are_listed_and_pruned() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state = temp.path();
+        let mobs = crate::child_mob_storage::child_mob_root(state);
+        fs::create_dir_all(&mobs).expect("the directory of the mobs' stores");
+        let store = mobs.join("mob-a.db");
+        fs::write(&store, b"a mob's store").expect("a store");
+        let profiles = mobs.join(crate::child_mob_storage::REALM_PROFILE_DATABASE);
+        fs::write(&profiles, b"the realm's profiles").expect("the profile database");
+        let old_backup = mobs.join("mob-a.db.pre-0.9.4-1700000000");
+        let young_quarantine = mobs.join("mob-a.db.corrupt-1700000001");
+        let old_profiles_backup = mobs.join(format!(
+            "{}.pre-0.9.4-1700000002.native-migration",
+            crate::child_mob_storage::REALM_PROFILE_DATABASE
+        ));
+        // Registered names where the listing has no authority, and a name
+        // that only looks like one.
+        let a_directory = mobs.join("mob-b.db.pre-0.9.4-1700000003");
+        fs::create_dir_all(&a_directory).expect("a directory with a registered name");
+        let below_it = a_directory.join("mob-b.db.corrupt-1700000004");
+        let lookalike = mobs.join("notes.pre-release");
+        for file in [
+            &old_backup,
+            &young_quarantine,
+            &old_profiles_backup,
+            &below_it,
+            &lookalike,
+        ] {
+            fs::write(file, b"some bytes").expect("a file");
+        }
+        let old_time = std::time::SystemTime::now() - Duration::from_hours(40 * 24);
+        for old in [&old_backup, &old_profiles_backup, &below_it, &lookalike] {
+            fs::File::options()
+                .write(true)
+                .open(old)
+                .expect("open for mtime")
+                .set_modified(old_time)
+                .expect("set mtime");
+        }
+
+        let mut listed: Vec<PathBuf> = enumerate_state_dir_artifacts(state)
+            .into_iter()
+            .map(|artifact| artifact.path)
+            .collect();
+        listed.sort();
+        let mut expected = vec![
+            old_backup.clone(),
+            young_quarantine.clone(),
+            old_profiles_backup.clone(),
+        ];
+        expected.sort();
+        assert_eq!(
+            listed, expected,
+            "the artifacts beside the hosted mobs' stores are listed, and nothing else of \
+             that directory is"
+        );
+
+        let action_of = |report: &MetaPruneReport, path: &Path| {
+            report
+                .artifacts
+                .iter()
+                .find(|artifact| artifact.path == path)
+                .map(|artifact| artifact.action)
+                .unwrap_or_else(|| panic!("no artifact entry for {}", path.display()))
+        };
+        let dry = prune_state_dir(state, 30, MigrateMode::DryRun);
+        assert!(!dry.has_errors(), "{:?}", dry.errors);
+        assert_eq!(action_of(&dry, &old_backup), PruneAction::WouldDelete);
+        assert_eq!(
+            action_of(&dry, &old_profiles_backup),
+            PruneAction::WouldDelete
+        );
+        assert_eq!(action_of(&dry, &young_quarantine), PruneAction::Kept);
+        assert!(
+            old_backup.is_file() && old_profiles_backup.is_file(),
+            "a dry run deletes nothing"
+        );
+
+        let applied = prune_state_dir(state, 30, MigrateMode::Apply);
+        assert!(!applied.has_errors(), "{:?}", applied.errors);
+        assert_eq!(action_of(&applied, &old_backup), PruneAction::Deleted);
+        assert_eq!(
+            action_of(&applied, &old_profiles_backup),
+            PruneAction::Deleted
+        );
+        assert_eq!(action_of(&applied, &young_quarantine), PruneAction::Kept);
+        assert!(!old_backup.exists() && !old_profiles_backup.exists());
+        assert!(young_quarantine.is_file(), "a young artifact is kept");
+
+        let sweep = prune_state_dir(state, 0, MigrateMode::Apply);
+        assert!(!sweep.has_errors(), "{:?}", sweep.errors);
+        assert!(
+            !young_quarantine.exists(),
+            "a prune of everything deletes it"
+        );
+        assert!(store.is_file() && profiles.is_file(), "and no store");
+        assert!(
+            a_directory.is_dir() && below_it.is_file() && lookalike.is_file(),
+            "and nothing the verb did not list"
+        );
+    }
+
     #[test]
     fn fence_foreign_holder_fails_typed_and_releases_partial_acquisition() {
         let temp = tempfile::tempdir().expect("tempdir");

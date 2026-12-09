@@ -14431,7 +14431,11 @@ pub(super) enum RetryableRestoreCause {
     /// durable provision whose session service could not serve it now: the
     /// session answered busy, or its store, its runtime authority, its
     /// external write authority or its provider credential could not be
-    /// had now, see [`retryable_durable_provision_failure`]):
+    /// had now, see [`retryable_durable_provision_failure`]; the session
+    /// actor that a release, a retirement or a stop of the member removed,
+    /// still ending at the bound of the restore's wait for it, see
+    /// [`previous_session_actor_still_ending`]; the session's identity still
+    /// held in the process with no live session of it):
     /// the member stays Dormant with its boot obligation owed, and its retry
     /// joins the work still in flight.
     RestoreUnavailable,
@@ -15377,7 +15381,12 @@ async fn apply_member_restore_step(
 /// ([`RetryableRestoreCause::RestoreUnavailable`]) with no resume verdict
 /// read and nothing provisioned, and the member's next wake joins the exit
 /// again. A wake holds its member's effect slot while it waits here, and
-/// nothing of the mob's actor.
+/// nothing of the mob's actor. A start waits here in its restore pass: the
+/// member's plan keeps one of the pass's places
+/// ([`MobBuilder::with_resume_restore_concurrency`]) and the members after
+/// it in roster order are applied only after it, so the start answers later
+/// by up to one bound for each member that waits here; members that wait
+/// at the same time share it.
 #[cfg(feature = "runtime-adapter")]
 async fn previous_session_actor_still_ending(
     session_service: &dyn MobSessionService,

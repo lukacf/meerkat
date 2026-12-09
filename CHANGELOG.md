@@ -726,17 +726,21 @@ them.
   member cold: its build was refused with `Session identity already active`,
   the member was left Broken, and every later wake of it answered that
   recorded failure. A scheduled delivery answered `DeliveryRepairDeferred`,
-  a retry of it met the same refusal, and only a restart of the process
-  brought the member back. The restore now waits for the previous session
-  actor to end before it reads the session. The wait has a bound, a
-  retirement's budget of 30 seconds. A restore still waiting there, on a
-  wake or at a mob's start, ends for a retry, and so does a build that is
-  refused the identity while no session of it is live: the wake's caller
-  gets the retryable `ResumeGateUnavailable` refusal (`WakeTimedOut` when
-  the mob's wake bound, `MobBuilder::with_member_wake_timeout`, ends
-  first), a start goes on and answers, a warning names the member and the
-  session, and the member stays Dormant with no restore failure recorded:
-  its next wake asks again. In 0.9.21 and earlier.
+  a retry of it met the same refusal, and the member stayed Broken until it
+  was respawned or the host was restarted. The restore now waits for the
+  previous session actor to end before it reads the session. The wait has a
+  bound, a retirement's budget of 30 seconds. A restore still waiting
+  there, on a wake or at a mob's start, ends for a retry, and so does a
+  build that is refused the identity while no session of it is live: the
+  wake's caller gets the retryable `ResumeGateUnavailable` refusal
+  (`WakeTimedOut` when the mob's wake bound,
+  `MobBuilder::with_member_wake_timeout`, ends first), a start goes on and
+  answers, a warning names the member and the session, and the member
+  stays Dormant with no restore failure recorded: its next wake asks again.
+  A session actor that never ends, or a holder that keeps the identity,
+  therefore shows as a member that stays Dormant, a retryable refusal to
+  every wake and one warning for each, and no longer as a Broken member
+  with a reason. In 0.9.21 and earlier.
 
 - A mob created for an owner session is stored with its owner or not at
   all. A create that binds its mob to an owner session (a session's own

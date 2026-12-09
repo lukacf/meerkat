@@ -228,7 +228,10 @@ impl Default for ConsoleAggregatorOptions {
 
 const MEMBER_PROVENANCE_CACHE_LIMIT: usize = 2_048;
 const NOTICE_OBSERVATION_CACHE_LIMIT: usize = 16;
-const NOTICE_OBSERVATION_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// What the history indexes of the cached observations may weigh together
+/// ([`cache_notice_observation`]): what the cache's sixteen sessions could
+/// hold when each index was cut at 8 MiB by itself.
+const NOTICE_OBSERVATION_BUDGET_BYTES: usize = NOTICE_OBSERVATION_CACHE_LIMIT * 8 * 1024 * 1024;
 
 struct BoundedProjectionCache<K, V> {
     entries: BTreeMap<K, V>,
@@ -356,7 +359,10 @@ struct AggregatorInner {
     /// nothing committed moved, so the full session read and the watermark
     /// row write would add nothing. Entries are dropped with their runtime; a
     /// missing entry, or a runtime whose store does not answer the authority
-    /// as a bounded read, always reads.
+    /// as a bounded read, always reads. A pass that owes the settled read
+    /// ends on the same authority too, once the rest of what it has read
+    /// says nothing of the session moved and its member is settled
+    /// ([`session_unchanged_since_last_clean_pass`]).
     session_backfill_authorities:
         std::sync::Mutex<BTreeMap<String, meerkat_runtime::RuntimeSessionAuthority>>,
     /// Per-session committed boundary authority at which an UNSETTLED
@@ -4146,6 +4152,15 @@ impl MetaConsoleAggregator {
         }
     }
 
+    /// Ask for a forced pass over the session history of every member of
+    /// every registered runtime, and wait for them. A pass over a session
+    /// nothing moved in since its last complete pass reads its member's
+    /// status and the session's committed boundary, and ends: it reads no
+    /// document. Every other pass reads its session's document and projects
+    /// it. A session is read in full again after a restart, after its
+    /// runtime is registered again, and after
+    /// [`Self::clear_timeline_frames`]; and a pass reads in full by itself
+    /// where frames of its member went from the log.
     pub async fn refresh_session_history(&self) -> ConsoleLogResult<()> {
         let runtime_keys = self
             .inner
@@ -8398,6 +8413,19 @@ struct RuntimeNoticeObservation {
     verified_settled_digest: Option<String>,
     retained_bytes: usize,
     frontier_anchor: Option<(String, String)>,
+    /// The cursor the anchor frame was read at. Where the log's revision
+    /// moved, the anchor is looked for at that cursor again
+    /// ([`member_frames_stand`]): its key at another cursor says the log
+    /// gave its cursors out again.
+    frontier_anchor_cursor: u64,
+    /// How many frames of the member the scans read at or below
+    /// `observed_through`, of every session and kind: what the log is asked
+    /// to count when its revision moves ([`member_frames_stand`]).
+    member_frames: u64,
+    /// Those of `member_frames` that are no streamed delta rows. The
+    /// console's own compaction removes delta rows from below a place
+    /// without moving the revision, so only this count is held to.
+    member_frames_without_deltas: u64,
     restoration_search: Option<HistoryRestorationSearch>,
     /// The mob the observed member is of when its registration is the
     /// console events of a mob beside the host's default mob
@@ -8429,6 +8457,9 @@ impl Default for RuntimeNoticeObservation {
             verified_settled_digest: None,
             retained_bytes: 0,
             frontier_anchor: None,
+            frontier_anchor_cursor: 0,
+            member_frames: 0,
+            member_frames_without_deltas: 0,
             restoration_search: None,
             mob_id: None,
         }
@@ -8708,6 +8739,67 @@ fn attempt_strings(attempts: &BTreeSet<(uuid::Uuid, uuid::Uuid)>) -> BTreeSet<(S
         .collect()
 }
 
+/// Whether nothing of `session_id` moved since the last clean pass of
+/// `entry`'s registration read it, as far as a pass can tell once it has made
+/// its observation of the console log and before it asks its runtime
+/// anything. With the member settled as well, a pass over such a session
+/// would read the session's whole document and project it, to publish what
+/// the log already holds.
+///
+/// All of this holds then:
+///
+/// - `authority`, the session's committed boundary as the pass read it at
+///   its start, is the one the last clean pass read
+///   (`session_backfill_authorities`): nothing was committed to the session
+///   since. A store that answers no bounded authority never gets here.
+/// - `observation` was verified against the document that pass read, with
+///   the member settled, and no notice or assistant row of the session lies
+///   past what was verified. An observation that was built from the log
+///   again is verified against nothing: one whose cache entry was evicted,
+///   whose log was cleared or lost frames, or whose registration is another.
+///   So the committed boundary alone never says a session is unchanged.
+/// - Every attempt the observation names was read on a finalized input
+///   (`finalized_notice_attempts`), so none can read otherwise and the
+///   runtime need not be asked about any; and those attempts are the
+///   settled attempts of the image published last. Being kept as finalized
+///   does not say that: a pass keeps an attempt it read finalized before it
+///   reads the document, and publishes nothing when that read fails.
+fn session_unchanged_since_last_clean_pass(
+    inner: &AggregatorInner,
+    entry: &RuntimeEntry,
+    watermark_runtime_key: &str,
+    authority: &meerkat_runtime::RuntimeSessionAuthority,
+    session_id: &str,
+    observation: &RuntimeNoticeObservation,
+) -> bool {
+    let read_by_last_clean_pass = inner
+        .session_backfill_authorities
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(watermark_runtime_key)
+        == Some(authority);
+    if !read_by_last_clean_pass
+        || !observation.verified_assistant_settled
+        || observation.verified_history_digest.is_none()
+        || observation.verified_relevant_frontier < observation.relevant_frontier
+        || observation.verified_assistant_frontier < observation.assistant_frontier
+    {
+        return false;
+    }
+    let every_attempt_finalized = observation.attempts.is_empty()
+        || inner
+            .finalized_notice_attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(entry.runtime_key.clone(), session_id.to_string()))
+            .is_some_and(|finalized| observation.attempts.is_subset(finalized));
+    // The settled attempts are every attempt once each is finalized: before
+    // that the settled set is not known without asking the runtime.
+    every_attempt_finalized
+        && observation.verified_settled_digest.as_deref()
+            == Some(settled_attempts_digest(&attempt_strings(&observation.attempts)).as_str())
+}
+
 /// Drop what the passes of `entry`'s registration kept of the sessions none
 /// of its members holds any more; `held` are the sessions its listed
 /// members hold now. A retired member's session, the one a member held
@@ -8809,6 +8901,86 @@ mod session_pass_floors {
     }
 }
 
+/// Whether the frames of the member `identity` of the mob `mob` that
+/// `observation` folded all stand, though the log's revision is no longer
+/// the one they were read under (`observation.prefix_revision`).
+///
+/// The log gives a new frame a cursor above every cursor it gave before, so
+/// no frame appears at or below the place, `observed_through`, and a frame
+/// below it can only go. The log counts the member's frames up to the place
+/// by the member's index: the count the scans made says none went. A lower
+/// count can be the console's own compaction, which removes a streamed
+/// block's delta rows from below a place and moves no revision; then the
+/// frames that are no delta rows are counted, and when those all stand the
+/// place does: the fold keeps nothing of a delta row but a frontier, and a
+/// delta row it holds as its anchor is looked for where the place is
+/// taken up again.
+///
+/// One log gives cursors out again: a log that names no mob, once its
+/// frames were cleared. Cleared through this console's own store, the log
+/// answers no count (below). Cleared by another holder of its file, it can
+/// hold as many frames of the member below the place as before, all of
+/// them other frames. So the frame the fold holds as its anchor must still
+/// be stored at the cursor it was read at: its key at another cursor, or
+/// nowhere, costs the place.
+///
+/// False for a log that does not answer: one that cannot count by member,
+/// and one whose frames were cleared or removed through it since, after
+/// which a cursor can be given out again. The place is then dropped and the
+/// member's frames are read from the first, as they were at every moved
+/// revision before. Not told by any count: a frame rewritten in place by
+/// another holder of the log, which no revision of the console's own
+/// connection tells either.
+async fn member_frames_stand(
+    inner: &AggregatorInner,
+    mob: Option<&meerkat_mob::MobId>,
+    identity: &str,
+    observation: &mut RuntimeNoticeObservation,
+) -> ConsoleLogResult<bool> {
+    let Some(since) = observation.prefix_revision.clone() else {
+        return Ok(false);
+    };
+    // Nothing was read: there is no place to keep.
+    if observation.observed_through == 0 {
+        return Ok(false);
+    }
+    if let Some((dedupe, id)) = &observation.frontier_anchor {
+        let anchored_at = observation.frontier_anchor_cursor;
+        let in_place = inner
+            .store
+            .frame_by_dedupe_key_of_mob(mob, dedupe)
+            .await?
+            .is_some_and(|frame| frame.id == *id && frame.cursor.seq() == Some(anchored_at));
+        if !in_place {
+            return Ok(false);
+        }
+    }
+    let through = ConsoleCursor::from_seq(observation.observed_through);
+    let Some(frames) = inner
+        .store
+        .member_frames_through(&since, mob, identity, &through, true)
+        .await?
+    else {
+        return Ok(false);
+    };
+    if frames == observation.member_frames {
+        return Ok(true);
+    }
+    if frames > observation.member_frames {
+        return Ok(false);
+    }
+    let without_deltas = inner
+        .store
+        .member_frames_through(&since, mob, identity, &through, false)
+        .await?;
+    if without_deltas != Some(observation.member_frames_without_deltas) {
+        return Ok(false);
+    }
+    // The delta rows that went are counted no more.
+    observation.member_frames = frames;
+    Ok(true)
+}
+
 async fn observe_runtime_notice_attempts(
     inner: &AggregatorInner,
     runtime_key: &str,
@@ -8858,19 +9030,36 @@ async fn observe_runtime_notice_attempts_with_cache(
     } else {
         observation.observed_through == 0
     };
+    // A revision that moved does not say the member's frames below the
+    // place went: a commit of another connection moves a SQLite log's
+    // revision whatever it stored. The log is asked for the count of the
+    // member's frames up to the place, and the place is kept when they all
+    // stand; a log that cannot answer costs the place, as before.
     if observation.observed_through > observed_through
         || !anchor_valid
         || prefix_revision.is_none()
-        || observation.prefix_revision != prefix_revision
+        || (observation.prefix_revision != prefix_revision
+            && !member_frames_stand(inner, mob.as_ref(), identity, &mut observation).await?)
     {
         observation = RuntimeNoticeObservation::default();
     }
+    // What was folded stands under the revision read now
+    // ([`member_frames_stand`]).
+    let kept_across_a_moved_revision =
+        observation.observed_through > 0 && observation.prefix_revision != prefix_revision;
     observation.prefix_revision = prefix_revision.clone();
     observation.mob_id = mob;
     let mut prefix_digest = Sha256::new();
     if observation.observed_through == observed_through {
         if prefix_revision.is_none() {
             observation.prefix_digest = Some(to_hex(&prefix_digest.finalize()));
+        }
+        // Nothing lies behind the place, so no scan keeps the observation
+        // under the new revision with the count the log answered for it.
+        // It is kept here: the next observation asks the log nothing
+        // while that revision stands.
+        if kept_across_a_moved_revision {
+            cache_notice_observation(inner, key, &observation);
         }
         return Ok(observation);
     }
@@ -8921,11 +9110,19 @@ async fn observe_runtime_notice_attempts_with_cache(
                 .seq()
                 .is_some_and(|seq| seq <= observed_through)
             {
-                let anchor = Some((frame.dedupe_key.clone(), frame.id.clone()));
+                // Every frame of the member at or below the place, counted
+                // as the log counts them ([`member_frames_stand`]).
+                observation.member_frames += 1;
+                if ConsoleDeltaKind::of_delta_frame_kind(&frame.kind).is_none() {
+                    observation.member_frames_without_deltas += 1;
+                }
+                let anchor = (frame.dedupe_key.clone(), frame.id.clone());
+                let anchored_at = frame.cursor.seq().unwrap_or(0);
                 if delta_compaction::is_compactable_delta_row(&frame) {
-                    fallback_anchor = anchor;
+                    fallback_anchor = Some((anchor, anchored_at));
                 } else {
-                    observation.frontier_anchor = anchor;
+                    observation.frontier_anchor = Some(anchor);
+                    observation.frontier_anchor_cursor = anchored_at;
                 }
             }
             if frame
@@ -9039,14 +9236,28 @@ async fn observe_runtime_notice_attempts_with_cache(
     }
     // A prefix of delta rows alone still anchors, on its newest row: if
     // compaction removes it, the next observation rescans once.
-    if observation.frontier_anchor.is_none() {
-        observation.frontier_anchor = fallback_anchor;
+    if observation.frontier_anchor.is_none()
+        && let Some((anchor, anchored_at)) = fallback_anchor
+    {
+        observation.frontier_anchor = Some(anchor);
+        observation.frontier_anchor_cursor = anchored_at;
     }
-    if inner.store.history_prefix_revision().await? != prefix_revision {
-        return Err(HistoryPassRunAgain(
-            "console history prefix changed during assistant history observation; retry required",
-        )
-        .into());
+    // The revision moved while the scan read: the scan stands when every
+    // frame of the member it read still does (a commit of another
+    // connection that took none), and the pass goes on under the revision
+    // read now. Otherwise the pass is one to be run again, as before.
+    let revision_after_scan = inner.store.history_prefix_revision().await?;
+    if revision_after_scan != prefix_revision {
+        let mob = observation.mob_id.clone();
+        if revision_after_scan.is_none()
+            || !member_frames_stand(inner, mob.as_ref(), identity, &mut observation).await?
+        {
+            return Err(HistoryPassRunAgain(
+                "console history prefix changed during assistant history observation; retry required",
+            )
+            .into());
+        }
+        observation.prefix_revision = revision_after_scan;
     }
     if prefix_revision.is_none() {
         observation.prefix_digest = Some(to_hex(&prefix_digest.finalize()));
@@ -9055,19 +9266,10 @@ async fn observe_runtime_notice_attempts_with_cache(
     Ok(observation)
 }
 
-fn cache_notice_observation(
-    inner: &AggregatorInner,
-    key: (String, String, String),
-    observation: &RuntimeNoticeObservation,
-) {
-    let mut cache = inner
-        .notice_observations
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // Attempt identities remain exact and independently retained: the owner
-    // can settle an attempt without a corresponding console event. Only the
-    // expensive history index is eligible for bounded frontier-only caching.
-    let retained_bytes = observation
+/// What `observation` weighs in the cache: its history index, and the few
+/// records kept beside it.
+fn notice_observation_weight(observation: &RuntimeNoticeObservation) -> usize {
+    observation
         .retained_bytes
         .saturating_add(observation.restoration_search.as_ref().map_or(0, |search| {
             std::mem::size_of::<HistoryRestorationSearch>() + search.request_digest.len()
@@ -9092,19 +9294,72 @@ fn cache_notice_observation(
                         + frame.identity.len()
                         + frame.cursor.as_str().len()
                 }),
-        );
-    if retained_bytes <= NOTICE_OBSERVATION_MAX_BYTES {
-        cache.insert(key, observation.clone());
-    } else {
-        let mut frontier = observation.clone();
-        frontier.canonical_frames = Vec::new();
-        frontier.retained_bytes = 0;
-        frontier.history_index_complete = false;
+        )
+}
+
+fn cache_notice_observation(
+    inner: &AggregatorInner,
+    key: (String, String, String),
+    observation: &RuntimeNoticeObservation,
+) {
+    let mut cache = inner
+        .notice_observations
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.insert(key, observation.clone());
+    // The history indexes of the cached sessions share one budget. While
+    // they weigh more together, the heaviest gives its index up and keeps
+    // its frontier: a long session keeps its index while the others leave
+    // room for it, and a pass after an append of it reads its new frames
+    // alone. The pass that next needs an index that went builds it again
+    // from the member's stored frames ([`rebuild_history_index`]).
+    //
+    // Attempt identities remain exact and independently retained: the owner
+    // can settle an attempt without a corresponding console event. Only the
+    // expensive history index is eligible for bounded frontier-only caching.
+    while cache
+        .entries
+        .values()
+        .map(notice_observation_weight)
+        .fold(0_usize, usize::saturating_add)
+        > NOTICE_OBSERVATION_BUDGET_BYTES
+    {
+        let Some(heaviest) = cache
+            .entries
+            .values_mut()
+            .filter(|cached| cached.retained_bytes > 0)
+            .max_by_key(|cached| cached.retained_bytes)
+        else {
+            break;
+        };
+        heaviest.canonical_frames = Vec::new();
+        heaviest.retained_bytes = 0;
+        heaviest.history_index_complete = false;
         // A restoration witness was checked with exact active reservations.
         // Dropping that index cannot carry its negative lookup forward.
-        frontier.restoration_search = None;
-        cache.insert(key, frontier);
+        heaviest.restoration_search = None;
     }
+}
+
+/// Build the history index of a session again for a pass that finds it gone
+/// from the cache: the member's stored frames are read from the first
+/// ([`cache_notice_observation`] keeps the frontier alone of the heaviest
+/// index while the cached indexes weigh more than their budget together).
+async fn rebuild_history_index(
+    inner: &AggregatorInner,
+    runtime_key: &str,
+    identity: &str,
+    session_id: &str,
+) -> ConsoleLogResult<RuntimeNoticeObservation> {
+    tracing::debug!(
+        runtime_key,
+        identity,
+        session_id,
+        "console session history: the session's history index left the cache, and its member's \
+         stored frames are read from the first to build it again"
+    );
+    observe_runtime_notice_attempts_with_cache(inner, runtime_key, identity, session_id, false)
+        .await
 }
 
 fn complete_current_history_page(
@@ -9385,6 +9640,31 @@ async fn assistant_history_prefix_is_current(
         }
     }
     Ok(observation.prefix_digest.as_deref() == Some(to_hex(&digest.finalize()).as_str()))
+}
+
+/// [`assistant_history_prefix_is_current`] for a pass that goes on to
+/// publish: a revision that moved since the observation does not end the
+/// pass when the member's frames the observation folded all stand
+/// ([`member_frames_stand`]). The pass then goes on under the revision read
+/// here.
+async fn assistant_history_prefix_stands(
+    inner: &AggregatorInner,
+    identity: &str,
+    observation: &mut RuntimeNoticeObservation,
+) -> ConsoleLogResult<bool> {
+    if assistant_history_prefix_is_current(inner, identity, observation).await? {
+        return Ok(true);
+    }
+    let revision = inner.store.history_prefix_revision().await?;
+    if revision.is_none() || observation.prefix_revision.is_none() {
+        return Ok(false);
+    }
+    let mob = observation.mob_id.clone();
+    if !member_frames_stand(inner, mob.as_ref(), identity, observation).await? {
+        return Ok(false);
+    }
+    observation.prefix_revision = revision;
+    Ok(true)
 }
 
 async fn restore_current_history_frames(
@@ -10303,6 +10583,59 @@ where
     if !runtime_entry_is_current(&inner, &entry) {
         return Ok(());
     }
+    // A pass that owes the settled read, over a session nothing moved in
+    // since its last clean pass, would read the session's whole document and
+    // project it, to publish what the log already holds. It asks for the
+    // member's status first, here, as the loop below would. With the member
+    // settled nothing is ahead of the committed boundary, so the document is
+    // the one that pass read, and this pass ends: the settled read it kept
+    // as owed above is owed no more (left behind, every identities read
+    // would ask for a pass of this session). With the member not settled it
+    // goes on as before, with the status it read.
+    //
+    // A commit of the session can land between this pass's read of the
+    // boundary and its read of the status, and leave the member settled
+    // over a boundary this pass did not read. So the boundary is read
+    // again once the status says settled: the pass ends only over the
+    // boundary it began with, and reads the session otherwise.
+    //
+    // Never ended here: a pass whose observation was built from the log
+    // again (it is verified against nothing), a pass an earlier one left a
+    // settled read owed, a pass while a status read that did not answer
+    // keeps the member unasked, and a pass that owes no settled read.
+    let mut gate_read_ahead = None;
+    if assistant_refresh_requested
+        && !assistant_retry_requested
+        && status_read_not_before(&inner, &assistant_retry_key).is_none()
+        && let Some(authority) = boundary_authority.as_ref()
+        && session_unchanged_since_last_clean_pass(
+            &inner,
+            &entry,
+            &watermark_runtime_key,
+            authority,
+            &session_id,
+            &notice_observation,
+        )
+    {
+        let gate = observe_refresh(&entry, &record, &session_id, true).await;
+        note_status_read(&inner, &assistant_retry_key, gate);
+        if gate == assistant_history_refresh::AssistantHistoryRefreshGate::Settled
+            && entry
+                .runtime
+                .session_boundary_authority(&session_id)
+                .await
+                .as_ref()
+                == Some(authority)
+        {
+            inner
+                .assistant_history_retries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&assistant_retry_key);
+            return Ok(());
+        }
+        gate_read_ahead = Some(gate);
+    }
     let mut settled_attempts =
         settled_notice_attempts_of(&inner, &entry, &session_id, &notice_observation).await;
     // Only a failure-free pass may admit the pre-read authority: recording it
@@ -10320,7 +10653,10 @@ where
         // observe fresh typed idle status and no pending commit before reading.
         // A member whose last status reads did not answer is not asked again
         // before its backoff ends: the pass stays unsettled without a read.
-        let assistant_refresh_gate = if assistant_refresh_requested
+        // A status this pass read before the loop is not read again.
+        let assistant_refresh_gate = if let Some(gate) = gate_read_ahead.take() {
+            gate
+        } else if assistant_refresh_requested
             && status_read_not_before(&inner, &assistant_retry_key).is_some()
         {
             assistant_history_refresh::AssistantHistoryRefreshGate::StatusUnknown
@@ -10419,14 +10755,9 @@ where
             // Rebuild the bounded index before the owner read, then recheck
             // runtime status against that new cutoff. This needs one history
             // read, not a speculative read followed by the same read again.
-            notice_observation = observe_runtime_notice_attempts_with_cache(
-                &inner,
-                &entry.runtime_key,
-                &record.identity,
-                &session_id,
-                false,
-            )
-            .await?;
+            notice_observation =
+                rebuild_history_index(&inner, &entry.runtime_key, &record.identity, &session_id)
+                    .await?;
             settled_attempts =
                 settled_notice_attempts_of(&inner, &entry, &session_id, &notice_observation).await;
             continue;
@@ -10436,8 +10767,8 @@ where
         // failure-free unsettled pass already read at this exact committed
         // boundary, re-reading the whole document every discovery tick adds
         // nothing: skip it and leave the retry armed, so the pass that
-        // observes the member settled still performs its read. An explicit
-        // forced refresh always reads.
+        // observes the member settled still performs its read. A forced
+        // refresh is not stopped here.
         if !force_refresh
             && matches!(
                 assistant_refresh_gate,
@@ -10506,14 +10837,9 @@ where
             // A changed image cannot use a truncated index as absence proof.
             // Rebuild once, then obtain settlement before a fresh history read
             // so the original observation ordering remains intact.
-            notice_observation = observe_runtime_notice_attempts_with_cache(
-                &inner,
-                &entry.runtime_key,
-                &record.identity,
-                &session_id,
-                false,
-            )
-            .await?;
+            notice_observation =
+                rebuild_history_index(&inner, &entry.runtime_key, &record.identity, &session_id)
+                    .await?;
             settled_attempts =
                 settled_notice_attempts_of(&inner, &entry, &session_id, &notice_observation).await;
             continue;
@@ -10535,10 +10861,10 @@ where
             )
             .await?;
             if assistant_identity_history {
-                if !assistant_history_prefix_is_current(
+                if !assistant_history_prefix_stands(
                     &inner,
                     &record.identity,
-                    &notice_observation,
+                    &mut notice_observation,
                 )
                 .await?
                 {
@@ -10610,10 +10936,10 @@ where
             }
             if let Some(mut snapshot) = assistant_snapshot {
                 if !runtime_entry_is_current(&inner, &entry)
-                    || !assistant_history_prefix_is_current(
+                    || !assistant_history_prefix_stands(
                         &inner,
                         &record.identity,
-                        &notice_observation,
+                        &mut notice_observation,
                     )
                     .await?
                 {
@@ -15416,6 +15742,16 @@ pub(crate) mod tests {
                 .lock()
                 .expect("scripted history lock")
                 .extend(reads);
+        }
+
+        /// Drop the history reads scripted so far and not yet made. A pass
+        /// that ends without reading leaves the read scripted for it
+        /// behind.
+        pub(super) fn forget_scripted_history(&self) {
+            self.scripted_reads
+                .lock()
+                .expect("scripted history lock")
+                .clear();
         }
 
         pub(super) fn read_calls(&self) -> usize {

@@ -296,8 +296,23 @@ duration of the last pass, capped at five seconds. Consecutive retries because
 the Console log changed back off up to thirty seconds. These are delays
 between reads, not a deadline for a message to appear or for a tool round
 to finish. A restart still needs a first scan, evicted histories can be
-scanned again, and each pass still assembles the settled entries for its
-notice snapshots.
+scanned again, and each pass that reads its session still assembles the
+settled entries for its notice snapshots.
+
+A background read that a request for a member's newest timeline page or the
+end of a run asks for ends early when the session is unchanged: its
+committed boundary, its notices and answers in the Console log and the
+outcomes of its appends are what the last complete read saw, and the member
+is settled. Such a read asks for the member's status and reads neither the
+session's document nor a page of the member's stored frames. Anything that
+moved, an append that can still settle, or a member that is not settled
+makes it read the session as before.
+
+A commit to the SQLite Console log by another connection (a checkpoint,
+ANALYZE, a write from outside) no longer makes the next read scan the
+member's stored frames from the first, or fail to be run again. The read
+asks the log to count the member's frames up to where it had read, and
+scans from the first only when one of them is gone.
 
 ## Layout
 
@@ -1649,7 +1664,11 @@ description, label, holder name and item ID; status chips with counts (In
 progress, Blocked and Ready, and Completed, Cancelled and Failed once
 finished items are shown); a Holder menu by name, with Unassigned; and a
 Label menu. Filters combine, and Clear removes them. When an item matches and
-its goal does not, the goal stays in view as a quiet context row. A filter
+its goal does not, the goal stays in view as a quiet context row. While
+finished items are shown, a goal whose every item is finished is listed by
+its card alone (the Graph draws its header) until it is opened; while a
+filter is set it is listed open, so that a match under it is on screen.
+Items under no goal are never folded, in either view. A filter
 only narrows what the gateway answered for the signed-in person: it cannot
 show an item that person was not given.
 
@@ -1668,7 +1687,9 @@ another read left to right along their `blocks` links; items with no
 dependency wrap in rows across the pane. A link between items of two goals
 is not drawn until one of them is selected: the number on a card's corner
 counts such links, and "Draw every link between goals" in the panel menu
-draws them all. Selecting a card opens the same drawer. **Show its
+draws them all. Selecting a card opens the same drawer. A link in the drawer
+to another item opens that item and brings its card into view, at the same
+zoom. **Show its
 dependencies** in the drawer (from either view) redraws the picture as that
 one item with everything that blocks it and everything it blocks, across
 goals. That picture opens as Fit shows it.

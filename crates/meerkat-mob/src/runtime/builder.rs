@@ -13462,6 +13462,7 @@ impl MobBuilder {
                 external_peer_reciprocal_trust_targets: BTreeMap::new(),
                 host_binding_incarnations,
                 host_runtime_incarnations: BTreeMap::new(),
+                deferred_host_facts_refreshes: Default::default(),
                 next_peer_delivery_ticket: 0,
                 peer_delivery_tasks: tokio::task::JoinSet::new(),
                 peer_delivery_inflight: BTreeMap::new(),
@@ -14674,6 +14675,60 @@ pub(super) fn session_error_is_retryable(error: &meerkat_core::service::SessionE
 #[cfg(feature = "runtime-adapter")]
 fn seat_create_failure_is_retryable(error: &MobError) -> bool {
     matches!(error, MobError::SessionError(error) if session_error_is_retryable(error))
+}
+
+/// Whether `rejection` is what a failed first create left of a seat's
+/// session: the store holds no session authority for it and no catalog
+/// entry of it, so no session document stands for it now, and what the
+/// store does hold is the lifecycle row of the session's runtime, in a
+/// state that is neither retired nor destroyed.
+///
+/// A seat's first create comes after the seat's runtime registration was
+/// prepared. When the create fails, for whatever cause, its rollback
+/// unregisters that registration, and the unregister writes the runtime's
+/// lifecycle row, which is never deleted. The session's owner then answers
+/// a resume verdict for the session with a contradiction: durable rows and
+/// no body.
+///
+/// This is read from the rejection's typed authority and runtime state,
+/// never from its kind alone and never from its text. The owner issues the
+/// same kind for a loaded body that disagrees with its lifecycle: a
+/// committed document has a session authority, and an archived one a
+/// catalog entry or a retired or destroyed runtime. A document the store
+/// never issued an authority for is not told apart from no document here;
+/// under a seat that is still unborn it can only be what this seat's own
+/// unfinished create wrote.
+///
+/// These rows cannot say that no document was ever committed: a committed
+/// snapshot can be removed again (a quarantine clears it). That is what
+/// MobMachine's record says, and only the restore of a seat it records as
+/// unborn asks. By that record no build has created the seat's session, so
+/// these rows are no lost session, and the seat's first create goes on over
+/// them. For a born session the same rows are a session whose body is gone,
+/// and its restore stays refused.
+#[cfg(feature = "runtime-adapter")]
+fn rejection_is_failed_first_create_leftover(
+    rejection: &super::session_service::SessionResumeRejection,
+) -> bool {
+    use super::session_service::ResumeRejectionKind;
+
+    rejection.kind == ResumeRejectionKind::ContradictoryDurableAuthority
+        && !matches!(
+            rejection.runtime_state,
+            Some(meerkat_runtime::RuntimeState::Retired | meerkat_runtime::RuntimeState::Destroyed)
+        )
+        && rejection
+            .authority
+            .observation
+            .as_ref()
+            .is_some_and(|observation| {
+                observation.session_authority().is_none()
+                    && observation.catalog_entry().is_none()
+                    && matches!(
+                        observation.lifecycle(),
+                        meerkat_runtime::store::MachineLifecycleObservation::Decoded { .. }
+                    )
+            })
 }
 
 #[cfg(feature = "runtime-adapter")]
@@ -15891,8 +15946,10 @@ async fn restore_resumed_member_body(
 
         // Typed observation FIRST: Active and Revivable both flow into the
         // resumed provisioning/revival transaction below; only a genuinely
-        // ABSENT session may trigger the replacement search, or the create
-        // of a seat's unborn session;
+        // ABSENT session may trigger the replacement search, and only a
+        // seat's unborn session is created: where the session is absent, or
+        // where nothing stands for it but what a failed first create of the
+        // seat left;
         // archived-but-not-revivable is a typed refusal (the transcript is
         // intact on disk; rotating to a replacement session would silently
         // abandon it).
@@ -15988,19 +16045,17 @@ async fn restore_resumed_member_body(
                         cause: RetryableRestoreCause::ResumeAuthorityMoved,
                     };
                 }
+                // An unborn seat's session is created by the seat's first
+                // materialization, under the id the seat named. There is no
+                // session to resume: its owner answers that none exists, or
+                // that it holds only what a failed first create of the seat
+                // left ([`rejection_is_failed_first_create_leftover`]), which
+                // is no session either. A seat that finds a session an
+                // earlier create left is authorized above and adopts it.
                 super::session_service::SessionResumeVerdict::Rejected(rejection)
-                    if rejection.kind != ResumeRejectionKind::Absent =>
-                {
-                    let hold = rejection.durable_resume_hold();
-                    break SeatedMemberRestoreOutcome::Refused(
-                        super::handle::RestoreFailureDiagnostic {
-                            hold,
-                            ..member_restore_failure(&bridge_session_id, rejection.detail)
-                        },
-                    );
-                }
-                super::session_service::SessionResumeVerdict::Rejected(_)
-                    if seat_session_unborn =>
+                    if seat_session_unborn
+                        && (rejection.kind == ResumeRejectionKind::Absent
+                            || rejection_is_failed_first_create_leftover(&rejection)) =>
                 {
                     break SeatedMemberRestoreOutcome::Provision(Box::new(
                         provision_fresh_member_restore(
@@ -16013,6 +16068,17 @@ async fn restore_resumed_member_body(
                         )
                         .await?,
                     ));
+                }
+                super::session_service::SessionResumeVerdict::Rejected(rejection)
+                    if rejection.kind != ResumeRejectionKind::Absent =>
+                {
+                    let hold = rejection.durable_resume_hold();
+                    break SeatedMemberRestoreOutcome::Refused(
+                        super::handle::RestoreFailureDiagnostic {
+                            hold,
+                            ..member_restore_failure(&bridge_session_id, rejection.detail)
+                        },
+                    );
                 }
                 super::session_service::SessionResumeVerdict::Rejected(_) => {
                     break SeatedMemberRestoreOutcome::SuccessorNeeded {

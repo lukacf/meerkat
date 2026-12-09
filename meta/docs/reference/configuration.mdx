@@ -1782,13 +1782,19 @@ At the deadline the item holder can also be owed a wake. On main after
 gateway can resolve it to one eligible member in the mob that owns the realm.
 It uses the delivery lane for the launch mob or a mob it serves beside it.
 It has up to seven days after the deadline to resolve a bare name. In 0.9.21
-that wake stayed owed. A candidate gateway runs no schedule host, so it
+that wake stayed owed. For those mobs a bare name and the id of a member
+owner key are both resolved among the members of the mob that can hold work
+themselves: a member private to a person holds none, and is not woken as a
+holder. A candidate gateway runs no schedule host, so it
 neither delivers nor expires these wakes. The member the claim names is woken, not
 the member that made the call. A holder the gateway cannot wake takes no
 turn.
-Where it is named as a member (a name no member of that mob has, a member of
-another mob) its wake ends as undeliverable seven days after the deadline;
-the wake of a principal or a label stays owed.
+Where it is named as a member and the gateway wakes no member for it (a name
+or a key's id no member of that mob that can hold work has, a member whose
+life ended, a member of another mob) its wake ends as undeliverable seven
+days after the deadline; an agent with no seated member is a member still,
+and its wake stays owed until it can be delivered; the wake of a principal
+or a label stays owed.
 The wake is a prompt that says which item's wait ended and how, with the
 wake's facts as its last line (the label `Work wait wake: ` and one JSON
 object), delivered to the session the member is in when the wake arrives; a
@@ -2225,6 +2231,34 @@ Older and custom gateways that do not advertise the handshake retain the EOF
 shutdown protocol.
 If the gateway exhausts its runtime deadline, it reports incomplete cleanup;
 the SDK still reaps the bounded child process and then surfaces the failure.
+
+#### The time limit of a host tool call
+
+A tool the host serves (`callback/call_tool`) has a limit of its own, the
+host tool call time limit: 120 seconds from the dispatch of the agent's call.
+The gateway advertises it in the `accepted` answer of `meta/init`
+(`host_tool_call_time_limit_ms`), and every call names what it has left
+(`time_limit_ms`). At the limit the gateway itself stops waiting, before the
+SDK's 125-second wait and the 130-second wire deadline: the agent is given a
+`timeout` tool result whose `data` names the limit, the gateway logs one
+warning (`host tool call cut`, with `tool`, `limit_ms` and `reason`), and the
+host is told with a `callback/call_tool/cut` notification.
+
+The call's time includes its wait for a dispatch slot
+(`[tools] max_concurrent`). A call that gets its slot with less than one
+second of its time left, or less than a tenth of a bound shorter than ten
+seconds, is not sent to the host: the agent is given the `timeout` result
+and the gateway logs the cut with `host_told=false`.
+
+The tool timeouts of the host configuration (`[tools] default_timeout` and
+`[tools.tool_timeouts]`, in the file `runtime_options.meerkat_config_path`
+names or in the native realm's configuration) bound a host tool as they bound
+every tool. A shorter one ends the call sooner, with the reason
+`tool_timeout`, and that cut is logged and told to the host in the same way.
+A longer one does not extend the limit: work that must outlast it is a
+detached tool. The handler's side is in the SDK guides
+([Python](/sdks/python#how-long-a-tool-call-may-take),
+[TypeScript](/sdks/typescript#how-long-a-tool-call-may-take)).
 
 #### Letting in-flight turns finish on shutdown
 

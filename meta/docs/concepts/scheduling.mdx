@@ -101,9 +101,12 @@ service is refused as an invalid schedule, and a schedule stored earlier
 with such a spec builds no session when it fires: the occurrence ends
 `delivery_failed` with failure class `target_materialization_failed`, and
 the schedule stays until its target is written again without the label.
-The gateway's schedule service states no realm, so a create spec that names
-a `realm_id` is refused when it is written, and one stored earlier builds
-no session; a spec that names none is built as before.
+The gateway's schedule service states the gateway's own realm, the
+meerkat-level realm of its installation (`meta`, or `mobkit` for an
+installation adopted from the earlier layout). A create spec that names
+another `realm_id` is refused when it is written, and one stored earlier
+builds no session when it fires; a spec that names the gateway's own realm,
+or none, is taken and built as before.
 
 Python applications register deterministic host runnables with
 `MetaBuilder.host_runnables(...)` and handle

@@ -370,15 +370,18 @@ or begins with `meerkat.`. A host can keep further label keys for itself
 (`ScheduleService::reserve_session_label`).
 
 - Written through an agent's schedule tools, the spec carries no
-  `comms_name`, no reserved key, no label the host keeps for itself, and a
-  `realm_id` only when it names the realm the agent's own session was built
-  in and that realm is the schedule's own. Such a write is refused as a
-  policy denial with the code `schedule_session_spec_not_allowed`: the tool
-  call's error carries the code and a message that names the member, and
-  nothing is stored.
+  `comms_name`, no `instance_id`, no `backend`, no `config_generation`, no
+  reserved key, no label the host keeps for itself, and a `realm_id` only
+  when it names the realm the agent's own session was built in and that
+  realm is the schedule's own: the host names and places the session and
+  pins its configuration. `keep_alive` stays the agent's to write. Such a
+  write is refused as a policy denial with the code
+  `schedule_session_spec_not_allowed`: the tool call's error carries the
+  code and a message that names the member, and nothing is stored.
 - Written by the host through any other door (RPC, REST, the MCP server's
   schedule tools, a tool call the host makes itself, the schedule service),
-  the spec keeps its `comms_name`. It is refused as an invalid schedule
+  the spec keeps its `comms_name`, `instance_id`, `backend` and
+  `config_generation`. It is refused as an invalid schedule
   when it carries a reserved key, a label the host keeps for itself, a
   `comms_name` of a mob member's form (`<mob>/<role>/<member>`, which a mob
   gives its members), or a `realm_id` that names a realm other than the
@@ -399,8 +402,11 @@ To repair such a schedule, read its occurrences (`schedule/occurrences`,
 `GET /schedules/{id}/occurrences` or `meerkat_schedule_occurrences`) for
 the member the detail names, and write the schedule's `target` again
 without it; the occurrences planned from the new target build their
-session. A spec that names no realm is built in the schedule's own realm on
-every host. A target that an earlier fire already bound to a session is
+session. What only an agent's schedule tools refuse (a `comms_name` of
+another form, an `instance_id`, a `backend`, a `config_generation`) is not
+judged at the fire, since a stored spec does not say who wrote it. A spec
+that names no realm is built as before: the host places the session. A
+target that an earlier fire already bound to a session is
 delivered to that session as before. An embedding that builds its own
 `ScheduleService` states the realm with `ScheduleService::stand_in_realm`;
 until it does, a spec that names no realm is taken and built, and a spec

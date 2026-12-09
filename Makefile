@@ -656,14 +656,15 @@ deprecated-backend-gate:
 # declare, a configuration variable .github/actionlint.yaml does not list.
 # The lint's own checks fail what the linter passes over: a step whose local
 # action the linter looked up and did not find (read from its debug output,
-# however the step is written), a local action it read for no workflow, an
-# ignore in the lint's configuration, a workflow started by
-# `pull_request_target`, an event of `on:` that is no plain name, a
-# configuration line that is no plain key or item, and a step through the
-# release tooling checkout that is not `uses: ./.release-tooling/<path>` on
-# one line. Not read: the steps inside a composite action, the `run:`
-# scripts, the inputs of another repository's action, and whether a
-# `secrets.` name exists.
+# however the step is written), a `uses` that holds an expression (read from
+# the file's lines; scripts/workflow-lint.sh names the forms it reads), a
+# local action the linter read for no workflow, an ignore in the lint's
+# configuration, a workflow started by `pull_request_target`, an event of
+# `on:` that is no plain name, a configuration line that is no plain key or
+# item, and a step through the release tooling checkout that is not
+# `uses: ./.release-tooling/<path>` on one line. Not read: the steps inside
+# a composite action, the `run:` scripts, the inputs of another repository's
+# action, and whether a `secrets.` name exists.
 # The target is a step of the required `Builder check` and of ci.yml's
 # Format + governance job.
 # The fixture test runs first: the same command must still fail on each

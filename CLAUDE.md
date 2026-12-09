@@ -851,7 +851,12 @@ release's product does not depend on (`require_ci_green`):
   request that adds a `vars.` name to a workflow adds it to that list), a
   step whose local action the linter looked up and did not find, however the
   step is written (the linter itself skips such a step without a word; the
-  lint reads what the linter looked up from its debug output), and
+  lint reads what the linter looked up from its debug output), a `uses`
+  that holds an expression (the linter looks nothing up for one and says
+  nothing of the step, so the lint reads this from the file's lines: the
+  key at the start of a line or inside a flow collection; an expression in
+  a `uses` written otherwise passes unread, and
+  `scripts/workflow-lint.sh` names those forms), and
   a workflow whose `on:` names `pull_request_target` (GitHub blocks that
   event by default in a public repository with no Actions policy that allows
   it, so each run ends as a startup failure with no job; `pull_request` is
@@ -863,7 +868,9 @@ release's product does not depend on (`require_ci_green`):
   name, a configuration line as a plain key or item. A step through the
   tooling checkout is written as `uses: ./.release-tooling/<path>` on one
   line: only that form is read against the tree's action, and another
-  fails. The
+  fails. A job that calls a workflow file through that prefix is read as
+  written and fails: GitHub reads such a call from the repository's own
+  tree. The
   same command must first fail on each fixture defect
   under `scripts/tests/fixtures/workflow-lint`. It does not read the steps
   inside a composite action, the `run:` scripts, the inputs of another

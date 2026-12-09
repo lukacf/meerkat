@@ -30,15 +30,31 @@
 #   the action it then reads is this tree's own. Only that spelling, on one
 #   line, is rewritten: a step that takes the checkout in another one (flow
 #   style, say) is looked up under `.release-tooling`, not found, and
-#   reported (`[unread-uses]`).
+#   reported (`[unread-uses]`). A job that calls a workflow file through
+#   the prefix is not rewritten: GitHub reads such a call from the
+#   repository's own tree, where no such path is, and the linter says that
+#   it cannot read the file.
 # - A local action the linter looked up and did not find is a finding at the
-#   step that uses it (`[missing-local-target]`), however the step is
-#   written: the linter read the file as YAML, and this script reads what
-#   the linter says of it, not the file's lines. (A reusable workflow that
-#   is not there is the linter's own finding.)
+#   step that uses it (`[missing-local-target]`), once for each place and
+#   path. That holds for every spelling of a step the linter looks an action
+#   up for: the linter read the file as YAML, and this script reads what the
+#   linter says of it, not the file's lines. It looks none up for a `uses`
+#   that holds an expression (see below). (A reusable workflow that is not
+#   there is the linter's own finding.)
 # - A local action under .github/actions whose metadata the linter read for
 #   no workflow is a finding (`[unused-local-action]`): nothing would have
 #   read it. A line of a script that names the action is no use of it.
+#
+# The linter looks nothing up for a `uses` that holds an expression: it gives
+# up on such a step without a word, and its debug output says nothing of the
+# step. GitHub evaluates no expression there. So this one thing about what a
+# step uses is read from the file's lines (`[uses-expression]`): `${{` in the
+# value of a `uses` key, a step's or a job's, behind a plain or a quoted key.
+# The key is read at the start of a line's text (after the dashes of a
+# sequence and an anchor or a tag), where its value is the rest of that line
+# and every line after it that is indented more than the key; and inside a
+# flow collection, where its value is the quoted scalar after it on that
+# line.
 #
 # One check on the lint itself:
 # - The configuration may hold no `paths` and no `ignore`: the lint ignores
@@ -58,9 +74,10 @@
 # Should a policy ever allow the event for a workflow file, that file is
 # named the same way, with the policy.
 #
-# Two checks read lines, not YAML: the events of `on:` and the
-# configuration. Each reads one spelling of what it checks, and reports what
-# a file is otherwise written with there as a finding, never as a pass:
+# Two more checks read lines, not YAML, each as a closed list of forms: the
+# events of `on:` and the configuration. Each reads one spelling of what it
+# checks, and reports what a file is otherwise written with there as a
+# finding, never as a pass:
 # - an event of `on:` is a plain name, as a key, a sequence item or the
 #   scalar, or a name inside a flow collection (`[unread-on]`: a YAML escape,
 #   an alias, an anchor, a tag, a merge key, a block scalar, or no top-level
@@ -70,7 +87,16 @@
 #   check above).
 # What these readings cannot know. The reader of `on:` takes a line that
 # only looks like the top-level `on:`, inside a quoted scalar that runs over
-# lines, for that key. And the debug output carries the text of each local
+# lines, for that key. The reader of expressions in `uses` is no closed list:
+# it reads the two forms named above, and an expression in a `uses` that is
+# written otherwise passes unread (a key or a value written with a YAML
+# escape, a complex key `? uses`, a value that is an alias of a scalar
+# anchored elsewhere, a quoted value that runs on to a line indented no more
+# than its key, a value in a flow collection on another line than its key).
+# It also reports what is written like the key and its value without being
+# one: a line of a script, another mapping's key `uses`, a comment indented
+# under the key, and the rest of a line that starts with the key inside a
+# flow collection. And the debug output carries the text of each local
 # action the linter reads: an action whose own text imitated the linter's
 # line for having read another action would make that other one count as
 # used. (A line that imitated a lookup which found nothing only adds a
@@ -236,11 +262,13 @@ report_config() {
 report_config
 
 # The linter, one file to a run. Each file goes to it on stdin, under its own
-# name, with the tooling checkout prefix removed from each `uses:` (a file
-# with no such step goes as it is), and with its debug output on. Its
-# findings go to stdout as they come; what it says it looked up is read from
-# the debug output when the run has ended.
+# name, with the tooling checkout prefix removed from each `uses:` of an
+# action (a file with no such step goes as it is), and with its debug output
+# on. A `uses:` whose target is a workflow file, a job's call, keeps the
+# prefix. Its findings go to stdout as they come; what it says it looked up
+# is read from the debug output when the run has ended.
 through_tooling="^([[:space:]]*(-[[:space:]]+)?uses:[[:space:]]+[\"']?)\./\.release-tooling/"
+workflow_target="uses:[[:space:]]+[\"']?[^\"'[:space:]]*\.ya?ml[\"']?[[:space:]]*(#.*)?\$"
 # The lines of the debug output this script reads: the project directory the
 # linter works in, a local action it read, one it looked up and did not
 # find, one it answered from its cache, and the end of its visit to a step.
@@ -295,9 +323,14 @@ from_root() {
 
 # missed FILE LINE COLUMN PATH: a local action the linter looked up for a step
 # of FILE and did not find. One still under the tooling checkout's directory
-# is a step the rewrite above did not read.
+# is a step the rewrite above did not read. The linter looks a step with an
+# `id` up twice, and visits an anchored step once more for each alias of it,
+# at the anchored step's place: a place and a path are reported once.
+reported_misses=$'\n'
 missed() {
   from_root "$4"
+  if [[ "${reported_misses}" == *$'\n'"$1:$2:$3:${shown}"$'\n'* ]]; then return 0; fi
+  reported_misses+="$1:$2:$3:${shown}"$'\n'
   if [[ "${within}" == .release-tooling/* ]]; then
     report "$1" "$2" "$3" "this step takes \"${shown}\" through the tooling checkout in a form the lint does not rewrite, so the linter skips the step, its inputs included: only \`uses: ./.release-tooling/<path>\` on one line is rewritten [unread-uses]"
   else
@@ -368,11 +401,57 @@ exec 3>&1
 for file in "${files[@]}"; do
   linter_status=0
   debug="$("${bin}" -debug -no-color -shellcheck= -pyflakes= -config-file "${config}" -stdin-filename "${file}" - \
-    < <(sed -E "s#${through_tooling}#\\1./#" "${file}") 2>&1 >&3)" || linter_status=$?
+    < <(sed -E "/${workflow_target}/! s#${through_tooling}#\\1./#" "${file}") 2>&1 >&3)" || linter_status=$?
   linted "${linter_status}" "${debug}"
   looked_up "${file}" < <(grep -E "${read_lines}" <<< "${debug}" || true)
 done
 exec 3>&-
+
+# report_uses_expressions FILE: a `uses` that holds an expression (see the
+# header). The key, plain or quoted, is read in two places:
+# - at the start of a line's text, after the dashes of a sequence and an
+#   anchor or a tag. Its value is the rest of the line without a comment,
+#   and every line after it that is indented more than the key, whatever
+#   that line holds (in a block scalar a `#` starts no comment);
+# - inside a flow collection, after `{`, `[` or `,`. Its value is the quoted
+#   scalar after it on that line. (A plain scalar holds no expression there:
+#   the braces would end it, and the linter fails such a file as YAML.)
+# One finding for each line of a value that holds `${{`.
+report_uses_expressions() {
+  local file="$1" line text number=0 indent=0 under=-1 holds
+  local key="[\"']?uses[\"']?[[:space:]]*:"
+  local double="\"([^\"\\\\]|\\\\.)*"
+  local single="'([^']|'')*"
+  local block_pattern="^(((-|[&!][^[:space:]]*)[[:space:]]+)*)${key}(.*)\$"
+  local flow_pattern="[[{,][[:space:]]*${key}[[:space:]]*([&!][^[:space:]]*[[:space:]]+)*(${double}|${single})\\\$\\{\\{"
+  # shellcheck disable=SC2094  # report prints the file's name, it does not write the file
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    number=$((number + 1))
+    text="${line#"${line%%[![:space:]]*}"}"
+    if [[ -z "${text}" ]]; then continue; fi
+    indent=$((${#line} - ${#text}))
+    holds=false
+    if ((under >= 0 && indent > under)); then
+      # A line of the value of the `uses` above.
+      # shellcheck disable=SC2016  # the text looked for is `${{`, not an expansion
+      if [[ "${text}" == *'${{'* ]]; then holds=true; fi
+    else
+      under=-1
+      if [[ "${text}" == "#"* ]]; then continue; fi
+      uncommented "${text}"
+      if [[ "${bare}" =~ ${block_pattern} ]]; then
+        under=$((indent + ${#BASH_REMATCH[1]}))
+        # shellcheck disable=SC2016  # as above
+        if [[ "${BASH_REMATCH[4]}" == *'${{'* ]]; then holds=true; fi
+      elif [[ "${bare}" =~ ${flow_pattern} ]]; then
+        holds=true
+      fi
+    fi
+    if [[ "${holds}" == true ]]; then
+      report "${file}" "${number}" "$((indent + 1))" "a \`uses\` may hold no expression: GitHub evaluates none there, and the linter looks no action up for such a step, so nothing checks it [uses-expression]"
+    fi
+  done < "${file}"
+}
 
 # The event GitHub starts no workflow for here, and the one workflow of the
 # tree that is known to be started by it (see the header). The second line
@@ -519,6 +598,7 @@ report_events() {
 }
 
 for file in "${files[@]}"; do
+  report_uses_expressions "${file}"
   report_events "${file}"
 done
 if [[ "${known_names_event}" == true ]]; then

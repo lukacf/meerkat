@@ -412,6 +412,52 @@ delivered to that session as before. An embedding that builds its own
 until it does, a spec that names no realm is taken and built, and a spec
 that names any realm is refused.
 
+To find the stored schedules this rule concerns, read the schedule store
+with one read-only statement. It lists every schedule that creates a
+session and whose create spec carries a `comms_name`, a `realm_id`, an
+`instance_id`, a `backend`, a `config_generation`, a label, a
+peer-metadata label or an app-context key:
+
+```sql
+SELECT schedule_id, phase, comms_name, realm_id, instance_id, backend,
+       config_generation, labels, peer_meta_labels, app_context_keys,
+       bound_session_id
+FROM (
+  SELECT s.schedule_id, s.phase,
+    json_extract(s.j, '$.target.create.comms_name') AS comms_name,
+    json_extract(s.j, '$.target.create.realm_id') AS realm_id,
+    json_extract(s.j, '$.target.create.instance_id') AS instance_id,
+    json_extract(s.j, '$.target.create.backend') AS backend,
+    json_extract(s.j, '$.target.create.config_generation') AS config_generation,
+    (SELECT group_concat(k.key, ', ')
+       FROM json_each(s.j, '$.target.create.labels') k) AS labels,
+    (SELECT group_concat(k.key, ', ')
+       FROM json_each(s.j, '$.target.create.peer_meta.labels') k) AS peer_meta_labels,
+    (SELECT group_concat(k.key, ', ')
+       FROM json_each(s.j, '$.target.create.app_context') k) AS app_context_keys,
+    json_extract(s.j, '$.target.bound_session_id') AS bound_session_id
+  FROM (SELECT schedule_id, phase, CAST(schedule_json AS TEXT) AS j
+          FROM schedule_schedules) s
+  WHERE json_extract(s.j, '$.target.type') = 'materialize_on_demand_session'
+    AND s.phase <> 'deleted'
+)
+WHERE comms_name IS NOT NULL OR realm_id IS NOT NULL OR instance_id IS NOT NULL
+   OR backend IS NOT NULL OR config_generation IS NOT NULL OR labels IS NOT NULL
+   OR peer_meta_labels IS NOT NULL OR app_context_keys IS NOT NULL
+ORDER BY schedule_id;
+```
+
+Run it with `sqlite3 -readonly <store>`. The store is `sessions.sqlite3` in
+the realm's directory under the state root, for a realm on the SQLite
+backend (a JSONL realm has no schedule store, and a memory realm keeps none
+on disk), and `schedule.sqlite` in a Meta gateway's state directory. A
+reserved key among `labels`, `peer_meta_labels` or `app_context_keys`, a
+`comms_name` of a mob member's form and a `realm_id` other than the host's
+own are what builds no session when the schedule fires. An `instance_id`, a
+`backend`, a `config_generation` and a `comms_name` of another form are what
+only an agent's schedule tools refuse. `bound_session_id` is set where an
+earlier fire already bound the target to a session.
+
 A session target that names another session by id (`exact_session` or
 `resumable_session` with a `session_id` that is not the writer's own) has the
 host send into that session when it fires. For an agent that is no mob

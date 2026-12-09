@@ -3541,9 +3541,14 @@ started) answers exactly `{"state": "not_recorded"}`. See the
 The five skill tools are registered only when a `SkillRuntime` is present.
 Each has `default_enabled: false`, so an embedding that constructs the builtin
 dispatcher must explicitly enable the desired names in `BuiltinToolConfig`.
-Current factory-built CLI, REST, and JSON-RPC sessions register the set but do
-not add that policy enable; preload and typed `skill_refs` still work, but the
-interactive skill tools are not advertised there.
+Factory-built CLI, REST, JSON-RPC and MCP server sessions register the set and
+add that policy enable for two of them only, `skill_list_resources` and
+`skill_read_resource`, and only when the session is built with the builtin
+tools on and its realm's configuration declares a skill resource
+(`[skills.resources]`, see
+[Declaring resources in configuration](/guides/skills#declaring-resources-in-configuration)).
+Preload and typed `skill_refs` work without them; the other three skill tools
+are not advertised there.
 
 Every skill identity is a typed pair of `source_uuid` and `skill_name`. The
 runtime canonicalizes source-lineage remaps before reading or invoking it.
@@ -3568,8 +3573,9 @@ skill is listed and that no source returned a resource listing for it, not
 with `skill not found` and not with an empty list. `skill_read_resource` adds
 a required `path` and returns that artifact's content.
 
-For a filesystem skill the listing holds what was declared on the source
-when it was built: the skill's own `references/<name>.md` files, then each
+For a filesystem skill the listing holds what is declared for the source, in
+the realm's configuration (`[skills.resources]`) or by the Rust code that
+builds it: the skill's own `references/<name>.md` files, then each
 shared document of its plugin declared for the skill, as
 `shared/<path inside the plugin root>`. A read takes exactly a listed path.
 A declared shared document that is not served (missing, not a regular file,

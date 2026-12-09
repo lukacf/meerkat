@@ -18,6 +18,8 @@ pub mod registration;
 pub mod renderer;
 pub mod resolve;
 pub mod resolver;
+#[cfg(not(target_arch = "wasm32"))]
+mod resource_declarations;
 pub mod source;
 
 pub use engine::DefaultSkillEngine;
@@ -26,6 +28,11 @@ pub use registration::{SkillRegistration, collect_registered_skills};
 pub use resolve::{
     SkillHostBoundary, UntrustedPaths, resolve_repositories, resolve_repositories_with_roots,
     resolve_repositories_with_roots_trusting,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use resource_declarations::{
+    RefusedSkillResourceDeclaration, SkillResourceGrants, SkillResourceRefusal,
+    validate_skill_resources,
 };
 pub use source::{CompositeSkillSource, EmbeddedSkillSource, InMemorySkillSource, NamedSource};
 #[cfg(not(target_arch = "wasm32"))]

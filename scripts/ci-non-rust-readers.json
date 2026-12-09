@@ -3500,6 +3500,21 @@
       "why": "The schema emitter (make regen-schemas) writes artifacts/schemas; no test reads it through this binary."
     },
     {
+      "source": "crates/meerkat-mcp-server/src/tests/skill_resources_config_tests.rs",
+      "literal": "docs",
+      "why": "The documents directory of a plugin fixture that Plugin::new builds below a tempdir; the skill resource rows write and read only that fixture, not the repository's docs."
+    },
+    {
+      "source": "crates/meerkat-rest/src/tests/skill_resources_config_tests.rs",
+      "literal": "docs",
+      "why": "The documents directory of a plugin fixture that Plugin::new builds below a tempdir; the skill resource rows write and read only that fixture, not the repository's docs."
+    },
+    {
+      "source": "crates/meerkat-rpc/src/router.rs",
+      "literal": "docs",
+      "why": "The documents directory of a plugin fixture that SkillResourcePlugin::new builds below a tempdir in the router's skill resource rows; they write and read only that fixture, not the repository's docs."
+    },
+    {
       "source": "crates/meerkat-workgraph/src/store/attention_weighing/witness.rs",
       "literal": "../x/..",
       "why": "A store label handed to the witness location, chosen because it is no file name: the row asserts that it still names one file inside the witness directory. Nothing is read through it."

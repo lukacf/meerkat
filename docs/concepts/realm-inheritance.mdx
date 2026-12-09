@@ -97,6 +97,7 @@ resolved chain from root to head, then applies per-request overrides.
 | MCP servers | Union by server name; child can add or replace a same-named server |
 | Hooks | Entries append parent-first, then child; scalar settings override only when nondefault |
 | Skill sources | Append parent-first; canonical source identity governs shadowing |
+| Skill resource declarations (`skills.resources`) | Both lists append parent-first; a child adds and removes nothing, and a declaration equal to an inherited one is kept once |
 | `model_fallback` | A nondefault child table replaces the whole table; empty/default-valued tables inherit, while explicit `enabled = false` replaces and disables |
 | Realm backend/auth/binding maps | Binding resolution retains the realm that owns the complete section; profile maps are not spliced across owners |
 

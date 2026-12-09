@@ -516,7 +516,12 @@ impl Config {
         // append parent-first, with a child shadowing the same canonical source
         // UUID rather than a merely same-named source. Display names are
         // presentation and may legitimately collide. No removal of inherited
-        // sources.
+        // sources. Skill resource declarations are an append-only overlay as
+        // well: a layer adds to what the layers below it declare, and none
+        // is removed. A declaration equal to one already held (the same
+        // key, or the same plugin root, document and skills) is kept once;
+        // two declarations of one document for different skills both stay,
+        // and the skill source joins them.
         let default_skills = crate::skills_config::SkillsConfig::default();
         if other.skills.enabled != default_skills.enabled {
             self.skills.enabled = other.skills.enabled;
@@ -552,6 +557,16 @@ impl Config {
                 *existing = repo;
             } else {
                 self.skills.repositories.push(repo);
+            }
+        }
+        for key in other.skills.resources.skills {
+            if !self.skills.resources.skills.contains(&key) {
+                self.skills.resources.skills.push(key);
+            }
+        }
+        for document in other.skills.resources.shared_documents {
+            if !self.skills.resources.shared_documents.contains(&document) {
+                self.skills.resources.shared_documents.push(document);
             }
         }
 
@@ -5328,6 +5343,220 @@ unhealthy_failure_streak = 10
             &parent.skills.repositories[0].transport,
             crate::skills_config::SkillRepoTransport::Filesystem { path } if path == "/child"
         ));
+    }
+
+    const RESOURCE_SOURCE: &str = "00000000-0000-4000-8000-000000000031";
+
+    fn resource_skill(skill: &str) -> crate::skills::SkillKey {
+        crate::skills::SkillKey::new(
+            crate::skills::SourceUuid::parse(RESOURCE_SOURCE).expect("valid source uuid"),
+            crate::skills::SkillName::parse(skill).expect("valid skill name"),
+        )
+    }
+
+    fn shared_document(
+        plugin_root: &str,
+        skills: &[&str],
+    ) -> crate::skills_config::SharedSkillDocumentConfig {
+        crate::skills_config::SharedSkillDocumentConfig::new(
+            plugin_root,
+            "docs/conventions.md",
+            skills.iter().map(|skill| resource_skill(skill)),
+        )
+    }
+
+    /// `[skills.resources]` composes like the identity overlays: a child
+    /// realm adds to what its parents declare, parent first, and takes
+    /// nothing away. Each realm composes its own chain only.
+    #[test]
+    fn realm_skill_resources_compose_parent_first_and_are_never_removed() {
+        use crate::skills_config::SkillResourcesConfig;
+
+        let parent_id = crate::connection::RealmId::parse("parent").expect("valid parent realm");
+        let child_id = crate::connection::RealmId::parse("child").expect("valid child realm");
+
+        let mut parent = Config::default();
+        parent.realm.insert(
+            parent_id.to_string(),
+            crate::connection::RealmConfigSection::default(),
+        );
+        parent.skills.resources = SkillResourcesConfig::new(
+            [resource_skill("alpha")],
+            [shared_document("/opt/plugins/parent", &["alpha"])],
+        );
+
+        let mut child = Config::default();
+        child.realm.insert(
+            child_id.to_string(),
+            crate::connection::RealmConfigSection {
+                parent: Some(parent_id.clone()),
+                ..Default::default()
+            },
+        );
+        child.skills.resources = SkillResourcesConfig::new(
+            [resource_skill("alpha"), resource_skill("beta")],
+            [
+                shared_document("/opt/plugins/parent", &["alpha"]),
+                shared_document("/opt/plugins/child", &["beta"]),
+            ],
+        );
+
+        let docs = std::collections::BTreeMap::from([
+            (parent_id.clone(), parent),
+            (child_id.clone(), child),
+        ]);
+        let compose = |head: &crate::connection::RealmId| {
+            compose_effective_config(&docs, &std::collections::BTreeMap::new(), head)
+                .expect("realm composition should succeed")
+                .skills
+                .resources
+        };
+
+        assert_eq!(
+            compose(&child_id),
+            SkillResourcesConfig::new(
+                [resource_skill("alpha"), resource_skill("beta")],
+                [
+                    shared_document("/opt/plugins/parent", &["alpha"]),
+                    shared_document("/opt/plugins/child", &["beta"]),
+                ],
+            ),
+            "the parent's declarations first, the child's after them, an equal one once"
+        );
+        assert_eq!(
+            compose(&parent_id),
+            SkillResourcesConfig::new(
+                [resource_skill("alpha")],
+                [shared_document("/opt/plugins/parent", &["alpha"])],
+            ),
+            "a parent realm composes nothing of its child"
+        );
+    }
+
+    /// A child realm that states no `[skills.resources]` composes its
+    /// parent's, and a chain that states none composes none.
+    #[test]
+    fn realm_skill_resources_are_inherited_and_absent_when_no_realm_states_them() {
+        use crate::skills_config::SkillResourcesConfig;
+
+        let parent_id = crate::connection::RealmId::parse("parent").expect("valid parent realm");
+        let child_id = crate::connection::RealmId::parse("child").expect("valid child realm");
+        let chain = |parent_resources: SkillResourcesConfig| {
+            let mut parent = Config::default();
+            parent.realm.insert(
+                parent_id.to_string(),
+                crate::connection::RealmConfigSection::default(),
+            );
+            parent.skills.resources = parent_resources;
+            let mut child = Config::default();
+            child.realm.insert(
+                child_id.to_string(),
+                crate::connection::RealmConfigSection {
+                    parent: Some(parent_id.clone()),
+                    ..Default::default()
+                },
+            );
+            let docs = std::collections::BTreeMap::from([
+                (parent_id.clone(), parent),
+                (child_id.clone(), child),
+            ]);
+            compose_effective_config(&docs, &std::collections::BTreeMap::new(), &child_id)
+                .expect("realm composition should succeed")
+                .skills
+                .resources
+        };
+
+        let declared = SkillResourcesConfig::new(
+            [resource_skill("alpha")],
+            [shared_document("/opt/plugins/parent", &["alpha", "beta"])],
+        );
+        assert_eq!(chain(declared.clone()), declared);
+        assert!(chain(SkillResourcesConfig::default()).is_empty());
+    }
+
+    /// A parent and a child that declare one plugin root and document for
+    /// different skills: the child composes both declarations, so both
+    /// skills are named for the document there, and the parent composes its
+    /// own alone. Only a declaration equal in root, document and skills is
+    /// kept once.
+    #[test]
+    fn realm_skill_resources_keep_each_declaration_of_one_document() {
+        use crate::skills_config::SkillResourcesConfig;
+
+        let parent_id = crate::connection::RealmId::parse("parent").expect("valid parent realm");
+        let child_id = crate::connection::RealmId::parse("child").expect("valid child realm");
+
+        let mut parent = Config::default();
+        parent.realm.insert(
+            parent_id.to_string(),
+            crate::connection::RealmConfigSection::default(),
+        );
+        parent.skills.resources =
+            SkillResourcesConfig::new([], [shared_document("/opt/plugins/team", &["alpha"])]);
+
+        let mut child = Config::default();
+        child.realm.insert(
+            child_id.to_string(),
+            crate::connection::RealmConfigSection {
+                parent: Some(parent_id.clone()),
+                ..Default::default()
+            },
+        );
+        child.skills.resources =
+            SkillResourcesConfig::new([], [shared_document("/opt/plugins/team", &["beta"])]);
+
+        let docs = std::collections::BTreeMap::from([
+            (parent_id.clone(), parent),
+            (child_id.clone(), child),
+        ]);
+        let compose = |head: &crate::connection::RealmId| {
+            compose_effective_config(&docs, &std::collections::BTreeMap::new(), head)
+                .expect("realm composition should succeed")
+                .skills
+                .resources
+        };
+
+        assert_eq!(
+            compose(&child_id),
+            SkillResourcesConfig::new(
+                [],
+                [
+                    shared_document("/opt/plugins/team", &["alpha"]),
+                    shared_document("/opt/plugins/team", &["beta"]),
+                ],
+            ),
+            "the child composes the parent's declaration and its own"
+        );
+        assert_eq!(
+            compose(&parent_id),
+            SkillResourcesConfig::new([], [shared_document("/opt/plugins/team", &["alpha"])]),
+            "the parent composes its own declaration alone"
+        );
+    }
+
+    /// The layers of one realm's documents fold the same way
+    /// (`Config::merge`): a layer adds to the one below it.
+    #[test]
+    fn skill_resources_merge_adds_a_layer_to_the_one_below() {
+        use crate::skills_config::SkillResourcesConfig;
+
+        let mut base = Config::default();
+        base.skills.resources = SkillResourcesConfig::new([resource_skill("alpha")], []);
+        let mut layer = Config::default();
+        layer.skills.resources = SkillResourcesConfig::new(
+            [resource_skill("beta"), resource_skill("alpha")],
+            [shared_document("/opt/plugins/team", &["alpha"])],
+        );
+        base.merge(layer);
+        let merged = SkillResourcesConfig::new(
+            [resource_skill("alpha"), resource_skill("beta")],
+            [shared_document("/opt/plugins/team", &["alpha"])],
+        );
+        assert_eq!(base.skills.resources, merged);
+
+        // A layer that declares nothing leaves the declarations as they are.
+        base.merge(Config::default());
+        assert_eq!(base.skills.resources, merged);
     }
 
     // RCT-15

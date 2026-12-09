@@ -366,13 +366,18 @@ these implementations with `CompositeDispatcher`:
 
 Resource support depends on the source. The embedded source supports both
 tools for artifacts registered with the selected skill. A filesystem source
-serves what was declared on it when it was built, and nothing without a
-declaration (see [Filesystem skill resources](#filesystem-skill-resources)).
+serves what is declared for it, in realm configuration or by the Rust code
+that builds it, and nothing without a declaration (see
+[Filesystem skill resources](#filesystem-skill-resources)).
 
 All five implementations have `default_enabled: false`. A custom embedding must
-explicitly enable the desired names through `BuiltinToolConfig`. Current
-factory-built CLI, REST, and JSON-RPC sessions do not add that policy enable, so
-they do not advertise these tools even though skill inventory, preload, and
+explicitly enable the desired names through `BuiltinToolConfig`. Factory-built
+CLI, REST, JSON-RPC and MCP server sessions add that policy enable in one
+case: a realm configuration that declares a skill resource
+(`[skills.resources]`) enables `skill_list_resources` and
+`skill_read_resource` in the sessions built with the builtin tools on (see
+[Declaring resources in configuration](#declaring-resources-in-configuration)).
+The other three are not advertised there, though skill inventory, preload, and
 typed `skill_refs` remain available. An allow-list applied later through
 `ToolScope` cannot compose a policy-disabled implementation.
 
@@ -383,17 +388,22 @@ skill introspection plus typed preload or `skill_refs` instead.
 ### Filesystem skill resources
 
 A filesystem source serves no resources until a declaration says which.
-This section describes the two declarations as they are made in Rust, on
-the `FilesystemSkillSource`, by the code that builds it. A marker in
-`SKILL.md` is no declaration, and nothing an agent sends is one. A host
-that builds its own source composes it into a `CompositeSkillSource`, hands
-it to `AgentFactory::skill_source`, and enables the two resource tools
-through `BuiltinToolConfig`. Resources are served only for a skill the
-session may load, and only on Unix.
+There are two declarations, described below, and two places to make them:
+a realm's configuration (`[skills.resources]`), which every stock surface
+reads, and the `FilesystemSkillSource` itself, for a host that builds its
+own source in Rust. The examples that follow make the declarations in Rust;
+[Declaring resources in configuration](#declaring-resources-in-configuration)
+makes the same ones in configuration, and what a declaration grants is the
+same. A marker in `SKILL.md` is no declaration, and nothing an agent sends
+is one. A host that builds its own source in Rust composes it into a
+`CompositeSkillSource`, hands it to `AgentFactory::skill_source`, and
+enables the two resource tools through `BuiltinToolConfig`. Resources are
+served only for a skill the session may load, and only on Unix.
 
-**A skill's own resources.** `with_skill_resources(names)` lets each named
-skill list and read the Markdown files directly inside its own `references/`
-directory, each as `references/<name>.md`.
+**A skill's own resources.** Each skill named for its own resources
+(`with_skill_resources(names)` in Rust, `skills` in configuration) lists and
+reads the Markdown files directly inside its own `references/` directory,
+each as `references/<name>.md`.
 
 **A shared document of a plugin.** Two skills of one plugin can read one
 maintained Markdown file, with no copy of it in either skill. A plugin here
@@ -503,6 +513,142 @@ the agents it builds after that.
 A read of a shared document keeps the bounds of a read of a skill's own
 resource: at most 256 KiB, and only UTF-8; a longer document is listed with
 its length and its read answers an error.
+
+#### Declaring resources in configuration
+
+A realm's configuration makes both declarations for the filesystem sources
+the stock surfaces build, with no Rust host:
+
+```toml
+[[skills.repositories]]
+name = "team"
+source_uuid = "dc256086-0d2f-4f61-a307-320d4148107f"
+type = "filesystem"
+path = "/opt/plugins/team/skills"
+
+[skills.resources]
+# Skills that list and read their own references/*.md.
+skills = [
+  { source_uuid = "dc256086-0d2f-4f61-a307-320d4148107f", skill_name = "alpha" },
+]
+
+# One document of the plugin, for the skills named with it.
+[[skills.resources.shared_documents]]
+plugin_root = "/opt/plugins/team"
+document = "docs/conventions.md"
+skills = [
+  { source_uuid = "dc256086-0d2f-4f61-a307-320d4148107f", skill_name = "alpha" },
+  { source_uuid = "dc256086-0d2f-4f61-a307-320d4148107f", skill_name = "beta" },
+]
+```
+
+`skills` is the configuration form of `with_skill_resources`, and each
+`shared_documents` entry is one shared document: an absolute `plugin_root`,
+the `document` path inside it, and the `skills` that may read it. What each
+grants, and what it refuses, is what the sections above describe.
+
+A declaration is read through the two resource tools, and a session has
+them only when it is built with the builtin tools on. `rkat-rpc` (the server
+the Python and TypeScript SDKs start), `rkat-mcp` and `rkat run` build their
+sessions with them on, so nothing more is needed there; a session created
+with `enable_builtins: false`, or run with `--tools none`, has them off.
+`rkat-rest` builds its sessions by the realm key `tools.builtins_enabled`,
+which is off by default and read when the server starts: set it to `true` in
+the configuration the server starts with, or send `enable_builtins: true`
+with the request that creates the session. In a session built without the
+builtin tools a declaration serves nobody; that is this switch, not a
+refused declaration.
+
+- **Keys.** A skill is named by its key, `source_uuid` and `skill_name`, as
+  skill introspection shows it. The source id is the `source_uuid` of a
+  configured `filesystem` repository, or
+  `00000000-0000-4b11-8111-000000000002` for the project skills directory
+  (`.rkat/skills`). Name the key the skill has now: a remap of
+  `skills.identity` is not applied to a declaration.
+- **Sources.** A declaration reaches the filesystem source whose source id
+  its key carries. A key of no such source (no repository of that id is
+  configured, the repository has another transport, or the host refuses its
+  directory) is served nothing, and a warning in the log names its
+  configuration key. Nothing else is lost. A declaration follows its source
+  id, not a directory: it serves the skills of whatever filesystem
+  repository is configured under that id, so moving that repository moves
+  what the declaration serves. The operator's doors move it (`rkat config`,
+  JSON-RPC, REST, the document itself); the MCP server's config tool does
+  not, for a source id that a declaration of the realm it writes, or of
+  that realm's parents, names. A declaration in a child realm does not hold
+  a parent realm's repository in place: a write to the parent realm is
+  judged by the parent's own declarations.
+- **Tools.** A session has `skill_list_resources` and `skill_read_resource`
+  when it is built with the builtin tools on, as above, and its realm's
+  configuration declares at least one resource, whether or not the
+  declaration finds its source. A session built without the builtin tools
+  has neither, and a tool filter that takes one away wins, as for any
+  builtin. Where the two tools are composed they also serve the references
+  of the embedded skills, which no declaration names.
+- **Realm chain.** Both lists compose along a realm's parent chain, parent
+  first: a child realm adds to what its parents declare and removes nothing
+  of it. A parent and a child may declare the same plugin root and document
+  for different skills, and the skills of both read it. Of two declarations
+  that collide (one document path under two plugin roots for one skill) the
+  later one is not served, and a warning names it.
+- **Writes.** The keys are written like any other: `rkat config set` and
+  `rkat config patch`, JSON-RPC `config/set` and `config/patch`, REST `PUT
+  /config` and `PATCH /config`, and the Python and TypeScript SDKs over
+  JSON-RPC. A write takes effect for the sessions built after it. Nothing
+  of a declaration is stored with a session: a resumed or rebuilt session
+  is served what the configuration declares then. A removal is a write like
+  any other: a declaration that is removed stops being served to the
+  sessions built after the removal, and a live session that was built with
+  it keeps listing and reading the document until it is rebuilt.
+- **Refused writes.** A declaration that is wrong without a look at the
+  file system refuses the write, and nothing is written: a shared document
+  that names no skill (`no_skill`), a plugin root that is not absolute
+  (`plugin_root_not_absolute`), a document path that is not plain names
+  ending in a `.md` file name (`document_path_refused`), one listed name
+  for two files of a skill (`listing_name_taken`), and more than 64 shared
+  documents for one skill (`too_many_shared_documents`). The refusal names
+  the configuration key, for example `skills.resources.shared_documents[1]`
+  (the second entry of the list the write would store), and the reason
+  code: as the `data` of the JSON-RPC error, as the `details` of the REST
+  `400`, and in the text `rkat config` prints. More reason codes can be
+  added. The check reads the whole document a write would store, so a
+  write need not state the declaration to be refused: while a document
+  holds a wrong one (written by hand, for example), every write through
+  these doors is refused, whatever it changes, until a write takes the
+  declaration out or it is taken out of the document by hand. Whether the
+  plugin root, the document or the skill exists is not asked at a write;
+  what is missing is left out when a resource is listed or read, as
+  described above.
+- **Misspelt members.** The section takes no member it does not know: a
+  misspelt member of `[skills.resources]` or of a shared document fails
+  the load of the whole document with an error that names it.
+- **Other writers.** The check is made by the surfaces above and by the
+  Rust `SdkConfigStore`, not by the configuration store itself. A wrong
+  declaration that reaches a document another way (a host's own
+  `ConfigStore` or `ConfigRuntime` call, an edit by hand) is met when a
+  session's skill sources are built: it is logged with its configuration
+  key and reason and serves nothing, and everything else is served. Until
+  it is taken out, it also refuses every write through the surfaces above.
+- **The MCP server's config tool.** `meerkat_config` reads the section and
+  adds nothing to it: a `set` or `patch` after which the realm's own
+  `skills.resources`, or the one it composes along its parent chain, serves
+  a skill a resource it is not served now is refused. So is one that adds,
+  changes or repoints the filesystem repository of a source id that a
+  declaration of the written realm or of its parents names; a declaration
+  in a child realm is not seen by a write to its parent. A write that keeps
+  the section or narrows it goes
+  through, as the removal of a launching entry does (see
+  [meerkat_config](/api/mcp#meerkat_config)). Which files of the host a
+  skill may read is the host's to administer. Declare in the realm's
+  document or through another surface; a session run through `meerkat_run`
+  is served what is declared.
+- **What configuration does not reach.** A Rust host that hands the factory
+  its own skill source or skill engine serves what it declared in Rust; the
+  configuration's declarations are applied only to the sources built from
+  `skills.repositories` and the project skills directory. The browser
+  runtime builds no filesystem source: a configuration that declares a
+  skill resource is refused there as one with a repository is
+  (`runtime_skills`).
 
 ## Invoking skills
 

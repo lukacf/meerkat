@@ -5415,6 +5415,30 @@ written. The error's `data.type` names the section:
 A refusal for changed realm sections names the change and the realm in its
 message, for example `removing [realm.global] would change the [governance] section a realm whose own document states no parent and no [realm.global] composes`.
 
+A config write after which the document would hold a skill resource
+declaration (`skills.resources`) which is wrong without a look at the file
+system is refused with `-32602` too, and nothing is written. The check reads
+the whole document the write would store, so the write need not state the
+declaration: while a document holds one (written by hand, for example),
+every `config/set` and `config/patch` is refused, whatever it changes, until
+a write takes the declaration out or it is taken out of the document by
+hand. The error's `data` names the declaration and the reason:
+
+```json
+{
+  "type": "skill_resource_declaration_refused",
+  "key": "skills.resources.shared_documents[1]",
+  "reason": "plugin_root_not_absolute"
+}
+```
+
+`key` is the configuration key of the first refused declaration; the index
+counts from zero in the list the write would store. `reason` is one of
+`no_skill`, `plugin_root_not_absolute`, `document_path_refused`,
+`listing_name_taken` and `too_many_shared_documents`. More reasons can be
+added: read an unknown one as a refusal of the named key. See
+[Declaring resources in configuration](/guides/skills#declaring-resources-in-configuration).
+
 See [governance settings](/concepts/configuration#governance-settings) and
 [OS process confinement](/concepts/configuration#os-process-confinement).
 

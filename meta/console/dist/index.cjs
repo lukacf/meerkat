@@ -28722,10 +28722,12 @@ function createQuestionSetResource(input) {
         if (!disposed && !denied) await refresh(true);
         const registered = decisionJobs.get(pendingId) === job;
         if (registered) decisionJobs.delete(pendingId);
-        const waiting = registered ? unsettled.get(pendingId) : void 0;
-        if (waiting && deciding === 0 && !disposed && !denied) {
-          unsettled.delete(pendingId);
-          setDecision(pendingId, waiting);
+        if (deciding === 0 && !disposed && !denied) {
+          for (const [id, waiting] of Array.from(unsettled)) {
+            if (decisionJobs.has(id)) continue;
+            unsettled.delete(id);
+            setDecision(id, waiting);
+          }
         }
       }
     })();
@@ -29094,10 +29096,12 @@ function createAlertResource(input) {
         --deciding;
         if (!disposed && !denied) await refresh(true);
         decisionJobs.delete(pendingId);
-        const waiting = unsettled.get(pendingId);
-        if (waiting && deciding === 0 && !disposed && !denied) {
-          unsettled.delete(pendingId);
-          setDecision(pendingId, waiting);
+        if (deciding === 0 && !disposed && !denied) {
+          for (const [id, waiting] of Array.from(unsettled)) {
+            if (decisionJobs.has(id)) continue;
+            unsettled.delete(id);
+            setDecision(id, waiting);
+          }
         }
       }
     })();
@@ -101969,7 +101973,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "9e91b6142cfb".trim() : "";
+  const named = true ? "979516c8ed78".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

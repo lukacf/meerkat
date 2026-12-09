@@ -726,10 +726,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   it: a card that says "Not confirmed" then offers no button until a read
   succeeds, where it offered buttons that did nothing. On a slow read the
   words of a refusal that waits, and "Not confirmed", come as late as the
-  read. A host that embeds the Console's question set or alert resource
-  (the `console-core` package of this repository) sees the decision's
-  `phase` stay `submitting` until then, and `refused` or `failed` after
-  it.
+  read, and while another reply from the same page is on its way, as late
+  as the end of that one: the Console applies no list meanwhile. Where
+  the read after the last of such replies fails, each card says what
+  became of its reply on the last list. Before, a reply the gateway did
+  not accept while another was on its way read as sending in that case,
+  with nothing on its way, until a later read succeeded. A host that
+  embeds the Console's question set or alert resource (the `console-core`
+  package of this repository) sees the decision's `phase` stay
+  `submitting` until then, and `refused` or `failed` after it.
 
 - **A scheduled fire addressed to a member by name is read against the
   member that holds the name now.** A launch reads such a fire against its

@@ -581,13 +581,14 @@ export function createQuestionSetResource(input: {
    * successful read after it. The gateway's read does not say whether the
    * person may decide again, so the cards then offer Send again. */
   let hold: { reason: "sign_in" | "no_permission"; reads: number } | undefined;
-  /** What a reply left to be shown once it is over, by the set's id: what
-   * the card says if the set is still listed. A refusal that waits for a
-   * read: the gateway answers an id that is not pending the same way as an
-   * answer it does not accept, and only the list says which it was; and a
-   * refusal that does not say the set is open as it was leaves it to the
-   * list to say what the set is now. And a reply whose answer was lost:
-   * whether to send again is for the list that is read after it to say. */
+  /** What a reply left to be shown once it is over and no reply is on its
+   * way, by the set's id: what the card says if the set is still listed. A
+   * refusal that waits for a read: the gateway answers an id that is not
+   * pending the same way as an answer it does not accept, and only the list
+   * says which it was; and a refusal that does not say the set is open as
+   * it was leaves it to the list to say what the set is now. And a reply
+   * whose answer was lost: whether to send again is for the list that is
+   * read after it to say. */
   const unsettled = new Map<string, QuestionSetDecisionState>();
   const access = (): Pick<QuestionSetSnapshot, "readOnly" | "readOnlyReason"> => {
     if (input.readOnly === true) return { readOnly: true, readOnlyReason: input.readOnlyReason };
@@ -843,12 +844,19 @@ export function createQuestionSetResource(input: {
         // The reads that followed the decision said whether the set is still
         // listed, and what waited for them is shown now. When the read
         // failed, the last list stands: the reply was not accepted, or not
-        // confirmed, and the next read that succeeds says the rest. (While
-        // another decision is on its way, its own read settles this one.)
-        const waiting = registered ? unsettled.get(pendingId) : undefined;
-        if (waiting && deciding === 0 && !disposed && !denied) {
-          unsettled.delete(pendingId);
-          setDecision(pendingId, waiting);
+        // confirmed, and the next read that succeeds says the rest. While
+        // another decision is on its way no read is applied and nothing is
+        // shown, so what this reply left stays behind without a reply of its
+        // own. The last reply to end shows it with its own: everything that
+        // waits, except what a reply that is not over yet will show itself.
+        // Without this, a reply that ended first would read as sending, with
+        // nothing on its way, whenever the read after the last reply fails.
+        if (deciding === 0 && !disposed && !denied) {
+          for (const [id, waiting] of Array.from(unsettled)) {
+            if (decisionJobs.has(id)) continue;
+            unsettled.delete(id);
+            setDecision(id, waiting);
+          }
         }
       }
     })();

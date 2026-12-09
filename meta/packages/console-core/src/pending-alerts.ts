@@ -306,14 +306,14 @@ export function createAlertResource(input: {
    * read-only, through the decide's own read (`reads`) and until the
    * successful read after it. */
   let hold: { reason: "sign_in" | "no_permission"; reads: number } | undefined;
-  /** What an acknowledgement left to be shown once it is over, by the
-   * alert's id: what the card says if the alert is still listed. A refusal
-   * that waits for a read: the gateway answers an id that is not pending
-   * the same way as a request it does not accept, and only the list says
-   * which it was; and a refusal that does not say the alert stands as it
-   * was shown leaves it to the list to say what the alert is now. And an
-   * acknowledgement whose answer was lost: whether to send again is for the
-   * list that is read after it to say. */
+  /** What an acknowledgement left to be shown once it is over and none is
+   * on its way, by the alert's id: what the card says if the alert is still
+   * listed. A refusal that waits for a read: the gateway answers an id that
+   * is not pending the same way as a request it does not accept, and only
+   * the list says which it was; and a refusal that does not say the alert
+   * stands as it was shown leaves it to the list to say what the alert is
+   * now. And an acknowledgement whose answer was lost: whether to send
+   * again is for the list that is read after it to say. */
   const unsettled = new Map<string, AlertDecisionState>();
   const access = (): Pick<AlertSnapshot, "readOnly" | "readOnlyReason"> => {
     if (input.readOnly === true) return { readOnly: true, readOnlyReason: input.readOnlyReason };
@@ -553,11 +553,20 @@ export function createAlertResource(input: {
         decisionJobs.delete(pendingId);
         // The reads that followed the acknowledgement said whether the alert
         // is still listed, and what waited for them is shown now. When the
-        // read failed, the last list stands.
-        const waiting = unsettled.get(pendingId);
-        if (waiting && deciding === 0 && !disposed && !denied) {
-          unsettled.delete(pendingId);
-          setDecision(pendingId, waiting);
+        // read failed, the last list stands. While another acknowledgement
+        // is on its way no read is applied and nothing is shown, so what
+        // this one left stays behind without an acknowledgement of its own.
+        // The last one to end shows it with its own: everything that waits,
+        // except what an acknowledgement that is not over yet will show
+        // itself. Without this, one that ended first would read as sending,
+        // with nothing on its way, whenever the read after the last one
+        // fails.
+        if (deciding === 0 && !disposed && !denied) {
+          for (const [id, waiting] of Array.from(unsettled)) {
+            if (decisionJobs.has(id)) continue;
+            unsettled.delete(id);
+            setDecision(id, waiting);
+          }
         }
       }
     })();

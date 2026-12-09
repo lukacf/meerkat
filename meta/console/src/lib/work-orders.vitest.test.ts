@@ -318,7 +318,8 @@ describe("the read of a work order", () => {
     expect(workOrderShown(order({ state: "lapsed", decisions: record }), "offerer", at).lines).toContain("It ended without a closure: its holder no longer held the item.");
     // The row, too, says a cause of a severed order only and a reason of a declined order only, whatever a read handed to it holds.
     expect(workOrderShown({ ...order({ state: "lapsed" }), severCause: "exchange_withdrawn" }, "offerer", at).lines).toContain("It ended without a closure: its holder no longer held the item.");
-    expect(workOrderShown({ ...order({ state: "withdrawn" }), declineReason: "offer_expired" }, "offerer", at).lines).toContain("The offerer withdrew it.");
+    expect(workOrderShown({ ...order({ state: "withdrawn" }), declineReason: "offer_expired" }, "operator", at).lines).toContain("The offerer withdrew it.");
+    expect(workOrderShown({ ...order({ state: "withdrawn" }), declineReason: "offer_expired" }, "offerer", at).lines).toContain("You withdrew it.");
     expect(workOrderShown({ ...order({ state: "severed" }), declineReason: "offer_expired" }, "offerer", at).lines).toContain(ENDED_PLAINLY);
   });
 
@@ -464,6 +465,72 @@ describe("how a work order stands", () => {
     // An order that was ended is said so, with no cause the read does not carry.
     expect(workOrderShown(order({ state: "severed" }), "offerer", at).lines).toContain("It was ended without a closure.");
     expect(workOrderShown(order({ state: "lapsed" }), "offerer", at).lines).toContain("It ended without a closure: its holder no longer held the item.");
+  });
+
+  it("says what an offer is while it can be answered, and what was offered once it cannot: an order that was taken or ended is not said to wait for an acceptance", () => {
+    const first = (members: Wire, viewer: "offerer" | "acceptor" | "operator") => workOrderStandingLines(order(members), viewer, at)[0];
+    // While the offer can be answered: what it is, and what an acceptance does.
+    expect(first({}, "acceptor")).toBe("You are asked to take on this work: accepting creates the item, with you as its holder.");
+    expect(first({}, "offerer")).toBe("You asked for this work: an acceptance creates the item for the acceptor.");
+    expect(first({}, "operator")).toBe("New work is asked for: an acceptance creates the item for the acceptor.");
+    expect(first({ kind: "transfer" }, "acceptor")).toBe("You are offered this item, whole: accepting makes you its holder.");
+    expect(first({ kind: "transfer" }, "offerer")).toBe("You offered this item, whole: an acceptance hands it over.");
+    expect(first({ kind: "transfer" }, "operator")).toBe("An item is offered, whole: an acceptance hands it over.");
+    // Once it cannot be answered (taken, ended, run out, or in a state this
+    // console does not know): what was offered, and nothing of what an
+    // acceptance would do.
+    const BEHIND: Wire[] = [
+      { state: "accepted" },
+      { state: "accepted", standing: "holder_lapsed_unobserved" },
+      { state: "closed", closure: { outcome: "completed" } },
+      { state: "declined" },
+      { state: "withdrawn" },
+      { state: "superseded" },
+      { state: "expired" },
+      { state: "lapsed" },
+      { state: "severed" },
+      { standing: "offer_expired_unobserved" },
+      { state: "paused" },
+    ];
+    for (const members of BEHIND) {
+      const said = JSON.stringify(members);
+      expect(first(members, "acceptor"), said).toBe("You were asked to take on this work.");
+      expect(first(members, "offerer"), said).toBe("You asked for this work.");
+      expect(first(members, "operator"), said).toBe("New work was asked for.");
+      expect(first({ ...members, kind: "transfer" }, "acceptor"), said).toBe("You were offered this item, whole.");
+      expect(first({ ...members, kind: "transfer" }, "offerer"), said).toBe("You offered this item, whole.");
+      expect(first({ ...members, kind: "transfer" }, "operator"), said).toBe("An item was offered, whole.");
+      for (const viewer of ["offerer", "acceptor", "operator"] as const) {
+        for (const kind of ["assign", "transfer"]) {
+          const lines = workOrderStandingLines(order({ ...members, kind }), viewer, at);
+          expect(lines.join(" "), `${said} ${viewer} ${kind}`).not.toMatch(/accepting (creates|makes)|an acceptance (creates|hands)/);
+          // The row's lines open with the same sentence.
+          expect(workOrderShown(order({ ...members, kind }), viewer, at).lines[0], `${said} ${viewer} ${kind}`).toBe(lines[0]);
+        }
+      }
+    }
+    // A kind this console has no words for is given none, in either form.
+    expect(workOrderStandingLines(order({ kind: "lend", state: "accepted" }), "acceptor", at)).toEqual(["You accepted it: you hold the item under this order."]);
+  });
+
+  it("says a decline and a withdrawal as the caller's own where the caller is the side that made it", () => {
+    expect(workOrderStandingLines(order({ state: "declined" }), "acceptor", at)).toEqual(["You were asked to take on this work.", "You declined it."]);
+    expect(workOrderStandingLines(order({ state: "withdrawn" }), "offerer", at)).toEqual(["You asked for this work.", "You withdrew it."]);
+    // Whoever else looks reads which side did it.
+    for (const viewer of ["offerer", "operator"] as const) expect(workOrderStandingLines(order({ state: "declined" }), viewer, at)[1], viewer).toBe("The acceptor declined it.");
+    for (const viewer of ["acceptor", "operator"] as const) expect(workOrderStandingLines(order({ state: "withdrawn" }), viewer, at)[1], viewer).toBe("The offerer withdrew it.");
+    // A decline with the stated reason that the offer's time ran out is whoever's
+    // stated it, the other team's side included: it stays the reason given, for the acceptor too.
+    const step = (kind: string, input: string, stated: Wire = {}) => ({ step: kind, input, order_version: 2, at: "2030-12-31T10:00:00Z", ...stated });
+    const ranOut = order({ state: "declined", decisions: [step("offer", "offer"), step("decision", "decline", { reason: { code: "offer_expired" } })] });
+    expect(ranOut.declineReason).toBe("offer_expired");
+    expect(workOrderStandingLines(ranOut, "acceptor", at)[1]).toBe("It was declined; the reason given: the offer's time ran out.");
+    // The other ends are nobody's own act here: the same sentence for every viewer.
+    for (const state of ["superseded", "expired", "lapsed", "severed"]) {
+      const lines = (["offerer", "acceptor", "operator"] as const).map((viewer) => workOrderStandingLines(order({ state }), viewer, at)[1]);
+      expect(new Set(lines).size, state).toBe(1);
+      expect(lines[0], state).not.toMatch(/\b[Yy]ou\b/);
+    }
   });
 
   it("names what an order is about by its own title, and has a neutral word for a party it has no name for", () => {
@@ -701,7 +768,7 @@ describe("what a row offers", () => {
     expect(workOrderShown(offered, "acceptor", at).lines).toEqual([...workOrderStandingLines(offered, "acceptor", at), ...workOrderTermsLines(offered, at)]);
     const closed = order({ state: "closed", closure: { outcome: "completed", evidence: [{ kind: "item", evidence_id: "e1" }], result: "Reviewed." } });
     expect(workOrderStandingLines(closed, "offerer", at)).toEqual([
-      "You asked for this work: an acceptance creates the item for the acceptor.",
+      "You asked for this work.",
       "Closed as completed.",
       "The closure names 1 piece of evidence.",
     ]);
@@ -719,7 +786,7 @@ describe("what a row offers", () => {
     expect(shown.lines[0]).toBe("New work is asked for: an acceptance creates the item for the acceptor.");
     expect(shown.lines[1]).toBe("It waits for the acceptor's answer.");
     const accepted = workOrderShown(order({ state: "accepted", kind: "transfer" }), "operator", at);
-    expect(accepted.lines.slice(0, 2)).toEqual(["An item is offered, whole: an acceptance hands it over.", "The acceptor accepted it and holds the item under this order."]);
+    expect(accepted.lines.slice(0, 2)).toEqual(["An item was offered, whole.", "The acceptor accepted it and holds the item under this order."]);
     for (const members of [{}, { state: "accepted" }, { state: "accepted", standing: "holder_lapsed_unobserved" }, { state: "closed" }, { kind: "transfer" }]) {
       // (Without the offerer's own note, which is the offerer's text and may say anything.)
       for (const line of workOrderShown(order({ ...members, terms: {} }), "operator", at).lines) expect(line, JSON.stringify(members)).not.toMatch(/\b[Yy]ou(r)?\b/);

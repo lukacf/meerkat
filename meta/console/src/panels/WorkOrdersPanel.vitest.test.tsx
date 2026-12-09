@@ -551,7 +551,7 @@ describe("mock: the detail of a work order", () => {
     expect(shownResult.querySelector("b")).toBeNull();
     expect(shownResult.textContent).toContain("It is their report, not a check of it.");
     expect(sectionLines(detail, "work-order-detail-standing")).toEqual([
-      "You asked for this work: an acceptance creates the item for the acceptor.",
+      "You asked for this work.",
       "Closed as completed.",
       "The closure names 1 piece of evidence.",
     ]);

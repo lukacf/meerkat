@@ -8587,6 +8587,57 @@ mod tests {
         }
     }
 
+    /// A [`CountingLlmClient`] that also writes down the messages of every
+    /// request it is sent, so a row can say what reached a model and not
+    /// only how often one was asked.
+    struct AskedLlmClient {
+        counting: CountingLlmClient,
+        asked: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+    impl meerkat_client::LlmClient for AskedLlmClient {
+        fn project_replay_messages(
+            &self,
+            messages: &[meerkat_core::Message],
+        ) -> Result<Vec<meerkat_core::Message>, meerkat_client::LlmError> {
+            self.counting.project_replay_messages(messages)
+        }
+        fn stream<'a>(
+            &'a self,
+            request: &'a meerkat_client::LlmRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn futures::Stream<
+                        Item = Result<meerkat_client::LlmEvent, meerkat_client::LlmError>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            self.asked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(format!("{:?}", request.messages));
+            self.counting.stream(request)
+        }
+        fn provider(&self) -> meerkat_core::Provider {
+            self.counting.provider()
+        }
+        fn health_check<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), meerkat_client::LlmError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
     /// Task #50 carrier regression, DIRECT-DOOR half: redelivering the SAME
     /// occurrence through two independently-created Meta schedule hosts
     /// (no identity runtime bound, so the host's direct member-plane
@@ -9462,6 +9513,8 @@ external_addressable = true
         runtime: crate::UnifiedRuntime,
         host: InternalDeliveryScheduleMobHost,
         llm_calls: Arc<std::sync::atomic::AtomicUsize>,
+        /// The messages of every request the mob's model was sent, in order.
+        asked: Arc<std::sync::Mutex<Vec<String>>>,
         _temp_dir: tempfile::TempDir,
     }
 
@@ -9471,6 +9524,7 @@ external_addressable = true
         use std::sync::atomic::AtomicUsize;
 
         let llm_calls = Arc::new(AtomicUsize::new(0));
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let factory = AgentFactory::new(temp_dir.path()).comms(true);
         let session_service = Arc::new(meerkat::build_ephemeral_service(
@@ -9500,8 +9554,11 @@ comms = true
         .with_options(crate::mob_handle_runtime::MobBootstrapOptions {
             allow_ephemeral_sessions: true,
             notify_orchestrator_on_resume: true,
-            default_llm_client: Some(Arc::new(CountingLlmClient {
-                calls: llm_calls.clone(),
+            default_llm_client: Some(Arc::new(AskedLlmClient {
+                counting: CountingLlmClient {
+                    calls: llm_calls.clone(),
+                },
+                asked: asked.clone(),
             })),
         });
         let mut runtime = crate::UnifiedRuntime::bootstrap(
@@ -9593,6 +9650,7 @@ comms = true
             runtime,
             host,
             llm_calls,
+            asked,
             _temp_dir: temp_dir,
         }
     }
@@ -9612,6 +9670,7 @@ comms = true
             host,
             llm_calls,
             _temp_dir,
+            ..
         } = created_member_host("schedule-created").await;
         let baseline_llm_calls = llm_calls.load(Ordering::SeqCst);
         let schedule = Schedule::new(CreateScheduleRequest {
@@ -9700,6 +9759,7 @@ comms = true
             host,
             llm_calls,
             _temp_dir,
+            ..
         } = created_member_host(mob_id).await;
         let member = meerkat_mob::AgentIdentity::from("sched-keeper");
         let binding = meerkat::IdentityTargetBinding::resumable(
@@ -9832,19 +9892,55 @@ comms = true
         )
     }
 
+    /// The text of the fire a lane row hands its lane, and of the wake that
+    /// tells of a schedule's expiry: what a row looks for in the requests
+    /// the model was sent.
+    const FIRE_TEXT: &str = "FIRE-TEXT-OF-A-LANE-ROW";
+    const EXPIRY_WAKE_TEXT: &str = "EXPIRY-WAKE-TEXT-OF-A-LANE-ROW";
+
+    /// Whether a request the model was sent holds `text`.
+    fn reached_a_model(asked: &Arc<std::sync::Mutex<Vec<String>>>, text: &str) -> bool {
+        asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|request| request.contains(text))
+    }
+
+    /// Wait until the kickoff turn of `member` has settled. A member the mob
+    /// spawns runs one, and so does an identity created at run time under
+    /// the mob's default runtime mode, which Core embodies at its create.
+    /// That turn asks the member's model, so a row that counts the model's
+    /// calls settles it first.
+    async fn kickoff_settled(host: &InternalDeliveryScheduleMobHost, member: &str) {
+        host.lane
+            .handle
+            .wait_for_members_kickoff_complete(
+                std::slice::from_ref(&meerkat_mob::ids::AgentIdentity::from(member)),
+                Some(Duration::from_secs(30)),
+            )
+            .await
+            .expect("the member's kickoff should settle");
+    }
+
     /// What both lanes are held to with a read that cannot decide: `host`'s
     /// lane defers a fire for `member` of the mob `mob_id` with what the
     /// read said, and the wake that tells of a schedule's expiry likewise,
-    /// and neither asks the member's model.
+    /// and neither asks the member's model: the model's calls do not move,
+    /// and neither text is in a request it was sent (`asked`). The member's
+    /// kickoff turn is settled before the model's calls are counted
+    /// ([`kickoff_settled`]).
     async fn a_lane_defers_what_its_read_cannot_decide(
         host: &InternalDeliveryScheduleMobHost,
         mob_id: &str,
         member: &str,
         llm_calls: &Arc<std::sync::atomic::AtomicUsize>,
+        asked: &Arc<std::sync::Mutex<Vec<String>>>,
     ) {
+        kickoff_settled(host, member).await;
         let baseline_llm_calls = llm_calls.load(Ordering::SeqCst);
         let (occurrence, delivery) = a_fire_made_now();
-        let content = meerkat_core::ContentInput::Text("deliver".to_string());
+        let content = meerkat_core::ContentInput::Text(FIRE_TEXT.to_string());
 
         let answer = host
             .deliver_internal_member_prompt(&occurrence, &delivery, mob_id, member, &content)
@@ -9867,7 +9963,7 @@ comms = true
                 member: member.to_string(),
             }),
             ScheduledSessionAction::Prompt {
-                prompt: meerkat_core::ContentInput::Text("the schedule expired".to_string()),
+                prompt: meerkat_core::ContentInput::Text(EXPIRY_WAKE_TEXT.to_string()),
                 system_prompt: None,
                 render_metadata: None,
                 skill_refs: Vec::new(),
@@ -9893,11 +9989,17 @@ comms = true
         }
 
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(
-            llm_calls.load(Ordering::SeqCst),
-            baseline_llm_calls,
-            "nothing reached the member"
+        let asked_since = llm_calls.load(Ordering::SeqCst) - baseline_llm_calls;
+        let fire_reached = reached_a_model(asked, FIRE_TEXT);
+        let wake_reached = reached_a_model(asked, EXPIRY_WAKE_TEXT);
+        println!(
+            "ROW: the fire and the expiry wake for {member}, which the read could not decide, \
+             were deferred; the model was asked {asked_since} times since; the fire's text \
+             reached a model request: {fire_reached}; the wake's text reached one: {wake_reached}"
         );
+        assert_eq!(asked_since, 0, "nothing asked the member's model");
+        assert!(!fire_reached, "the fire's text reached no model request");
+        assert!(!wake_reached, "the wake's text reached no model request");
     }
 
     /// The identity runtime's lane has a fire read before anything is
@@ -9912,6 +10014,7 @@ comms = true
             runtime,
             mut host,
             llm_calls,
+            asked,
             _temp_dir,
         } = created_member_host(mob_id).await;
         // A record that owes a first read cannot say who held a name, so
@@ -9919,7 +10022,14 @@ comms = true
         let cannot_say = crate::private_owners::PrivateOwners::default();
         let _owed = cannot_say.owe_a_first_read_in_tests();
         host.lane.fires = Some(fires_read_over(&cannot_say, mob_id));
-        a_lane_defers_what_its_read_cannot_decide(&host, mob_id, "sched-keeper", &llm_calls).await;
+        a_lane_defers_what_its_read_cannot_decide(
+            &host,
+            mob_id,
+            "sched-keeper",
+            &llm_calls,
+            &asked,
+        )
+        .await;
         runtime.shutdown().await;
     }
 
@@ -9936,45 +10046,47 @@ comms = true
             runtime,
             mut host,
             llm_calls,
+            asked,
             _temp_dir,
         } = created_member_host(mob_id).await;
-        let member = meerkat_mob::ids::AgentIdentity::from("digest-owner");
         runtime
             .spawn_many(vec![meerkat_mob::SpawnMemberSpec::new(
                 meerkat_mob::ProfileName::from("general"),
-                member.clone(),
+                meerkat_mob::ids::AgentIdentity::from("digest-owner"),
             )])
             .await
             .expect("spawn member");
-        // The member's kickoff turn asks its model too: it is settled before
-        // the row counts the model's calls.
-        host.lane
-            .handle
-            .wait_for_members_kickoff_complete(
-                std::slice::from_ref(&member),
-                Some(Duration::from_secs(30)),
-            )
-            .await
-            .expect("member kickoff should settle");
+        // The fixture's own identity runs a kickoff turn in the same mob; it
+        // is settled too, so no call of its model falls into the row's count.
+        kickoff_settled(&host, "sched-keeper").await;
         let cannot_say = crate::private_owners::PrivateOwners::default();
         let _owed = cannot_say.owe_a_first_read_in_tests();
         host.lane.fires = Some(fires_read_over(&cannot_say, mob_id));
-        a_lane_defers_what_its_read_cannot_decide(&host, mob_id, "digest-owner", &llm_calls).await;
+        a_lane_defers_what_its_read_cannot_decide(
+            &host,
+            mob_id,
+            "digest-owner",
+            &llm_calls,
+            &asked,
+        )
+        .await;
         runtime.shutdown().await;
     }
 
     /// The identity runtime's lane delivers a fire its read lets through:
     /// read against the launch's own record of who held each name, which
     /// follows the mob's journal, the fire reaches the member Core holds
-    /// for the identity.
+    /// for the identity: its delivery ends completed, and its text is in a
+    /// request the member's model was sent.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_identity_lane_delivers_a_fire_its_read_lets_through() {
         let mob_id = "schedule-created-read-through";
         let CreatedMemberHost {
             runtime,
             mut host,
-            llm_calls,
+            asked,
             _temp_dir,
+            ..
         } = created_member_host(mob_id).await;
         let owners = runtime.mob_runtime().private_owners().clone();
         // The launch's record reads its mob's journal in the background.
@@ -9987,9 +10099,8 @@ comms = true
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         host.lane.fires = Some(fires_read_over(&owners, mob_id));
-        let baseline_llm_calls = llm_calls.load(Ordering::SeqCst);
         let (occurrence, delivery) = a_fire_made_now();
-        let content = meerkat_core::ContentInput::Text("deliver".to_string());
+        let content = meerkat_core::ContentInput::Text(FIRE_TEXT.to_string());
 
         let dispatch = host
             .deliver_internal_member_prompt(
@@ -10010,13 +10121,18 @@ comms = true
             terminal.detail
         );
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while llm_calls.load(Ordering::SeqCst) <= baseline_llm_calls {
+        while !reached_a_model(&asked, FIRE_TEXT) {
             assert!(
                 std::time::Instant::now() < deadline,
-                "the fire reaches the identity's member"
+                "the fire's text reaches a request of the member's model"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        println!(
+            "ROW: the fire its read let through ended {:?}; its text reached a model request: {}",
+            terminal.phase,
+            reached_a_model(&asked, FIRE_TEXT)
+        );
         runtime.shutdown().await;
     }
 

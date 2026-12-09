@@ -202,6 +202,21 @@ pub(super) fn narration_text(
     }
 }
 
+/// The Failed narration of a worker whose turn completed without an answer
+/// while its work item was not closed as completed. Whether the worker acted
+/// before it ended is not known, so the sentence does not say the request
+/// could not be completed.
+pub(super) fn ended_without_answer_narration_text(title: &str) -> String {
+    format!("Voice request \"{title}\" ended without an answer; it may have acted before it ended.")
+}
+
+/// Stands in for the answer of a worker that ended its turn without one
+/// after its work item was closed as completed: the work was done, and this
+/// sentence is released as its result.
+pub(super) fn completed_without_answer_result_text(title: &str) -> String {
+    format!("Voice request \"{title}\" was completed; the worker gave no further answer.")
+}
+
 /// Briefing appended to a live delegation fork's instructions. It names the
 /// item the fork already holds and the exact tool calls for completion and
 /// for waiting on a sibling. No fork ever decides scheduling by reading
@@ -1234,6 +1249,34 @@ mod tests {
             narration_text(LiveDelegationNarrationKind::Failed, title, 0, &[], false),
             "Voice request \"book the \"late\" flight\" could not be completed."
         );
+        assert_eq!(
+            ended_without_answer_narration_text(title),
+            "Voice request \"book the \"late\" flight\" ended without an answer; it may have acted before it ended."
+        );
+        assert_eq!(
+            completed_without_answer_result_text(title),
+            "Voice request \"book the \"late\" flight\" was completed; the worker gave no further answer."
+        );
+    }
+
+    /// The two sentences for a worker that ended without an answer follow the
+    /// narrations' rules: one line, no read-back clause, no delegate named.
+    /// Neither says the request could not be completed.
+    #[test]
+    fn sentences_for_a_worker_without_an_answer_follow_the_narration_rules() {
+        let title = "write the ode";
+        for text in [
+            ended_without_answer_narration_text(title),
+            completed_without_answer_result_text(title),
+        ] {
+            assert!(!text.contains(RESULT_READ_BACK), "{text}");
+            assert!(!text.contains('\n'), "stays one line: {text}");
+            assert!(
+                !text.to_lowercase().contains("delegat"),
+                "names no delegate: {text}"
+            );
+            assert!(!text.contains("could not be completed"), "{text}");
+        }
     }
 
     /// Only the Completed narration, which precedes the result text, asks

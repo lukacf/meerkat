@@ -782,12 +782,16 @@ them.
   of its tool calls succeeded. The request then had no result to hand over:
   nothing was released and nothing was said, so the user heard the request
   acknowledged and then nothing, while the request was recorded as completed
-  with a result still to deliver. It now ends as a request that could not be
-  completed: the voice is told so in the words it already uses for a failed
-  request, a work item the worker left open is closed as failed, and
-  requests that waited on it are told it ended without a result. A worker
-  that hands its request back as blocked, or whose answer has text, is
-  treated as before.
+  with a result still to deliver. What follows now depends on the request's
+  work item. Where the worker closed it as completed, the work was done and
+  the request stays completed: the voice announces it as finished and gets
+  `Voice request "<title>" was completed; the worker gave no further
+  answer.` as its result, and so does a request that waited on it. In every
+  other case the request ends as failed: the voice is told `Voice request
+  "<title>" ended without an answer; it may have acted before it ended.`, a
+  work item the worker left open is closed as failed, and requests that
+  waited on it are told it ended without a result. A worker that hands its
+  request back as blocked, or whose answer has text, is treated as before.
 
 - The deferred catalog notice, and the typed delta beside it, name only tools
   offered to the model. A deferred-eligible tool whose audience leaves the

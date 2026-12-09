@@ -111,7 +111,8 @@ const AWAITING_PEER_HISTORY_PAGE: usize = 200;
 
 use schedule::{
     LIVE_DELEGATION_CHANNEL_WORKER_CAP, VoiceWorkGraph, VoiceWorkItem, WorkItemCloseOutcome,
-    WorkItemClosePhase, WorkItemDisposition, delegation_title_transcript, fork_work_instructions,
+    WorkItemClosePhase, WorkItemDisposition, completed_without_answer_result_text,
+    delegation_title_transcript, ended_without_answer_narration_text, fork_work_instructions,
     narration_text, narration_title, post_close_merge_text, post_close_request,
     task_after_failed_blockers, task_with_waited_results,
 };
@@ -6157,6 +6158,39 @@ impl ExperimentalLiveDelegationCoordinator {
         blockers: Vec<String>,
         explicit_block: bool,
     ) {
+        let text = narration_text(
+            kind,
+            &subject.title,
+            running_ahead,
+            &blockers,
+            explicit_block,
+        );
+        self.release_narration_on_held_lane(subject, kind, text)
+            .await;
+    }
+
+    /// The Failed narration of a worker whose turn completed without an
+    /// answer while its work item was not closed as completed. It is released
+    /// under the same Failed authority as any failed request, with the
+    /// sentence that holds whether or not the worker acted before it ended.
+    async fn narrate_ended_without_answer(&self, subject: NarrationSubject) {
+        let lane = Arc::clone(&subject.lane);
+        let _lane = lane.lock().await;
+        let text = ended_without_answer_narration_text(&subject.title);
+        self.release_narration_on_held_lane(&subject, LiveDelegationNarrationKind::Failed, text)
+            .await;
+    }
+
+    /// Release `text` as the narration of `kind` under generated authority,
+    /// for a caller that holds the channel's delegation append lane. The
+    /// machine authorizes the kind against the item's schedule state; the
+    /// sentence is the host's.
+    async fn release_narration_on_held_lane(
+        &self,
+        subject: &NarrationSubject,
+        kind: LiveDelegationNarrationKind,
+        text: String,
+    ) {
         // Lifecycle facts first: a stopped session or a channel that is no
         // longer this worker's active binding cannot grant narration
         // authority, and asking the machine anyway would only surface a
@@ -6180,13 +6214,6 @@ impl ExperimentalLiveDelegationCoordinator {
                 return;
             }
         };
-        let text = narration_text(
-            kind,
-            &subject.title,
-            running_ahead,
-            &blockers,
-            explicit_block,
-        );
         match subject
             .control
             .narrate_delegation(authority, subject.delegation.clone(), text)
@@ -7065,14 +7092,19 @@ impl ExperimentalLiveDelegationCoordinator {
                 self.schedule_result_delivery(Arc::clone(retained)).await;
             }
             LiveDelegationWorkerTerminalKind::Failed if !terminal.channel_closed => {
-                self.narrate(
-                    NarrationSubject::from_retained(retained),
-                    LiveDelegationNarrationKind::Failed,
-                    0,
-                    Vec::new(),
-                    false,
-                )
-                .await;
+                let subject = NarrationSubject::from_retained(retained);
+                if terminal.ended_without_answer {
+                    self.narrate_ended_without_answer(subject).await;
+                } else {
+                    self.narrate(
+                        subject,
+                        LiveDelegationNarrationKind::Failed,
+                        0,
+                        Vec::new(),
+                        false,
+                    )
+                    .await;
+                }
                 self.remove_retained_delegation(retained).await;
             }
             _ => {
@@ -8357,6 +8389,11 @@ struct RealizedDelegationTerminal {
     result_text: Option<String>,
     terminal_ineligible: bool,
     terminal: LiveDelegationWorkerTerminalKind,
+    /// The terminal is Failed because the worker's turn completed without an
+    /// answer while its work item was not closed as completed (see
+    /// [`worker_turn_without_answer`]). Its Failed narration says that the
+    /// request ended without an answer, not that it could not be completed.
+    ended_without_answer: bool,
     blockers: Vec<(meerkat::WorkItemId, String)>,
     explicit_block: bool,
     /// The provider channel unbound before the terminal could be recorded
@@ -8515,29 +8552,51 @@ where
     None
 }
 
+/// A worker's Mob bounded-turn terminal read against the WorkGraph item it
+/// worked on.
+struct ClassifiedWorkerTerminal {
+    terminal: LiveDelegationWorkerTerminalKind,
+    blockers: Vec<(meerkat::WorkItemId, String)>,
+    explicit_block: bool,
+    deferred_close: Option<DeferredWorkItemClose>,
+    /// The item was closed as completed when the worker's turn ended. False
+    /// for an item left open or closed otherwise, and when the delegation has
+    /// no item or the item's state could not be read.
+    item_completed: bool,
+}
+
+impl ClassifiedWorkerTerminal {
+    /// No WorkGraph fact is available: the Mob terminal stands alone.
+    fn mob_terminal_alone(terminal: LiveDelegationWorkerTerminalKind) -> Self {
+        Self {
+            terminal,
+            blockers: Vec::new(),
+            explicit_block: false,
+            deferred_close: None,
+            item_completed: false,
+        }
+    }
+}
+
 /// Combine the Mob bounded-turn terminal with the exact WorkGraph facts the
 /// worker left behind. Only statuses, edges, and readiness are read.
 async fn classify_worker_terminal(
     retained: &RetainedDelegation,
     mob_terminal: LiveDelegationWorkerTerminalKind,
     result_text: Option<&str>,
-) -> (
-    LiveDelegationWorkerTerminalKind,
-    Vec<(meerkat::WorkItemId, String)>,
-    bool,
-    Option<DeferredWorkItemClose>,
-) {
+) -> ClassifiedWorkerTerminal {
     let (Some(workgraph), Some(work)) = (retained.workgraph.as_ref(), retained.work.as_ref())
     else {
-        return (mob_terminal, Vec::new(), false, None);
+        return ClassifiedWorkerTerminal::mob_terminal_alone(mob_terminal);
     };
     let disposition = match workgraph.disposition_after_worker_turn(&work.id).await {
         Ok(disposition) => disposition,
         Err(error) => {
             tracing::warn!(%error, "voice work item state unavailable; using the Mob terminal alone");
-            return (mob_terminal, Vec::new(), false, None);
+            return ClassifiedWorkerTerminal::mob_terminal_alone(mob_terminal);
         }
     };
+    let item_completed = disposition == WorkItemDisposition::Completed;
     let close = |status: meerkat::WorkStatus, summary: Option<&str>| {
         Some(DeferredWorkItemClose {
             workgraph: workgraph.clone(),
@@ -8546,7 +8605,7 @@ async fn classify_worker_terminal(
             summary: summary.map(str::to_string),
         })
     };
-    match (mob_terminal, disposition) {
+    let (terminal, blockers, explicit_block, deferred_close) = match (mob_terminal, disposition) {
         (LiveDelegationWorkerTerminalKind::Completed, WorkItemDisposition::Completed) => (
             LiveDelegationWorkerTerminalKind::Completed,
             Vec::new(),
@@ -8599,6 +8658,13 @@ async fn classify_worker_terminal(
             };
             (terminal, Vec::new(), false, deferred)
         }
+    };
+    ClassifiedWorkerTerminal {
+        terminal,
+        blockers,
+        explicit_block,
+        deferred_close,
+        item_completed,
     }
 }
 
@@ -8632,16 +8698,45 @@ async fn realize_terminal(
         DelegationTurnTerminal::Completed(turn) => Some(turn.result().session_id().clone()),
         _ => None,
     };
-    let (classified, blockers, explicit_block, deferred_close) =
-        classify_worker_terminal(retained, mob_terminal, mob_result_text.as_deref()).await;
-    let (terminal_kind, deferred_close) =
-        worker_terminal_without_answer(classified, mob_result_text.as_deref(), deferred_close);
-    if terminal_kind != classified {
-        tracing::warn!(
-            operation_id = %admission.operation().operation_id(),
-            "live delegation worker completed its turn without an answer; the delegation ends failed"
-        );
-    }
+    let ClassifiedWorkerTerminal {
+        terminal: classified,
+        blockers,
+        explicit_block,
+        deferred_close,
+        item_completed,
+    } = classify_worker_terminal(retained, mob_terminal, mob_result_text.as_deref()).await;
+    let without_answer =
+        worker_turn_without_answer(classified, mob_result_text.as_deref(), item_completed);
+    let (terminal_kind, mob_result_text, deferred_close) = match without_answer {
+        None => (classified, mob_result_text, deferred_close),
+        Some(WorkerTurnWithoutAnswer::ItemCompleted) => {
+            tracing::warn!(
+                operation_id = %admission.operation().operation_id(),
+                "live delegation worker closed its work item as completed and ended without an answer; a host sentence is its result"
+            );
+            (
+                classified,
+                Some(completed_without_answer_result_text(&retained.title)),
+                deferred_close,
+            )
+        }
+        Some(WorkerTurnWithoutAnswer::ItemNotCompleted) => {
+            tracing::warn!(
+                operation_id = %admission.operation().operation_id(),
+                "live delegation worker completed its turn without an answer; the delegation ends failed"
+            );
+            (
+                LiveDelegationWorkerTerminalKind::Failed,
+                None,
+                deferred_close.map(|close| DeferredWorkItemClose {
+                    status: meerkat::WorkStatus::Failed,
+                    summary: None,
+                    ..close
+                }),
+            )
+        }
+    };
+    let ended_without_answer = without_answer == Some(WorkerTurnWithoutAnswer::ItemNotCompleted);
     tracing::info!(
         operation_id = %admission.operation().operation_id(),
         elapsed_since_terminal_ms = retained.elapsed_since_terminal_ms(),
@@ -8700,6 +8795,7 @@ async fn realize_terminal(
                 terminal_ineligible: result_text.is_none(),
                 result_text,
                 terminal: terminal_kind,
+                ended_without_answer,
                 blockers,
                 explicit_block,
                 channel_closed: false,
@@ -8708,16 +8804,19 @@ async fn realize_terminal(
             };
         }
     }
-    realize_terminal_after_channel_close(
-        coordinator,
-        retained,
-        terminal_kind,
-        blockers,
-        explicit_block,
-        mob_result_text,
-        deferred_close,
-    )
-    .await
+    RealizedDelegationTerminal {
+        ended_without_answer,
+        ..realize_terminal_after_channel_close(
+            coordinator,
+            retained,
+            terminal_kind,
+            blockers,
+            explicit_block,
+            mob_result_text,
+            deferred_close,
+        )
+        .await
+    }
 }
 
 /// The provider channel is gone. Release executor custody the way restart
@@ -8782,6 +8881,8 @@ async fn realize_terminal_after_channel_close(
         result_text,
         terminal_ineligible: true,
         terminal: terminal_kind,
+        // Set by `realize_terminal`, which ruled on the worker's turn.
+        ended_without_answer: false,
         blockers,
         explicit_block,
         channel_closed: true,
@@ -8790,36 +8891,46 @@ async fn realize_terminal_after_channel_close(
     }
 }
 
-/// A completed worker turn whose final answer holds no text gives its
-/// delegation no result: the agent loop accepts an empty last reply once a
-/// tool call of the run succeeded. Recorded Completed, the machine would hold
-/// a result as eligible that can never be released, and the delegation would
-/// end without a word to the voice. It ends Failed instead, so the machine
-/// authorizes the Failed narration, and a work item the worker left open
-/// closes Failed with it; an item the worker closed itself keeps its status.
-/// Every other terminal, a blocked hand-back among them, is classified before
-/// this rule and is unchanged by it.
-fn worker_terminal_without_answer(
+/// How a worker turn that completed without an answer ends its delegation.
+///
+/// The agent loop accepts an empty last reply once a tool call of the run
+/// succeeded, so a completed turn can carry no answer text. Recorded
+/// Completed with that blank text, the machine would hold a result as
+/// eligible that can never be released, and the delegation would end without
+/// a word to the voice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerTurnWithoutAnswer {
+    /// The work item was closed as completed: the work was done. The
+    /// delegation stays Completed, and one host sentence stands in for the
+    /// missing answer as its result, for the voice and for the requests that
+    /// waited on it.
+    ItemCompleted,
+    /// The work item was not closed as completed: it was left open, or the
+    /// delegation has no item, or the item's state could not be read. The
+    /// delegation ends Failed, so the machine authorizes the Failed
+    /// narration, and an item left open closes Failed with it. Whether the
+    /// worker acted before it ended is not known, and the narration says so.
+    ItemNotCompleted,
+}
+
+/// Only a Completed terminal whose answer holds no text is such a turn. Every
+/// other terminal, a blocked hand-back among them, is classified before this
+/// rule and is unchanged by it.
+fn worker_turn_without_answer(
     terminal: LiveDelegationWorkerTerminalKind,
     result_text: Option<&str>,
-    deferred_close: Option<DeferredWorkItemClose>,
-) -> (
-    LiveDelegationWorkerTerminalKind,
-    Option<DeferredWorkItemClose>,
-) {
+    item_completed: bool,
+) -> Option<WorkerTurnWithoutAnswer> {
     if terminal != LiveDelegationWorkerTerminalKind::Completed
         || result_text.is_some_and(|text| !text.trim().is_empty())
     {
-        return (terminal, deferred_close);
+        return None;
     }
-    (
-        LiveDelegationWorkerTerminalKind::Failed,
-        deferred_close.map(|close| DeferredWorkItemClose {
-            status: meerkat::WorkStatus::Failed,
-            summary: None,
-            ..close
-        }),
-    )
+    Some(if item_completed {
+        WorkerTurnWithoutAnswer::ItemCompleted
+    } else {
+        WorkerTurnWithoutAnswer::ItemNotCompleted
+    })
 }
 
 fn retain_terminal_result(
@@ -10717,27 +10828,33 @@ mod tests {
         );
     }
 
-    /// Only a completed worker turn without answer text becomes a failed
-    /// delegation: a completed turn that carries an answer and every other
-    /// terminal, a blocked hand-back among them, keep their class whatever
-    /// their text.
+    /// Only a completed worker turn without answer text is ruled on, and by
+    /// its work item alone: closed as completed, the delegation stays
+    /// completed; otherwise it ends failed. A completed turn that carries an
+    /// answer and every other terminal, a blocked hand-back among them, keep
+    /// their class whatever their text and whatever the item.
     #[test]
-    fn worker_terminal_without_answer_fails_only_a_completed_turn() {
+    fn worker_terminal_without_answer_follows_its_work_item() {
         use LiveDelegationWorkerTerminalKind as Kind;
-        for (terminal, text, expected) in [
-            (Kind::Completed, Some(""), Kind::Failed),
-            (Kind::Completed, Some(" \n"), Kind::Failed),
-            (Kind::Completed, None, Kind::Failed),
-            (Kind::Completed, Some("the answer"), Kind::Completed),
-            (Kind::Blocked, Some(""), Kind::Blocked),
-            (Kind::Cancelled, Some(""), Kind::Cancelled),
-            (Kind::Failed, None, Kind::Failed),
+        use WorkerTurnWithoutAnswer::{ItemCompleted, ItemNotCompleted};
+        for (terminal, text, item_completed, expected) in [
+            (Kind::Completed, Some(""), false, Some(ItemNotCompleted)),
+            (Kind::Completed, Some(" \n"), false, Some(ItemNotCompleted)),
+            (Kind::Completed, None, false, Some(ItemNotCompleted)),
+            (Kind::Completed, Some(""), true, Some(ItemCompleted)),
+            (Kind::Completed, Some(" \n"), true, Some(ItemCompleted)),
+            (Kind::Completed, None, true, Some(ItemCompleted)),
+            (Kind::Completed, Some("the answer"), false, None),
+            (Kind::Completed, Some("the answer"), true, None),
+            (Kind::Blocked, Some(""), false, None),
+            (Kind::Cancelled, Some(""), false, None),
+            (Kind::Failed, None, false, None),
+            (Kind::Failed, None, true, None),
         ] {
-            let (classified, close) = worker_terminal_without_answer(terminal, text, None);
-            assert_eq!(classified, expected, "{terminal:?} with {text:?}");
-            assert!(
-                close.is_none(),
-                "no work item close is invented for {terminal:?}"
+            assert_eq!(
+                worker_turn_without_answer(terminal, text, item_completed),
+                expected,
+                "{terminal:?} with {text:?}, item completed: {item_completed}"
             );
         }
     }

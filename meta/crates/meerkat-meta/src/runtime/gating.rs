@@ -3857,4 +3857,33 @@ mod pending_limit_tests {
             "one end is told: the escalated request's"
         );
     }
+
+    /// The bound is on growth. An entry under an id that already waits is
+    /// that request restated, not another one: at the bound it is taken,
+    /// it replaces what was held under the id, and as many requests wait
+    /// as before.
+    #[test]
+    fn an_entry_under_an_id_that_waits_is_taken_at_the_bound() {
+        let mut owner = owner();
+        let held = pend(&mut owner, GATING_PENDING_MAX_RETAINED);
+        let mut restated = by_hand(&mut owner, &held[0]);
+        restated.action = "Deploy 0, restated".to_string();
+
+        let _ = owner.upsert_gating_pending_entry(restated);
+
+        let waits = owner.list_gating_pending();
+        let mut ids: Vec<String> = waits.iter().map(|entry| entry.pending_id.clone()).collect();
+        ids.sort();
+        let mut expected = held.clone();
+        expected.sort();
+        assert_eq!(ids, expected, "the same requests wait, and as many");
+        let under_the_id = waits
+            .iter()
+            .find(|entry| entry.pending_id == held[0])
+            .expect("the request still waits");
+        assert_eq!(
+            under_the_id.action, "Deploy 0, restated",
+            "the entry replaced what was held under its id"
+        );
+    }
 }

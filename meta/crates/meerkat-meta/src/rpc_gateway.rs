@@ -36801,6 +36801,67 @@ mod steward_promotion_gate_tests {
         let _ = launch.shut_down().await;
     }
 
+    /// The same end, read at a start. A gateway that went down behind an
+    /// escalation that left no successor finds that end in the audit its
+    /// gating state kept, with nothing to follow, and settles the
+    /// promotion as a steward that listens does: expired, nothing
+    /// published, the note left where it was.
+    ///
+    /// No door makes such an end, so the row writes it into the stored
+    /// state: it takes a real escalation and removes its successor, as the
+    /// gating owner leaves the state where it had no place for one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_escalation_that_left_no_successor_is_expired_at_the_next_start() {
+        let launch = Launch::start(State::new(), json!({}), Steward::NotListening).await;
+        launch
+            .runtime
+            .set_gating_escalation_routes(crate::runtime::GatingEscalationRoutes {
+                default: Some(APPROVER.to_string()),
+                ..Default::default()
+            })
+            .await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        let escalated = launch.decide(&pending_id, OTHER, "escalate").await;
+        let successor = escalated["result"]["next_pending_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the escalation names its successor: {escalated}"))
+            .to_string();
+        launch.nothing_applied(&pending_id, &note).await;
+        let state = launch.shut_down().await;
+
+        let mut stored = state.gating_state().await;
+        stored
+            .pending
+            .retain(|request| request.pending_id != successor);
+        stored
+            .audit
+            .retain(|row| row.pending_id.as_deref() != Some(successor.as_str()));
+        let escalation = stored_row(&stored, "escalation_decided", &pending_id);
+        stored.audit[escalation].outcome = crate::runtime::GatingOutcome::SafeDraft;
+        stored.audit[escalation].detail["next_pending_id"] = Value::Null;
+        stored.audit[escalation].detail["successor_refused"] = json!("pending_limit_reached");
+        state.store_gating_state(Some(&stored)).await;
+
+        let launch = Launch::start(state, json!({}), Steward::Listening).await;
+        assert_eq!(
+            launch.promotion(&pending_id),
+            "expired",
+            "nobody denied the promotion"
+        );
+        assert_eq!(launch.settled_at_start, 1);
+        assert!(launch.pending().await.is_empty(), "no gate waits");
+        assert!(
+            launch.shared_titles().await.is_empty(),
+            "nothing is published"
+        );
+        assert!(matches!(
+            launch.record(&note).await.status,
+            RecordStatus::Quarantined { .. }
+        ));
+        let _ = launch.shut_down().await;
+    }
+
     /// The host reads the promotions that wait with what it takes to judge
     /// each: the gate's id, approver and deadline, where the promotion
     /// would be published, the steward's rationale, and the source whole:

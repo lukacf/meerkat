@@ -4563,13 +4563,15 @@ const DOCUMENTED_CANDIDATE_WRITES: &[DocumentedCandidateWrite] = &[
         path: "*-shm",
         table: "",
         reason: "the shared-memory sidecar of a SQLite file in WAL mode: every connection that \
-                 opens the file makes or rewrites it, a reader's too, and it holds no row",
+                 opens the file makes or rewrites it, a reader's too, the last connection to \
+                 close the file removes it, and it holds no row",
     },
     DocumentedCandidateWrite {
         path: "*-wal",
         table: "",
         reason: "the write-ahead sidecar of a SQLite file in WAL mode: opening the file makes \
-                 it, and a row it holds shows as a row of its table",
+                 it, the last connection to close the file removes it, and a row it holds \
+                 shows as a row of its table",
     },
 ];
 
@@ -4630,8 +4632,9 @@ const MARKDOWN_MEMORY_FILE: &str = "agent-memory/default/agent%3Aspecialist.md";
 /// stores as that launch would have left it: one of the two pending
 /// approvals past its deadline, the mob event cursor before the journaled
 /// retirement with the retired member's idle-retire opt-in still stored, a
-/// memory file of an earlier release not yet imported, and a staged memory
-/// batch older than the store keeps one.
+/// memory file of an earlier release not yet imported, a staged memory
+/// batch older than the store keeps one, and an identity intent row in the
+/// mob store that Core cannot read.
 fn leave_work_for_the_next_start(state: &Path) -> String {
     let retirement = journaled_retirement(state);
     let metadata = rusqlite::Connection::open(state.join("meta_metadata.sqlite3"))
@@ -4707,6 +4710,22 @@ fn leave_work_for_the_next_start(state: &Path) -> String {
             [],
         )
         .expect("store an aged staged batch");
+
+    // An identity intent row Core cannot read, as a mob store written by a
+    // later release, or damaged in place, holds one. Core's actor records
+    // for such a row that it cannot repair it. A candidate's actor
+    // reconciles no identity intent, so it records nothing: a row it added
+    // to the mob store's identity tables would show in the comparison of
+    // the whole directory.
+    let mob =
+        rusqlite::Connection::open(state.join("event_log.sqlite3")).expect("open the mob store");
+    mob.execute(
+        "INSERT INTO mob_identity_intents (mob_id, agent_identity, record_json) \
+         VALUES (?1, 'agent:unreadable-intent', X'6e6f74206a736f6e')",
+        [MOB_ID],
+    )
+    .expect("store an identity intent row that is not JSON");
+    drop(mob);
     overdue
 }
 
@@ -4717,9 +4736,9 @@ fn leave_work_for_the_next_start(state: &Path) -> String {
 /// member its roster dropped, two pending approvals of which one is past
 /// its deadline, mob events it was not shown and the idle-retire opt-in of
 /// the member they retire, Console frames of the members' turns, a memory
-/// record, a memory file of an earlier release, an aged staged batch, and
-/// the tool record of a member built with the tool of the host's agent
-/// customizer.
+/// record, a memory file of an earlier release, an aged staged batch, an
+/// identity intent row Core cannot read, and the tool record of a member
+/// built with the tool of the host's agent customizer.
 /// The candidate is started by the gateway's own launch, answers its reads
 /// (a recall of the kept memory record and the manifest of a realm no
 /// launch wrote among them) and is stopped. Every file of the directory and

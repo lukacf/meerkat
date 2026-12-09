@@ -1269,6 +1269,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - This holds for the store a gateway opens, for the store the library
     builder opens, and for a store a host opened itself and handed to a
     candidate launch.
+- What a candidate launch still changes in the state directory is the
+  `-shm` and `-wal` files beside a SQLite store: its connection may make or
+  rewrite them and, at its close, remove them. The store's tables are
+  unchanged. A test compares every file and every table of a state
+  directory before and after a candidate launch and allows these files
+  only; the directory holds an identity intent row Core cannot read, about
+  which a candidate's actor records nothing (see the Core entry on a
+  candidate launch's identity intents).
 
 ### Security
 

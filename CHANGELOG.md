@@ -1302,6 +1302,30 @@ them.
   too, and the mob cannot tell the two apart: for such a member the line
   is the INFO one until the member is woken.
 
+- MCP over stdio: a tool call whose answer this host cannot decode fails at
+  once. Such an answer was refused with a parse error written back to the
+  server, and the call it answered kept waiting: the model was told a
+  timeout at the tool's time limit (`[tools] default_timeout`, ten minutes
+  unless configured), although the server had answered. The call now ends
+  as a failed tool call with a fixed text, which says that this host could
+  not read the server's answer and that whatever the call did stands.
+  Nothing of the answer is in the error or in a log line, nothing is
+  written back to the server, and the connection goes on serving. An answer
+  in which an object uses a key that begins with `$serde_json::private::`,
+  the namespace the JSON layer keeps for itself, is not decoded at all and
+  ends its call the same way. An answer to the handshake or to tool
+  discovery that this host does not decode fails the setup at once, and
+  the setup failure of a stdio server reports it as a protocol error. A
+  line that names no request this host can end (a line that is no JSON, a
+  request id that is neither an integer nor a string, a request or a
+  notification of the server's own) is refused with a parse error as
+  before and ends no call. The first such line of a connection is now
+  logged as a warning with the server's name and the line's size, and
+  nothing of the line; later ones are logged at debug, as all of them were.
+  Servers reached over streamable HTTP or SSE are not changed. For a Rust
+  host, `ReservedJsonKey::in_request_bytes` (`meerkat-core`) is new: the
+  check for such a key in the bytes of JSON text, before the text is parsed.
+
 - Destroying a session whose runtime registration holds no runtime binding
   no longer announces a destroyed runtime. `MeerkatMachine` answered
   `Destroy` with a `RuntimeDestroyed` effect whether or not the registration

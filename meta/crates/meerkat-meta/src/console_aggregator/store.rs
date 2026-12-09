@@ -7,9 +7,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
 use super::types::{
-    AppendDisposition, AppendOutcome, ConsoleCursor, ConsoleDeltaCompaction, ConsoleFrame,
-    ConsoleFrameSource, ConsoleFrameSourceKind, ConsoleFrameStatus, ConsoleTimelineMode,
-    ConsoleTimelinePage, ConsoleTimelineQuery, ConsoleTimelineWindowPage,
+    AppendDisposition, AppendOutcome, ConsoleCursor, ConsoleDeltaCompaction, ConsoleDeltaKind,
+    ConsoleFrame, ConsoleFrameSource, ConsoleFrameSourceKind, ConsoleFrameStatus,
+    ConsoleTimelineMode, ConsoleTimelinePage, ConsoleTimelineQuery, ConsoleTimelineWindowPage,
     ConsoleTimelineWindowQuery, NewConsoleFrame, streamed_block_payload,
 };
 use super::{OperationServesTheDefaultMobAlone, SendState, SendTransition};
@@ -286,6 +286,21 @@ fn timeline_page_sql(
     sql.push_str(&next_param.to_string());
     sql
 }
+
+/// The frames of one member (`?1` its identity, `?2` its mob) at or below a
+/// cursor (`?3`), counted: the member's index answers it without reading a
+/// frame (`idx_console_frames_mob_identity_cursor` on a log with the mob
+/// column, `idx_console_frames_identity_cursor` on one without). The
+/// statement names the frame's mob column by [`with_member_sql`]'s
+/// placeholder.
+const MEMBER_FRAMES_THROUGH: &str = "SELECT COUNT(*) FROM console_frames
+     WHERE identity = ?1 AND {mob} = ?2 AND cursor_seq <= ?3";
+
+/// [`MEMBER_FRAMES_THROUGH`] without the member's streamed delta rows (`?4`
+/// and `?5`, the two delta kinds): each of the member's rows is read for
+/// its kind.
+const MEMBER_FRAMES_THROUGH_WITHOUT_DELTAS: &str = "SELECT COUNT(*) FROM console_frames
+     WHERE identity = ?1 AND {mob} = ?2 AND cursor_seq <= ?3 AND kind NOT IN (?4, ?5)";
 
 /// One member's newest activity time: a walk of the member's own frames,
 /// newest first, that stops at the first acting frame, never a scan of the
@@ -652,7 +667,41 @@ pub trait ConsoleLogStore: Send + Sync {
     /// so may removing superseded delta rows
     /// ([`Self::compact_message_deltas`]): no prefix reuse depends on them.
     /// Stores without this guarantee return None, disabling prefix reuse.
+    ///
+    /// A store may move it more often than frames went: a SQLite log moves
+    /// it at every commit of another connection, whatever that commit
+    /// stored. A reader that finds it moved asks
+    /// [`Self::member_frames_through`] whether the frames it read stand.
     async fn history_prefix_revision(&self) -> ConsoleLogResult<Option<String>> {
+        Ok(None)
+    }
+
+    /// How many frames of one member the log holds at or below `through`:
+    /// the member `identity` of the mob `mob_id` (none: the host's default
+    /// mob), with its streamed delta rows or, when `with_streamed_deltas`
+    /// is false, without them (the rows [`Self::compact_message_deltas`]
+    /// may remove).
+    ///
+    /// It is asked by a reader that read those frames while
+    /// [`Self::history_prefix_revision`] answered `since` and finds another
+    /// revision now. The log gives a new frame a cursor above every cursor
+    /// it gave before, so no frame appears at or below `through`: a count
+    /// that is still the reader's own says none went, and the reader keeps
+    /// its place and reads only behind it.
+    ///
+    /// None when the store cannot vouch for that: it does not count by
+    /// member, or frames were removed or cursors given out again through it
+    /// since `since` (its frames were cleared, a mob's frames were removed).
+    /// The reader then reads the member's frames from the first, as it does
+    /// for a store that keeps this default.
+    async fn member_frames_through(
+        &self,
+        _since: &str,
+        _mob_id: Option<&meerkat_mob::MobId>,
+        _identity: &str,
+        _through: &ConsoleCursor,
+        _with_streamed_deltas: bool,
+    ) -> ConsoleLogResult<Option<u64>> {
         Ok(None)
     }
 
@@ -1397,6 +1446,41 @@ impl ConsoleLogStore for InMemoryConsoleLogStore {
             .lock()
             .map_err(|_| boxed_error("console log lock poisoned"))?;
         Ok(Some(state.prefix_revision.to_string()))
+    }
+
+    async fn member_frames_through(
+        &self,
+        since: &str,
+        mob_id: Option<&meerkat_mob::MobId>,
+        identity: &str,
+        through: &ConsoleCursor,
+        with_streamed_deltas: bool,
+    ) -> ConsoleLogResult<Option<u64>> {
+        let through = cursor_seq(through)?;
+        let mob = self.default_mob.stored(mob_id);
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| boxed_error("console log lock poisoned"))?;
+        // This log's revision moves only when its frames are cleared, after
+        // which cursors are given out again, or a mob's frames are removed:
+        // no count stands across either.
+        if since != state.prefix_revision.to_string() {
+            return Ok(None);
+        }
+        let Some(seqs) = state.identity_to_seqs.get(identity) else {
+            return Ok(Some(0));
+        };
+        let frames = seqs
+            .range(..=through)
+            .filter_map(|seq| state.frames.get(seq))
+            .filter(|frame| {
+                frame_is_of_mob(frame, mob)
+                    && (with_streamed_deltas
+                        || ConsoleDeltaKind::of_delta_frame_kind(&frame.kind).is_none())
+            })
+            .count();
+        Ok(Some(frames as u64))
     }
 
     async fn clear_frames(&self) -> ConsoleLogResult<()> {
@@ -2685,6 +2769,60 @@ impl ConsoleLogStore for SqliteConsoleLogStore {
             .lock()
             .map_err(|_| boxed_error("console prefix revision lock poisoned"))?;
         Ok(Some(format!("{local_revision}:{external_revision}")))
+    }
+
+    async fn member_frames_through(
+        &self,
+        since: &str,
+        mob_id: Option<&meerkat_mob::MobId>,
+        identity: &str,
+        through: &ConsoleCursor,
+        with_streamed_deltas: bool,
+    ) -> ConsoleLogResult<Option<u64>> {
+        let through = cursor_seq_i64(through)?;
+        let _fence = self.operation_fence()?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| boxed_error("console log lock poisoned"))?;
+        refuse_a_later_version(&conn)?;
+        // The revision is this store's own id and the file's data version
+        // ([`Self::history_prefix_revision`]). The own id moves when this
+        // store clears its frames, after which cursors are given out again,
+        // or removes a mob's: no count stands across either. The data
+        // version moves at a commit of another connection, and the counts
+        // below are what tells whether that commit took a frame.
+        {
+            let own = self
+                .prefix_revision
+                .lock()
+                .map_err(|_| boxed_error("console prefix revision lock poisoned"))?;
+            if since.split_once(':').map(|(own_then, _)| own_then) != Some(own.to_string().as_str())
+            {
+                return Ok(None);
+            }
+        }
+        let mob = mob_column(self.default_mob.stored(mob_id));
+        let frames: rusqlite::Result<i64> = if with_streamed_deltas {
+            with_member_sql(&conn, MEMBER_FRAMES_THROUGH, |sql| {
+                conn.prepare_cached(sql)?
+                    .query_row(params![identity, mob, through], |row| row.get(0))
+            })
+        } else {
+            with_member_sql(&conn, MEMBER_FRAMES_THROUGH_WITHOUT_DELTAS, |sql| {
+                conn.prepare_cached(sql)?.query_row(
+                    params![
+                        identity,
+                        mob,
+                        through,
+                        ConsoleDeltaKind::Text.delta_frame_kind(),
+                        ConsoleDeltaKind::Reasoning.delta_frame_kind(),
+                    ],
+                    |row| row.get(0),
+                )
+            })
+        };
+        Ok(u64::try_from(frames.map_err(into_boxed)?).ok())
     }
 
     async fn compact_message_deltas(
@@ -5796,6 +5934,163 @@ mod tests {
             !plan.contains("temp b-tree"),
             "the index order must serve the read without a sort; plan was: {plan}"
         );
+    }
+
+    /// The count of a member's frames up to a cursor is answered by the
+    /// member's index alone, on a log with the mob column and on one
+    /// without: no frame is read for it. The count without the streamed
+    /// delta rows seeks the same index and reads the member's frames for
+    /// their kind.
+    #[test]
+    fn the_count_of_a_members_frames_seeks_the_members_index() {
+        for (keyed, index) in [
+            (true, "idx_console_frames_mob_identity_cursor"),
+            (false, "idx_console_frames_identity_cursor"),
+        ] {
+            let mut conn = Connection::open_in_memory().expect("sqlite");
+            let tx = conn.transaction().expect("transaction");
+            if keyed {
+                initialize_v4_console_schema(&tx).expect("the schema of version 4");
+            } else {
+                initialize_v3_console_schema(&tx).expect("the schema of version 3");
+            }
+            tx.commit().expect("commit");
+            let plan_of = |sql: &str, values: &[&dyn rusqlite::ToSql]| {
+                conn.prepare(&format!(
+                    "EXPLAIN QUERY PLAN {}",
+                    render_member_sql(sql, keyed)
+                ))
+                .expect("prepare query plan")
+                .query_map(values, |row| row.get::<_, String>(3))
+                .expect("run query plan")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("collect query plan")
+                .join("\n")
+                .to_lowercase()
+            };
+            let plan = plan_of(MEMBER_FRAMES_THROUGH, &[&"alice", &"", &5_i64]);
+            assert!(
+                plan.contains(&format!("covering index {index}")),
+                "the count must be answered by the member's index alone; plan was: {plan}"
+            );
+            let plan = plan_of(
+                MEMBER_FRAMES_THROUGH_WITHOUT_DELTAS,
+                &[&"alice", &"", &5_i64, &"text_delta", &"reasoning_delta"],
+            );
+            assert!(
+                plan.contains(index),
+                "the count without delta rows must seek the member's index; plan was: {plan}"
+            );
+        }
+    }
+
+    /// What [`ConsoleLogStore::member_frames_through`] answers: the member's
+    /// frames at or below the cursor, of that member's mob alone, with the
+    /// streamed delta rows or without; the same after another connection's
+    /// commit moved the revision; and nothing once the store's own frames
+    /// were cleared or a mob's frames removed through it, for the revision
+    /// read before.
+    #[tokio::test]
+    async fn the_count_of_a_members_frames_stands_while_the_store_removed_none() {
+        async fn through(
+            store: &dyn ConsoleLogStore,
+            since: &str,
+            mob: Option<&str>,
+            cursor: u64,
+            with_streamed_deltas: bool,
+        ) -> Option<u64> {
+            store
+                .member_frames_through(
+                    since,
+                    mob.map(meerkat_mob::MobId::from).as_ref(),
+                    "alice",
+                    &ConsoleCursor::from_seq(cursor),
+                    with_streamed_deltas,
+                )
+                .await
+                .expect("count")
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("console.sqlite");
+        let sqlite = SqliteConsoleLogStore::open(&path).expect("open");
+        let memory = InMemoryConsoleLogStore::new();
+        for store in [&sqlite as &dyn ConsoleLogStore, &memory] {
+            for at in 1..=3 {
+                store
+                    .append_if_absent(member_keyed_frame(&format!("own-{at}"), None, at))
+                    .await
+                    .expect("append");
+            }
+            let mut delta = member_keyed_frame("own-delta", None, 4);
+            delta.kind = ConsoleDeltaKind::Text.delta_frame_kind().to_string();
+            delta.source.kind = ConsoleFrameSourceKind::ConsoleEvent;
+            store.append_if_absent(delta).await.expect("append");
+            store
+                .append_if_absent(member_keyed_frame("second-1", Some("second"), 5))
+                .await
+                .expect("append");
+            let since = store
+                .history_prefix_revision()
+                .await
+                .expect("revision")
+                .expect("a revision");
+            assert_eq!(through(store, &since, None, 2, true).await, Some(2));
+            assert_eq!(through(store, &since, None, 5, true).await, Some(4));
+            assert_eq!(through(store, &since, None, 5, false).await, Some(3));
+            assert_eq!(
+                through(store, &since, Some("second"), 5, true).await,
+                Some(1)
+            );
+        }
+
+        // A commit of another connection moves the SQLite log's revision
+        // and takes no frame: the count stands for the revision read before.
+        let since = sqlite
+            .history_prefix_revision()
+            .await
+            .expect("revision")
+            .expect("a revision");
+        SqliteConsoleLogStore::open(&path)
+            .expect("a second connection")
+            .append_if_absent(member_keyed_frame("own-5", None, 6))
+            .await
+            .expect("append");
+        assert_ne!(
+            sqlite.history_prefix_revision().await.expect("revision"),
+            Some(since.clone()),
+            "precondition: the other connection's commit moved the revision"
+        );
+        assert_eq!(through(&sqlite, &since, None, 5, true).await, Some(4));
+        assert_eq!(through(&sqlite, &since, None, 6, true).await, Some(5));
+
+        for store in [&sqlite as &dyn ConsoleLogStore, &memory] {
+            let since = store
+                .history_prefix_revision()
+                .await
+                .expect("revision")
+                .expect("a revision");
+            store
+                .remove_frames_of_mob(&meerkat_mob::MobId::from("second"))
+                .await
+                .expect("remove a mob's frames");
+            assert_eq!(
+                through(store, &since, None, 5, true).await,
+                None,
+                "no count stands across a removal through the store"
+            );
+            let since = store
+                .history_prefix_revision()
+                .await
+                .expect("revision")
+                .expect("a revision");
+            assert_eq!(through(store, &since, None, 5, true).await, Some(4));
+            store.clear_frames().await.expect("clear");
+            assert_eq!(
+                through(store, &since, None, 5, true).await,
+                None,
+                "no count stands across a clear: cursors are given out again"
+            );
+        }
     }
 
     /// On a log at schema version 4 the last-activity walk reads a member

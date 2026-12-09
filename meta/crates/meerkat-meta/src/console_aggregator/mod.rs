@@ -8307,6 +8307,14 @@ struct RuntimeNoticeObservation {
     verified_settled_digest: Option<String>,
     retained_bytes: usize,
     frontier_anchor: Option<(String, String)>,
+    /// How many frames of the member the scans read at or below
+    /// `observed_through`, of every session and kind: what the log is asked
+    /// to count when its revision moves ([`member_frames_stand`]).
+    member_frames: u64,
+    /// Those of `member_frames` that are no streamed delta rows. The
+    /// console's own compaction removes delta rows from below a place
+    /// without moving the revision, so only this count is held to.
+    member_frames_without_deltas: u64,
     restoration_search: Option<HistoryRestorationSearch>,
     /// The mob the observed member is of when its registration is the
     /// console events of a mob beside the host's default mob
@@ -8338,6 +8346,8 @@ impl Default for RuntimeNoticeObservation {
             verified_settled_digest: None,
             retained_bytes: 0,
             frontier_anchor: None,
+            member_frames: 0,
+            member_frames_without_deltas: 0,
             restoration_search: None,
             mob_id: None,
         }
@@ -8779,6 +8789,67 @@ mod session_pass_floors {
     }
 }
 
+/// Whether the frames of the member `identity` of the mob `mob` that
+/// `observation` folded all stand, though the log's revision is no longer
+/// the one they were read under (`observation.prefix_revision`).
+///
+/// The log gives a new frame a cursor above every cursor it gave before, so
+/// no frame appears at or below the place, `observed_through`, and a frame
+/// below it can only go. The log counts the member's frames up to the place
+/// by the member's index: the count the scans made says none went. A lower
+/// count can be the console's own compaction, which removes a streamed
+/// block's delta rows from below a place and moves no revision; then the
+/// frames that are no delta rows are counted, and when those all stand the
+/// place does: the fold keeps nothing of a delta row but a frontier, and a
+/// delta row it holds as its anchor is looked for where the place is
+/// taken up again.
+///
+/// False for a log that does not answer: one that cannot count by member,
+/// and one whose frames were cleared or removed through it since, after
+/// which a cursor can be given out again. The place is then dropped and the
+/// member's frames are read from the first, as they were at every moved
+/// revision before. Not told by any count: a frame rewritten in place by
+/// another holder of the log, which no revision of the console's own
+/// connection tells either.
+async fn member_frames_stand(
+    inner: &AggregatorInner,
+    mob: Option<&meerkat_mob::MobId>,
+    identity: &str,
+    observation: &mut RuntimeNoticeObservation,
+) -> ConsoleLogResult<bool> {
+    let Some(since) = observation.prefix_revision.clone() else {
+        return Ok(false);
+    };
+    // Nothing was read: there is no place to keep.
+    if observation.observed_through == 0 {
+        return Ok(false);
+    }
+    let through = ConsoleCursor::from_seq(observation.observed_through);
+    let Some(frames) = inner
+        .store
+        .member_frames_through(&since, mob, identity, &through, true)
+        .await?
+    else {
+        return Ok(false);
+    };
+    if frames == observation.member_frames {
+        return Ok(true);
+    }
+    if frames > observation.member_frames {
+        return Ok(false);
+    }
+    let without_deltas = inner
+        .store
+        .member_frames_through(&since, mob, identity, &through, false)
+        .await?;
+    if without_deltas != Some(observation.member_frames_without_deltas) {
+        return Ok(false);
+    }
+    // The delta rows that went are counted no more.
+    observation.member_frames = frames;
+    Ok(true)
+}
+
 async fn observe_runtime_notice_attempts(
     inner: &AggregatorInner,
     runtime_key: &str,
@@ -8828,10 +8899,16 @@ async fn observe_runtime_notice_attempts_with_cache(
     } else {
         observation.observed_through == 0
     };
+    // A revision that moved does not say the member's frames below the
+    // place went: a commit of another connection moves a SQLite log's
+    // revision whatever it stored. The log is asked for the count of the
+    // member's frames up to the place, and the place is kept when they all
+    // stand; a log that cannot answer costs the place, as before.
     if observation.observed_through > observed_through
         || !anchor_valid
         || prefix_revision.is_none()
-        || observation.prefix_revision != prefix_revision
+        || (observation.prefix_revision != prefix_revision
+            && !member_frames_stand(inner, mob.as_ref(), identity, &mut observation).await?)
     {
         observation = RuntimeNoticeObservation::default();
     }
@@ -8891,6 +8968,12 @@ async fn observe_runtime_notice_attempts_with_cache(
                 .seq()
                 .is_some_and(|seq| seq <= observed_through)
             {
+                // Every frame of the member at or below the place, counted
+                // as the log counts them ([`member_frames_stand`]).
+                observation.member_frames += 1;
+                if ConsoleDeltaKind::of_delta_frame_kind(&frame.kind).is_none() {
+                    observation.member_frames_without_deltas += 1;
+                }
                 let anchor = Some((frame.dedupe_key.clone(), frame.id.clone()));
                 if delta_compaction::is_compactable_delta_row(&frame) {
                     fallback_anchor = anchor;
@@ -9012,11 +9095,22 @@ async fn observe_runtime_notice_attempts_with_cache(
     if observation.frontier_anchor.is_none() {
         observation.frontier_anchor = fallback_anchor;
     }
-    if inner.store.history_prefix_revision().await? != prefix_revision {
-        return Err(HistoryPassRunAgain(
-            "console history prefix changed during assistant history observation; retry required",
-        )
-        .into());
+    // The revision moved while the scan read: the scan stands when every
+    // frame of the member it read still does (a commit of another
+    // connection that took none), and the pass goes on under the revision
+    // read now. Otherwise the pass is one to be run again, as before.
+    let revision_after_scan = inner.store.history_prefix_revision().await?;
+    if revision_after_scan != prefix_revision {
+        let mob = observation.mob_id.clone();
+        if revision_after_scan.is_none()
+            || !member_frames_stand(inner, mob.as_ref(), identity, &mut observation).await?
+        {
+            return Err(HistoryPassRunAgain(
+                "console history prefix changed during assistant history observation; retry required",
+            )
+            .into());
+        }
+        observation.prefix_revision = revision_after_scan;
     }
     if prefix_revision.is_none() {
         observation.prefix_digest = Some(to_hex(&prefix_digest.finalize()));
@@ -9355,6 +9449,31 @@ async fn assistant_history_prefix_is_current(
         }
     }
     Ok(observation.prefix_digest.as_deref() == Some(to_hex(&digest.finalize()).as_str()))
+}
+
+/// [`assistant_history_prefix_is_current`] for a pass that goes on to
+/// publish: a revision that moved since the observation does not end the
+/// pass when the member's frames the observation folded all stand
+/// ([`member_frames_stand`]). The pass then goes on under the revision read
+/// here.
+async fn assistant_history_prefix_stands(
+    inner: &AggregatorInner,
+    identity: &str,
+    observation: &mut RuntimeNoticeObservation,
+) -> ConsoleLogResult<bool> {
+    if assistant_history_prefix_is_current(inner, identity, observation).await? {
+        return Ok(true);
+    }
+    let revision = inner.store.history_prefix_revision().await?;
+    if revision.is_none() || observation.prefix_revision.is_none() {
+        return Ok(false);
+    }
+    let mob = observation.mob_id.clone();
+    if !member_frames_stand(inner, mob.as_ref(), identity, observation).await? {
+        return Ok(false);
+    }
+    observation.prefix_revision = revision;
+    Ok(true)
 }
 
 async fn restore_current_history_frames(
@@ -10545,10 +10664,10 @@ where
             )
             .await?;
             if assistant_identity_history {
-                if !assistant_history_prefix_is_current(
+                if !assistant_history_prefix_stands(
                     &inner,
                     &record.identity,
-                    &notice_observation,
+                    &mut notice_observation,
                 )
                 .await?
                 {
@@ -10620,10 +10739,10 @@ where
             }
             if let Some(mut snapshot) = assistant_snapshot {
                 if !runtime_entry_is_current(&inner, &entry)
-                    || !assistant_history_prefix_is_current(
+                    || !assistant_history_prefix_stands(
                         &inner,
                         &record.identity,
-                        &notice_observation,
+                        &mut notice_observation,
                     )
                     .await?
                 {

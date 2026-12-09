@@ -4460,6 +4460,19 @@ impl ConsoleLogStore for SharedSqliteLog {
         self.held.history_prefix_revision().await
     }
 
+    async fn member_frames_through(
+        &self,
+        since: &str,
+        mob_id: Option<&meerkat_mob::MobId>,
+        identity: &str,
+        through: &ConsoleCursor,
+        with_streamed_deltas: bool,
+    ) -> ConsoleLogResult<Option<u64>> {
+        self.held
+            .member_frames_through(since, mob_id, identity, through, with_streamed_deltas)
+            .await
+    }
+
     async fn clear_frames(&self) -> ConsoleLogResult<()> {
         self.held.clear_frames().await
     }

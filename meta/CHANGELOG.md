@@ -883,7 +883,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     file of the directory the authoritative launch runs from. A candidate
     now reads the pairings, probes no host and never saves the file. One
     `candidate launch census` warning counts the pairings it leaves
-    unprobed.
+    unprobed. Through the Rust API a candidate refuses to pair a host
+    (`pair_runtime_host`), and a placement on a paired host
+    (`runtime_host_placement`) answers `NotAuthenticatedThisBoot` for as
+    long as the candidate runs, as it does on any launch before the host
+    has answered a probe.
   - Over a state directory without a signing key a candidate minted one
     and wrote it. It now mints none and runs with no signing identity
     (one `candidate launch census` warning); the authoritative launch
@@ -912,10 +916,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - The timeout of an approval whose deadline passed while no launch ran now
   reaches the observers of gating resolutions. A launch applies such a
   timeout as it restores its gating state, before any observer is
-  registered, and the notice was delivered to nobody: a memory promotion
-  that waited on the approval was settled only by its seven-day backstop.
-  The notices of the restore are now held for the first observer, which is
-  told when it registers.
+  registered, and the notice was delivered to nobody. The notices of the
+  restore are now held for the first observer. It is told of them as it is
+  told of every end: once the state that records them is written, where
+  the launch keeps its gating state across restarts, and inside its
+  registration where the launch keeps that state in memory only.
 
 ### Security
 

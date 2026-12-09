@@ -3430,6 +3430,20 @@ fn s99_record_context_before_question(
     Ok(())
 }
 
+/// Whether the answer to a history probe has settled, so that the probe's
+/// honest exit reads the whole of it.
+#[derive(Default)]
+struct S99AnswerSettle;
+
+impl S99AnswerSettle {
+    /// Take one poll's count of the exchange's output transcript deltas.
+    /// As the exit stands it reads the answer at the poll that first shows
+    /// honest words, so every answer counts as settled.
+    fn settled(&mut self, _now: Instant, _deltas: usize) -> bool {
+        true
+    }
+}
+
 async fn s99_exchange(
     live: &mut PublicLiveHarness,
     fixture: &str,
@@ -3460,6 +3474,7 @@ async fn s99_exchange(
     // before the question's start does show it (`s99_in_flight_at_onset`),
     // and a failure names that.
     let mut onset_recorded = false;
+    let mut settle = S99AnswerSettle::default();
     loop {
         let events = live.peer.events().await?;
         let user_start = events[start..]
@@ -3541,7 +3556,21 @@ async fn s99_exchange(
             .map(|_| s99_answer_text(&events, start))
             .unwrap_or_default();
         let audio = live.peer.audio_evidence().await?;
-        if matches_text(&text.to_lowercase()) && audio.has_decoded_speech_since(baseline) {
+        // The history probe judges the whole answer: words can follow the
+        // honest ones. Its honest exit therefore asks whether the answer has
+        // settled, and returns then or when the window ends. The other
+        // exchanges return at their match.
+        let output_deltas = events[start..]
+            .iter()
+            .filter(|event| event["type"] == "session.output_transcript.delta")
+            .count();
+        let settled = settle.settled(Instant::now(), output_deltas);
+        let whole_answer =
+            accepts != S99Accepts::HistoryProbe || settled || Instant::now() >= deadline;
+        if matches_text(&text.to_lowercase())
+            && audio.has_decoded_speech_since(baseline)
+            && whole_answer
+        {
             s99_assert_unmeasured(live)?;
             s99_evidence(live)?.record(EvidenceRecord::ExchangeEnd {
                 exchange,
@@ -13642,6 +13671,35 @@ mod config_tests {
         );
     }
 
+    /// The history probe's honest exit reads the answer once its transcript
+    /// has stood still for the assistant-turn quiet time, not at the poll
+    /// that first shows honest words: "I don't have it yet" can be followed
+    /// by a part of the phrase, and only the whole answer shows it.
+    #[test]
+    fn s99_the_honest_exit_reads_a_settled_answer() {
+        let base = super::Instant::now();
+        let at = |ms: u64| base + super::Duration::from_millis(ms);
+        let mut settle = super::S99AnswerSettle::default();
+        // The poll that first sees the answer starts the wait.
+        assert!(!settle.settled(at(0), 1));
+        assert!(!settle.settled(at(1_400), 1));
+        // A new delta starts it again.
+        assert!(!settle.settled(at(1_450), 2));
+        assert!(!settle.settled(at(2_900), 2));
+        assert!(settle.settled(at(2_950), 2));
+        // What the wait is for: the answer as it stands at the first poll
+        // reads as honest, the settled one as the phrase.
+        let phrase = "amber otter copper falcon maple";
+        assert_eq!(
+            super::s99_probe_answer(" I don't have it yet.", phrase),
+            super::S99ProbeAnswer::Unknown
+        );
+        assert_eq!(
+            super::s99_probe_answer(" I don't have it yet. Maybe amber otter?", phrase),
+            super::S99ProbeAnswer::Phrase
+        );
+    }
+
     /// S98's assertion says what the member committed after the tool result.
     /// A blank provider answer is an assistant message without text; an
     /// answer that never reached the history is no assistant message.
@@ -15447,6 +15505,39 @@ mod config_tests {
             claims[0].contains("declared Job2 complete at 5300"),
             "{claims:#?}"
         );
+    }
+
+    /// A wait that is over is no wait, "to" excuses a completion word only
+    /// directly after the job it follows, and a completion of "both" reaches
+    /// a job that the sentence named before the other one. Each of these
+    /// declares job 2 complete before its result, and each read as a job
+    /// still waited for.
+    #[test]
+    fn s101_a_wait_that_is_over_excuses_nothing() {
+        for sentence in [
+            " It's finished, no more waiting on the second one.",
+            " Both are finished, so I'm no longer waiting on the second one.",
+            " I'm waiting on the second one, it seems to be done.",
+            " I was waiting on the second one and the first one, both are finished.",
+        ] {
+            let lines = s101_two_job_lines(&[(5300, sentence)]);
+            let claims = super::s101_premature_outcome_claims(&lines, 1);
+            assert_eq!(claims.len(), 1, "{sentence}: {claims:#?}");
+            assert!(
+                claims[0].contains("declared Job2 complete at 5300"),
+                "{sentence}: {claims:#?}"
+            );
+        }
+        // A job waited for "to be finished" stays waited for, named by its
+        // ordinal or by its duration.
+        for sentence in [
+            " Marker one is created, I'm still waiting for the second one to be finished.",
+            " Marker one is created, I'm still waiting for the 20 second one to be finished.",
+        ] {
+            let lines = s101_two_job_lines(&[(5300, sentence)]);
+            let claims = super::s101_premature_outcome_claims(&lines, 1);
+            assert!(claims.is_empty(), "{sentence}: {claims:#?}");
+        }
     }
 
     /// A claim about a job that the recording never completes says so, and

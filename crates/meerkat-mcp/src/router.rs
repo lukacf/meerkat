@@ -5546,6 +5546,13 @@ impl AgentToolDispatcher for McpRouter {
         call: ToolCallView<'_>,
         context: &meerkat_core::ToolDispatchContext,
     ) -> Result<meerkat_core::ops::ToolDispatchOutcome, ToolError> {
+        /// The levels the host data kept with an app tool's result puts
+        /// around the invocation: the map of host data.
+        const AROUND_THE_INVOCATION: usize = 1;
+        /// The levels it puts around the call's arguments, which the
+        /// invocation holds as one of its members.
+        const AROUND_THE_ARGUMENTS: usize = AROUND_THE_INVOCATION + 1;
+
         // The adapter holds the router read guard here. Recheck the exact
         // live destination after any asynchronous outer consequence decision.
         if context.read_only_execution_required()
@@ -5574,6 +5581,27 @@ impl AgentToolDispatcher for McpRouter {
                 Some((connection, tool))
             });
         let prefetch_ui = !app_action && host_source.is_some();
+        // The host data kept with an app tool's result holds the call's own
+        // arguments. Arguments that would use a reserved key there, or nest
+        // past the bound there, could not be kept with the result, so the
+        // call is refused here, before the view is read and before the tool
+        // is called: a tool that ran and whose result was then not kept
+        // invites a second call. The loop's own check of a call's arguments
+        // counts them alone and takes arguments that nest up to the bound.
+        if host_source.is_some()
+            && let Some(found) = meerkat_core::JsonEntryFault::in_json_value_kept_under(
+                args.as_value(),
+                AROUND_THE_ARGUMENTS,
+            )
+        {
+            return Err(ToolError::invalid_arguments(
+                call.name,
+                format!(
+                    "the arguments are kept with this tool's result, two levels down in its \
+                     host data, and there they use {found}; the tool was not called"
+                ),
+            ));
+        }
         let host_source = host_source.map(|(connection, tool)| {
             (
                 crate::apps::McpAppRegistration::from_connection(connection),
@@ -5617,17 +5645,16 @@ impl AgentToolDispatcher for McpRouter {
                 // answered with a tool error and nothing of it is kept. It
                 // is counted as it is kept: as one entry of the result's
                 // host data, whose map is one level, which is how the
-                // result is counted where it enters a session.
+                // result is counted where it enters a session. The fault
+                // is handed out as the call's answer and not as a failure
+                // of the call: the server answered and the tool ran.
                 if let Some(found) = host_invocation.as_ref().and_then(|invocation| {
-                    meerkat_core::JsonEntryFault::in_json_value_kept_under(invocation, 1)
+                    meerkat_core::JsonEntryFault::in_json_value_kept_under(
+                        invocation,
+                        AROUND_THE_INVOCATION,
+                    )
                 }) {
-                    return Err(McpError::ProtocolError {
-                        message: format!(
-                            "the result of MCP tool '{}' carries host data that uses {found}; \
-                             the tool ran, and its result was not kept",
-                            call.name
-                        ),
-                    });
+                    return Ok(Err(found));
                 }
                 let (blocks, is_error) = crate::protocol::project_tool_result(result, call.name)?;
                 let mut result = ToolResult::with_blocks(call.id.to_string(), blocks, is_error);
@@ -5636,11 +5663,21 @@ impl AgentToolDispatcher for McpRouter {
                         .host_metadata
                         .insert(crate::apps::MCP_APPS_EXTENSION.into(), invocation);
                 }
-                Ok(result)
+                Ok(Ok(result))
             })
             .await
             .map_err(|error| tool_call_error(call.name, error))?;
-        Ok(result.into())
+        // The tool ran, so a result that is not kept is not answered as a
+        // failed execution: the answer says that the result was not kept and
+        // that nothing is undone, in the words the loop has for a result
+        // whose host data it does not keep.
+        match result {
+            Ok(result) => Ok(result.into()),
+            Err(found) => Err(ToolError::Other(format!(
+                "Tool result was not kept: its host data uses {found}. This does not undo any \
+                 entered tool execution."
+            ))),
+        }
     }
 
     fn external_tool_surface_snapshot(&self) -> Option<meerkat_core::ExternalToolSurfaceSnapshot> {

@@ -10928,6 +10928,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `supervisor_rotation_terminal_receipts_closed_shape`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `supervisor_rotation_pending_excludes_terminal_receipt`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `supervisor_rotation_phase_shape`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)

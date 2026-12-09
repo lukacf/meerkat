@@ -805,6 +805,7 @@ test_suite(
         "//crates/meerkat-machine-schema:session_document_instruction_region_test",
         "//crates/meerkat-machine-schema:stopped_phase_revival_lattice_test",
         "//crates/meerkat-machine-schema:strict_guard_map_reads_test",
+        "//crates/meerkat-machine-schema:supervisor_rotation_receipt_boundary_test",
         "//crates/meerkat-machine-schema:temporary_council_lifecycle_machine_test",
         "//crates/meerkat-machine-schema:tool_grant_gate_test",
         "//crates/meerkat-machine-schema:tool_grant_lifecycle_machine_test",

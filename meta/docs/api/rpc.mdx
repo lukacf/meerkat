@@ -10201,7 +10201,9 @@ whichever mob is asked. The `meta/init` result (the legacy response and the
 `ready` `meta/init_settled` notification) carries the same field, and the
 gateway logs one warning at ready with each kind and its count, and nothing
 of an entry's path, key or name. A candidate launch reports the same
-entries. A start that found none writes no `missing_trust`.
+entries. A start that found none writes no `missing_trust`. The field is in
+the JSON the gateway answers; the Python and TypeScript SDKs' typed readers
+of the status and of the init result do not carry it yet.
 `missing_trust_error` is present, beside whatever entries were established,
 when the store refused the list of the recorded links to other gateways:
 whether one of them does not read is then not known.

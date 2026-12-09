@@ -791,6 +791,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - A start that is missing nothing reports exactly what it reported
     before: the field is absent.
   - A candidate launch reports the same entries.
+  - The field is in the JSON the gateway answers; the Python and TypeScript
+    SDKs' typed readers of the init result and of the status do not carry
+    it yet.
   - `missing_trust_error` is present when the list of the recorded links
     could not be read: whether one of them does not read is then not
     known.

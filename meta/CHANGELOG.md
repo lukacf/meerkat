@@ -37,6 +37,72 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 
 - A member can read and answer the memory steward's usage-audit verdicts on its own records. Where the steward is enabled, the `memory` tool has two more actions: `verdicts` lists, in pages, the member's own records that an open `dead_weight` verdict stands against, each whole with its usage figures, and `keep` with a `reason` settles the open verdicts of one record with that reason and the member's name. Both act on the scope the host bound the tool to, so a member reads and settles nothing of another member, and the steward's own rationale is not shown to it. The usage audit does not judge a kept revision again until the record is rewritten, and a purge blanks the reason of a keep with the record it is about. A keep is the member's own judgment of its record and follows the rule of its memory writes: while they are held for review (its session read untrusted content, or `llm_writes` is `"quarantined"`), the keep is not applied, the member is told so and why, and the verdict stays open on the list a person reads. Where `llm_writes` is `"quarantined"`, that is every member's keep: no member's keep is applied there, and a verdict is answered by the application's keep or by a rewrite or a forget of the record. Without a steward the tool's name, description and input schema are unchanged. See [Usage-audit verdicts](docs/concepts/memory.mdx#usage-audit-verdicts).
+- Agent memory: a record can hold a review-by time, the time after which it
+  is due for a second look. A record whose time has passed is still stored,
+  recalled, injected and listed. It is placed after the records whose time
+  has not passed and the records that hold none: in a recall, and so in the
+  records injected when an agent is built and on each turn, in the manifest,
+  and in the memory index an agent is given. Where a bound leaves no room
+  for every record, the ones past their time are the first left out.
+  Nothing is deleted, withdrawn or hidden by a time, and a store in which
+  no record holds one orders and answers exactly as before.
+  - An agent sets, moves and clears the time of its own records with the
+    `memory` tool: `review_by` on `remember` and `update`, an RFC 3339
+    date-time or date (a date stands for the end of that day in UTC), and
+    `"none"` in an `update` to clear it. An `update` may name `review_by`
+    alone, which writes no revision and so settles no open verdict of the
+    usage audit. `recall` shows `review_by` on a record that holds a time.
+    Every other action refuses a call that names `review_by` and does
+    nothing. A deployment that configures nothing sees its agents' tool
+    definitions change once: the input schema of the `memory` tool gains
+    this one optional argument. The tool's name and description are the
+    released ones.
+  - A host does it with `review_by_ms` on `meta/agent_memory/remember` and
+    `meta/agent_memory/update`, on the stdio gateway and on the Console's
+    RPC: milliseconds since the Unix epoch set or move the time, `null`
+    clears it, and a request without the member keeps it. The answer
+    carries `review_by_ms`, and a manifest row and a recalled record carry
+    it where the record holds a time. Python: `review_by_ms` and
+    `clear_review_by`; TypeScript: `reviewByMs`.
+  - The record is written first and its time second. Where the time cannot
+    be stored, the record write stands and the answer says so:
+    `review_by_not_stored` with the reason and `review_by_not_stored_kind`
+    with its token, and the tool says it in its answer.
+  - A session whose memory writes are held for review (it has read
+    untrusted content, or `llm_writes` is `"quarantined"`) sets, moves and
+    clears no time: a time changes which records a reader is shown first,
+    and it has no held form that a review could release. This is decided
+    from the gateway's own record of the session and the write posture,
+    never from what the call says. A call that names only a time is refused
+    with a typed tool error (`data.kind` is `review_by_held`) that names the
+    gate's reason and nothing of the record. A host's call is not held.
+  - The time is the record's: it stays with the record across updates, and
+    forgetting or purging the record drops it.
+  - The bundled SQLite store keeps the times in storage of their own in the
+    realm's memory database, which the first stored time creates. Opening a
+    store and reading from it create nothing, also on a candidate launch,
+    so a database in which no time was set is the file it was. An earlier
+    release opens a database that holds times and shows none of them.
+    `meta/storage/doctor` lists the new storage among a realm database's
+    schema domains and has no finding about it, and `meta_gateway
+    storage-migrate` reports it without changing it.
+  - A step back to this release from a later one that changed the storage
+    of the times leaves memory working without times: this release reads
+    no time from storage of a later version, orders records as before
+    review-by times, refuses to set, move or clear a time there (typed,
+    with both versions named), logs one warning for each such realm
+    database it opens, and reports it in `meta/storage/doctor`
+    (`memory-review-by-later-version`). The stored times are not touched.
+  - For an embedder: `AgentMemoryProvider` has two new provided methods,
+    `set_review_by` (refused as unsupported by default) and `review_by_of`
+    (no times by default), so an existing provider compiles unchanged and
+    keeps no times. `ReviewByOutcome` and `RecordReviewBy` are their types.
+  - Not included: the Console's Memory panel does not show the time, and
+    neither does the tool's `verdicts` action on the records it lists. The
+    memory steward and the distiller set no time and are shown none; the
+    manifest they read lists the records past their time after the others,
+    as every manifest does.
+  - See [Review-by times](docs/concepts/memory.mdx#review-by-times).
 - Rust: `AgentMemoryProvider::open_verdicts`, `keep_record` and `supports_verdict_review`, `StewardStore::kept_revisions` and `MemoryPanelStore::kept_dream_audit_verdicts` are provided methods (the bundled SQLite store implements them), with the types of `memory::verdicts` (`VerdictResolution`, `ReadResolution`, `OpenVerdictsPage`, `RecordUnderVerdict`, `OpenVerdictCursor`, `VerdictKeepReceipt`, `KeepNotApplied`). A custom provider, steward store or panel store compiles unchanged and offers none of it.
 - Hosts read and answer the same verdicts for an identity they name: `meta/agent_memory/verdicts` lists its records under an open usage-audit verdict in pages, each whole with its usage figures and each verdict's rationale, and `meta/agent_memory/keep` answers that a record is kept, recorded as the application's or, with `resolver: "member"`, as the identity's. A keep recorded as the identity's follows the rule of that identity's own memory writes: while they are held for review it is not applied, and the answer says so (`kept: false`, `settled: 0`, and `not_applied` with `kind: "writes_held"` and the reason). The application's keep is always applied. The stdio gateway serves both and the Console neither; they are advertised in `meta/capabilities` when the provider keeps such verdicts, and a candidate launch refuses the keep. TypeScript `handle.listAgentMemoryVerdicts` and `handle.keepAgentMemory`; Python `handle.list_agent_memory_verdicts` and `handle.keep_agent_memory`. A rationale is model-written text over transcripts that can include untrusted content: treat it as untrusted where it is shown to an agent. See [`meta/agent_memory/verdicts`](docs/api/rpc.mdx#metaagent_memoryverdicts).
 - The Console's list of usage-audit verdicts, `meta/memory/panel/audit_verdicts`, answers the kept verdicts beside the open ones: `kept` lists the verdicts a keep settled on records that are still active, the newest keep first, each with who kept it (`kept_by`), when (`kept_at_ms`), the keeper's `reason` and the steward's rationale, under the same per-record read rule as `verdicts`. A verdict that a rewrite or a forget of its record settled is in neither list. The Console's memory panel does not show the second list yet.

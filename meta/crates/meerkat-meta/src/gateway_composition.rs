@@ -5222,6 +5222,250 @@ default_binding = "local"
         assert_eq!(handled.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
+    /// The HTTP door measures a JSON body's nesting from the body's own
+    /// root. A body whose arrays and objects nest to the bound reaches its
+    /// handler as it was sent. One level deeper, at the depths around what
+    /// the JSON layer reads and far beyond them, it is answered `400`
+    /// before any handler is handed it: with the Console's error body,
+    /// which names the bound, or as a JSON-RPC error under the request's id
+    /// when the body is a JSON-RPC request. A long body whose nesting
+    /// passes the bound behind the walk's own limit is ended there.
+    #[tokio::test]
+    async fn the_http_door_holds_a_json_body_to_the_bound_of_nesting() {
+        /// The deepest nesting of arrays and objects that is taken.
+        const NESTING_BOUND: usize = meerkat_core::MAX_JSON_NESTING;
+
+        /// A body whose arrays and objects nest `depth` deep.
+        fn body_nested(depth: usize) -> String {
+            format!(
+                "{{\"rows\":{}1{}}}",
+                "[".repeat(depth - 1),
+                "]".repeat(depth - 1)
+            )
+        }
+
+        let names_the_bound = format!("arrays and objects nested more than {NESTING_BOUND} deep");
+        let (router, handled) = echo_behind_the_walk(Some(8 * 1024 * 1024));
+
+        let body = body_nested(NESTING_BOUND);
+        let (status, answer) = post_echo(&router, &body, false).await;
+        assert_eq!(status, 200, "nested to the bound");
+        assert!(
+            answer == body.as_bytes(),
+            "the handler is handed the body as it was sent"
+        );
+        assert_eq!(handled.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        for depth in [NESTING_BOUND + 1, 126, 127, 128, 400] {
+            let (status, answer) = post_echo(&router, &body_nested(depth), false).await;
+            let said = String::from_utf8_lossy(&answer).into_owned();
+            assert_eq!(status, 400, "nested {depth} deep: {said}");
+            let answer: serde_json::Value =
+                serde_json::from_slice(&answer).expect("the Console's error body");
+            assert_eq!(
+                answer["error"], "json_nested_too_deep",
+                "nested {depth} deep: {said}"
+            );
+            assert!(
+                said.contains(&names_the_bound),
+                "nested {depth} deep: the answer names the bound: {said}"
+            );
+            assert!(
+                !said.contains("[["),
+                "nested {depth} deep: the answer holds nothing of the body: {said}"
+            );
+        }
+
+        // A JSON-RPC request is answered as one, under its id.
+        let request = format!(
+            r#"{{"jsonrpc":"2.0","id":"req-7","method":"m","params":{}}}"#,
+            body_nested(NESTING_BOUND)
+        );
+        let (status, answer) = post_echo(&router, &request, false).await;
+        assert_eq!(status, 400, "a JSON-RPC request nested past the bound");
+        let answer: serde_json::Value = serde_json::from_slice(&answer).expect("a JSON-RPC error");
+        assert_eq!(answer["id"], "req-7", "{answer}");
+        assert_eq!(answer["error"]["code"], -32600, "{answer}");
+        assert!(answer.to_string().contains(&names_the_bound), "{answer}");
+
+        // Behind the walk's own limit, a long body is ended where its
+        // nesting passes the bound, in one piece or in many.
+        let long = format!(
+            r#"{{"text":"{}","last":{}}}"#,
+            "x".repeat(3 * 1024 * 1024),
+            body_nested(NESTING_BOUND)
+        );
+        for in_pieces in [false, true] {
+            let (status, answer) = post_echo(&router, &long, in_pieces).await;
+            let said = String::from_utf8_lossy(&answer).into_owned();
+            let start: String = said.chars().take(200).collect();
+            assert_eq!(status, 400, "in pieces: {in_pieces}: {start}");
+            assert!(
+                said.contains(&names_the_bound),
+                "in pieces: {in_pieces}: the answer names the bound: {start}"
+            );
+        }
+        assert_eq!(
+            handled.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "no handler is handed a body nested past the bound"
+        );
+    }
+
+    /// The Console's HTTP door walks a body under every content type its
+    /// routes take as JSON: a JSON-RPC request with the key, declared as
+    /// `application/json+x`, with a parameter, with a `+json` suffix or in
+    /// another case, is answered 400 under its own id, as one declared as
+    /// `application/json` is.
+    #[tokio::test]
+    async fn the_http_door_walks_a_json_body_under_every_content_type_its_routes_take()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let composition =
+            console_drain_test_composition(&directory, GatewayCompatibilityProfile::ConsoleHttp)
+                .await?;
+        let app = composition
+            .runtime()
+            .build_reference_app_router(open_console_decisions());
+        let composition = composition.activate();
+        let binding = GatewayHttpBinding::bind_loopback().await?;
+        let base = binding.http_base_url();
+        let server = binding.serve(app);
+        let client = reqwest::Client::new();
+        let rpc = format!("{base}/console/rpc");
+        let whoami = crate::rpc::CONSOLE_WHOAMI_METHOD;
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":"req-ct","method":"{whoami}","params":{{"item":"private-notes","$serde_json::private::RawValue":"{{}}"}}}}"#
+        );
+
+        let mut answers = Vec::new();
+        for content_type in [
+            "application/json",
+            "application/json+x",
+            "application/json+x; charset=utf-8",
+            "application/vnd.api+json",
+            "APPLICATION/JSON",
+        ] {
+            let response = client
+                .post(rpc.clone())
+                .header(reqwest::header::CONTENT_TYPE, content_type)
+                .body(body.clone())
+                .send()
+                .await?;
+            let status = response.status().as_u16();
+            answers.push((content_type, status, response.text().await?));
+        }
+
+        let _ = composition.shutdown(server, || async {}, || async {}).await;
+
+        for (content_type, status, text) in answers {
+            assert_eq!(status, 400, "{content_type}: {text}");
+            let answer: serde_json::Value = serde_json::from_str(&text)?;
+            assert_eq!(answer["id"], "req-ct", "{content_type}: {text}");
+            assert_eq!(answer["error"]["code"], -32600, "{content_type}: {text}");
+            assert_names_the_namespace_only(&text, content_type);
+        }
+        Ok(())
+    }
+
+    /// Where every Meta method enters, whatever door handed the request
+    /// over, the request is walked as the text it is, in front of its first
+    /// parse. A request whose arrays and objects nest deeper than a value is
+    /// kept, or that uses a key the JSON layer reserves for itself, is
+    /// answered as an invalid request under its own id, whatever its
+    /// method, and a notification gets no answer. A request nested to the
+    /// bound reaches its method. The methods of this row are the doors
+    /// through which a free value reaches a store of Meta's: an assertion's
+    /// metadata, an agent's context at a create and at an update, a spawned
+    /// member's context, and a message's structured block.
+    #[tokio::test]
+    async fn the_dispatch_holds_every_method_to_the_entry_check_before_its_first_parse()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let bound = meerkat_core::MAX_JSON_NESTING;
+        let names_the_bound = format!("arrays and objects nested more than {bound} deep");
+        // A request whose text nests `depth` deep: the request, its params,
+        // and arrays under the member that holds the value.
+        let request = |method: &str, member: &str, depth: usize, id: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0",{id}"method":"{method}","params":{{"{member}":{}1{}}}}}"#,
+                "[".repeat(depth - 2),
+                "]".repeat(depth - 2)
+            )
+        };
+        let wait = std::time::Duration::from_secs(5);
+
+        let directory = tempfile::tempdir()?;
+        let composition =
+            console_drain_test_composition(&directory, GatewayCompatibilityProfile::ConsoleHttp)
+                .await?;
+        let runtime = composition.runtime();
+
+        let mut refused = Vec::new();
+        let mut notifications = Vec::new();
+        let mut at_the_bound = Vec::new();
+        for (method, member) in [
+            ("meta/memory/index", "metadata"),
+            ("meta/identity/create", "agents"),
+            ("meta/identity/update", "set"),
+            ("meta/ensure_member", "context"),
+            ("meta/send", "content"),
+        ] {
+            for depth in [bound + 1, 126, 127, 128, 400] {
+                let text = request(method, member, depth, r#""id":"req-7","#);
+                let answer =
+                    crate::rpc::handle_unified_rpc_json(runtime, &text, wait, None, None).await;
+                refused.push((method, depth, answer));
+            }
+            let text = request(method, member, bound + 1, "");
+            notifications.push((
+                method,
+                crate::rpc::handle_unified_rpc_json(runtime, &text, wait, None, None).await,
+            ));
+            let text = request(method, member, bound, r#""id":"req-8","#);
+            at_the_bound.push((
+                method,
+                crate::rpc::handle_unified_rpc_json(runtime, &text, wait, None, None).await,
+            ));
+        }
+        let with_the_key = r#"{"jsonrpc":"2.0","id":9,"method":"meta/memory/index","params":{"metadata":{"topic":"private-notes","$serde_json::private::RawValue":"{}"}}}"#;
+        let keyed =
+            crate::rpc::handle_unified_rpc_json(runtime, with_the_key, wait, None, None).await;
+
+        for (method, depth, text) in refused {
+            let answer: serde_json::Value = serde_json::from_str(&text)?;
+            assert_eq!(
+                answer["id"], "req-7",
+                "{method} nested {depth} deep: {text}"
+            );
+            assert_eq!(
+                answer["error"]["code"], -32600,
+                "{method} nested {depth} deep: {text}"
+            );
+            assert!(
+                text.contains(&names_the_bound),
+                "{method} nested {depth} deep: the answer names the bound: {text}"
+            );
+            assert!(
+                !text.contains("[["),
+                "{method} nested {depth} deep: the answer holds nothing of the request: {text}"
+            );
+        }
+        for (method, text) in notifications {
+            assert_eq!(text, "", "{method}: a refused notification gets no answer");
+        }
+        for (method, text) in at_the_bound {
+            assert!(
+                !text.contains("nested more than"),
+                "{method}: a request nested to the bound reaches its method: {text}"
+            );
+        }
+        let answer: serde_json::Value = serde_json::from_str(&keyed)?;
+        assert_eq!(answer["id"], 9, "{keyed}");
+        assert_eq!(answer["error"]["code"], -32600, "{keyed}");
+        assert_names_the_namespace_only(&keyed, "a request with the key at the dispatch");
+        Ok(())
+    }
+
     /// A host that serves the reference routes itself, on a listener of its
     /// own, has the same walk in front of them as a gateway's listener: a
     /// request whose JSON body uses a key that begins with

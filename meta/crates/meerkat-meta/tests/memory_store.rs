@@ -891,3 +891,156 @@ fn phase13_r3_conflict_blocks_pending_creation() {
         (json!("safe_draft"), Value::Null, json!([]))
     );
 }
+
+// The local-JSON ledger backend with no health gate.
+fn runtime_with_a_ledger(state_path: &std::path::Path) -> meerkat_meta::MetaRuntimeHandle {
+    start_meta_runtime_with_options(
+        MetaConfig {
+            modules: vec![],
+            discovery: DiscoverySpec {
+                namespace: "ledger-nesting".to_string(),
+                modules: vec![],
+            },
+            pre_spawn: vec![],
+        },
+        vec![],
+        Duration::from_secs(1),
+        RuntimeOptions {
+            memory_backend: Some(MemoryBackendConfig::LocalJson(
+                LocalJsonMemoryBackendConfig {
+                    state_path: state_path
+                        .to_str()
+                        .expect("state path as string")
+                        .to_string(),
+                    health_check_endpoint: None,
+                },
+            )),
+            ..RuntimeOptions::default()
+        },
+    )
+    .expect("runtime over the ledger starts")
+}
+
+/// How deep the arrays and objects of a JSON text nest.
+fn nesting_of(text: &str) -> usize {
+    let (mut open, mut deepest, mut in_string, mut escaped) = (0_usize, 0_usize, false, false);
+    for byte in text.bytes() {
+        if in_string {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                open += 1;
+                deepest = deepest.max(open);
+            }
+            b']' | b'}' => open = open.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
+}
+
+/// An index request whose metadata makes the request nest `depth` deep: the
+/// request and its params are two of the levels.
+fn index_request_nested(depth: usize, id: &str) -> String {
+    format!(
+        r#"{{"jsonrpc":"2.0","id":"{id}","method":"meta/memory/index","params":{{"entity":"delivery","topic":"email_send","fact":"note","metadata":{{"rows":{}"private-notes"{}}}}}}}"#,
+        "[".repeat(depth - 3),
+        "]".repeat(depth - 3)
+    )
+}
+
+/// An assertion's metadata is a free value kept in the ledger file, which
+/// nests it three levels deeper than it nests alone, and the ledger is read
+/// whole when a runtime starts. A request is taken only when its arrays and
+/// objects nest no deeper than the bound of the entry check, counted from
+/// the request's own root, so the ledger a request can write stays readable:
+/// a request nested to the bound is indexed, a runtime started over that
+/// ledger starts and answers the metadata back as it was sent, and a request
+/// nested deeper is refused as an invalid request that names the bound and
+/// leaves the ledger file as it was.
+#[test]
+fn an_assertions_metadata_is_held_to_the_bound_and_its_ledger_opens_again() {
+    let bound = meerkat_core::MAX_JSON_NESTING;
+    let names_the_bound = format!("arrays and objects nested more than {bound} deep");
+    let temp = tempdir().expect("temp dir");
+    let state_path = temp.path().join("memory-ledger-state.json");
+    let wait = Duration::from_secs(1);
+
+    let at_the_bound = index_request_nested(bound, "at-the-bound");
+    assert_eq!(nesting_of(&at_the_bound), bound);
+    let sent: Value = serde_json::from_str(&at_the_bound).expect("the request reads");
+    let sent_metadata = sent["params"]["metadata"].clone();
+
+    let mut first = runtime_with_a_ledger(&state_path);
+    let indexed = parse_response(&handle_meta_rpc_json(&mut first, &at_the_bound, wait));
+    assert_eq!(indexed["id"], "at-the-bound", "{indexed}");
+    assert!(
+        indexed["result"]["assertion_id"].is_string(),
+        "a request nested to the bound is indexed: {indexed}"
+    );
+    let ledger = std::fs::read(&state_path).expect("the ledger file");
+    let ledger_nests = nesting_of(std::str::from_utf8(&ledger).expect("the ledger is text"));
+    assert_eq!(
+        ledger_nests,
+        bound + 1,
+        "the ledger nests the metadata three levels deeper than it nests alone"
+    );
+    assert!(
+        ledger_nests + 8 <= 127,
+        "the ledger stays under what the JSON layer reads, with room"
+    );
+
+    // Deeper requests: one level past the bound, the depths around what the
+    // JSON layer reads, and far beyond them.
+    for depth in [bound + 1, 125, 126, 127, 128, 400] {
+        let refused = handle_meta_rpc_json(&mut first, &index_request_nested(depth, "deep"), wait);
+        let answer = parse_response(&refused);
+        assert_eq!(answer["id"], "deep", "nested {depth} deep: {refused}");
+        assert_eq!(
+            answer["error"]["code"], -32600,
+            "nested {depth} deep: {refused}"
+        );
+        assert!(
+            refused.contains(&names_the_bound),
+            "nested {depth} deep: the refusal names the bound: {refused}"
+        );
+        assert!(
+            !refused.contains("private-notes") && !refused.contains("[["),
+            "nested {depth} deep: the refusal holds nothing of the metadata: {refused}"
+        );
+        assert!(
+            std::fs::read(&state_path).expect("the ledger file") == ledger,
+            "nested {depth} deep: the ledger file is unchanged"
+        );
+    }
+    first.shutdown();
+
+    // A new start over the ledger written at the bound.
+    let mut second = runtime_with_a_ledger(&state_path);
+    let queried = parse_response(&handle_meta_rpc_json(
+        &mut second,
+        r#"{"jsonrpc":"2.0","id":"read-back","method":"meta/memory/query","params":{"entity":"delivery","topic":"email_send"}}"#,
+        wait,
+    ));
+    second.shutdown();
+    let assertions = queried["result"]["assertions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the query answers assertions: {queried}"));
+    assert_eq!(assertions.len(), 1, "{queried}");
+    assert_eq!(
+        assertions[0]["metadata"], sent_metadata,
+        "the metadata reads back after a new start as it was sent"
+    );
+    assert!(
+        std::fs::read(&state_path).expect("the ledger file") == ledger,
+        "a start and a read leave the ledger file as it was"
+    );
+}

@@ -30,7 +30,7 @@ struct Fixture {
 impl Fixture {
     /// A runtime with no member whose shutdown drains events for
     /// `drain_window`, with its Console projection over a console log file
-    /// and the marker its event store opens with already stored.
+    /// and the events its event store opens with already stored.
     async fn with_drain_window(drain_window: Duration) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let session_path = dir.path().join("sessions");
@@ -91,17 +91,17 @@ comms = true
             runtime: Arc::new(runtime),
             policy,
         };
-        let opening = fixture
-            .runtime
-            .console_events()
-            .latest_event_id()
-            .await
-            .expect("the event store opens with its marker");
+        // Whatever the runtime's own start appended is stored before a row
+        // begins: the log holds the event store's newest event.
         let deadline = tokio::time::Instant::now() + PATIENCE;
-        while fixture.watermark().await.as_deref() != Some(opening.as_str()) {
+        loop {
+            let newest = fixture.runtime.console_events().latest_event_id().await;
+            if newest.is_some() && fixture.watermark().await == newest {
+                break;
+            }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "the projection stores the marker its event store opens with"
+                "the projection stores the events its event store opens with"
             );
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
@@ -147,6 +147,14 @@ comms = true
             .filter_map(|source| source.expect("source event"))
             .filter(|source| wanted.contains(source))
             .count()
+    }
+
+    /// Run `sql` on the log file by a connection of the row's own.
+    fn on_the_log(&self, sql: &str) {
+        rusqlite::Connection::open(&self.log)
+            .expect("a second connection")
+            .execute_batch(sql)
+            .expect("the row's statement");
     }
 }
 
@@ -301,6 +309,65 @@ async fn a_shutdown_whose_window_ends_first_says_how_many_events_it_left() {
     assert!(
         left.is_some_and(|left| left >= waited.len()),
         "the shutdown warns with the count of the events it left: {left:?} in {warnings}"
+    );
+    assert!(
+        warnings.contains("its event drain window ended"),
+        "the warning says that the window ended: {warnings}"
+    );
+}
+
+/// A shutdown whose console log refuses events of the hand-over says how
+/// many it left, in one warning that names the refusal, and does not report
+/// its cleanup as complete. The events the log did not refuse are stored.
+///
+/// The live projection is held at one event while fifty more wait in its
+/// channel; the log refuses the frames of three of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shutdown_whose_log_refuses_events_says_how_many_it_left() {
+    const REFUSED: [&str; 3] = ["waiting-7", "waiting-21", "waiting-40"];
+    let fixture = Fixture::with_drain_window(Duration::from_secs(20)).await;
+    let events = fixture.runtime.console_events();
+    let mut held = fixture.policy.hold_at("held");
+    let mut waited = vec![event("held", "alpha", "run_started")];
+    events.append_envelope(waited[0].clone()).await;
+    held.reached().await;
+    fixture.on_the_log(
+        "CREATE TRIGGER refuse_three_frames BEFORE INSERT ON console_frames \
+         WHEN NEW.id IN ('waiting-7', 'waiting-21', 'waiting-40') \
+         BEGIN SELECT RAISE(ABORT, 'the row refuses this frame'); END;",
+    );
+    waited.extend(
+        (0..50).map(|index| event(&format!("waiting-{index}"), "alpha", "tool_call_requested")),
+    );
+    for envelope in &waited[1..] {
+        events.append_envelope(envelope.clone()).await;
+    }
+
+    let (report, warnings) =
+        crate::test_diagnostics::capture_warnings(fixture.runtime.shutdown()).await;
+    let stored = fixture.stored_of(&waited);
+    held.let_go();
+
+    let kept: Vec<String> = ids(&waited)
+        .into_iter()
+        .filter(|id| !REFUSED.contains(&id.as_str()))
+        .collect();
+    assert_eq!(
+        stored, kept,
+        "every event the log did not refuse is in the log when the shutdown answers"
+    );
+    assert!(
+        report.drain.timed_out && !report.cleanup_completed(),
+        "a shutdown whose log refused events does not report its cleanup as complete"
+    );
+    assert_eq!(
+        events_left(&warnings),
+        Some(REFUSED.len()),
+        "the shutdown warns with the count of the events the log refused: {warnings}"
+    );
+    assert!(
+        warnings.contains("the console log refused them"),
+        "the warning says that the log refused them: {warnings}"
     );
 }
 

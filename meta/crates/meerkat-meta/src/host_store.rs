@@ -440,11 +440,12 @@ impl HostStoreRealm {
     ///
     /// Every session of the realm is examined, archived ones and the
     /// sessions of retired or destroyed members included. A session that is
-    /// not in memory costs a read of its journal rows and of the chunk of no
-    /// entry (a whole document above 256 KiB is such an entry and is not
-    /// read), so the first call after a restart reads the rows of every
-    /// session at rest. The rows of a session that holds segments carry the
-    /// segments, so examining it reads about what a load of it reads.
+    /// not in memory costs a read of its journal rows, with the chunks its
+    /// rows spilled to, and of the chunk of no entry (a whole document above
+    /// 256 KiB is such an entry and is not read), so the first call after a
+    /// restart reads the rows of every session at rest. The rows of a session
+    /// that holds segments carry the segments, so examining it reads about
+    /// what a load of it reads.
     /// A session the store refuses is named in
     /// [`SegmentedSessions::unexamined`], never left out.
     ///

@@ -212,6 +212,7 @@ from .errors import (
     DECISION_FIELD_INVALID_KIND,
     DECISION_FIELD_NAMES,
     DECISION_FIELD_REASONS,
+    MOB_HOST_OUTCOME_UNCERTAIN_KIND,
     REALM_MCP_OUTCOME_UNKNOWN_KIND,
     REALM_MCP_REFUSED_KIND,
     REALM_MCP_REFUSAL_KINDS,
@@ -239,6 +240,7 @@ from .errors import (
     TranscriptRevisionConflictError,
     ToolGrantRequestRefusedError,
     DecisionFieldInvalidError,
+    MobHostOutcomeUncertainError,
     RealmMcpOutcomeUnknownError,
     RealmMcpRefusedError,
     RealmMcpUnavailableError,
@@ -358,15 +360,21 @@ from .types import (
     HostedMob,
     MOB_ADDRESSING,
     MOB_ANNOUNCEMENT_SOURCES_V1,
+    MOB_HOST_BIND_PHASE_BOUND,
+    MOB_HOST_BIND_PHASE_REQUESTED,
     MOB_STANDING,
     MOB_STANDING_REASONS,
     MOB_STANDINGS,
     MOB_UNKNOWN_CAUSES,
+    MobBindHostResult,
     MobDestroyResult,
+    MobHostCapabilities,
+    MobHostStatus,
     MobLifecycleResult,
     MobMembersStanding,
     MobRedefineReceipt,
     MobRedefineResult,
+    MobRevokeHostResult,
     MobStanding,
     MobStandingComposed,
     MobStandingCounts,
@@ -584,6 +592,9 @@ from .tool_content import (
 # The original requester a callback names.
 from .tool_requester import RequesterPrincipal, ToolCallRequester
 
+# One call of a host tool: its time limit, and its cut.
+from .host_tool_call import HostToolCall, HostToolCallCut
+
 __all__ = [
     # Builder + Runtime
     "Meta",
@@ -707,6 +718,9 @@ __all__ = [
     # The original requester a callback names
     "RequesterPrincipal",
     "ToolCallRequester",
+    # One call of a host tool: its time limit, and its cut
+    "HostToolCall",
+    "HostToolCallCut",
     # Data models
     "DiscoverySpec",
     "PreSpawnData",
@@ -759,6 +773,7 @@ __all__ = [
     "DECISION_FIELD_INVALID_KIND",
     "DECISION_FIELD_NAMES",
     "DECISION_FIELD_REASONS",
+    "MOB_HOST_OUTCOME_UNCERTAIN_KIND",
     "REALM_MCP_OUTCOME_UNKNOWN_KIND",
     "REALM_MCP_REFUSED_KIND",
     "REALM_MCP_REFUSAL_KINDS",
@@ -791,6 +806,7 @@ __all__ = [
     "TranscriptRevisionConflictError",
     "ToolGrantRequestRefusedError",
     "DecisionFieldInvalidError",
+    "MobHostOutcomeUncertainError",
     "RealmMcpOutcomeUnknownError",
     "RealmMcpRefusedError",
     "RealmMcpUnavailableError",
@@ -1029,15 +1045,21 @@ __all__ = [
     "HostedMob",
     "MOB_ADDRESSING",
     "MOB_ANNOUNCEMENT_SOURCES_V1",
+    "MOB_HOST_BIND_PHASE_BOUND",
+    "MOB_HOST_BIND_PHASE_REQUESTED",
     "MOB_STANDING",
     "MOB_STANDING_REASONS",
     "MOB_STANDINGS",
     "MOB_UNKNOWN_CAUSES",
+    "MobBindHostResult",
     "MobDestroyResult",
+    "MobHostCapabilities",
+    "MobHostStatus",
     "MobLifecycleResult",
     "MobMembersStanding",
     "MobRedefineReceipt",
     "MobRedefineResult",
+    "MobRevokeHostResult",
     "MobStanding",
     "MobStandingComposed",
     "MobStandingCounts",

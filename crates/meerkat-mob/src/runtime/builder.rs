@@ -12336,6 +12336,8 @@ impl MobBuilder {
             host_build_preparation_bound: member_residency.wake_timeout,
             host_read_handle: &host_read_handle,
             unreadable_view_is_retryable: false,
+            // A start records a member past the session limit Broken.
+            session_limit_is_retryable: false,
             operator_instruction_bodies: &operator_instruction_bodies,
             operator_instruction_journal: Some(epoch_events),
             operator_instruction_member_rows: None,
@@ -13462,6 +13464,7 @@ impl MobBuilder {
                 external_peer_reciprocal_trust_targets: BTreeMap::new(),
                 host_binding_incarnations,
                 host_runtime_incarnations: BTreeMap::new(),
+                deferred_host_facts_refreshes: Default::default(),
                 next_peer_delivery_ticket: 0,
                 peer_delivery_tasks: tokio::task::JoinSet::new(),
                 peer_delivery_inflight: BTreeMap::new(),
@@ -14116,6 +14119,17 @@ pub(super) struct ResumeMemberRestoreContext<'a> {
     /// then ends retryable. A start's restore pass fails only that member
     /// with the read failure as its diagnostic (the boot rule).
     pub(super) unreadable_view_is_retryable: bool,
+    /// Whether a session the service refuses for its limit on sessions with
+    /// live work ([`session_limit_refused`]) ends the restore retryable: a
+    /// wake that answers a caller, for a member the mob owes no boot work
+    /// (the wake's own decision, made from its cause when its restore is
+    /// dispatched). Its member stays Dormant, not Broken, and the caller
+    /// asks again once such work has ended. Every other restore records
+    /// such a member Broken: a start's restore pass, and a wake the mob
+    /// opens or owes itself, which the mob would otherwise repeat for as
+    /// long as the limit held. Every member a start builds keeps its place
+    /// until its first run, so there the limit need not clear at all.
+    pub(super) session_limit_is_retryable: bool,
     /// The bodies of the mob's Active operator-instruction records: a member
     /// whose restore mints its session carries its snapshot in it. A wake
     /// hands the shared records' bodies and where the woken member's own
@@ -14421,8 +14435,11 @@ pub(super) enum RetryableRestoreCause {
     BuildPreparation,
     /// A seat's first create met a session store, runtime authority, hosting
     /// claim or provider credential that is unavailable for now
-    /// ([`seat_create_failure_is_retryable`]): the member stays Dormant
-    /// with its session unborn, and a later delivery wakes it again.
+    /// ([`seat_create_failure_is_retryable`]), or, at a wake that answers a
+    /// caller for a member that owes no boot work, a session service with
+    /// every place under its limit taken ([`session_limit_refused`]): the
+    /// member stays Dormant with its session unborn, and a later delivery
+    /// wakes it again.
     SeatCreateUnavailable,
     /// The restore met work still in flight on the member's session, or a
     /// store that could not serve it now ([`restore_error_is_retryable`];
@@ -14435,9 +14452,13 @@ pub(super) enum RetryableRestoreCause {
     /// actor that a release, a retirement or a stop of the member removed,
     /// still ending at the bound of the restore's wait for it, see
     /// [`previous_session_actor_still_ending`]; the session's identity still
-    /// held in the process with no live session of it):
-    /// the member stays Dormant with its boot obligation owed, and its retry
-    /// joins the work still in flight.
+    /// held in the process with no live session of it; at a wake that
+    /// answers a caller for a member that owes no boot work, a session the
+    /// service refused for its limit on sessions with live work,
+    /// [`session_limit_refused`]):
+    /// the member stays Dormant. A member that owes boot work keeps that
+    /// obligation, and its retry joins the work still in flight; a member
+    /// refused for the limit owes none, and its next caller wakes it.
     RestoreUnavailable,
     /// The durable authority of the member's session moved while the member
     /// was resumed: a store-only write of the session (an operator
@@ -14664,6 +14685,23 @@ pub(super) fn session_error_is_retryable(error: &meerkat_core::service::SessionE
     }
 }
 
+/// Whether `error` is the session service's refusal for its limit on
+/// sessions with live work
+/// ([`meerkat_core::service::SessionError::is_session_limit_reached`]), read
+/// from the refusal's typed data and never from its message. The limit
+/// clears when such work ends. [`session_error_is_retryable`] does not name
+/// it: a start's restore pass, and every wake the mob opens or owes itself,
+/// records a member past the limit Broken, and only a wake that answers a
+/// caller for a member that owes no boot work ends retryable for it (the
+/// restore context's `session_limit_is_retryable`).
+pub(super) fn session_limit_refused(error: &MobError) -> bool {
+    match error {
+        MobError::SharedLifecycleFailure(inner) => session_limit_refused(inner),
+        MobError::SessionError(error) => error.is_session_limit_reached(),
+        _ => false,
+    }
+}
+
 /// Whether a seat's first create failed for a cause that clears on its own
 /// ([`session_error_is_retryable`]): the store could not serve the write
 /// now, the session was busy, its runtime authority was unavailable, another
@@ -14674,6 +14712,60 @@ pub(super) fn session_error_is_retryable(error: &meerkat_core::service::SessionE
 #[cfg(feature = "runtime-adapter")]
 fn seat_create_failure_is_retryable(error: &MobError) -> bool {
     matches!(error, MobError::SessionError(error) if session_error_is_retryable(error))
+}
+
+/// Whether `rejection` is what a failed first create left of a seat's
+/// session: the store holds no session authority for it and no catalog
+/// entry of it, so no session document stands for it now, and what the
+/// store does hold is the lifecycle row of the session's runtime, in a
+/// state that is neither retired nor destroyed.
+///
+/// A seat's first create comes after the seat's runtime registration was
+/// prepared. When the create fails, for whatever cause, its rollback
+/// unregisters that registration, and the unregister writes the runtime's
+/// lifecycle row, which is never deleted. The session's owner then answers
+/// a resume verdict for the session with a contradiction: durable rows and
+/// no body.
+///
+/// This is read from the rejection's typed authority and runtime state,
+/// never from its kind alone and never from its text. The owner issues the
+/// same kind for a loaded body that disagrees with its lifecycle: a
+/// committed document has a session authority, and an archived one a
+/// catalog entry or a retired or destroyed runtime. A document the store
+/// never issued an authority for is not told apart from no document here;
+/// under a seat that is still unborn it can only be what this seat's own
+/// unfinished create wrote.
+///
+/// These rows cannot say that no document was ever committed: a committed
+/// snapshot can be removed again (a quarantine clears it). That is what
+/// MobMachine's record says, and only the restore of a seat it records as
+/// unborn asks. By that record no build has created the seat's session, so
+/// these rows are no lost session, and the seat's first create goes on over
+/// them. For a born session the same rows are a session whose body is gone,
+/// and its restore stays refused.
+#[cfg(feature = "runtime-adapter")]
+fn rejection_is_failed_first_create_leftover(
+    rejection: &super::session_service::SessionResumeRejection,
+) -> bool {
+    use super::session_service::ResumeRejectionKind;
+
+    rejection.kind == ResumeRejectionKind::ContradictoryDurableAuthority
+        && !matches!(
+            rejection.runtime_state,
+            Some(meerkat_runtime::RuntimeState::Retired | meerkat_runtime::RuntimeState::Destroyed)
+        )
+        && rejection
+            .authority
+            .observation
+            .as_ref()
+            .is_some_and(|observation| {
+                observation.session_authority().is_none()
+                    && observation.catalog_entry().is_none()
+                    && matches!(
+                        observation.lifecycle(),
+                        meerkat_runtime::store::MachineLifecycleObservation::Decoded { .. }
+                    )
+            })
 }
 
 #[cfg(feature = "runtime-adapter")]
@@ -15891,8 +15983,10 @@ async fn restore_resumed_member_body(
 
         // Typed observation FIRST: Active and Revivable both flow into the
         // resumed provisioning/revival transaction below; only a genuinely
-        // ABSENT session may trigger the replacement search, or the create
-        // of a seat's unborn session;
+        // ABSENT session may trigger the replacement search, and only a
+        // seat's unborn session is created: where the session is absent, or
+        // where nothing stands for it but what a failed first create of the
+        // seat left;
         // archived-but-not-revivable is a typed refusal (the transcript is
         // intact on disk; rotating to a replacement session would silently
         // abandon it).
@@ -15988,19 +16082,17 @@ async fn restore_resumed_member_body(
                         cause: RetryableRestoreCause::ResumeAuthorityMoved,
                     };
                 }
+                // An unborn seat's session is created by the seat's first
+                // materialization, under the id the seat named. There is no
+                // session to resume: its owner answers that none exists, or
+                // that it holds only what a failed first create of the seat
+                // left ([`rejection_is_failed_first_create_leftover`]), which
+                // is no session either. A seat that finds a session an
+                // earlier create left is authorized above and adopts it.
                 super::session_service::SessionResumeVerdict::Rejected(rejection)
-                    if rejection.kind != ResumeRejectionKind::Absent =>
-                {
-                    let hold = rejection.durable_resume_hold();
-                    break SeatedMemberRestoreOutcome::Refused(
-                        super::handle::RestoreFailureDiagnostic {
-                            hold,
-                            ..member_restore_failure(&bridge_session_id, rejection.detail)
-                        },
-                    );
-                }
-                super::session_service::SessionResumeVerdict::Rejected(_)
-                    if seat_session_unborn =>
+                    if seat_session_unborn
+                        && (rejection.kind == ResumeRejectionKind::Absent
+                            || rejection_is_failed_first_create_leftover(&rejection)) =>
                 {
                     break SeatedMemberRestoreOutcome::Provision(Box::new(
                         provision_fresh_member_restore(
@@ -16013,6 +16105,17 @@ async fn restore_resumed_member_body(
                         )
                         .await?,
                     ));
+                }
+                super::session_service::SessionResumeVerdict::Rejected(rejection)
+                    if rejection.kind != ResumeRejectionKind::Absent =>
+                {
+                    let hold = rejection.durable_resume_hold();
+                    break SeatedMemberRestoreOutcome::Refused(
+                        super::handle::RestoreFailureDiagnostic {
+                            hold,
+                            ..member_restore_failure(&bridge_session_id, rejection.detail)
+                        },
+                    );
                 }
                 super::session_service::SessionResumeVerdict::Rejected(_) => {
                     break SeatedMemberRestoreOutcome::SuccessorNeeded {
@@ -16269,37 +16372,62 @@ async fn provision_durable_member_restore_body(
         &profile,
     )
     .await?;
-    let resumed_config = build::build_resumed_agent_config(build::BuildResumedAgentConfigParams {
-        base: build::BuildAgentConfigParams {
-            mob_id: &definition.id,
-            profile_name: &entry.role,
-            agent_identity: &entry.agent_identity,
-            profile: &build_profile,
-            definition,
-            realm_profile_store: ctx.realm_profile_store,
-            external_tools: compose_external_tools_for_profile(
-                &profile,
-                ctx.tool_bundles,
-                ctx.tool_handle.clone(),
-                default_ext,
-                seated.restore_overlay.clone(),
-                None,
-            )?,
-            compaction_curator_override: restore_spec.compaction_curator_override.clone(),
-            context: restore_spec.context.clone(),
-            labels: Some(restore_labels.clone()),
-            additional_instructions: restore_spec.additional_instructions.clone(),
-            shell_env: restore_spec.shell_env.clone(),
-            mob_tool_authority_context: None,
-            mob_incarnation: Some(ctx.tool_handle.live_incarnation()),
-            inherited_tool_filter: ceiling,
-            tool_access_policy: restore_spec.tool_access_policy.clone(),
-            system_prompt_override: restore_spec.system_prompt_override.clone(),
+    // The tool discovery choice the member's build carries: resolved once,
+    // for the composition of its local tool sources and for the build. A
+    // failure to read the role's realm profile here is the failure the
+    // build itself would meet.
+    let tool_discovery = match build::member_tool_discovery(
+        definition,
+        &entry.role,
+        &build_profile,
+        ctx.realm_profile_store,
+    )
+    .await
+    {
+        Ok(tool_discovery) => tool_discovery,
+        Err(error) => {
+            return Ok(MemberRestoreProvision::failed(
+                profile,
+                PROFILE_CONTEXT,
+                member_restore_failure(bridge_session_id, error.to_string()),
+            ));
+        }
+    };
+    let resumed_config = build::build_resumed_agent_config_under(
+        build::BuildResumedAgentConfigParams {
+            base: build::BuildAgentConfigParams {
+                mob_id: &definition.id,
+                profile_name: &entry.role,
+                agent_identity: &entry.agent_identity,
+                profile: &build_profile,
+                definition,
+                realm_profile_store: ctx.realm_profile_store,
+                external_tools: compose_external_tools_for_profile(
+                    &profile,
+                    &tool_discovery,
+                    ctx.tool_bundles,
+                    ctx.tool_handle.clone(),
+                    default_ext,
+                    seated.restore_overlay.clone(),
+                    None,
+                )?,
+                compaction_curator_override: restore_spec.compaction_curator_override.clone(),
+                context: restore_spec.context.clone(),
+                labels: Some(restore_labels.clone()),
+                additional_instructions: restore_spec.additional_instructions.clone(),
+                shell_env: restore_spec.shell_env.clone(),
+                mob_tool_authority_context: None,
+                mob_incarnation: Some(ctx.tool_handle.live_incarnation()),
+                inherited_tool_filter: ceiling,
+                tool_access_policy: restore_spec.tool_access_policy.clone(),
+                system_prompt_override: restore_spec.system_prompt_override.clone(),
+            },
+            expected_session_id: bridge_session_id,
+            resume_from_role: seated.restore_resume_from_role.as_ref(),
+            resumed_session: stored_session,
         },
-        expected_session_id: bridge_session_id,
-        resume_from_role: seated.restore_resume_from_role.as_ref(),
-        resumed_session: stored_session,
-    })
+        &tool_discovery,
+    )
     .await;
     let mut resumed_config = match resumed_config {
         Ok(config) => config,
@@ -16528,7 +16656,13 @@ async fn provision_durable_member_restore_body(
                     ),
                     cause: RetryableRestoreCause::RestoreUnavailable,
                 }
-            } else if let Some(cause) = retryable_durable_provision_failure(&error) {
+            } else if let Some(cause) = retryable_durable_provision_failure(&error).or_else(|| {
+                // The session limit is such a cause only for a wake that
+                // answers a caller, of a member that owes no boot work:
+                // every other restore records a member past it Broken.
+                (ctx.session_limit_is_retryable && session_limit_refused(&error))
+                    .then_some(RetryableRestoreCause::RestoreUnavailable)
+            }) {
                 // Nothing was provisioned (the provision's own transaction
                 // rolled its preparation back), and the cause clears on its
                 // own: the member is not broken for it. Its restore takes a
@@ -16701,12 +16835,16 @@ async fn provision_fresh_member_restore_body(
         // refused it: a start or a wake goes on with every other member. A
         // cause that clears on its own leaves the member Dormant with its
         // session unborn, for a later delivery to wake; any other breaks it.
+        // The session limit is such a cause only for a wake that answers a
+        // caller, of a member that owes no boot work.
         Err(error) if session == FreshRestoreSession::UnbornSeat => {
             let reason = format!(
                 "failed to create the session of member '{}': {error}",
                 entry.agent_identity
             );
-            if seat_create_failure_is_retryable(&error) {
+            if seat_create_failure_is_retryable(&error)
+                || (ctx.session_limit_is_retryable && session_limit_refused(&error))
+            {
                 MemberRestoreProvisionOutcome::Retryable {
                     reason,
                     cause: RetryableRestoreCause::SeatCreateUnavailable,
@@ -16770,32 +16908,45 @@ async fn provision_fresh_member_session(
         profile,
     )
     .await?;
-    let mut config = build::build_agent_config(build::BuildAgentConfigParams {
-        mob_id: &definition.id,
-        profile_name: &entry.role,
-        agent_identity: &entry.agent_identity,
-        profile: &build_profile,
+    // The tool discovery choice the member's build carries: resolved once,
+    // for the composition of its local tool sources and for the build.
+    let tool_discovery = build::member_tool_discovery(
         definition,
-        realm_profile_store: ctx.realm_profile_store,
-        external_tools: compose_external_tools_for_profile(
-            profile,
-            ctx.tool_bundles,
-            ctx.tool_handle.clone(),
-            default_ext_fresh,
-            seated.restore_overlay.clone(),
-            None,
-        )?,
-        compaction_curator_override: restore_spec.compaction_curator_override.clone(),
-        context: restore_spec.context.clone(),
-        labels: Some(restore_labels),
-        additional_instructions: restore_spec.additional_instructions.clone(),
-        shell_env: restore_spec.shell_env.clone(),
-        mob_tool_authority_context: None,
-        mob_incarnation: Some(ctx.tool_handle.live_incarnation()),
-        inherited_tool_filter: restore_spec.inherited_tool_filter.clone(),
-        tool_access_policy: restore_spec.tool_access_policy.clone(),
-        system_prompt_override: restore_spec.system_prompt_override.clone(),
-    })
+        &entry.role,
+        &build_profile,
+        ctx.realm_profile_store,
+    )
+    .await?;
+    let mut config = build::build_agent_config_under(
+        build::BuildAgentConfigParams {
+            mob_id: &definition.id,
+            profile_name: &entry.role,
+            agent_identity: &entry.agent_identity,
+            profile: &build_profile,
+            definition,
+            realm_profile_store: ctx.realm_profile_store,
+            external_tools: compose_external_tools_for_profile(
+                profile,
+                &tool_discovery,
+                ctx.tool_bundles,
+                ctx.tool_handle.clone(),
+                default_ext_fresh,
+                seated.restore_overlay.clone(),
+                None,
+            )?,
+            compaction_curator_override: restore_spec.compaction_curator_override.clone(),
+            context: restore_spec.context.clone(),
+            labels: Some(restore_labels),
+            additional_instructions: restore_spec.additional_instructions.clone(),
+            shell_env: restore_spec.shell_env.clone(),
+            mob_tool_authority_context: None,
+            mob_incarnation: Some(ctx.tool_handle.live_incarnation()),
+            inherited_tool_filter: restore_spec.inherited_tool_filter.clone(),
+            tool_access_policy: restore_spec.tool_access_policy.clone(),
+            system_prompt_override: restore_spec.system_prompt_override.clone(),
+        },
+        &tool_discovery,
+    )
     .await?;
     super::tools::attach_declared_bundle_tools(
         &mut config,

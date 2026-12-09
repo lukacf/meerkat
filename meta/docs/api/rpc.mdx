@@ -70,15 +70,15 @@ build cannot read says so as well: the result then carries
 every record reads. See [`meta/status`](#meta%2Fstatus), which carries the
 same entries and says what such an agent can and cannot do.
 
-A stdio gateway (`rpc_gateway`) that is ready while it is missing trust it
-had says so too: the result then carries `missing_trust`, one entry for each
-thing the start found (a signing key minted over a state directory that was
-already in use, a file of paired runtime hosts that did not load, a recorded
-link to another gateway that does not read). The field is absent when the
-start found none. It is a report: no start is refused for an entry, and
-nothing is repaired, paired or sent again because of one. See
-[`meta/status`](#meta%2Fstatus), which carries the same entries.
-`meta_gateway` makes no such report: there the field's absence says nothing.
+A gateway that is ready while it is missing trust it had says so too: the
+result then carries `missing_trust`, one entry for each thing the start
+found (a signing key minted over a state directory that was already in use,
+a file of paired runtime hosts that did not load, a recorded link to another
+gateway that does not read). The field is absent when the start found none.
+It is a report: no start is refused for an entry, and nothing is repaired,
+paired or sent again because of one. See [`meta/status`](#meta%2Fstatus),
+which carries the same entries on the stdio gateway. `meta_gateway` answers
+the same members in its one init answer.
 
 #### Accepted then settled (opt-in)
 
@@ -113,6 +113,7 @@ not opt in never receives `accepted`.
        "init_state": "accepted",
        "init_id": "init-6f1c...",
        "provider_callback_timeout_ms": 130000,
+       "host_tool_call_time_limit_ms": 120000,
        "stdio_shutdown_handshake": true,
        "stdio_shutdown_horizon_ms": 432000
      }
@@ -121,7 +122,9 @@ not opt in never receives `accepted`.
 
    `accepted` is not readiness and carries no `http_base_url`. A refusal from
    those gates is still the plain JSON-RPC error response, and it means
-   nothing past them ran.
+   nothing past them ran. `host_tool_call_time_limit_ms` is how long the
+   gateway waits for the answer to one host tool call
+   (see [`callback/call_tool/cut`](#callback%2Fcall_tool%2Fcut)).
 
 2. **`meta/init_progress`** notifications, one per startup phase as it
    begins: `storage` (first touch of durable state), `owner_publication`
@@ -655,7 +658,7 @@ holds none, the refusal is the `-32602` with
 | `-32014` | `meta/init` fail-closed storage refusal: file-name twins the storage layout refuses to pick between, a session/runtime/blob/metadata/console store that failed to open (formerly a silent in-memory fallback), an uncreatable state root, a state directory that `meta_gateway storage-migrate-native` has not migrated or that another Meta runtime holds, memory storage requested under `persistent_state`, or a provider credentials root (`runtime_options.provider_credentials_root`, or `meta_gateway`'s top-level `provider_credentials_root`) that cannot be created or opened (see [Provider credentials](/reference/configuration#provider-credentials)), or a native realm (`runtime_options.native_realm`) the state root does not hold (`data.kind` `native_realm_unknown`) or whose storage cannot be resolved there (`native_realm_unreadable`, as is launch state that `runtime_options.member_auth_binding`'s init checks cannot read, with or without a native realm; see [Native realm and member auth binding](/reference/configuration#native-realm-and-member-auth-binding)) (see [Upgrading to Meta 0.9.4](/guides/upgrading-to-0-9-4#startup-refusals)). The message carries the remediation. The gateway writes the error response (or, for an accepted init, the `failed` settlement) and exits. After startup the same code refuses an identity whose first-boot manifest row Core contradicts (`first_boot_row_refused`, on its wakes and sends) or that is still pending (`first_boot_row_pending`, retryable, on reset, `delete_identity` and the delivery verbs), and every wake and delivery while the manifest is unreadable (`first_boot_manifest_unreadable`). It also refuses, for good, a send, a dispatch or a member mutation by a name the gateway has not registered whose record Core cannot read (`identity_name_unreadable`: written by a newer release, or contradicted by the mob's journal); repair the mob's store, or run a release that reads it. | first-boot refusals, one shape per kind: `{kind: "first_boot_manifest_unreadable", path, retryable: false}`; `{kind: "first_boot_row_refused", identity, row_kind, manifest_session, core_session, retryable: false}`; `{kind: "first_boot_row_pending", identity, row_kind, waiting_for, operation, remedy, retryable: true}`, where `remedy` is `add_to_roster` (no roster lists the identity) or `wake_identity` (the roster lists it and its row waits to be carried out); `{kind: "identity_name_unreadable", identity, remedy: "repair_or_upgrade", retryable: false}`; native realm refusals: `{kind: "native_realm_unknown", realm_id, state_root}` and `{kind: "native_realm_unreadable", realm_id, reason}`, or `{kind: "native_realm_unreadable", reason}` for launch state the member auth binding's checks cannot read |
 | `-32007` | `meta/dispatch` with `expected_scope`: the saved delivery scope no longer matches the identity's binding. Nothing was submitted and nothing was retargeted. Reified as `StaleScopeError` in both SDKs (`STALE_DELIVERY_SCOPE_CODE`). | `{kind: "stale_delivery_scope", admission_possible: false, mismatch}` |
 | `-32051` | Core cannot resume the identity's last session while Meta seats the identity on it (its first seat on a session, a seat on its last session after Core retired it, or the one-time revival of an archived session): the session is archived and its lifecycle refuses revival, or Core holds durable authority or lifecycle rows for it without a session body it can load. Final: nothing was seated, the identity reads `broken` unless Core still holds it as a member, and `meta/delete_identity` starts it over. A member Core already holds and cannot restore is Core's to settle: Core holds it Broken (the identity reads `broken` with no `wake_refusal`), and a delivery to it is refused by Core's wake. A session Core holds no copy of is never replaced by a fresh one: Meta starts no fresh session in its place (a delivery answers `-32052` `identity_session_absent`, and a first-boot `Resume` row `-32014` `first_boot_row_refused`). `IdentityUnresumableError` in both SDKs. | `{kind: "identity_unresumable", identity, session_id, reason, remedy: "delete_identity", retryable: false}`; `reason` is `archived_not_revivable` or `contradictory_durable_authority` |
-| `-32052` | Core's history for the identity cannot be read now, or the wake failed in a way a retry can clear: nothing was spawned. This includes a send or dispatch to an identity a host adopted whose intent declares a live member that Core has not brought live yet (after a restart, until the previous process's identity lease expires): Meta never wakes it and queues nothing, and the same request, sent again, is delivered once Core holds the member. Or a delivery reached a member whose session Core holds no durable copy of: nothing was delivered, Core settles the member, and Meta starts no fresh session in its place; deliver again. Or a send, dispatch or peer message reached a member of a stopped mob, a live member included (a peer sender sees `peer_wake_refused` with the reason `mob_not_running`). Or `meta/retire` reached a member that is being woken or has work in flight: Core does not release it now, nothing was interrupted, and the retire succeeds once the member is quiescent. Or Core refused a `meta/reset` or `meta/delete_identity` before any of it started (the mob is not running, or another lifecycle operation of the member is in progress): nothing was retired, the rotation is not recorded, and no later start carries it out; ask again. Or a seat, reset, delete or role move could not read the head of Core's member lifecycle journal, or could not record the lifecycle side effects it owes: nothing was asked of Core; retry. A reset is never refused because the member has work in flight: it ends that work (see [Reset and work in flight](#reset-and-work-in-flight)). Or a send to an identity whose host governs its input was held: every bind of the host's binder answered "not now" until the door's wait budget ended, so nothing was submitted; send the same input again. Or `meta/identity/warm` reached a live member whose session did not answer the read of its tools within 10 seconds (it is in a run and no tool record answers for it, or it is settling a run that just ended): no tool record was written and the member stays as it is, a member that warm itself built included; ask again (see [`meta/identity/warm`](#meta%2Fidentity%2Fwarm)). `IdentityHistoryUnavailableError` in both SDKs, with its `kind`. | `{kind: "identity_history_unavailable", identity?, retryable: true}` (`identity` when the refusal names one), `{kind: "governed_input_held", condition, waited_ms, binds, input_id, submitted: false, retryable: true}` (`condition` is the last answer's, such as `source_held`; `waited_ms` is at most the door's budget), `{kind: "identity_wake_retryable", identity, session_id, retryable: true}` (`session_id` may be `null`) or `{kind: "identity_session_absent", identity, session_id, retryable: true}` |
+| `-32052` | Core's history for the identity cannot be read now, or the wake failed in a way a retry can clear: nothing was spawned. This includes a send or dispatch to an identity a host adopted whose intent declares a live member that Core has not brought live yet (after a restart, until the previous process's identity lease expires): Meta never wakes it and queues nothing, and the same request, sent again, is delivered once Core holds the member. Or a delivery reached a member whose session Core holds no durable copy of: nothing was delivered, Core settles the member, and Meta starts no fresh session in its place; deliver again. Or, from 0.9.22, a delivery woke a member that owes no boot work while every place under the session limit (`runtime_options.max_sessions`) was taken: nothing was delivered and the member is not broken; deliver again once a turn has ended. Or a send, dispatch or peer message reached a member of a stopped mob, a live member included (a peer sender sees `peer_wake_refused` with the reason `mob_not_running`). Or `meta/retire` reached a member that is being woken or has work in flight: Core does not release it now, nothing was interrupted, and the retire succeeds once the member is quiescent. Or Core refused a `meta/reset` or `meta/delete_identity` before any of it started (the mob is not running, or another lifecycle operation of the member is in progress): nothing was retired, the rotation is not recorded, and no later start carries it out; ask again. Or a seat, reset, delete or role move could not read the head of Core's member lifecycle journal, or could not record the lifecycle side effects it owes: nothing was asked of Core; retry. A reset is never refused because the member has work in flight: it ends that work (see [Reset and work in flight](#reset-and-work-in-flight)). Or a send to an identity whose host governs its input was held: every bind of the host's binder answered "not now" until the door's wait budget ended, so nothing was submitted; send the same input again. Or `meta/identity/warm` reached a live member whose session did not answer the read of its tools within 10 seconds (it is in a run and no tool record answers for it, or it is settling a run that just ended): no tool record was written and the member stays as it is, a member that warm itself built included; ask again (see [`meta/identity/warm`](#meta%2Fidentity%2Fwarm)). `IdentityHistoryUnavailableError` in both SDKs, with its `kind`. | `{kind: "identity_history_unavailable", identity?, retryable: true}` (`identity` when the refusal names one), `{kind: "governed_input_held", condition, waited_ms, binds, input_id, submitted: false, retryable: true}` (`condition` is the last answer's, such as `source_held`; `waited_ms` is at most the door's budget), `{kind: "identity_wake_retryable", identity, session_id, retryable: true}` (`session_id` may be `null`) or `{kind: "identity_session_absent", identity, session_id, retryable: true}` |
 | `-32053` | A host adopted the identity (Core holds an identity intent row for it), so Meta's lifecycle verbs leave it alone. A send or dispatch to it answers `-32053` only when its intent declares no live member, when Core reports its convergence blocked (`repair_blocked`, `quarantined`, `tombstoned`, `drain_blocked`), or when Meta cannot read one of them; otherwise it answers `-32052`. `IdentityHostAdoptedError` in both SDKs. | `{kind: "identity_host_adopted", identity, retryable: false}` |
 | `-32055` | `meta/fork_member` (Console) refused a side chat. `kind: "fork_source_unavailable"` when the agent cannot be forked now, and nothing was forked: `cause` is `running` (it is working or owes queued work; fork again when it is idle), `no_session` (it has no conversation: it is a seat that was never woken, and it is not woken for the fork), `remote_read_unavailable` or `authority_unavailable` (its alias could not be pinned to a current identity; `detail` carries the identity authority's refusal). `kind: "fork_source_changed"` when the agent moved to another session between the fork's checks and the fork (it was reset or respawned in between), and `kind: "unwired_seat_unavailable"` (`wiring.rule` `seated_with_peers` with `peers`) when a seated side chat had peer edges after all: either side chat is retired again, and `retired` says whether that succeeded. | `{kind, source_member_id?, cause?, detail?, wiring?, agent_identity?, retired?}` |
 | `-32056` | A console change refused for its caller (`POST /console/rpc` and `/console/rpc/multipart`, and the Flow Editor RPC `POST /flow-editor/rpc`). `caller_changed`: the request's `expected_caller_scope` names another caller than its token is (read `meta/console/whoami` again). `caller_not_current`: the caller's login ended (its token expired, its sessions were revoked or its login signed out) before the change was made (the console checks right before it hands the change to its owner, the Flow Editor right before it writes the draft store or runs `rkat`), and nothing was changed; a console decision whose person's login ends while the decision waits is `-32057` instead. `POST /console/send` and `/console/send/recover` answer HTTP `409` `caller_changed` and `401` `caller_not_current`; `/console/mcp-apps/call-tool` answers `409` `caller_changed`, and a call whose caller's login ended while it ran gets the route's `403` `mcp_app_unavailable`. | `{kind}` |
@@ -670,7 +673,7 @@ holds none, the refusal is the `-32602` with
 | `-32044` | A mob announcement method on a gateway that did not enable mob announcements (see [Mob announcements](#mob-announcements-optional)). `MobAnnouncementsUnavailableError` in both SDKs. | `{kind: "mob_announcements_unavailable"}` |
 | `-32045` | Mob announcement conflict: a source key already bound to other content, a stale subscription or source revision, a collector step from a cursor version another step already moved, a reused operation id, a batch that moved. `AnnouncementConflictError` in both SDKs; a source's stale revision is `SourceStaleRevisionError` and a moved cursor `SourceVersionConflictError`, both carrying the source's current position. | `{kind: "announcement_conflict", existing}`, `{kind: "stale_revision", current_revision}` (a subscription), `{kind: "stale_revision", current_revision, current_version, generation, cursor}` (a source), `{kind: "source_version_conflict", current_version, cursor, state, revision}`, `{kind: "operation_reused"}` or `{kind: "batch_moved", current}` |
 | `-32046` | `meta/mob_announcements/subscriptions/put` start frontier outside a mob's announcements: older than what is retained, or beyond its head (a mob that has announced nothing yet is at head 0). `AnnouncementFrontierError` in both SDKs. | `{kind: "gap", mob_id, earliest_retained}` or `{kind: "frontier_beyond_head", mob_id, head}` |
-| `-32047` | Mob announcement typed refusal. `AnnouncementRefusedError` in both SDKs. | `{kind}`: `governed_runtime`, `unknown_member` (with `member`), `unusable_member`, `unusable_peer`, `subscription_cancelled`, `subscription_ended` (with `end`), `member_mismatch`, `unrelated_mob` (with `mob_id`; member tools only), `ambiguous_mob` (with `mob_id`, or `kept_route`), `child_member_limit` (with `limit`, and `mob_id` for the bound per mob), `native_unavailable`, `not_held` (with `batch_id`; see [Delivery handling](#delivery-handling)) or `candidate_launch` (a change on a candidate launch; see [Mob announcements](#mob-announcements-optional)). A candidate launch also answers `candidate_launch` for `meta/retire`, `meta/retire_member`, `meta/release_member`, `meta/respawn`, `meta/respawn_member`, `meta/reset`, `meta/reset_all`, `meta/delete_identity`, `meta/reconcile_identity`, `meta/rediscover`, `meta/cross_mob/wire`, `meta/cross_mob/unwire`, `meta/cross_mob/wire_local`, `meta/cross_mob/unwire_local` and `meta/topology/apply`, whose stored roster and wiring are the authoritative launch's to change (`meta/reconcile_edges` answers a dry run instead), for `meta/gating/decide`, whose decision resumes the authoritative launch's work, and `meta/gating/withdraw`, which settles a request the authoritative launch still waits on, for the methods that create a session (`meta/spawn_member`, `meta/ensure_member`, `meta/spawn_helper`, `meta/fork_helper`, `meta/attach_existing_session` and, on the Console, `meta/fork_member`), and for member input and member run control: `meta/send`, `meta/send_message`, `meta/interact`, `meta/dispatch`, `meta/delivery/send`, `meta/cross_mob/send`, `meta/run_flow`, `meta/reload_member`, `meta/identity/warm`, `meta/stop_member_run`, `meta/force_cancel_member`, `meta/compact_member`, `meta/bound_member_transcript`, `meta/prune_member_system_rows`, `meta/member_activate_instruction` and `meta/live/open`, and on the Console `meta/console/send`, `meta/console/voice/open`, `meta/console/recover_send` and the console schedule writes (`meta/schedule/create`, `meta/schedule/update`, `meta/schedule/pause`, `meta/schedule/resume` and `meta/schedule/delete`); for the member declaration mutations `mob/adopt_member_identity_declaration` and `mob/apply_member_tool_declaration`; and for the operator changes, each of which writes state the authoritative launch reads, runs a tool or a host process, or sends: the WorkGraph writes (every `meta/workgraph/*` method that changes the graph), the scoped tool grant writes (`meta/tool_grants/grant` and `meta/tool_grants/revoke`), the changes of the mob's long-term agents (from 0.9.15: `meta/identity/create`, `meta/identity/update`, `meta/identity/archive`, `meta/identity/unarchive`, `meta/identity/remove`, `meta/identity/adopt`, `meta/identity/withdraw` and `meta/identity/changes_hold`), the realm MCP writes (`meta/realm_mcp/install`, `meta/realm_mcp/set_secret` and `meta/realm_mcp/remove_secret`), the operator instruction writes (`meta/set_instruction` and `meta/revoke_instruction`), `meta/call_tool`, `meta/routing/routes/add`, `meta/routing/routes/delete`, `meta/memory/index`, `meta/memory/quarantine/decide`, `meta/agent_memory/remember`, `meta/agent_memory/update`, `meta/agent_memory/forget`, `meta/agent_memory/forget_in_scope`, `meta/agent_memory/purge`, `meta/agent_memory/keep`, `meta/mob_labels/set`, `meta/mob_labels/delete`, `meta/run_labels/set`, `meta/run_labels/delete`, `meta/access/set`, `meta/access/enable`, `meta/access/rules/upsert`, `meta/access/rules/delete`, `meta/access/groups/set`, `meta/access/groups/delete`, `meta/console/revoke_sessions`, `meta/console/sign_out`, `meta/console/attention/dismiss`, `meta/blob/upload`, `meta/cancel_flow`, `jobs/cancel`, `jobs/retry`, `monitors/start`, the live channel verbs (`meta/live/close`, `meta/live/refresh`, `meta/live/send_input`, `meta/live/commit_input`, `meta/live/interrupt`, `meta/live/truncate`, `meta/live/playback_complete`, `meta/live/replacement_required`, `meta/live/playback_owner/register`, `meta/live/playback_owner/revoke` and `live/webrtc/answer`), a `meta/mobpacks/deploy` with `execute`, a `meta/mobpacks/validate` with `rkat_validate`, a Flow Editor draft write (`meta/mobpacks/create`, `meta/mobpacks/save`, `meta/mobpacks/delete`, `meta/mobpacks/undo` and `meta/mobpacks/redo`) except to a `store_path` the caller names outside the state directory and the gateway home that is not the store `META_FLOW_EDITOR_DRAFT_STORE` names, a `meta/session_store/bigquery` row insert, a `meta/gating/evaluate` of an R3 action that names an approval route (`approval_recipient` and `approval_channel`), every call passed through to a loaded module, and `meta/reconcile`. It answers on the stdio gateway and on `POST /console/rpc`, before anything is read or written; `POST /console/send`, `POST /console/send/recover` and `POST /console/mcp-apps/call-tool` answer HTTP `409` `candidate_launch` (see `mob_composition` in [SDK and gateway runtime options](/reference/configuration#sdk-and-gateway-runtime-options)); for sources (see [Mob announcement sources](#mob-announcement-sources)) `source_paused`, `source_ended`, `principal_changed` (with `pinned_digest`, `offered_digest`), `baseline_required`, `stream_not_baselined` (with `streams`), `backfill_bound_exceeded` (with `remaining`, and `stream` for a stream's bound), `deletions_unobservable`, `topic_owned` and `topic_owned_by_source` (with `topic`, `source_id`), `source_identity_taken` (with `source_id`), `identity_immutable`, `principal_not_allowed` (with `principal_kind`), `audience_not_covered` and `no_direct_route` (with `source_id`, `topic`), `route_overlap` (with `source_id`, `member`), `route_conflict` (with `conflict: "conversation"`, `source_id`), `route_selector_unsupported` (with `selector`) or `source_limit` (with `limit`, and `mob_id`, `null` for the gateway's bound); for declarations (see [Mob announcement declarations](#mob-announcement-declarations)) `declaration_rollback` (with `applied`), `declaration_digest_conflict` (with `revision`), `role_template_limit` (with `limit`) or `subscription_id_taken` (with `subscription_id`) |
+| `-32047` | Mob announcement typed refusal. `AnnouncementRefusedError` in both SDKs. | `{kind}`: `governed_runtime`, `unknown_member` (with `member`), `unusable_member`, `unusable_peer`, `subscription_cancelled`, `subscription_ended` (with `end`), `member_mismatch`, `unrelated_mob` (with `mob_id`; member tools only), `ambiguous_mob` (with `mob_id`, or `kept_route`), `child_member_limit` (with `limit`, and `mob_id` for the bound per mob), `native_unavailable`, `not_held` (with `batch_id`; see [Delivery handling](#delivery-handling)) or `candidate_launch` (a change on a candidate launch; see [Mob announcements](#mob-announcements-optional)). A candidate launch also answers `candidate_launch` for `meta/retire`, `meta/retire_member`, `meta/release_member`, `meta/respawn`, `meta/respawn_member`, `meta/reset`, `meta/reset_all`, `meta/delete_identity`, `meta/reconcile_identity`, `meta/rediscover`, `meta/cross_mob/wire`, `meta/cross_mob/unwire`, `meta/cross_mob/wire_local`, `meta/cross_mob/unwire_local` and `meta/topology/apply`, whose stored roster and wiring are the authoritative launch's to change (`meta/reconcile_edges` answers a dry run instead), for `meta/gating/decide`, whose decision resumes the authoritative launch's work, and `meta/gating/withdraw`, which settles a request the authoritative launch still waits on, for the methods that create a session (`meta/spawn_member`, `meta/ensure_member`, `meta/spawn_helper`, `meta/fork_helper`, `meta/attach_existing_session` and, on the Console, `meta/fork_member`), and for member input and member run control: `meta/send`, `meta/send_message`, `meta/interact`, `meta/dispatch`, `meta/delivery/send`, `meta/cross_mob/send`, `meta/run_flow`, `meta/reload_member`, `meta/identity/warm`, `meta/stop_member_run`, `meta/force_cancel_member`, `meta/compact_member`, `meta/bound_member_transcript`, `meta/prune_member_system_rows`, `meta/member_activate_instruction` and `meta/live/open`, and on the Console `meta/console/send`, `meta/console/voice/open`, `meta/console/recover_send` and the console schedule writes (`meta/schedule/create`, `meta/schedule/update`, `meta/schedule/pause`, `meta/schedule/resume` and `meta/schedule/delete`); for the member declaration mutations `mob/adopt_member_identity_declaration` and `mob/apply_member_tool_declaration`; and for the operator changes, each of which writes state the authoritative launch reads, runs a tool or a host process, or sends: the WorkGraph writes (every `meta/workgraph/*` method that changes the graph), the scoped tool grant writes (`meta/tool_grants/grant` and `meta/tool_grants/revoke`), the changes of the mob's long-term agents (from 0.9.15: `meta/identity/create`, `meta/identity/update`, `meta/identity/archive`, `meta/identity/unarchive`, `meta/identity/remove`, `meta/identity/adopt`, `meta/identity/withdraw` and `meta/identity/changes_hold`), the realm MCP writes (`meta/realm_mcp/install`, `meta/realm_mcp/set_secret` and `meta/realm_mcp/remove_secret`), the member host changes (`meta/mob_hosts/bind` and `meta/mob_hosts/revoke`), the operator instruction writes (`meta/set_instruction` and `meta/revoke_instruction`), `meta/call_tool`, `meta/routing/routes/add`, `meta/routing/routes/delete`, `meta/memory/index`, `meta/memory/quarantine/decide`, `meta/agent_memory/remember`, `meta/agent_memory/update`, `meta/agent_memory/forget`, `meta/agent_memory/forget_in_scope`, `meta/agent_memory/purge`, `meta/agent_memory/keep`, `meta/mob_labels/set`, `meta/mob_labels/delete`, `meta/run_labels/set`, `meta/run_labels/delete`, `meta/access/set`, `meta/access/enable`, `meta/access/rules/upsert`, `meta/access/rules/delete`, `meta/access/groups/set`, `meta/access/groups/delete`, `meta/console/revoke_sessions`, `meta/console/sign_out`, `meta/console/attention/dismiss`, `meta/blob/upload`, `meta/cancel_flow`, `jobs/cancel`, `jobs/retry`, `monitors/start`, the live channel verbs (`meta/live/close`, `meta/live/refresh`, `meta/live/send_input`, `meta/live/commit_input`, `meta/live/interrupt`, `meta/live/truncate`, `meta/live/playback_complete`, `meta/live/replacement_required`, `meta/live/playback_owner/register`, `meta/live/playback_owner/revoke` and `live/webrtc/answer`), a `meta/mobpacks/deploy` with `execute`, a `meta/mobpacks/validate` with `rkat_validate`, a Flow Editor draft write (`meta/mobpacks/create`, `meta/mobpacks/save`, `meta/mobpacks/delete`, `meta/mobpacks/undo` and `meta/mobpacks/redo`) except to a `store_path` the caller names outside the state directory and the gateway home that is not the store `META_FLOW_EDITOR_DRAFT_STORE` names, a `meta/session_store/bigquery` row insert, a `meta/gating/evaluate` of an R3 action that names an approval route (`approval_recipient` and `approval_channel`), every call passed through to a loaded module, and `meta/reconcile`. It answers on the stdio gateway and on `POST /console/rpc`, before anything is read or written; `POST /console/send`, `POST /console/send/recover` and `POST /console/mcp-apps/call-tool` answer HTTP `409` `candidate_launch` (see `mob_composition` in [SDK and gateway runtime options](/reference/configuration#sdk-and-gateway-runtime-options)); for sources (see [Mob announcement sources](#mob-announcement-sources)) `source_paused`, `source_ended`, `principal_changed` (with `pinned_digest`, `offered_digest`), `baseline_required`, `stream_not_baselined` (with `streams`), `backfill_bound_exceeded` (with `remaining`, and `stream` for a stream's bound), `deletions_unobservable`, `topic_owned` and `topic_owned_by_source` (with `topic`, `source_id`), `source_identity_taken` (with `source_id`), `identity_immutable`, `principal_not_allowed` (with `principal_kind`), `audience_not_covered` and `no_direct_route` (with `source_id`, `topic`), `route_overlap` (with `source_id`, `member`), `route_conflict` (with `conflict: "conversation"`, `source_id`), `route_selector_unsupported` (with `selector`) or `source_limit` (with `limit`, and `mob_id`, `null` for the gateway's bound); for declarations (see [Mob announcement declarations](#mob-announcement-declarations)) `declaration_rollback` (with `applied`), `declaration_digest_conflict` (with `revision`), `role_template_limit` (with `limit`) or `subscription_id_taken` (with `subscription_id`) |
 | `-32048` | A mob announcement method names a subscription, delivery, source or mob that does not exist here. `AnnouncementNotFoundError` in both SDKs. | `{kind: "unknown_subscription"}`, `{kind: "unknown_delivery"}`, `{kind: "unknown_source"}` or `{kind: "unknown_mob", mobs}` |
 | `-32060` | A refusal of the work order exchange methods (`meta/workgraph/exchanges/apply` and `get`; see [Work order methods](#work-order-methods)). Every kind but `exchange_outcome_not_known` says that nothing changed. | `{kind, detail, ...}`; `kind` is `exchange_apply_refused` (with `refusal`: `older_revision`, `other_content`, `too_many_withdrawn` or `route_not_served`), `exchange_declaration_invalid`, `exchange_declaration_unreadable`, `exchange_candidate_launch`, `exchange_records_keep_nothing`, `exchange_not_recorded` or `exchange_outcome_not_known` (with `pending`) |
 | `-32061` | A work order refusal on `meta/workgraph/orders/*`: one code for every refusal, relayed from Core as it is. The refused input wrote nothing of its own. | `{kind, ...}`: `kind` is Core's refusal code (`authority_not_live`, `order_not_found`, `stale_order_version`, ...; see [Errors of the work order methods](#errors-of-the-work-order-methods)) and the other members are the refusal's own fields |
@@ -2671,7 +2674,7 @@ preview never guesses one.
 |----------|--------|--------------|
 | `kept` | `keep` | The agent's member keeps its seat: its role and runtime mode are the roster's |
 | `runtime_mode_restamp` | `keep` | The member is seated under the roster's role in another runtime mode: it is restamped with the roster's mode on its own session |
-| `seat_owed` | `create`, `keep` or `change_role` | No member holds the agent, and the start owes it its seat. `create` when the stored mob holds no session for it to continue on. `keep` when it holds one. `change_role` when that session was last built under another role and the launch declares the migration from it. For both, the agent comes back on that session only where `session.state` says it can be continued. Where it is `unrestorable` (see `durable_copy_missing`), the start seats the agent on a fresh session if the session is the one the stored mob archived for it, and refuses the agent if the session is the one of the launch's pending first-boot row. Where it is `unknown_until_launch`, the agent comes back on that session if the session store still holds it, and what the start does otherwise is known at the start |
+| `seat_owed` | `create`, `keep`, `change_role` or `unknown` | No member holds the agent, and the start owes it its seat. `create` when the stored mob holds no session for it to continue on. `keep` when it holds one. `change_role` when that session was last built under another role and the launch declares the migration from it. For both, the agent comes back on that session only where `session.state` says it can be continued. Where it is `unrestorable` (see `durable_copy_missing`), the start seats the agent on a fresh session, with the notice that its history is unavailable. Where it is `unknown_until_launch`, the agent comes back on that session if the session store still holds it, and what the start does otherwise is known at the start. The session a pending first-boot row of the launch resumes the agent on is the exception. Where the session store holds no durable copy of it, the start seats the agent on a fresh session only if the stored mob archived that session for the agent (the entry then reads as any `unrestorable` owed seat). Where the stored mob archived no session for the agent, the start refuses the agent, and the entry is `refused` with `first_boot_row_refused`. `unknown` where the stored mob's record of the agent does not tell which (it did not read, or it archives another session): nothing is then said of the session |
 | `hosted_on_first_use` | `create` | No member holds the agent, which is placed on another host or bound to an external runtime: its host creates its member on its first use |
 | `await_held_creation` | `create` | The agent was never created and the host holds its creation |
 | `preparation_pending` | `create` | The agent was never seated and awaits its host's preparation |
@@ -2686,7 +2689,7 @@ preview never guesses one.
 | `name_removed` | `refused` | The name is a removed agent's, and is never an agent again |
 | `name_unreadable` | `refused` | The mob's record of the name is one this build cannot read |
 | `owned_by_store` | `keep` | The agent is served from its own record in the mob's identity store, not from the roster: the start leaves it as that record has it |
-| `first_boot_row_refused` | `refused` | The launch's first-boot row of the agent contradicts the stored mob's record of it |
+| `first_boot_row_refused` | `refused` | The launch's first-boot row of the agent cannot be carried out: it contradicts the stored mob's record of the agent, or it resumes the agent on a session the session store holds no durable copy of, where the stored mob archived no session for the agent. The start refuses the agent and starts no fresh life for it |
 | `reserved_name` | `refused` | The name is reserved for the runtime |
 | `undecided` | `unknown` | Core gave no verdict for the agent: an observation the verdict is decided by could not be read, or the agent's role does not resolve in the mob's definition |
 
@@ -2714,7 +2717,7 @@ durable copy of it. No session is opened.
 | `no_stored_session` | `fresh` | The stored mob records no session for the agent to continue on |
 | `first_boot_fresh` | `fresh` | The launch's first-boot row starts the agent on a fresh session |
 | `rotation` | `fresh` | The start moves the agent's member to a fresh session |
-| `durable_copy_missing` | `unrestorable` | A build created the agent's stored session, and the session store holds no durable copy of it. An agent owed its seat on the session the stored mob archived for it is then seated on a fresh session, with the notice that its history is unavailable; one owed its seat on the session of the launch's pending first-boot row is refused, and no fresh life is started for it; what becomes of a seated member is decided at its wake |
+| `durable_copy_missing` | `unrestorable` | A build created the agent's stored session, and the session store holds no durable copy of it. An agent owed its seat is then seated on a fresh session, with the notice that its history is unavailable. An agent owed its seat on the session of its pending first-boot row reads this reason only where the stored mob archived that session for it: otherwise its entry is refused or unknown, see `first_boot_row_refused` and `seat_owed`. What becomes of a seated member is decided at its wake |
 | `member_broken` | `unrestorable` | The stored mob holds the agent's member broken: it could not restore it |
 | `no_local_session` | `unknown_until_launch` | The agent's member is bound to no session of this host |
 | `session_not_read` | `unknown_until_launch` | The agent's stored session could not be read |
@@ -7575,6 +7578,158 @@ Typed outcomes, by `error.data.kind` (nothing written unless marked):
 
 ---
 
+## Member hosts of a mob (stdio gateway)
+
+A mob can place members on other machines: each runs a member host
+(`rkat mob host`) that the mob is bound to (see
+[Multi-Host Placement](https://docs.rkat.ai/guides/mobs#multi-host-placement)).
+The stdio gateway serves its SDK host three methods for the member hosts of
+the mob a request names (see [Addressing a mob](#addressing-a-mob)). Each is
+one call of that mob's own handle, on the running mob: the mob is not stopped,
+recreated or built again, and its members are left as they are. The Console
+never serves these methods (`-32601`), and no agent tool, mob tool or callback
+reaches them.
+
+| Method | Params | Answer |
+|--------|--------|--------|
+| `meta/mob_hosts/list` | `{}` | `{hosts}` |
+| `meta/mob_hosts/bind` | `{descriptor}` | `{host_id, capabilities, authority_epoch}` |
+| `meta/mob_hosts/revoke` | `{host_id}` | `{host_id, released_members}` |
+
+The answers are Meerkat's own wire types for the same verbs (`mob/hosts`,
+`mob/bind_host` and `mob/revoke_host`).
+
+- `list` answers one entry for each host a bind was started for. It reads the
+  mob's own record, asks no host anything and changes nothing. An entry has
+  `host_id`, `bind_phase` (`"bound"` or `"requested"`) and
+  `materialized_member_count` (the members the mob placed on the host). A
+  bound host also has `endpoint`, `authority_epoch` and `capabilities` (what
+  the host declared when it was bound) and, once the mob has observed it,
+  `control_reachability`, `last_seen_ms` and `freshness_reason`. A requested
+  host, whose bind is open, was refused or is unfinished, has none of them.
+  A mob no host was bound to answers `{"hosts": []}`.
+- `bind` takes the binding descriptor the member host wrote when it started
+  (`rkat mob host --descriptor-out`), as the object that file holds: `kind`
+  (`"host"`), `address`, `identity`, `bootstrap_token` and, for a host that
+  serves live channels, `live_endpoint`. The answer's `host_id` is the
+  `placement` of an agent to be placed on the host, and what `revoke` takes.
+  The host writes a new descriptor once a bind has used its token. A bind of
+  a host that is already bound to this mob answers the same binding.
+- `revoke` takes a host's `host_id`. A bound host is told first and ends the
+  members the mob placed on it; `released_members` names them. Their
+  placement stays recorded: the mob does not move them to another host. A
+  requested host is cleared without a word to any host. The mob's other
+  members are left as they are.
+- A binding is the mob's durable state: a gateway started again on the same
+  state directory lists the hosts the mob holds as it left them, a host bound
+  again after a revoke included.
+- The gateway waits for the member host before it answers: up to a minute
+  for a bind and up to two for a revoke. The mob takes no other command
+  while it waits: a send to one of its members, for one, is answered only
+  when the bind or the revoke has ended. `list`, the roster and the status
+  are read from what the mob has published and still answer. A caller whose
+  own wait ends first reads `list` to learn what the mob holds.
+- A candidate launch refuses `bind` and `revoke` (`-32047`
+  `candidate_launch`), before anything is read or written, and serves `list`.
+- The descriptor holds the member host's one-time bootstrap token. It appears
+  only in the `bind` request: no answer, error or log line carries it, the
+  gateway stores nothing of it, and the mob sends the member host a proof
+  made from it and never the token. A `bind` whose params do not read is
+  refused `-32602` without quoting its request.
+
+No access is added by these methods. They reach what the gateway's own
+connection may already do with the mob it serves, the same handle its other
+methods use, and what the mob answers is passed on as Meerkat's own RPC
+answers it for the same verb, with the same code, data and message.
+
+### When a bind or a revoke is refused
+
+A refusal changes nothing on the member host, and the mob keeps running:
+its members, their sessions and its other hosts are as they were.
+
+| Code | `data` | When | What the mob then holds |
+|------|--------|------|-------------------------|
+| `-32026` | `{host}` | The request made no connection to the host's address (nothing listens there, for one). Nothing was sent | After a `bind`: the host is listed `requested` until a `revoke` clears it or the gateway is started again. After a `revoke`: the host stays `bound` and the revoke stays owed (below) |
+| `-32026` | `{timeout_ms}` | The mob could not send the request within its wait. Nothing was sent | As in the row above |
+| `-32602` | none | The host rejected the bind: the token is not the host's or an earlier bind used it (`InvalidBootstrapToken`), or another supervisor holds the host's binding for this mob id (`AlreadyBound`). The message names the host's reason | The host is listed `requested`; a `revoke` clears it |
+| `-32028` | `{}` | The host rejected the bind as naming a binding it has since ended (`StaleFence`): the mob's `requested` entry was made while another supervisor held the host, and that one has revoked | The entry stays; `revoke` it, then `bind` again |
+| `-32602` | none | A `bind` of a host whose revoke is still owed, a `revoke` of a host whose bind is unfinished (below), a descriptor whose identity is no key, a `host_id` the mob does not track | Unchanged |
+| `-32025` | `{required, presented}` | The mob's control scopes do not allow the change (`required` is `admin_host`) | Unchanged |
+
+A `bind` refused `-32026` reached no host and used no token. Bind again
+once the host listens there, with the descriptor it then holds, or with the
+descriptor that names the right address.
+
+A `revoke` refused `-32026` is owed: the host is down, and the mob ends a
+binding only with the host's answer. Until it has gone through, a `bind` of
+that host is refused. Send the same `revoke` again once the host's address
+takes connections again. A gateway that is started again sends the owed
+revoke itself, and tries again while nothing takes a connection at the
+host's address: started while the host is down, it still lists the host
+`bound` and the revoke is still owed, and once the host serves, the binding
+ends with no revoke from the caller. A host that takes the owed revoke and
+does not answer leaves its outcome not known, and a start at which it still
+does not answer fails
+([below](#when-the-outcome-is-not-known)).
+
+### When the outcome is not known
+
+One answer is not a refusal. When the host's address took a bind or a
+revoke and no usable answer came (the host does not answer within the wait,
+or the answer does not settle whether the host applied it), Meerkat does not
+guess. The request is answered `-32602` with the mob's data
+`{kind: "mob_host_command_outcome_uncertain", command, host_id, cause,
+cause_data, actor_stopped}`: `command` is `bind_host` or `revoke_host`,
+`cause` is the mob's text for what left it open, and `actor_stopped` is
+`true`. Both SDKs raise it as `MobHostOutcomeUncertainError`.
+
+The mob's actor has then stopped, as it does for every durable change whose
+outcome is not known:
+
+- `meta/status` reports the stop as `mob_failure`; `list`, the roster and an
+  identity's status still answer.
+- Sends, wakes, retires and host changes are refused until the gateway is
+  started again, and the gateway does not complete its own shutdown.
+
+Start the gateway again. What the mob then holds, and whether it runs,
+depends on the command.
+
+A revoke: the host stayed listed `bound` in the stopped process, since
+nothing said the binding ended. The gateway that is started again sends the
+revoke again itself, and what follows depends on the host at that start:
+
+- The host answers: it is no longer listed, and it can be bound again.
+- Nothing listens at the host's address: the mob runs, the host stays
+  listed `bound` and the revoke stays owed, as after a refused revoke.
+- The host still takes connections and does not answer (a process that
+  hangs): the mob does not run. About 30 seconds after the start the
+  outcome is not known again, and for the launch's own mob the gateway's
+  start fails with it. So it is at every start for as long as the host
+  hangs. End the hung host process: its address then refuses the
+  connection, and the next start is the case before this one.
+
+A bind: the mob runs, the host is listed `requested` and the bind is
+unfinished. A `revoke` of it is refused. What settles it is a `bind` of the
+same host at the same address, with the descriptor the host holds now:
+
+- The host took the first bind: the `bind` answers that binding, and the
+  host is `bound`.
+- The host did not take it and listens at that address: the `bind` commits.
+  While nothing listens there, it answers `-32026` and the mob keeps
+  running.
+- The descriptor's address was never the host's, and something else took the
+  request: a `bind` with the host's right descriptor is refused (`-32602`,
+  the unfinished bind names another address), and so is a `revoke`. The mob
+  works as before and binds other hosts, but this host cannot be bound to
+  it while the unfinished bind stands. It is settled only by a member host
+  of the same identity that listens at the recorded address: start the host
+  there once, with its own state and identity directories
+  (`--listen-tcp`, `--advertise-tcp`), `bind` with the descriptor it writes,
+  `revoke`, then start the host at its own address and `bind` its new
+  descriptor. Where that address cannot be listened on, the entry stays.
+
+---
+
 ## WorkGraph methods
 
 The `meta/workgraph/*` group exposes meerkat's WorkGraph (the shared-work
@@ -9424,6 +9579,67 @@ event is always logged on the gateway's stderr at ERROR (INFO for
 `meta_gateway` emits no notifications. The variant
 table is in [Error hook and logging](/guides/unified-runtime#error-hook-and-logging).
 
+### `callback/call_tool/cut`
+
+A host tool call is the callback request `callback/call_tool`: the gateway
+asks the host to run one of its tools for an agent and waits for the answer.
+Its params are the build's `scope_id`, the `tool`, its `arguments`, the run's
+`requester` when it has one, and `time_limit_ms`: what the call has left,
+in milliseconds, at the moment the request is written.
+
+A call's time counts from the dispatch of the agent's call, the wait for a
+dispatch slot included (`tools.max_concurrent`). A call is sent only while it
+has time: one that reaches the gateway's bridge to the host with less than
+one second left of its narrowest bound, or less than a tenth of a bound
+shorter than ten seconds, is not sent. The agent is given the `timeout`
+result of that bound, the gateway logs the warning with `host_told=false`,
+and the host, which never saw the call, is sent nothing. This is what
+happens to a call that waited for its slot behind calls that ran into the
+same bound.
+
+The wait ends at the narrowest time bound of the call. When it does, the
+gateway stops waiting, gives the agent a `timeout` tool result, logs one
+warning (`host tool call cut`), and sends this notification:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "callback/call_tool/cut",
+  "params": {
+    "callback_id": "cb-17",
+    "scope_id": "build-3",
+    "tool": "verify_plan",
+    "reason": "host_tool_call_time_limit",
+    "limit_ms": 120000
+  }
+}
+```
+
+`callback_id` is the `id` of the `callback/call_tool` request the gateway no
+longer waits for: an answer to it is ignored. `reason` says whose bound ended
+the call and `limit_ms` is that bound:
+
+| `reason` | The bound |
+|----------|-----------|
+| `host_tool_call_time_limit` | The gateway's host tool call time limit, the `host_tool_call_time_limit_ms` of the `accepted` init answer |
+| `tool_timeout` | The tool timeout of the host configuration for the agent (`tools.tool_timeouts.<tool>` or `tools.default_timeout`) |
+| `caller_wait` | What a caller the agent's session runs for had left |
+| `dispatch_deadline` | Another deadline of the call's dispatch |
+
+The notification is written to the host's channel without waiting. When the
+channel has no room it follows as soon as there is room; one that finds none
+within five seconds is dropped, and the gateway logs that the host was not
+told.
+
+A client reads a reason it does not know as a cut all the same. A wait that
+ends for another cause (the run was interrupted, the gateway is stopping)
+sends no notification. The SDKs act on it themselves: see
+[How long a tool call may take](/sdks/python#how-long-a-tool-call-may-take).
+An SDK of an earlier release does not act on the notification (the Python
+SDK logs a warning that it does not know the method) and ignores the
+`time_limit_ms` member; its handler is then cancelled by the SDK's own
+125-second wait, as before.
+
 ---
 
 ## Operator transcript verbs
@@ -10325,16 +10541,22 @@ an earlier incarnation of an identity that list shows under its current one.
 A common cause is the session limit: a start that builds more members than
 `runtime_options.max_sessions` admits (16 unless set, so an eager restore
 of a larger mob) leaves the members past the limit broken, with
-`Max sessions reached` in `error`. The first wake after ready of a member
-that has no session yet does the same when it finds no capacity: a host that
-sends to more members at one moment than the limit admits can leave some of
-them broken, and their later sends in that process are refused too, also
-once capacity is free. That cause has no `code` (a field from 0.9.15); read
-it from `error`. A turn of a member that is already live and finds no
-capacity does not break the member: its input is abandoned after three
-tries, with one warning in the gateway's log. A tracked turn then reports
-`failed` at once (`meta/wait_for_turn`, `meta/turn_result`); a wait on the
-identity (`meta/wait_for_completion`) is not told and ends `timed_out`. See
+`Max sessions reached` in `error`. That cause has no `code` (a field from
+0.9.15); read it from `error`. A delivery that wakes a member after ready
+while no capacity is free breaks no member from 0.9.22, unless the member
+owes boot work a start left it (such a member is recorded broken, as at a
+start): it is answered `-32052` (`identity_wake_retryable`), nothing of it
+was delivered, and the same delivery, sent again once a turn has ended,
+wakes the member. One member can be recorded broken after that answer: a
+member that is wired to a member placed on another host (the section
+linked below says why). Up to 0.9.21 such a wake left the member broken,
+and its later sends in that process were refused too, also once capacity
+was free.
+A turn of a member that is already live and finds no capacity does not
+break the member either: its input is abandoned after three tries, with one
+warning in the gateway's log. A tracked turn then reports `failed` at once
+(`meta/wait_for_turn`, `meta/turn_result`); a wait on the identity
+(`meta/wait_for_completion`) is not told and ends `timed_out`. See
 [Session limit](/reference/configuration#session-limit).
 
 <Accordion title="broken_members entries">
@@ -10395,16 +10617,25 @@ never an empty list in that case.
 | `detail` | `string?` | What the agent's stored record says of why it does not read: for a record of a later form, the member this build does not know. Absent when the mob's store holds no record of the name that says so, or when the record could not be read when the list was made; an agent the roster lists is named without it, and is counted `broken` in the identity bootstrap as well. Text for a person: do not match on it. It is the reader's own error text and can quote a value of the stored record |
 </Accordion>
 
-`missing_trust` is the stdio gateway's (`rpc_gateway`) report of the trust
-its start found missing: something another gateway or a runtime host has to
-recognise this gateway by, or that this gateway recognises one of them by,
-and that this start does not hold. It is present only when the start found
-an entry. The common case is again a return to an earlier release, or a
-state directory restored without one of its files. Each entry says what the
-start itself observed, and nothing it would have to guess. `meta_gateway`
-makes no such report: its start does not look for these things, and neither
-its init answer nor its `meta/status` carries the field, so on that gateway
-the field's absence says nothing.
+`missing_trust` is a gateway's report of the trust its start found missing:
+something another gateway or a runtime host has to recognise this gateway
+by, or that this gateway recognises one of them by, and that this start does
+not hold. Two of its kinds name trust the start holds and cannot honour
+whole: members of its file of paired runtime hosts that a later build wrote
+and this build does not know. This build keeps what it does not know and
+reports it, and does not honour it. The field is present only when the start
+found an entry. The common case
+is again a return to an earlier release, or a state directory restored
+without one of its files. Each entry says what the start itself observed,
+and nothing it would have to guess. Both gateways make the report, by the
+same observations. The stdio gateway (`rpc_gateway`) answers it in its
+`meta/init` result and in `meta/status`. `meta_gateway` answers it in its
+one init answer, with the same members, and writes the same warnings; it
+serves no `meta/status` that carries the report, so there the init answer
+and the log are where it is read. On both gateways `/healthz` reports the
+number of entries in JSON (`missing_trust_count`), names none, and leaves
+its `status` as it is; a read of the recorded links that the store refused
+(`missing_trust_error`) is no entry and is not counted there.
 
 It is a report. The start is not refused for an entry, the gateway serves
 its mob as it would without one, and nothing is repaired, paired or sent
@@ -10417,8 +10648,17 @@ result (the legacy response and the `ready` `meta/init_settled`
 notification) carries the same field, and the gateway logs one warning at
 ready with each kind and its count, and nothing of an entry's path, key or
 name. A candidate launch reports the pairing file and the links as the
-authoritative launch does; the key's entry comes from the start that minted
-the key. A start that found none writes no `missing_trust`. The field is in
+authoritative launch does, and writes neither: it mints no key and never
+saves the pairing file, so what it reports as held is written back by the
+launch that speaks for the composition, not by it, and the key's entry
+comes from the start that minted the key. A candidate launch over a state
+directory that holds no key installs none and reads no pairing file (a
+directory that holds pairings and no key refuses the start, as for every
+launch), so it reports nothing of the key or of a pairing file, and still
+reports the links; its log says that the authoritative launch mints the key
+at its next start, in the same words for a fresh directory and for a
+directory in use that lost its key. A start that found none writes no
+`missing_trust`. The field is in
 the JSON the gateway answers to the process that launched it and to a caller
 of its own `meta/status`; the Console's `meta/status` (`POST /console/rpc`)
 answers a result of its own and does not carry it, and the Python and
@@ -10438,9 +10678,11 @@ added.
 
 | `kind` | Other fields | What the start found, and what follows |
 |--------|--------------|----------------------------------------|
-| `gateway_key_minted_over_existing_state` | `path` | The state directory already held this gateway's mob store and no signing key, so the start minted a new key at `path`, as a gateway always has. A gateway or a runtime host that pinned the key this gateway had refuses it until it is paired again. A start over an empty state directory mints its first key and reports nothing; so does a launch that keeps its mob's store in memory, for which the question has no answer. Only the start that minted the key reports this entry: the next start finds that key and reports nothing, and `meta/status` answers the entry for that process alone, so keep the report (the init result, or the warning in the log, which names the kind) before the gateway is started again. The entry never stands beside the two pairing entries: a state directory that holds the file of paired runtime hosts and no signing key refuses the start, as before |
+| `gateway_key_minted_over_existing_state` | `path` | The state directory already held this gateway's mob store and the gateway had no signing key, so the start minted a new key at `path`, as a gateway always has (`meta_gateway` keeps its key and its file of paired runtime hosts in its gateway home, the stdio gateway in its state directory: `path` says where). A gateway or a runtime host that pinned the key this gateway had refuses it until it is paired again. A start over an empty state directory mints its first key and reports nothing; so does a launch that keeps its mob's store in memory, for which the question has no answer. Only the start that minted the key reports this entry: the next start finds that key and reports nothing, and `meta/status` answers the entry for that process alone, so keep the report (the init result, or the warning in the log, which names the kind) before the gateway is started again. The entry never stands beside the two pairing entries: a directory that holds the file of paired runtime hosts and no signing key refuses the start, as before. `meta_gateway`'s gateway home is one for its environment (`$XDG_STATE_HOME/meerkat-meta`, or `$HOME/.local/state/meerkat-meta`) and is shared by every state directory its processes serve there: the one start that mints the key reports it, for the state directory that start served, and the first start over any other state directory finds the key and reports nothing, though its peers pinned the old key too. A deployment whose gateway home does not last while its state directory does mints a key, and reports this entry, at every start |
 | `runtime_host_pairings_unreadable` | `path`, `detail` | The file of the runtime hosts this gateway has paired, at `path`, did not load; `detail` is the load's own error. The file is refused whole and kept as it is, as before: no pairing is in force, a placement on a runtime host is refused, and no new pairing is taken over the file |
-| `runtime_host_pairing_unreadable` | `host_key`, `detail` | One record of that file does not decode in this build: its host key as the file writes it, and the decode's own reason (for a record of a later form, the value this build does not know, or the member it requires and does not find; a member this build does not know is passed over, so such a record reads and is not listed). Listed after the file's own entry. A record this build reads is not listed |
+| `runtime_host_pairing_unreadable` | `host_key`, `detail` | One record of that file does not decode in this build: its host key as the file writes it, and the decode's own reason (for a record of a later form, the value this build does not know, or the member it requires and does not find; a member this build does not know does not stop the decode: such a record reads, and when the whole file loads it is listed as `runtime_host_pairing_members_unknown`; in a file that was refused it is listed under neither kind). Listed after the file's own entry. A record this build reads is not listed under this kind |
+| `runtime_host_pairings_members_unknown` | `path`, `members` | The file of paired runtime hosts at `path` loaded, and holds members of its own, beside its table of hosts, that this build does not know: `members` is their names, sorted, and never a value. A later build wrote them. This build keeps what it does not know and reports it, and does not honour it: a save of the file changes only what this build changed, so these members are written back unchanged, as the file wrote them |
+| `runtime_host_pairing_members_unknown` | `host_key`, `members` | One record of that file reads, so its pairing is in force, and holds members this build does not know: its host key, in the standard base64 form this build keeps a key in (`runtime_host_pairing_unreadable` gives the key as the file writes it, so a file that writes a key in another spelling shows two spellings between the two kinds), and the members' names, sorted, and never a value. Kept and not honoured, as the file's own are. A record this build has not changed since it read it is written back whole, as the file wrote it; a record this build changed (the host was paired again, or observed) is written from this build's members, followed by the record's own members it does not know, unchanged. The one thing a save can still lose: in a record this build changed, members nested in its cached facts (`last_facts`) are written as this build knows them, also after a health observation that read no facts anew. Cached facts are a copy of what the host says about itself, and the host says it again: a build that knows those members writes them again at its own next probe of the host, and this build's probe does not. It happens soon for a host this gateway can reach, since a gateway that speaks for its composition probes its paired hosts and saves after each probe that succeeds (a candidate launch probes none and saves nothing); only the record of a host it cannot reach stays as it was read. The report does not name members inside cached facts: it names a record's own members and the file's own. Forgetting the pairing drops what its record held. Listed after the file's own entry |
 | `cross_gateway_link_unreadable` | `key`, and `mob_id`, `member`, `peer_name` when the key has the form this build writes | A recorded link from `member` of the mob `mob_id` to the member `peer_name` of another gateway does not read in this build (a later form, or a document that does not decode). The document is kept as it is, and the wake contact it holds is not given to the mob until the document reads. A document the store itself refuses to read is not listed here: `missing_trust_error` says that it was not read |
 
 `detail` is text for a person: do not match on it. It is the load's or the

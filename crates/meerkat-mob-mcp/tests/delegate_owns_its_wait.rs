@@ -1412,6 +1412,100 @@ async fn a_completed_helper_whose_retirement_outlasts_the_wait_is_answered_its_r
     rig.teardown().await;
 }
 
+/// How many `delegate` calls the mob's log records as operator actions.
+async fn delegate_records(mob: &MobHandle) -> usize {
+    mob.events()
+        .replay_all()
+        .await
+        .expect("replay the mob's events")
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                &event.kind,
+                meerkat_mob::MobEventKind::OperatorActionRecorded { tool_name, .. }
+                    if tool_name == "delegate"
+            )
+        })
+        .count()
+}
+
+/// A pending result does not wait for the record of the call. The helper's
+/// turn completed and its retirement is held, as in the row above, and the
+/// record the tool appends to the mob's log for a call that succeeded is
+/// held too, as a mob whose actor is busy holds it. The call's wait ends:
+/// the call is answered the helper's result when its wait for the helper's
+/// end is over, inside its own bound. It used to wait for the record first,
+/// so a record held past the bound turned the result into the loop's
+/// timeout of the call. The record is still made, on a task of its own: it
+/// is written once it is let go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pending_result_does_not_wait_for_the_record_of_the_call() {
+    let mut config = meerkat::Config::default();
+    // Wait 30 s, then 7.5 s for the helper's end, under a bound of 40 s.
+    config
+        .tools
+        .tool_timeouts
+        .insert("delegate".to_string(), Duration::from_secs(40));
+    let rig = Rig::with_config(config).await;
+    let (reached, release) =
+        meerkat_mob::hold_delegation_retirement_for_test(AgentIdentity::from("finished"));
+    let turn = rig
+        .parent_calls(&[delegate_call("call", "say hello", "finished", None)])
+        .await;
+    tokio::time::timeout(ROW_BOUND, reached)
+        .await
+        .expect("the helper's turn completes")
+        .expect("the run is held before its helper's retirement");
+    let implicit_id = rig.implicit_mob_id().await;
+    let implicit = rig.implicit().await;
+    let (record_reached, record_release) =
+        MobHandle::arm_operator_action_provenance_test_gate(implicit_id.clone());
+    assert_call_still_waits(&rig, "call");
+
+    // The call's wait ends with the helper's retirement and the record of
+    // the call both held.
+    let result = rig.result_of("call").await;
+    let payload: Value = serde_json::from_str(&result).expect("delegate answer JSON");
+    assert!(
+        payload.get("error").is_none(),
+        "a pending result is returned inside the call's own bound, whatever holds the record \
+         of the call: {result}"
+    );
+    assert_eq!(payload["output"], "quick answer", "{result}");
+    assert_eq!(payload["helper"], "end_pending", "{result}");
+    finish(turn, "the calling turn").await;
+
+    // The record is made on a task of its own: it has reached the mob, and
+    // nothing is written while it is held.
+    tokio::time::timeout(ROW_BOUND, record_reached)
+        .await
+        .expect("the record of the call is on its way after the answer")
+        .expect("the record reaches the mob");
+    assert_eq!(
+        delegate_records(&implicit).await,
+        0,
+        "the record of the call is held"
+    );
+    let _ = record_release.send(());
+    tokio::time::timeout(ROW_BOUND, async {
+        while delegate_records(&implicit).await == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the record of the call is written once it is let go");
+    assert_eq!(
+        delegate_records(&implicit).await,
+        1,
+        "the call is recorded once"
+    );
+
+    let _ = release.send(());
+    wait_gone(&implicit, "finished", "its retirement was let go").await;
+    wait_no_foreground_owner(&implicit, "the run retired its helper").await;
+    rig.teardown().await;
+}
+
 /// CONTROL: what the last release answers. A helper whose retirement ends
 /// while the call waits is retired when the call answers, and the result
 /// names the members it always named: no `helper`, and a notice only on the

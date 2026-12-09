@@ -2284,6 +2284,88 @@ async fn revoke_host_whose_frame_was_taken_and_not_answered_still_stops_the_acto
     fixture.shutdown().await;
 }
 
+/// THE WAY OUT OF A HOST THAT HANGS ON A REVOKE. A revoke whose frame was
+/// taken and not answered stops the mob's actor, and the revoke stays
+/// started. The hung host process is ended: nothing listens at its address.
+/// The next start of the controlling process runs the mob with the host
+/// still bound and takes the revoke up again; its tries are refused and stop
+/// nothing. Once a host process answers at the address again, that start's
+/// own retry finishes the revoke, with nobody asking for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoke_a_hung_host_left_uncertain_is_finished_by_the_next_start_once_a_host_answers() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let fixture = spawn_host_daemon_fixture(HostFixtureOptions::named("hung-revoke-way-out-host"))
+        .await
+        .expect("spawn host daemon fixture");
+    let controlling = create_controlling_mob("hung-revoke-way-out").await;
+    let report = controlling.bind_fixture(&fixture).await;
+    let socket: std::net::SocketAddr = fixture
+        .advertised_address()
+        .strip_prefix("tcp://")
+        .expect("the host advertises a tcp address")
+        .parse()
+        .expect("the host advertises a socket address");
+
+    // The host hangs: what listens at its address takes the revoke's frame
+    // and never answers. The revoke's outcome is uncertain, and the mob's
+    // actor stops.
+    let partitioned = fixture.partition().await;
+    let taker = TakesFramesAndNeverAnswers::listening_at(socket).await;
+    let error = controlling
+        .handle
+        .revoke_host(&report.host_id)
+        .await
+        .expect_err("a revoke that got no answer cannot succeed");
+    let Some(data) = error.structured_data() else {
+        panic!("the reply of an uncertain revoke carries its kind as data: {error}");
+    };
+    assert_eq!(data["kind"], "mob_host_command_outcome_uncertain");
+    assert_eq!(data["actor_stopped"], true);
+
+    // The one act: the hung host process is ended, and its address refuses
+    // connections. The next start runs the mob and takes the revoke up
+    // again; its tries reach nobody and stop nothing.
+    taker.stop().await;
+    let controlling = controlling.restart_after_actor_fail_stop().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_mob_running(
+        &controlling,
+        "a start after the hung host process was ended",
+    )
+    .await;
+    assert_eq!(
+        host_bind_phase(&controlling, &report.host_id),
+        Some(meerkat_contracts::wire::WireHostBindPhase::Bound),
+        "the host stays bound while its revoke reaches nobody"
+    );
+
+    // A host process answers at the address again: the start's own retry
+    // finishes the revoke.
+    let fixture = partitioned.restore().await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while host_bind_phase(&controlling, &report.host_id).is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the start's own retry revokes the host once it answers at its address");
+    assert!(
+        controlling
+            .storage_metadata
+            .list_mob_host_authorities(&controlling.mob_id)
+            .await
+            .expect("host authority records after the revoke")
+            .is_empty()
+    );
+    assert!(
+        fixture.host_binding_records().await.is_empty(),
+        "the host holds no binding after the revoke"
+    );
+    assert_mob_running(&controlling, "the revoke that the start finished").await;
+
+    fixture.shutdown().await;
+}
+
 /// Once the host's address took the connection and the frame, the bind may
 /// have reached the host. Without an answer its outcome is uncertain, and the
 /// mob's actor stops until a cold restart, as before.
@@ -2426,6 +2508,886 @@ async fn a_retry_of_an_uncertain_bind_that_finds_nothing_listening_keeps_the_mob
     assert_eq!(
         host_bind_phase(&controlling, &host_peer_id),
         Some(meerkat_contracts::wire::WireHostBindPhase::Bound)
+    );
+
+    fixture.shutdown().await;
+}
+
+// ===========================================================================
+// A host is revoked while its mob is stopped or completed
+// ===========================================================================
+
+/// How a row takes its mob out of Running.
+#[derive(Clone, Copy)]
+enum Halt {
+    Stop,
+    Complete,
+}
+
+impl Halt {
+    /// Take the mob out of Running, and answer the state it is then in.
+    async fn apply(self, controlling: &support::ControllingMob) -> meerkat_mob::MobState {
+        match self {
+            Self::Stop => {
+                controlling.handle.stop().await.expect("stop the mob");
+                meerkat_mob::MobState::Stopped
+            }
+            Self::Complete => {
+                controlling
+                    .handle
+                    .complete()
+                    .await
+                    .expect("complete the mob");
+                meerkat_mob::MobState::Completed
+            }
+        }
+    }
+}
+
+/// The mob's actor still answers, and the mob is in `state`.
+async fn assert_mob_in(
+    controlling: &support::ControllingMob,
+    state: meerkat_mob::MobState,
+    after: &str,
+) {
+    let status = controlling.handle.status().await;
+    assert!(
+        matches!(&status, Ok(found) if *found == state),
+        "the mob is {state:?} and its actor answers after {after}; got {status:?}"
+    );
+}
+
+/// The controlling mob and the host hold nothing of the binding any more.
+async fn assert_host_binding_gone(
+    controlling: &support::ControllingMob,
+    fixture: &support::HostDaemonFixture,
+    after: &str,
+) {
+    assert!(
+        controlling
+            .storage_metadata
+            .list_mob_host_authorities(&controlling.mob_id)
+            .await
+            .expect("host authority records")
+            .is_empty(),
+        "the mob keeps no host authority record after {after}"
+    );
+    assert!(
+        fixture.host_binding_records().await.is_empty(),
+        "the host holds no binding after {after}"
+    );
+}
+
+/// The controlling mob and the host both hold the binding still.
+async fn assert_host_still_bound(
+    controlling: &support::ControllingMob,
+    fixture: &support::HostDaemonFixture,
+    host_id: &str,
+    after: &str,
+) {
+    assert_eq!(
+        host_bind_phase(controlling, host_id),
+        Some(meerkat_contracts::wire::WireHostBindPhase::Bound),
+        "the mob tracks the host as bound after {after}"
+    );
+    assert_eq!(
+        controlling
+            .storage_metadata
+            .list_mob_host_authorities(&controlling.mob_id)
+            .await
+            .expect("host authority records")
+            .len(),
+        1,
+        "the mob keeps its host authority record after {after}"
+    );
+    assert_eq!(
+        fixture.host_binding_records().await.len(),
+        1,
+        "the host keeps its binding after {after}"
+    );
+}
+
+/// How many revoke records of `host_id` the mob's journal holds: a started
+/// revoke, a host's confirmation of one, and a completed one each count.
+async fn journaled_revoke_records(controlling: &support::ControllingMob, host_id: &str) -> usize {
+    use meerkat_mob::event::MobEventKind;
+    controlling
+        .storage_events
+        .replay_all()
+        .await
+        .expect("journal events")
+        .into_iter()
+        .filter(|event| {
+            event.mob_id == controlling.mob_id
+                && matches!(
+                    &event.kind,
+                    MobEventKind::RemoteHostRevokeStarted { host_id: id, .. }
+                    | MobEventKind::RemoteHostRevokeConfirmed { host_id: id, .. }
+                    | MobEventKind::RemoteHostRevokeCompleted { host_id: id, .. }
+                        if id == host_id
+                )
+        })
+        .count()
+}
+
+/// A host of a stopped mob is revoked like a host of a running mob: the host
+/// is asked, its receipt is taken, the mob drops every fact of the host, and
+/// the mob's actor keeps answering, stopped. The mob's next start builds it
+/// stopped with no host, and the mob resumes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_mob_revokes_its_bound_host_and_resumes() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let fixture = spawn_host_daemon_fixture(HostFixtureOptions::named("stopped-revoke-host"))
+        .await
+        .expect("spawn host daemon fixture");
+    let controlling = create_controlling_mob("stopped-revoke").await;
+    let report = controlling.bind_fixture(&fixture).await;
+    controlling.handle.stop().await.expect("stop the mob");
+
+    let revoked = controlling.handle.revoke_host(&report.host_id).await;
+    assert!(
+        revoked.is_ok(),
+        "a host of a stopped mob is revoked; got {revoked:?}"
+    );
+    assert_mob_in(
+        &controlling,
+        meerkat_mob::MobState::Stopped,
+        "the revoke of its host",
+    )
+    .await;
+    assert!(
+        host_bind_phase(&controlling, &report.host_id).is_none(),
+        "the mob tracks the host no more"
+    );
+    assert_host_binding_gone(&controlling, &fixture, "the revoke").await;
+
+    // The mob's next start reads a journal that holds the revoke after the
+    // record that stopped the mob. It builds the mob stopped, with no host.
+    let controlling = controlling.restart().await;
+    assert_mob_in(
+        &controlling,
+        meerkat_mob::MobState::Stopped,
+        "a start after the revoke of its host",
+    )
+    .await;
+    assert!(
+        host_bind_phase(&controlling, &report.host_id).is_none(),
+        "a start after the revoke tracks the host no more"
+    );
+    assert_host_binding_gone(&controlling, &fixture, "the start that followed the revoke").await;
+    controlling
+        .handle
+        .resume()
+        .await
+        .expect("the stopped mob resumes after the revoke of its host");
+    assert_mob_running(&controlling, "the resume that followed the revoke").await;
+
+    fixture.shutdown().await;
+}
+
+/// A completed mob takes no revoke of its own. Its journal may hold no
+/// revoke record after the completion (the mob's next start refuses such a
+/// journal), so the revoke is refused before a record is written and before
+/// the host is asked. The mob stays completed with its host bound, its next
+/// start loads it so, and its destroy then revokes the host.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completed_mob_refuses_the_revoke_of_its_bound_host_and_its_destroy_revokes_it() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let fixture = spawn_host_daemon_fixture(HostFixtureOptions::named("completed-revoke-host"))
+        .await
+        .expect("spawn host daemon fixture");
+    let controlling = create_controlling_mob("completed-revoke").await;
+    let report = controlling.bind_fixture(&fixture).await;
+    controlling
+        .handle
+        .complete()
+        .await
+        .expect("complete the mob");
+
+    let error = controlling
+        .handle
+        .revoke_host(&report.host_id)
+        .await
+        .expect_err("a completed mob takes no revoke of its host outside its destroy");
+    assert!(
+        matches!(
+            &error,
+            meerkat_mob::MobError::InvalidTransition {
+                from: meerkat_mob::MobState::Completed,
+                to: meerkat_mob::MobState::Running,
+            }
+        ),
+        "the revoke is refused as a command a completed mob does not take; got {error:?}"
+    );
+    assert_mob_in(
+        &controlling,
+        meerkat_mob::MobState::Completed,
+        "the refused revoke",
+    )
+    .await;
+    assert_host_still_bound(
+        &controlling,
+        &fixture,
+        &report.host_id,
+        "the refused revoke",
+    )
+    .await;
+    assert_eq!(
+        journaled_revoke_records(&controlling, &report.host_id).await,
+        0,
+        "the refused revoke wrote no revoke record, so nothing was sent for it"
+    );
+
+    // The mob's next start loads the completed mob with its host bound.
+    let controlling = controlling.restart().await;
+    assert_mob_in(
+        &controlling,
+        meerkat_mob::MobState::Completed,
+        "a start after the refused revoke",
+    )
+    .await;
+    assert_host_still_bound(
+        &controlling,
+        &fixture,
+        &report.host_id,
+        "a start after the refused revoke",
+    )
+    .await;
+
+    // The destroy of the completed mob is what revokes its host.
+    let destroyed = controlling.handle.destroy().await;
+    assert!(
+        destroyed.is_ok(),
+        "the completed mob is destroyed with its bound host; got {destroyed:?}"
+    );
+    assert_host_binding_gone(&controlling, &fixture, "the destroy").await;
+
+    fixture.shutdown().await;
+}
+
+/// The other way to free a completed mob's host: the mob is reset, which
+/// keeps its bound host and makes it run again, and the host is revoked
+/// then. The revoke's records stand after the reset in the mob's journal,
+/// and the mob's next start loads it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completed_mob_that_is_reset_revokes_its_bound_host() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let fixture =
+        spawn_host_daemon_fixture(HostFixtureOptions::named("completed-reset-revoke-host"))
+            .await
+            .expect("spawn host daemon fixture");
+    let controlling = create_controlling_mob("completed-reset-revoke").await;
+    let report = controlling.bind_fixture(&fixture).await;
+    controlling
+        .handle
+        .complete()
+        .await
+        .expect("complete the mob");
+
+    controlling
+        .handle
+        .reset()
+        .await
+        .expect("reset the completed mob");
+    assert_mob_running(&controlling, "the reset").await;
+    assert_host_still_bound(&controlling, &fixture, &report.host_id, "the reset").await;
+
+    controlling
+        .handle
+        .revoke_host(&report.host_id)
+        .await
+        .expect("the reset mob revokes its bound host");
+    assert!(
+        host_bind_phase(&controlling, &report.host_id).is_none(),
+        "the mob tracks the host no more"
+    );
+    assert_host_binding_gone(&controlling, &fixture, "the revoke").await;
+
+    let controlling = controlling.restart().await;
+    assert_mob_running(&controlling, "a start after the reset and the revoke").await;
+    assert!(
+        host_bind_phase(&controlling, &report.host_id).is_none(),
+        "a start after the revoke tracks the host no more"
+    );
+
+    fixture.shutdown().await;
+}
+
+/// A mob that is not running is destroyed with its bound host: the destroy
+/// revokes the host first, as a destroy of a running mob does, and goes
+/// through in its one call. It leaves nothing of the mob for a later start
+/// to take up.
+async fn a_halted_mob_is_destroyed_with_its_bound_host(
+    host_label: &'static str,
+    mob_label: &'static str,
+    halt: Halt,
+) {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let fixture = spawn_host_daemon_fixture(HostFixtureOptions::named(host_label))
+        .await
+        .expect("spawn host daemon fixture");
+    let controlling = create_controlling_mob(mob_label).await;
+    controlling.bind_fixture(&fixture).await;
+    let state = halt.apply(&controlling).await;
+
+    let report = match controlling.handle.destroy().await {
+        Ok(report) => report,
+        Err(error) => {
+            panic!("a mob that is {state:?} is destroyed with its bound host; got {error:?}")
+        }
+    };
+    assert!(
+        report.errors.is_empty()
+            && report.namespace_cleaned
+            && report.metadata_scrubbed
+            && report.events_cleared,
+        "the destroy finished every part of its cleanup: {report:?}"
+    );
+    assert_host_binding_gone(&controlling, &fixture, "the destroy").await;
+    assert!(
+        controlling
+            .storage_events
+            .replay_all()
+            .await
+            .expect("journal events")
+            .iter()
+            .all(|event| event.mob_id != controlling.mob_id),
+        "the destroy left no journal record of the mob for a later start to take up"
+    );
+
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_mob_is_destroyed_with_its_bound_host() {
+    a_halted_mob_is_destroyed_with_its_bound_host(
+        "stopped-destroy-host",
+        "stopped-destroy",
+        Halt::Stop,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completed_mob_is_destroyed_with_its_bound_host() {
+    a_halted_mob_is_destroyed_with_its_bound_host(
+        "completed-destroy-host",
+        "completed-destroy",
+        Halt::Complete,
+    )
+    .await;
+}
+
+/// A destroy of a completed mob that its host's absence interrupts is taken
+/// up again by the mob's next start. The destroy answers incomplete with the
+/// host's refused revoke, and the mob's journal then holds the destroy's
+/// admission. With the host back at its address, the mob's next start
+/// finishes the destroy by itself: it revokes the host in the completed mob,
+/// whose destroy that start finds admitted, and ends the mob.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completed_mobs_destroy_that_its_host_interrupted_is_finished_by_its_next_start() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let fixture =
+        spawn_host_daemon_fixture(HostFixtureOptions::named("completed-destroy-restart-host"))
+            .await
+            .expect("spawn host daemon fixture");
+    let controlling = create_controlling_mob("completed-destroy-restart").await;
+    controlling.bind_fixture(&fixture).await;
+    let address = fixture.advertised_address();
+    controlling
+        .handle
+        .complete()
+        .await
+        .expect("complete the mob");
+
+    // The host goes away: the destroy is admitted, and its revoke of the
+    // host is refused.
+    let partitioned = fixture.partition().await;
+    let error = controlling
+        .handle
+        .destroy()
+        .await
+        .expect_err("a destroy whose host revoke reaches no host cannot complete");
+    let meerkat_mob::MobDestroyError::Incomplete { report: incomplete } = &error else {
+        panic!("a destroy whose bound host is down is incomplete, got {error:?}");
+    };
+    assert!(
+        incomplete.errors.iter().any(|line| {
+            line.contains("revoke during destroy failed") && line.contains(&address)
+        }),
+        "the incomplete destroy names the host's revoke and the address that took no \
+         connection: {incomplete:?}"
+    );
+
+    // The host is back before the mob's next start, which takes the destroy
+    // up with nobody asking. It ends either with the mob destroyed or, before
+    // this was repaired, with the mob's actor gone.
+    let fixture = partitioned.restore().await;
+    let controlling = controlling.restart().await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let nothing_left = fixture.host_binding_records().await.is_empty()
+                && controlling
+                    .storage_events
+                    .replay_all()
+                    .await
+                    .expect("journal events")
+                    .iter()
+                    .all(|event| event.mob_id != controlling.mob_id);
+            if nothing_left || controlling.handle.status().await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the start's own retry of the destroy reaches the host that answers");
+    let status = controlling.handle.status().await;
+    assert!(
+        matches!(status, Ok(meerkat_mob::MobState::Destroyed)),
+        "the start finished the destroy of the completed mob; got {status:?}"
+    );
+    assert_host_binding_gone(
+        &controlling,
+        &fixture,
+        "the destroy that the start finished",
+    )
+    .await;
+    assert!(
+        controlling
+            .storage_events
+            .replay_all()
+            .await
+            .expect("journal events")
+            .iter()
+            .all(|event| event.mob_id != controlling.mob_id),
+        "the destroy that the start finished left no journal record of the mob"
+    );
+
+    fixture.shutdown().await;
+}
+
+/// A revoke the host's absence refused stays started. The mob is then
+/// stopped, and the host is back at its address before the mob's next
+/// start. That start takes the started revoke up at once, before anyone
+/// resumes the mob: the host answers, the stopped mob takes the revoke's
+/// completion, and its actor keeps answering. The mob then resumes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoke_owed_by_a_stopped_mob_goes_through_at_its_next_start_with_the_host_up() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let fixture =
+        spawn_host_daemon_fixture(HostFixtureOptions::named("owed-revoke-stopped-start-host"))
+            .await
+            .expect("spawn host daemon fixture");
+    let controlling = create_controlling_mob("owed-revoke-stopped-start").await;
+    let report = controlling.bind_fixture(&fixture).await;
+    let address = fixture.advertised_address();
+
+    // The host goes away, and its revoke is refused: it stays started.
+    let partitioned = fixture.partition().await;
+    let error = controlling
+        .handle
+        .revoke_host(&report.host_id)
+        .await
+        .expect_err("a revoke that reaches no host cannot succeed");
+    assert_refused_as_unreachable(
+        &error,
+        &report.host_id,
+        &address,
+        "the revoke of a host that is down",
+    );
+
+    // The mob is stopped, and the host is back before the mob's next start.
+    controlling.handle.stop().await.expect("stop the mob");
+    let fixture = partitioned.restore().await;
+
+    // The start takes the started revoke up with nobody asking. It ends
+    // either with the host revoked or, before this was repaired, with the
+    // mob's actor gone.
+    let controlling = controlling.restart().await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if host_bind_phase(&controlling, &report.host_id).is_none()
+                || controlling.handle.status().await.is_err()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the start's own retry reaches the host that answers at its address");
+    assert_mob_in(
+        &controlling,
+        meerkat_mob::MobState::Stopped,
+        "a start that took up a revoke which its host answered",
+    )
+    .await;
+    assert!(
+        host_bind_phase(&controlling, &report.host_id).is_none(),
+        "the start's own retry revoked the host"
+    );
+    assert_host_binding_gone(&controlling, &fixture, "the revoke that the start finished").await;
+
+    // One more start reads the journal in which the revoke completed while
+    // the mob was stopped.
+    let controlling = controlling.restart().await;
+    assert_mob_in(
+        &controlling,
+        meerkat_mob::MobState::Stopped,
+        "a start after the revoke completed in the stopped mob",
+    )
+    .await;
+    assert!(
+        host_bind_phase(&controlling, &report.host_id).is_none(),
+        "a start after the revoke tracks the host no more"
+    );
+    assert_host_binding_gone(&controlling, &fixture, "the start that followed the revoke").await;
+
+    controlling
+        .handle
+        .resume()
+        .await
+        .expect("the stopped mob resumes after its start revoked the host");
+    assert_mob_running(&controlling, "the resume that followed").await;
+
+    fixture.shutdown().await;
+}
+
+/// No completed mob is left owing a revoke. While a revoke of a host is
+/// unfinished the mob is not completed: the complete is refused, and the mob
+/// keeps running with the revoke still owed. Once the host answers, the
+/// revoke is finished, and the mob completes with no host.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mob_that_owes_a_revoke_is_not_completed_until_the_revoke_is_finished() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let fixture = spawn_host_daemon_fixture(HostFixtureOptions::named("owed-revoke-complete-host"))
+        .await
+        .expect("spawn host daemon fixture");
+    let controlling = create_controlling_mob("owed-revoke-complete").await;
+    let report = controlling.bind_fixture(&fixture).await;
+    let address = fixture.advertised_address();
+
+    // The host goes away, and its revoke is refused: it stays started.
+    let partitioned = fixture.partition().await;
+    let error = controlling
+        .handle
+        .revoke_host(&report.host_id)
+        .await
+        .expect_err("a revoke that reaches no host cannot succeed");
+    assert_refused_as_unreachable(
+        &error,
+        &report.host_id,
+        &address,
+        "the revoke of a host that is down",
+    );
+
+    let refused = controlling
+        .handle
+        .complete()
+        .await
+        .expect_err("a mob that owes a revoke is not completed");
+    let text = refused.to_string();
+    assert!(
+        text.contains("cannot complete mob")
+            && text.contains(&report.host_id)
+            && text.contains("revoke operation"),
+        "the complete is refused for the host's unfinished revoke: {text}"
+    );
+    assert_mob_running(&controlling, "the refused complete").await;
+    assert!(
+        controlling
+            .storage_events
+            .replay_all()
+            .await
+            .expect("journal events")
+            .iter()
+            .all(|event| !matches!(event.kind, meerkat_mob::event::MobEventKind::MobCompleted)),
+        "the refused complete wrote no completion record"
+    );
+
+    // The host is back: the owed revoke is finished, and the mob completes.
+    let fixture = partitioned.restore().await;
+    controlling
+        .handle
+        .revoke_host(&report.host_id)
+        .await
+        .expect("the owed revoke goes through once its host answers");
+    assert_host_binding_gone(&controlling, &fixture, "the revoke").await;
+    controlling
+        .handle
+        .complete()
+        .await
+        .expect("the mob completes once it owes no revoke");
+
+    // The mob's next start loads the completed mob: the revoke's records all
+    // stand before the completion.
+    let controlling = controlling.restart().await;
+    assert_mob_in(
+        &controlling,
+        meerkat_mob::MobState::Completed,
+        "a start after a revoke that was finished before the completion",
+    )
+    .await;
+    assert!(
+        host_bind_phase(&controlling, &report.host_id).is_none(),
+        "the completed mob tracks the host no more"
+    );
+
+    fixture.shutdown().await;
+}
+
+// ===========================================================================
+// A mob is resumed after the revoke of a host that holds a member
+// ===========================================================================
+
+/// What stands of a mob and of a member placed on a host once the host was
+/// revoked and the mob was resumed.
+#[derive(Debug, PartialEq, Eq)]
+struct PlacedMemberAfterRevoke {
+    /// The members the revoke's report names as released.
+    released: Vec<String>,
+    /// How the resume ended: `Ok`, or the refusal's variant.
+    resume: String,
+    /// The mob's state after the resume.
+    mob: String,
+    /// The member's status, whether it is final, and whether it carries an
+    /// error; or the variant of the refusal of its status read.
+    member: String,
+    /// Whether the mob still tracks the host.
+    host_tracked: bool,
+}
+
+/// The variant name of an error, without the ids it carries.
+fn error_variant(error: &meerkat_mob::MobError) -> String {
+    format!("{error:?}")
+        .split(['(', '{', ' '])
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Bind a host, place a member on it, revoke the host and stop the mob in
+/// the order asked, resume the mob, and answer what then stands.
+async fn revoke_a_host_that_holds_a_member(
+    host_label: &'static str,
+    mob_label: &'static str,
+    stop_before_the_revoke: bool,
+) -> PlacedMemberAfterRevoke {
+    let fixture =
+        spawn_host_daemon_fixture(HostFixtureOptions::named(host_label).with_member_build())
+            .await
+            .expect("member-build fixture");
+    let controlling = create_controlling_mob(mob_label).await;
+    let report = controlling.bind_fixture(&fixture).await;
+    controlling
+        .spawn_placed("worker", "b2", &report.host_id)
+        .await
+        .expect("placed spawn commits");
+
+    if stop_before_the_revoke {
+        controlling.handle.stop().await.expect("stop the mob");
+    }
+    let revoked = match controlling.handle.revoke_host(&report.host_id).await {
+        Ok(revoked) => revoked,
+        Err(error) => panic!(
+            "the host that holds a member is revoked (stopped first: \
+             {stop_before_the_revoke}); got {error:?}"
+        ),
+    };
+    if !stop_before_the_revoke {
+        controlling.handle.stop().await.expect("stop the mob");
+    }
+    assert_host_binding_gone(&controlling, &fixture, "the revoke").await;
+
+    let resume = match controlling.handle.resume().await {
+        Ok(()) => "Ok".to_string(),
+        Err(error) => error_variant(&error),
+    };
+    let mob = match controlling.handle.status().await {
+        Ok(state) => format!("{state:?}"),
+        Err(error) => error_variant(&error),
+    };
+    let member = match controlling
+        .handle
+        .member_status(&meerkat_mob::AgentIdentity::from("b2"))
+        .await
+    {
+        Ok(snapshot) => format!(
+            "{:?} final={} error={}",
+            snapshot.status,
+            snapshot.is_final,
+            snapshot.error.is_some()
+        ),
+        Err(error) => error_variant(&error),
+    };
+    let after = PlacedMemberAfterRevoke {
+        released: revoked
+            .released_members
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+        resume,
+        mob,
+        member,
+        host_tracked: host_bind_phase(&controlling, &report.host_id).is_some(),
+    };
+
+    fixture.shutdown().await;
+    after
+}
+
+/// What stands in either order of the revoke and the stop: the revoke names
+/// the member as released, the resume answers `Ok`, the mob runs and tracks
+/// the host no more, and the member keeps its seat. A revoke does not unseat
+/// a member placed on the host, so the member reads active with no error, as
+/// it does after the revoke in a mob that was never stopped.
+fn a_resumed_mob_after_the_revoke_of_a_host_that_holds_a_member() -> PlacedMemberAfterRevoke {
+    PlacedMemberAfterRevoke {
+        released: vec!["b2".to_string()],
+        resume: "Ok".to_string(),
+        mob: "Running".to_string(),
+        member: "Active final=false error=false".to_string(),
+        host_tracked: false,
+    }
+}
+
+/// A MOB IS RESUMED AFTER THE REVOKE OF A HOST THAT HOLDS A MEMBER. A running
+/// mob places a member on a bound host and revokes the host. The mob is
+/// stopped and resumed by the same process. The resume answers `Ok`, the mob
+/// runs, and the member reads as the revoke left it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mob_is_resumed_after_the_revoke_of_a_host_that_holds_a_member() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let revoked_while_running = revoke_a_host_that_holds_a_member(
+        "placed-revoke-running-host",
+        "placed-revoke-running",
+        false,
+    )
+    .await;
+
+    assert_eq!(
+        revoked_while_running,
+        a_resumed_mob_after_the_revoke_of_a_host_that_holds_a_member(),
+        "the mob whose host was revoked while it ran is resumed"
+    );
+}
+
+/// A STOPPED MOB REVOKES A HOST THAT HOLDS A MEMBER AND IS RESUMED. The same
+/// with the stop first: the mob is stopped, revokes the host and is resumed
+/// by the same process. What stands is what stands in the other order.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_mob_is_resumed_after_the_revoke_of_a_host_that_holds_a_member() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let revoked_while_stopped = revoke_a_host_that_holds_a_member(
+        "placed-revoke-stopped-host",
+        "placed-revoke-stopped",
+        true,
+    )
+    .await;
+
+    assert_eq!(
+        revoked_while_stopped,
+        a_resumed_mob_after_the_revoke_of_a_host_that_holds_a_member(),
+        "the mob whose host was revoked while it was stopped is resumed"
+    );
+}
+
+/// A MEMBER PLACED ON A REVOKED HOST KEEPS ITS SEAT UNTIL IT IS RETIRED. A
+/// running mob places a member on a bound host and revokes the host. The
+/// member reads active with no error, and work sent to it is refused at
+/// once. The controlling process restarts: the mob runs and the member reads
+/// the same. A retire of the member goes through without its host, and the
+/// roster lists it no more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_placed_on_a_revoked_host_keeps_its_seat_until_it_is_retired() {
+    async fn member_read(controlling: &support::ControllingMob) -> String {
+        match controlling
+            .handle
+            .member_status(&meerkat_mob::AgentIdentity::from("b2"))
+            .await
+        {
+            Ok(snapshot) => format!(
+                "{:?} final={} error={}",
+                snapshot.status,
+                snapshot.is_final,
+                snapshot.error.is_some()
+            ),
+            Err(error) => error_variant(&error),
+        }
+    }
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let fixture = spawn_host_daemon_fixture(
+        HostFixtureOptions::named("placed-revoke-seat-host").with_member_build(),
+    )
+    .await
+    .expect("member-build fixture");
+    let controlling = create_controlling_mob("placed-revoke-seat").await;
+    let report = controlling.bind_fixture(&fixture).await;
+    controlling
+        .spawn_placed("worker", "b2", &report.host_id)
+        .await
+        .expect("placed spawn commits");
+    let placed = meerkat_mob::AgentIdentity::from("b2");
+
+    let revoked = controlling
+        .handle
+        .revoke_host(&report.host_id)
+        .await
+        .expect("the host that holds a member is revoked");
+    assert_eq!(
+        revoked
+            .released_members
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["b2"],
+        "the revoke names the placed member as released"
+    );
+    assert_eq!(
+        member_read(&controlling).await,
+        "Active final=false error=false",
+        "the member keeps its seat after the revoke"
+    );
+
+    // Work sent to the member is refused, and at once: nothing waits for a
+    // host the mob no longer holds.
+    let member = controlling
+        .handle
+        .member(&placed)
+        .await
+        .expect("the seated member's handle");
+    let sent = tokio::time::timeout(
+        Duration::from_secs(10),
+        member.send("work after the revoke", HandlingMode::Queue),
+    )
+    .await
+    .expect("work for a member on a revoked host is answered at once")
+    .map(|_| ());
+    assert!(
+        sent.is_err(),
+        "work for a member on a revoked host is refused; got {sent:?}"
+    );
+
+    // A restart of the controlling process leaves the same.
+    let controlling = controlling.restart().await;
+    assert_mob_running(&controlling, "a restart after the revoke").await;
+    assert_eq!(
+        member_read(&controlling).await,
+        "Active final=false error=false",
+        "the member keeps its seat across a restart"
+    );
+
+    // The seat is cleared by a retire, which needs no host.
+    controlling
+        .handle
+        .retire(placed.clone())
+        .await
+        .expect("a member on a revoked host is retired without its host");
+    let roster = controlling.handle.list_members().await;
+    assert!(
+        roster.iter().all(|entry| entry.agent_identity != "b2"),
+        "the retired member is off the roster: {roster:?}"
     );
 
     fixture.shutdown().await;

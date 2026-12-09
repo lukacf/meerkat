@@ -452,6 +452,10 @@ interface DrawerProps {
   canManage: boolean;
   handlers: WorkGraphActionHandlers;
   onSelect?: (itemId: string | null) => void;
+  /// A link in the drawer led to another item (an item under the goal, one
+  /// that blocks this item, one it blocks). Absent: the link selects the
+  /// item, as `onSelect` does.
+  onFollow?: (itemId: string) => void;
   /// Draw this item alone with all that blocks it and all it blocks.
   onFocus?: (itemId: string) => void;
   returnFocus?: () => void;
@@ -507,7 +511,7 @@ function ItemActivity({ events, activity, itemId, titleOf }: {
 /// The drawer for a selected item (or a goal: its progress, agents and
 /// items first). Exactly one heading, one [data-status], one <details> and
 /// one <code> (the item id), which the scenarios pin.
-function WorkItemDrawer({ model, itemId, events, activity, items, doneBy, canManage, handlers, onSelect, onFocus, returnFocus }: DrawerProps) {
+function WorkItemDrawer({ model, itemId, events, activity, items, doneBy, canManage, handlers, onSelect, onFollow, onFocus, returnFocus }: DrawerProps) {
   const directory = useAgentDirectory();
   const entry = model.items.get(itemId);
   const item = entry?.item;
@@ -520,7 +524,7 @@ function WorkItemDrawer({ model, itemId, events, activity, items, doneBy, canMan
   const subtitle = goal
     ? `Goal · ${workGraphProgressText(goal.progress, model.finishedHeld)}`
     : frame ? frame.label : entry?.isGoal ? "Goal" : undefined;
-  const select = onSelect ? (id: string) => onSelect(id) : undefined;
+  const select = onFollow ?? (onSelect ? (id: string) => onSelect(id) : undefined);
   const actions = item && canManage ? workGraphItemActions(item, itemId, canManage, handlers, { variant: "default", release: true }) : null;
   const blockers = entry?.blockerIds ?? [];
   const dependents = entry?.dependentIds.map((id) => model.items.get(id)).filter((value): value is WorkGraphModelItem => Boolean(value)) ?? [];
@@ -1060,6 +1064,19 @@ export function WorkGraphGraphView({
   React.useEffect(() => {
     if (revealRequest) pendingReveal.current = revealRequest.id;
   }, [revealRequest]);
+  // A link in the drawer led to another item: once that item is the selected
+  // one, its card is brought into view as for a link from another panel (the
+  // zoom stays). A selection that went elsewhere drops the wish.
+  const followed = React.useRef<string | null>(null);
+  const follow = (itemId: string) => {
+    followed.current = itemId;
+    onSelect?.(itemId);
+  };
+  React.useEffect(() => {
+    if (!followed.current) return;
+    if (followed.current === selectedId) pendingReveal.current = selectedId;
+    followed.current = null;
+  }, [selectedId]);
   React.useEffect(() => {
     const id = pendingReveal.current;
     if (!id || !graph.nodes.some((node) => node.id === id)) return undefined;
@@ -1111,6 +1128,7 @@ export function WorkGraphGraphView({
         canManage={canManage}
         handlers={handlers}
         onSelect={onSelect}
+        onFollow={onSelect ? follow : undefined}
         onFocus={onFocus && graph.focus?.id !== selectedId ? onFocus : undefined}
         returnFocus={() => graphRef.current?.focusNode(selectedId)}
       />

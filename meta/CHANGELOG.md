@@ -36,6 +36,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   for it.
   The defect this closes is under Fixed (the record of the end of a
   gate).
+- Behaviour-only (not measured by the gate): a host tool that an agent
+  customizer registers (`customize_build`) is cut by the gateway at its host
+  tool call time limit, 120 seconds, where the SDK's own wait of 125 seconds
+  used to end it. For a call whose handler runs longer than that, two things
+  change. The call ends five seconds sooner. And the agent is given the
+  `timeout` tool result, `{"error": "timeout", "message": "Tool '<tool>'
+  timed out after 120000ms", "data": {"kind": "host_tool_call_time_limit",
+  "limit_ms": 120000}}`, where it was given `Tool execution failed: callback
+  error: provider callback exceeded its 125s host completion deadline` (or,
+  from a host that never answered, `Tool execution failed: callback timed out
+  after 130s; execution outcome unknown`); its run now also raises
+  `tool_execution_timed_out` for the call. A tool the session builder
+  registers (`build_agent`) was already cut at 120 seconds with the
+  `timeout` result and keeps both. The limit counts from the dispatch of the
+  agent's call, the wait for a dispatch slot included. For a customizer's
+  tool that is new as well: each call used to have its own 125 seconds from
+  the moment the host received it, and the calls of one answer of the model
+  beyond `tools.max_concurrent` (ten by default) now use their 120 seconds
+  while they wait behind the others. A call that gets its slot with less
+  than a second of its time left is not sent to the host, and the agent is
+  given the `timeout` result; it used to be sent, to run, and to have its
+  answer used. Affected: a host whose customizer tools take between 120 and
+  125 seconds, a host whose agents call more customizer tools in one answer
+  than they run at once while an earlier one is not answered in time, and
+  anything that matches the old sentences. The entry under Fixed has the
+  whole change.
 
 ### Added
 
@@ -186,6 +212,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `DistillerEngine::with_options` and `StewardEngine::with_options`, with
   `guidance()` on both engines. `DistillerConfig`, `StewardConfig` and
   `MemoryEnginesConfig` keep their members.
+
+- Rust API of `meerkat-meta`, for a gateway binary:
+  `UnifiedRuntime::report_start_missing_trust` makes the report of the trust
+  a start is missing (see Fixed). A gateway binary calls it once, when it is
+  ready to answer its launcher and after `set_gateway_peer_keys`, with the
+  path of its signing key when this start minted the key over a state
+  directory that was already in use. The call adds what the load of the
+  paired runtime hosts' file left missing and the recorded links this build
+  cannot read, keeps the report for `meta/status`, writes the ready-time
+  warnings, and answers the members for the init answer. `meta_gateway`
+  calls it. The stdio gateway makes the same observations and writes the
+  same warnings by the same code in two steps, because it writes them only
+  once its init goes on to report ready. Nothing else becomes public, and
+  no wire type or stored data changes.
+
 - Host store realms: a host whose store declared segmented session documents
   (Core's `HostStore::session_document_layout`) can save them whole again
   before it goes back to a release that cannot read them.
@@ -203,6 +244,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   it restarts. The steps are in "Going Back To A Release Without Segments"
   of Core's host store reference (`docs/reference/host-store-spi.mdx`).
 
+- Host tools: the time limit of a host tool call is stated and readable.
+  The gateway waits 120 seconds for the host's answer to
+  `callback/call_tool`, as before. It now advertises that limit as
+  `host_tool_call_time_limit_ms` in the `accepted` answer of `meta/init`,
+  and every `callback/call_tool` names what the call has left as
+  `time_limit_ms` (less than the limit when the operator's
+  `tools.tool_timeouts` entry for the tool is shorter). Both are additions
+  to the wire: a host that reads them by name is unaffected, and a host
+  that checks the params of `callback/call_tool` against a closed set of
+  members must allow the new one. The SDKs report the
+  limit (`runtime.host_tool_call_time_limit_ms` in Python,
+  `runtime.hostToolCallTimeLimitMs` in TypeScript) and pass the call to the
+  tool handler: in Python to a handler that declares a `call` parameter
+  (`HostToolCall`), in TypeScript as the handler's third argument. See
+  [How long a tool call may take](docs/sdks/python.mdx#how-long-a-tool-call-may-take).
 - A host callback tool can wait behind a member's deferred tool catalog.
   `register_tool(..., discovery="deferred")` in Python and
   `registerTool(..., { discovery: "deferred" })` in TypeScript mark one
@@ -237,6 +293,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     meaning; the Rust `ExternalToolDef` is unchanged, and a Rust host's own
     dispatcher declares its catalog entries itself, as before. See
     [Callback tools behind discovery](docs/sdks/python.mdx#callback-tools-behind-discovery).
+
+- A mob profile states how its members' tools are offered, and a held
+  identity request shows it. The sub-table `tools.discovery` under a
+  profile of the mob definition holds `mode` (`"inline"`: every tool with
+  every request and no catalog tool; `"deferred"`: the profile asks for
+  Meerkat's deferred tool catalog) and `inline` (tools sent with every
+  request; the rest that may wait are left to the catalog); see the
+  `discovery` row of
+  [Mob profile tools](docs/reference/configuration.mdx#mob-profile-tools).
+  The rendering of a held identity request shows the mode as
+  `Tool discovery` and the pinned tools as `Inline tools`, sorted, after
+  the denied tools, each only when the profile states it, and the
+  profile's digest covers the sub-table. A profile without it is rendered
+  and digested as it was.
+  - It grants no access: the profile's deny list, its read-only switch,
+    the grant gate and a spawn's tool policy apply as before.
+  - It is the profile's as the definition holds it: every build of a
+    member, a resume included, reads it from the member's profile in the
+    definition as it stands then, also for a member whose build draft
+    gave it a profile of its own and for the member of an adopted
+    identity, as for the deny list.
+  - Turning it on is a definition change: on a store that holds the mob, a
+    launch whose `mob_config` gained the sub-table is refused as
+    `divergent` until the host declares the change with
+    `runtime_options.declare_spec_update`, as for a changed deny list.
+  - `mode = "deferred"` changes nothing by itself: a member whose profile
+    sets `mob = true` is sent every tool with every request, with or
+    without it.
+  - The SDKs' profile types and the profile input of the mob create call
+    carry no sub-table. The Console's pack editor shows no control for it
+    and carries it unshown, so a pack that states it keeps it through an
+    export or a deploy; a draft made from a running mob's flow or profile
+    does not carry it.
 
 - Python and TypeScript SDKs: token usage is typed on the two completion
   events. `usage` on `run_completed` is the session's total to date, not
@@ -277,6 +366,76 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     construction and positional patterns keep their meaning. See
     [Token usage on completion events](docs/sdks/python.mdx#token-usage-on-completion-events)
     and [Token usage payload](docs/concepts/events.mdx#token-usage-payload).
+
+- **Console log retention, off unless a launch declares it.** A launch can
+  say how long the console log (`meta_console.sqlite3`) keeps the frames
+  retention removes: `runtime_options.console_log = {"retention_ms": N}` on
+  `rpc_gateway`, the `console_log` init param on `meta_gateway`,
+  `.console_log(retention_ms=N)` in Python, `.consoleLog({ retentionMs: N })`
+  in TypeScript, and `UnifiedRuntimeBuilder::with_console_log_retention` or
+  `UnifiedRuntime::set_console_log_retention` for a Rust host. `N` is a
+  whole number of milliseconds, at least 3600000 (one hour). A launch
+  without the option removes nothing, as before.
+  - When the gateway builds its console, and then every hour, a run
+    removes from the old end of the log each removable frame that is older
+    than the retention and stops at the first that is not. A frame is
+    removed once it, and every removable frame stored before it, is older
+    than the retention: a removable frame is gone at the first run after
+    one retention since it was stored, and never earlier than one
+    retention after its own time. A transcript row stored late with an
+    older time stays up to one retention after it was stored.
+  - Removed once old: the live agent events this release names (text and
+    reasoning, tool calls and results, runs and turns among them), the
+    spawn and retirement of a temporary member, memory events, notices,
+    transcript rows, history snapshots, update markers and gap markers,
+    the frame that says why a console send was not delivered
+    (`message_delivery_failed`; the send's own record stays and says that
+    it was not delivered), and the start of an interaction where a log
+    holds one under the kind `interaction_started`.
+    Kept however old: the record of every console send, every private
+    reply, the agent lifecycle records (`identity_respawned`,
+    `identity_retired`, `identity_reset`, `identity_deleted`), app locators
+    (`mcp_app`), the record of each run, the marker of each launch
+    (`runtime_bootstrapped`), and every frame of a kind this release does
+    not name as removable (a frame a Rust host stored of its own, a kind a
+    later release writes). The newest frame of each mob a gateway hosts
+    beside its own stays too, so a reader of that mob is not told to start
+    over.
+  - Only rows of the console log go. A session's transcript is not touched,
+    and the console's reading of a session's history keeps to the same
+    cutoff, so a removed transcript row is not stored again.
+  - A run removes at most 1,000 frames in one transaction, one transaction
+    for each thousand removable frames that grew old since the run before,
+    and pauses after each for as long as it took, so the log is free for at
+    least half of a run. After a transaction that removed frames the next
+    read of each session's history reads that member's frames once from the
+    first that is left and writes the session's snapshots again; a history
+    read that is under way is run again.
+  - A limit of the option: while a run of many transactions is under way,
+    the history read of a session that is active may not complete until the
+    run ends. On a busy gateway that is every hour's run, not only the first
+    run over a large log.
+  - A run that removes anything leaves one frame of the kind
+    `console_log_pruned` under the console's own identity, with the counts
+    by frame kind. No cursor is given out again.
+  - No schema changes: an older gateway opens a log a run removed frames
+    from. An `rpc_gateway` older than the option refuses it as an
+    unsupported runtime option; an older `meta_gateway` ignores the init
+    param and keeps every frame.
+  - The file does not shrink: the pages of removed frames are reused for
+    the frames to come.
+  - A candidate launch removes nothing and starts no hourly run. It reads
+    the old end of the log once and logs one `candidate launch census` line
+    with the number of frames the first transaction of the authoritative
+    launch's run will remove (1,000 at most) and whether further frames
+    would go after them.
+  - `ConsoleLogStore` has two more provided methods,
+    `remove_frames_older_than` and `supports_removal_by_age`. A custom
+    store that keeps the provided forms compiles as before and removes
+    nothing by age, and a launch that declares a retention over it is
+    refused.
+  - See
+    [Console log retention](docs/reference/configuration.mdx#console-log-retention).
 
 - Console: the Work orders panel is one list of the work orders the gateway
   shows you, with one order in a detail view beside it, in place of three
@@ -343,6 +502,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - It promises nothing about a later start, which decides again on the
     state it finds, and it names the listed agents only: a stored agent the
     roster no longer lists is not in the answer.
+  - An agent that a pending first-boot row of the launch resumes on a
+    session of the row's own, of which the session store holds no durable
+    copy, is answered `refused` with `first_boot_row_refused`, as a start
+    refuses it: no fresh life is started in that session's place. Where the
+    stored mob archived that session for the agent, the entry is that of
+    any owed seat whose session cannot be continued (`keep` or
+    `change_role`, on an `unrestorable` session), and a start seats the
+    agent on a fresh session. Where the stored mob's record of the agent
+    does not tell which of the two the session is, the entry is `unknown`.
   - It takes no parameter: the roster previewed is the launch's own, and a
     request that carries a roster is refused (`-32602`).
   - On the Console (`agent.view`, for the launch mob) a caller is answered
@@ -357,6 +525,76 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     `IdentityRuntime::launch_preview`.
   - See
     [`meta/identity/launch_preview`](docs/api/rpc.mdx#meta%2Fidentity%2Flaunch_preview).
+- Member hosts on a running mob, from the SDKs: a host binds, lists and
+  revokes the member hosts (`rkat mob host`) of a mob while the mob runs.
+  The mob is not recreated and its agents keep their sessions. Python:
+  `MobHandle.hosts()`, `bind_host(descriptor)` and `revoke_host(host_id)`.
+  TypeScript: `MobHandle.hosts()`, `bindHost(descriptor)` and
+  `revokeHost(hostId)`. Both work on the handle of the launch's mob and on
+  the handle of a named mob, and return typed results (`MobHostStatus`,
+  `MobBindHostResult`, `MobRevokeHostResult`). The stdio gateway serves
+  them as `meta/mob_hosts/list`, `meta/mob_hosts/bind` and
+  `meta/mob_hosts/revoke`: each is one call of the mob's own handle, and
+  the answers are Meerkat's wire types for the same verbs.
+  - No access is added. The methods reach what the gateway's own
+    connection may already do with the mob, and what the mob answers is
+    passed on with the code, data and message Meerkat's own RPC gives it.
+    The Console does not serve them (`-32601`) and no agent tool reaches
+    them. A candidate launch refuses the bind and the revoke (`-32047`
+    `candidate_launch`) and answers the listing.
+  - The binding descriptor holds the member host's one-time bootstrap
+    token. The SDK sends it once, in the bind request, and keeps nothing of
+    it. The gateway stores nothing of it, and no answer, error or log line
+    carries it. A bind whose params do not read is refused without quoting
+    them.
+  - A refusal changes nothing on the host, and the mob keeps running: a
+    host whose address takes no connection (`-32026` with the host named;
+    nothing was sent), a host that rejects the token or that another mob of
+    the same id holds (`-32602`), a host that has since ended the binding
+    the mob's entry names (`-32028`). After a refused bind the host is
+    listed as `requested` and a revoke clears it. A revoke of a bound host
+    that is down is refused the same way (`-32026`): the host stays bound
+    and the revoke stays owed, also after the gateway is started again
+    while the host is down. The same revoke goes through once the host
+    serves again, and a gateway that is started again sends it itself.
+  - An outcome that is not known is not a refusal. When the host's address
+    took a bind or a revoke and no usable answer came, the answer is
+    `-32602` with the mob's data `kind`
+    `mob_host_command_outcome_uncertain` (`MobHostOutcomeUncertainError` in
+    both SDKs), and the mob's actor has stopped until the gateway is
+    started again. A bind of the same host at the same address then
+    settles a bind. A revoke is sent again by the gateway that is started
+    again; while the host still takes connections and does not answer,
+    the mob does not run.
+  - A binding is the mob's durable state: a gateway started again on the
+    same state directory lists the hosts as the mob left them.
+  - The SDK transports wait at least 90 seconds for the answer of a bind
+    and 150 for that of a revoke, because the gateway waits for the member
+    host first. While it waits the mob takes no other command: a send to
+    one of its members is answered when the bind or the revoke has ended,
+    and the listing of hosts, the roster and the status still answer.
+  - A deployment that calls none of the three methods is unchanged. See
+    [Member hosts of a mob](docs/api/rpc.mdx#member-hosts-of-a-mob-stdio-gateway).
+
+- Validation of a pack names, for each profile, the keys it holds that the
+  pack editor shows no control for. One diagnostic of severity `info` per
+  such profile, `profile_holds_unshown_keys` at `profiles.<name>`, lists the
+  keys of its tools table as `tools.<key>` (a deny list, a grant gate, an MCP
+  server table, opted bundles, the web search key) and the keys of its own
+  table (a provider, a credential binding, fallback models and the like), so
+  a person who deploys a draft sees what a profile carries beside what the
+  editor shows. One more row, `definition_holds_unshown_keys`, names what
+  the definition itself holds beside its settings (its own model entries,
+  its runtime table, its image generation provider). A row names keys and
+  never a value, and it says nothing where a key is no longer there. It is
+  read from the pack the validation parsed,
+  which is what an export writes, and it is added last: a failing validation
+  keeps its first error first, and a pack that validates still reports that
+  first. `severity` so gains the value `info` beside `error` and `warning`;
+  the editor's validation sheet lists the row and counts it with the
+  warnings in its title. See
+  [Authoring model](docs/guides/flow-editor.mdx#authoring-model).
+
 - Question sets and alerts: a reply that is at fault in one field can be
   corrected without starting again. `meta/gating/decide` for an open
   question set or alert still refuses such a request `-32602` with its
@@ -473,7 +711,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     item ID), status chips with counts (In progress, Blocked and Ready, and
     the finished statuses once those are shown), holder by name with
     Unassigned, and label. A filter narrows what the gateway answered for
-    the signed-in person and shows nothing else.
+    the signed-in person and shows nothing else. While finished items are
+    shown, a goal whose every item is finished is listed by its card alone
+    until it is opened, and is listed open while a filter is set, so that
+    a match under it is on screen. Items under no goal are never folded,
+    in either view.
   - Ready: the Ready mark, chip and figure follow the items the gateway
     calls ready at the read, less any that a link among the items read
     shows as still blocked. The panel no longer also leaves out an item
@@ -505,7 +747,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     picture with it. "Back to all work" returns, with the item
     brought back into view. The keyboard focus follows each way: to the
     item's card, or to the drawer where one opens with the picture. A click
-    on a card, or Enter on it, opens that item's drawer again. Fit shows the
+    on a card, or Enter on it, opens that item's drawer again. A link in
+    the drawer to another item opens that item and brings its card into
+    view. Fit shows the
     whole picture down to a quarter of full size, and the top of a picture
     that is taller than that. The wheel scrolls
     the picture, and zooms with Ctrl or Cmd held; the plain wheel zoomed
@@ -579,10 +823,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (`*.pre-<version>-<timestamp>`) or a quarantined file
   (`*.corrupt-<digits>`) now gives the file's size and age, the two numbers
   `meta_gateway storage-prune` prints for it, and names that verb with the
-  state directory to give it. For such a file in the directory of the
-  hosted mobs' stores (`mobs/`), which the verb does not list, the finding
-  says so. The findings' codes (`backup-artifact`, `quarantine-artifact`)
-  and severity are unchanged; only the message text is new.
+  state directory to give it. The findings' codes (`backup-artifact`,
+  `quarantine-artifact`) and severity are unchanged; only the message text
+  is new.
+- `meta_gateway storage-prune` now lists the registered backups and
+  quarantined files that lie beside the stores of the mobs a launch hosts
+  (`mobs/` in the state directory), and with `--apply` removes them by age,
+  as it does those at the state directory's root and in its agent memory
+  directories. Until now the storage doctor reported such a file and no
+  verb removed it. A scheduled `storage-prune --apply` removes them from
+  its next run on. Only files with a registered name directly in that
+  directory are listed: no store, no directory and no file of another name
+  there is touched.
 - A purge of a forgotten memory record (`meta/agent_memory/purge`) now also
   blanks the rationale of the memory steward's usage-audit verdicts on that
   record and on the earlier versions it replaced. The rationale is the
@@ -668,6 +920,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   The hygienist's error is the same text after `hygienist profile error:`.
   To keep such a bundle, write the placeholder into the bundle's text below
   the comment, at the place where its content belongs in the prompt.
+- A delivery that wakes a member while every place under the session limit
+  is taken no longer breaks the member. On a gateway whose mob has more
+  members than `runtime_options.max_sessions` admits at once (16 by default
+  on the stdio gateway), a delivery that woke a member while every place
+  was held left that member broken up to 0.9.21: `meta/status` named it in
+  `broken_members`, and every later delivery to it was refused. Now the
+  delivery is answered `-32052` (`identity_wake_retryable`, `retryable:
+  true`), nothing of it is delivered, the member is not broken, and the
+  same delivery, sent again once a turn has ended, wakes the member and
+  runs. A member that messaged it is told `peer_wake_refused` with the kind
+  `resume_gate_unavailable`.
+  - This holds for a member that has not run since it was seated and for
+    one that resumes a session it already has. The gateway logs one warning
+    for each refused wake, with the member and `Max sessions reached`.
+  - One case ends broken although its delivery was answered with a retry:
+    a member that is wired to a member placed on another host. The
+    refused wake leaves the mob owing that member a wake of its own, and
+    that wake records the member broken when no place is free then.
+  - A start that builds more members than the limit admits
+    (`member_restore: "eager"`) still leaves the members past the limit
+    broken, and names them in the ready report and in `meta/status`. So
+    does a member whose boot work a start left owed, whether the gateway's
+    own retry of that work or a delivery wakes it first: it is recorded
+    broken as before. One member of a start is treated as a delivery's:
+    a member whose runtime registration the start had to reload, which is
+    recovered right after the start. Past the limit it is left dormant
+    until its next delivery, where it was recorded broken.
+  - A turn of a member that is already live is as before: the delivery is
+    accepted, the turn finds no place three times and fails.
+    `meta/wait_for_turn` on its ticket answers `failed` with the limit's
+    sentence, and a `meta/wait_for_completion` on the identity is not told
+    of it. That sentence no longer contains `Internal error: `.
+  - See [Session limit](docs/reference/configuration.mdx#session-limit).
 - Python and TypeScript SDKs, `agent_memory` / `agentMemory`: a memory
   stage (`distiller`, `steward`, `hygienist`) that is given its
   output-token ceiling under both spellings, `maxOutputTokens` and
@@ -936,20 +1221,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   journal. Where that record has not yet read the journal up to the member
   that holds the name now, it reads those rows first, and the fire is then
   delivered or ended as before, instead of being decided from the earlier
-  state. Where the journal cannot be read at that moment, or holds more
-  rows than one read takes (2,048), or the mob does not answer within five
-  seconds, the fire is kept and asked again, as where the record has not
-  read the journal at all; a Console caller's scheduled send that comes due
-  then is not sent for that occurrence. On a long journal a member seated
-  long ago and seated again just now can be thousands of rows from the row
-  the read starts at, so more than one ask is usual there; where the
-  launch's own reader of the journal stays behind for the whole misfire
-  window and more than about 12,000 rows are to be read, the fire ends as
-  misfired, with a warning, and the read goes on at the schedule's next
-  fire. Where two asks for one name overlap, the next read goes on from the
-  one that got further. The follower of a private member's end leaves a
-  schedule created after the retirement began as it is while the record has
-  not read up to the member that holds the name, and its fire is read anew.
+  state. A record that has noted no seating at all under the name has not
+  read that far either: the member the roster holds was seated by a row it
+  has not read. Where no member holds the name, the record reads the
+  journal on for the name to the journal's end before it is asked, so that
+  a seating and an end which the launch's own reader of the journal has not
+  shown it yet are noted first. Where the journal cannot be read at that
+  moment, or holds more rows than one read takes (2,048), or the mob does
+  not answer within five seconds, the fire is kept and asked again, as
+  where the record has not read the journal at all, and so is every fire
+  for a name that no member holds; a Console caller's scheduled send that
+  comes due then is not sent for that occurrence. The read starts no
+  earlier than the row up to which the launch's own reader has shown the
+  record the journal, so it takes at most what that reader is behind by:
+  one page that holds no row where the reader is current, which a fire for
+  a name no member holds now asks for each time. Where that reader stays
+  behind for the whole misfire window and more than about 12,000 rows are
+  to be read, the fire ends as misfired, with a warning, and the read goes
+  on at the schedule's next fire. Where two asks for one name overlap, the
+  next read goes on from the one that got further. The follower of a
+  private member's end leaves a schedule created after the retirement
+  began as it is while the record has not read up to the member that holds
+  the name, and its fire is read anew.
 
 - **A scheduled fire addressed to a member by name reaches the member it
   was read against, or no member.** A launch reads such a fire against its
@@ -1017,9 +1310,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   delivery: a fire the read then ends or keeps has seated that identity's
   own member, which runs its kickoff turn where it owes one, and nothing
   of the fire reaches it. What stays by name: every other fire for a name
-  that no member holds goes on as before, and where that is to Meerkat's
-  own mob host, that host delivers it to whichever member holds the name
-  when it sends.
+  that no member holds goes on as before once the record has read the
+  journal to its end, and where that is to Meerkat's own mob host, that
+  host delivers it to whichever member holds the name when it sends.
 
 - Console: a gateway's processor use, and with it the time its members'
   tool rounds take, grew with every message or notice delivered to a member
@@ -1165,6 +1458,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   keeps as its anchor by its key, as before), while a store that keeps
   the default answers nothing and is read from the first at every moved
   revision, as before.
+
+- Console: the history indexes a gateway keeps of the sessions its
+  history passes read last share one budget of 128 MiB, where the index
+  of each session was dropped by itself once it weighed more than 8 MiB.
+  A pass keeps an index of a session's stored history frames (their keys
+  and places, no bodies, about 570 bytes a frame) to compare the
+  session's document with, for the sixteen sessions read last. The index
+  of a session with more than about fifteen thousand history frames
+  outgrew the 8 MiB, and no pass kept it from then on: every pass that
+  found the session's document changed read all the frames its member
+  ever stored from the first to build the index again, and read the
+  document and the member's status a second time. For a long session
+  that was every append, however little the other sessions held.
+  An index now goes only when the sixteen weigh more than 128 MiB
+  together, which is what they could weigh before, and then the largest
+  goes first. That one is larger than about 8 MiB: the budget drops no
+  index the cut kept, to within a few hundred bytes. A session whose
+  index went keeps its place in the log; the pass that next finds its
+  document changed builds the index again as before, and the gateway's
+  log says so in one line at the debug level.
+  What a pass holds while it runs is outside the budget, as it was
+  outside the cut. A pass copies the index it loads: once when it ends
+  early, up to four times when it reads its session and publishes. No
+  copy was larger than 8 MiB under the cut, and a copy is now as large as
+  the index: on the host this was measured on, the copies of one pass
+  cost up to about 10 ms for an index of 8 MiB and up to about 0.2 s for
+  one at the top of the budget. Each copy is made while the cache is
+  held, so a pass of another session that reads or writes the cache
+  waits for it.
 
 - **`meta/identity/warm` no longer waits for a member's run to end.** A
   member's session answers a read of its live tools between two of its
@@ -1417,6 +1739,86 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     was made from: add them to its `mob.toml` before deploying it. See
     [Authoring model](docs/guides/flow-editor.mdx#authoring-model).
 
+- After an edit in the pack editor, a profile's provider and self-hosted
+  server, credential binding, fallback models, image generation provider,
+  compaction threshold and resume overrides were no longer in the pack. The
+  editor's document held a profile as the fields it shows and the export
+  wrote only those, so an import followed by an export or a deploy dropped
+  `provider`, `self_hosted_server_id`, `auth_binding`, `model_fallback`,
+  `image_generation_provider`, `auto_compact_threshold` and
+  `resume_overrides` from `[profiles.<name>]`. A member then built on
+  another model route or credential than the pack named, and a pack whose
+  profile's model only its provider makes resolvable was refused at import
+  as naming an unknown model. A member of the document now carries those
+  keys (`otherProfileKeys`: the rest of the profile's own table, set only
+  where a profile holds such a key) and the export writes them back; a key
+  added to a profile later is carried the same way. `update_member` takes no
+  patch of the field, and validation refuses a member whose carried keys
+  cannot be written (`invalid_other_profile_keys`) or differ from the stored
+  `mob.toml` it is checked against
+  (`editor_profile_other_profile_keys_mismatch`).
+  - In `otherToolKeys` and in `otherProfileKeys` a key that the tools table
+    or the profile does not declare is refused.
+  - A draft an earlier release saved whose stored `mob.toml` is still its
+    source (it has no flow projection) takes the keys from that text the
+    next time it is sent to the editor. A draft that rendered from its
+    members lost them at its first save, from the draft and from its stored
+    `mob.toml`: import the pack again.
+  - A draft made from a running mob's flow or profile carries none of these
+    keys, as before, so it can run on another provider or credential than
+    the profile it was made from: add them to its `mob.toml` before
+    deploying it.
+  - A change of a member's model in the editor leaves the carried keys as
+    they are: a profile that states a provider, a self-hosted server or a
+    credential binding keeps it under the new model, and the member is
+    built on the stated provider. Validation warns where the model catalog
+    lists the member's model under another provider than the profile
+    states (`profile_provider_differs_from_model_catalog`, at the member's
+    model, naming the model and the providers). It says nothing for a model
+    the catalog does not list, and nothing about a credential binding.
+    Before, the provider was dropped at the first edit and the new model
+    resolved through the catalog. See
+    [Authoring model](docs/guides/flow-editor.mdx#authoring-model).
+
+- After an edit in the pack editor, a pack's own model entries, its
+  fallback models for every member and the definition's image generation
+  provider were no longer in the pack. The editor's document held the
+  definition as the settings it shows and the export wrote only those, so
+  an import followed by an export or a deploy dropped `[runtime]`, the
+  definition's `image_generation_provider` and a model entry no profile
+  runs without a diagnostic, and a pack whose profile runs a model defined
+  only under `[models.<id>]` was refused at import as naming an unknown
+  model. The document's mob settings now carry those keys
+  (`otherDefinitionKeys`: the rest of the definition as meerkat serializes
+  it, set only where a definition holds such a key) and the export writes
+  them back.
+  `update_mob_settings` takes no patch of the field, and validation refuses
+  settings whose carried keys cannot be written
+  (`invalid_other_definition_keys`, a key no definition declares among
+  them) or differ from the stored `mob.toml` they are checked against
+  (`editor_mob_other_definition_keys_mismatch`).
+  - A draft an earlier release saved whose stored `mob.toml` is still its
+    source (it has no flow projection) takes the keys from that text the
+    next time it is sent to the editor, where the draft has mob settings.
+    A draft that rendered from its document lost them at its first save:
+    import the pack again.
+  - A draft made from a running mob's flow or profile carries none of
+    these keys, as before.
+  - Not carried yet, inside what the editor writes itself: the supervisor
+    bridge endpoint of an external backend
+    (`[backend.external.supervisor_bridge]`), a flow node's
+    `failure_policy` (on a step, a step node of a frame and a repeat node;
+    without it the node escalates, so a failure the pack tolerated fails
+    the run), a skill source no profile lists (`[skills.<id>]`), and the
+    flow's own id, which is written as `main`. An export or a deploy from
+    the editor drops the first three without a diagnostic and renames the
+    flow. Add what is lost to the exported `mob.toml`, give the flow its
+    id back there if a caller runs it by that id, and deploy from that
+    file.
+  - A model that only the pack defines is no entry of the editor's model
+    catalog: a member that runs it keeps its `unknown_model_ref` warning.
+    See [Authoring model](docs/guides/flow-editor.mdx#authoring-model).
+
 - A promotion whose gate ended while the gateway was down is settled when
   the gateway starts. A gate whose deadline had passed ended at the start,
   before the steward listened, so the promotion stayed pending until the
@@ -1515,6 +1917,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   then answers the facts of the last status read that observed the member,
   or `never_observed` when none has, however often the member's status was
   read. The API reference now says so. Behaviour is unchanged.
+- Host tools: a host tool call that outlasts its time limit is no longer cut
+  silently. Until now the gateway ended a call of a session builder's tool
+  after 120 seconds with nothing in its log and no word to the host, whose
+  handler ran on until the SDK cancelled it five seconds later. A tool an
+  agent customizer registered had no gateway limit at all: it ended at the
+  SDK's 125 seconds or the 130-second wire deadline, with a different answer
+  for the agent. Every host tool now has the one limit, and when a call is
+  cut at a time bound:
+  - the gateway logs one warning, `host tool call cut`, with the fields
+    `tool`, `limit_ms`, `reason` and `scope_id`;
+  - the gateway tells the host with a `callback/call_tool/cut` notification
+    (the call's id, the tool, the reason and the bound). The SDKs end the
+    handler with a typed cut (`call.cut` in Python, a `HostToolCallCutError`
+    on `call.signal` in TypeScript) and send no answer;
+  - the agent's `timeout` tool result carries `data` that names the
+    gateway's limit: `{"kind": "host_tool_call_time_limit", "limit_ms":
+    120000}`. Its code, its message and the `tool_execution_timed_out` event
+    of the agent's run are unchanged.
+
+  A call is sent to the host only while it has time. Its time counts from
+  the dispatch of the agent's call, so a call that waits for a dispatch slot
+  behind calls that run into the same bound gets its slot as its own time
+  ends. Such a call, with less than one second left of its narrowest bound
+  (a tenth of a bound shorter than ten seconds), is no longer sent: the
+  agent is given the `timeout` result of that bound, the cut is logged with
+  `host_told=false`, and the host is sent nothing. Until now a session
+  builder's tool call in that place was sent in some runs, with about a
+  millisecond left, and the host started a handler for a call whose timeout
+  the agent had already been given.
+
+  A call cut by another bound (the operator's shorter tool timeout, or what
+  a caller the session runs for has left) is logged and told to the host
+  with its own reason, `tool_timeout` or `caller_wait`; the agent is given
+  the plain tool timeout as before. The limit is not changed and cannot be
+  extended: work that must outlast it is a detached tool. Lengthening the
+  limit for one tool is not part of this change. For a tool an agent
+  customizer registers the one limit is a change of its own: see Breaking.
 - A withdrawal of a held change of an agent (`meta/identity/withdraw`) that
   names another requester's change by its operation id now answers
   `decision_not_found` whatever became of that change. It answered so
@@ -1570,6 +2009,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   about when an instruction takes effect is unchanged. Core's changelog has
   the detail.
 
+- An agent whose first build failed is built at its next delivery. From
+  0.9.7 through 0.9.21 a seated agent that had never run could be left
+  unable to start once its first build had failed: at its next delivery,
+  and at every later start, it was recorded broken with `session '<id>' has
+  durable authority or lifecycle rows but no materializable body`,
+  `meta/status` named it in `broken_members`, and its sends were refused
+  (`-32603`). A restart cleared the broken status, and the next delivery
+  broke the agent again. A common way into it was a start that builds more
+  members than `runtime_options.max_sessions` admits (`member_restore:
+  "eager"` on a larger mob): the members past the limit could not be built
+  by a later start either, with the limit raised or not. Now such an agent
+  is built by its next delivery, or by the next start, once the gateway
+  runs on this release. Core's changelog has the detail.
+
 - A gateway start names the agents whose stored record it cannot read.
   When a mob's store holds an agent's record in a form the running build
   does not know (a later build wrote it, and the deployment went back to
@@ -1617,9 +2070,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     is then not known.
   - See [`meta/status`](docs/api/rpc.mdx#meta%2Fstatus).
 
-- A stdio gateway's start says which trust it is missing. A start that found
-  no signing key in a state directory that was already in use minted a new
-  one without a word, although every gateway and runtime host that had
+- A gateway's start says which trust it is missing. A start that found
+  no signing key, although its state directory was already in use, minted
+  a new one without a word, and every gateway and runtime host that had
   pinned the old key refuses the new one. A file of paired runtime hosts
   that did not load was refused whole, as it should be, and the refusal was
   kept where nobody read it until a placement failed. A recorded link to
@@ -1634,9 +2087,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     repaired, paired or sent again because of one. The pairing file is
     still refused whole and kept as it is: honouring the records of it
     that do read is not part of this change.
-  - It is the stdio gateway's (`rpc_gateway`) report. `meta_gateway` makes
-    none, at its start or in `meta/status`: there the field's absence says
-    nothing.
+  - Both gateways make the report, by the same observations. The stdio
+    gateway (`rpc_gateway`) answers it in its `meta/init` result and in
+    `meta/status`. `meta_gateway` answers the same members in its one init
+    answer and writes the same warnings; it serves no `meta/status` that
+    carries the report, so there the init answer and the log are where it
+    is read. `meta_gateway` keeps its signing key and its file of paired
+    runtime hosts in its gateway home, the stdio gateway in its state
+    directory: an entry's `path` says where. That gateway home is one for
+    its environment and is shared by every state directory `meta_gateway`
+    serves there, so the minted key is reported by the one start that
+    minted it, for the state directory that start served: the first start
+    over another state directory finds the key and reports nothing, though
+    its peers pinned the old key too.
+  - On both gateways the `/healthz` JSON summary carries
+    `missing_trust_count`, the number of entries the start reported. It
+    names none, and the summary's `status` is not changed for it. A read
+    of the recorded links that the store refused is no entry and is not
+    counted.
+  - A file of paired runtime hosts that a later release wrote loads in
+    this build, as before, and until now this build's next save of the
+    file removed everything in it that this build did not know, at every
+    depth and for every host: the first successful probe of any paired
+    host rewrote the whole file from this build's own members. A save now
+    changes only what this build changed. The file's own members beside
+    its table of hosts are written back unchanged. A record this build has
+    not changed since it read it is written back whole, as the file wrote
+    it. A record this build changed (the host was paired again, or
+    observed) is written from this build's members, followed by the
+    record's own members it does not know, unchanged. So a deployment that
+    goes back to this release and forward again finds what the later
+    release wrote (only a return to this release or a later one is
+    protected: a release before this one still drops what it does not
+    know), with one limit: in a record this build changed, members nested
+    in its cached facts (`last_facts`) are written as this build knows
+    them, also after a health observation that read no facts anew. Cached
+    facts are a copy of what the host says about itself, and the host says
+    it again: a release that knows those members writes them again at its
+    own next probe of the host, and this build's probe does not. It
+    happens soon for a host the gateway can reach, since a gateway that
+    speaks for its composition probes its paired hosts and saves after
+    each probe that succeeds (a candidate launch probes none and saves
+    nothing); only the record of a host it cannot reach stays as it was
+    read. The report
+    names what this build holds and does not know, and not members inside
+    cached facts: `runtime_host_pairings_members_unknown` for the file's
+    own members, and `runtime_host_pairing_members_unknown` for a record's
+    own, by its host key, each with the members' names and never a value.
+    This build keeps what it does not know and reports it, and does not
+    honour it. Forgetting a pairing drops what its record held. A file
+    this build wrote is written byte for byte as before.
   - A start that is missing nothing reports exactly what it reported
     before: the field is absent.
   - The minted key is reported by the one start that minted it. The next
@@ -1645,7 +2145,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     started again. The pairing file and an unreadable link are reported by
     every start that finds them.
   - A candidate launch reports the pairing file and an unreadable link as
-    the authoritative launch does.
+    the authoritative launch does, and writes neither: it mints no key and
+    never saves the pairing file, so what it reports as held is written
+    back by the launch that speaks for the composition. Over a state
+    directory that holds no key it installs none and reads no pairing
+    file, and reports nothing of either.
   - The field is in the JSON the gateway answers to the process that
     launched it and to a caller of its own `meta/status`. The Console's
     `meta/status` does not carry it, and the Python and TypeScript SDKs'
@@ -1782,19 +2286,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `candidate_launch`. A resolution is one call to the host's router
   module, which a candidate no longer makes. `meta/routing/routes/list`
   still answers.
-- A candidate launch writes no frame to the Console log of its own accord
-  and prunes no page of the Console audit log.
+- A candidate launch writes no frame to the Console log and prunes no page
+  of the Console audit log.
   - Its registration with the Console projected its own Console events
     into the log (a frame for its start, and the position of the event
     source) and started the session-history pass over its members. It
     starts none of that now: the Console's reads answer from the log as
     the authoritative launch left it. One `candidate launch census`
     warning says so.
-  - Not stopped yet: the pass over a session's history that a read of the
-    identity list, or of one identity, through the Console asks for. Where
-    a candidate's Console asks for one (for a member that is live in the
-    candidate), it runs as the authoritative launch's would and writes
-    what that pass writes.
+  - No pass over a session's history runs for a candidate, whoever asks
+    for one. A read of the identity list, or of one identity, through the
+    Console asks for such a pass for a member that is live there, as it
+    does on every launch; on a candidate the pass reads nothing and writes
+    nothing, and the frames of that history are left to the authoritative
+    launch.
   - A change a person tries on a candidate's Console is still recorded in
     the Console audit log, as a refusal. The append that closes a page no
     longer removes older pages there: only the authoritative launch
@@ -1807,6 +2312,85 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   told of every end: once the state that records them is written, where
   the launch keeps its gating state across restarts, and inside its
   registration where the launch keeps that state in memory only.
+- A candidate launch writes no tool record of a member. A member's tool
+  record (`identity_tools/<identity>` in the metadata store) is written at
+  each build of the member, at the read of its tools once its customizer
+  tools are published, and by a warm; on a candidate it stays as the
+  authoritative launch last wrote it. A candidate builds no member and
+  refuses a warm at its doors, so it wrote none before either. The rule now
+  sits where the record is written: it holds for the report of a build, for
+  the read after a publication and for a host's own call of a warm through
+  the Rust API, which is answered the record as it would be written. One
+  `candidate launch census` warning names the identity.
+- A candidate launch's agent memory store makes nothing in the state
+  directory and writes to no realm file.
+  - Until now its first open of a realm deleted the staged batches older
+    than a day and imported the memory files an earlier release had left,
+    renaming each; a recall counted itself on every record it answered; a
+    read of a realm no launch had written made that realm's file; and the
+    start removed what an earlier start's releases of hosted mobs' memory
+    had left.
+  - Now a realm with no file is answered as an empty realm, from memory,
+    and nothing is made for it. A realm with a file is opened, and its
+    connection then takes no write: no staged batch is deleted and no
+    memory file is imported or renamed. A recall answers, and its usage
+    marks are not written; a row of the injection ledger is not written
+    either. Any other write through the store is refused.
+  - What the store left to the authoritative launch is counted by kind in
+    the realm's `candidate launch census` warning (staged batches older
+    than a day, memory files of an earlier release, usage marks, injection
+    ledger rows), which is logged each time a count grows, so the last one
+    of a launch holds its totals. The authoritative launch deletes and
+    imports what was left at its next open of the realm. What earlier
+    releases left is counted in a warning of its own and not removed.
+  - This holds for the store a gateway opens, for the store the library
+    builder opens, and for a store a host opened itself and handed to a
+    candidate launch as its memory provider: it is told which launch it
+    serves, and a realm it had opened before then is opened again, so it
+    takes no write either. A host that keeps the bundled store inside a
+    memory provider of its own type opens that store with
+    `SqliteAgentMemoryStore::open_for_candidate_launch`: the builder tells
+    such a store nothing.
+- What a candidate launch still writes to the state directory is
+  documented, with one limit that is new in the documentation.
+  - Of its own accord, over a directory its own release wrote, a candidate
+    writes the `-shm` and `-wal` files beside a SQLite store (its
+    connection may make or rewrite them and, at its close, remove them;
+    where the `-wal` file it removes still held pages, SQLite first copies
+    them into the store's file, whose bytes then change; the store's rows
+    and schema are unchanged in every case) and the lock file of the
+    maintenance fence beside a store that has none yet. A test compares
+    every file and every table of a state directory before and after a
+    candidate launch and allows the `-shm` and `-wal` files only; the
+    directory holds an identity intent row Core cannot read, about which a
+    candidate's actor records nothing (see the Core entry on a candidate
+    launch's identity intents).
+  - It also writes what the configuration reference names where it names
+    it: the Console audit row of a change a person tries there, the expiry
+    of a due grant on a grant read, the keyed injects peers send into its
+    inbox, and the repair of an operation an unclean stop interrupted.
+  - A limit, stated and not enforced: a candidate launch opens each store
+    as every launch does and so applies a pending schema step. A store
+    stepped by a later release is refused by an earlier one. Certify a
+    later release over a copy of the state directory, or with the backup
+    taken first.
+- A candidate launch makes no mob announcement store. A gateway that
+  enables mob announcements opens the announcement database of its state
+  directory at its start and makes it where there is none. A candidate
+  launch did so too, before it quiesced its announcements, and so left a
+  new database with its sidecar and fence files in the directory it shares
+  with the authoritative launch. A candidate whose state directory holds
+  no announcement database now reads an empty store kept in memory and
+  makes no file, and a `candidate launch census` warning says so; where
+  the database is there, a candidate opens it as every launch does. A test
+  runs a candidate launch with the agent memory store and mob
+  announcements enabled over the state directory the published 0.9.21
+  gateway left after its first start, which had neither, and allows the
+  `-shm` and `-wal` files only. Not covered, and stated in the
+  configuration reference: the extension document store. A candidate
+  launch of a host built with the `extension-state` feature that registers
+  a tool bundle or an MCP document binding opens that store as every
+  launch does, and makes it where the state directory holds none.
 
 ### Security
 
@@ -1826,6 +2410,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   action that named an approval route, and every resolution. A tool that
   evaluates gating actions or resolves routes against a candidate gateway
   now gets that refusal: send those calls to the authoritative launch.
+  A host that writes to the bundled agent memory store in its own process
+  on a candidate launch (the Rust API; the RPC door already refused the
+  memory writes) now gets the store's error for a write to a read-only
+  database, and the record is not written: make such writes on the
+  authoritative launch.
+
+- Host tools. A tool an agent customizer registers is now cut by the gateway
+  at 120 seconds, where the SDK's own wait of 125 seconds used to end it. A
+  handler that needs more than 120 seconds has to finish sooner or become a
+  detached tool (`DetachedJobExecution`). An agent whose instructions, or a
+  host whose code, matched `provider callback exceeded its 125s host
+  completion deadline` for such a call now meets the `timeout` tool result:
+  match the `error` code `timeout`, and `data.kind` where it matters whose
+  bound ended the call. A call of such a tool that waits for a dispatch slot
+  behind calls that are not answered in time is no longer sent once its own
+  time is used up: give an agent that calls several slow host tools in one
+  answer a `tools.max_concurrent` that fits them, or make the tools
+  detached. A host on an SDK of an earlier release keeps working
+  against this gateway. Such an SDK does not act on the notification of a
+  cut: the Python SDK logs one warning for it (`notification dispatch error
+  (callback/call_tool/cut): unknown callback method: callback/call_tool/cut`)
+  and the TypeScript SDK drops it. The handler is then ended by the SDK's own
+  125-second wait, after the agent has been answered, and the tool's next
+  call is served as before.
 
 - Members with work order tools. A launch that has a WorkGraph offers every
   member the work order tools, unless its mob runtime was prepared to stand

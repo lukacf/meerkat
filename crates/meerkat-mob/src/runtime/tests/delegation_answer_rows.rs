@@ -221,6 +221,13 @@ async fn a_completed_turn_is_answered_when_its_helpers_retirement_outlasts_the_c
         "the answer says that the helper's retirement was still under way"
     );
     assert_eq!(
+        outcome.helper_hidden_from_caller(),
+        Some(false),
+        "the outcome carries what the member tool audience said of the helper when it was \
+         seated (no audience is installed: not hidden), so that a surface need not ask again \
+         about a helper that is leaving"
+    );
+    assert_eq!(
         outcome_keys(&outcome),
         ["retirement_pending", "spawn", "turn", "wired"],
         "the serialized outcome says so too, and only then"

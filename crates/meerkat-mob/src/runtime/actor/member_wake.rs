@@ -1719,6 +1719,18 @@ impl MobActor {
     /// Resolve `attempt` retryable (Waking -> Dormant) and answer its
     /// callers with `refusal`. Stale feedback (the attempt already ended) is
     /// a no-op by the machine's own verdict.
+    ///
+    /// A member that goes Dormant here keeps no open inproc route. Where a
+    /// session of its is still live in this process (a member held for its
+    /// readiness whose step outlasted its bound, a wake that kept a live
+    /// session and ended at the wake bound), that session's route is closed
+    /// before the resolution is applied, so that a peer's send asks the
+    /// mob's wake route instead of reaching an inbox the machine does not
+    /// hold live: the send wakes the member, or is refused retryably, and
+    /// is never left on a queue nothing claims. The close is no release:
+    /// the session, its registration and what it has queued stay. The route
+    /// is opened again when a wake of the member ends Live
+    /// ([`Self::reopen_member_peer_route`]).
     pub(in crate::runtime) async fn resolve_member_wake_retryable(
         &mut self,
         identity: &AgentIdentity,
@@ -1727,6 +1739,11 @@ impl MobActor {
         refusal: crate::MemberWakeRefusal,
         context: &'static str,
     ) -> mob_dsl::MemberWakeFeedbackVerdict {
+        let closed = if self.member_wake_attempt_is_open(identity, attempt) {
+            self.close_member_peer_route(identity).await
+        } else {
+            None
+        };
         let verdict = self.apply_member_wake_feedback(
             identity,
             attempt,
@@ -1742,8 +1759,53 @@ impl MobActor {
             self.member_wakes
                 .answer(attempt, Err(MemberWakeFailure::Refused(refusal)));
             self.schedule_owed_member_wake_retry(identity);
+        } else if let Some(comms) = closed {
+            // The machine did not take the member to Dormant by this
+            // resolution: its route is left as it was.
+            let _ = comms.reopen_inproc_route();
         }
         verdict
+    }
+
+    /// Close the inproc route of the comms runtime `identity`'s session has
+    /// live in this process, if it has one, for peer ingress
+    /// (`CommsRuntime::close_inproc_route`). Answers the runtime when this
+    /// call closed its route.
+    async fn close_member_peer_route(
+        &self,
+        identity: &AgentIdentity,
+    ) -> Option<Arc<dyn meerkat_core::agent::CommsRuntime>> {
+        let entry = self.roster.read().await.get(identity).cloned()?;
+        let comms = self.provisioner.comms_runtime(&entry.member_ref).await?;
+        if !comms.close_inproc_route() {
+            return None;
+        }
+        tracing::debug!(
+            mob_id = %self.definition.id,
+            agent_identity = %identity,
+            "closed the inproc route of a member that goes dormant with its session live"
+        );
+        Some(comms)
+    }
+
+    /// A wake of `identity` ended Live: open again the inproc route a
+    /// retryable end closed ([`Self::resolve_member_wake_retryable`]), if
+    /// the session the wake bound is the one whose route was closed. A
+    /// route that was not closed is left as it is.
+    pub(in crate::runtime) async fn reopen_member_peer_route(&self, identity: &AgentIdentity) {
+        let Some(entry) = self.roster.read().await.get(identity).cloned() else {
+            return;
+        };
+        let Some(comms) = self.provisioner.comms_runtime(&entry.member_ref).await else {
+            return;
+        };
+        if comms.reopen_inproc_route() {
+            tracing::debug!(
+                mob_id = %self.definition.id,
+                agent_identity = %identity,
+                "reopened the inproc route of a member whose wake bound its live session"
+            );
+        }
     }
 
     /// Apply one attempt-fenced wake feedback signal and read the machine's

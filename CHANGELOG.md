@@ -1740,17 +1740,19 @@ them.
   and where it is applied: one the session cannot keep is replaced by that
   tool error, and the stored session never holds it. So are the assistant
   blocks a tool appends beside its result, as a session effect of its
-  outcome: a block of provider tool content, or a tool use block's
-  arguments, with such a key or such nesting, and a tool use block whose
-  arguments cannot be written in that canonical form, was appended to the
+  outcome. A block of provider tool content, or a tool use block's
+  arguments, with such a key or such nesting was appended to the
   transcript as it was handed over, and a turn suspended for a callback
-  kept it in the session document. The blocks are now checked for these
-  three things where the tool's outcome enters; where one is found the
-  blocks that call appends are dropped and the call is answered with that
-  tool error. A tool that a host writes can hand over such data and such
-  blocks; no tool of this workspace appends a block that holds a free
-  value. The runtime's admission refuses an input that cannot be written
-  as JSON, which a content block with such data makes it.
+  kept it in the session document. A tool use block whose arguments
+  cannot be written in that canonical form was appended too, and the
+  round's commit and the session could then not be written at all. The
+  blocks are now checked for these three things where the tool's outcome
+  enters; where one is found the blocks that call appends are dropped and
+  the call is answered with that tool error. A tool that a host writes
+  can hand over such data and such blocks; no tool of this workspace
+  appends a block that holds a free value. The runtime's admission
+  refuses an input that cannot be written as JSON, which a content block
+  with such data makes it.
 - Hooks: the payload a hook hands over with a denial was carried as it
   was, into the `hook_denied` event and, for a denial in front of a tool
   call, into the feedback the model is given for the call. A payload in

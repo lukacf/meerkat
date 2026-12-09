@@ -525,6 +525,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   of frames, which held one worker from its first page to its last, now
   leaves the workers to tool rounds and other work at every page.
 
+- Console: after some refusals of a reply to a question set, or of the
+  acknowledgement of an alert, a press on Send, Dismiss or Acknowledge did
+  nothing and said nothing until the list had been read again. They are
+  the refusals that do not say the decision stands as it was shown: the
+  questions or the alert changed (`subject_changed`), the person is not one
+  of those who can decide it (`not_eligible`), a refusal of the decision
+  the Console does not know by name, the caller's two refusals
+  (`caller_changed`, `caller_not_current`) and a request that was not
+  sent. The card showed such a refusal at once and offered its buttons,
+  while the Console sends nothing more for the decision before the list
+  has said what it is now. The card now reads as sending until that read
+  has ended and then shows the refusal with its buttons working, as it
+  already did after a reply the gateway did not accept. On a slow read the
+  words of such a refusal come as late as the read. A host that embeds the
+  Console's question set or alert resource (the `console-core` package of
+  this repository) sees the decision's `phase` stay `submitting` until that
+  read has ended, and `refused` after it.
+
 - **A scheduled fire addressed to a member by name is read against the
   member that holds the name now.** A launch reads such a fire against its
   record of who held each member name and when, which follows the mob's

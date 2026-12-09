@@ -596,6 +596,17 @@ them.
   them during replay.
   Once such an event is written, do not roll back to that reader or share the
   store with mixed pre-fix and fixed readers.
+- A CI Clippy job that is left without sccache keeps its compiler wrapper.
+  When the sccache release cannot be downloaded, or its server does not
+  start, the setup action lets the job compile without sccache by writing an
+  empty `RUSTC_WRAPPER`. In the two Clippy jobs that also removed
+  `scripts/ci-clippy-sccache-wrapper`, which gives the lint of
+  `meerkat-meta`'s library test target the dependency graph without which
+  the compiler aborts about an hour in, so a missing cache could end as a
+  failed lint. For a job whose wrapper is not sccache itself the action now
+  leaves the wrapper in place and points `SCCACHE_PATH` at a pass-through
+  that runs the compiler command; a job whose wrapper is sccache gets the
+  empty wrapper as before. CI only.
 - Finalizing compaction usually avoids rebuilding the whole session memory index. With a memory
   store, a compaction's close took time that grew with the rows the
   session's conversation had put into memory: finalizing the compaction

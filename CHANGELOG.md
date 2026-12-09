@@ -851,6 +851,13 @@ them.
   The job, which runs on a push or a dispatch only, now has 90 minutes. CI
   only.
 
+- A push's `Integration tests` and `Closure tests` jobs get longer limits:
+  the integration job 150 minutes on a push or a dispatch (was 110; a pull
+  request keeps 30) and both waves of the closure tests 180 (was 120),
+  after `Integration tests (connect-console-composition)` was cancelled at
+  110 minutes in the second its tests had passed and the two Connect
+  closure-test rows reached 107 to 115 minutes of 120. CI only.
+
 - A mob that is stopped or completed keeps its actor when a bound member host
   declares another capability record. Every status answer of a member host
   declares the host's whole capability record, and a mob asks each of its

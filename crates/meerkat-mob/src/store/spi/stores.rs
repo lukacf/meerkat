@@ -1099,7 +1099,8 @@ impl SpiMobIdentityStore {
 /// runtime retries it for the host's declared longest commit
 /// ([`meerkat_core::host_store::FenceTiming::max_commit_latency`]). That
 /// bound covers one host commit: an identity write holds the scope through
-/// its commit retries (the realm's retry budget) and a re-acquire, so while
+/// its commit's wait for a stopped writer (up to the realm's retry budget),
+/// its commit retries (that budget again) and a re-acquire, so while
 /// the host is in trouble fenced runtime writes report Backoff past the
 /// bound. They never wait longer than it.
 ///

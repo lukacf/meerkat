@@ -993,8 +993,19 @@ pub(crate) fn attach_declared_bundle_tools(
     }
 }
 
+/// Compose a member's local tool sources for a build on `profile`: the mob
+/// tools its profile opts into, its registered bundles, and the host's
+/// per-spawn and default external tools.
+///
+/// `_tool_discovery` is the member build's own tool discovery choice, as
+/// [`crate::build::member_tool_discovery`] resolves it for the member's role
+/// (the role's current profile where the role resolves, `profile` where it
+/// does not): the same choice the build that follows carries, never
+/// `profile`'s own sub-table. Every caller resolves it and hands it over; no
+/// source composed here reads it yet.
 pub(super) fn compose_external_tools_for_profile(
     profile: &crate::profile::Profile,
+    _tool_discovery: &crate::build::MemberToolDiscovery,
     tool_bundles: &BTreeMap<String, Arc<dyn AgentToolDispatcher>>,
     mob_handle: MobHandle,
     default_external_tools: Option<Arc<dyn AgentToolDispatcher>>,

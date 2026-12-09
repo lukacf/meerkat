@@ -6491,6 +6491,8 @@ async fn create_session_inner(
         model_fallback: None,
         tool_access_policy: help_tool_access_policy,
         declared_tool_restriction: None,
+        // No tool discovery choice: the build does what it did before.
+        tool_discovery: Default::default(),
         tool_dispatch_admission: None,
         application_tool_policy: meerkat_core::ApplicationToolPolicyBinding::Unmanaged,
         tool_consequence_policy_registry: None,
@@ -7947,6 +7949,8 @@ async fn continue_session_inner(
             model_fallback: None,
             tool_access_policy: None,
             declared_tool_restriction: None,
+            // No tool discovery choice: the build does what it did before.
+            tool_discovery: Default::default(),
             tool_dispatch_admission: None,
             application_tool_policy: meerkat_core::ApplicationToolPolicyBinding::Unmanaged,
             tool_consequence_policy_registry: None,

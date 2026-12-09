@@ -206,6 +206,7 @@ mod tool_arguments_refusal;
 pub mod tool_bundle;
 pub mod tool_catalog;
 pub mod tool_consequence_policy;
+pub mod tool_discovery;
 pub mod tool_execution;
 pub mod tool_execution_policy;
 pub mod tool_grant;
@@ -771,6 +772,7 @@ pub use tool_consequence_policy::{
     ToolConsequenceObservationOutcome, ToolConsequenceObserver, ToolConsequencePolicyRegistry,
     ToolConsequencePolicySnapshot, ToolConsequenceRequest, ToolConsequenceVerdict,
 };
+pub use tool_discovery::{ToolDiscovery, ToolDiscoveryMode};
 pub use tool_execution::{
     BuiltinToolOperation, CatalogOperation, CoreDispatchDeadline, DeadlineChainError,
     DeadlineChainExtensionError, DetachedToolExecutionPolicy, EphemeralToolBindingFingerprint,

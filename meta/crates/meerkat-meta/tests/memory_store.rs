@@ -1044,3 +1044,131 @@ fn an_assertions_metadata_is_held_to_the_bound_and_its_ledger_opens_again() {
         "a start and a read leave the ledger file as it was"
     );
 }
+
+/// A value whose arrays nest `depth` deep around a string.
+fn metadata_nested(depth: usize) -> Value {
+    let mut value = json!("private-notes");
+    for _ in 0..depth {
+        value = Value::Array(vec![value]);
+    }
+    value
+}
+
+/// The ledger's single writer holds an assertion's metadata to the entry
+/// check itself. The method's doors refuse a request before it reaches the
+/// writer; a host in process hands the writer a typed request with no door
+/// in front of it, and owns the value it hands over. Metadata that uses a
+/// key the JSON layer reserves for itself, or nests deeper than the bound,
+/// is the call's typed error: nothing is indexed and the ledger file stays
+/// as it was. Metadata nested to the bound is indexed, and a runtime
+/// started over that ledger answers it back as it was handed over.
+#[test]
+fn the_ledgers_writer_holds_a_typed_calls_metadata_to_the_entry_check() {
+    use meerkat_meta::{LocalJsonMemoryStoreError, MemoryIndexError, MemoryIndexRequest};
+
+    let bound = meerkat_core::MAX_JSON_NESTING;
+    let temp = tempdir().expect("temp dir");
+    let state_path = temp.path().join("memory-ledger-state.json");
+    let wait = Duration::from_secs(1);
+    let request = |metadata: Value| MemoryIndexRequest {
+        entity: "delivery".to_string(),
+        topic: "email_send".to_string(),
+        store: None,
+        fact: Some("note".to_string()),
+        metadata: Some(metadata),
+        conflict: None,
+        conflict_reason: None,
+    };
+
+    let mut first = runtime_with_a_ledger(&state_path);
+    let at_the_bound = metadata_nested(bound);
+    let indexed = first
+        .memory_index(request(at_the_bound.clone()))
+        .expect("metadata nested to the bound is indexed");
+    assert!(indexed.assertion_id.is_some(), "{indexed:?}");
+    let ledger = std::fs::read(&state_path).expect("the ledger file");
+    let ledger_nests = nesting_of(std::str::from_utf8(&ledger).expect("the ledger is text"));
+    assert_eq!(
+        ledger_nests,
+        bound + 3,
+        "the ledger nests the metadata three levels deeper than it nests alone"
+    );
+    assert!(
+        ledger_nests + 8 <= 127,
+        "the ledger stays under what the JSON layer reads, with room"
+    );
+
+    let names_the_bound = format!("arrays and objects nested more than {bound} deep");
+    let names_the_key = "a key that begins with `$serde_json::private::`".to_string();
+    for (case, metadata, names) in [
+        (
+            "nested one level past the bound",
+            metadata_nested(bound + 1),
+            &names_the_bound,
+        ),
+        ("nested 125 deep", metadata_nested(125), &names_the_bound),
+        ("nested 400 deep", metadata_nested(400), &names_the_bound),
+        (
+            "the key beside another key",
+            json!({ "$serde_json::private::RawValue": 1, "zz": "private-notes" }),
+            &names_the_key,
+        ),
+        (
+            "the key alone over a string of JSON text",
+            json!({ "$serde_json::private::RawValue": "{\"approved\":\"private-notes\"}" }),
+            &names_the_key,
+        ),
+    ] {
+        let refused = match first.memory_index(request(metadata)) {
+            Ok(indexed) => panic!("{case}: the writer refuses the metadata: {indexed:?}"),
+            Err(refused) => refused,
+        };
+        assert!(
+            matches!(
+                &refused,
+                MemoryIndexError::BackendPersistFailed(LocalJsonMemoryStoreError::Serialize(_))
+            ),
+            "{case}: the refusal is the typed error of a write the store did not make: \
+             {refused:?}"
+        );
+        let said = refused.to_string();
+        assert!(
+            said.contains(names.as_str()) && said.contains("nothing was written"),
+            "{case}: the refusal names the fault and says nothing was written: {said}"
+        );
+        assert!(
+            !said.contains("private-notes") && !said.contains("RawValue"),
+            "{case}: the refusal holds nothing of the metadata: {said}"
+        );
+        assert!(
+            std::fs::read(&state_path).expect("the ledger file") == ledger,
+            "{case}: the ledger file is unchanged"
+        );
+    }
+
+    // The runtime that refused them holds the one assertion it indexed, and
+    // so does a new start over the ledger.
+    let query = r#"{"jsonrpc":"2.0","id":"read-back","method":"meta/memory/query","params":{"entity":"delivery","topic":"email_send"}}"#;
+    let held = parse_response(&handle_meta_rpc_json(&mut first, query, wait));
+    first.shutdown();
+    let mut second = runtime_with_a_ledger(&state_path);
+    let read_back = parse_response(&handle_meta_rpc_json(&mut second, query, wait));
+    second.shutdown();
+    for (what, queried) in [
+        ("the runtime that refused", held),
+        ("a new start", read_back),
+    ] {
+        let assertions = queried["result"]["assertions"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{what}: the query answers assertions: {queried}"));
+        assert_eq!(assertions.len(), 1, "{what}: {queried}");
+        assert_eq!(
+            assertions[0]["metadata"], at_the_bound,
+            "{what}: the metadata reads back as it was handed over"
+        );
+    }
+    assert!(
+        std::fs::read(&state_path).expect("the ledger file") == ledger,
+        "a start and a read leave the ledger file as it was"
+    );
+}

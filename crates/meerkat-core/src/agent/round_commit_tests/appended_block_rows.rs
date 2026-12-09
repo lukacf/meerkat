@@ -27,10 +27,12 @@ const APPENDS: &str = "host_tool";
 const ASKS: &str = "ask_user";
 
 /// A tool that a host writes: beside its text it hands over assistant
-/// blocks to append to the transcript. A second tool of the same host waits
+/// blocks to append to the transcript, and, where a row gives it some, host
+/// data of its own with its result. A second tool of the same host waits
 /// for a callback, which suspends the turn.
 struct AppendingTool {
     blocks: Vec<AssistantBlock>,
+    host_data: Option<serde_json::Value>,
 }
 
 #[async_trait]
@@ -60,8 +62,14 @@ impl AgentToolDispatcher for AppendingTool {
                 serde_json::json!({ "question": "approve?" }),
             ));
         }
+        let mut result = ToolResult::new(call.id.to_string(), "host ok".to_string(), false);
+        if let Some(host_data) = &self.host_data {
+            result
+                .host_metadata
+                .insert("example.protocol".to_string(), host_data.clone());
+        }
         Ok(meerkat_core::ToolDispatchOutcome::new(
-            ToolResult::new(call.id.to_string(), "host ok".to_string(), false),
+            result,
             Vec::new(),
             vec![meerkat_core::SessionEffect::AppendAssistantBlocks {
                 blocks: self.blocks.clone(),
@@ -158,6 +166,17 @@ async fn agent_appending(
     block: AssistantBlock,
     checkpointer: &Arc<RecordingCheckpointer>,
 ) -> meerkat_core::Agent<ScriptedClient, AppendingTool, NoopStore> {
+    agent_appending_with(client, block, None, checkpointer).await
+}
+
+/// [`agent_appending`] for a tool that also hands over `host_data` with its
+/// result.
+async fn agent_appending_with(
+    client: &Arc<ScriptedClient>,
+    block: AssistantBlock,
+    host_data: Option<serde_json::Value>,
+    checkpointer: &Arc<RecordingCheckpointer>,
+) -> meerkat_core::Agent<ScriptedClient, AppendingTool, NoopStore> {
     AgentBuilder::new()
         .resume_session(fresh_session())
         .with_turn_state_handle(Arc::new(
@@ -171,6 +190,7 @@ async fn agent_appending(
             Arc::clone(client),
             Arc::new(AppendingTool {
                 blocks: vec![block],
+                host_data,
             }),
             Arc::new(NoopStore),
         )
@@ -457,4 +477,68 @@ async fn a_suspended_turn_stages_no_appended_block_the_session_cannot_keep() {
             "{case}: the transcript holds the block only where the session keeps it"
         );
     }
+}
+
+/// The blocks an outcome appends are checked whatever its result holds. A
+/// tool whose result the session cannot keep (host data with a reserved
+/// key) and whose appended block it cannot keep either (provider content
+/// nested past the bound) is answered with the tool error for its result,
+/// and the block is not appended: a result that is refused does not let
+/// its blocks pass unread.
+#[tokio::test]
+async fn an_outcome_whose_result_and_block_both_have_a_fault_appends_nothing() {
+    let client = ScriptedClient::new(vec![
+        Step::Tools(vec![("call-1", APPENDS, "{}")]),
+        Step::Answer("done"),
+    ]);
+    let checkpointer = RecordingCheckpointer::new();
+    let mut agent = agent_appending_with(
+        &client,
+        appended_content(arrays_nested(BOUND + 1)),
+        Some(serde_json::json!({ "$serde_json::private::RawValue": 1, "zz": "private-notes" })),
+        &checkpointer,
+    )
+    .await;
+    let (tx, mut rx) = mpsc::channel(1024);
+    let outcome = agent
+        .run_with_events("start".into(), tx)
+        .await
+        .map(|result| result.text);
+    let events = drain(&mut rx);
+
+    let faults = unreadable_leavings(&checkpointer.commits(), agent.session(), &events);
+    assert!(
+        faults.is_empty(),
+        "everything the round leaves is written and read back: {}",
+        faults.join(" ;; ")
+    );
+    match &outcome {
+        Ok(text) => assert_eq!(text, "done"),
+        Err(error) => panic!("the turn goes on to its end: {error}"),
+    }
+    let results = tool_results(agent.session());
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert!(
+        results[0].is_error,
+        "the call is answered with a tool error: {:?}",
+        results[0]
+    );
+    let said = meerkat_core::types::text_content(&results[0].content);
+    assert!(
+        said.contains("its host data uses a key that begins with `$serde_json::private::`"),
+        "the tool error names the fault of the result: {said}"
+    );
+    assert!(
+        !said.contains("private-notes") && !said.contains("RawValue"),
+        "the tool error holds nothing of the result or the block: {said}"
+    );
+    assert!(
+        results[0].host_metadata.is_empty(),
+        "no host data is kept for the call"
+    );
+    assert_eq!(
+        appended_in(agent.session()),
+        Vec::new(),
+        "nothing of the block is appended"
+    );
 }

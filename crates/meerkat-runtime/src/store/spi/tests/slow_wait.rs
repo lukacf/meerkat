@@ -437,6 +437,63 @@ async fn a_scope_is_named_as_let_go_only_until_a_call_has_it_or_none_is_queued()
         .expect("the queued call has the scope");
 }
 
+// A call that changed a scope it did not lock poisons that scope under the
+// scope's lock, which it takes directly. It lets that lock go through the
+// realm's record, as every lock a call holds: the record, which names a
+// scope as let go when it is let go through it with a call queued, names
+// this one as let go at that moment.
+#[tokio::test(start_paused = true)]
+async fn a_scope_poisoned_for_a_stray_touch_is_let_go_through_the_record() {
+    let host = Arc::new(TestHost::new());
+    let (realm, store) = open(&host).await;
+    let stray = ScopeId::new(RUNTIME_FAMILY, "stray");
+    let cell = realm.cell(&stray);
+    let record = realm.handoff();
+    let wait = ScopeWait::new(record, &stray, &cell);
+
+    // A call is counted for the scope, and the scope is free: its holder let
+    // it go before the counted call joined the lock's own queue.
+    let first = record
+        .try_or_queue_scope(&stray, &cell, None)
+        .expect("the scope is free");
+    let counted = record
+        .try_or_queue_scope(&stray, &cell, None)
+        .expect_err("the scope is taken");
+    record.release(vec![first], None);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        wait.to_string(),
+        "rt:stray, let go 1000 ms ago and not yet taken by a call queued for it"
+    );
+
+    // A call that locked another runtime's scope and changed this one.
+    let locked = store
+        .locked_for_test(&[ScopeId::new(RUNTIME_FAMILY, "locked")])
+        .await
+        .expect("the call's own scope locks");
+    let refused = store
+        .prepare_commit_of_a_stray_touch_for_test(locked.guards(), "stray")
+        .await;
+    assert!(
+        matches!(refused, Err(SpiError::Misuse(_))),
+        "a stray touch is refused as a misuse: {refused:?}"
+    );
+    drop(locked);
+    assert!(
+        cell.try_lock()
+            .expect("the poisoned scope is free again")
+            .poison()
+            .is_some(),
+        "the stray scope is poisoned"
+    );
+    assert_eq!(
+        wait.to_string(),
+        "rt:stray, let go 0 ms ago and not yet taken by a call queued for it",
+        "the poison's lock was not let go through the record"
+    );
+    drop(counted);
+}
+
 // The record names a scope's holder from the moment a named call has the
 // scope until it lets it go, and never a call that only waits for it.
 #[tokio::test]

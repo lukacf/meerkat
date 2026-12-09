@@ -1503,6 +1503,22 @@ impl SpiRuntimeStore {
         self.exclusive_gate("hold_whole_gate_for_test").await
     }
 
+    /// What the commit of a call that holds `guards` answers when the call
+    /// changed the runtime `stray`, whose scope it did not lock. No call of
+    /// the store does that; the commit refuses it and poisons the scope.
+    pub(crate) async fn prepare_commit_of_a_stray_touch_for_test(
+        &self,
+        guards: &[ScopeGuard],
+        stray: &str,
+    ) -> Result<(), SpiError> {
+        let mut touches = Touches::default();
+        touches.whole.insert((
+            TouchScope::Runtime(stray.to_string()),
+            journal::Group::InputStates,
+        ));
+        self.prepare_commit(guards, &touches).await.map(|_| ())
+    }
+
     /// The method that has the gate whole, and the method that has waited
     /// longest to have it whole, as the realm's hand-over record keeps them.
     pub(crate) fn whole_gate_calls_for_test(&self) -> (Option<&'static str>, Option<&'static str>) {

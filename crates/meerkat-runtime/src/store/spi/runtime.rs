@@ -520,7 +520,9 @@ struct RuntimeAtBoot {
 /// on it. Nothing goes to memory and the scope is not marked loaded, so a
 /// read that fails or is dropped leaves the scope as the listing left it.
 /// The scope stays locked across the host reads, as every call's does; no
-/// read here waits for another lock while it holds it. `None` for a
+/// read here waits for another lock while it holds it. The cell is locked
+/// directly and its guard is dropped where the open drops it: the store does
+/// not exist yet, so no call can be queued for the scope. `None` for a
 /// quarantined runtime: the open's listing quarantined it (the read is
 /// skipped), or a read here met a typed conflict and quarantined it; its
 /// calls refuse typed, and the open goes on.
@@ -593,6 +595,11 @@ impl SpiRuntimeStore {
     pub async fn open(realm: Arc<SpiRealm>) -> Result<Self, SpiError> {
         realm.check_realm()?;
         let memory = InMemoryRuntimeStore::new_journaled();
+        // The open locks the cells of the families it claims directly, here
+        // and in `read_runtime_at_boot`, and drops each guard where it
+        // stands. No call can name these scopes before the store exists, so
+        // none is queued for them and none of these drops hands a scope on
+        // (see `super::handoff`).
         for cell in realm.claim(KEY_BINDING_FAMILY)? {
             let mut state = cell.lock().await;
             let Some(pinned) = record_at_boot(&realm, &mut state).await? else {
@@ -1235,16 +1242,24 @@ impl SpiRuntimeStore {
                     .join(", ")
             );
             for id in &stray {
-                match self.realm.cell(id).try_lock_owned() {
+                let cell = self.realm.cell(id);
+                // Taken and let go through the realm's record, as every
+                // scope a call holds. The take is a try: this call does not
+                // wait for the scope, and a scope that is taken poisons the
+                // realm (the refused take is dropped at once, which takes it
+                // out of the record's count). The release hands the scope to
+                // a call that queued for it meanwhile where that call can
+                // run.
+                match self.realm.handoff().try_or_queue_scope(id, &cell, None) {
                     Ok(mut state) => {
                         self.realm
                             .poison_scope(&mut state, ScopePoisonCause::StrayTouch, &cause);
-                        // Through the realm's record, as every scope a call
-                        // holds: a call that queued for this one meanwhile
-                        // is handed it where it can run.
                         self.realm.handoff().release(vec![state], None);
                     }
-                    Err(_) => return Err(self.realm.poison_all(cause)),
+                    Err(refused) => {
+                        drop(refused);
+                        return Err(self.realm.poison_all(cause));
+                    }
                 }
             }
             return Err(SpiError::Misuse(cause));

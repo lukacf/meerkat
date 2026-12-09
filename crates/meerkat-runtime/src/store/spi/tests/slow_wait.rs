@@ -438,10 +438,12 @@ async fn a_scope_is_named_as_let_go_only_until_a_call_has_it_or_none_is_queued()
 }
 
 // A call that changed a scope it did not lock poisons that scope under the
-// scope's lock, which it takes directly. It lets that lock go through the
+// scope's lock. It takes that lock by a try and lets it go through the
 // realm's record, as every lock a call holds: the record, which names a
 // scope as let go when it is let go through it with a call queued, names
-// this one as let go at that moment.
+// this one as let go at that moment. No call of the store changes a scope
+// it did not lock, so a test cannot make a real stray touch: the row asks
+// the commit through an entry that only tests compile.
 #[tokio::test(start_paused = true)]
 async fn a_scope_poisoned_for_a_stray_touch_is_let_go_through_the_record() {
     let host = Arc::new(TestHost::new());

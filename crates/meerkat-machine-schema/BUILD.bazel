@@ -194,6 +194,63 @@ rust_test(
 )
 
 rust_test(
+    name = "admission_phase_fidelity_test",
+    aliases = aliases(
+        package_name = "crates/meerkat-machine-schema",
+        normal = True,
+        normal_dev = True,
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    crate_name = "admission_phase_fidelity",
+    crate_root = "tests/admission_phase_fidelity.rs",
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
+    edition = "2024",
+    rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
+    compile_data = [
+        "Cargo.toml",
+        "src/catalog/dsl/meerkat_machine.rs",
+        "src/catalog/dsl/mob_machine.rs",
+    ],
+    srcs = [
+        "tests/admission_phase_fidelity.rs",
+    ],
+    visibility = ["//visibility:public"],
+    rustc_env = {
+        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_BIN_NAME": "admission_phase_fidelity",
+        "CARGO_MANIFEST_DIR": "./crates/meerkat-machine-schema",
+    },
+    tags = [
+        "fast",
+    ],
+    size = "medium",
+    data = [],
+    env = {
+        "RUST_MIN_STACK": "8388608",
+        "RUST_TEST_THREADS": "1",
+    },
+    proc_macro_deps = [
+        "//crates/meerkat-machine-dsl:meerkat_machine_dsl",
+    ] + all_crate_deps(
+        package_name = "crates/meerkat-machine-schema",
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    deps = [
+        "//crates/meerkat-authorization-contracts:meerkat_authorization_contracts",
+        "//crates/meerkat-core:meerkat_core",
+        "//crates/meerkat-machine-schema:meerkat_machine_schema",
+    ] + all_crate_deps(
+        package_name = "crates/meerkat-machine-schema",
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
     name = "auth_machine_oauth_flow_test",
     aliases = aliases(
         package_name = "crates/meerkat-machine-schema",
@@ -1912,6 +1969,63 @@ rust_test(
 )
 
 rust_test(
+    name = "model_routing_finite_admission_test",
+    aliases = aliases(
+        package_name = "crates/meerkat-machine-schema",
+        normal = True,
+        normal_dev = True,
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    crate_name = "model_routing_finite_admission",
+    crate_root = "tests/model_routing_finite_admission.rs",
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
+    edition = "2024",
+    rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
+    compile_data = [
+        "Cargo.toml",
+        "src/catalog/dsl/meerkat_machine.rs",
+        "src/catalog/dsl/mob_machine.rs",
+    ],
+    srcs = [
+        "tests/model_routing_finite_admission.rs",
+    ],
+    visibility = ["//visibility:public"],
+    rustc_env = {
+        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_BIN_NAME": "model_routing_finite_admission",
+        "CARGO_MANIFEST_DIR": "./crates/meerkat-machine-schema",
+    },
+    tags = [
+        "fast",
+    ],
+    size = "medium",
+    data = [],
+    env = {
+        "RUST_MIN_STACK": "8388608",
+        "RUST_TEST_THREADS": "1",
+    },
+    proc_macro_deps = [
+        "//crates/meerkat-machine-dsl:meerkat_machine_dsl",
+    ] + all_crate_deps(
+        package_name = "crates/meerkat-machine-schema",
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    deps = [
+        "//crates/meerkat-authorization-contracts:meerkat_authorization_contracts",
+        "//crates/meerkat-core:meerkat_core",
+        "//crates/meerkat-machine-schema:meerkat_machine_schema",
+    ] + all_crate_deps(
+        package_name = "crates/meerkat-machine-schema",
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
     name = "model_routing_handoff_lifecycle_test",
     aliases = aliases(
         package_name = "crates/meerkat-machine-schema",
@@ -3194,7 +3308,9 @@ rust_test(
         "tests/transition_arm_exclusivity.rs",
         "tests/transition_arm_exclusivity/binding_helper_controls.rs",
         "tests/transition_arm_exclusivity/bounded_successor_controls.rs",
+        "tests/transition_arm_exclusivity/finite_admission_controls.rs",
         "tests/transition_arm_exclusivity/kickoff_phase_controls.rs",
+        "tests/transition_arm_exclusivity/live_closed_controls.rs",
         "tests/transition_arm_exclusivity/live_context_invariant_controls.rs",
         "tests/transition_arm_exclusivity/live_supersession_controls.rs",
         "tests/transition_arm_exclusivity/map_congruence_controls.rs",
@@ -3581,6 +3697,7 @@ rust_test(
 test_suite(
     name = "fast_tests",
     tests = [
+        ":admission_phase_fidelity_test",
         ":auth_machine_oauth_flow_test",
         ":auth_machine_release_test",
         ":catalog_typed_round_trip_test",
@@ -3612,6 +3729,7 @@ test_suite(
         ":mob_machine_operator_instruction_region_test",
         ":mob_machine_peer_wake_admission_test",
         ":mob_store_restore_lifecycle_machine_test",
+        ":model_routing_finite_admission_test",
         ":model_routing_handoff_lifecycle_test",
         ":named_type_binding_covers_catalog_test",
         ":occurrence_completed_entry_lattice_test",

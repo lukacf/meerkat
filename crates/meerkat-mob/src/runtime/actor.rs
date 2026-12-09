@@ -8353,6 +8353,10 @@ struct DeferredResumeProvision {
     agent_identity: AgentIdentity,
     profile: crate::profile::Profile,
     external_tools: Option<Arc<dyn AgentToolDispatcher>>,
+    /// The tool discovery choice `external_tools` was composed under. The
+    /// build carries it, so the composition and the build hold one choice
+    /// whatever is written to the role's realm profile before the build.
+    tool_discovery: crate::build::MemberToolDiscovery,
     /// The deny vocabularies of the bundles the profile resolved when
     /// `external_tools` was composed, for the declared tool restriction.
     bundle_tools:
@@ -8484,6 +8488,7 @@ impl DeferredResumeProvision {
             agent_identity,
             profile,
             external_tools,
+            tool_discovery,
             bundle_tools,
             compaction_curator_override,
             context,
@@ -8525,30 +8530,33 @@ impl DeferredResumeProvision {
             tool_handoff.for_session(&authorized_resume.session, &resume_id)?;
         let stored_session = *authorized_resume.session.clone();
 
-        let mut config = build::build_resumed_agent_config(build::BuildResumedAgentConfigParams {
-            base: build::BuildAgentConfigParams {
-                mob_id: &definition.id,
-                profile_name: &profile_name,
-                agent_identity: &agent_identity,
-                profile: &profile,
-                definition: &definition,
-                realm_profile_store: realm_profile_store.as_ref(),
-                external_tools,
-                compaction_curator_override,
-                context,
-                labels,
-                additional_instructions,
-                shell_env,
-                mob_tool_authority_context: None,
-                mob_incarnation: Some(mob_incarnation),
-                inherited_tool_filter,
-                tool_access_policy,
-                system_prompt_override,
+        let mut config = build::build_resumed_agent_config_under(
+            build::BuildResumedAgentConfigParams {
+                base: build::BuildAgentConfigParams {
+                    mob_id: &definition.id,
+                    profile_name: &profile_name,
+                    agent_identity: &agent_identity,
+                    profile: &profile,
+                    definition: &definition,
+                    realm_profile_store: realm_profile_store.as_ref(),
+                    external_tools,
+                    compaction_curator_override,
+                    context,
+                    labels,
+                    additional_instructions,
+                    shell_env,
+                    mob_tool_authority_context: None,
+                    mob_incarnation: Some(mob_incarnation),
+                    inherited_tool_filter,
+                    tool_access_policy,
+                    system_prompt_override,
+                },
+                expected_session_id: &resume_id,
+                resume_from_role: resume_from_role.as_ref(),
+                resumed_session: stored_session,
             },
-            expected_session_id: &resume_id,
-            resume_from_role: resume_from_role.as_ref(),
-            resumed_session: stored_session,
-        })
+            &tool_discovery,
+        )
         .await?;
         super::tools::attach_declared_bundle_tools(&mut config, bundle_tools);
         config.tool_dispatch_admission = tool_dispatch_admission;
@@ -40304,7 +40312,7 @@ impl MobActor {
                         agent_identity.as_str(),
                     )?;
 
-                    let (external_tools, bundle_tools) = mounts
+                    let (local_tools, bundle_tools) = mounts
                         .resolve(
                             &preparation_context.definition,
                             preparation_context.realm_profile_store.as_ref(),
@@ -40313,7 +40321,10 @@ impl MobActor {
                         )
                         .await;
                     if matches!(&selected_binding, crate::RuntimeBinding::Session) {
-                        let external_tools = external_tools?;
+                        let spawn_preparation::LocalTools {
+                            external_tools,
+                            tool_discovery,
+                        } = local_tools?;
                         let deferred = DeferredResumeProvision {
                             definition: preparation_context.definition.clone(),
                             mob_incarnation: preparation_context.incarnation,
@@ -40322,6 +40333,7 @@ impl MobActor {
                             agent_identity: agent_identity.clone(),
                             profile,
                             external_tools,
+                            tool_discovery,
                             bundle_tools,
                             compaction_curator_override: compaction_curator_override.clone(),
                             context,
@@ -40397,8 +40409,11 @@ impl MobActor {
                     let inherited_tool_filter = tool_handoff.for_session(&authorized_resume.session, &resume_id)?;
                     let stored_session = *authorized_resume.session.clone();
 
-                    let external_tools = external_tools?;
-                    let mut config = build::build_resumed_agent_config(
+                    let spawn_preparation::LocalTools {
+                        external_tools,
+                        tool_discovery,
+                    } = local_tools?;
+                    let mut config = build::build_resumed_agent_config_under(
                         build::BuildResumedAgentConfigParams {
                             base: build::BuildAgentConfigParams {
                                 mob_id: &preparation_context.definition.id,
@@ -40425,6 +40440,7 @@ impl MobActor {
                             resume_from_role: resume_from_role.as_ref(),
                             resumed_session: stored_session,
                         },
+                        &tool_discovery,
                     )
                     .await?;
                     super::tools::attach_declared_bundle_tools(&mut config, bundle_tools);
@@ -40498,7 +40514,7 @@ impl MobActor {
                 )));
             }
 
-            let (external_tools, bundle_tools) = mounts
+            let (local_tools, bundle_tools) = mounts
                 .resolve(
                     &preparation_context.definition,
                     preparation_context.realm_profile_store.as_ref(),
@@ -40506,32 +40522,38 @@ impl MobActor {
                     &profile,
                 )
                 .await;
-            let external_tools = external_tools?;
+            let spawn_preparation::LocalTools {
+                external_tools,
+                tool_discovery,
+            } = local_tools?;
             tracing::debug!(
                 mob_id = %preparation_context.definition.id,
                 agent_identity = %agent_identity,
                 profile = %profile_name,
                 "MobActor::enqueue_spawn external tools resolved"
             );
-            let mut config = build::build_agent_config(build::BuildAgentConfigParams {
-                mob_id: &preparation_context.definition.id,
-                profile_name: &profile_name,
-                agent_identity: &agent_identity,
-                profile: &profile,
-                definition: &preparation_context.definition,
-                realm_profile_store: preparation_context.realm_profile_store.as_ref(),
-                external_tools,
-                compaction_curator_override,
-                context,
-                labels: labels.clone(),
-                additional_instructions,
-                shell_env,
-                mob_tool_authority_context: None,
-                mob_incarnation: Some(preparation_context.incarnation),
-                inherited_tool_filter,
-                tool_access_policy,
-                system_prompt_override,
-            })
+            let mut config = build::build_agent_config_under(
+                build::BuildAgentConfigParams {
+                    mob_id: &preparation_context.definition.id,
+                    profile_name: &profile_name,
+                    agent_identity: &agent_identity,
+                    profile: &profile,
+                    definition: &preparation_context.definition,
+                    realm_profile_store: preparation_context.realm_profile_store.as_ref(),
+                    external_tools,
+                    compaction_curator_override,
+                    context,
+                    labels: labels.clone(),
+                    additional_instructions,
+                    shell_env,
+                    mob_tool_authority_context: None,
+                    mob_incarnation: Some(preparation_context.incarnation),
+                    inherited_tool_filter,
+                    tool_access_policy,
+                    system_prompt_override,
+                },
+                &tool_discovery,
+            )
             .await?;
             super::tools::attach_declared_bundle_tools(&mut config, bundle_tools);
             config.tool_dispatch_admission = tool_dispatch_admission.clone();
@@ -44351,25 +44373,28 @@ impl MobActor {
             &profile,
         )
         .await?;
-        let mut config = build::build_agent_config(build::BuildAgentConfigParams {
-            mob_id: &self.definition.id,
-            profile_name: &profile_name,
-            agent_identity,
-            profile: &build_profile,
-            definition: &self.definition,
-            realm_profile_store: self.realm_profile_store.as_ref(),
-            external_tools,
-            compaction_curator_override,
-            context,
-            labels: Some(labels.clone()),
-            additional_instructions,
-            shell_env,
-            mob_tool_authority_context: None,
-            mob_incarnation: Some(self.incarnation),
-            inherited_tool_filter,
-            tool_access_policy,
-            system_prompt_override,
-        })
+        let mut config = build::build_agent_config_under(
+            build::BuildAgentConfigParams {
+                mob_id: &self.definition.id,
+                profile_name: &profile_name,
+                agent_identity,
+                profile: &build_profile,
+                definition: &self.definition,
+                realm_profile_store: self.realm_profile_store.as_ref(),
+                external_tools,
+                compaction_curator_override,
+                context,
+                labels: Some(labels.clone()),
+                additional_instructions,
+                shell_env,
+                mob_tool_authority_context: None,
+                mob_incarnation: Some(self.incarnation),
+                inherited_tool_filter,
+                tool_access_policy,
+                system_prompt_override,
+            },
+            &tool_discovery,
+        )
         .await?;
         super::tools::attach_declared_bundle_tools(
             &mut config,

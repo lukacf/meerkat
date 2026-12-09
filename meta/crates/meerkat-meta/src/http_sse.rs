@@ -2029,6 +2029,124 @@ mod tests {
         Ok(())
     }
 
+    /// What the agent stream route answers a request whose subscribe failed
+    /// with the error `failure` builds: the status and the JSON body.
+    async fn agent_stream_answer_to_a_failed_subscribe(
+        failure: fn() -> MobRuntimeError,
+    ) -> Result<(StatusCode, Value), String> {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let subscribe: AgentEventReplaySubscribeFn =
+            Arc::new(move |_agent_id, _cursor| Box::pin(async move { Err(failure()) }));
+        let app = agent_events_sse_router_with_access_and_priming(
+            subscribe,
+            None,
+            None,
+            None,
+            None,
+            Arc::new(AllowAllConsoleVisibilityPolicy),
+            ConsoleSessionFences::detached(),
+        );
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/agents/worker-1/events")
+                    .body(Body::empty())
+                    .map_err(|error| error.to_string())?,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .map_err(|error| error.to_string())?;
+        let body = serde_json::from_slice(&body).map_err(|error| error.to_string())?;
+        Ok((status, body))
+    }
+
+    /// A subscribe that failed because a member's host took no connection
+    /// sent that host nothing. The route answers 503 with Core's own name
+    /// for it and the host, not a bare internal error.
+    #[tokio::test]
+    async fn an_agent_stream_whose_host_took_no_connection_answers_host_unavailable()
+    -> Result<(), String> {
+        let (status, body) = agent_stream_answer_to_a_failed_subscribe(|| {
+            MobRuntimeError::Mob(MobError::HostUnreachable {
+                host_id: "host-west".to_string(),
+                address: "tcp://127.0.0.1:4311".to_string(),
+                detail: "no connection was made: Connection refused".to_string(),
+            })
+        })
+        .await?;
+        assert_eq!(
+            (status, body),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": "host_unavailable", "host": "host-west"}),
+            ),
+            "a host that took no connection is answered as unavailable, with the host"
+        );
+        Ok(())
+    }
+
+    /// A subscribe that failed on a send that made no connection to its peer
+    /// sent nothing. The route answers 503 with Core's own name and reason
+    /// for it and the transport's text, not a bare internal error.
+    #[tokio::test]
+    async fn an_agent_stream_whose_send_made_no_connection_answers_peer_unreachable()
+    -> Result<(), String> {
+        let (status, body) = agent_stream_answer_to_a_failed_subscribe(|| {
+            MobRuntimeError::Mob(MobError::CommsError(SendError::Transport(
+                "no connection was made: Connection refused".to_string(),
+            )))
+        })
+        .await?;
+        assert_eq!(
+            (status, body),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({
+                    "error": "peer_unreachable",
+                    "reason": "transport_error",
+                    "detail": "no connection was made: Connection refused",
+                }),
+            ),
+            "a send that made no connection is answered as an unreachable peer"
+        );
+        Ok(())
+    }
+
+    /// An ambiguous delivery keeps the answer it had: the envelope may be on
+    /// the receiver's queue, so the body names the ambiguity and the
+    /// envelope and asks for a reconcile.
+    #[tokio::test]
+    async fn an_agent_stream_whose_delivery_is_ambiguous_still_asks_for_a_reconcile()
+    -> Result<(), String> {
+        let (status, body) = agent_stream_answer_to_a_failed_subscribe(|| {
+            MobRuntimeError::Mob(MobError::CommsError(SendError::AmbiguousDelivery {
+                envelope_id: uuid::Uuid::nil(),
+                detail: "peer delivery acknowledgement was not observed".to_string(),
+            }))
+        })
+        .await?;
+        assert_eq!(
+            (status, body),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({
+                    "error": "delivery_outcome_ambiguous",
+                    "envelope_id": uuid::Uuid::nil().to_string(),
+                    "detail": "peer delivery acknowledgement was not observed",
+                    "required_action": "reconcile",
+                }),
+            ),
+            "an ambiguous delivery is not answered as a peer that took no connection"
+        );
+        Ok(())
+    }
+
     #[test]
     fn sse_projection_applies_redaction_and_frame_filtering() {
         let policy = RedactAndFilterPolicy;

@@ -892,7 +892,12 @@ them.
   piece is a user turn of its own. That turn used up the hand-over: the rest
   of the sentence arrived as an ordinary turn, and the worker acted on the
   first part alone. A user turn without words no longer counts as the rest
-  of a request.
+  of a request. The same rule has another side, which a user of such a call
+  can notice: where a request was complete and the provider sends the empty
+  piece, the user's next words are now passed to that request's worker while
+  it runs, as they are in a call without the empty piece, unless they become
+  a request of their own first. The turn without words used to keep them
+  from the worker.
 
 - A voice channel keeps working after the provider hands over a request on
   a user turn that holds no words. The voice provider opens a user turn for
@@ -1401,10 +1406,10 @@ them.
   without a word that the result was missing. It now restarts when the
   worker it waited on has ended. A voice channel that closes while a request
   is held this way cancels the request, as it cancels every request that was
-  handed back and waits, and closes its work item as cancelled. Before, the
-  request had been restarted by then: it was running at the close and ran on
-  to an answer, given to the member after the call, without the result it
-  had waited for.
+  handed back and waits, and closes its work item as cancelled. Before, a
+  schedule pass in that window had restarted the request: it was running at
+  the close and ran on to an answer, given to the member after the call,
+  without the result it had waited for.
 
 - The deferred catalog notice, and the typed delta beside it, name only tools
   offered to the model. A deferred-eligible tool whose audience leaves the

@@ -523,7 +523,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     item ID), status chips with counts (In progress, Blocked and Ready, and
     the finished statuses once those are shown), holder by name with
     Unassigned, and label. A filter narrows what the gateway answered for
-    the signed-in person and shows nothing else.
+    the signed-in person and shows nothing else. While finished items are
+    shown, a goal whose every item is finished is listed by its card alone
+    until it is opened, and is listed open while a filter is set, so that
+    a match under it is on screen.
   - Ready: the Ready mark, chip and figure follow the items the gateway
     calls ready at the read, less any that a link among the items read
     shows as still blocked. The panel no longer also leaves out an item
@@ -555,7 +558,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     picture with it. "Back to all work" returns, with the item
     brought back into view. The keyboard focus follows each way: to the
     item's card, or to the drawer where one opens with the picture. A click
-    on a card, or Enter on it, opens that item's drawer again. Fit shows the
+    on a card, or Enter on it, opens that item's drawer again. A link in
+    the drawer to another item opens that item and brings its card into
+    view. Fit shows the
     whole picture down to a quarter of full size, and the top of a picture
     that is taller than that. The wheel scrolls
     the picture, and zooms with Ctrl or Cmd held; the plain wheel zoomed

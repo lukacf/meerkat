@@ -846,10 +846,13 @@ them.
   with the row's cursor: `... (journal row at cursor 41)`. The decode's own
   text still comes first, so a reader of the start of the text reads what
   it read. This holds for the replay a mob's load makes, for `poll`, and
-  for the store's own reads of the whole journal. A start that fails on a
-  journal, or keeps a hosted mob aside for it, carries that text as its
-  cause, so the row is found without reading the journal by hand. Nothing
-  else changes: the row is not skipped, and the mob does not start.
+  for the store's two reads of the whole journal with no running mob (the
+  definition read and the owner read). The scans of the journal inside
+  the store's own writes still give the decode's text without the cursor.
+  A start that fails on a journal, or keeps a hosted mob aside for it,
+  carries that text as its cause, so the row is found without reading the
+  journal by hand. Nothing else changes: the row is not skipped, and the
+  mob does not start.
 
 - Finalizing compaction usually avoids rebuilding the whole session memory index. With a memory
   store, a compaction's close took time that grew with the rows the

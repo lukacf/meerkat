@@ -977,8 +977,8 @@ pub enum HostStoreError {
     Indeterminate(String),
     /// The request breaks a limit or is malformed; nothing was applied. A
     /// store that binds a token to the handle whose acquire returned it
-    /// answers so for a token presented on another handle
-    /// ([`HostStore::renew_fence`]).
+    /// answers so for a renew of the current token, or a commit under any
+    /// token, presented on another handle ([`HostStore::renew_fence`]).
     #[error("invalid: {0}")]
     Invalid(String),
     /// The store cannot be reached or cannot serve now. Nothing of a batch
@@ -1006,6 +1006,36 @@ pub enum HostStoreError {
     /// `store_unreadable`), never as an outage that a retry may get past.
     #[error("corrupt: {0}")]
     Corrupt(String),
+}
+
+/// How Core keeps a session's document in a host store. The host declares it
+/// ([`HostStore::session_document_layout`]); the store itself never sees the
+/// difference, since it keeps opaque bytes either way.
+///
+/// The declaration decides only what a save writes. Core reads both forms
+/// whatever is declared, so a host may change it between two opens: each
+/// session takes the declared form at its next save. Withdrawing the
+/// declaration is therefore not enough to go back to a release that reads
+/// only whole documents: a session that no turn saves again (an archived
+/// one, a retired or destroyed member's) keeps its segments until the host
+/// has them saved whole. The host store reference says how, under "Going
+/// Back To A Release Without Segments".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SessionDocumentLayout {
+    /// One value per document, written whole at every save. Every release
+    /// with a host store adapter reads it.
+    #[default]
+    Whole,
+    /// The document as segments cut where its content says, each a row entry
+    /// of the session's scope under its digest, and a small manifest that
+    /// names them in order. A save appends the segments the scope does not
+    /// hold yet and the manifest, so its cost follows what changed, not the
+    /// length of the session. A release that does not know this form cannot
+    /// read a session saved in it, and withdrawing the declaration does not
+    /// by itself bring every session back to the whole form (see the type's
+    /// documentation).
+    Segmented,
 }
 
 /// The storage interface a host implements for one realm. Core is the only
@@ -1115,6 +1145,19 @@ pub trait HostStore: Send + Sync {
     /// [`FenceTiming::default`].
     fn fence_timing(&self) -> FenceTiming {
         FenceTiming::default()
+    }
+
+    /// How Core keeps session documents in this store. The default,
+    /// [`SessionDocumentLayout::Whole`], is the form every release reads. A
+    /// host declares [`SessionDocumentLayout::Segmented`] once every process
+    /// that may open the realm runs a release that reads it: from then on a
+    /// save of a long session writes what the save changed. This is a
+    /// declaration, not an obligation: the store keeps the same opaque heads
+    /// and rows either way. Withdrawing it later is not enough to go back to
+    /// a release that reads only whole documents (see
+    /// [`SessionDocumentLayout`]).
+    fn session_document_layout(&self) -> SessionDocumentLayout {
+        SessionDocumentLayout::Whole
     }
 
     /// The scope's visible head and version, or `None` when the scope does

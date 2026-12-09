@@ -2995,6 +2995,8 @@
         "target": "lib",
         "scope": "target",
         "tests": [
+          "mob_generation_recovery_tlc_accepts_both_durable_source_orders",
+          "mob_generation_recovery_tlc_rejects_refusal_and_regression_mutants",
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
           "mob_member_removal_tlc_controls",
           "mob_placed_completion_custody_profile_preserves_authority_and_requires_successors",
@@ -3029,7 +3031,8 @@
           "crates/xtask/src/machines/mob_remote_turn_custody.rs",
           "crates/xtask/src/machines/submit_rejection.rs",
           "crates/xtask/src/machines/mob_placed_completion_custody.rs",
-          "crates/xtask/src/machines/mob_placed_kickoff_custody.rs"
+          "crates/xtask/src/machines/mob_placed_kickoff_custody.rs",
+          "crates/xtask/src/machines/mob_generation_recovery.rs"
         ]
       }
     ],
@@ -3039,6 +3042,8 @@
         "target": "lib",
         "scope": "target",
         "tests": [
+          "mob_generation_recovery_tlc_accepts_both_durable_source_orders",
+          "mob_generation_recovery_tlc_rejects_refusal_and_regression_mutants",
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
           "mob_member_removal_tlc_controls",
           "mob_placed_completion_custody_profile_preserves_authority_and_requires_successors",
@@ -3073,7 +3078,8 @@
           "crates/xtask/src/machines/mob_remote_turn_custody.rs",
           "crates/xtask/src/machines/submit_rejection.rs",
           "crates/xtask/src/machines/mob_placed_completion_custody.rs",
-          "crates/xtask/src/machines/mob_placed_kickoff_custody.rs"
+          "crates/xtask/src/machines/mob_placed_kickoff_custody.rs",
+          "crates/xtask/src/machines/mob_generation_recovery.rs"
         ]
       }
     ],
@@ -3083,6 +3089,8 @@
         "target": "lib",
         "scope": "target",
         "tests": [
+          "mob_generation_recovery_tlc_accepts_both_durable_source_orders",
+          "mob_generation_recovery_tlc_rejects_refusal_and_regression_mutants",
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
           "mob_member_removal_tlc_controls",
           "mob_placed_completion_custody_profile_preserves_authority_and_requires_successors",
@@ -3117,7 +3125,8 @@
           "crates/xtask/src/machines/mob_remote_turn_custody.rs",
           "crates/xtask/src/machines/submit_rejection.rs",
           "crates/xtask/src/machines/mob_placed_completion_custody.rs",
-          "crates/xtask/src/machines/mob_placed_kickoff_custody.rs"
+          "crates/xtask/src/machines/mob_placed_kickoff_custody.rs",
+          "crates/xtask/src/machines/mob_generation_recovery.rs"
         ]
       }
     ],
@@ -3138,6 +3147,8 @@
         "target": "lib",
         "scope": "target",
         "tests": [
+          "mob_generation_recovery_tlc_accepts_both_durable_source_orders",
+          "mob_generation_recovery_tlc_rejects_refusal_and_regression_mutants",
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
           "mob_member_removal_tlc_controls",
           "mob_placed_completion_custody_profile_preserves_authority_and_requires_successors",
@@ -3172,7 +3183,8 @@
           "crates/xtask/src/machines/mob_remote_turn_custody.rs",
           "crates/xtask/src/machines/submit_rejection.rs",
           "crates/xtask/src/machines/mob_placed_completion_custody.rs",
-          "crates/xtask/src/machines/mob_placed_kickoff_custody.rs"
+          "crates/xtask/src/machines/mob_placed_kickoff_custody.rs",
+          "crates/xtask/src/machines/mob_generation_recovery.rs"
         ]
       }
     ],

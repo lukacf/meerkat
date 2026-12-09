@@ -396,6 +396,14 @@ fn writer_of(origin: &WorkGraphCommitOrigin) -> AttentionWriteAttribution {
 /// path of the write: an observer must not block and must not write. It is
 /// told identifiers; what it needs of the state it reads from the store,
 /// which holds the write by then.
+///
+/// The path of the write is its unit ([`WorkGraphService::unit`]): the
+/// caller's own task while the caller is there, and a task of the unit's
+/// own where the caller was dropped while the store call waited. A write
+/// that was made is told either way, so a notice can come after the call
+/// that made the write is gone. A panic in the observer is the caller's in
+/// the first case. In the second it ends that task and fails nobody, and
+/// the notices that would have followed it are not given.
 pub trait WorkGraphCommitObserver: Send + Sync {
     fn committed(&self, notice: WorkGraphCommitNotice);
 
@@ -407,7 +415,10 @@ pub trait WorkGraphCommitObserver: Send + Sync {
     /// write. A resolution the ledger refused is not told, and
     /// neither is a start that the start entry itself takes back
     /// after a refused hand-over. An observer that does not care
-    /// keeps the default, which does nothing.
+    /// keeps the default, which does nothing. This notice is given on
+    /// the caller's task only: the ledger of this crate's stores answers
+    /// within the caller's poll, so a caller cannot be dropped between
+    /// its answer and the notice.
     fn attention_turn_resolved(&self, _notice: AttentionTurnResolvedNotice) {}
 }
 
@@ -881,9 +892,12 @@ impl WorkGraphService {
         let (realm_id, namespace) =
             self.scope(request.realm_id.clone(), request.namespace.clone())?;
         let (item, event) = WorkGraphMachine::create_item(request, realm_id, namespace, now)?;
-        let item = self.store.insert_item(item, event).await?;
-        self.notify_item(&item);
-        Ok(item)
+        self.unit(|service| async move {
+            let item = service.store.insert_item(item, event).await?;
+            service.notify_item(&item);
+            Ok(item)
+        })
+        .await
     }
 
     /// [`Self::create`] for an item that is confidential to `audience` from
@@ -917,9 +931,12 @@ impl WorkGraphService {
         let (item, event) = WorkGraphMachine::create_item_in_audience(
             request, realm_id, namespace, now, &audience,
         )?;
-        let item = self.store.insert_item(item, event).await?;
-        self.notify_item(&item);
-        Ok(item)
+        self.unit(|service| async move {
+            let item = service.store.insert_item(item, event).await?;
+            service.notify_item(&item);
+            Ok(item)
+        })
+        .await
     }
 
     /// Set or clear the audience of an item, bound to the revision the
@@ -1110,23 +1127,32 @@ impl WorkGraphService {
             Some((&admission_key, request_digest.as_str())),
         )?;
         let fenced = fence.is_some();
-        let inserted = match fence {
-            Some(fence) => {
-                self.store
-                    .insert_item_admitted_with_fence(item, event, admission, fence)
-                    .await?
-            }
-            None => {
-                self.store
-                    .insert_item_admitted(item, event, admission)
-                    .await?
-            }
-        };
+        // The insert and the notice of an item it made are one unit. What is
+        // read of an item the key had admitted before stays this caller's.
+        let inserted = self
+            .unit(|service| async move {
+                let inserted = match fence {
+                    Some(fence) => {
+                        service
+                            .store
+                            .insert_item_admitted_with_fence(item, event, admission, fence)
+                            .await?
+                    }
+                    None => {
+                        service
+                            .store
+                            .insert_item_admitted(item, event, admission)
+                            .await?
+                    }
+                };
+                if let WorkItemAdmissionInsert::Inserted(item) = &inserted {
+                    service.notify_item(item);
+                }
+                Ok::<_, WorkGraphError>(inserted)
+            })
+            .await?;
         match inserted {
-            WorkItemAdmissionInsert::Inserted(item) => {
-                self.notify_item(&item);
-                Ok(WorkAdmissionOutcome::Created(item))
-            }
+            WorkItemAdmissionInsert::Inserted(item) => Ok(WorkAdmissionOutcome::Created(item)),
             WorkItemAdmissionInsert::Existing {
                 item: existing,
                 admission: existing_admission,
@@ -1255,35 +1281,46 @@ impl WorkGraphService {
             now,
             json!({ "attention": attention }),
         );
-        let (item, attention) = if recreated {
-            // A re-creation is unresolved whoever makes it: no creator is
-            // stated for it.
-            self.store
-                .insert_goal_recreated(item, item_event, attention, attention_event)
-                .await?
+        // Who makes the binding is read before the write. A re-creation is
+        // unresolved whoever makes it: no creator is stated for it.
+        let creator = if recreated {
+            None
         } else {
-            match self.binding_creator(&attention.target, None).await {
-                Some(creator) => {
-                    self.store
-                        .insert_goal_created_by(
-                            item,
-                            item_event,
-                            attention,
-                            attention_event,
-                            creator,
-                        )
-                        .await?
-                }
-                None => {
-                    self.store
-                        .insert_goal(item, item_event, attention, attention_event)
-                        .await?
-                }
-            }
+            self.binding_creator(&attention.target, None).await
         };
-        self.notify_item(&item);
-        self.notify_binding(&attention);
-        Ok(GoalCreateResult { item, attention })
+        self.unit(move |service| async move {
+            let (item, attention) = if recreated {
+                service
+                    .store
+                    .insert_goal_recreated(item, item_event, attention, attention_event)
+                    .await?
+            } else {
+                match creator {
+                    Some(creator) => {
+                        service
+                            .store
+                            .insert_goal_created_by(
+                                item,
+                                item_event,
+                                attention,
+                                attention_event,
+                                creator,
+                            )
+                            .await?
+                    }
+                    None => {
+                        service
+                            .store
+                            .insert_goal(item, item_event, attention, attention_event)
+                            .await?
+                    }
+                }
+            };
+            service.notify_item(&item);
+            service.notify_binding(&attention);
+            Ok(GoalCreateResult { item, attention })
+        })
+        .await
     }
 
     pub async fn bind_goal_attention(
@@ -1324,31 +1361,38 @@ impl WorkGraphService {
             now,
             json!({ "attention": attention }),
         );
-        let attention = match self.binding_creator(&attention.target, None).await {
-            Some(creator) => {
-                self.store
-                    .insert_attention_for_existing_item_created_by(
-                        attention,
-                        request.expected_item_revision,
-                        event,
-                        creator,
-                    )
-                    .await?
-            }
-            None => {
-                self.store
-                    .insert_attention_for_existing_item(
-                        attention,
-                        request.expected_item_revision,
-                        event,
-                    )
-                    .await?
-            }
-        };
-        // The item's revision is proved, not advanced: the binding alone is
-        // told.
-        self.notify_binding(&attention);
-        Ok(GoalCreateResult { item, attention })
+        let creator = self.binding_creator(&attention.target, None).await;
+        let expected_item_revision = request.expected_item_revision;
+        self.unit(move |service| async move {
+            let attention = match creator {
+                Some(creator) => {
+                    service
+                        .store
+                        .insert_attention_for_existing_item_created_by(
+                            attention,
+                            expected_item_revision,
+                            event,
+                            creator,
+                        )
+                        .await?
+                }
+                None => {
+                    service
+                        .store
+                        .insert_attention_for_existing_item(
+                            attention,
+                            expected_item_revision,
+                            event,
+                        )
+                        .await?
+                }
+            };
+            // The item's revision is proved, not advanced: the binding alone
+            // is told.
+            service.notify_binding(&attention);
+            Ok(GoalCreateResult { item, attention })
+        })
+        .await
     }
 
     pub async fn goal_status(
@@ -1765,12 +1809,15 @@ impl WorkGraphService {
         let paused =
             WorkAttentionMachine::pause(current, expected_previous_revision, request.until, now)?;
         let event = attention_updated_event(&paused, now);
-        let attention = self
-            .store
-            .update_attention_cas(paused, expected_previous_revision, event)
-            .await?;
-        self.notify_binding(&attention);
-        Ok(AttentionBindingResult { attention })
+        self.unit(move |service| async move {
+            let attention = service
+                .store
+                .update_attention_cas(paused, expected_previous_revision, event)
+                .await?;
+            service.notify_binding(&attention);
+            Ok(AttentionBindingResult { attention })
+        })
+        .await
     }
 
     pub async fn resume_attention(
@@ -1802,12 +1849,15 @@ impl WorkGraphService {
         let expected_previous_revision = request.expected_revision;
         let resumed = WorkAttentionMachine::resume(current, expected_previous_revision, now)?;
         let event = attention_updated_event(&resumed, now);
-        let attention = self
-            .store
-            .update_attention_cas(resumed, expected_previous_revision, event)
-            .await?;
-        self.notify_binding(&attention);
-        Ok(AttentionBindingResult { attention })
+        self.unit(move |service| async move {
+            let attention = service
+                .store
+                .update_attention_cas(resumed, expected_previous_revision, event)
+                .await?;
+            service.notify_binding(&attention);
+            Ok(AttentionBindingResult { attention })
+        })
+        .await
     }
 
     pub async fn reassign_attention(
@@ -1965,40 +2015,45 @@ impl WorkGraphService {
             now,
             replacement_payload,
         );
-        let (previous, attention) = match self
+        let creator = self
             .binding_creator(&replacement.target, Some(&previous))
-            .await
-        {
-            Some(creator) => {
-                self.store
-                    .reassign_attention_cas_created_by(
-                        previous,
-                        expected_previous_revision,
-                        previous_event,
-                        replacement,
-                        replacement_event,
-                        creator,
-                    )
-                    .await?
-            }
-            None => {
-                self.store
-                    .reassign_attention_cas(
-                        previous,
-                        expected_previous_revision,
-                        previous_event,
-                        replacement,
-                        replacement_event,
-                    )
-                    .await?
-            }
-        };
-        self.notify_binding(&previous);
-        self.notify_binding(&attention);
-        Ok(AttentionReassignResult {
-            previous,
-            attention,
+            .await;
+        self.unit(move |service| async move {
+            let (previous, attention) = match creator {
+                Some(creator) => {
+                    service
+                        .store
+                        .reassign_attention_cas_created_by(
+                            previous,
+                            expected_previous_revision,
+                            previous_event,
+                            replacement,
+                            replacement_event,
+                            creator,
+                        )
+                        .await?
+                }
+                None => {
+                    service
+                        .store
+                        .reassign_attention_cas(
+                            previous,
+                            expected_previous_revision,
+                            previous_event,
+                            replacement,
+                            replacement_event,
+                        )
+                        .await?
+                }
+            };
+            service.notify_binding(&previous);
+            service.notify_binding(&attention);
+            Ok(AttentionReassignResult {
+                previous,
+                attention,
+            })
         })
+        .await
     }
 
     pub async fn attention_projection(
@@ -2796,28 +2851,40 @@ impl WorkGraphService {
             )
             .await?;
         }
-        let claimed = match self
+        let written_by = self
             .item_write_mark(&realm_id, &namespace, &item_id, now)
-            .await
-        {
-            Some(written_by) => {
-                let claimed = self
-                    .store
-                    .claim_item_atomically_written_by(
-                        &realm_id, &namespace, request, now, written_by,
-                    )
-                    .await;
-                self.answer_of_a_marked_write(&realm_id, &namespace, claimed)
-                    .await?
-            }
-            None => {
-                self.store
-                    .claim_item_atomically(&realm_id, &namespace, request, now)
-                    .await?
-            }
-        };
+            .await;
+        let claimed = self
+            .unit({
+                let (realm_id, namespace) = (realm_id.clone(), namespace.clone());
+                move |service| async move {
+                    let claimed = match written_by {
+                        Some(written_by) => {
+                            let claimed = service
+                                .store
+                                .claim_item_atomically_written_by(
+                                    &realm_id, &namespace, request, now, written_by,
+                                )
+                                .await;
+                            service
+                                .answer_of_a_marked_write(&realm_id, &namespace, claimed)
+                                .await?
+                        }
+                        None => {
+                            service
+                                .store
+                                .claim_item_atomically(&realm_id, &namespace, request, now)
+                                .await?
+                        }
+                    };
+                    if let Some(claimed) = &claimed {
+                        service.notify_item(claimed);
+                    }
+                    Ok::<_, WorkGraphError>(claimed)
+                }
+            })
+            .await?;
         if let Some(claimed) = claimed {
-            self.notify_item(&claimed);
             return Ok((claimed, ClaimWrite::Claimed));
         }
         let terminal = self
@@ -3100,16 +3167,17 @@ impl WorkGraphService {
             .await?;
         let expected = item.revision;
         let (item, event) = WorkGraphMachine::observe_lease_expiry(item, request)?;
-        let item = match self.clock_of_a_named_write().await? {
-            Some(marked_at) => {
-                return self
-                    .update_item_as_written(item, expected, event, marked_at)
-                    .await;
-            }
-            None => self.store.update_item_cas(item, expected, event).await?,
-        };
-        self.notify_item(&item);
-        Ok(item)
+        if let Some(marked_at) = self.clock_of_a_named_write().await? {
+            return self
+                .update_item_as_written(item, expected, event, marked_at)
+                .await;
+        }
+        self.unit(move |service| async move {
+            let item = service.store.update_item_cas(item, expected, event).await?;
+            service.notify_item(&item);
+            Ok(item)
+        })
+        .await
     }
 
     /// Trusted host seam for a Schedule-owned readiness sweep. The caller
@@ -3131,25 +3199,37 @@ impl WorkGraphService {
             }
             None => None,
         };
-        let observed = match written_by {
-            Some(written_by) => {
-                let observed = self
-                    .store
-                    .observe_readiness_atomically_written_by(
-                        &realm_id, &namespace, request, written_by,
-                    )
-                    .await;
-                self.answer_of_a_marked_write(&realm_id, &namespace, observed)
-                    .await?
-            }
-            None => {
-                self.store
-                    .observe_readiness_atomically(&realm_id, &namespace, request)
-                    .await?
-            }
-        };
+        let observed = self
+            .unit({
+                let (realm_id, namespace) = (realm_id.clone(), namespace.clone());
+                move |service| async move {
+                    let observed = match written_by {
+                        Some(written_by) => {
+                            let observed = service
+                                .store
+                                .observe_readiness_atomically_written_by(
+                                    &realm_id, &namespace, request, written_by,
+                                )
+                                .await;
+                            service
+                                .answer_of_a_marked_write(&realm_id, &namespace, observed)
+                                .await?
+                        }
+                        None => {
+                            service
+                                .store
+                                .observe_readiness_atomically(&realm_id, &namespace, request)
+                                .await?
+                        }
+                    };
+                    if let Some(observed) = &observed {
+                        service.notify_item(observed);
+                    }
+                    Ok::<_, WorkGraphError>(observed)
+                }
+            })
+            .await?;
         if let Some(observed) = observed {
-            self.notify_item(&observed);
             return Ok(observed);
         }
         self.propagate_parent_join(
@@ -3842,43 +3922,49 @@ impl WorkGraphService {
                 .iter()
                 .map(|(stopped, _, _)| stopped.clone()),
         );
-        let closed = match self
+        let written_by = self
             .item_write_mark(&item.realm_id, &item.namespace, &item.id, now)
-            .await
-        {
-            Some(written_by) => {
-                let (realm_id, namespace) = (item.realm_id.clone(), item.namespace.clone());
-                let closed = self
-                    .store
-                    .update_item_and_attention_cas_written_by(
-                        item,
-                        expected_previous_revision,
-                        event,
-                        attention_updates,
-                        written_by,
-                    )
-                    .await;
-                self.answer_of_a_marked_write(&realm_id, &namespace, closed)
-                    .await?
-            }
-            None => {
-                self.store
-                    .update_item_and_attention_cas(
-                        item,
-                        expected_previous_revision,
-                        event,
-                        attention_updates,
-                    )
-                    .await?
-            }
-        };
-        // The bindings this write stopped are the closed item's own: the
-        // item's notice stands for them.
-        self.notify_item(&closed);
-        // Dependent readiness and parent joins are derived from the committed
-        // graph by the next atomic claim/readiness observation. Returning from
-        // this method never reports failure after the close already committed.
-        Ok((closed, bindings))
+            .await;
+        self.unit(move |service| async move {
+            let closed = match written_by {
+                Some(written_by) => {
+                    let (realm_id, namespace) = (item.realm_id.clone(), item.namespace.clone());
+                    let closed = service
+                        .store
+                        .update_item_and_attention_cas_written_by(
+                            item,
+                            expected_previous_revision,
+                            event,
+                            attention_updates,
+                            written_by,
+                        )
+                        .await;
+                    service
+                        .answer_of_a_marked_write(&realm_id, &namespace, closed)
+                        .await?
+                }
+                None => {
+                    service
+                        .store
+                        .update_item_and_attention_cas(
+                            item,
+                            expected_previous_revision,
+                            event,
+                            attention_updates,
+                        )
+                        .await?
+                }
+            };
+            // The bindings this write stopped are the closed item's own: the
+            // item's notice stands for them.
+            service.notify_item(&closed);
+            // Dependent readiness and parent joins are derived from the
+            // committed graph by the next atomic claim/readiness observation.
+            // Returning from this method never reports failure after the
+            // close already committed.
+            Ok((closed, bindings))
+        })
+        .await
     }
 
     /// The stops of an item's live attention bindings, for a store write of
@@ -5171,18 +5257,29 @@ impl WorkGraphService {
         expected_revision: u64,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Option<WorkItem>, WorkGraphError> {
-        let reconciled = self
-            .store
-            .reconcile_child_join_atomically(realm_id, namespace, parent_id, expected_revision, now)
-            .await?;
-        // A parent that was terminal already is answered as it stands, with
-        // nothing written: only a parent this call closed is told.
-        if let Some(parent) = reconciled.as_ref()
-            && parent.revision != expected_revision
-        {
-            self.notify_item(parent);
-        }
-        Ok(reconciled)
+        let (realm_id, namespace, parent_id) =
+            (realm_id.to_string(), namespace.clone(), parent_id.clone());
+        self.unit(move |service| async move {
+            let reconciled = service
+                .store
+                .reconcile_child_join_atomically(
+                    &realm_id,
+                    &namespace,
+                    &parent_id,
+                    expected_revision,
+                    now,
+                )
+                .await?;
+            // A parent that was terminal already is answered as it stands,
+            // with nothing written: only a parent this call closed is told.
+            if let Some(parent) = reconciled.as_ref()
+                && parent.revision != expected_revision
+            {
+                service.notify_item(parent);
+            }
+            Ok(reconciled)
+        })
+        .await
     }
 
     /// Tell the observer, when one is installed, that a committed write
@@ -5217,6 +5314,35 @@ impl WorkGraphService {
                 binding_id: attempt.binding_id.clone(),
             });
         }
+    }
+
+    /// The part of a write from its store call to its last notice, as one
+    /// unit ([`crate::write_unit`]). `rest` is handed a copy of this service
+    /// value and owns everything else it runs with.
+    ///
+    /// The caller awaits the unit on its own task, as it awaited the store
+    /// call and gave the notices itself. A caller that is dropped while the
+    /// store call waits does not take the notices with it: the rest of the
+    /// unit is moved to a task of its own and ends there, so a write that
+    /// was made is told as every other write is. What a write reads before
+    /// its store call is outside its unit and ends with its caller.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn unit<T, F>(&self, rest: impl FnOnce(Self) -> F) -> crate::write_unit::WriteUnit<T>
+    where
+        F: std::future::Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        crate::write_unit::write_unit(rest(self.clone()))
+    }
+
+    /// [`Self::unit`] in a browser build, where a store call runs inside its
+    /// caller's poll: the unit is its caller's own future.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) async fn unit<T, F>(&self, rest: impl FnOnce(Self) -> F) -> T
+    where
+        F: std::future::Future<Output = T>,
+    {
+        crate::write_unit::write_unit(rest(self.clone())).await
     }
 
     pub(crate) fn notify_item(&self, item: &WorkItem) {
@@ -6051,7 +6177,8 @@ impl WorkGraphService {
     /// the store's method that carries who writes when the host bound the
     /// value to a caller ([`Self::item_write_mark`]), through the method
     /// without the suffix otherwise. The commit observer is told of the
-    /// write once the store answered it.
+    /// write once the store answered it; the write and that notice are one
+    /// unit ([`Self::unit`]).
     async fn update_item_as_written(
         &self,
         item: WorkItem,
@@ -6059,27 +6186,37 @@ impl WorkGraphService {
         event: WorkGraphEvent,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<WorkItem, WorkGraphError> {
-        let item = match self
+        let written_by = self
             .item_write_mark(&item.realm_id, &item.namespace, &item.id, now)
-            .await
-        {
-            Some(written_by) => {
-                let (realm_id, namespace) = (item.realm_id.clone(), item.namespace.clone());
-                let written = self
-                    .store
-                    .update_item_cas_written_by(item, expected_previous_revision, event, written_by)
-                    .await;
-                self.answer_of_a_marked_write(&realm_id, &namespace, written)
-                    .await?
-            }
-            None => {
-                self.store
-                    .update_item_cas(item, expected_previous_revision, event)
-                    .await?
-            }
-        };
-        self.notify_item(&item);
-        Ok(item)
+            .await;
+        self.unit(move |service| async move {
+            let item = match written_by {
+                Some(written_by) => {
+                    let (realm_id, namespace) = (item.realm_id.clone(), item.namespace.clone());
+                    let written = service
+                        .store
+                        .update_item_cas_written_by(
+                            item,
+                            expected_previous_revision,
+                            event,
+                            written_by,
+                        )
+                        .await;
+                    service
+                        .answer_of_a_marked_write(&realm_id, &namespace, written)
+                        .await?
+                }
+                None => {
+                    service
+                        .store
+                        .update_item_cas(item, expected_previous_revision, event)
+                        .await?
+                }
+            };
+            service.notify_item(&item);
+            Ok(item)
+        })
+        .await
     }
 
     /// The answer of an item write that carried a mark, as the caller of

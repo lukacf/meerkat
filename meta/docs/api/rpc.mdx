@@ -3478,7 +3478,14 @@ later, its removal included.
 does and withdraws its held decision; it answers `{operation_id,
 decision_id}`, or `decision_not_found` when none is held. The requester
 that asked for the change withdraws it, and so does the host's operator on
-the stdio gateway, for any held change.
+the stdio gateway, for any held change. A requester's own change that has
+ended answers `decision_closed` with its `state`. Another requester's
+change, named by its operation id, answers `decision_not_found` whatever
+became of it, to every caller but the host's operator: on main after Meta
+0.9.21 whose the change is is asked before anything of its decision is
+read. In 0.9.15 through 0.9.21 such a withdrawal answered `decision_closed`
+with the state, or the kind of the refusal the change ended with, once the
+change had ended, and `decision_not_found` while it was still held.
 
 `meta/identity/changes_hold` takes `{held, reason?}` and answers `{held}`.
 While changes are held, every change of the family is refused the retryable
@@ -4219,7 +4226,9 @@ answers the caller's own operations; another requester's operation, named
 by its `operation_id`, reads as `unknown` unless the caller has
 `runtime.admin`. `meta/identity/withdraw` is the signed-in person's who
 asked for the change: a caller the Console could not verify withdraws
-nothing. A `get` names the peers the caller may view, and no page's `next`
+nothing, and another requester's change answers `decision_not_found` in
+every state, to an administrator too (see `meta/identity/withdraw` above).
+A `get` names the peers the caller may view, and no page's `next`
 names an agent the caller may not view. The reads need
 `agent.view`: `get` on the named agent, and a list and the directory on
 some agent of the mob (see below), and those two leave

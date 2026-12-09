@@ -757,6 +757,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   then answers the facts of the last status read that observed the member,
   or `never_observed` when none has, however often the member's status was
   read. The API reference now says so. Behaviour is unchanged.
+- A withdrawal of a held change of an agent (`meta/identity/withdraw`) that
+  names another requester's change by its operation id now answers
+  `decision_not_found` whatever became of that change. It answered so
+  while the change was still held. Once the change had ended (approved,
+  rejected, expired, withdrawn or carried out) it answered
+  `decision_closed` with the change's state, or the kind of the refusal
+  the change ended with, so a person could tell that another person's
+  request had ended and how. The withdrawal has answered this way since
+  Meta 0.9.15, where it first appears, to every caller the gateway lets
+  reach it. No such call withdrew anything, and none does now: a held
+  change is withdrawn by the requester that asked for it or by the host's
+  operator.
+  - Whose a change is is now asked before anything of its decision is
+    read, in two places. The Console asks it where it asks it for
+    `meta/identity/operation`, which reads another requester's operation
+    as `unknown` to a caller who does not administer the runtime. The
+    family of the agents' changes asks it of every requester but the
+    host's operator, whatever surface the withdrawal came through.
+  - Unchanged: a requester's withdrawal of its own change, which still
+    says how an ended one ended, and the host's operator on the stdio
+    gateway, who withdraws any held change and reads an ended one's
+    state.
+  - Changed with it: an administrator on the Console, and a person on a
+    Console that enforces no access rule, read `decision_not_found` for
+    another requester's ended change too. They read what became of that
+    change through `meta/identity/operation`, as before.
+  - Not changed here: the durable decision itself asks who withdraws only
+    while the decision is open. Nothing in Meta asks it any more for
+    another requester's change, but for the host's operator.
 - Operator instructions: the gateway no longer asks the archived
   conversation of a sleeping member on a timer for the instruction record
   the member is owed, and no longer logs that record as failed. An identity

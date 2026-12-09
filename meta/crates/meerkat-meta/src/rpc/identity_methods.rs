@@ -1049,6 +1049,16 @@ async fn withdraw(
         return Err(withdrawal_by_neither());
     }
     let operation_id = named_operation(surface, params)?;
+    // Another requester's change is none of this caller's to withdraw, and
+    // what became of it is none of this caller's to learn here. Where the
+    // caller does not read the operation (`reads_operation`, which the
+    // operation read asks too), the withdrawal answers what an operation
+    // no decision holds answers, before the family is asked and so before
+    // anything of the decision is read: a decision that has ended would
+    // otherwise say how it ended.
+    if !surface.reads_operation(&operation_id) {
+        return Err(IdentityRefusal::new(IdentityRefusalKind::DecisionNotFound));
+    }
     let withdrawn = surface
         .family
         .withdraw(

@@ -14677,10 +14677,10 @@ fn seat_create_failure_is_retryable(error: &MobError) -> bool {
 }
 
 /// Whether `rejection` is what a failed first create left of a seat's
-/// session: the store issued no session authority for it and holds no
-/// catalog entry of it, so no session document was ever committed, and what
-/// it does hold is the lifecycle row of the session's runtime, in a state
-/// that is neither retired nor destroyed.
+/// session: the store holds no session authority for it and no catalog
+/// entry of it, so no session document stands for it now, and what the
+/// store does hold is the lifecycle row of the session's runtime, in a
+/// state that is neither retired nor destroyed.
 ///
 /// A seat's first create comes after the seat's runtime registration was
 /// prepared. When the create fails, for whatever cause, its rollback
@@ -14698,11 +14698,13 @@ fn seat_create_failure_is_retryable(error: &MobError) -> bool {
 /// under a seat that is still unborn it can only be what this seat's own
 /// unfinished create wrote.
 ///
-/// Only the restore of a seat MobMachine records as unborn asks. By that
-/// record no build has created the seat's session, so these rows are no
-/// lost session, and the seat's first create goes on over them. For a born
-/// session the same rows are a session whose body is gone, and its restore
-/// stays refused.
+/// These rows cannot say that no document was ever committed: a committed
+/// snapshot can be removed again (a quarantine clears it). That is what
+/// MobMachine's record says, and only the restore of a seat it records as
+/// unborn asks. By that record no build has created the seat's session, so
+/// these rows are no lost session, and the seat's first create goes on over
+/// them. For a born session the same rows are a session whose body is gone,
+/// and its restore stays refused.
 #[cfg(feature = "runtime-adapter")]
 fn rejection_is_failed_first_create_leftover(
     rejection: &super::session_service::SessionResumeRejection,

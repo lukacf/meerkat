@@ -3198,6 +3198,39 @@ pub fn render_machine_semantic_model(
     compiler.render()
 }
 
+/// Canonical model and its exclusivity companion, sharing one name allocation.
+/// The original model is rendered once and still supplies every imported name
+/// that must be reserved before allocating proof operators.
+#[derive(Debug)]
+pub struct MachineVerificationArtifacts {
+    /// Original semantic model, including its canonical audit actions.
+    pub model: String,
+    /// Standalone transition-exclusivity companion.
+    pub exclusivity_model: String,
+    /// Bounded CI configuration for the companion.
+    pub exclusivity_ci_cfg: String,
+    /// Deep configuration for the companion.
+    pub exclusivity_deep_cfg: String,
+}
+
+/// Render related verification files together without re-rendering the original
+/// model for each companion file. Standalone renderers remain available.
+pub fn render_machine_verification_artifacts(
+    schema: &MachineSchema,
+) -> Result<MachineVerificationArtifacts, CompositionTlaError> {
+    let model = render_machine_semantic_model(schema)?;
+    let names = ExclusivityNames::new(schema, &model);
+    let exclusivity_model = MachineTlaCompiler::new(schema).render_exclusivity(&names)?;
+    let exclusivity_ci_cfg = render_exclusivity_cfg_with_names(schema, false, &names)?;
+    let exclusivity_deep_cfg = render_exclusivity_cfg_with_names(schema, true, &names)?;
+    Ok(MachineVerificationArtifacts {
+        model,
+        exclusivity_model,
+        exclusivity_ci_cfg,
+        exclusivity_deep_cfg,
+    })
+}
+
 /// Companion TLC model that checks competing guards without changing the audit model.
 pub fn render_machine_exclusivity_model(
     schema: &MachineSchema,
@@ -3206,7 +3239,8 @@ pub fn render_machine_exclusivity_model(
     if schema.tlc_model.is_some() {
         validate_machine_model(schema)?;
     }
-    MachineTlaCompiler::new(schema).render_exclusivity()
+    let names = ExclusivityNames::new(schema, &render_machine_semantic_model(schema)?);
+    MachineTlaCompiler::new(schema).render_exclusivity(&names)
 }
 
 /// The same state bounds and original invariants, plus transition exclusivity.
@@ -3217,13 +3251,21 @@ pub fn render_machine_exclusivity_cfg(
     deep: bool,
 ) -> Result<String, CompositionTlaError> {
     let names = ExclusivityNames::new(schema, &render_machine_semantic_model(schema)?);
+    render_exclusivity_cfg_with_names(schema, deep, &names)
+}
+
+fn render_exclusivity_cfg_with_names(
+    schema: &MachineSchema,
+    deep: bool,
+    names: &ExclusivityNames,
+) -> Result<String, CompositionTlaError> {
     let domain_samples: &[(&str, usize)] = if !deep && schema.machine.as_str() == "MobMachine" {
         &[("AgentIdentityValues", 1), ("AgentRuntimeIdValues", 1)]
     } else {
         &[]
     };
     let cfg = render_machine_cfg_with_domain_samples(schema, deep, domain_samples)?;
-    instrument_exclusivity_cfg(schema, &cfg, &names)
+    instrument_exclusivity_cfg(schema, &cfg, names)
 }
 
 fn instrument_exclusivity_cfg(
@@ -6813,7 +6855,7 @@ mod tests {
     }
 
     #[test]
-    fn mob_placed_native_helpers_are_defined_in_the_tla_model() {
+    fn mob_placed_helpers_are_defined_in_the_tla_model() {
         let model = render_machine_semantic_model(&mob_machine()).expect("render MobMachine model");
 
         for operator in [
@@ -6834,10 +6876,33 @@ mod tests {
             assert!(
                 model
                     .lines()
-                    .any(|line| line.starts_with(operator) && line.ends_with(" ==")),
-                "MobMachine TLA model must define native operator {operator}"
+                    .any(|line| line.starts_with(operator) && line.contains(" ==")),
+                "MobMachine TLA model must define operator {operator}"
             );
         }
+    }
+
+    #[test]
+    fn mob_symbolic_binding_helper_follows_its_native_constructor() {
+        let model = render_machine_semantic_model(&mob_machine()).expect("Mob model");
+        let constructor = "mob_machine_host_binding_generation_tombstone(";
+        let helper = "mob_machine_placed_carrier_binding_confirmed_revoked(";
+        let constructor_definition = model
+            .lines()
+            .position(|line| line.starts_with(constructor))
+            .expect("constructor definition");
+        let helper_definition = model
+            .lines()
+            .position(|line| line.starts_with(helper))
+            .expect("helper definition");
+        assert!(constructor_definition < helper_definition);
+        assert_eq!(
+            model
+                .lines()
+                .filter(|line| line.starts_with(constructor))
+                .count(),
+            1
+        );
     }
 
     /// The two peer id invariants call a native predicate each. The Rust
@@ -8119,6 +8184,9 @@ impl<'a> CompositionTlaCompiler<'a> {
             let machine = self.machine(instance.instance_id.as_str());
             let helper_prefix = format!("{}__", tla_ident(&instance.instance_id));
             let mut compiler = self.instance_compiler(instance.instance_id.as_str(), helper_prefix);
+            if machine.machine.as_str() == "MobMachine" {
+                compiler.render_mob_helper_prerequisites(&mut out);
+            }
             for derived in helper_dependency_order(machine)? {
                 compiler.render_helper(&mut out, derived);
                 pushln!(&mut out);
@@ -9441,6 +9509,9 @@ impl<'a> CompositionTlaCompiler<'a> {
             let helper_prefix = format!("{}__entry_packet__", tla_ident(&instance.instance_id));
             let mut compiler = self.instance_compiler(instance.instance_id.as_str(), helper_prefix);
 
+            if machine.machine.as_str() == "MobMachine" {
+                compiler.render_mob_helper_prerequisites(out);
+            }
             for derived in helper_dependency_order(machine)? {
                 compiler.render_helper(out, derived);
                 pushln!(out);
@@ -11452,6 +11523,9 @@ impl<'a> MachineTlaCompiler<'a> {
         pushln!(&mut out, "vars == << {} >>", vars.join(", "));
         pushln!(&mut out);
 
+        if self.schema.machine.as_str() == "MobMachine" {
+            self.render_mob_helper_prerequisites(&mut out);
+        }
         for helper in helper_dependency_order(self.schema)? {
             self.render_helper(&mut out, helper);
         }
@@ -11707,9 +11781,7 @@ impl<'a> MachineTlaCompiler<'a> {
         Ok(())
     }
 
-    fn render_exclusivity(&self) -> Result<String, CompositionTlaError> {
-        let names =
-            &ExclusivityNames::new(self.schema, &render_machine_semantic_model(self.schema)?);
+    fn render_exclusivity(&self, names: &ExclusivityNames) -> Result<String, CompositionTlaError> {
         let mut out = String::new();
         pushln!(&mut out, "---- MODULE exclusivity ----");
         pushln!(&mut out, "EXTENDS model");
@@ -12216,6 +12288,22 @@ impl<'a> MachineTlaCompiler<'a> {
         .expect("write to string");
     }
 
+    /// The symbolic binding predicate calls this record constructor. TLA
+    /// operators must be defined before use, including both composition
+    /// namespaces. Keep the other native helpers in their existing order.
+    fn render_mob_helper_prerequisites(&self, out: &mut String) {
+        writeln!(
+            out,
+            "{}(arg_host_id, arg_binding_generation) ==",
+            self.scoped_helper_name("mob_machine_host_binding_generation_tombstone")
+        )
+        .expect("write to string");
+        pushln!(
+            out,
+            "    [host_id |-> arg_host_id, binding_generation |-> arg_binding_generation]"
+        );
+    }
+
     fn render_mob_machine_native_helpers(&self, out: &mut String) {
         let prefix = |name: &str| self.scoped_helper_name(name);
         let local = |name: &str| self.local_binding_name(name);
@@ -12680,99 +12768,6 @@ impl<'a> MachineTlaCompiler<'a> {
         pushln!(
             out,
             "    [agent_identity |-> arg_agent_identity, spawn_id |-> arg_spawn_id, generation |-> arg_generation, fence_token |-> arg_fence_token, provision_operation_id |-> arg_provision_operation_id, operation_owner_session_id |-> arg_operation_owner_session_id, expected_phase |-> arg_expected_phase]"
-        );
-        // A placed carrier is live only at the exact currently bound host
-        // generation. Keep every partial-map read behind a TLA IF so sampled
-        // malformed/partial states evaluate to FALSE instead of indexing an
-        // absent function key.
-        writeln!(
-            out,
-            "{}(arg_member_placement, arg_current_binding_generations, arg_host_bind_phase, arg_host_binding_generations, arg_agent_identity) ==",
-            prefix("mob_machine_placed_carrier_binding_active")
-        )
-        .expect("write to string");
-        pushln!(
-            out,
-            "    IF arg_agent_identity \\notin DOMAIN arg_member_placement"
-        );
-        pushln!(out, "    THEN FALSE");
-        pushln!(
-            out,
-            "    ELSE LET host == arg_member_placement[arg_agent_identity]"
-        );
-        pushln!(
-            out,
-            "         IN IF host \\notin DOMAIN arg_host_bind_phase"
-        );
-        pushln!(out, "            THEN FALSE");
-        pushln!(
-            out,
-            "            ELSE IF arg_host_bind_phase[host] # \"Bound\""
-        );
-        pushln!(out, "                 THEN FALSE");
-        pushln!(
-            out,
-            "                 ELSE IF arg_agent_identity \\notin DOMAIN arg_current_binding_generations"
-        );
-        pushln!(out, "                      THEN FALSE");
-        pushln!(
-            out,
-            "                      ELSE LET generation == arg_current_binding_generations[arg_agent_identity]"
-        );
-        pushln!(out, "                           IN /\\ generation > 0");
-        pushln!(
-            out,
-            "                              /\\ host \\in DOMAIN arg_host_binding_generations"
-        );
-        pushln!(
-            out,
-            "                              /\\ arg_host_binding_generations[host] = generation"
-        );
-        writeln!(
-            out,
-            "{}(arg_host_id, arg_binding_generation) ==",
-            prefix("mob_machine_host_binding_generation_tombstone")
-        )
-        .expect("write to string");
-        pushln!(
-            out,
-            "    [host_id |-> arg_host_id, binding_generation |-> arg_binding_generation]"
-        );
-        // Cleanup after a revoke is authorized only when the exact retained
-        // carrier generation has a durable revocation tombstone and that host
-        // is no longer Bound.
-        writeln!(
-            out,
-            "{}(arg_member_placement, arg_current_binding_generations, arg_host_bind_phase, arg_confirmed_revocations, arg_agent_identity) ==",
-            prefix("mob_machine_placed_carrier_binding_confirmed_revoked")
-        )
-        .expect("write to string");
-        pushln!(
-            out,
-            "    IF arg_agent_identity \\notin DOMAIN arg_member_placement"
-        );
-        pushln!(out, "    THEN FALSE");
-        pushln!(
-            out,
-            "    ELSE LET host == arg_member_placement[arg_agent_identity]"
-        );
-        pushln!(
-            out,
-            "         IN IF arg_agent_identity \\notin DOMAIN arg_current_binding_generations"
-        );
-        pushln!(out, "            THEN FALSE");
-        pushln!(
-            out,
-            "            ELSE LET generation == arg_current_binding_generations[arg_agent_identity]"
-        );
-        pushln!(out, "                 IN /\\ generation > 0");
-        pushln!(
-            out,
-            "                    /\\ (IF host \\in DOMAIN arg_host_bind_phase THEN arg_host_bind_phase[host] # \"Bound\" ELSE TRUE)"
-        );
-        pushln!(
-            out,
-            "                    /\\ [host_id |-> host, binding_generation |-> generation] \\in arg_confirmed_revocations"
         );
         // Mob-coordination temporal predicates (work-intent / resource-claim
         // expiry). The DSL emits calls to these guards but they had no TLA+

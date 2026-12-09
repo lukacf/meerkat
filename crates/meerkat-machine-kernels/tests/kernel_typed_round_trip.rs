@@ -2013,3 +2013,1051 @@ fn meerkat_agreeing_handoff_replays_preserve_claimed_and_realized_records() {
         }
     }
 }
+
+/// Destroy in every live phase, for every runtime binding the state
+/// invariants admit (a fence without a runtime id is not a state). A destroyed
+/// runtime is announced with its id and its fence. With either absent there
+/// is no runtime to name: the registration is still destroyed and nothing is
+/// announced. The typed authority and this kernel must give every cell the
+/// same answer. The rows set the phase and the binding directly: they check
+/// dispatch, not reachability.
+#[test]
+fn meerkat_destroy_announces_a_runtime_only_with_its_id_and_fence() {
+    use meerkat_machine_schema::catalog::dsl::meerkat_machine::{
+        AgentRuntimeId, FenceToken, Generation, MeerkatMachineAuthority, MeerkatMachineEffect,
+        MeerkatMachineInput, MeerkatMachineMutator, MeerkatMachineState,
+        MeerkatMachineTransitionError, MeerkatPhase, PreRunPhase, RunId, SessionId,
+    };
+
+    let kernel = GeneratedMachineKernel::new(meerkat_machine());
+    let mut failures = Vec::new();
+    let mut checked = 0;
+    for (phase_name, typed_phase) in [
+        ("Initializing", MeerkatPhase::Initializing),
+        ("Idle", MeerkatPhase::Idle),
+        ("Attached", MeerkatPhase::Attached),
+        ("Running", MeerkatPhase::Running),
+        ("Retired", MeerkatPhase::Retired),
+        ("Stopped", MeerkatPhase::Stopped),
+    ] {
+        for (binding, has_id, has_fence) in [
+            ("no binding", false, false),
+            ("runtime id without fence", true, false),
+            ("runtime id and fence", true, true),
+        ] {
+            checked += 1;
+            let running = phase_name == "Running";
+            let mut state = kernel.initial_state().expect("initial state");
+            state.phase = phase(phase_name);
+            if running {
+                // A run in flight always carries the phase it started from.
+                state.fields.insert(
+                    field("current_run_id"),
+                    option_some(named_string("RunId", "run")),
+                );
+                state.fields.insert(
+                    field("pre_run_phase"),
+                    option_some(named_variant("PreRunPhase", "Idle")),
+                );
+            }
+            if has_id {
+                state.fields.insert(
+                    field("active_runtime_id"),
+                    option_some(named_string("AgentRuntimeId", "runtime")),
+                );
+                // A bound runtime id always carries its generation.
+                state.fields.insert(
+                    field("active_runtime_generation"),
+                    option_some(named_u64("Generation", 0)),
+                );
+            }
+            if has_fence {
+                state.fields.insert(
+                    field("active_fence_token"),
+                    option_some(named_u64("FenceToken", 7)),
+                );
+            }
+            let typed = MeerkatMachineState {
+                lifecycle_phase: typed_phase,
+                current_run_id: running.then(|| RunId("run".into())),
+                pre_run_phase: running.then_some(PreRunPhase::Idle),
+                active_runtime_id: has_id.then(|| AgentRuntimeId("runtime".into())),
+                active_runtime_generation: has_id.then_some(Generation(0)),
+                active_fence_token: has_fence.then_some(FenceToken(7)),
+                ..MeerkatMachineState::default()
+            };
+
+            // (arm, announces the destroyed runtime); None = Destroy refused.
+            let expected = match (phase_name, has_id && has_fence) {
+                ("Initializing", true) => Some(("DestroyInitializing", true)),
+                ("Initializing", false) => None,
+                (_, true) => Some(("Destroy", true)),
+                (_, false) => Some(("DestroyUnbound", false)),
+            };
+
+            let kernel_answer = kernel.transition(
+                &state,
+                &KernelInput {
+                    variant: input("Destroy"),
+                    fields: BTreeMap::from([(
+                        field("session_id"),
+                        named_string("SessionId", "session"),
+                    )]),
+                },
+            );
+            let kernel_agrees = match (&expected, &kernel_answer) {
+                (Some((arm, announces)), Ok(outcome)) => {
+                    let announced = if *announces {
+                        vec![KernelEffect {
+                            variant: effect("RuntimeDestroyed"),
+                            fields: BTreeMap::from([
+                                (
+                                    field("agent_runtime_id"),
+                                    named_string("AgentRuntimeId", "runtime"),
+                                ),
+                                (field("fence_token"), named_u64("FenceToken", 7)),
+                            ]),
+                        }]
+                    } else {
+                        Vec::new()
+                    };
+                    outcome.transition == transition(arm)
+                        && outcome.next_state.phase == phase("Destroyed")
+                        && outcome.effects == announced
+                        && ["active_runtime_id", "active_fence_token"]
+                            .into_iter()
+                            .all(|name| {
+                                outcome.next_state.fields.get(&field(name))
+                                    == state.fields.get(&field(name))
+                            })
+                }
+                (None, Err(TransitionRefusal::NoMatchingTransition { .. })) => true,
+                _ => false,
+            };
+            let kernel_summary = match &kernel_answer {
+                Ok(outcome) => format!(
+                    "{} to {} emitting {:?}",
+                    outcome.transition, outcome.next_state.phase, outcome.effects
+                ),
+                Err(refusal) => format!("refused: {refusal}"),
+            };
+
+            let mut authority = MeerkatMachineAuthority::recover_from_state(typed.clone())
+                .expect("the cell satisfies the state invariants");
+            let typed_answer = MeerkatMachineMutator::apply(
+                &mut authority,
+                MeerkatMachineInput::Destroy {
+                    session_id: SessionId("session".into()),
+                },
+            );
+            let typed_agrees = match (&expected, &typed_answer) {
+                (Some((_, announces)), Ok(applied)) => {
+                    let announced = if *announces {
+                        vec![MeerkatMachineEffect::RuntimeDestroyed {
+                            agent_runtime_id: AgentRuntimeId("runtime".into()),
+                            fence_token: FenceToken(7),
+                        }]
+                    } else {
+                        Vec::new()
+                    };
+                    applied.to_phase == MeerkatPhase::Destroyed
+                        && applied.effects() == announced.as_slice()
+                        && authority.state().active_runtime_id == typed.active_runtime_id
+                        && authority.state().active_fence_token == typed.active_fence_token
+                }
+                (None, Err(MeerkatMachineTransitionError::GuardRejected { .. })) => {
+                    authority.state() == &typed
+                }
+                _ => false,
+            };
+            let typed_summary = match &typed_answer {
+                Ok(applied) => format!("{:?} emitting {:?}", applied.to_phase, applied.effects()),
+                Err(refusal) => format!("refused: {refusal}"),
+            };
+
+            if !(kernel_agrees && typed_agrees) {
+                failures.push(format!(
+                    "{phase_name}, {binding}: expected {expected:?}\n    kernel: {kernel_summary}\n    typed authority: {typed_summary}"
+                ));
+            }
+        }
+    }
+    assert_eq!(checked, 18);
+    assert!(
+        failures.is_empty(),
+        "Destroy must announce a runtime only when it holds both its id and its fence, and both executors must agree:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// Keep the old dispatch priority while requiring one enabled arm. TLC
+/// independently reaches each phase through real lifecycle transitions.
+#[test]
+fn image_terminal_classification_is_exclusive_and_preserves_dispatch_priority() {
+    use meerkat_machine_schema::catalog::dsl::meerkat_machine::{
+        AgentRuntimeId, FenceToken, Generation, MeerkatMachineAuthority as Authority,
+        MeerkatMachineEffect as Effect, MeerkatMachineInput as Input,
+        MeerkatMachineMutator as Mutator, MeerkatMachineSignal as Signal,
+        RoutingImagePlanDenialReason as Denial, RoutingImageProviderErrorCode as Code,
+        RoutingImageTerminal as Terminal, RoutingImageTerminalObservation as Observation,
+        RoutingProviderTextDisposition as Text, RunId, SessionId, SessionResidencyOwner,
+    };
+
+    fn seeded(phase_name: &str, recorded: bool) -> Authority {
+        let mut authority = Authority::new();
+        authority
+            .apply_signal(Signal::Initialize)
+            .expect("initialize");
+        if phase_name != "Idle" {
+            authority
+                .apply(Input::RegisterSession {
+                    session_id: SessionId("session".into()),
+                    runtime_epoch_id: None,
+                    initial_run_start_holds: Default::default(),
+                })
+                .expect("register");
+            authority
+                .apply(Input::PrepareBindings {
+                    agent_runtime_id: AgentRuntimeId("runtime".into()),
+                    fence_token: FenceToken(1),
+                    generation: Some(Generation(1)),
+                    runtime_epoch_id: None,
+                    session_id: SessionId("session".into()),
+                    residency_owner: SessionResidencyOwner::Session,
+                })
+                .expect("attach");
+        }
+        if phase_name == "Running" {
+            authority
+                .apply(Input::Prepare {
+                    session_id: SessionId("session".into()),
+                    run_id: RunId("run".into()),
+                })
+                .expect("prepare run");
+        }
+        if recorded {
+            authority
+                .apply(Input::DenyImageOperationPlan {
+                    operation_id: "image".into(),
+                    reason: Denial::UnsupportedTarget,
+                    terminal_payload: "payload".into(),
+                })
+                .expect("record an operation");
+        }
+        authority
+    }
+
+    // This is the pre-fix first-match order. In particular, HTTP 499 plus a
+    // deadline remains Timeout; HTTP 408 plus a safety/refusal code remains
+    // Timeout; other HTTP 499 responses remain Cancelled. Include raw DSL
+    // native-error/status combinations even though the runtime supplies no
+    // HTTP status for a native error, so the guard repair changes no outcome.
+    fn previous_outcome(
+        observation: Observation,
+        status: Option<u64>,
+        code: Code,
+    ) -> Option<(&'static str, Terminal)> {
+        match observation {
+            Observation::Generated => Some(("Generated", Terminal::Generated)),
+            Observation::EmptyResult => Some(("Empty", Terminal::EmptyResult)),
+            Observation::ExecutionFailed | Observation::BlobCommitFailed => {
+                Some(("MechanicalFailure", Terminal::Failed))
+            }
+            Observation::ProviderHttpError | Observation::ProviderNativeError => {
+                if matches!(status, Some(408 | 504)) || code == Code::GeminiDeadlineExceeded {
+                    Some(("Timeout", Terminal::Timeout))
+                } else if observation == Observation::ProviderHttpError && status == Some(499) {
+                    Some(("Cancelled", Terminal::Cancelled))
+                } else if matches!(code, Code::OpenAiContentFilter | Code::GeminiSafety) {
+                    Some(("SafetyFiltered", Terminal::SafetyFiltered))
+                } else if matches!(code, Code::OpenAiModelRefusal | Code::GeminiModelRefusal) {
+                    Some(("Refused", Terminal::RefusedByProvider))
+                } else if status != Some(499) {
+                    Some(("ProviderFailed", Terminal::Failed))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    let kernel = GeneratedMachineKernel::new(meerkat_machine());
+    let mut checked = 0;
+    for phase_name in ["Idle", "Attached", "Running"] {
+        for recorded in [false, true] {
+            let mut state = kernel.initial_state().expect("initial state");
+            state.phase = phase(phase_name);
+            if recorded {
+                state.fields.insert(
+                    field("model_routing_image_operation_phases"),
+                    KernelValue::Map(BTreeMap::from([(
+                        KernelValue::String("image".into()),
+                        named_variant("RoutingImageOperationPhase", "Terminal"),
+                    )])),
+                );
+            }
+            for observation in [
+                Observation::Generated,
+                Observation::EmptyResult,
+                Observation::ExecutionFailed,
+                Observation::BlobCommitFailed,
+                Observation::ProviderHttpError,
+                Observation::ProviderNativeError,
+            ] {
+                for status in [
+                    None,
+                    Some(0),
+                    Some(200),
+                    Some(408),
+                    Some(499),
+                    Some(504),
+                    Some(u64::MAX),
+                ] {
+                    for code in [
+                        Code::Unknown,
+                        Code::OpenAiContentFilter,
+                        Code::GeminiSafety,
+                        Code::OpenAiModelRefusal,
+                        Code::GeminiModelRefusal,
+                        Code::GeminiDeadlineExceeded,
+                    ] {
+                        for text in [Text::NotEmitted, Text::Captured, Text::EmittedButNotStored] {
+                            checked += 1;
+                            let expected = recorded
+                                .then(|| previous_outcome(observation, status, code))
+                                .flatten();
+                            let result = kernel.transition(
+                                &state,
+                                &KernelInput {
+                                    variant: input("ClassifyImageOperationTerminal"),
+                                    fields: BTreeMap::from([
+                                        (
+                                            field("operation_id"),
+                                            KernelValue::String("image".into()),
+                                        ),
+                                        (
+                                            field("observation"),
+                                            named_variant(
+                                                "RoutingImageTerminalObservation",
+                                                &format!("{observation:?}"),
+                                            ),
+                                        ),
+                                        (
+                                            field("http_status_code"),
+                                            status.map_or(KernelValue::None, |s| {
+                                                option_some(KernelValue::U64(s))
+                                            }),
+                                        ),
+                                        (
+                                            field("error_code"),
+                                            named_variant(
+                                                "RoutingImageProviderErrorCode",
+                                                &format!("{code:?}"),
+                                            ),
+                                        ),
+                                        (
+                                            field("provider_text"),
+                                            named_variant(
+                                                "RoutingProviderTextDisposition",
+                                                &format!("{text:?}"),
+                                            ),
+                                        ),
+                                    ]),
+                                },
+                            );
+                            let mut authority = seeded(phase_name, recorded);
+                            let before = authority.state().clone();
+                            let native = authority.apply(Input::ClassifyImageOperationTerminal {
+                                operation_id: "image".into(),
+                                observation,
+                                http_status_code: status,
+                                error_code: code,
+                                provider_text: text,
+                            });
+                            if let Some((family, terminal)) = expected {
+                                let result =
+                                    result.expect("the classifier enables exactly one arm");
+                                assert_eq!(
+                                    result.transition,
+                                    transition(&format!(
+                                        "ClassifyImageOperationTerminal{family}{phase_name}"
+                                    ))
+                                );
+                                assert_eq!(
+                                    result.effects,
+                                    vec![KernelEffect {
+                                        variant: effect("ImageOperationTerminalClassified"),
+                                        fields: BTreeMap::from([
+                                            (
+                                                field("operation_id"),
+                                                KernelValue::String("image".into())
+                                            ),
+                                            (
+                                                field("terminal"),
+                                                named_variant(
+                                                    "RoutingImageTerminal",
+                                                    &format!("{terminal:?}")
+                                                )
+                                            ),
+                                            (
+                                                field("provider_text"),
+                                                named_variant(
+                                                    "RoutingProviderTextDisposition",
+                                                    &format!("{text:?}")
+                                                )
+                                            ),
+                                        ]),
+                                    }]
+                                );
+                                let native =
+                                    native.expect("native classifier keeps the prior outcome");
+                                assert!(
+                                    matches!(native.effects(), [Effect::ImageOperationTerminalClassified {
+                                    operation_id, terminal: actual, provider_text,
+                                }] if operation_id == "image" && *actual == terminal && *provider_text == text)
+                                );
+                            } else {
+                                assert!(
+                                    matches!(
+                                        result,
+                                        Err(TransitionRefusal::NoMatchingTransition { .. })
+                                    ),
+                                    "{result:?}"
+                                );
+                                assert!(
+                                    native.is_err(),
+                                    "previously refused input became accepted"
+                                );
+                                assert_eq!(authority.state(), &before);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 4536);
+}
+
+/// The released 0.9.21 dispatcher gave a nested operation's scoped conflict
+/// priority over either approval refusal. Preserve that answer while making
+/// the guards exclusive, including raw DSL inputs the runtime normally omits.
+#[test]
+fn image_admission_is_exclusive_and_preserves_dispatch_priority() {
+    use meerkat_machine_schema::catalog::dsl::meerkat_machine::{
+        AgentRuntimeId, FenceToken, Generation, MeerkatMachineAuthority as Authority,
+        MeerkatMachineEffect as Effect, MeerkatMachineInput as Input,
+        MeerkatMachineMutator as Mutator, MeerkatMachineSignal as Signal,
+        RoutingDenialReason as Denial, RoutingImageApprovalReason as Reason, RunId, SessionId,
+        SessionResidencyOwner,
+    };
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Exercise each admission input independently"
+    )]
+    fn request(
+        id: &str,
+        required: bool,
+        available: bool,
+        denied: bool,
+        reason: Option<Reason>,
+        scoped: bool,
+        detach: bool,
+        realtime: bool,
+    ) -> Input {
+        Input::BeginImageOperation {
+            operation_id: id.into(),
+            target_model: "image-model".into(),
+            target_realtime_capable: realtime,
+            requires_approval: required,
+            approval_available: available,
+            approval_denied: denied,
+            approval_reason: reason,
+            realtime_detach_allowed: detach,
+            requires_scoped_override: scoped,
+        }
+    }
+
+    fn seeded(phase_name: &str, baseline: bool, active: bool) -> Authority {
+        let mut authority = Authority::new();
+        authority
+            .apply_signal(Signal::Initialize)
+            .expect("initialize");
+        authority
+            .apply(Input::RegisterSession {
+                session_id: SessionId("session".into()),
+                runtime_epoch_id: None,
+                initial_run_start_holds: Default::default(),
+            })
+            .expect("register");
+        if baseline {
+            authority
+                .apply(Input::SetModelRoutingBaseline {
+                    baseline_model: "baseline".into(),
+                    realtime_capable: false,
+                })
+                .expect("baseline");
+        }
+        if active {
+            authority
+                .apply(request(
+                    "active", false, true, false, None, true, false, false,
+                ))
+                .expect("begin outer image");
+            authority
+                .apply(Input::ActivateImageOperationOverride {
+                    operation_id: "active".into(),
+                    target_model: "image-model".into(),
+                    target_realtime_capable: false,
+                })
+                .expect("activate outer image");
+        }
+        if phase_name != "Idle" {
+            authority
+                .apply(Input::PrepareBindings {
+                    agent_runtime_id: AgentRuntimeId("runtime".into()),
+                    fence_token: FenceToken(1),
+                    generation: Some(Generation(1)),
+                    runtime_epoch_id: None,
+                    session_id: SessionId("session".into()),
+                    residency_owner: SessionResidencyOwner::Session,
+                })
+                .expect("attach");
+        }
+        if phase_name == "Running" {
+            authority
+                .apply(Input::Prepare {
+                    session_id: SessionId("session".into()),
+                    run_id: RunId("run".into()),
+                })
+                .expect("prepare");
+        }
+        authority
+    }
+
+    let kernel = GeneratedMachineKernel::new(meerkat_machine());
+    let mut checked = 0;
+    for phase_name in ["Idle", "Attached", "Running"] {
+        // An active override needs a previously accepted plan and baseline.
+        for (baseline, active) in [(false, false), (true, false), (true, true)] {
+            for required in [false, true] {
+                for available in [false, true] {
+                    for denied in [false, true] {
+                        for reason in [None, Some(Reason::SafetyHold)] {
+                            for scoped in [false, true] {
+                                for detach in [false, true] {
+                                    for realtime in [false, true] {
+                                        checked += 1;
+                                        let expected = if active {
+                                            Some((
+                                                "ScopedConflict",
+                                                Some(Denial::ScopedOverrideConflict),
+                                            ))
+                                        } else if required && !available {
+                                            Some((
+                                                "ApprovalUnavailable",
+                                                Some(Denial::ApprovalRequiredButUnavailable),
+                                            ))
+                                        } else if required
+                                            && available
+                                            && denied
+                                            && reason.is_some()
+                                        {
+                                            Some((
+                                                "ApprovalDenied",
+                                                Some(Denial::DeniedDuringApproval),
+                                            ))
+                                        } else if baseline && (!required || (available && !denied))
+                                        {
+                                            Some(("Accepted", None))
+                                        } else {
+                                            None
+                                        };
+                                        let mut state =
+                                            kernel.initial_state().expect("initial oracle");
+                                        state.phase = phase(phase_name);
+                                        if baseline {
+                                            state.fields.insert(
+                                                field("model_routing_baseline_model"),
+                                                option_some(KernelValue::String("baseline".into())),
+                                            );
+                                        }
+                                        if active {
+                                            state.fields.insert(
+                                                field("model_routing_operation_override_id"),
+                                                option_some(KernelValue::String("active".into())),
+                                            );
+                                        }
+                                        let result = kernel.transition(
+                                            &state,
+                                            &KernelInput {
+                                                variant: input("BeginImageOperation"),
+                                                fields: BTreeMap::from([
+                                                    (
+                                                        field("operation_id"),
+                                                        KernelValue::String("probe".into()),
+                                                    ),
+                                                    (
+                                                        field("target_model"),
+                                                        KernelValue::String("image-model".into()),
+                                                    ),
+                                                    (
+                                                        field("target_realtime_capable"),
+                                                        KernelValue::Bool(realtime),
+                                                    ),
+                                                    (
+                                                        field("requires_approval"),
+                                                        KernelValue::Bool(required),
+                                                    ),
+                                                    (
+                                                        field("approval_available"),
+                                                        KernelValue::Bool(available),
+                                                    ),
+                                                    (
+                                                        field("approval_denied"),
+                                                        KernelValue::Bool(denied),
+                                                    ),
+                                                    (
+                                                        field("approval_reason"),
+                                                        reason.map_or(KernelValue::None, |_| {
+                                                            option_some(named_variant(
+                                                                "RoutingImageApprovalReason",
+                                                                "SafetyHold",
+                                                            ))
+                                                        }),
+                                                    ),
+                                                    (
+                                                        field("realtime_detach_allowed"),
+                                                        KernelValue::Bool(detach),
+                                                    ),
+                                                    (
+                                                        field("requires_scoped_override"),
+                                                        KernelValue::Bool(scoped),
+                                                    ),
+                                                ]),
+                                            },
+                                        );
+                                        let mut authority = seeded(phase_name, baseline, active);
+                                        let before = authority.state().clone();
+                                        let native = authority.apply(request(
+                                            "probe", required, available, denied, reason, scoped,
+                                            detach, realtime,
+                                        ));
+                                        if let Some((family, denial)) = expected {
+                                            let result = result.expect("exactly one enabled arm");
+                                            assert_eq!(
+                                                result.transition,
+                                                transition(&format!(
+                                                    "BeginImageOperation{family}{phase_name}"
+                                                ))
+                                            );
+                                            let native =
+                                                native.expect("native keeps released answer");
+                                            if let Some(denial) = denial {
+                                                assert!(
+                                                    matches!(native.effects().first(), Some(Effect::ImageOperationDenied { operation_id, reason }) if operation_id == "probe" && *reason == denial)
+                                                );
+                                                assert_eq!(
+                                                    authority
+                                                        .state()
+                                                        .model_routing_image_denials
+                                                        .get("probe"),
+                                                    Some(&denial)
+                                                );
+                                            } else {
+                                                assert!(
+                                                    matches!(native.effects().first(), Some(Effect::ImageOperationPhaseChanged { operation_id, .. }) if operation_id == "probe")
+                                                );
+                                                assert!(
+                                                    !authority
+                                                        .state()
+                                                        .model_routing_image_denials
+                                                        .contains_key("probe")
+                                                );
+                                            }
+                                            assert_eq!(
+                                                authority
+                                                    .state()
+                                                    .model_routing_operation_override_id,
+                                                before.model_routing_operation_override_id
+                                            );
+                                            if active {
+                                                assert!(
+                                                    !authority
+                                                        .state()
+                                                        .model_routing_approval_phases
+                                                        .contains_key("probe")
+                                                );
+                                            }
+                                        } else {
+                                            assert!(
+                                                matches!(
+                                                    result,
+                                                    Err(
+                                                        TransitionRefusal::NoMatchingTransition { .. }
+                                                    )
+                                                ),
+                                                "{result:?}"
+                                            );
+                                            assert!(native.is_err());
+                                            assert_eq!(authority.state(), &before);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 1152);
+}
+
+/// The released 0.9.21 priority table, including states accepted by recovery
+/// but unreachable from Init (notably a consumed token without its map entry).
+/// Reachability is checked separately by the original-lifecycle TLC witness.
+#[test]
+fn live_token_admission_preserves_released_priority_for_recovered_states() {
+    use meerkat_machine_schema::catalog::dsl::meerkat_machine::{
+        AgentRuntimeId, FenceToken, Generation, MeerkatMachineAuthority as Authority,
+        MeerkatMachineEffect as Effect, MeerkatMachineInput as Input,
+        MeerkatMachineMutator as Mutator, MeerkatMachineSignal as Signal,
+        MeerkatMachineTransitionError as Error, RunId, SessionId, SessionResidencyOwner,
+    };
+
+    fn seeded(phase_name: &str) -> Authority {
+        let mut authority = Authority::new();
+        authority
+            .apply_signal(Signal::Initialize)
+            .expect("initialize");
+        authority
+            .apply(Input::RegisterSession {
+                session_id: SessionId("session".into()),
+                runtime_epoch_id: None,
+                initial_run_start_holds: Default::default(),
+            })
+            .expect("register");
+        if matches!(phase_name, "Attached" | "Running") {
+            authority
+                .apply(Input::PrepareBindings {
+                    agent_runtime_id: AgentRuntimeId("runtime".into()),
+                    fence_token: FenceToken(1),
+                    generation: Some(Generation(1)),
+                    runtime_epoch_id: None,
+                    session_id: SessionId("session".into()),
+                    residency_owner: SessionResidencyOwner::Session,
+                })
+                .expect("attach");
+        }
+        if phase_name == "Running" {
+            authority
+                .apply(Input::Prepare {
+                    session_id: SessionId("session".into()),
+                    run_id: RunId("run".into()),
+                })
+                .expect("prepare");
+        } else if phase_name == "Retired" {
+            authority
+                .apply(Input::Retire {
+                    session_id: SessionId("session".into()),
+                })
+                .expect("retire");
+        } else if phase_name == "Stopped" {
+            authority.apply(Input::RuntimeExecutorExited).expect("exit");
+        }
+        authority
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct Case {
+        binding: u8,
+        token_channel: Option<&'static str>,
+        consumed: bool,
+        expires: Option<u64>,
+        token: &'static str,
+        observed: u64,
+    }
+    impl Case {
+        // Independent, ordered decisions from the two released family blocks
+        // at v0.9.21 (2e50403ccad6a23cc74bc564b6cd5761fc77eecd).
+        fn released_answer(self) -> Option<&'static str> {
+            let known = self.token_channel.is_some();
+            let channel_matches = self.token_channel == Some("channel");
+            let valid = !self.token.is_empty() && self.observed > 0;
+            let unexpired = self.expires.is_some_and(|expiry| self.observed <= expiry);
+            if valid && self.binding == 3 && channel_matches && !self.consumed && unexpired {
+                Some("Accepted")
+            } else if self.observed > 0
+                && self.binding != 3
+                && (!known || (channel_matches && !self.consumed && unexpired))
+            {
+                Some("ChannelNotBound")
+            } else if self.observed > 0 && self.binding == 3 && !known {
+                Some("TokenNotFound")
+            } else if valid && self.consumed {
+                Some("TokenAlreadyConsumed")
+            } else if valid && known && !channel_matches {
+                Some("TokenChannelMismatch")
+            } else if valid
+                && channel_matches
+                && self.expires.is_some_and(|expiry| self.observed > expiry)
+            {
+                Some("TokenExpired")
+            } else {
+                None
+            }
+        }
+    }
+    let mut cases = Vec::new();
+    for binding in 0..4 {
+        for token_channel in [None, Some("channel"), Some("other")] {
+            for consumed in [false, true] {
+                for expires in [None, Some(2), Some(4)] {
+                    for token in ["token", ""] {
+                        for observed in [0, 2, 3, 4] {
+                            cases.push(Case {
+                                binding,
+                                token_channel,
+                                consumed,
+                                expires,
+                                token,
+                                observed,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let kernel = GeneratedMachineKernel::new(meerkat_machine());
+    let mut checked = 0;
+    for phase_name in ["Idle", "Attached", "Running", "Retired", "Stopped"] {
+        let base = seeded(phase_name);
+        for transport in ["webrtc", "websocket"] {
+            let family = if transport == "webrtc" {
+                "ResolveLiveWebrtcAnswerAdmission"
+            } else {
+                "ResolveLiveWebsocketTokenAdmission"
+            };
+            for &case in &cases {
+                let mut state = base.state().clone();
+                let mut oracle = kernel.initial_state().expect("oracle state");
+                oracle.phase = phase(phase_name);
+                for (flag, name, key, value) in [
+                    (1, "live_active_channel_by_session", "session", "channel"),
+                    (2, "live_channel_session_by_channel", "channel", "session"),
+                ] {
+                    if case.binding & flag != 0 {
+                        if flag == 1 {
+                            state
+                                .live_active_channel_by_session
+                                .insert(key.into(), value.into());
+                        } else {
+                            state
+                                .live_channel_session_by_channel
+                                .insert(key.into(), value.into());
+                        }
+                        oracle.fields.insert(
+                            field(name),
+                            KernelValue::Map(BTreeMap::from([(
+                                KernelValue::String(key.into()),
+                                KernelValue::String(value.into()),
+                            )])),
+                        );
+                    }
+                }
+                let (channels, expiries, consumed) = if transport == "webrtc" {
+                    (
+                        &mut state.live_webrtc_token_channel_by_token,
+                        &mut state.live_webrtc_token_expires_at_ms_by_token,
+                        &mut state.live_webrtc_consumed_tokens,
+                    )
+                } else {
+                    (
+                        &mut state.live_websocket_token_channel_by_token,
+                        &mut state.live_websocket_token_expires_at_ms_by_token,
+                        &mut state.live_websocket_consumed_tokens,
+                    )
+                };
+                if let Some(channel) = case.token_channel {
+                    channels.insert(case.token.into(), channel.into());
+                    oracle.fields.insert(
+                        field(&format!("live_{transport}_token_channel_by_token")),
+                        KernelValue::Map(BTreeMap::from([(
+                            KernelValue::String(case.token.into()),
+                            KernelValue::String(channel.into()),
+                        )])),
+                    );
+                }
+                if let Some(expiry) = case.expires {
+                    expiries.insert(case.token.into(), expiry);
+                    oracle.fields.insert(
+                        field(&format!("live_{transport}_token_expires_at_ms_by_token")),
+                        KernelValue::Map(BTreeMap::from([(
+                            KernelValue::String(case.token.into()),
+                            KernelValue::U64(expiry),
+                        )])),
+                    );
+                }
+                if case.consumed {
+                    consumed.insert(case.token.into());
+                    oracle.fields.insert(
+                        field(&format!("live_{transport}_consumed_tokens")),
+                        KernelValue::Set(std::collections::BTreeSet::from([KernelValue::String(
+                            case.token.into(),
+                        )])),
+                    );
+                }
+                // No new invariant may reject previously recoverable token state.
+                let mut authority = Authority::recover_from_state(state.clone())
+                    .expect("recovery boundary unchanged");
+                let request = if transport == "webrtc" {
+                    Input::ResolveLiveWebrtcAnswerAdmission {
+                        session_id: "session".into(),
+                        channel_id: "channel".into(),
+                        token: case.token.into(),
+                        observed_at_ms: case.observed,
+                    }
+                } else {
+                    Input::ResolveLiveWebsocketTokenAdmission {
+                        session_id: "session".into(),
+                        channel_id: "channel".into(),
+                        token: case.token.into(),
+                        observed_at_ms: case.observed,
+                    }
+                };
+                let outcome = kernel.transition(
+                    &oracle,
+                    &KernelInput {
+                        variant: input(family),
+                        fields: BTreeMap::from([
+                            (field("session_id"), KernelValue::String("session".into())),
+                            (field("channel_id"), KernelValue::String("channel".into())),
+                            (field("token"), KernelValue::String(case.token.into())),
+                            (field("observed_at_ms"), KernelValue::U64(case.observed)),
+                        ]),
+                    },
+                );
+                let native = authority.apply(request);
+                let label = format!("{phase_name}/{transport}/{case:?}");
+                if let Some(answer) = case.released_answer() {
+                    let outcome = outcome.unwrap_or_else(|error| panic!("{label}: {error}"));
+                    assert_eq!(
+                        outcome.transition,
+                        transition(&format!("{family}{answer}{phase_name}")),
+                        "{label}"
+                    );
+                    let native = native.unwrap_or_else(|error| panic!("{label}: {error}"));
+                    assert_eq!(native.effects().len(), 1, "{label}");
+                    let (session, channel, token, admitted, rejection, public, sequence) =
+                        match &native.effects()[0] {
+                            Effect::LiveWebrtcAnswerAdmissionResolved {
+                                session_id,
+                                channel_id,
+                                token,
+                                admitted,
+                                rejection,
+                                public_error_class,
+                                sequence,
+                            } => (
+                                session_id,
+                                channel_id,
+                                token,
+                                *admitted,
+                                rejection.map(|r| format!("{r:?}")),
+                                public_error_class.map(|class| format!("{class:?}")),
+                                *sequence,
+                            ),
+                            Effect::LiveWebsocketTokenAdmissionResolved {
+                                session_id,
+                                channel_id,
+                                token,
+                                admitted,
+                                rejection,
+                                public_error_class,
+                                sequence,
+                            } => (
+                                session_id,
+                                channel_id,
+                                token,
+                                *admitted,
+                                rejection.map(|r| format!("{r:?}")),
+                                public_error_class.map(|class| format!("{class:?}")),
+                                *sequence,
+                            ),
+                            other => panic!("{label}: unexpected effect {other:?}"),
+                        };
+                    assert_eq!(
+                        (session.as_str(), channel.as_str(), token.as_str()),
+                        ("session", "channel", case.token)
+                    );
+                    assert_eq!(admitted, answer == "Accepted", "{label}");
+                    assert_eq!(
+                        rejection.as_deref(),
+                        (answer != "Accepted").then_some(answer),
+                        "{label}"
+                    );
+                    assert_eq!(
+                        public.as_deref(),
+                        (answer != "Accepted").then_some(if transport == "webrtc" {
+                            "InvalidParams"
+                        } else {
+                            "InvalidToken"
+                        })
+                    );
+                    assert_eq!(sequence, 1);
+                    let (counter, consumed) = if transport == "webrtc" {
+                        (
+                            &mut state.live_webrtc_answer_admission_sequence,
+                            &mut state.live_webrtc_consumed_tokens,
+                        )
+                    } else {
+                        (
+                            &mut state.live_websocket_token_admission_sequence,
+                            &mut state.live_websocket_consumed_tokens,
+                        )
+                    };
+                    *counter += 1;
+                    if matches!(answer, "Accepted" | "TokenChannelMismatch" | "TokenExpired") {
+                        consumed.insert(case.token.into());
+                    }
+                    assert_eq!(
+                        authority.state(),
+                        &state,
+                        "only the released counter/consumption effects: {label}"
+                    );
+                } else {
+                    assert!(
+                        matches!(outcome, Err(TransitionRefusal::NoMatchingTransition { .. })),
+                        "{label}: {outcome:?}"
+                    );
+                    let absent_expiry = case.expires.is_none()
+                        && case.token_channel == Some("channel")
+                        && !case.consumed
+                        && case.observed > 0
+                        && (!case.token.is_empty() || case.binding != 3);
+                    if absent_expiry {
+                        assert!(
+                            matches!(native, Err(Error::AbsentMapKey { .. })),
+                            "{label}: {native:?}"
+                        );
+                    } else {
+                        assert!(
+                            matches!(native, Err(Error::GuardRejected { .. })),
+                            "{label}: {native:?}"
+                        );
+                    }
+                    assert_eq!(
+                        authority.state(),
+                        &state,
+                        "refusal changes no state: {label}"
+                    );
+                }
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 5760);
+}

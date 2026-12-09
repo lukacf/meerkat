@@ -280,6 +280,25 @@ the gating state follow the metadata store the same way: durable for
 `meta_gateway` with persistent sessions, kept for the process otherwise.
 Both reads report it as `retention`.
 
+### Session history during an active run
+
+A message or notice delivered during a run can be appended at a round
+boundary. In 0.9.21, background history reads asked the runtime store about
+every recorded append again. On main after 0.9.21, only unresolved appends
+need that lookup. Once a read sees a terminal input whose completion is
+finalized, its notice stays settled while the runtime remains registered
+and the member holds that session. A later failed lookup does not make it
+provisional again.
+
+Background reads for one session run one at a time, with at most one more
+pass queued. After a pass, the normal delay before another is four times the
+duration of the last pass, capped at five seconds. Consecutive retries because
+the Console log changed back off up to thirty seconds. These are delays
+between reads, not a deadline for a message to appear or for a tool round
+to finish. A restart still needs a first scan, evicted histories can be
+scanned again, and each pass still assembles the settled entries for its
+notice snapshots.
+
 ## Layout
 
 The console uses a configurable workbench layout built on the shared `ConsoleWorkbench` component:
@@ -660,12 +679,36 @@ calls a set timed out by the browser's clock.
 | **Sending** | Your answers, or your dismissal, are on their way; both buttons are disabled |
 | **Answered** ("Your answers were sent to" the agent, "which continues with them.") | The gateway confirmed your answers; the card lists what was chosen for each question |
 | **Dismissed** ("Dismissed: no answer is coming, and" the agent "was told so.") | The gateway confirmed your dismissal |
-| **Not accepted**, with one sentence that says why and what to do | The reply did not reach the agent and the set is still listed. You can change the answers and send again as soon as the card offers Send: at once, except after "only a signed-in person can answer" and "you no longer have permission", when every card stays locked until the Console has read the questions again (its next successful read; it reads every 15 seconds while the page is visible). The sentences: the questions changed after you opened them (read them again, then answer); you are not one of the people who can answer this question; only a signed-in person can answer (sign in as yourself, then send again); you no longer have permission to answer questions here (ask an administrator for the permission to decide); this browser is now signed in as someone else, or your sign-in ended (nothing was changed); the reply was not accepted and nothing was changed (the request was stopped before the gateway took it up: sign in again if you are asked to, then send again); the gateway did not accept the reply (its own sentence is under **Details**) or did not take it (the kind of its refusal is under **Details**) |
+| **Not accepted**, with one sentence that says why and what to do | The reply did not reach the agent and the set is still listed. You can change the answers and send again as soon as the card offers Send: at once, except after "only a signed-in person can answer" and "you no longer have permission", when every card stays locked until the Console has read the questions again (its next successful read; it reads every 15 seconds while the page is visible). The sentences: part of the reply was not accepted (the gateway named the part at fault: [correct it and send again](#correcting-an-answer)); the questions changed after you opened them (read them again, then answer); you are not one of the people who can answer this question; only a signed-in person can answer (sign in as yourself, then send again); you no longer have permission to answer questions here (ask an administrator for the permission to decide); this browser is now signed in as someone else, or your sign-in ended (nothing was changed); the reply was not accepted and nothing was changed (the request was stopped before the gateway took it up: sign in again if you are asked to, then send again); the gateway did not accept the reply (its own sentence is under **Details**) or did not take it (the kind of its refusal is under **Details**) |
 | **Not confirmed** | The gateway's answer was lost: the Console could not confirm that your answer, or your dismissal, arrived. If the question is still listed after the next refresh, send or dismiss it again. A retry that is stopped before the gateway takes it up leaves the card as it is: it says nothing about the first reply, which may have arrived. A caller who can no longer reply on the card is told why instead |
 | **May be out of date** | The list is not current. Either a read failed ("The Console could not read the questions again just now ... It keeps trying"), or no list was read for a while, as while a reply is on its way or when the tab just came back ("The Console has not read the questions for a while ... It is reading them again"). A caller who can answer is told they can once it has |
 | **Sign in to answer** | The caller is not a signed-in person: the questions are shown and nothing can be sent. Sign in as yourself |
 | **No permission** | The gateway said you may no longer decide: no card offers Send until the Console has read the questions again. Ask an administrator for the permission to decide |
 | **Read only** | Your access to this Console is read-only: you can read the questions but not answer them |
+
+#### Correcting an answer
+
+A reply the gateway does not take because of one answer does not end the
+question set, and there is nothing to start again. The gateway names the
+answer at fault, and the card marks that question: what to correct stands
+under its prompt (for example "This choice is not one of the question's
+choices. Pick one of them, then send again." or "The written reply is too
+long: it may hold at most 280 bytes. Shorten it, then send again."), the
+question's choices are outlined, and the focus moves to the answer.
+Everything you picked and wrote stays on the card. Changing the marked
+answer removes the mark, and **Send answers** sends the corrected reply for
+the same request. The agent is told once, with the answers the gateway took.
+
+The mark is on the card the reply was sent from, and on any other card of
+the same set that holds the same answer. When the gateway names a part of
+the reply that is not the answer to a question the card shows, no question
+is marked: the card says that part of the reply was not accepted, and the
+gateway's own sentence is under **Details**. A part or a rule this Console
+does not know by name, as a later gateway may write, is shown as a reply
+the gateway did not accept, with its sentence under **Details**: no question
+is marked, and you can change the answers and send again. A set that closed
+or timed out while you were answering is never shown this way: its card
+leaves, with the line that says so (below).
 
 A set the gateway no longer lists leaves the screen with everything of it,
 whatever the reason: the Console keeps none of its text. Where its card was,
@@ -1854,6 +1897,14 @@ Primary RPC methods on `/console/rpc`:
   writes its tool record, with the result and error codes of the stdio
   gateway's [`meta/identity/warm`](/api/rpc#meta%2Fidentity%2Fwarm). Gated by the
   `agent.respawn` action.
+- `meta/identity/launch_preview` - a preview, which promises nothing about a
+  later start, of what the next start of the mob would do with each listed
+  agent the caller may view (create it, keep it or change its role) and of
+  where each one's session stands, read without starting anything
+  (`agent.view`). An agent the caller is not shown is not in the answer, and
+  the revision of the stored definition is answered to an administrator
+  only. See
+  [`meta/identity/launch_preview`](/api/rpc#meta%2Fidentity%2Flaunch_preview).
 - `meta/retire`, `meta/respawn`, `meta/reset`, and `meta/reset_all` -
   operator lifecycle actions. Known issue, noted 2026-11-13: on Meta 0.9.9 through 0.9.14, respawning an identity on a gateway that keeps its state on disk, or on an embedding host that keeps its state on disk and uses identities, can destroy the mobs it created and its delegates. See the
   [known issue on the Meta 0.9.14 release page](https://github.com/lukacf/meerkat/releases/tag/meta-v0.9.14)

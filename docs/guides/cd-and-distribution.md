@@ -567,8 +567,9 @@ the planner or a module it imports, `ci/products.json`, the non-Rust reader
 inventory or `ci.yml`, or that adds or deletes a package manifest, needs a
 green run, and so does every release whose product is Connect. A run that
 concluded cancelled is judged the same way when it has that attestation (a
-row that reached its time cap leaves such a run), while a run cancelled
-before its gate wrote none and never counts. Meta's gate
+row that reached its time cap leaves such a run), while an attempt cancelled
+before its gate wrote none and never counts; a later attempt whose gate ran
+is judged on its own attestation. Meta's gate
 and its candidate collection, promotion and recovery apply the same reader
 for Meta, each on the CI attempt it bound.
 A release-projection run (plan mode
@@ -584,8 +585,9 @@ BuildBuddy-plus-dense-Mob attestations; the current producer does not emit
 those formats.
 Manual recovery dispatches still require exact-main CI (for a
 maintenance release, the push CI on its release branch) for the
-selected release commit: a successful run, or a failed one the product-scoped
-evidence accepts for Core as above (a dispatch does not verify the retained
+selected release commit: a successful run, or a failed one, or one that
+concluded cancelled at a row's time cap, that the product-scoped evidence
+accepts for Core as above (a dispatch does not verify the retained
 attestation again). When release validation applies, the dispatch runs
 the selected validation lane directly rather than requiring a retained **CI**
 attestation artifact. Narrow `assets`,
@@ -644,7 +646,8 @@ head, which never reaches `main` before the tag.
 - A push to `release/<version>` writes the exact-tree CI attestation and,
   for a `Cargo.toml` or `CHANGELOG.md` change, the readiness push evidence,
   as a push to `main` does. `require_ci_green` accepts a successful push run
-  (or a failed one the product-scoped evidence accepts for Core)
+  (or a failed one, or one that concluded cancelled at a row's time cap,
+  that the product-scoped evidence accepts for Core)
   of `ci.yml` at exactly the release commit on `main` or on
   `release/<version>`, where `<version>` is the checked-out workspace version
   the tag is bound to, and requires the verified attestation's ref to be
@@ -758,7 +761,9 @@ release jobs run no
 rust-cache step, `build-windows-cross` restores the Windows SDK cache only
 for a caller that saves it (release.yml does not), the BuildBuddy release
 jobs pass `repository-cache: "false"` and the full-graph validation
-passes `buildbuddy.yml` `repository_cache: "false"`.
+passes `buildbuddy.yml` `repository_cache: ${{ 'false' }}` (an expression,
+so that the input, whose type is string, gets a string under every reading
+of the value).
 No workflow saves that cache on a dispatch-like run either
 (`release-binaries-check.yml` and `release-turbo-s.yml` only restore it).
 The doctor reads release.yml, the local actions it calls and, with the

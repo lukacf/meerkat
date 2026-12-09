@@ -23,6 +23,52 @@ const MOB_COMMAND_CHANNEL_CAPACITY: usize = 4096;
 pub(super) const RECOVERED_PHASE_INTENT_FIRST_ATTEMPT_WAIT: std::time::Duration =
     std::time::Duration::from_secs(5);
 
+/// The pause after the first failed try of a host revoke that a restart
+/// found unfinished and took up again.
+#[cfg(feature = "runtime-adapter")]
+const RECOVERED_HOST_REVOCATION_FIRST_PAUSE: std::time::Duration =
+    std::time::Duration::from_millis(25);
+
+/// The longest pause between two tries of such a revoke, for every failure
+/// but the one below.
+#[cfg(feature = "runtime-adapter")]
+const RECOVERED_HOST_REVOCATION_PAUSE_CAP: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The longest pause between two tries of such a revoke while the host's
+/// address takes no connection. Each try holds the mob's actor for as long
+/// as its dial lasts: a refused dial returns at once, and a dial that hangs
+/// is cut by the send's wait (30 seconds, the default `ack_timeout_secs`,
+/// which the bridge's own comms runtime is always built with). At a minute
+/// a host whose dials hang holds the actor at most a third of the time, and
+/// a host that came back is revoked within a minute with nobody asking; a
+/// `revoke_host` call revokes it at once.
+#[cfg(feature = "runtime-adapter")]
+const RECOVERED_HOST_REVOCATION_UNREACHABLE_PAUSE_CAP: std::time::Duration =
+    std::time::Duration::from_mins(1);
+
+/// The pause after a failed try of a recovered host revoke. The first
+/// failure waits [`RECOVERED_HOST_REVOCATION_FIRST_PAUSE`], and each later
+/// one twice the pause before it, up to the cap of the failure it follows:
+/// a host whose address takes no connection is tried less and less often,
+/// down to once a minute, and any other failure is back at the two-second
+/// cap at once.
+#[cfg(feature = "runtime-adapter")]
+fn recovered_host_revocation_pause(
+    previous: Option<std::time::Duration>,
+    error: &MobError,
+) -> std::time::Duration {
+    let cap = if matches!(error, MobError::HostUnreachable { .. }) {
+        RECOVERED_HOST_REVOCATION_UNREACHABLE_PAUSE_CAP
+    } else {
+        RECOVERED_HOST_REVOCATION_PAUSE_CAP
+    };
+    previous
+        .map_or(RECOVERED_HOST_REVOCATION_FIRST_PAUSE, |previous| {
+            previous.saturating_mul(2)
+        })
+        .min(cap)
+}
+
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 type RuntimeStartFuture = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<MobHandle, MobError>> + Send + 'static>,
@@ -878,6 +924,130 @@ pub fn start_admitted_destroy_custody() -> (
         StartAdmittedDestroyCustody { _release: release },
         StartAdmittedDestroyCustodyWatch { released },
     )
+}
+
+/// How a create that destroys what it created ended without a mob
+/// ([`MobBuilder::create_or_destroy`]).
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct MobCreateFailure {
+    /// Why the create failed.
+    pub error: MobError,
+    /// `None`: the storage holds no mob of this create. Either the create
+    /// failed before it wrote the mob's creation, or it destroyed the mob it
+    /// had created. `Some`: the create wrote the mob's creation and could
+    /// not destroy the mob again, for the reason given. The storage then
+    /// still holds the mob, exactly as after a failed
+    /// [`MobBuilder::create`]: [`MobBuilder::resume`] starts it, and it
+    /// resumes at the next start of a host that restores its stores.
+    pub creation_kept: Option<MobError>,
+}
+
+/// What a teardown of a mob needs whose create failed after it wrote the
+/// mob's creation: the storage the mob is in and the services its resume is
+/// built with, as the create held them.
+#[cfg(feature = "runtime-adapter")]
+struct UnstartedCreation {
+    mob_id: MobId,
+    storage: MobStorage,
+    session_service: Arc<dyn MobSessionService>,
+    runtime_adapter: RuntimeAdapterOption,
+    allow_ephemeral_sessions: bool,
+    controlling_acceptor: Option<ControllingAcceptorConfig>,
+}
+
+/// Where a create leaves its [`UnstartedCreation`], in the step that writes
+/// the mob's creation.
+#[cfg(feature = "runtime-adapter")]
+type UnstartedCreationSlot = Arc<std::sync::Mutex<Option<UnstartedCreation>>>;
+
+#[cfg(feature = "runtime-adapter")]
+impl UnstartedCreation {
+    /// Destroy the mob: resume it only to tear it down, with its destroy
+    /// admitted before anything of it starts, run that destroy, and wait
+    /// for its actor to end. The host's activation hook is not asked: the
+    /// mob is not activated. `Ok` says the storage holds no mob any more
+    /// (an empty log and a finalized creation record, as after any
+    /// destroy).
+    async fn destroy(self) -> Result<(), MobError> {
+        let Self {
+            mob_id,
+            storage,
+            session_service,
+            runtime_adapter,
+            allow_ephemeral_sessions,
+            controlling_acceptor,
+        } = self;
+        let (custody, custody_watch) = start_admitted_destroy_custody();
+        let mut builder = MobBuilder::for_resume(storage)
+            .with_session_service(session_service)
+            .allow_ephemeral_sessions(allow_ephemeral_sessions)
+            .admit_destroy_before_start(
+                crate::control_policy::CommandAuthority::principal(
+                    crate::control_policy::MobControlPrincipal::Owner,
+                ),
+                custody_watch,
+            );
+        if let Some(adapter) = runtime_adapter {
+            builder = builder.with_runtime_adapter(adapter);
+        }
+        if let Some(acceptor) = controlling_acceptor {
+            builder = builder.with_controlling_acceptor(acceptor);
+        }
+        let handle = builder.resume().await?;
+        let destroyed = handle.destroy().await;
+        // Released on every path: what a destroy left undone is the
+        // resumed actor's own retry's from here.
+        drop(custody);
+        let mut actor_task = handle.actor_task_watch();
+        drop(handle);
+        match destroyed {
+            Ok(_) => {
+                // The actor answers first and drops its stores afterwards:
+                // the caller may remove the store's files once this returns.
+                let ended = actor_task.wait().await;
+                if ended != super::handle::MobActorTaskWait::Returned {
+                    tracing::warn!(
+                        mob_id = %mob_id,
+                        ?ended,
+                        "the actor of a destroyed mob, whose create failed, did not end in time"
+                    );
+                }
+                Ok(())
+            }
+            Err(super::handle::MobDestroyError::Mob(error)) => Err(error),
+            Err(other) => Err(MobError::Internal(format!(
+                "the destroy of mob '{mob_id}', whose create failed, did not complete: {other}"
+            ))),
+        }
+    }
+}
+
+/// The supervisor authority of a create, settled before the create writes
+/// anything ([`MobBuilder::prepare_supervisor_authority_for_create`]).
+#[cfg(feature = "runtime-adapter")]
+enum CreateSupervisorAuthority {
+    /// The store already holds the mob id's record (a store kept from an
+    /// earlier mob): it is recovered into the create's authority.
+    Stored(crate::store::SupervisorAuthorityRecord),
+    /// A record generated for this create, with the copy of the create's
+    /// authority that provisions it. Neither is written or adopted before
+    /// the mob's creation is.
+    Prepared {
+        record: crate::store::SupervisorAuthorityRecord,
+        provisioned: Box<crate::machines::mob_machine::MobMachineAuthority>,
+        persistence_authority: crate::store::SupervisorAuthorityPersistenceAuthority,
+    },
+}
+
+#[cfg(feature = "runtime-adapter")]
+impl CreateSupervisorAuthority {
+    /// The record the create's supervisor bridge runs under.
+    fn record(&self) -> &crate::store::SupervisorAuthorityRecord {
+        match self {
+            Self::Stored(record) | Self::Prepared { record, .. } => record,
+        }
+    }
 }
 
 /// Builder for creating or resuming a mob.
@@ -9074,7 +9244,9 @@ impl MobBuilder {
     }
 
     /// Bind create-time owner bridge-session lifecycle through generated
-    /// `MobMachine` authority.
+    /// `MobMachine` authority. The create writes the binding with the mob's
+    /// creation, in one step of the storage: it leaves the creation with
+    /// its owner binding, or neither.
     #[doc(hidden)]
     pub fn with_owner_bridge_session_create_authority(
         mut self,
@@ -9763,11 +9935,83 @@ impl MobBuilder {
     }
 
     /// Create the mob: emit MobCreated event, start the actor, return handle.
+    ///
+    /// What a failed create leaves in the storage depends on how far it
+    /// came. Everything that can refuse the create without the mob's store
+    /// is asked first: the definition, the host's services, and the
+    /// supervisor's participant name, which a live mob under the same id
+    /// holds. A create refused there has written nothing. Once the mob's
+    /// creation is written (its first event, its creation record and, for a
+    /// mob bound to an owner session, that binding, all in one step), the
+    /// mob exists in the storage. A create that fails after that
+    /// step (the host's activation hook refuses, a store write fails) is
+    /// answered its error and leaves the mob created and not started: a
+    /// retry of `create` over the same storage is refused because the
+    /// storage holds a mob, [`Self::resume`] starts that mob, and a host
+    /// that restores its stores at start resumes it. A caller that wants a
+    /// failed create to leave no mob behind uses
+    /// [`Self::create_or_destroy`].
     #[cfg(feature = "runtime-adapter")]
     pub async fn create(self) -> Result<MobHandle, MobError> {
         #[cfg(test)]
         self.bind_member_comms_identity_root_for_test();
-        Self::create_boxed(self).await
+        Self::create_boxed(self, UnstartedCreationSlot::default()).await
+    }
+
+    /// [`Self::create`], except that a create which fails after it wrote
+    /// the mob's creation destroys that mob again before it answers: the
+    /// mob is resumed only to be torn down, with its destroy admitted before
+    /// anything of it starts, through the same destroy a running mob takes.
+    /// The host's activation hook is not asked for that teardown. Afterwards
+    /// the storage holds no mob, a later create over it succeeds, and
+    /// nothing resumes from it.
+    ///
+    /// The failure says which of the two it left
+    /// ([`MobCreateFailure::creation_kept`]). When the destroy itself could
+    /// not complete, the mob is still in the storage, as after a failed
+    /// [`Self::create`], and the caller decides what to do with that
+    /// storage.
+    ///
+    /// A process that ends between the write of the creation and the answer
+    /// destroys nothing: the mob is in the storage, as it is for
+    /// [`Self::create`].
+    #[cfg(feature = "runtime-adapter")]
+    pub async fn create_or_destroy(self) -> Result<MobHandle, MobCreateFailure> {
+        #[cfg(test)]
+        self.bind_member_comms_identity_root_for_test();
+        let unstarted = UnstartedCreationSlot::default();
+        let error = match Self::create_boxed(self, Arc::clone(&unstarted)).await {
+            Ok(handle) => return Ok(handle),
+            Err(error) => error,
+        };
+        let unstarted = unstarted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let creation_kept = match unstarted {
+            // The create failed before it wrote the mob's creation.
+            None => None,
+            Some(unstarted) => {
+                let mob_id = unstarted.mob_id.clone();
+                let kept = meerkat_runtime::stack_relief::box_in_own_frame(|| unstarted.destroy())
+                    .await
+                    .err();
+                if let Some(kept) = &kept {
+                    tracing::error!(
+                        mob_id = %mob_id,
+                        create_error = %error,
+                        error = %kept,
+                        "a failed mob create could not destroy the mob it had created; the \
+                         storage still holds the mob"
+                    );
+                }
+                kept
+            }
+        };
+        Err(MobCreateFailure {
+            error,
+            creation_kept,
+        })
     }
 
     /// Test seam: hand the members' session-scoped comms identity root to
@@ -9792,9 +10036,13 @@ impl MobBuilder {
     // dispatch. The generated machine authority and runtime bootstrap make the
     // un-erased debug future large enough to exhaust a production-size worker
     // stack before its first suspension point.
+    //
+    // `unstarted` is filled in the step that writes the mob's creation: a
+    // create that fails after it leaves there what a teardown of the mob it
+    // created needs ([`Self::create_or_destroy`]).
     #[cfg(feature = "runtime-adapter")]
     #[inline(never)]
-    fn create_boxed(builder: Self) -> RuntimeStartFuture {
+    fn create_boxed(builder: Self, unstarted: UnstartedCreationSlot) -> RuntimeStartFuture {
         Box::pin(async move {
             let MobBuilder {
                 mode,
@@ -9940,36 +10188,74 @@ impl MobBuilder {
                 "create_seal_generation_highwater",
             )?;
 
-            // The creator's claim verifier before anything else durable: a
-            // store that already holds one for the id (an earlier mob's,
-            // whose store was kept) refuses the create before it writes an
-            // event. A create that fails after writing it deletes it again
-            // (below), so a retry of the id on this store records its own.
-            let mut claim_verifier_cleanup = None;
-            if let Some(verifier) = callback_claim_verifier.as_ref() {
-                if !storage
-                    .runtime_metadata
-                    .put_callback_claim_verifier_if_absent(&definition.id, verifier)
-                    .await?
-                {
-                    return Err(MobError::Internal(format!(
-                        "the store of mob '{}' already holds a callback claim verifier, from an \
-                         earlier mob under this id",
-                        definition.id
-                    )));
-                }
-                claim_verifier_cleanup =
-                    Some((storage.runtime_metadata.clone(), definition.id.clone()));
-            }
+            // What can refuse the create without the mob's store is asked
+            // before the create writes anything. The supervisor's
+            // participant name is the last of it: a live mob under the same
+            // id holds that name, and the create is then refused with
+            // nothing written. The bridge that claims the name runs under
+            // the supervisor authority the mob will have: the record a kept
+            // store already holds, or one generated here and written only
+            // once the mob's creation is.
+            let supervisor = Self::prepare_supervisor_authority_for_create(
+                &storage.runtime_metadata,
+                &definition.id,
+                &mut dsl_authority,
+            )
+            .await?;
+            let supervisor_bridge = Arc::new(
+                MobSupervisorBridge::new_with_controlling_acceptor(
+                    &definition.id,
+                    supervisor.record().clone(),
+                    definition
+                        .backend
+                        .external
+                        .as_ref()
+                        .and_then(|external| external.supervisor_bridge.clone()),
+                    controlling_acceptor.clone(),
+                )
+                .await?,
+            );
+            // From here every failure gives the name up again before the
+            // create answers it.
+            #[cfg(not(target_arch = "wasm32"))]
+            let supervisor_startup_guard =
+                SupervisorBridgeStartupGuard::new(Arc::clone(&supervisor_bridge));
+
+            // The creator's claim verifier is the first thing the create
+            // writes: a store that already holds one for the id (an earlier
+            // mob's, whose store was kept) refuses the create before it
+            // writes an event. A create that fails after writing it deletes
+            // it again (below), so a retry of the id on this store records
+            // its own.
+            let claim_verifier_written = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let claim_verifier_store = storage.runtime_metadata.clone();
+            let claim_verifier_mob_id = definition.id.clone();
 
             // The incarnation this create starts, minted once here: the mob's
             // creation record keeps it, and every resume of the mob reads it
             // back instead of minting another.
             let incarnation = meerkat_core::service::MobIncarnationId::mint();
             let provenance = provenance.unwrap_or(crate::MobProvenance::Host);
+            let wrote_claim_verifier = Arc::clone(&claim_verifier_written);
             let created = Box::pin(async move {
-                // The mob's first event, MobCreated, and its creation record
-                // commit together.
+                if let Some(verifier) = callback_claim_verifier.as_ref() {
+                    if !storage
+                        .runtime_metadata
+                        .put_callback_claim_verifier_if_absent(&definition.id, verifier)
+                        .await?
+                    {
+                        return Err(MobError::Internal(format!(
+                            "the store of mob '{}' already holds a callback claim verifier, from \
+                             an earlier mob under this id",
+                            definition.id
+                        )));
+                    }
+                    wrote_claim_verifier.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                // The mob's first event, MobCreated, its creation record and,
+                // for a mob bound to an owner session, that binding commit
+                // together: the storage holds the creation with its owner
+                // binding or neither.
                 let definition_for_event = (*definition).clone();
                 storage
                     .events
@@ -9981,24 +10267,32 @@ impl MobBuilder {
                                 definition: Box::new(definition_for_event),
                             },
                         },
+                        owner_bridge_event.map(|kind| NewMobEvent {
+                            mob_id: definition.id.clone(),
+                            timestamp: None,
+                            kind,
+                        }),
                         incarnation,
                         &provenance,
                     )
                     .await?;
-                if let Some(owner_bridge_event) = owner_bridge_event {
-                    storage
-                        .events
-                        .append(NewMobEvent {
-                            mob_id: definition.id.clone(),
-                            timestamp: None,
-                            kind: owner_bridge_event,
-                        })
-                        .await?;
-                }
+                // The mob exists in the storage from here on. A create that
+                // fails later leaves here what a teardown of that mob needs.
+                *unstarted
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(UnstartedCreation {
+                    mob_id: definition.id.clone(),
+                    storage: storage.clone(),
+                    session_service: Arc::clone(&session_service),
+                    runtime_adapter: runtime_adapter.clone(),
+                    allow_ephemeral_sessions,
+                    controlling_acceptor: controlling_acceptor.clone(),
+                });
                 Self::sync_definition_with_spec_store(&storage, definition.as_ref(), 1).await?;
-                Self::ensure_supervisor_authority(
-                    storage.runtime_metadata.clone(),
-                    definition.id.clone(),
+                Self::commit_supervisor_authority_for_create(
+                    &storage.runtime_metadata,
+                    &definition.id,
+                    supervisor,
                     &mut dsl_authority,
                 )
                 .await?;
@@ -10009,35 +10303,8 @@ impl MobBuilder {
                     "create_after_insert_race",
                 )
                 .await?;
-                let supervisor_authority = storage
-                    .runtime_metadata
-                    .load_supervisor_authority(&definition.id)
-                    .await?
-                    .ok_or_else(|| {
-                        MobError::Internal(format!(
-                            "missing supervisor runtime metadata for newly created mob '{}'",
-                            definition.id
-                        ))
-                    })?;
-                let supervisor_bridge = Arc::new(
-                    MobSupervisorBridge::new_with_controlling_acceptor(
-                        &definition.id,
-                        supervisor_authority.clone(),
-                        definition
-                            .backend
-                            .external
-                            .as_ref()
-                            .and_then(|external| external.supervisor_bridge.clone()),
-                        controlling_acceptor.clone(),
-                    )
-                    .await?,
-                );
 
-                #[cfg(not(target_arch = "wasm32"))]
-                let supervisor_startup_guard =
-                    SupervisorBridgeStartupGuard::new(Arc::clone(&supervisor_bridge));
-
-                let start_result = Self::start_runtime(
+                Self::start_runtime(
                     definition,
                     incarnation,
                     Roster::new(),
@@ -10073,25 +10340,22 @@ impl MobBuilder {
                     before_activation,
                     member_residency,
                 )
-                .await;
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    supervisor_startup_guard.settle(start_result).await
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    start_result
-                }
+                .await
             })
             .await;
+            // The name is given up before the failure is answered: the
+            // answer's remedy (create again once the holder has ended) and a
+            // teardown of the mob this create wrote both find it free.
+            #[cfg(not(target_arch = "wasm32"))]
+            let created = supervisor_startup_guard.settle(created).await;
             if created.is_err()
-                && let Some((runtime_metadata, mob_id)) = claim_verifier_cleanup
-                && let Err(error) = runtime_metadata
-                    .delete_callback_claim_verifier(&mob_id)
+                && claim_verifier_written.load(std::sync::atomic::Ordering::SeqCst)
+                && let Err(error) = claim_verifier_store
+                    .delete_callback_claim_verifier(&claim_verifier_mob_id)
                     .await
             {
                 tracing::warn!(
-                    mob_id = %mob_id,
+                    mob_id = %claim_verifier_mob_id,
                     error = %error,
                     "a failed mob create could not delete the callback claim verifier it wrote"
                 );
@@ -11320,6 +11584,101 @@ impl MobBuilder {
             .converge_definition_projection(definition, definition_epoch)
             .await
             .map(|_| ())
+    }
+
+    /// The supervisor authority a create runs under, settled before the
+    /// create writes anything. A store that already holds the mob id's
+    /// record (a store kept from an earlier mob) answers that record,
+    /// recovered into `authority`. Otherwise a record is generated and the
+    /// machine transition that provisions it is applied to a copy of
+    /// `authority`: nothing is written here, and `authority` is unchanged
+    /// until [`Self::commit_supervisor_authority_for_create`] adopts the
+    /// copy.
+    #[cfg(feature = "runtime-adapter")]
+    async fn prepare_supervisor_authority_for_create(
+        runtime_metadata: &Arc<dyn crate::store::MobRuntimeMetadataStore>,
+        mob_id: &MobId,
+        authority: &mut crate::machines::mob_machine::MobMachineAuthority,
+    ) -> Result<CreateSupervisorAuthority, MobError> {
+        let default_protocol_version =
+            super::bridge_protocol::supervisor_bridge_default_protocol_version();
+        match runtime_metadata.load_supervisor_authority(mob_id).await? {
+            None => {
+                let record =
+                    crate::store::SupervisorAuthorityRecord::generate(default_protocol_version);
+                let mut provisioned =
+                    crate::machines::mob_machine::MobMachineAuthority::recover_from_state(
+                        authority.state().clone(),
+                    )
+                    .map_err(|error| {
+                        MobError::Internal(format!(
+                            "could not prepare supervisor authority provision: {error}"
+                        ))
+                    })?;
+                let transition = crate::machines::mob_machine::MobMachineMutator::apply(
+                    &mut provisioned,
+                    record.dsl_provision_input(),
+                )
+                .map_err(|error| {
+                    MobError::Internal(format!(
+                        "generated supervisor authority rejected provision: {error}"
+                    ))
+                })?;
+                let persistence_authority =
+                    crate::store::SupervisorAuthorityPersistenceAuthority::from_transition(
+                        &record,
+                        &transition,
+                    )?;
+                Ok(CreateSupervisorAuthority::Prepared {
+                    record,
+                    provisioned: Box::new(provisioned),
+                    persistence_authority,
+                })
+            }
+            Some(record) if record.protocol_version.is_supported() => {
+                Self::recover_supervisor_authority(authority, &record, "create")?;
+                Ok(CreateSupervisorAuthority::Stored(record))
+            }
+            Some(record) => Err(MobError::WiringError(format!(
+                "unsupported supervisor bridge protocol version {} (supported {:?}; default {})",
+                record.protocol_version,
+                super::bridge_protocol::supervisor_bridge_supported_protocol_versions(),
+                default_protocol_version
+            ))),
+        }
+    }
+
+    /// Write and adopt the supervisor authority a create prepared, once the
+    /// mob's creation is written. A record another writer put under the mob
+    /// id in between refuses the create: its supervisor bridge already runs
+    /// under the record it prepared.
+    #[cfg(feature = "runtime-adapter")]
+    async fn commit_supervisor_authority_for_create(
+        runtime_metadata: &Arc<dyn crate::store::MobRuntimeMetadataStore>,
+        mob_id: &MobId,
+        supervisor: CreateSupervisorAuthority,
+        authority: &mut crate::machines::mob_machine::MobMachineAuthority,
+    ) -> Result<(), MobError> {
+        let CreateSupervisorAuthority::Prepared {
+            record,
+            provisioned,
+            persistence_authority,
+        } = supervisor
+        else {
+            return Ok(());
+        };
+        if runtime_metadata
+            .put_supervisor_authority_if_absent(mob_id, &record, &persistence_authority)
+            .await?
+        {
+            *authority = *provisioned;
+            Ok(())
+        } else {
+            Err(MobError::Internal(format!(
+                "another writer recorded a supervisor authority for mob '{mob_id}' while its \
+                 create ran: the create is refused"
+            )))
+        }
     }
 
     async fn ensure_supervisor_authority(
@@ -13357,12 +13716,18 @@ impl MobBuilder {
                     actor.spawn_work("recovered_host_revocation", async move {
                     #[cfg(test)]
                     let _startup_worker_guard = ActorOwnedStartupWorkerGuard::new(actor_runtime_id);
-                    let mut retry_delay = std::time::Duration::from_millis(25);
+                    let mut last_pause = None;
                     loop {
                         match revoke_handle.revoke_host(&host_id).await {
                             Ok(_) => break,
                             Err(MobError::ActorCommandChannelClosed) => break,
                             Err(error) => {
+                                // A host whose address takes no connection
+                                // is tried less and less often, so that its
+                                // tries do not keep the actor busy; see the
+                                // pause's caps.
+                                let retry_delay =
+                                    recovered_host_revocation_pause(last_pause, &error);
                                 tracing::warn!(
                                     mob_id = %revoke_handle.mob_id(),
                                     host_id = %host_id,
@@ -13371,9 +13736,7 @@ impl MobBuilder {
                                     "automatic recovery of durable host revoke remains incomplete"
                                 );
                                 tokio::time::sleep(retry_delay).await;
-                                retry_delay = retry_delay
-                                    .saturating_mul(2)
-                                    .min(std::time::Duration::from_secs(2));
+                                last_pause = Some(retry_delay);
                             }
                         }
                     }
@@ -22121,6 +22484,62 @@ mod tests {
                     } if completed == &operation_id && host_id == "host-peer"
                 )),
             "recovery closes the exact op before a later same-epoch rebind can be exposed"
+        );
+    }
+
+    /// The retry of a revoke that a restart took up again waits longer and
+    /// longer while the host's address takes no connection, up to a minute,
+    /// so that its tries do not keep the actor busy. Every other failure
+    /// keeps the pauses it had (25 ms doubling to two seconds), and returns
+    /// to them at once after a host that was unreachable.
+    #[cfg(feature = "runtime-adapter")]
+    #[test]
+    fn recovered_host_revocation_pause_grows_to_a_minute_only_while_the_host_is_unreachable() {
+        use std::time::Duration;
+
+        let unreachable = MobError::HostUnreachable {
+            host_id: "host-peer".to_string(),
+            address: "tcp://127.0.0.1:4311".to_string(),
+            detail: "no connection was made".to_string(),
+        };
+        let other = MobError::Internal("the host answered a refusal".to_string());
+        let pauses_of = |error: &MobError, tries: usize| {
+            let mut last_pause = None;
+            (0..tries)
+                .map(|_| {
+                    let pause = recovered_host_revocation_pause(last_pause, error);
+                    last_pause = Some(pause);
+                    pause.as_millis()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            pauses_of(&other, 10),
+            [25, 50, 100, 200, 400, 800, 1600, 2000, 2000, 2000],
+            "every other failure keeps the pauses it had"
+        );
+        assert_eq!(
+            pauses_of(&unreachable, 14),
+            [
+                25, 50, 100, 200, 400, 800, 1600, 3200, 6400, 12800, 25600, 51200, 60000, 60000
+            ],
+            "an unreachable host is tried less and less often, down to once a minute"
+        );
+
+        let back = recovered_host_revocation_pause(
+            Some(RECOVERED_HOST_REVOCATION_UNREACHABLE_PAUSE_CAP),
+            &other,
+        );
+        assert_eq!(
+            back,
+            Duration::from_secs(2),
+            "another failure after the long pauses is back at two seconds at once"
+        );
+        assert_eq!(
+            recovered_host_revocation_pause(Some(back), &unreachable),
+            Duration::from_secs(4),
+            "and the pauses of an unreachable host grow again from there"
         );
     }
 

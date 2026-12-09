@@ -1120,6 +1120,39 @@ impl Launch {
         .is_some()
     }
 
+    /// Whether the schedule comes to owe no fire for the rest of a row
+    /// ([`eventually`]): one occurrence of it has ended, none is claimed or
+    /// being delivered, and every one that waits is due more than ten
+    /// minutes from now.
+    async fn owes_no_fire_soon(&self, schedule_id: &str) -> bool {
+        let id = meerkat::ScheduleId::parse(schedule_id).expect("schedule id");
+        let id = &id;
+        eventually(move || async move {
+            let occurrences = self.attached.service.list_occurrences(id).await.ok()?;
+            let soon = chrono::Utc::now() + chrono::Duration::minutes(10);
+            let ended = occurrences.iter().any(|occurrence| {
+                matches!(
+                    occurrence.phase,
+                    meerkat::OccurrencePhase::Completed
+                        | meerkat::OccurrencePhase::Skipped
+                        | meerkat::OccurrencePhase::Misfired
+                        | meerkat::OccurrencePhase::Superseded
+                        | meerkat::OccurrencePhase::DeliveryFailed
+                )
+            });
+            let owed = occurrences.iter().any(|occurrence| match occurrence.phase {
+                meerkat::OccurrencePhase::Pending => occurrence.due_at_utc <= soon,
+                meerkat::OccurrencePhase::Claimed
+                | meerkat::OccurrencePhase::Dispatching
+                | meerkat::OccurrencePhase::AwaitingCompletion => true,
+                _ => false,
+            });
+            (ended && !owed).then_some(())
+        })
+        .await
+        .is_some()
+    }
+
     /// The schedule's occurrences as the store holds them now, in order:
     /// each one's ordinal, phase and failure.
     async fn occurrences(&self, schedule_id: &str) -> Vec<String> {
@@ -2856,7 +2889,9 @@ async fn a_respawns_and_a_resets_retirement_start_read_from_the_store_is_no_end(
 /// A shared member is seated under a private side chat's name as soon as
 /// the roster stops holding the side chat, before anything else is waited
 /// for. The ended side chat's schedule is deleted, and nothing of it
-/// reaches the member.
+/// reaches the member. The delete follows the side chat's end in the
+/// journal, which the seating does not wait for: the row prints what the
+/// schedule was when the member was seated, and waits for the delete.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_seated_under_the_name_at_once_gets_no_schedule_of_the_ended_private_side_chat() {
     let launch = boot("atonce").await;
@@ -2878,13 +2913,6 @@ async fn a_member_seated_under_the_name_at_once_gets_no_schedule_of_the_ended_pr
         "ROW: the ended side chat's schedule was {when_the_name_was_free:?} when the roster \
          stopped holding the side chat, and {when_the_member_was_seated:?} when a member was \
          seated under the name"
-    );
-    launch.expect(
-        when_the_member_was_seated == Some(meerkat::SchedulePhase::Deleted),
-        format!(
-            "the ended side chat's schedule is deleted by the time a member is seated under \
-             the name (it was {when_the_member_was_seated:?})"
-        ),
     );
     let since = launch.seen.all().len();
     launch.expect(
@@ -2999,11 +3027,17 @@ async fn stored_cursor(
         .expect("read the cursor")
 }
 
+/// A schedule period, in seconds, that ends inside no run of a row: a
+/// schedule made with it fires as it is made and not again while the row
+/// runs.
+const HOURLY: u64 = 3_600;
+
 /// A launch that does not speak for its composition is shown the end of a
 /// private side chat by its event pump: no follower is installed there, so
-/// the end is only held, and the pump writes its event cursor no further.
-/// The pump of the launch that speaks, started on the same stored cursor,
-/// is shown that event, and the side chat's schedule is deleted.
+/// the end is only held, and the event cursor stays before it, where the
+/// launch that speaks left it. The pump of the launch that speaks, started
+/// on the same stored cursor, is shown that event, and the side chat's
+/// schedule is deleted.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_end_a_launch_only_held_is_shown_to_the_launch_that_speaks_for_the_composition() {
     use crate::PersistentMetadataStore;
@@ -3012,36 +3046,79 @@ async fn an_end_a_launch_only_held_is_shown_to_the_launch_that_speaks_for_the_co
 
     let launch = boot("candidate").await;
     let (app, owner) = private_side_chat(&launch).await;
-    let schedule = launch.make_schedule(SIDE_NAME, 4).await;
+    // The schedule fires once, as it is made, and then not again for an
+    // hour, and the row goes on when that first fire has ended. A fire that
+    // came after the side chat's close would be read against the member the
+    // schedule was made for, which has ended by then, and that read deletes
+    // the schedule itself with no follower shown anything. With no fire
+    // owed, only a follower can delete the schedule below.
+    let schedule = launch.make_schedule(SIDE_NAME, HOURLY).await;
+    launch.expect(
+        launch.owes_no_fire_soon(&schedule).await,
+        format!(
+            "the schedule's first fire has ended and no other is due soon (its occurrences: \
+             {:?})",
+            launch.occurrences(&schedule).await
+        ),
+    );
     // This launch's own follower only keeps the ends it is handed, so that
-    // what deletes the schedule below is the second pump's follower.
+    // what deletes the schedule below is the last pump's follower.
     launch
         .mob()
         .private_owners()
         .follow_member_ends(Arc::new(KeptEnds::default()))
         .await;
 
-    // The pump of a launch that does not speak for its composition, with a
-    // cursor store of its own and a record that has no follower.
+    // The launch that speaks ran before, with a cursor store of its own.
+    // The store holds its cursor at the journal's last event: a pump
+    // started on a stored cursor is shown every later event, whenever it
+    // comes to subscribe.
     let cursors: Arc<dyn PersistentMetadataStore> = Arc::new(crate::InMemoryMetadataStore::new());
-    let holds_only = tokio::spawn(run_mob_events_subscription(
+    let stored_before = journal(&launch)
+        .await
+        .last()
+        .map_or(0, |event| event.cursor);
+    cursors
+        .set_subscription_cursor(&launch.mob_id, stored_before)
+        .await
+        .expect("store the cursor");
+    // Its pump writes its cursor for an event that is no end.
+    let earlier = tokio::spawn(run_mob_events_subscription(
         launch.mob().handle(),
         MobEventsStore::new(),
         Arc::clone(&cursors),
         None,
         crate::private_owners::PrivateOwners::default(),
-        false,
+        true,
     ));
-    // An event that is no end: the pump writes its cursor for it.
-    tokio::time::sleep(Duration::from_millis(500)).await;
     launch.shared("worker", "beta").await;
     let (cursors_ref, mob_id) = (&cursors, launch.mob_id.as_str());
-    let before_the_end =
-        eventually(move || async move { stored_cursor(cursors_ref, mob_id).await }).await;
+    let before_the_end = eventually(move || async move {
+        stored_cursor(cursors_ref, mob_id)
+            .await
+            .filter(|cursor| *cursor > stored_before)
+    })
+    .await;
     launch.expect(
         before_the_end.is_some(),
-        "the pump writes its cursor for an event that is no end",
+        "the pump of the launch that speaks writes its cursor for an event that is no end",
     );
+    earlier.abort();
+    let _ = earlier.await;
+
+    // The pump of a launch that does not speak for its composition, on the
+    // same stored cursor, with a record that has no follower. What it
+    // projects is read here, to know when it has done with an event.
+    let projection = MobEventsStore::new();
+    let mut shown = projection.subscribe();
+    let holds_only = tokio::spawn(run_mob_events_subscription(
+        launch.mob().handle(),
+        projection,
+        Arc::clone(&cursors),
+        None,
+        crate::private_owners::PrivateOwners::default(),
+        false,
+    ));
 
     close(&launch, &app, &owner, SIDE_NAME).await;
     let starts = retirement_starts(&launch, SIDE_NAME).await;
@@ -3051,7 +3128,19 @@ async fn an_end_a_launch_only_held_is_shown_to_the_launch_that_speaks_for_the_co
         launch.finish().await;
         return;
     };
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // The pump has done with the end's event once it projects a later one
+    // (the retirement goes on past its start).
+    let shown_to_the_pump = shown_through(&mut shown, start.cursor).await;
+    launch.expect(
+        shown_to_the_pump
+            .as_ref()
+            .is_ok_and(|cursors| cursors.contains(&start.cursor)),
+        format!(
+            "the pump that only holds the end is shown the end's event and one after it (shown \
+             {shown_to_the_pump:?}, the end's event {})",
+            start.cursor
+        ),
+    );
     let held_at = stored_cursor(&cursors, &launch.mob_id).await;
     println!(
         "ROW: the end's event is at cursor {}; the pump that only held it left its cursor at \
@@ -3127,6 +3216,449 @@ async fn an_end_a_launch_only_held_is_shown_to_the_launch_that_speaks_for_the_co
     launch.finish().await;
 }
 
+/// The cursors, up to `last`, of the events a pump projects, read from
+/// `shown` until the pump projects an event after `last`: a pump takes its
+/// events one at a time, so it has then done all it does with every event
+/// up to `last`. The wait ends at that event and at no clock. When the
+/// pump projects no event after `last` within [`NEVER`], or its projection
+/// closes, what it projected until then is the error.
+async fn shown_through(
+    shown: &mut tokio::sync::broadcast::Receiver<crate::types::MobStructuralEventEnvelope>,
+    last: u64,
+) -> Result<Vec<u64>, Vec<u64>> {
+    use tokio::sync::broadcast::error::RecvError;
+
+    let mut cursors = Vec::new();
+    let reached = tokio::time::timeout(NEVER, async {
+        loop {
+            match shown.recv().await {
+                Ok(envelope) if envelope.cursor > last => break true,
+                Ok(envelope) => cursors.push(envelope.cursor),
+                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => break false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    if reached { Ok(cursors) } else { Err(cursors) }
+}
+
+/// The idle-retire opt-ins of a launch over `store`: what the store holds,
+/// with every change written through to it.
+async fn opt_ins_over(
+    store: &Arc<dyn crate::PersistentMetadataStore>,
+) -> crate::mob_handle_runtime::ImplicitDelegateRetirementOverrides {
+    let opt_ins = crate::mob_handle_runtime::ImplicitDelegateRetirementOverrides::default();
+    opt_ins.attach_durable_store(Arc::clone(store)).await;
+    opt_ins
+}
+
+/// The members whose idle-retire opt-in `store` holds.
+async fn stored_opt_ins(store: &Arc<dyn crate::PersistentMetadataStore>) -> Vec<String> {
+    store
+        .load_member_idle_retire_overrides()
+        .await
+        .expect("read the opt-ins")
+        .into_iter()
+        .map(|record| record.member_id)
+        .collect()
+}
+
+/// The event pump of a launch that does not speak for its composition (a
+/// candidate) moves nothing in the metadata store it shares with the launch
+/// that does: it writes its event cursor for no event and releases no
+/// idle-retire opt-in. The store holds that launch's cursor and the opt-in
+/// of a member it seated, and the mob's journal holds events it was not
+/// shown, the member's retirement among them. The candidate's pump is shown
+/// each of them, and every table of the store holds afterwards what it held
+/// before. The pump of the launch that speaks, started on the same store,
+/// is then shown every one of those events, releases the opt-in and moves
+/// the cursor to the last.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pump_that_does_not_speak_leaves_the_cursor_and_the_opt_ins_to_the_one_that_does() {
+    use crate::PersistentMetadataStore;
+    use crate::mob_handle_runtime::{
+        BoundIdleRetireOverride, DelegateIdleRetireOverride, ImplicitDelegateRetirementOverrides,
+    };
+    use crate::private_owners::PrivateOwners;
+    use crate::unified_runtime::mob_events::MobEventsStore;
+    use crate::unified_runtime::run_mob_events_subscription;
+
+    const MEMBER: &str = "beta";
+    let launch = boot("cursor").await;
+    let stores = tempfile::tempdir().expect("a directory for the metadata store");
+    let path = stores.path().join("meta_metadata.sqlite3");
+    let cursors: Arc<dyn PersistentMetadataStore> =
+        Arc::new(crate::SqliteMetadataStore::open(&path).expect("the metadata store"));
+
+    // The launch that speaks ran before. The store holds its cursor at the
+    // journal's last event, so its pump is shown every later event whenever
+    // it comes to subscribe. It stores its cursor at the last event of a
+    // member's seating, and the member's opt-in is stored.
+    let seeded = journal(&launch)
+        .await
+        .last()
+        .map_or(0, |event| event.cursor);
+    cursors
+        .set_subscription_cursor(&launch.mob_id, seeded)
+        .await
+        .expect("store the cursor");
+    let earlier = tokio::spawn(run_mob_events_subscription(
+        launch.mob().handle(),
+        MobEventsStore::new(),
+        Arc::clone(&cursors),
+        None,
+        PrivateOwners::default(),
+        true,
+    ));
+    launch.shared("worker", MEMBER).await;
+    let (launch_ref, cursors_ref, mob_id) = (&launch, &cursors, launch.mob_id.as_str());
+    let caught_up = eventually(move || async move {
+        let last = journal(launch_ref).await.last().map(|event| event.cursor)?;
+        stored_cursor(cursors_ref, mob_id)
+            .await
+            .filter(|cursor| *cursor == last)
+    })
+    .await;
+    earlier.abort();
+    let _ = earlier.await;
+    launch.expect(
+        caught_up.is_some_and(|cursor| cursor > seeded),
+        format!(
+            "the pump of the launch that speaks stores its cursor at the journal's last event \
+             (it stored {caught_up:?}; the store held {seeded} before the member was seated)"
+        ),
+    );
+    // Where the store holds the cursor now is where the next pump starts.
+    let stored_at = stored_cursor(&cursors, mob_id).await;
+    let session = launch.entry(MEMBER).await.and_then(|seat| seat.session);
+    launch.expect(session.is_some(), "the seated member has a session");
+    let recorded = ImplicitDelegateRetirementOverrides::default();
+    recorded
+        .insert_for_test(
+            mob_id,
+            MEMBER,
+            BoundIdleRetireOverride {
+                policy: DelegateIdleRetireOverride::Seconds(3_600),
+                session_id: session,
+                recorded_at: chrono::Utc::now(),
+            },
+        )
+        .await;
+    recorded.attach_durable_store(Arc::clone(&cursors)).await;
+    launch.expect(
+        stored_opt_ins(&cursors).await == [MEMBER],
+        "the member's opt-in is stored",
+    );
+
+    // Events that launch was not shown: the member is retired while no
+    // pump runs.
+    let retired = launch.retire(MEMBER).await;
+    launch.expect(
+        retired.is_ok(),
+        format!("the member's retirement ends ({retired:?})"),
+    );
+    let unread: Vec<u64> = journal(&launch)
+        .await
+        .into_iter()
+        .map(|event| event.cursor)
+        .filter(|cursor| Some(*cursor) > stored_at)
+        .collect();
+    let last = unread.last().copied().unwrap_or_default();
+    launch.expect(
+        !unread.is_empty(),
+        "the journal holds events after the stored cursor",
+    );
+    // One more event after them: a pump has done with the last of them
+    // once it projects this one.
+    launch.shared("worker", "gamma").await;
+    let before = crate::test_store_dump::every_table_of(&path).expect("the store before");
+
+    // The pump of a launch that does not speak for its composition.
+    let projection = MobEventsStore::new();
+    let mut shown = projection.subscribe();
+    let candidate = tokio::spawn(run_mob_events_subscription(
+        launch.mob().handle(),
+        projection,
+        Arc::clone(&cursors),
+        Some(opt_ins_over(&cursors).await),
+        PrivateOwners::default(),
+        false,
+    ));
+    let shown_to_the_candidate = shown_through(&mut shown, last).await;
+    candidate.abort();
+    let _ = candidate.await;
+    let after_the_candidate =
+        crate::test_store_dump::every_table_of(&path).expect("the store after the candidate");
+
+    // The pump of the launch that speaks, on the same store.
+    let projection = MobEventsStore::new();
+    let mut shown = projection.subscribe();
+    let speaks = tokio::spawn(run_mob_events_subscription(
+        launch.mob().handle(),
+        projection,
+        Arc::clone(&cursors),
+        Some(opt_ins_over(&cursors).await),
+        PrivateOwners::default(),
+        true,
+    ));
+    let shown_to_the_launch_that_speaks = shown_through(&mut shown, last).await;
+    let moved_to = eventually(move || async move {
+        stored_cursor(cursors_ref, mob_id)
+            .await
+            .filter(|cursor| *cursor >= last)
+    })
+    .await;
+    let released =
+        eventually(
+            move || async move { stored_opt_ins(cursors_ref).await.is_empty().then_some(()) },
+        )
+        .await;
+    speaks.abort();
+    let _ = speaks.await;
+
+    launch.expect(
+        shown_to_the_candidate
+            .as_ref()
+            .is_ok_and(|cursors| *cursors == unread),
+        format!(
+            "the pump that does not speak is shown every event after the stored cursor (shown \
+             {shown_to_the_candidate:?}, the journal holds {unread:?})"
+        ),
+    );
+    launch.expect(
+        after_the_candidate == before,
+        format!(
+            "the pump that does not speak leaves every table of the metadata store as it \
+             found it (before: {before:#?}; after: {after_the_candidate:#?})"
+        ),
+    );
+    launch.expect(
+        shown_to_the_launch_that_speaks
+            .as_ref()
+            .is_ok_and(|cursors| *cursors == unread),
+        format!(
+            "the pump of the launch that speaks is shown every event the other pump was shown \
+             (shown {shown_to_the_launch_that_speaks:?}, the journal holds {unread:?})"
+        ),
+    );
+    launch.expect(
+        moved_to.is_some_and(|cursor| cursor >= last),
+        format!(
+            "the pump of the launch that speaks moves the cursor to the last of those events \
+             (cursor {moved_to:?}, the last event {last})"
+        ),
+    );
+    let still_stored = stored_opt_ins(&cursors).await;
+    launch.expect(
+        released.is_some(),
+        format!(
+            "the pump of the launch that speaks releases the retired member's opt-in (still \
+             stored: {still_stored:?})"
+        ),
+    );
+    launch.finish().await;
+}
+
+/// Every table of a SQLite store, as [`crate::test_store_dump::every_table_of`]
+/// reads it.
+type StoreDump = std::collections::BTreeMap<String, Vec<String>>;
+
+/// What the metadata store of a launch held at three moments.
+struct StoreAcrossALaunch {
+    /// Before the launch.
+    before: StoreDump,
+    /// Once the launch had recorded a member's idle-retire opt-in.
+    recorded: StoreDump,
+    /// After the launch.
+    after: StoreDump,
+}
+
+/// What a launch of the given composition authority leaves in its metadata
+/// store: a dump of every table of the SQLite store before the launch, once
+/// it recorded an opt-in, and after it. The launch seats a member, records
+/// the member's idle-retire opt-in, retires the member by hand, is shown the
+/// retirement by its own event pump, and shuts down.
+async fn metadata_store_across_a_launch(
+    mob_id: &str,
+    authority: crate::mob_composition_manifest::CompositionAuthority,
+) -> StoreAcrossALaunch {
+    use crate::mob_handle_runtime::DelegateIdleRetireOverride;
+
+    const MEMBER: &str = "worker-1";
+    let stores = tempfile::tempdir().expect("a state directory");
+    let path = stores.path().join("meta_metadata.sqlite3");
+    // The store holds the mob's event cursor before the launch, as a launch
+    // before it left it: a pump started on a stored cursor is shown every
+    // later event, whenever it comes to subscribe.
+    {
+        use crate::PersistentMetadataStore;
+        crate::SqliteMetadataStore::open(&path)
+            .expect("the metadata store")
+            .set_subscription_cursor(mob_id, 0)
+            .await
+            .expect("store the cursor");
+    }
+    let before = crate::test_store_dump::every_table_of(&path).expect("the store before");
+
+    let definition = meerkat_mob::MobDefinition::from_toml(&format!(
+        "[mob]\nid = \"{mob_id}\"\n\n[profiles.worker]\nmodel = \"{WORKER_MODEL}\"\n\n\
+         [profiles.worker.tools]\ncomms = true\n"
+    ))
+    .expect("definition");
+    let spec = crate::mob_handle_runtime::MobBootstrapSpec::ephemeral(
+        definition,
+        meerkat_mob::MobStorage::in_memory(),
+        stores.path().join("state"),
+        4,
+        None,
+    )
+    .expect("the launch's spec")
+    .with_options(crate::mob_handle_runtime::MobBootstrapOptions {
+        allow_ephemeral_sessions: true,
+        notify_orchestrator_on_resume: true,
+        default_llm_client: Some(Arc::new(meerkat_client::TestClient::default())),
+    })
+    .with_composition_authority(authority);
+    // No idle sweep passes while the row runs.
+    let runtime = Box::pin(crate::UnifiedRuntime::bootstrap_with_options(
+        spec,
+        crate::MetaConfig {
+            modules: vec![],
+            discovery: crate::DiscoverySpec {
+                namespace: mob_id.to_string(),
+                modules: vec![],
+            },
+            pre_spawn: vec![],
+        },
+        Vec::new(),
+        Duration::from_secs(2),
+        crate::runtime::RuntimeOptions {
+            implicit_delegate_idle_retire_secs: None,
+            implicit_delegate_idle_sweep_interval_ms: 3_600_000,
+            ..crate::runtime::RuntimeOptions::default()
+        },
+        Arc::new(crate::SqliteMetadataStore::open(&path).expect("the metadata store")),
+    ))
+    .await
+    .expect("bootstrap");
+    let handle = runtime.mob_handle();
+    let mut shown = runtime.subscribe_mob_events();
+    let opt_ins = runtime
+        .mob_runtime()
+        .implicit_delegate_retirement_overrides()
+        .expect("the launch's opt-ins");
+
+    handle
+        .ensure_member(meerkat_mob::SpawnMemberSpec::new(
+            "worker",
+            AgentIdentity::from(MEMBER),
+        ))
+        .await
+        .expect("seat the member");
+    opt_ins
+        .set(mob_id, MEMBER, DelegateIdleRetireOverride::Seconds(3_600))
+        .await;
+    let recorded =
+        crate::test_store_dump::every_table_of(&path).expect("the store with the opt-in recorded");
+    handle
+        .retire(AgentIdentity::from(MEMBER))
+        .await
+        .expect("retire the member");
+    let last = handle
+        .poll_events(0, 512)
+        .await
+        .expect("poll the journal")
+        .last()
+        .map_or(0, |event| event.cursor);
+    // One more event after the retirement's: the launch's pump has done
+    // with the retirement once it projects this one.
+    handle
+        .ensure_member(meerkat_mob::SpawnMemberSpec::new(
+            "worker",
+            AgentIdentity::from("worker-2"),
+        ))
+        .await
+        .expect("seat another member");
+    let shown_by_the_pump = shown_through(&mut shown, last).await;
+    runtime.shutdown().await;
+    drop(runtime);
+    assert!(
+        shown_by_the_pump.is_ok(),
+        "the launch's event pump is shown the member seated after the retirement (it was shown \
+         {shown_by_the_pump:?}; the retirement's last event is {last})"
+    );
+    let after = crate::test_store_dump::every_table_of(&path).expect("the store after");
+    StoreAcrossALaunch {
+        before,
+        recorded,
+        after,
+    }
+}
+
+/// A launch that does not speak for its composition (a candidate) writes
+/// nothing to the metadata store for the events of its mob: no event
+/// cursor, and no idle-retire opt-in it records or releases. Every table
+/// of the store holds what it held before the launch, both once the launch
+/// recorded an opt-in and after the launch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_candidate_launch_writes_no_event_cursor_and_no_opt_in_to_the_metadata_store() {
+    let store = metadata_store_across_a_launch(
+        "candidate-pump-store",
+        crate::mob_composition_manifest::CompositionAuthority::NonAuthoritative,
+    )
+    .await;
+    assert_eq!(
+        store.recorded, store.before,
+        "a candidate launch wrote to the metadata store by the time it had recorded an opt-in \
+         (left: then; right: before the launch)"
+    );
+    assert_eq!(
+        store.after, store.before,
+        "a candidate launch wrote to the metadata store (left: after it; right: before it)"
+    );
+}
+
+/// Control: the launch that speaks for its composition keeps writing its
+/// event cursor to the metadata store, and the opt-in it records is stored
+/// there and released when its member is retired.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_that_speaks_writes_its_event_cursor_to_the_metadata_store() {
+    let store = metadata_store_across_a_launch(
+        "speaking-pump-store",
+        crate::mob_composition_manifest::CompositionAuthority::Authoritative,
+    )
+    .await;
+    let cursor_row = |dump: &StoreDump| {
+        dump.get("meta_metadata")
+            .and_then(|rows| rows.iter().find(|row| row.contains("subscription_cursor")))
+            .cloned()
+    };
+    let holds_the_opt_in = |dump: &StoreDump| {
+        dump.get("meta_metadata").is_some_and(|rows| {
+            rows.iter()
+                .any(|row| row.contains("member_idle_retire/worker-1"))
+        })
+    };
+    let (stored_before, stored_after) = (cursor_row(&store.before), cursor_row(&store.after));
+    assert!(
+        stored_after.is_some() && stored_after != stored_before,
+        "the launch that speaks moves its stored event cursor (before: {stored_before:?}; \
+         after: {stored_after:?})"
+    );
+    assert!(
+        holds_the_opt_in(&store.recorded),
+        "the launch that speaks stores the opt-in it records: {:#?}",
+        store.recorded
+    );
+    assert!(
+        !holds_the_opt_in(&store.after),
+        "the retired member's opt-in is released: {:#?}",
+        store.after
+    );
+}
+
 /// The event pump of a mob takes the creates its record admitted when its
 /// task is made, and shows its record every event with them. Two pumps are
 /// made over the launch mob's handle, each with a record and a follower of
@@ -3147,13 +3679,28 @@ async fn a_pump_made_before_a_create_under_its_mobs_id_follows_no_end_of_that_mo
     let launch = boot("pump-of-an-earlier-mob").await;
     let (app, owner) = private_side_chat(&launch).await;
 
-    let pump = |record: &PrivateOwners| {
-        let cursors: Arc<dyn PersistentMetadataStore> =
-            Arc::new(crate::InMemoryMetadataStore::new());
+    // Each pump has a cursor store of its own, which holds the journal's
+    // last event: a pump started on a stored cursor is shown every later
+    // event, whenever it comes to subscribe.
+    let seeded = journal(&launch)
+        .await
+        .last()
+        .map_or(0, |event| event.cursor);
+    let cursors_of_an_earlier_mob: Arc<dyn PersistentMetadataStore> =
+        Arc::new(crate::InMemoryMetadataStore::new());
+    let cursors_of_the_mob: Arc<dyn PersistentMetadataStore> =
+        Arc::new(crate::InMemoryMetadataStore::new());
+    for cursors in [&cursors_of_an_earlier_mob, &cursors_of_the_mob] {
+        cursors
+            .set_subscription_cursor(&launch.mob_id, seeded)
+            .await
+            .expect("store the cursor");
+    }
+    let pump = |record: &PrivateOwners, cursors: &Arc<dyn PersistentMetadataStore>| {
         tokio::spawn(run_mob_events_subscription(
             launch.mob().handle(),
             MobEventsStore::new(),
-            cursors,
+            Arc::clone(cursors),
             None,
             record.clone(),
             true,
@@ -3166,9 +3713,10 @@ async fn a_pump_made_before_a_create_under_its_mobs_id_follows_no_end_of_that_mo
         .follow_member_ends(kept_of_an_earlier_mob.clone())
         .await;
     of_the_mob.follow_member_ends(kept_of_the_mob.clone()).await;
-    let pumps = [pump(&of_an_earlier_mob), pump(&of_the_mob)];
-    // Both pumps subscribe to the journal.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    let pumps = [
+        pump(&of_an_earlier_mob, &cursors_of_an_earlier_mob),
+        pump(&of_the_mob, &cursors_of_the_mob),
+    ];
     // A create under the mob's id is admitted in the first record.
     of_an_earlier_mob.admit_a_create_in_tests(&launch.mob_id, "another-mob");
 
@@ -3180,8 +3728,31 @@ async fn a_pump_made_before_a_create_under_its_mobs_id_follows_no_end_of_that_mo
         )
         .await
         .unwrap_or_default();
-    // The first pump is shown the same event: it is given as long again.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // The first pump is shown the same event: it stores its cursor for the
+    // retirement's start once it has done with it.
+    let start = retirement_starts(&launch, SIDE_NAME)
+        .await
+        .last()
+        .map(|start| start.cursor);
+    let (earlier_cursors, mob_id) = (&cursors_of_an_earlier_mob, launch.mob_id.as_str());
+    let shown = match start {
+        Some(start) => eventually(move || async move {
+            stored_cursor(earlier_cursors, mob_id)
+                .await
+                .filter(|cursor| *cursor >= start)
+        })
+        .await
+        .is_some(),
+        None => false,
+    };
+    launch.expect(
+        shown,
+        format!(
+            "the pump made before the create under its mob's id is shown the side chat's end \
+             too (the retirement's start is at {start:?}, its cursor at {:?})",
+            stored_cursor(&cursors_of_an_earlier_mob, &launch.mob_id).await
+        ),
+    );
     for pump in pumps {
         pump.abort();
         let _ = pump.await;
@@ -4949,3 +5520,10 @@ mod question_set_end;
 /// fail, and on the fires addressed to a name meanwhile, on this rig.
 #[path = "console_private_member_schedule_late_end_tests.rs"]
 mod late_end;
+
+/// The rows on the fires addressed to a name while the launch's record has
+/// not read its mob's journal up to the member that holds the name now, on
+/// what the follower of an end does then, and on the same fires while the
+/// record is current, on this rig.
+#[path = "console_private_member_schedule_record_behind_tests.rs"]
+mod record_behind;

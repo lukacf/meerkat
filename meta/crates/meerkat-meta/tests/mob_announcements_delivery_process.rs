@@ -2797,10 +2797,12 @@ const QUEUED_BEHIND_MARKER: &str = "QUEUED-BEHIND-THE-HELD-TURN";
 /// Input a candidate launch is sent, and refuses.
 const REFUSED_INPUT_MARKER: &str = "SENT-TO-THE-CANDIDATE";
 /// Other changes a candidate launch refuses typed, before reading its
-/// params: a gate decision, every way of creating a session, and the
-/// member declaration mutations, which write durable member intent.
-const CANDIDATE_REFUSED_CHANGES: [&str; 8] = [
+/// params: a gate decision and a gating evaluation in any tier, every way
+/// of creating a session, and the member declaration mutations, which write
+/// durable member intent.
+const CANDIDATE_REFUSED_CHANGES: [&str; 9] = [
     "meta/gating/decide",
+    "meta/gating/evaluate",
     "meta/spawn_member",
     "meta/ensure_member",
     "meta/spawn_helper",
@@ -2832,9 +2834,12 @@ fn candidate_refused_operator_mutations() -> Vec<(&'static str, Value)> {
             "meta/session_store/bigquery",
             json!({ "operation": " stream_insert_rows" }),
         ),
-        // An R3 evaluate that names an approval route sends the approval
-        // request through the delivery module.
-        ("meta/gating/evaluate", gating_evaluate(true)),
+        // A gating evaluation in any tier, with an approval route (whose
+        // request would go out through the delivery module) or without
+        // one: a candidate records no evaluation, so it gives none.
+        ("meta/gating/evaluate", gating_evaluate("R3", true)),
+        ("meta/gating/evaluate", gating_evaluate("R3", false)),
+        ("meta/gating/evaluate", gating_evaluate("R1", false)),
     ];
     mutations.extend(
         [
@@ -2916,10 +2921,10 @@ fn candidate_refused_operator_mutations() -> Vec<(&'static str, Value)> {
 /// whether or not the module is loaded: a module call is opaque and can act.
 const MODULE_CALL: &str = "custom-module/act";
 
-/// The params of a `meta/gating/evaluate` of an R3 action, naming an
-/// approval route when `routed`.
-fn gating_evaluate(routed: bool) -> Value {
-    let mut params = json!({ "action": "deploy", "actor_id": "ops", "risk_tier": "R3" });
+/// The params of a `meta/gating/evaluate` of an action of tier
+/// `risk_tier`, naming an approval route when `routed`.
+fn gating_evaluate(risk_tier: &str, routed: bool) -> Value {
+    let mut params = json!({ "action": "deploy", "actor_id": "ops", "risk_tier": risk_tier });
     if routed {
         params["approval_recipient"] = json!("lead@example.test");
         params["approval_channel"] = json!("email");
@@ -2937,7 +2942,8 @@ fn candidate_served_reads() -> Vec<(&'static str, Value)> {
             "meta/session_store/bigquery",
             json!({ "operation": "read_rows" }),
         ),
-        ("meta/gating/evaluate", gating_evaluate(false)),
+        ("meta/gating/pending", json!({})),
+        ("meta/gating/audit", json!({})),
         ("meta/collect_completed", json!({})),
         ("meta/workgraph/list", json!({})),
         ("meta/mob_labels/get", json!({})),

@@ -58,6 +58,7 @@ rust_library(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/machines/mob_binding_helpers_legacy.tla",
     ],
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
@@ -97,6 +98,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/machines/mob_binding_helpers_legacy.tla",
     ],
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
@@ -172,6 +174,8 @@ rust_test(
         "//tests/fixtures/machine-dsl-tests:package_runfiles",
         "//tests/fixtures/mcp-test-server:package_runfiles",
         "//tests/fixtures/surface-build-fixtures:package_runfiles",
+        "//tests/integration:cargo_manifest",
+        "//tests/integration:package_runfiles",
         ":package_runfiles",
         "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
         "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin",
@@ -215,6 +219,7 @@ rust_binary(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/machines/mob_binding_helpers_legacy.tla",
     ],
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
@@ -256,6 +261,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/machines/mob_binding_helpers_legacy.tla",
     ],
     srcs = [
         "tests/buildbuddy_static_lanes.rs",
@@ -352,6 +358,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/machines/mob_binding_helpers_legacy.tla",
     ],
     srcs = [
         "tests/ci_gate_requires_rmat.rs",
@@ -418,6 +425,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/machines/mob_binding_helpers_legacy.tla",
     ],
     srcs = [
         "tests/effect_authority.rs",
@@ -498,6 +506,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/machines/mob_binding_helpers_legacy.tla",
     ],
     srcs = [
         "tests/machines_contracts.rs",
@@ -571,6 +580,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/machines/mob_binding_helpers_legacy.tla",
     ],
     srcs = [
         "tests/no_provider_data_in_core.rs",
@@ -641,6 +651,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/machines/mob_binding_helpers_legacy.tla",
     ],
     srcs = [
         "tests/protocol_codegen_drift.rs",
@@ -774,6 +785,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/machines/mob_binding_helpers_legacy.tla",
     ],
     srcs = [
         "tests/release_workflow_asset_manifest.rs",
@@ -843,6 +855,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/machines/mob_binding_helpers_legacy.tla",
     ],
     srcs = [
         "tests/released_enum_ordinals.rs",
@@ -909,6 +922,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/machines/mob_binding_helpers_legacy.tla",
     ],
     srcs = [
         "tests/rmat_audit.rs",
@@ -980,6 +994,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/machines/mob_binding_helpers_legacy.tla",
     ],
     srcs = [
         "tests/rmat_strict.rs",
@@ -1045,6 +1060,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/machines/mob_binding_helpers_legacy.tla",
     ],
     srcs = [
         "tests/runtime_authority_bypass.rs",
@@ -1112,6 +1128,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/machines/mob_binding_helpers_legacy.tla",
     ],
     srcs = [
         "tests/seam_inventory_strict.rs",

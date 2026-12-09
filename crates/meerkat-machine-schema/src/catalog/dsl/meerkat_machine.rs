@@ -16055,6 +16055,8 @@ macro_rules! meerkat_catalog_machine_dsl {
                 requires_approval, approval_available, approval_denied,
                 approval_reason, realtime_detach_allowed, requires_scoped_override
             }
+            // Nested image operations retain the existing scoped-conflict priority.
+            guard "no_operation_in_operation" { self.model_routing_operation_override_id == None }
             guard "approval_unavailable" { requires_approval && !approval_available }
             update {
                 self.model_routing_image_operation_phases.insert(operation_id, RoutingImageOperationPhase::Terminal);
@@ -16072,6 +16074,8 @@ macro_rules! meerkat_catalog_machine_dsl {
                 requires_approval, approval_available, approval_denied,
                 approval_reason, realtime_detach_allowed, requires_scoped_override
             }
+            // Nested image operations retain the existing scoped-conflict priority.
+            guard "no_operation_in_operation" { self.model_routing_operation_override_id == None }
             guard "approval_denied" { requires_approval && approval_available && approval_denied }
             guard "approval_reason_present" { approval_reason != None }
             update {
@@ -16232,6 +16236,12 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "operation_recorded" { self.model_routing_image_operation_phases.contains_key(operation_id) }
             guard "provider_http_error" { observation == RoutingImageTerminalObservation::ProviderHttpError }
             guard "cancelled_status" { http_status_code == Some(499) }
+            // Preserve the existing first-match priority of Timeout.
+            guard "not_timeout" {
+                http_status_code != Some(408)
+                && http_status_code != Some(504)
+                && error_code != RoutingImageProviderErrorCode::GeminiDeadlineExceeded
+            }
             update {
                 self.model_routing_image_classified_terminals.insert(operation_id, RoutingImageTerminal::Cancelled);
                 self.model_routing_image_classified_provider_text.insert(operation_id, provider_text);
@@ -16256,6 +16266,18 @@ macro_rules! meerkat_catalog_machine_dsl {
                 error_code == RoutingImageProviderErrorCode::OpenAiContentFilter
                 || error_code == RoutingImageProviderErrorCode::GeminiSafety
             }
+            // Preserve the existing first-match priority of Timeout.
+            guard "not_timeout" {
+                http_status_code != Some(408)
+                && http_status_code != Some(504)
+                && error_code != RoutingImageProviderErrorCode::GeminiDeadlineExceeded
+            }
+            // Only HTTP 499 is Cancelled; a native error carrying that raw
+            // status still follows its provider code, as it did before.
+            guard "not_cancelled" {
+                observation != RoutingImageTerminalObservation::ProviderHttpError
+                || http_status_code != Some(499)
+            }
             update {
                 self.model_routing_image_classified_terminals.insert(operation_id, RoutingImageTerminal::SafetyFiltered);
                 self.model_routing_image_classified_provider_text.insert(operation_id, provider_text);
@@ -16279,6 +16301,18 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "refusal_code" {
                 error_code == RoutingImageProviderErrorCode::OpenAiModelRefusal
                 || error_code == RoutingImageProviderErrorCode::GeminiModelRefusal
+            }
+            // Preserve the existing first-match priority of Timeout.
+            guard "not_timeout" {
+                http_status_code != Some(408)
+                && http_status_code != Some(504)
+                && error_code != RoutingImageProviderErrorCode::GeminiDeadlineExceeded
+            }
+            // Only HTTP 499 is Cancelled; a native error carrying that raw
+            // status still follows its provider code, as it did before.
+            guard "not_cancelled" {
+                observation != RoutingImageTerminalObservation::ProviderHttpError
+                || http_status_code != Some(499)
             }
             update {
                 self.model_routing_image_classified_terminals.insert(operation_id, RoutingImageTerminal::RefusedByProvider);
@@ -18971,11 +19005,16 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
         }
 
-        // 17. Destroy: from all non-Destroyed bound runtime phases → Destroyed.
+        // 17. Destroy: every phase but Destroyed moves to Destroyed;
+        // Initializing only with a whole runtime binding. A destroyed runtime
+        // is announced by its id and its fence, so only a registration that
+        // holds both announces one: the binding guards are the Retire arms'.
         transition DestroyInitializing {
             on input Destroy { session_id }
             guard { self.lifecycle_phase == Phase::Initializing }
-            guard "runtime_is_bound" { self.active_runtime_id != None }
+            guard "runtime_binding_present" {
+                self.active_runtime_id != None && self.active_fence_token != None
+            }
             update {
                 self.current_run_id = None;
                 self.pre_run_phase = None;
@@ -18994,6 +19033,9 @@ macro_rules! meerkat_catalog_machine_dsl {
                 || self.lifecycle_phase == Phase::Running
                 || self.lifecycle_phase == Phase::Retired
                 || self.lifecycle_phase == Phase::Stopped
+            }
+            guard "runtime_binding_present" {
+                self.active_runtime_id != None && self.active_fence_token != None
             }
             update {
                 self.input_live_boundary_join_run = EmptyMap;
@@ -19014,6 +19056,39 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
             to Destroyed
             emit RuntimeDestroyed { agent_runtime_id: self.active_runtime_id.get("value"), fence_token: self.active_fence_token.get("value") }
+        }
+        // Without the runtime id, or without the fence, there is no runtime
+        // to name: the registration is destroyed by the same state change
+        // and nothing is announced.
+        transition DestroyUnbound {
+            on input Destroy { session_id }
+            guard {
+                self.lifecycle_phase == Phase::Idle
+                || self.lifecycle_phase == Phase::Attached
+                || self.lifecycle_phase == Phase::Running
+                || self.lifecycle_phase == Phase::Retired
+                || self.lifecycle_phase == Phase::Stopped
+            }
+            guard "runtime_binding_absent" {
+                self.active_runtime_id == None || self.active_fence_token == None
+            }
+            update {
+                self.input_live_boundary_join_run = EmptyMap;
+                self.input_live_boundary_join_phase = EmptyMap;
+                self.current_run_id = None;
+                self.pre_run_phase = None;
+                self.runtime_stop_deferred = false;
+                self.silent_intent_overrides = EmptySet;
+                self.registration_phase = RegistrationPhase::Queuing;
+                // As in Destroy: no open drain obligation outlives it.
+                self.unregister_runtime_loop_drain_pending = false;
+                self.unregister_comms_drain_exit_pending = false;
+                self.unregister_completion_waiter_drain_pending = false;
+                self.unregister_teardown_retains_snapshot = false;
+                self.unregister_queued_inputs = UnregisterQueuedInputsDisposition::Stop;
+                self.unregister_requeue_max_age_ms = 0;
+            }
+            to Destroyed
         }
 
         // 18. Recover: preserve coarse phase while replaying runtime state.
@@ -39282,6 +39357,8 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "channel_id_present" { channel_id != "" }
             guard "token_present" { token != "" }
             guard "observed_at_present" { observed_at_ms > 0 }
+            // Unknown tokens retain the released binding/not-found priority.
+            guard "token_known" { self.live_webrtc_token_channel_by_token.contains_key(token) }
             guard "token_consumed" { self.live_webrtc_consumed_tokens.contains(token) }
             update {
                 self.live_webrtc_answer_admission_sequence += 1;
@@ -39679,6 +39756,8 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "channel_id_present" { channel_id != "" }
             guard "token_present" { token != "" }
             guard "observed_at_present" { observed_at_ms > 0 }
+            // Unknown tokens retain the released binding/not-found priority.
+            guard "token_known" { self.live_websocket_token_channel_by_token.contains_key(token) }
             guard "token_consumed" { self.live_websocket_consumed_tokens.contains(token) }
             update {
                 self.live_websocket_token_admission_sequence += 1;

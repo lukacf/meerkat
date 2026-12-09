@@ -119,6 +119,10 @@ test-mcp-confinement-positive:
 	suite "-p meerkat-tools --lib" '$(CONFINEMENT_SHELL_POSITIVE)' $(CONFINEMENT_SHELL_POSITIVE_COUNT); \
 	exit $$status
 
+.PHONY: test-macos-confinement
+test-macos-confinement:
+	@scripts/test-macos-confinement
+
 # Integration-fast tests only (no unit tests). The `int` cargo alias excludes
 # the dedicated e2e lane binaries since those have their own Makefile targets
 # and scenario-test timeouts incompatible with the integration-fast lane's
@@ -387,9 +391,31 @@ rust-lane-doctor:
 	@echo "$(GREEN)Checking Rust lane isolation and test-lane shape...$(NC)"
 	@scripts/rust-lane-doctor
 
+# A self-test target whose scripts are independent runs them as groups, at
+# once: one sub-make with a job per group. Each group is a target of its own
+# below and runs its scripts in order; the target fails when a group does.
+# Where this make can keep each group's output together it does.
+SELFTEST_GROUP_OUTPUT := $(if $(filter output-sync,$(.FEATURES)),--output-sync=target)
+
+# The lane classifier self-tests. Run in sequence they were 16 to 23 minutes
+# of one CPU on a hosted runner, past the pull-request gate's whole budget.
+# Three groups: the planner's own contracts (which share their sections out
+# over worker processes, scripts/ci-selftest-sections.mjs), the release and
+# gate evidence contracts, and the reader inventory (whose contract test
+# runs two scans of the workspace's sources at a time, about 2 GB each).
+# The release-projection self-test and the gate consistency check stay in
+# one group, one after another: each fetches the release commits it reads
+# into this repository when a shallow checkout lacks them, and two fetches
+# at once can refuse each other.
+.PHONY: ci-lanes-selftest ci-lanes-selftest-planner ci-lanes-selftest-evidence ci-lanes-selftest-readers
 ci-lanes-selftest:
+	@$(MAKE) --no-print-directory -j3 $(SELFTEST_GROUP_OUTPUT) ci-lanes-selftest-planner ci-lanes-selftest-evidence ci-lanes-selftest-readers
+
+ci-lanes-selftest-planner:
 	@echo "$(GREEN)Self-testing the CI lane classifier (fail-closed contracts)...$(NC)"
 	@node scripts/ci-cargo-lanes-selftest.mjs
+
+ci-lanes-selftest-evidence:
 	@echo "$(GREEN)Checking that the exact-profile lanes' inputs cover every case they select...$(NC)"
 	@node scripts/ci-guard-lane-inputs-selftest.mjs
 	@echo "$(GREEN)Self-testing release-projection evidence reuse (classifier, plan, evidence, gate)...$(NC)"
@@ -405,14 +431,19 @@ ci-lanes-selftest:
 	@node scripts/reasoning-effort-receipt-selftest.mjs
 	@echo "$(GREEN)Self-testing the main push's diff base (last green, attested main run)...$(NC)"
 	@node scripts/ci-push-base-selftest.mjs
-	@echo "$(GREEN)Checking the non-Rust reader inventory against the Rust sources...$(NC)"
-	@node scripts/ci-non-rust-readers-guard.mjs
-	@node scripts/ci-non-rust-readers-selftest.mjs
-	@scripts/test-ci-non-rust-readers.sh
+	@echo "$(GREEN)Self-testing the sections a self-test shares out over worker processes...$(NC)"
+	@node scripts/ci-selftest-sections-selftest.mjs
 	@scripts/test-ci-clippy-sccache-wrapper.sh
 	@scripts/test-setup-sccache-ci.sh
 	@scripts/test-ci-release-downloads.sh
 	@scripts/test-install-ripgrep.sh
+	@scripts/test-install-actionlint.sh
+
+ci-lanes-selftest-readers:
+	@echo "$(GREEN)Checking the non-Rust reader inventory against the Rust sources...$(NC)"
+	@node scripts/ci-non-rust-readers-guard.mjs
+	@node scripts/ci-non-rust-readers-selftest.mjs
+	@scripts/test-ci-non-rust-readers.sh
 
 # The reasoning effort execution receipt: one JSON document and its Markdown
 # rendering, from the leg results recorded in RESULTS (one `<leg>.json` per
@@ -432,10 +463,25 @@ native-cost-analysis-selftest:
 
 # Path classifiers (machine-authority-changed, buildbuddy-edge-changes,
 # the local affected-test selection) and gate wiring contracts. Pure shell
-# and Node, no cargo build.
+# and Node, no cargo build. Two groups at once: the gate rows of
+# scripts/tests/xtask_scripts_dogma_gates.sh, and the other scripts.
+#
+# The gate rows that run the TLC lane over a stand-in tlc run the lane five
+# times over (one run of the lane is two to three minutes of one CPU on a
+# hosted runner), in two groups the script selects with --lane-rows. This
+# target runs its `witness` group (two runs of the lane), tlc-lane-selftest
+# its `parts` group (the lane three times over); every other row of the
+# script runs in both. Together the two targets run every row; CI runs each
+# in a job of its own, and `make ci` runs both.
+.PHONY: path-classifier-selftest-gates path-classifier-selftest-classifiers tlc-lane-selftest
 path-classifier-selftest:
 	@echo "$(GREEN)Self-testing path classifiers and gate wiring...$(NC)"
-	@bash scripts/tests/xtask_scripts_dogma_gates.sh
+	@$(MAKE) --no-print-directory -j2 $(SELFTEST_GROUP_OUTPUT) path-classifier-selftest-gates path-classifier-selftest-classifiers
+
+path-classifier-selftest-gates:
+	@bash scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows witness
+
+path-classifier-selftest-classifiers:
 	@bash scripts/tests/ci_pr_classification_base_test.sh
 	@bash scripts/tests/buildbuddy_launcher_env_test.sh
 	@bash scripts/tests/buildbuddy_poc_exit_lag_test.sh
@@ -447,6 +493,10 @@ path-classifier-selftest:
 	@node scripts/rust-source-text-selftest.mjs
 	@node scripts/precommit-build-hook-selftest.mjs
 	@node scripts/affected-tests-selftest.mjs
+
+tlc-lane-selftest:
+	@echo "$(GREEN)Self-testing the TLC lane's parts over a stand-in tlc...$(NC)"
+	@bash scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows parts
 
 buildbuddy-install:
 	@echo "$(GREEN)Installing pinned BuildBuddy CLI...$(NC)"
@@ -567,12 +617,12 @@ buildbuddy-ci-full-warm: buildbuddy-doctor
 	@scripts/buildbuddy-ci-full --warm
 
 # Full CI pipeline - runs the required deterministic lanes plus build policy checks
-ci: docs-check fmt-check verify-lock-consistency verify-bazel-locks legacy-surface-gate session-control-gate turbo-s-oracle-gate deprecated-backend-gate bridge-no-responsestatus-gate sync-meerkat-dogma-skill-docs verify-version-parity verify-schema-freshness verify-sdk-codegen-freshness verify-sdk-event-inventory verify-rpc-surface-alignment verify-rest-surface-alignment verify-sdk-wrapper-freshness verify-machine-poster-coverage verify-fixture-mint-generator check-rust-release-packaging-contract check-rust-release-packaging machine-check-drift machine-authority-docs-gate runtime-authority-bypass storage-ambient-gate wrapper-forwarding-gate lint lint-feature-matrix test-unit test-int e2e-fast e2e-system test-minimal test-feature-matrix test-surface-modularity seam-inventory rmat-audit audit-generated-headers audit protocol-check-drift semver-breaks-selftest path-classifier-selftest release-test-code-guards-selftest
+ci: docs-check fmt-check workflow-lint verify-lock-consistency verify-bazel-locks legacy-surface-gate session-control-gate turbo-s-oracle-gate deprecated-backend-gate bridge-no-responsestatus-gate sync-meerkat-dogma-skill-docs verify-version-parity verify-schema-freshness verify-sdk-codegen-freshness verify-sdk-event-inventory verify-rpc-surface-alignment verify-rest-surface-alignment verify-sdk-wrapper-freshness verify-machine-poster-coverage verify-fixture-mint-generator check-rust-release-packaging-contract check-rust-release-packaging machine-check-drift machine-authority-docs-gate runtime-authority-bypass storage-ambient-gate wrapper-forwarding-gate lint lint-feature-matrix test-unit test-int e2e-fast e2e-system test-minimal test-feature-matrix test-surface-modularity seam-inventory rmat-audit audit-generated-headers audit protocol-check-drift semver-breaks-selftest path-classifier-selftest tlc-lane-selftest release-test-code-guards-selftest
 	@echo "$(GREEN)CI pipeline complete!$(NC)"
 
 # Developer smoke CI pipeline for faster pre-release iteration.
 # Keeps core validation, skips full feature matrix clippy/test expansion.
-ci-smoke: docs-check fmt-check verify-lock-consistency verify-bazel-locks legacy-surface-gate session-control-gate turbo-s-oracle-gate deprecated-backend-gate bridge-no-responsestatus-gate sync-meerkat-dogma-skill-docs verify-version-parity verify-schema-freshness verify-sdk-codegen-freshness verify-sdk-event-inventory verify-rpc-surface-alignment verify-rest-surface-alignment verify-sdk-wrapper-freshness verify-machine-poster-coverage verify-fixture-mint-generator check-rust-release-packaging-contract check-rust-release-packaging machine-check-drift machine-authority-docs-gate runtime-authority-bypass storage-ambient-gate wrapper-forwarding-gate lint test-unit test-int e2e-fast e2e-system test-minimal seam-inventory rmat-audit audit-generated-headers audit protocol-check-drift semver-breaks-selftest path-classifier-selftest release-test-code-guards-selftest
+ci-smoke: docs-check fmt-check workflow-lint verify-lock-consistency verify-bazel-locks legacy-surface-gate session-control-gate turbo-s-oracle-gate deprecated-backend-gate bridge-no-responsestatus-gate sync-meerkat-dogma-skill-docs verify-version-parity verify-schema-freshness verify-sdk-codegen-freshness verify-sdk-event-inventory verify-rpc-surface-alignment verify-rest-surface-alignment verify-sdk-wrapper-freshness verify-machine-poster-coverage verify-fixture-mint-generator check-rust-release-packaging-contract check-rust-release-packaging machine-check-drift machine-authority-docs-gate runtime-authority-bypass storage-ambient-gate wrapper-forwarding-gate lint test-unit test-int e2e-fast e2e-system test-minimal seam-inventory rmat-audit audit-generated-headers audit protocol-check-drift semver-breaks-selftest path-classifier-selftest tlc-lane-selftest release-test-code-guards-selftest
 	@echo "$(GREEN)CI smoke pipeline complete!$(NC)"
 
 # Milestone 0 gate: ensure legacy public surface names are either removed
@@ -597,6 +647,36 @@ turbo-s-oracle-gate:
 deprecated-backend-gate:
 	@echo "$(GREEN)Checking for deprecated backend references...$(NC)"
 	@scripts/deprecated_backend_scan.sh
+
+# Lint every workflow under .github/workflows, and through them the local
+# actions they use (a step that takes one through the release tooling
+# checkout included), with the pinned actionlint release: an expression that
+# names a context its key does not have, an unknown key, a `needs` on a job
+# that does not exist, an input a local action or a reusable workflow does not
+# declare, a configuration variable .github/actionlint.yaml does not list.
+# The lint's own checks fail what the linter passes over: a step whose local
+# action the linter looked up and did not find (read from its debug output,
+# however the step is written), a `uses` that holds an expression (read from
+# the file's lines; scripts/workflow-lint.sh names the forms it reads), a
+# local action the linter read for no workflow, an ignore in the lint's
+# configuration, a workflow started by `pull_request_target`, an event of
+# `on:` that is no plain name, a configuration line that is no plain key or
+# item, and a step through the release tooling checkout that is not
+# `uses: ./.release-tooling/<path>` on one line. Not read: the steps inside
+# a composite action, the `run:` scripts, the inputs of another repository's
+# action, and whether a `secrets.` name exists.
+# The target is a step of the required `Builder check` and of ci.yml's
+# Format + governance job.
+# The fixture test runs first: the same command must still fail on each
+# defect under scripts/tests/fixtures/workflow-lint. Without the pinned
+# binary the target fails and says so, it never passes unrun:
+# scripts/install-actionlint.sh installs it (sha256-checked), and ACTIONLINT
+# names another binary of that version.
+.PHONY: workflow-lint
+workflow-lint:
+	@echo "$(GREEN)Linting the GitHub Actions workflow files...$(NC)"
+	@scripts/test-workflow-lint.sh
+	@scripts/workflow-lint.sh
 
 # W2-F bridge-classifier gate: supervisor_bridge / local_bridge / bridge
 # wire types must not re-interpret `ResponseStatus`. Every terminal-vs-progress
@@ -693,10 +773,52 @@ machine-verify-exclusivity: xtask-build
 			--lib recovery_cancellation_tlc_controls; \
 	fi
 
+	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = meerkat ]; then \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib image_terminal_tlc_controls; \
+	fi
+
+	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = meerkat ]; then \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib image_admission_tlc_controls; \
+	fi
+
+	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = meerkat ]; then \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib live_token_tlc_controls; \
+	fi
+
+	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = meerkat ]; then \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib run_start_release_tlc_controls; \
+	fi
+
+	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = meerkat ]; then \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib routing_handoff_tlc_controls; \
+	fi
+
 	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = mob ]; then \
 		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
 			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
 			--lib mob_member_removal_tlc_controls; \
+	fi
+
+	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = mob ]; then \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib submit_rejection_tlc_controls; \
+	fi
+
+	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = remaining ]; then \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib work_declared_release_tlc_controls; \
 	fi
 
 # Deep-profile TLC (deep.cfg, -coverage 1, every witness with its completion
@@ -1284,6 +1406,7 @@ help:
 	@echo "  $(GREEN)lint-feature-matrix$(NC)- Run clippy across key feature combinations"
 	@echo "  $(GREEN)fmt$(NC)           - Fix code formatting"
 	@echo "  $(GREEN)fmt-check$(NC)     - Check code formatting"
+	@echo "  $(GREEN)workflow-lint$(NC) - Lint the GitHub Actions workflow files with the pinned actionlint"
 	@echo "  $(GREEN)audit$(NC)         - Run security audit (cargo-deny)"
 	@echo "  $(GREEN)rust-lane-doctor$(NC)- Check Rust lane isolation and filtered test lanes"
 	@echo "  $(GREEN)buildbuddy-install$(NC)- Install pinned optional BuildBuddy CLI"
@@ -1334,6 +1457,7 @@ help:
 	@echo "  $(GREEN)verify-sdk-event-inventory$(NC)- Check generated SDK event inventories cover schema event types"
 	@echo "  $(GREEN)verify-machine-poster-coverage$(NC)- Check posters cover every canonical machine and advertise only canonical states/triggers"
 	@echo "  $(GREEN)path-classifier-selftest$(NC)- Check the shell path classifiers still route gate inputs"
+	@echo "  $(GREEN)tlc-lane-selftest$(NC)      - Check the TLC lane's parts over a stand-in tlc"
 	@echo "  $(GREEN)reasoning-effort-receipt$(NC)- Write the reasoning effort execution receipt from recorded leg results (RESULTS=, OUT=; CHECK=1 judges it)"
 	@echo "  $(GREEN)check-rust-release-config$(NC)- Verify release Rust crate list and binary metadata"
 	@echo "  $(GREEN)check-crate-license-files$(NC)- Verify every release crate packages exactly the license texts its license field names"

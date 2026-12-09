@@ -71,6 +71,27 @@ If both `approval_recipient` and `approval_channel` are present, the runtime res
 
 The stock gateways (`meta_gateway` and `rpc_gateway`) keep that state in the realm's metadata store themselves, as does a runtime built with `UnifiedRuntimeBuilder::keep_gating_state(true)`: they restore it before anything evaluates a gating action, and write it after every change and at shutdown, so pending entries and the audit survive a restart. It is as durable as the store: a state directory or a host store realm keeps it across restarts (`rpc_gateway` with `persistent_state`, and `meta_gateway` with `persistent_sessions: true`, keep it in the state directory's metadata store), while a launch without one keeps its metadata in memory, and so its gating state. The writes follow the changes they record, so a crash can lose the last ones. A stored state that cannot be read or restored is logged and left as it is, and that process keeps gating in memory only. A host that persists the snapshot itself leaves `keep_gating_state` off: an owner restores only once. `meta/gating/audit` reports which applies as `retention` (`durable` or `process`).
 
+**Candidate gateways.** Here *candidate* means a gateway running with
+`mob_composition.authority = "candidate"` against the shared state. It is
+not a software release candidate, and previewing a stopped mob does not
+select this mode.
+
+On main after Meta 0.9.21, a candidate reads the stored approval state
+without writing it, including at shutdown. Its pending list and audit show
+that snapshot: an overdue request can still appear pending until the
+authoritative gateway processes its timeout. The candidate also leaves the
+shared mob event cursor and stored idle-retire opt-ins untouched. These
+limits apply to those records, not to every operation on the state directory.
+
+Send `meta/gating/evaluate` to the authoritative gateway. A candidate
+refuses that RPC in **every** risk tier with `-32047` (`candidate_launch`);
+it also refuses `meta/gating/decide` and `meta/gating/withdraw`. A Rust host
+evaluating directly in the candidate process instead gets an unrecorded
+`safe_draft` with fallback reason `candidate_launch`, not an approval.
+In 0.9.21, the candidate RPC refused only R3 evaluations with an approval
+route; other evaluations could change shared state. Authoritative evaluation
+is unchanged.
+
 The TypeScript and Python `GatingPendingEntry` projections retain the requested approver, notification recipient and channel, optional route and delivery references, deadline, rationale, and the recorded origin (identity, the identity's mob as `mob_id` when it is not the default mob, and optional conversation and interaction). Their `GatingAuditEntry` projections keep the owner's `pending_id` and event `detail` as returned. The console shows the requested approver separately from the actor. Missing optional fields remain unknown; the actor is never substituted for the approver. Route and delivery IDs are notification references, not confirmation of receipt, a human decision, or action execution.
 
 These fields describe the existing Meta gating owner. They do not install a native model reviewer or create action-bound native consent. A host approval surface must authenticate and map the deciding principal; displaying or submitting a requested approver string does not authenticate that principal.
@@ -123,7 +144,7 @@ Escalation goes to a configured successor approver. Withdrawing the original pen
 }
 ```
 
-Approval by the original `actor_id` is rejected. When `requested_approver` is set, every decision must come from that approver. Escalation creates a successor pending entry and returns its ID in `next_pending_id`; routing is described above.
+Approval by the original `actor_id` is rejected. When `requested_approver` is set, every decision must come from that approver: a decision made as another id is refused and changes nothing, over stdio with `-32602` (on main after Meta 0.9.21 with `data.kind` `approver_mismatch`). Escalation creates a successor pending entry and returns its ID in `next_pending_id`; routing is described above.
 
 ## Withdrawal
 
@@ -161,7 +182,7 @@ The current runtime writes these event types:
 - `timeout_fallback`
 - `request_withdrawn`
 
-The audit log and pending queue are bounded runtime collections. They are not the unified event stream. They survive a restart where the runtime keeps the gating state (see [Pending approval](#pending-approval)).
+The audit log and pending queue are bounded runtime collections: each keeps its newest 512 entries. A pending request raised while 512 already wait drops the oldest one without a decision, an audit row or a notice, so that request can no longer be decided (a decision of it answers an unknown id). They are not the unified event stream. They survive a restart where the runtime keeps the gating state (see [Pending approval](#pending-approval)).
 
 
 ### Reading audit changes
@@ -251,6 +272,20 @@ sets are read with [`meta/gating/questions`](/api/rpc#meta%2Fgating%2Fquestions)
   deadline passed as the decision was applied) or `not_eligible`. Nothing
   is decided, and the Console says each in words: on the set's card, or,
   for `not_open` and `expired`, in the one line that replaces the card.
+- **Correcting one field.** An answer that is at fault in one field does
+  not end the request and does not have to be started again. The decide
+  is refused `-32602` with `data.kind = "decision_field_invalid"`, the
+  field in `data.field` (for one question's answer,
+  `{"name": "answer", "question_id": "..."}`) and the rule it breaks in
+  `data.reason` (`unknown_choice`, `free_text_too_long`, ...). Nothing is
+  recorded on the decision for the attempt, the set stays open as it was
+  held, and the same `pending_id` takes the corrected answer; the agent is
+  told once, with the answers that were taken. The Console marks the
+  question to correct on the set's card, keeps what the person picked and
+  wrote, and sends the corrected reply from the same card. A set that is no
+  longer open, a person who may not decide and a candidate launch are
+  refused in their own ways and name no field. See
+  [Correcting a field](/api/rpc#correcting-a-field).
 - **How a set ends.** The agent receives one of `answered`, `dismissed`,
   `timed_out` (nobody answered before the deadline) or `withdrawn` (the host
   or an administrator ended it). A free-text answer is the person's own
@@ -358,8 +393,12 @@ the open alerts are read with
 - **Acknowledging.** `meta/gating/decide` with the alert's `pending_id`,
   `decision` `approve` and the `presented_digest` the alert was shown with,
   and nothing else. `reject` and `escalate` are refused and decide nothing:
-  an alert cannot be dismissed. See
-  [Acknowledging an alert](/api/rpc#acknowledging-an-alert).
+  an alert cannot be dismissed. A request at fault in one field (another
+  decision, a missing or malformed digest, `answers`) names that field as
+  a question set's does, the alert stays open as it was held, and the same
+  `pending_id` takes the corrected request. See
+  [Acknowledging an alert](/api/rpc#acknowledging-an-alert) and
+  [Correcting a field](/api/rpc#correcting-a-field).
 - **When there is no person to alert.** The call answers `no_human_surface`
   at once, and holds nothing, in every case in which `ask_user` does (see
   [Question sets](#question-sets)): no Console, a Console that can identify

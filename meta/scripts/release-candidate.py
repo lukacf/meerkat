@@ -644,9 +644,11 @@ def valid_tag(tag):
 def binary_member_name(binary, target):
     require(binary in BINARY_NAMES.values() and target in dict(assets.TARGET_ARCHIVES),
             "unknown binary/target")
-    # The Windows 7z producer retains this build-tree path, the directory of
-    # the release-meta profile meta-release.yml builds with; Unix tar
-    # explicitly changes directory and stores only the executable basename.
+    # The Windows archive keeps this build-tree path, which 7z stored and the
+    # published archives hold: the directory of the release-meta profile
+    # meta-release.yml builds with. A tar archive holds only the executable's
+    # basename. The Package step gives exactly these names to
+    # scripts/package-release-archive.py.
     if dict(assets.TARGET_ARCHIVES)[target] == "zip":
         return f"target/{target}/release-meta/{binary}.exe"
     return binary
@@ -856,6 +858,14 @@ def resolve():
         require(sha == os.environ.get("GITHUB_SHA"), "source checkout/event SHA mismatch")
     version = version_at(sha)
     require(not tag or tag == TAG_PREFIX + version, "tag does not match the Meta version")
+    # The release commit's committer time: the one time the build legs pack
+    # into every archive (scripts/package-release-archive.py), so that a
+    # rebuilt candidate's archives are the same bytes. Read from the commit
+    # here, never from a clock, and not by the legs: the Linux ones build in
+    # a container where git refuses a checkout it does not own.
+    commit_time = git("show", "-s", "--format=%ct", sha)
+    require(commit_time.isascii() and commit_time.isdigit() and 315532800 <= int(commit_time) < 4102444800,
+            f"the release commit's commit time is no time between 1980 and 2100: {commit_time!r}")
     result = {
         "mode": mode, "sha": sha, "version": version,
         "tag": TAG_PREFIX + version if mode == "candidate" else tag,
@@ -865,6 +875,7 @@ def resolve():
         # build_binaries skips outside candidate mode before reading its
         # matrix; it still receives a valid one.
         "build_matrix": json.dumps(build_matrix(tier or "core"), separators=(",", ":"), sort_keys=True),
+        "source_date_epoch": commit_time,
     }
     if os.environ.get("GITHUB_OUTPUT"):
         with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as handle:
@@ -909,8 +920,8 @@ def verify_run(run_id, attempt, sha, *, ci=False, collecting=False, legacy_tag=N
         # gate: the same reader and rule, re-checked wherever the bound run is.
         # So does a run that concluded cancelled: a row that reaches its time
         # cap is cancelled, and GitHub then concludes the run cancelled
-        # although its gate ran and attested every job. A run cancelled before
-        # its gate has no attestation and is refused for that.
+        # although its gate ran and attested every job. An attempt cancelled
+        # before its gate has no attestation and is refused for that.
         require_meta_scoped(value, sha)
     else:
         require(value["status"] == "completed" and value["conclusion"] == "success",

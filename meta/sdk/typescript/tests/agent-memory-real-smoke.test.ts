@@ -1,21 +1,20 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
   accessSync, constants, cpSync, existsSync, mkdtempSync, mkdirSync, realpathSync,
   rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 
 import { Meta, PersistentTransport } from "@rkat/meta-sdk";
 import type { DurableAgentSpec, GatewayTransportFactory } from "@rkat/meta-sdk";
 
+import { findBuiltGateway, missingReason } from "./gateway-lookup.js";
+
 const shouldRun =
   process.env.META_AGENT_MEMORY_REAL_API_SMOKE === "1";
-const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 
 function explicitGatewayBin(path: string): string {
   assert.ok(path.trim(), "META_RPC_GATEWAY_BIN must name an executable rpc_gateway file");
@@ -29,25 +28,11 @@ function resolveGatewayBin(): string {
   if (process.env.META_RPC_GATEWAY_BIN !== undefined) {
     return explicitGatewayBin(process.env.META_RPC_GATEWAY_BIN);
   }
-  try {
-    const output = execFileSync(
-      join(repoRoot, "scripts", "repo-cargo"),
-      ["--print-env", "CARGO_TARGET_DIR"],
-      { cwd: repoRoot, encoding: "utf8" },
-    );
-    const targetDir = output
-      .split(/\r?\n/)
-      .find((line) => line.startsWith("CARGO_TARGET_DIR="))
-      ?.slice("CARGO_TARGET_DIR=".length)
-      .trim();
-    if (targetDir) {
-      return join(targetDir, "debug", "rpc_gateway");
-    }
-  } catch {
-    // Fall back to Cargo's default target dir below; the build step will
-    // produce a clearer failure if neither path contains the gateway binary.
-  }
-  return join(repoRoot, "target", "debug", "rpc_gateway");
+  // The gateway this tree built, with either Cargo wrapper; where there is
+  // none, the failure names both places and the command that builds one.
+  const built = findBuiltGateway();
+  assert.ok(built.path, missingReason(built));
+  return built.path;
 }
 
 async function consoleRpc(

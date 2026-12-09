@@ -780,6 +780,52 @@ pub trait AgentMemoryProvider: Send + Sync {
         false
     }
 
+    // ---- open usage-audit verdicts and the keeper's answer ----
+    //
+    // A steward's usage audit queues a verdict on a record that was put
+    // into turns while no reply depended on it
+    // ([`crate::memory::verdicts`]). A record's keeper reads the open ones
+    // of a scope and answers them. Default-unsupported, like the surfaces
+    // above.
+
+    /// One page of the active records of `scope` that an open dead-weight
+    /// verdict of the usage audit stands against, each whole with its usage
+    /// and its open verdicts: the record that has waited longest first,
+    /// starting after `after`, at most `limit` records. The read marks no
+    /// recall on a record it shows.
+    async fn open_verdicts(
+        &self,
+        _scope: &MemoryScope,
+        _after: Option<crate::memory::verdicts::OpenVerdictCursor>,
+        _limit: usize,
+    ) -> Result<crate::memory::verdicts::OpenVerdictsPage, AgentMemoryError> {
+        Err(AgentMemoryError::Unsupported(
+            "provider keeps no usage-audit verdicts".to_string(),
+        ))
+    }
+
+    /// The keeper's answer that the record `memory_id` names in `scope` is
+    /// kept: every open dead-weight verdict on its active revision is
+    /// settled with `reason` and `resolved_by`. `None` when `memory_id`
+    /// names no record of `scope` that has an active revision (an id no
+    /// record has, a record of another scope, a forgotten one); a record no
+    /// open verdict stands against answers a receipt that settled none.
+    async fn keep_record(
+        &self,
+        _scope: &MemoryScope,
+        _memory_id: &str,
+        _reason: &str,
+        _resolved_by: crate::memory::records::MemoryAuthor,
+    ) -> Result<Option<crate::memory::verdicts::VerdictKeepReceipt>, AgentMemoryError> {
+        Err(AgentMemoryError::Unsupported(
+            "provider keeps no usage-audit verdicts".to_string(),
+        ))
+    }
+
+    fn supports_verdict_review(&self) -> bool {
+        false
+    }
+
     // ------------------------------------------------------------------
     // Judgment-plane capability accessors (M4 de-weld). These replace the
     // old `as_sqlite_store()` downcast: wiring probes for the ABSTRACT
@@ -843,6 +889,10 @@ pub struct AgentMemoryCustomizer {
     /// Which agents are listed their own memory only
     /// ([`Self::with_own_memory_only`]); none without it.
     own_memory_only: Option<crate::memory::own_memory_only::OwnMemoryOnly>,
+    /// Whether the `memory` tool of the agents it builds has the two
+    /// actions over the usage audit's verdicts
+    /// ([`Self::with_verdict_review`]).
+    verdict_review: bool,
 }
 
 /// Ambient per-turn memory injection plus inbound defanging. Thin caller
@@ -1314,6 +1364,7 @@ impl AgentMemoryCustomizer {
             coordinator: RecallCoordinator::new(provider, config),
             profile_memory_policy: BTreeMap::new(),
             own_memory_only: None,
+            verdict_review: false,
         }
     }
 
@@ -1327,7 +1378,22 @@ impl AgentMemoryCustomizer {
             coordinator: RecallCoordinator::new(provider, config),
             profile_memory_policy: BTreeMap::new(),
             own_memory_only: None,
+            verdict_review: false,
         }
+    }
+
+    /// Give the `memory` tool of the agents this customizer builds the two
+    /// actions over the usage audit's verdicts: `verdicts`, which lists the
+    /// agent's own records an open dead-weight verdict stands against, and
+    /// `keep`, which answers one. The gateway's compositions say so where
+    /// the steward of the agents' realm is enabled: only a steward queues a
+    /// verdict. Without it (the default), and over a provider that keeps no
+    /// verdicts, the tool is the one a build without the two actions has:
+    /// the same name, description and input schema.
+    #[must_use]
+    pub(crate) fn with_verdict_review(mut self, offered: bool) -> Self {
+        self.verdict_review = offered;
+        self
     }
 
     /// The agents that are listed their own memory only: the memory index
@@ -1606,7 +1672,8 @@ impl AgentCustomizer for AgentMemoryCustomizer {
                     .runtime_services
                     .mob_handle()
                     .map(|handle| handle.mob_id().as_str().to_string()),
-            );
+            )
+            .offering_verdict_review(self.verdict_review);
             let inner_tools = draft.local_external_tools.dispatcher();
             draft.local_external_tools = super::types::LocalExternalToolOverlay::new(Arc::new(
                 RecorderToolDispatcher::new(inner_tools, recorder),
@@ -1864,6 +1931,83 @@ fn memory_tool_def() -> meerkat_core::ToolDef {
     }
 }
 
+/// What the description of a `memory` tool gains with the two actions over
+/// the usage audit's verdicts: it follows the description every `memory`
+/// tool has.
+const VERDICT_REVIEW_DESCRIPTION: &str = " `verdicts` lists, in pages, the records of yours that \
+     the memory steward's usage audit judged dead weight (put into your turns while no reply \
+     depended on them), each whole with its usage figures; pass its `next_cursor` back as \
+     `cursor` to read on. Answer each one: `update` it, `forget` it, or `keep` it with a \
+     `reason`. Each of the three settles the verdict.";
+
+/// The input schema of a `memory` tool with the two actions over the usage
+/// audit's verdicts: [`memory_tool_input_schema`] with their two names
+/// among the actions, their two arguments, and the two arguments they
+/// share with other actions described for them too. Everything else is that
+/// schema's.
+fn memory_tool_input_schema_with_verdict_review() -> serde_json::Value {
+    let mut schema = memory_tool_input_schema();
+    let Some(properties) = schema
+        .get_mut("properties")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return schema;
+    };
+    if let Some(actions) = properties
+        .get_mut("action")
+        .and_then(|action| action.get_mut("enum"))
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        actions.push("verdicts".into());
+        actions.push("keep".into());
+    }
+    for (argument, description) in [
+        (
+            "memory_id",
+            "The record's id (update/forget/keep; in recall, to read that one record whole). A \
+             record keeps its id across updates.",
+        ),
+        (
+            "max_entries",
+            "Recall result cap; in verdicts, the page size.",
+        ),
+    ] {
+        if let Some(described) = properties
+            .get_mut(argument)
+            .and_then(|argument| argument.get_mut("description"))
+        {
+            *described = description.into();
+        }
+    }
+    properties.insert(
+        "cursor".to_string(),
+        serde_json::json!({
+            "type": "string",
+            "description": "Where the last `verdicts` page ended: its `next_cursor`, as it was \
+                            given. Omit to read from the start."
+        }),
+    );
+    properties.insert(
+        "reason".to_string(),
+        serde_json::json!({
+            "type": "string",
+            "description": "Why the record is kept (required for keep)."
+        }),
+    );
+    schema
+}
+
+/// The `memory` tool with the two actions over the usage audit's verdicts
+/// (`verdicts`, `keep`): [`memory_tool_def`] with the sentence that says
+/// what they do and the schema that takes them. Its name and its provenance
+/// are that tool's, so a session's record of the tool names both.
+fn memory_tool_def_with_verdict_review() -> meerkat_core::ToolDef {
+    let mut def = memory_tool_def();
+    def.description.push_str(VERDICT_REVIEW_DESCRIPTION);
+    def.input_schema = memory_tool_input_schema_with_verdict_review();
+    def
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MemoryToolArgs {
@@ -1890,6 +2034,72 @@ struct MemoryToolArgs {
     max_entries: Option<usize>,
 }
 
+/// What a `verdicts` or a `keep` call names beside the arguments every
+/// `memory` call can name.
+#[derive(Default)]
+struct VerdictReviewArgs {
+    cursor: Option<String>,
+    reason: Option<String>,
+}
+
+/// The arguments of a call of a `memory` tool that has the two actions over
+/// the usage audit's verdicts: [`MemoryToolArgs`] and theirs. A tool
+/// without the two actions takes [`MemoryToolArgs`] alone, and refuses
+/// theirs as it refuses any name it does not know.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemoryToolArgsWithVerdictReview {
+    action: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    epistemic: Option<String>,
+    #[serde(default)]
+    verification_evidence: Option<String>,
+    #[serde(default)]
+    memory_id: Option<String>,
+    #[serde(default)]
+    query_text: Option<String>,
+    #[serde(default)]
+    max_entries: Option<usize>,
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+impl MemoryToolArgsWithVerdictReview {
+    fn split(self) -> (MemoryToolArgs, VerdictReviewArgs) {
+        (
+            MemoryToolArgs {
+                action: self.action,
+                title: self.title,
+                body: self.body,
+                description: self.description,
+                tags: self.tags,
+                kind: self.kind,
+                epistemic: self.epistemic,
+                verification_evidence: self.verification_evidence,
+                memory_id: self.memory_id,
+                query_text: self.query_text,
+                max_entries: self.max_entries,
+            },
+            VerdictReviewArgs {
+                cursor: self.cursor,
+                reason: self.reason,
+            },
+        )
+    }
+}
+
 /// Per-build Recorder state (§8.2). One instance per materialized member;
 /// the identity and realm are pinned at build time so a compromised model
 /// cannot re-target another identity's scope through arguments.
@@ -1901,6 +2111,10 @@ pub(crate) struct MemoryRecorder {
     mob: Option<String>,
     /// Where the member's own records are kept.
     keeping: RecorderKeeping,
+    /// Whether the tool has the two actions over the usage audit's verdicts
+    /// on the member's own records (`verdicts`, `keep`): its composition
+    /// offers them and the provider keeps such verdicts.
+    verdict_review: bool,
 }
 
 /// Where a recorder keeps its member's own records. The author of every
@@ -1959,6 +2173,57 @@ impl MemoryRecorder {
             identity,
             mob,
             keeping: RecorderKeeping::Fixed(MemberMemoryKept::UnderItsName),
+            verdict_review: false,
+        }
+    }
+
+    /// This recorder, with the two actions over the usage audit's verdicts
+    /// on the member's own records (`verdicts` and `keep`) when `offered`
+    /// and the provider keeps such verdicts. A composition offers them
+    /// where the memory steward is enabled, which alone queues a verdict;
+    /// a recorder that is not offered them serves the `memory` tool as it
+    /// is without them ([`memory_tool_def`]), and so does a rebinding
+    /// recorder ([`RecorderToolDispatcher::rebinding`]).
+    pub(crate) fn offering_verdict_review(mut self, offered: bool) -> Self {
+        self.verdict_review = offered && self.provider.supports_verdict_review();
+        self
+    }
+
+    /// The `memory` tool this recorder serves.
+    fn tool_def(&self) -> meerkat_core::ToolDef {
+        if self.verdict_review {
+            memory_tool_def_with_verdict_review()
+        } else {
+            memory_tool_def()
+        }
+    }
+
+    /// The arguments of a `memory` call: the ones every `memory` tool
+    /// takes, and the two a tool with the actions over verdicts takes
+    /// beside them. A tool without those actions reads the call as it
+    /// always did, and refuses their arguments as names it does not know.
+    fn call_args(
+        &self,
+        call: meerkat_core::types::ToolCallView<'_>,
+    ) -> Result<(MemoryToolArgs, VerdictReviewArgs), serde_json::Error> {
+        if self.verdict_review {
+            call.parse_args::<MemoryToolArgsWithVerdictReview>()
+                .map(MemoryToolArgsWithVerdictReview::split)
+        } else {
+            call.parse_args::<MemoryToolArgs>()
+                .map(|args| (args, VerdictReviewArgs::default()))
+        }
+    }
+
+    /// What a call is told whose action this recorder's tool does not have.
+    fn unknown_action(&self, action: &str) -> String {
+        if self.verdict_review {
+            format!(
+                "unknown action '{action}' (expected remember, update, forget, recall, \
+                 propose_to_mob, verdicts, or keep)"
+            )
+        } else {
+            unknown_memory_action(action)
         }
     }
 
@@ -2027,7 +2292,12 @@ impl MemoryRecorder {
                 self.mob_scope().ok_or_else(propose_outside_mob)?,
                 meerkat_core::MemoryOperation::Propose,
             ),
-            other => return Err(unknown_memory_action(other)),
+            // The open verdicts on the member's own records are read from
+            // the scope those records are kept in, and a keep answers one
+            // there.
+            "verdicts" if self.verdict_review => (own_scope, meerkat_core::MemoryOperation::Read),
+            "keep" if self.verdict_review => (own_scope, meerkat_core::MemoryOperation::Write),
+            other => return Err(self.unknown_action(other)),
         };
         Ok(meerkat_core::ToolOperationTarget::MemoryOperation {
             scope: scope.operation_scope_ref(),
@@ -2172,9 +2442,16 @@ impl MemoryRecorder {
     /// One record as the `recall` action renders it: the whole record under
     /// its record id.
     fn render_whole_record(whole: &crate::memory::records::WholeMemoryRecord) -> serde_json::Value {
-        let record = &whole.record;
+        Self::render_record_under(&whole.record_id, &whole.record)
+    }
+
+    /// The revision `record` of a record, rendered whole under `record_id`.
+    fn render_record_under(
+        record_id: &str,
+        record: &crate::memory::records::MemoryRecord,
+    ) -> serde_json::Value {
         let mut rendered = serde_json::json!({
-            "memory_id": whole.record_id,
+            "memory_id": record_id,
             "kind": record.kind.as_str(),
             "title": record.title,
             "description": record.description,
@@ -2189,6 +2466,48 @@ impl MemoryRecorder {
             fields.insert(
                 "verification_evidence".to_string(),
                 serde_json::Value::String(claim.checked.clone()),
+            );
+        }
+        rendered
+    }
+
+    /// One record under an open verdict as the `verdicts` action renders
+    /// it: the whole record under its record id, as `recall` renders it,
+    /// with when it was first written, how it was used, and what the usage
+    /// audit judged, when and how often. The audit's own words about the
+    /// record are left out: a model wrote them over transcripts that can
+    /// hold untrusted content, and a verdict records nothing that says its
+    /// words are free of it.
+    fn render_record_under_verdict(
+        under: &crate::memory::verdicts::RecordUnderVerdict,
+    ) -> serde_json::Value {
+        let mut rendered = Self::render_record_under(&under.record_id, &under.record);
+        let usage = &under.record.usage;
+        let judged_at = under.verdicts.iter().map(|verdict| verdict.created_at_ms);
+        if let Some(fields) = rendered.as_object_mut() {
+            fields.insert(
+                "created_at_ms".to_string(),
+                under.first_written_at_ms.into(),
+            );
+            fields.insert(
+                "usage".to_string(),
+                serde_json::json!({
+                    "injected_count": usage.injected_count,
+                    "turn_injections": under.turn_injections,
+                    "last_injected_at_ms": usage.last_injected_at_ms,
+                    "explicit_recall_count": usage.explicit_recall_count,
+                    "last_recalled_at_ms": usage.last_recalled_at_ms,
+                    "judged_useful_count": usage.judged_useful_count,
+                }),
+            );
+            fields.insert(
+                "verdict".to_string(),
+                serde_json::json!({
+                    "verdict": crate::memory::verdicts::DEAD_WEIGHT_VERDICT,
+                    "times_judged": under.verdicts.len(),
+                    "first_judged_at_ms": judged_at.clone().min(),
+                    "last_judged_at_ms": judged_at.max(),
+                }),
             );
         }
         rendered
@@ -2247,6 +2566,7 @@ impl MemoryRecorder {
     async fn handle(
         &self,
         args: MemoryToolArgs,
+        review: VerdictReviewArgs,
         operator_requester: Option<&meerkat_core::PrincipalRef>,
     ) -> Result<String, MemoryToolFailure> {
         // Every action reads or writes the scope the member's own records
@@ -2464,7 +2784,114 @@ impl MemoryRecorder {
                      and commit it before it becomes shared memory."
                 ))
             }
-            other => Err(unknown_memory_action(other).into()),
+            "verdicts" if self.verdict_review => {
+                // The records of the member's own scope that an open verdict
+                // of the usage audit stands against, a page at a time. The
+                // read is no recall: it marks no usage on what it shows.
+                let after = match review
+                    .cursor
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|cursor| !cursor.is_empty())
+                {
+                    None => None,
+                    Some(cursor) => Some(
+                        crate::memory::verdicts::OpenVerdictCursor::decode(cursor).ok_or_else(
+                            || {
+                                "`cursor` is not one a `verdicts` page answered: pass a page's \
+                                 `next_cursor` as it was given, or omit it to read from the start"
+                                    .to_string()
+                            },
+                        )?,
+                    ),
+                };
+                let read_on = after.is_some();
+                let limit = args
+                    .max_entries
+                    .unwrap_or(self.config.max_entries)
+                    .clamp(1, crate::memory::verdicts::MAX_OPEN_VERDICTS_PAGE);
+                let page = self
+                    .provider
+                    .open_verdicts(&own_scope, after, limit)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                if page.records.is_empty() {
+                    return Ok(if read_on {
+                        "No further record of yours is under an open verdict.".to_string()
+                    } else {
+                        "No record of yours is under an open verdict.".to_string()
+                    });
+                }
+                let records: Vec<serde_json::Value> = page
+                    .records
+                    .iter()
+                    .map(Self::render_record_under_verdict)
+                    .collect();
+                let rendered = serde_json::json!({
+                    "records": records,
+                    "next_cursor": page
+                        .next
+                        .as_ref()
+                        .map(crate::memory::verdicts::OpenVerdictCursor::encode),
+                });
+                serde_json::to_string_pretty(&rendered)
+                    .map_err(|err| MemoryToolFailure::Failed(err.to_string()))
+            }
+            "keep" if self.verdict_review => {
+                let memory_id = args
+                    .memory_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| "`memory_id` is required for action \"keep\"".to_string())?;
+                let reason = review
+                    .reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|reason| !reason.is_empty())
+                    .ok_or_else(|| {
+                        "`reason` is required for action \"keep\": say why the record is kept"
+                            .to_string()
+                    })?;
+                // The id names the record, whichever revision's id the call
+                // holds; the answer is recorded as this member's.
+                let receipt = self
+                    .provider
+                    .keep_record(&own_scope, memory_id, reason, self.author())
+                    .await
+                    .map_err(|err| err.to_string())?
+                    .ok_or_else(|| format!("memory {memory_id} was not found in your scope"))?;
+                // A keep is this member's own judgment of its record, so it
+                // follows the rule of what the member writes: while that is
+                // held for review, the keep is not applied. The member is
+                // told so and why, as it is told of a write that was held.
+                if let Some(not_applied) = &receipt.not_applied {
+                    return Ok(match not_applied {
+                        crate::memory::verdicts::KeepNotApplied::WritesHeld { reason: held } => {
+                            format!(
+                                "Keep of memory {} NOT APPLIED: what you write to memory is \
+                                 held for review ({held}), and a keep is your own judgment of \
+                                 your record. No verdict was settled; it stays open for a \
+                                 person to review. Calling `keep` again changes nothing while \
+                                 your writes are held.",
+                                receipt.record_id
+                            )
+                        }
+                    });
+                }
+                if receipt.settled == 0 {
+                    Ok(format!(
+                        "Memory {} has no open verdict: nothing was settled.",
+                        receipt.record_id
+                    ))
+                } else {
+                    Ok(format!(
+                        "Kept memory {}: its open verdict is settled with your reason.",
+                        receipt.record_id
+                    ))
+                }
+            }
+            other => Err(self.unknown_action(other).into()),
         }
     }
 }
@@ -2676,10 +3103,14 @@ impl RecorderToolDispatcher {
         &self,
         call: meerkat_core::types::ToolCallView<'_>,
     ) -> Result<meerkat_core::ToolOperationTarget, String> {
-        let args: MemoryToolArgs = call.parse_args().map_err(|err| err.to_string())?;
-        self.recorder_now()
-            .ok_or_else(|| format!("no `{MEMORY_TOOL_NAME}` tool is offered"))?
-            .operation_target(&args.action)
+        let Some(recorder) = self.recorder_now() else {
+            // No recorder reads the call: its arguments are the ones every
+            // `memory` tool takes, and the tool is not offered.
+            let _: MemoryToolArgs = call.parse_args().map_err(|err| err.to_string())?;
+            return Err(format!("no `{MEMORY_TOOL_NAME}` tool is offered"));
+        };
+        let (args, _) = recorder.call_args(call).map_err(|err| err.to_string())?;
+        recorder.operation_target(&args.action)
     }
 
     /// Whether this recorder resolved `plan` for exactly the `memory` call's
@@ -2721,7 +3152,9 @@ impl RecorderToolDispatcher {
                 tools.push(tool.clone());
             }
         }
-        let memory_tool = Arc::new(memory_tool_def());
+        // The tool this recorder serves: with the two actions over the usage
+        // audit's verdicts where the recorder is offered them.
+        let memory_tool = Arc::new(recorder.tool_def());
         tools.push(Arc::clone(&memory_tool));
         Self::composed(
             inner,
@@ -3061,12 +3494,12 @@ impl meerkat_core::agent::AgentToolDispatcher for RecorderToolDispatcher {
                 name: call.name.to_string(),
             });
         };
-        let args: MemoryToolArgs =
-            call.parse_args()
-                .map_err(|err| meerkat_core::error::ToolError::InvalidArguments {
-                    name: MEMORY_TOOL_NAME.to_string(),
-                    reason: err.to_string(),
-                })?;
+        let (args, review) = recorder.call_args(call).map_err(|err| {
+            meerkat_core::error::ToolError::InvalidArguments {
+                name: MEMORY_TOOL_NAME.to_string(),
+                reason: err.to_string(),
+            }
+        })?;
         // Governed work reaches memory only when its prepared authorization
         // names exactly this call's memory operation, so a wrapper that
         // forwards this dispatch but resolved its own plan never writes.
@@ -3084,7 +3517,7 @@ impl meerkat_core::agent::AgentToolDispatcher for RecorderToolDispatcher {
         } else {
             context.direct_requester()
         };
-        let (text, is_error) = match recorder.handle(args, operator_requester).await {
+        let (text, is_error) = match recorder.handle(args, review, operator_requester).await {
             Ok(text) => (text, false),
             Err(MemoryToolFailure::Failed(text)) => (text, true),
             // A person's own fact this run cannot file: a typed tool error.
@@ -3726,6 +4159,10 @@ fn stable_suffix(title: &str, body: &str) -> String {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
+mod verdict_tool_tests;
+
+#[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod tests {
     use super::*;
@@ -3857,7 +4294,7 @@ mod tests {
     /// of a word scores under it, so the record is selected exactly when the
     /// query is a whole word of the text.
     ///
-    /// Every row is printed (`WORD-MATCH ...`), so a run with `--no-capture`
+    /// Every row is printed (`WORD-ROW ...`), so a run with `--no-capture`
     /// shows what each row came to, not only the rows that differ.
     mod word_matching {
         use super::*;
@@ -4542,6 +4979,391 @@ mod tests {
 
         const MARK_TEXTS: &[TextTerms] = &[("मुझे हिन्दी आती है", &["आती", "मुझे", "हिन्दी"])];
 
+        /// One query against a record that holds it only inside longer
+        /// words, once in the title and once in the body. A term that counts
+        /// inside a longer word scores one point in each, which together is
+        /// the selection's minimum; a term that does not scores nothing.
+        struct PartRow {
+            label: &'static str,
+            query: &'static str,
+            title: &'static str,
+            body: &'static str,
+            selected: bool,
+        }
+
+        /// Only the ASCII hyphen joins, and only Latin. After a letter of
+        /// another script a hyphen or a run of ASCII digits opens the next
+        /// word, the hyphen included, so the parts of a hyphenated Cyrillic
+        /// name are two words and a number behind a hyphen is not found
+        /// bare. Digits of the word's own script continue it.
+        const HYPHEN_ROWS: &[Row] = &[
+            row(
+                "the first part of a hyphenated Cyrillic name is a word",
+                "санкт",
+                "Поезд в Санкт-Петербург прибыл",
+                true,
+                "санкт",
+            ),
+            row(
+                "the second part of a hyphenated Cyrillic name is a word",
+                "петербург",
+                "Поезд в Санкт-Петербург прибыл",
+                true,
+                "петербург",
+            ),
+            row(
+                "a number after a Cyrillic word and a hyphen is not found bare",
+                "154",
+                "Самолёт Ту-154 вылетел",
+                false,
+                "154",
+            ),
+            row(
+                "the same number is found with its hyphen",
+                "-154",
+                "Самолёт Ту-154 вылетел",
+                true,
+                "-154",
+            ),
+            row(
+                "a number directly after a Cyrillic word is a word",
+                "154",
+                "Самолёт Ту154 вылетел",
+                true,
+                "154",
+            ),
+            row(
+                "digits of the word's own script continue the word",
+                "غرفة",
+                "في غرفة\u{661}\u{662}\u{663} الآن",
+                false,
+                "غرفة",
+            ),
+        ];
+
+        const HYPHEN_TEXTS: &[TextTerms] = &[
+            ("Санкт-Петербург", &["петербург", "санкт"]),
+            ("Ту-154", &["-154"]),
+        ];
+
+        /// Case is matched by Unicode's lower-case mapping, which is not its
+        /// case folding and follows no language. A sharp s is not `ss`; the
+        /// capital sharp s (U+1E9E) is the sharp s. A capital sigma that
+        /// ends a word is the final sigma (U+03C2), which is not the sigma
+        /// written inside a word (U+03C3). A capital I with a dot above
+        /// (U+0130) is `i` and a combining dot (U+0307), which is not the
+        /// plain `i`; a capital I is the plain `i`, not the dotless one
+        /// (U+0131).
+        const CASE_ROWS: &[Row] = &[
+            row(
+                "sharp s in the text, ss in the query",
+                "strasse",
+                "Die Straße ist gesperrt",
+                false,
+                "strasse",
+            ),
+            row(
+                "ss in the text, sharp s in the query",
+                "straße",
+                "DIE STRASSE IST GESPERRT",
+                false,
+                "straße",
+            ),
+            row(
+                "a capital sharp s in the query",
+                "STRA\u{1e9e}E",
+                "Die Straße ist gesperrt",
+                true,
+                "straße",
+            ),
+            row(
+                "a capital sigma that ends a word",
+                "ΦΩΣ",
+                "Το φως είναι αναμμένο",
+                true,
+                "φως",
+            ),
+            row(
+                "the sigma written inside a word, at the end of the query",
+                "φωσ",
+                "Το φως είναι αναμμένο",
+                false,
+                "φωσ",
+            ),
+            row(
+                "a capital I with a dot above, in the query and in the text",
+                "\u{130}stanbul",
+                "Tren \u{130}stanbul garına geldi",
+                true,
+                "i\u{307}stanbul",
+            ),
+            row(
+                "a plain i in the query, a capital I with a dot above in the text",
+                "istanbul",
+                "Tren \u{130}stanbul garına geldi",
+                false,
+                "istanbul",
+            ),
+            row(
+                "a capital I with a dot above in the query, a plain i in the text",
+                "\u{130}stanbul",
+                "tren istanbul garına geldi",
+                false,
+                "i\u{307}stanbul",
+            ),
+            row(
+                "a capital I in the query, a dotless i in the text",
+                "ISPARTA",
+                "\u{131}sparta ilinde",
+                false,
+                "isparta",
+            ),
+        ];
+
+        /// A letter with a mark and the bare letter are different letters,
+        /// whether the mark is in the letter (e-acute, a Greek vowel with
+        /// its tonos) or follows it (Hebrew points, Arabic vowel marks, a
+        /// Russian stress mark). The word without its marks does not find
+        /// the word with them, nor the other way.
+        const MARKED_LETTER_ROWS: &[Row] = &[
+            row(
+                "an e in the query, an e-acute in the text",
+                "cafe",
+                "Vi ses på café Opera",
+                false,
+                "cafe",
+            ),
+            row(
+                "an e-acute in the query, an e in the text",
+                "café",
+                "The cafe is open",
+                false,
+                "café",
+            ),
+            row(
+                "a Greek word without its tonos",
+                "οδος",
+                "Η οδός είναι κλειστή",
+                false,
+                "οδος",
+            ),
+            row(
+                "the same word in capitals, which carry no tonos",
+                "ΟΔΟΣ",
+                "Η οδός είναι κλειστή",
+                false,
+                "οδος",
+            ),
+            row(
+                "a Hebrew word without its points",
+                "שלום",
+                "אמרתי ש\u{5b8}\u{5c1}לו\u{5b9}ם לכולם",
+                false,
+                "שלום",
+            ),
+            row(
+                "an Arabic word without its vowel marks",
+                "سلام",
+                "قلت س\u{64e}ل\u{64e}ام للجميع",
+                false,
+                "سلام",
+            ),
+            row(
+                "a Russian word without its stress mark",
+                "замок",
+                "Старый за\u{301}мок на холме",
+                false,
+                "замок",
+            ),
+        ];
+
+        /// The least length of a term that counts inside a longer word is
+        /// five characters, not five bytes: `höst` is four characters in
+        /// five bytes, `färja` five characters in six.
+        const PART_ROWS: &[PartRow] = &[
+            PartRow {
+                label: "four ASCII characters",
+                query: "pass",
+                title: "Passport",
+                body: "The passports",
+                selected: false,
+            },
+            PartRow {
+                label: "five ASCII characters",
+                query: "sport",
+                title: "Sportsman",
+                body: "The passports",
+                selected: true,
+            },
+            PartRow {
+                label: "four characters in five bytes",
+                query: "höst",
+                title: "Höstplan",
+                body: "En höstlig dag",
+                selected: false,
+            },
+            PartRow {
+                label: "five characters in six bytes",
+                query: "färja",
+                title: "Färjans tidtabell",
+                body: "Vi tar färjan",
+                selected: true,
+            },
+        ];
+
+        /// Words of scripts written from right to left.
+        const RIGHT_TO_LEFT_ROWS: &[Row] = &[
+            row("a Hebrew word", "שלום", "אמרתי שלום לכולם", true, "שלום"),
+            row(
+                "the start of a longer Hebrew word",
+                "שלו",
+                "אמרתי שלום לכולם",
+                false,
+                "שלו",
+            ),
+            row("an Arabic word", "سلام", "قلت سلام للجميع", true, "سلام"),
+            row(
+                "the end of a longer Arabic word",
+                "جميع",
+                "قلت سلام للجميع",
+                false,
+                "جميع",
+            ),
+        ];
+
+        /// A combining mark, a variation selector (U+FE0F), a zero width
+        /// joiner (U+200D) or a zero width non-joiner (U+200C) is in the
+        /// word of the letter it directly follows. So the bare word does not
+        /// find a word that one of them follows, and the two sides of a zero
+        /// width non-joiner are one word. After a digit, `_` or `-`, and
+        /// where no letter stands before it, it is in no word.
+        const JOINER_ROWS: &[Row] = &[
+            row(
+                "a word followed by a zero width joiner",
+                "passport",
+                "the passport\u{200d} office",
+                false,
+                "passport",
+            ),
+            row(
+                "a word followed by a variation selector",
+                "passport",
+                "the passport\u{fe0f} office",
+                false,
+                "passport",
+            ),
+            row(
+                "a word followed by a combining mark",
+                "passport",
+                "the passport\u{301} office",
+                false,
+                "passport",
+            ),
+            row(
+                "a word with a zero width non-joiner as a whole",
+                "می\u{200c}خواهم",
+                "من می\u{200c}خواهم بروم",
+                true,
+                "می\u{200c}خواهم",
+            ),
+            row(
+                "the same word typed without the zero width non-joiner",
+                "میخواهم",
+                "من می\u{200c}خواهم بروم",
+                false,
+                "میخواهم",
+            ),
+            row(
+                "the letters after the zero width non-joiner are no word",
+                "خواهم",
+                "من می\u{200c}خواهم بروم",
+                false,
+                "خواهم",
+            ),
+            row(
+                "a mark after a number is not in it",
+                "2024",
+                "Plan 2024\u{301} klar",
+                true,
+                "2024",
+            ),
+            row(
+                "a mark that opens the text is not in the word after it",
+                "passport",
+                "\u{301}passport renewed",
+                true,
+                "passport",
+            ),
+            row(
+                "a mark that opens the query is not in its term",
+                "\u{301}passport",
+                "the passport renewed",
+                true,
+                "passport",
+            ),
+        ];
+
+        const JOINER_TEXTS: &[TextTerms] = &[
+            ("snake_\u{301}case", &["case", "snake_"]),
+            ("follow-\u{301}up", &["follow-"]),
+        ];
+
+        /// Full-width letters and digits are letters and digits: they form
+        /// words. A full-width letter is a Latin letter, so it and ASCII
+        /// letters make one word, and it is not the ASCII letter it stands
+        /// for. A full-width digit belongs to no one script (its `Script`
+        /// value is Common), so it continues neither a word of full-width
+        /// letters nor an ASCII number.
+        const FULL_WIDTH_ROWS: &[Row] = &[
+            row(
+                "a word of full-width letters",
+                "ｐａｓｓｐｏｒｔ",
+                "新しいｐａｓｓｐｏｒｔを申請する",
+                true,
+                "ｐａｓｓｐｏｒｔ",
+            ),
+            row(
+                "upper-case full-width query",
+                "ＰＡＳＳＰＯＲＴ",
+                "新しいｐａｓｓｐｏｒｔを申請する",
+                true,
+                "ｐａｓｓｐｏｒｔ",
+            ),
+            row(
+                "the ASCII word does not find the full-width word",
+                "passport",
+                "新しいｐａｓｓｐｏｒｔを申請する",
+                false,
+                "passport",
+            ),
+            row(
+                "full-width and ASCII letters make one word",
+                "port",
+                "ｐａｓｓport",
+                false,
+                "port",
+            ),
+            row(
+                "a number of full-width digits",
+                "２０２４",
+                "計画２０２４年",
+                true,
+                "２０２４",
+            ),
+            row(
+                "the ASCII number does not find the full-width number",
+                "2024",
+                "計画２０２４年",
+                false,
+                "2024",
+            ),
+        ];
+
+        const FULL_WIDTH_TEXTS: &[TextTerms] = &[
+            ("ＲＯＯＭ１０１", &["ｒｏｏｍ", "１０１"]),
+            ("2024２０２４", &["2024", "２０２４"]),
+        ];
+
         fn recall_request(query: &str) -> Result<AgentMemoryRecallRequest, Box<dyn Error>> {
             Ok(AgentMemoryRecallRequest {
                 identity: identity()?,
@@ -4591,10 +5413,10 @@ mod tests {
         /// Print one row, and keep it when it differs.
         fn report(differing: &mut Vec<String>, line: String, wrong: &[&str]) {
             if wrong.is_empty() {
-                eprintln!("WORD-MATCH as expected | {line}");
+                eprintln!("WORD-ROW as expected | {line}");
             } else {
                 let line = format!("{line} | differs in {}", wrong.join(", "));
-                eprintln!("WORD-MATCH DIFFERS | {line}");
+                eprintln!("WORD-ROW DIFFERS | {line}");
                 differing.push(line);
             }
         }
@@ -4650,6 +5472,35 @@ mod tests {
                     row.title,
                     row.tags,
                     expectation(row.selected),
+                    observation(selected),
+                );
+                let wrong: &[&str] = if selected == row.selected {
+                    &[]
+                } else {
+                    &["the selection"]
+                };
+                report(&mut differing, line, wrong);
+            }
+            Ok(differing)
+        }
+
+        /// Run `rows` against a title and a body that hold the query only
+        /// inside longer words, and answer the ones that differ.
+        fn differing_parts(table: &str, rows: &[PartRow]) -> Result<Vec<String>, Box<dyn Error>> {
+            let mut differing = Vec::new();
+            for row in rows {
+                let (selected, score) =
+                    selection_of(row.query, one_record(row.title, row.body, &[]))?;
+                let line = format!(
+                    "{table} | {} | query {:?} of {} characters in {} bytes | title {:?} | body \
+                     {:?} | expected {} | {} with score {score}",
+                    row.label,
+                    row.query,
+                    row.query.chars().count(),
+                    row.query.len(),
+                    row.title,
+                    row.body,
+                    observation(row.selected),
                     observation(selected),
                 );
                 let wrong: &[&str] = if selected == row.selected {
@@ -4756,6 +5607,90 @@ mod tests {
             let mut differing = differing_rows("marks", MARK_ROWS)?;
             differing.extend(differing_texts("marks", MARK_TEXTS));
             assert_none_differ(MARK_ROWS.len() + MARK_TEXTS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn only_the_ascii_hyphen_joins_and_only_latin_words() -> Result<(), Box<dyn Error>> {
+            // The digits of the last row (U+0661 to U+0663) are Arabic-Indic
+            // digits: digits of the Arabic script, which the word before
+            // them is written in.
+            let mut differing = differing_rows("hyphen", HYPHEN_ROWS)?;
+            differing.extend(differing_texts("hyphen", HYPHEN_TEXTS));
+            assert_none_differ(HYPHEN_ROWS.len() + HYPHEN_TEXTS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn case_is_matched_by_the_lower_case_mapping_not_by_folding() -> Result<(), Box<dyn Error>>
+        {
+            // The rows are written with the letters they name.
+            assert!("straße".contains('\u{df}'));
+            assert!("φως".ends_with('\u{3c2}'));
+            assert!("φωσ".ends_with('\u{3c3}'));
+            assert!("ΦΩΣ".ends_with('\u{3a3}'));
+            let differing = differing_rows("case", CASE_ROWS)?;
+            assert_none_differ(CASE_ROWS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn a_letter_with_a_mark_is_not_the_bare_letter() -> Result<(), Box<dyn Error>> {
+            // The e-acute and the Greek vowel with its tonos are written as
+            // one character each; the points, the vowel marks and the stress
+            // mark follow their letters.
+            assert!("café".ends_with('\u{e9}'));
+            assert!("οδός".contains('\u{3cc}'));
+            assert_eq!("ש\u{5b8}\u{5c1}לו\u{5b9}ם".chars().count(), 7);
+            assert_eq!("س\u{64e}ل\u{64e}ام".chars().count(), 6);
+            let differing = differing_rows("marked letters", MARKED_LETTER_ROWS)?;
+            assert_none_differ(MARKED_LETTER_ROWS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn a_part_of_a_longer_word_counts_from_five_characters_not_five_bytes()
+        -> Result<(), Box<dyn Error>> {
+            assert_eq!(("höst".chars().count(), "höst".len()), (4, 5));
+            assert_eq!(("färja".chars().count(), "färja".len()), (5, 6));
+            let differing = differing_parts("parts", PART_ROWS)?;
+            assert_none_differ(PART_ROWS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn words_written_from_right_to_left_match_as_whole_words() -> Result<(), Box<dyn Error>> {
+            let differing = differing_rows("right to left", RIGHT_TO_LEFT_ROWS)?;
+            assert_none_differ(RIGHT_TO_LEFT_ROWS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn a_mark_or_a_joiner_is_in_the_word_of_the_letter_before_it() -> Result<(), Box<dyn Error>>
+        {
+            // The word with the zero width non-joiner is eight characters:
+            // two letters, the non-joiner, five letters.
+            assert_eq!("می\u{200c}خواهم".chars().count(), 8);
+            assert_eq!("میخواهم".chars().count(), 7);
+            let mut differing = differing_rows("joiners", JOINER_ROWS)?;
+            differing.extend(differing_texts("joiners", JOINER_TEXTS));
+            assert_none_differ(JOINER_ROWS.len() + JOINER_TEXTS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn full_width_letters_and_digits_form_words() -> Result<(), Box<dyn Error>> {
+            // The rows are written with full-width letters (U+FF21 to
+            // U+FF3A, U+FF41 to U+FF5A) and full-width digits (U+FF10 to
+            // U+FF19).
+            assert!("ｐａｓｓｐｏｒｔ".starts_with('\u{ff50}'));
+            assert!("ＰＡＳＳＰＯＲＴ".starts_with('\u{ff30}'));
+            assert_eq!("ｐａｓｓport".chars().count(), 8);
+            assert!("２０２４".starts_with('\u{ff12}'));
+            assert!("ＲＯＯＭ１０１".ends_with('\u{ff11}'));
+            let mut differing = differing_rows("full width", FULL_WIDTH_ROWS)?;
+            differing.extend(differing_texts("full width", FULL_WIDTH_TEXTS));
+            assert_none_differ(FULL_WIDTH_ROWS.len() + FULL_WIDTH_TEXTS.len(), &differing);
             Ok(())
         }
     }

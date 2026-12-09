@@ -6,10 +6,16 @@ mod boot_obligation_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod council_source_restriction_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod create_refusal_rows;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod created_identity_rows;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod creation_binding_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod declared_apply_rows;
 mod delegate_helper_trust_rows;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod delegation_answer_rows;
 mod ensure_convergence_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod event_log_reads;
@@ -7874,11 +7880,18 @@ impl private::MobEventStoreSealed for SqliteWriteThenErrorMobEventStore {
     async fn append_creation(
         &self,
         event: NewMobEvent,
+        owner_binding: Option<NewMobEvent>,
         incarnation: meerkat_core::service::MobIncarnationId,
         provenance: &crate::MobProvenance,
     ) -> Result<MobEvent, MobStoreError> {
-        private::MobEventStoreSealed::append_creation(&self.inner, event, incarnation, provenance)
-            .await
+        private::MobEventStoreSealed::append_creation(
+            &self.inner,
+            event,
+            owner_binding,
+            incarnation,
+            provenance,
+        )
+        .await
     }
 
     async fn assign_legacy_incarnation(
@@ -8166,25 +8179,35 @@ impl private::MobEventStoreSealed for FaultInjectedMobEventStore {
     async fn append_creation(
         &self,
         event: NewMobEvent,
+        owner_binding: Option<NewMobEvent>,
         incarnation: meerkat_core::service::MobIncarnationId,
         provenance: &crate::MobProvenance,
     ) -> Result<MobEvent, MobStoreError> {
-        let kind_label = Self::kind_label(&event.kind);
-        if self.append_refused(kind_label).await {
-            return Err(MobStoreError::Internal(format!(
-                "fault-injected append failure for {kind_label}"
-            )));
+        // A creation is one append, as it is one transaction of a store: a
+        // refusal of either of its events refuses both.
+        for appended in std::iter::once(&event).chain(owner_binding.as_ref()) {
+            let kind_label = Self::kind_label(&appended.kind);
+            if self.append_refused(kind_label).await {
+                return Err(MobStoreError::Internal(format!(
+                    "fault-injected append failure for {kind_label}"
+                )));
+            }
         }
         let mut events = self.events.write().await;
         let mut creation = self.creation.write().await;
-        let stored = crate::store::append_creation_in_memory(
+        let (stored, bound) = crate::store::append_creation_in_memory(
             &mut events,
             &mut creation,
             event,
+            owner_binding,
+            0,
             incarnation,
             provenance,
         )?;
         let _ = self.event_tx.send(stored.clone());
+        if let Some(bound) = bound {
+            let _ = self.event_tx.send(bound);
+        }
         Ok(stored)
     }
 
@@ -26126,6 +26149,85 @@ async fn test_bind_send_failure_rolls_back_provisioner_recipient_trust() {
         pending_recipient_trust_snapshot(&handle).is_empty(),
         "pending_recipient_trust obligation must be closed after the failed provision"
     );
+}
+
+/// The same over TCP, where the failure is the dial. A spawn of an external
+/// member at an address at which nothing listens sent the member nothing: it
+/// fails as the send that made no connection, not as an uncertain cleanup.
+/// The recipient trust it installed is rolled back, nothing stays pending,
+/// the mob keeps running, and the reservation of the member's peer id is
+/// released, so the same spawn can be made again.
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn test_external_member_spawn_at_an_address_nothing_listens_on_rolls_back_and_keeps_the_mob()
+{
+    let _serial = lock_real_comms_tests();
+    let mut definition = with_unique_mob_id(
+        sample_definition_with_external_backend(),
+        "bind-member-no-connection",
+    );
+    // A member at a TCP address is told the supervisor's routable address.
+    let (supervisor_port, _supervisor_port_reservation) = reserve_fixed_loopback_port();
+    definition
+        .backend
+        .external
+        .as_mut()
+        .expect("external backend")
+        .supervisor_bridge = Some(crate::definition::SupervisorBridgeEndpointConfig {
+        bind_address: Some(format!("0.0.0.0:{supervisor_port}")),
+        advertised_address: Some(format!("tcp://127.0.0.1:{supervisor_port}")),
+    });
+    let (handle, _service) = create_test_mob(definition).await;
+
+    // A well-formed external binding at a loopback port that is reserved and
+    // never listened on: a dial to it is refused.
+    let (member_port, _member_port_reservation) = reserve_fixed_loopback_port();
+    let member_keypair = meerkat_comms::Keypair::generate();
+    let member_peer_id = member_keypair.public_key().to_peer_id().to_string();
+    let member_binding = || crate::RuntimeBinding::External {
+        peer_id: member_peer_id.clone(),
+        address: format!("tcp://127.0.0.1:{member_port}"),
+        bootstrap_token: Some("unreachable-member-bootstrap-token".to_string().into()),
+        pubkey: *member_keypair.public_key().as_bytes(),
+    };
+
+    for attempt in ["first", "repeated"] {
+        let error = handle
+            .spawn_with_binding(
+                ProfileName::from("worker"),
+                AgentIdentity::from("w-unreachable"),
+                None,
+                member_binding(),
+            )
+            .await
+            .expect_err("a spawn whose bind reaches nobody cannot succeed");
+        assert!(
+            !error
+                .without_shared_lifecycle_wrapper()
+                .external_member_cleanup_is_uncertain(),
+            "the {attempt} spawn sent the member nothing, so nothing about it is uncertain: \
+             {error}",
+        );
+        assert!(
+            error.to_string().contains("no connection was made"),
+            "the {attempt} spawn fails as the send that made no connection: {error}",
+        );
+        assert!(
+            !supervisor_bridge_trusted_peer_ids(&handle)
+                .await
+                .contains(&member_peer_id),
+            "the {attempt} spawn rolls back the recipient trust it installed",
+        );
+        assert!(
+            pending_recipient_trust_snapshot(&handle).is_empty(),
+            "the {attempt} spawn leaves nothing pending",
+        );
+        let status = handle.status().await;
+        assert!(
+            matches!(status, Ok(MobState::Running)),
+            "the mob keeps running after the {attempt} spawn, got {status:?}",
+        );
+    }
 }
 
 /// A BindMember reply that becomes undecodable after the remote mutation is
@@ -56041,12 +56143,14 @@ impl private::MobEventStoreSealed for EventLandsBeforeTheNextPoll {
     async fn append_creation(
         &self,
         event: NewMobEvent,
+        owner_binding: Option<NewMobEvent>,
         incarnation: meerkat_core::service::MobIncarnationId,
         provenance: &crate::MobProvenance,
     ) -> Result<MobEvent, MobStoreError> {
         private::MobEventStoreSealed::append_creation(
             self.inner.as_ref(),
             event,
+            owner_binding,
             incarnation,
             provenance,
         )
@@ -97043,16 +97147,77 @@ impl MobRuntimeParityFixture {
     }
 }
 
-fn mob_runtime_parity_report_path() -> PathBuf {
-    std::env::temp_dir().join("mob-runtime-phase-parity.json")
+/// Where one run of the parity audit writes its reports: a directory of its
+/// own, so two runs on one host never write the same file. It is removed
+/// when the test passes; a failing test keeps it and names it on stderr.
+struct MobParityReportDir(Option<tempfile::TempDir>);
+
+impl MobParityReportDir {
+    fn create() -> Self {
+        Self(Some(
+            tempfile::Builder::new()
+                .prefix("mob-runtime-parity-")
+                .tempdir()
+                .expect("create the parity audit report directory"),
+        ))
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.0
+            .as_ref()
+            .expect("the report directory lives until the test ends")
+            .path()
+            .join(name)
+    }
 }
 
-fn mob_runtime_parity_full_report_path() -> PathBuf {
-    std::env::temp_dir().join("mob-runtime-phase-full-parity.json")
+impl Drop for MobParityReportDir {
+    fn drop(&mut self) {
+        if std::thread::panicking()
+            && let Some(dir) = self.0.take()
+        {
+            eprintln!(
+                "mob runtime parity audit reports kept in {}",
+                dir.keep().display()
+            );
+        }
+    }
 }
 
-fn mob_modeled_state_report_path() -> PathBuf {
-    std::env::temp_dir().join("mob-runtime-modeled-state-parity.json")
+#[test]
+fn mob_parity_report_directory_is_per_run_removed_on_success_and_kept_on_failure() {
+    let first = MobParityReportDir::create();
+    let second = MobParityReportDir::create();
+    let first_report = first.file("report.json");
+    assert_ne!(
+        first_report,
+        second.file("report.json"),
+        "two runs of the audit must never share a report file"
+    );
+    std::fs::write(&first_report, b"{}").expect("write a report");
+    drop(first);
+    assert!(
+        !first_report.exists(),
+        "a run that passes removes its report directory"
+    );
+    drop(second);
+
+    let failed_run = std::panic::catch_unwind(|| {
+        let reports = MobParityReportDir::create();
+        let report = reports.file("report.json");
+        std::fs::write(&report, b"{}").expect("write a report");
+        std::panic::panic_any(report);
+    });
+    let kept_report = failed_run
+        .expect_err("the run above panics")
+        .downcast::<PathBuf>()
+        .expect("the panic carries the report path");
+    assert!(
+        kept_report.exists(),
+        "a run that fails keeps its reports for whoever reads the failure"
+    );
+    let kept_dir = kept_report.parent().expect("the report has a directory");
+    std::fs::remove_dir_all(kept_dir).expect("remove the kept report directory");
 }
 
 fn mob_runtime_parity_target_pairs() -> &'static [(MobRuntimeParityPhase, MobRuntimeParityPhase)] {
@@ -99649,6 +99814,10 @@ fn summarize_mob_runtime_error(error: &MobError) -> String {
         MobError::MobQuarantined { class, .. } => format!("mob_quarantined:{class}"),
         MobError::SpawnMemberAdmissionDenied { .. } => "spawn_member_admission_denied".to_string(),
         MobError::BridgeRequestTimedOut { .. } => "bridge_request_timed_out".to_string(),
+        MobError::HostUnreachable { .. } => "host_unreachable".to_string(),
+        MobError::HostCommandOutcomeUncertain { command, .. } => {
+            format!("host_command_outcome_uncertain:{}", command.as_str())
+        }
         MobError::ForkSourceUnavailable { .. } => "fork_source_unavailable".to_string(),
         MobError::ResumeSessionBoundToAnotherMember { .. } => {
             "resume_session_bound_to_another_member".to_string()
@@ -101070,8 +101239,11 @@ async fn mob_runtime_parity_pair_report_executes_required_probe_inventory() {
 
 #[tokio::test]
 async fn mob_runtime_parity_audit_writers_execute_required_probe_inventory() {
-    let full_report =
-        write_mob_runtime_full_parity_audit_report(mob_runtime_parity_full_report_path()).await;
+    let reports = MobParityReportDir::create();
+    let full_report = write_mob_runtime_full_parity_audit_report(
+        reports.file("mob-runtime-phase-full-parity.json"),
+    )
+    .await;
     assert_eq!(
         full_report.summary.unprobed_rows, 0,
         "full mob runtime parity audit must execute or explicitly exempt every typed input"
@@ -101081,8 +101253,10 @@ async fn mob_runtime_parity_audit_writers_execute_required_probe_inventory() {
         "full mob runtime parity audit must execute the typed probe map, not only inspect it"
     );
 
-    let modeled_report =
-        write_mob_runtime_modeled_state_audit_report(mob_modeled_state_report_path()).await;
+    let modeled_report = write_mob_runtime_modeled_state_audit_report(
+        reports.file("mob-runtime-modeled-state-parity.json"),
+    )
+    .await;
     assert_eq!(
         modeled_report.summary.unprobed_rows, 0,
         "modeled-state audit must execute or explicitly exempt every typed input"
@@ -105373,22 +105547,25 @@ async fn test_bind_host_surfaces_typed_rejection_and_retries() {
     assert_eq!(report.host_id, stub.peer_id.to_string());
 }
 
-/// `AlreadyBound` and `Internal` do not certify non-acceptance: both can be
-/// returned after the exact binding became durable (lost prior ACK or
-/// post-persist supervisor-trust installation failure). The controller must
-/// retain its trust/pending obligation and fail-stop for cold exact replay.
+/// `Internal` does not certify non-acceptance: it can be returned after the
+/// exact binding became durable (a durable write the host could not prove, or
+/// a post-persist supervisor-trust installation failure). `Unavailable` is no
+/// answer of a host of this tree to a bind, so it proves nothing either. The
+/// controller must retain its trust/pending obligation and fail-stop for cold
+/// exact replay. `AlreadyBound` on a first bind is a definite refusal, pinned
+/// by `test_bind_host_already_bound_on_a_first_bind_is_refused_and_the_mob_keeps_running`.
 #[tokio::test]
 async fn test_bind_host_ambiguous_rejections_quarantine_instead_of_rolling_back() {
     let _serial = lock_real_comms_tests();
 
     for (label, cause) in [
         (
-            "already-bound",
-            super::bridge_protocol::BridgeRejectionCause::AlreadyBound,
-        ),
-        (
             "internal",
             super::bridge_protocol::BridgeRejectionCause::Internal,
+        ),
+        (
+            "unavailable",
+            super::bridge_protocol::BridgeRejectionCause::Unavailable,
         ),
     ] {
         let (handle, mob_id, runtime_metadata) =
@@ -105448,6 +105625,163 @@ async fn test_bind_host_ambiguous_rejections_quarantine_instead_of_rolling_back(
         );
         assert!(stub.revoke_requests.read().await.is_empty());
     }
+}
+
+/// A first bind that the host answers `AlreadyBound` bound nothing. The host
+/// holds a binding for this mob id that is not this request's (another
+/// supervisor's, for one), and its machine answers so without changing
+/// anything. With no earlier attempt of the bind unfinished, that is a
+/// definite refusal: the host's own typed cause, the trust this attempt
+/// installed rolled back, nothing left pending and the mob running.
+///
+/// The entry it leaves requested keeps its generation, so a retry after the
+/// host's binding ended is refused as stale and the mob still runs. Clearing
+/// the entry keeps the generation it used, and the bind after that asks the
+/// next one.
+#[tokio::test]
+async fn test_bind_host_already_bound_on_a_first_bind_is_refused_and_the_mob_keeps_running() {
+    let _serial = lock_real_comms_tests();
+    let (handle, mob_id, runtime_metadata) =
+        create_host_ceremony_mob("bind-host-already-bound").await;
+    let stub = spawn_host_daemon_stub("already-bound", None).await;
+    let host_id = host_dsl::HostId::from(stub.peer_id.to_string());
+
+    *stub.ambiguous_next_bind_rejection.write().await =
+        Some(super::bridge_protocol::BridgeRejectionCause::AlreadyBound);
+    let error = handle
+        .bind_host(stub.bind_request())
+        .await
+        .expect_err("a host that is bound for this mob id by another supervisor refuses the bind");
+    assert_eq!(
+        error.bridge_rejection_cause(),
+        Some(super::bridge_protocol::BridgeRejectionCause::AlreadyBound),
+        "a first bind answered AlreadyBound is the host's own typed refusal, not an uncertain \
+         outcome: {error}",
+    );
+    let state = handle
+        .query_machine_state()
+        .await
+        .expect("the mob's actor still answers after the refusal");
+    assert_eq!(
+        state.host_bind_phase.get(&host_id).copied(),
+        Some(host_dsl::HostBindPhase::Requested),
+        "the refused bind leaves its entry requested",
+    );
+    assert!(
+        runtime_metadata
+            .list_mob_host_authorities(&mob_id)
+            .await
+            .expect("load host authority records")
+            .is_empty(),
+        "a refused bind persists no host authority record",
+    );
+    assert!(
+        !supervisor_bridge_trusted_peer_ids(&handle)
+            .await
+            .contains(&stub.peer_id.to_string()),
+        "the refused bind rolls back the recipient trust it installed",
+    );
+    assert!(
+        pending_recipient_trust_snapshot(&handle).is_empty(),
+        "the refused bind leaves nothing pending",
+    );
+
+    // The host's binding has ended. The retry asks the generation the host
+    // has already seen for this mob id and is refused as stale; the mob
+    // still runs.
+    *stub.ambiguous_next_bind_rejection.write().await =
+        Some(super::bridge_protocol::BridgeRejectionCause::StaleFence);
+    let stale = handle
+        .bind_host(stub.bind_request())
+        .await
+        .expect_err("a bind at a generation the host has already seen is refused");
+    assert_eq!(
+        stale.bridge_rejection_cause(),
+        Some(super::bridge_protocol::BridgeRejectionCause::StaleFence),
+        "the retry reached the host and was refused typed: {stale}",
+    );
+    {
+        let binds = stub.bind_requests.read().await;
+        assert_eq!(
+            binds
+                .iter()
+                .map(|bind| bind.binding_generation)
+                .collect::<Vec<_>>(),
+            vec![1, 1],
+            "both binds went out, at the generation the entry reserved",
+        );
+    }
+
+    // Clearing the entry keeps the generation it used: the next bind asks
+    // the one after it, which the host has not seen.
+    handle
+        .revoke_host(&stub.peer_id.to_string())
+        .await
+        .expect("an entry that bound nothing clears locally");
+    assert!(
+        stub.revoke_requests.read().await.is_empty(),
+        "nothing is sent to a host that was never bound",
+    );
+    let report = handle
+        .bind_host(stub.bind_request())
+        .await
+        .expect("the bind after the cleared entry commits");
+    assert_eq!(report.host_id, stub.peer_id.to_string());
+    assert_eq!(
+        stub.bind_requests
+            .read()
+            .await
+            .last()
+            .map(|bind| bind.binding_generation),
+        Some(2),
+        "the bind after the cleared entry asks the next generation",
+    );
+}
+
+/// The reply of a bind whose outcome stays uncertain says so in its data:
+/// which command, for which host, and that the mob's actor stopped. It has no
+/// wire code of its own and keeps the class and the words it had.
+#[tokio::test]
+async fn test_bind_host_uncertain_outcome_reply_names_the_command_and_the_stop() {
+    let _serial = lock_real_comms_tests();
+    let (handle, _mob_id, _runtime_metadata) =
+        create_host_ceremony_mob("bind-host-uncertain-kind").await;
+    let stub = spawn_host_daemon_stub("uncertain-kind", None).await;
+    *stub.ambiguous_next_bind_rejection.write().await =
+        Some(super::bridge_protocol::BridgeRejectionCause::Internal);
+
+    let error = handle
+        .bind_host(stub.bind_request())
+        .await
+        .expect_err("an Internal answer does not settle whether the host bound");
+    let Some(data) = error.structured_data() else {
+        panic!("the reply of an uncertain bind carries its kind as data: {error}");
+    };
+    assert_eq!(data["kind"], "mob_host_command_outcome_uncertain");
+    assert_eq!(data["command"], "bind_host");
+    assert_eq!(data["host_id"], stub.peer_id.to_string());
+    assert_eq!(data["actor_stopped"], true);
+    assert!(
+        error.wire_detail().is_none() && error.wire_error_code().is_none(),
+        "an uncertain outcome has no wire code of its own: {error}",
+    );
+    assert_eq!(
+        error.failure_class(),
+        crate::error::MobFailureClass::Internal,
+        "an uncertain outcome keeps the class it had",
+    );
+    let text = error.to_string();
+    assert!(
+        text.contains("BindHost outcome for host")
+            && text.contains("is uncertain after request send")
+            && text.contains("injected ambiguous bind rejection"),
+        "the reply keeps its words and its cause: {text}",
+    );
+    assert!(
+        handle.bind_host(stub.bind_request()).await.is_err(),
+        "the mob's actor stopped: no second bind is taken",
+    );
+    assert_eq!(stub.bind_requests.read().await.len(), 1);
 }
 
 /// W4.3: `revoke_host` clears every machine host fact, deletes the durable

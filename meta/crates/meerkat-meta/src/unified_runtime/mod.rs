@@ -609,13 +609,26 @@ pub struct UnifiedRuntimeCore {
     /// The gating owner's state kept in `persistent_metadata`, once the
     /// composition keeps it (`keep_gating_state_in_realm`).
     gating_persistence: tokio::sync::Mutex<Option<GatingPersistence>>,
+    /// The writer of that state, from when the composition keeps it; empty
+    /// in a runtime that keeps its gating state in memory only, and in a
+    /// launch that does not speak for its composition. The gating owner
+    /// hands the ends of its gates over to be told once this writer has
+    /// stored them ([`crate::gating_persistence::EndsToldOnceStored`]).
+    gating_state_writer: crate::gating_persistence::GatingStateWriter,
 }
 
-/// The gating owner's state kept in the realm's metadata store, and the task
-/// that writes it after every gating change.
-struct GatingPersistence {
-    persistence: Arc<crate::gating_persistence::GatingStatePersistence>,
-    task: Option<JoinHandle<()>>,
+/// What the composition does with the gating owner's state, once it was asked
+/// to keep it (`keep_gating_state_in_realm`).
+enum GatingPersistence {
+    /// Kept in the realm's metadata store: the state's writer, and the task
+    /// that writes it after every gating change.
+    Kept {
+        persistence: Arc<crate::gating_persistence::GatingStatePersistence>,
+        task: Option<JoinHandle<()>>,
+    },
+    /// Read from the realm's metadata store and never written: the launch
+    /// does not speak for its composition.
+    ReadOnly,
 }
 
 enum MobEventIngress {
@@ -1120,6 +1133,14 @@ impl UnifiedRuntime {
         // the host's module runtime too: what that keeps under a mob's id is
         // released when a mob is created under the id.
         let console_log_store: Arc<dyn ConsoleLogStore> = Arc::new(InMemoryConsoleLogStore::new());
+        // A launch that does not speak for its composition gives and
+        // records no gating answer: its gating owner is frozen before
+        // anything can reach it. It shows the gating state it is restored
+        // from, where the composition keeps one, and changes none of it.
+        let mut module_runtime = module_runtime;
+        if !mob_runtime.speaks_for_composition() {
+            module_runtime.freeze_gating();
+        }
         let module_runtime = Arc::new(tokio::sync::Mutex::new(module_runtime));
         // The host's record of the register's host facts: a candidate
         // launch declares nothing and writes nothing. The record keeps the
@@ -1166,6 +1187,20 @@ impl UnifiedRuntime {
         // the rows of a mob incarnation that has ended since is asked here,
         // before this load is brought to the image of that read.
         work_register.bring_load(&mob_runtime.handle()).await;
+        // The gating owner hands the ends of its gates over to be told once
+        // the state that records them is written, from when this runtime
+        // keeps that state (`keep_gating_state_in_realm` fills the writer).
+        let gating_state_writer: crate::gating_persistence::GatingStateWriter =
+            Arc::new(std::sync::OnceLock::new());
+        module_runtime
+            .lock()
+            .await
+            .tell_gating_ends_once_stored(Arc::new(
+                crate::gating_persistence::EndsToldOnceStored::new(
+                    Arc::downgrade(&module_runtime),
+                    Arc::clone(&gating_state_writer),
+                ),
+            ));
         Self::assemble(
             UnifiedRuntimeCore {
                 other_mobs,
@@ -1272,6 +1307,7 @@ impl UnifiedRuntime {
                 console_attention,
                 work_register,
                 gating_persistence: tokio::sync::Mutex::new(None),
+                gating_state_writer,
             },
             public_owner,
         )
@@ -1831,10 +1867,32 @@ impl UnifiedRuntime {
     /// Register an observer for gating pending-entry resolutions
     /// (decisions and timeout fallbacks) — the seam the memory steward's
     /// gated promotions commit through (§10.2).
+    ///
+    /// Where this runtime keeps its gating state across restarts, the
+    /// observer is told of the end of a gate once that state, which holds
+    /// the record of the end, is written: from a task of the runtime, after
+    /// the call that ended the gate. One task tells the ends to every
+    /// observer of this runtime, in the order they were decided. While the
+    /// write fails nobody is told; the write is tried again, and the ends
+    /// are told once each, in their order, after the write that succeeds.
+    /// So no observer acts on an end, an approval included, whose record a
+    /// restart would not find, or before an end that was decided before
+    /// it. A runtime that keeps its gating state in memory only tells
+    /// the observer inside the call that ends the gate. So does a launch
+    /// that does not speak for its composition (a candidate): the stored
+    /// state is another launch's, no write of it is made for an observer
+    /// there, and the launch says so in its log when one is registered.
     pub async fn register_gating_resolution_observer(
         &self,
         observer: Arc<dyn crate::runtime::GatingResolutionObserver>,
     ) {
+        if !self.speaks_for_composition() {
+            tracing::info!(
+                "candidate launch census: an observer of the ends of gating requests is \
+                 registered; no write of the gating state is made for it in this launch, \
+                 before it is told or afterwards"
+            );
+        }
         self.module_runtime
             .lock()
             .await
@@ -5901,17 +5959,20 @@ async fn run_mob_events_subscription_since(
         },
     };
 
-    // A launch that does not speak for its composition installs no follower
-    // of the ends of private members: once it has only held one, it writes
-    // the cursor no further, so the launch that does speak is shown that
-    // event again at its next start.
-    let mut cursor_kept_for_a_held_end = false;
+    // A launch that does not speak for its composition (a candidate) is
+    // shown the mob's events and moves nothing with them in the metadata
+    // store, which is the store of the launch that does. It writes its
+    // event cursor for none of them, so that launch is shown each of them
+    // at its next start: the end of a member private to a person, which a
+    // candidate only holds, among them. And it releases no idle-retire
+    // opt-in: that launch's own pump releases it when it is shown the event.
+    let mut cursor_left_logged = false;
     while let Some(event) = subscription.event_rx.recv().await {
         let envelope = store.project_mob_event(&event).await;
         // Idle-retire opt-ins follow the members they were set for: a
         // retirement from ANY surface (hand retire, operator retire, reset,
         // destroy) releases the opt-in bound to exactly the retired session.
-        if let Some(overrides) = idle_retire_overrides.as_ref() {
+        if speaks_for_composition && let Some(overrides) = idle_retire_overrides.as_ref() {
             overrides.observe_mob_event(&mob_id, &event).await;
         }
         // The end of a member's seat asks the carrier of work orders
@@ -5922,20 +5983,20 @@ async fn run_mob_events_subscription_since(
         // held for the composition's follower, before the cursor moves past
         // the event: a durable cursor shows the event again after a stop in
         // between.
-        let held = private_owners
+        let _held = private_owners
             .observe_mob_event_since(&handle, &event, &admitted_at_start)
             .await;
-        if held && !speaks_for_composition && !cursor_kept_for_a_held_end {
-            cursor_kept_for_a_held_end = true;
-            tracing::info!(
-                mob_id = %mob_id,
-                cursor = envelope.cursor,
-                "mob_events subscription: this launch does not speak for its composition and \
-                 follows no end of a member private to a person; its cursor stays before the \
-                 first such end"
-            );
-        }
-        if cursor_kept_for_a_held_end {
+        if !speaks_for_composition {
+            if !cursor_left_logged {
+                cursor_left_logged = true;
+                tracing::warn!(
+                    mob_id = %mob_id,
+                    cursor = envelope.cursor,
+                    "candidate launch census: the mob event cursor is not written; the events \
+                     this launch is shown, from this one on, are shown again to the \
+                     authoritative launch at its next start"
+                );
+            }
             continue;
         }
         if let Err(err) = persistent_metadata
@@ -6547,6 +6608,7 @@ impl crate::memory::events::MemoryEventSink for ConsoleMemoryEventSink {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use std::sync::atomic::Ordering;

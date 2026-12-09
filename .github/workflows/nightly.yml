@@ -864,11 +864,11 @@ jobs:
       matrix:
         include:
           - group: meerkat
-            timeout_minutes: 70
+            timeout_minutes: 110
             machines:
               - meerkat_machine
           - group: mob
-            timeout_minutes: 50
+            timeout_minutes: 70
             machines:
               - mob_machine
           - group: workgraph
@@ -934,16 +934,59 @@ jobs:
       # Mob reserves 100 more local seconds for its sampled-profile sweep
       # and kickoff controls, plus another 100 local seconds for member-removal
       # coverage and eight TLC cases, within the 50-minute group budget.
+      # Remote-turn custody adds a 29-action witness and seven actual TLC runs.
+      # Reserve 75 more local seconds beyond the 294.25 already budgeted:
+      # (369.25 * 2.13 + 1800) * 1.3 = 3362.45 seconds, within 60 minutes.
+      # Placed-completion custody adds 43 checked actions and seven TLC runs.
+      # Reserve another 75 local seconds: (444.25 * 2.13 + 1800) * 1.3
+      # = 3570.13 seconds, still within the 60-minute Mob budget.
+      # Placed-kickoff custody adds 88 checked actions and seven TLC runs.
+      # Reserve another 100 local seconds: (544.25 * 2.13 + 1800) * 1.3
+      # = 3847.03 seconds, within the new 65-minute Mob budget.
+      # Host-generation recovery adds both source orders and two defect controls.
+      # Reserve 50 local seconds for four TLC runs: (594.25 * 2.13 + 1800)
+      # * 1.3 = 3985.48 seconds, within the 70-minute Mob budget.
+      # Symbolic binding helpers add three TLC conformance runs and more
+      # checker work. Reserve 50 local seconds: (644.25 * 2.13 + 1800) * 1.3
+      # = 4123.93 seconds, within the 70-minute Mob budget.
       # WorkGraph reserves 300 more local seconds for its 117-second claim
       # witness and 166-second controls, within the 100-minute group budget.
       # Meerkat reserves 100 additional local seconds for the context-deferral
       # witness and its real reachability/invariant controls.
       # The remaining group reserves another 10 local seconds for the
       # DetachedJob delivery witness (initially 1.27 s) and controls (5.14 s).
+      # Another 15 local seconds cover the four declared-rows release cases.
       # Its rounded 135-minute limit still exceeds 1.3x the slow projection.
       # Meerkat reserves 400 more local seconds for its six-phase rotation
       # witness and six controls, within the 70-minute group budget.
       # Another 100 local seconds cover recovery cancellation and its six cases.
+      # Image classification adds a 23-second witness and 136-second controls
+      # (including the profile contract). Reserve 175 additional local seconds;
+      # the slow-runner projection plus setup/margin needs an 80-minute group.
+      # Run-start release coverage and its four TLC cases reserve another 75
+      # local seconds; the existing 80-minute group still covers the projection.
+      # Routing handoff adds an 11-second witness and 82-second controls.
+      # Reserve 100 more local seconds; the slow projection needs 85 minutes.
+      # Image admission reserves 75 more local seconds for its original-action
+      # witness and four TLC cases; the slow projection needs 90 minutes.
+      # Live-token admission reserves 75 more local seconds for its 60-action
+      # witness and four TLC cases; the slow projection needs 95 minutes.
+      # Extended context coverage adds close/recovery deferral and delivered
+      # replay: its six TLC cases take 87 seconds locally. Reserve another
+      # 100 local seconds; the slow projection needs a 100-minute group.
+      # Playback extends the context witness to 27 required actions; its eight
+      # TLC cases plus profile contract take 114 seconds locally, up from 87.
+      # Reserve another 100 local seconds. The accumulated 1319.85 local seconds
+      # project to (1319.85 * 2.13 + 1800) * 1.3 = 5994.66 seconds; the existing
+      # 100-minute group limit covers that projection.
+      # Supersession extends that witness to 33 required actions and adds two
+      # real TLC controls. Reserve another 75 local seconds: 1394.85 seconds
+      # project to (1394.85 * 2.13 + 1800) * 1.3 = 6202.34 seconds, covered by
+      # the 105-minute group limit.
+      # Close custody adds six required actions, isolated pending/activation
+      # receipt witnesses and two negative controls. Reserve 100 more local
+      # seconds: (1494.85 * 2.13 + 1800) * 1.3 = 6479.24 seconds, within
+      # the 110-minute Meerkat group limit.
       # These remain projections until the grouped jobs run hosted.
       # A job timeout is cancellation, never a pass; a TLC cap is INCOMPLETE.
       TLC_RUN_CAP_SECS: "3300"
@@ -1013,6 +1056,46 @@ jobs:
         run: >-
           ./scripts/repo-cargo nextest run -p xtask --features machine-authority
           --lib live_context_deferral_ --no-tests=fail --test-threads=1
+
+      - name: Remote-turn custody witness controls
+        if: ${{ matrix.group == 'mob' }}
+        env:
+          JAVA_TOOL_OPTIONS: ${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}
+        run: >-
+          ./scripts/repo-cargo nextest run -p xtask --features machine-authority
+          --lib mob_remote_turn_custody_ --no-tests=fail --test-threads=1
+
+      - name: Placed-completion custody witness controls
+        if: ${{ matrix.group == 'mob' }}
+        env:
+          JAVA_TOOL_OPTIONS: ${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}
+        run: >-
+          ./scripts/repo-cargo nextest run -p xtask --features machine-authority
+          --lib mob_placed_completion_custody_ --no-tests=fail --test-threads=1
+
+      - name: Mob binding helper conformance controls
+        if: ${{ matrix.group == 'mob' }}
+        env:
+          JAVA_TOOL_OPTIONS: ${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}
+        run: >-
+          ./scripts/repo-cargo nextest run -p xtask --features machine-authority
+          --lib mob_binding_helpers_tlc_controls --no-tests=fail --test-threads=1
+
+      - name: Placed-kickoff custody witness controls
+        if: ${{ matrix.group == 'mob' }}
+        env:
+          JAVA_TOOL_OPTIONS: ${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}
+        run: >-
+          ./scripts/repo-cargo nextest run -p xtask --features machine-authority
+          --lib mob_placed_kickoff_custody_ --no-tests=fail --test-threads=1
+
+      - name: Host-generation recovery controls
+        if: ${{ matrix.group == 'mob' }}
+        env:
+          JAVA_TOOL_OPTIONS: ${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}
+        run: >-
+          ./scripts/repo-cargo nextest run -p xtask --features machine-authority
+          --lib mob_generation_recovery_ --no-tests=fail --test-threads=1
 
       - name: Detached delivery witness controls
         if: ${{ matrix.group == 'remaining' }}

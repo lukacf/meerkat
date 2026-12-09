@@ -72,6 +72,7 @@ use crate::identity_first::agent_memory::{
 use crate::memory::completion::{CompletionStop, UNTERMINATED_STREAM, completion_stop};
 use crate::memory::factory_handle::FactoryModelClientHandle;
 use crate::memory::guards::{BackgroundBudget, BackgroundBudgetConfig, BudgetDenied, BudgetPermit};
+use crate::memory::guidance::{StageGuidance, with_guidance};
 use crate::memory::records::{
     EvidenceRef, ManifestTier, MemoryAuthor, MemoryKind, MemoryScope, NewMemoryRecord, RecordMeta,
 };
@@ -370,7 +371,8 @@ impl DistillerProfile {
             TOMBSTONES_PLACEHOLDER,
             TRANSCRIPT_PLACEHOLDER,
         ] {
-            if !self.prompt_template.contains(placeholder) {
+            // Where the bundle is sent: its maintainer comment is not.
+            if !crate::memory::prompt_render::bundle_holds(&self.prompt_template, placeholder) {
                 return Err(DistillerError::Profile(format!(
                     "prompt bundle '{}' is missing placeholder `{placeholder}`",
                     self.prompt_bundle
@@ -421,6 +423,28 @@ impl Default for DistillerConfig {
             model: None,
             max_output_tokens: None,
         }
+    }
+}
+
+/// What a Distiller is given beside its [`DistillerConfig`]. The default is
+/// a Distiller with none of it; a new option is a new member here, set with
+/// a method of its own.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct DistillerOptions {
+    /// The deployment's guidance for this stage: what belongs in agent
+    /// memory in this deployment and what belongs elsewhere. Placed as the
+    /// last section of every extraction prompt. `None`: the prompt is the
+    /// one a Distiller without options sends.
+    pub guidance: Option<StageGuidance>,
+}
+
+impl DistillerOptions {
+    /// These options with `guidance` as the stage's guidance.
+    #[must_use]
+    pub fn with_guidance(mut self, guidance: StageGuidance) -> Self {
+        self.guidance = Some(guidance);
+        self
     }
 }
 
@@ -1037,6 +1061,10 @@ impl DistillerClientHandle for FactoryDistillerHandle {
 // Prompt rendering + the extraction call
 // ---------------------------------------------------------------------------
 
+/// The extraction prompt: the profile's bundle without its maintainer
+/// comment, with each of its three placeholders replaced where it stands,
+/// in one pass. What the manifest, the tombstone list or the transcript
+/// holds is never read as a placeholder.
 pub fn render_prompt(
     profile: &DistillerProfile,
     manifest: &[RecordMeta],
@@ -1069,11 +1097,14 @@ pub fn render_prompt(
             .collect::<Vec<_>>()
             .join("\n")
     };
-    profile
-        .prompt_template
-        .replace(MANIFEST_PLACEHOLDER, &manifest_text)
-        .replace(TOMBSTONES_PLACEHOLDER, &tombstones_text)
-        .replace(TRANSCRIPT_PLACEHOLDER, transcript_text)
+    crate::memory::prompt_render::render_bundle(
+        &profile.prompt_template,
+        &[
+            (MANIFEST_PLACEHOLDER, manifest_text.as_str()),
+            (TOMBSTONES_PLACEHOLDER, tombstones_text.as_str()),
+            (TRANSCRIPT_PLACEHOLDER, transcript_text),
+        ],
+    )
 }
 
 /// Render the evidence window with `[N]` indices, bounded by the total
@@ -1219,7 +1250,25 @@ pub async fn extract(
     tombstones: &[TombstoneMeta],
     transcript_text: &str,
 ) -> Result<Vec<RawParsedOp>, DistillerError> {
-    let prompt = render_prompt(profile, manifest, tombstones, transcript_text);
+    extract_guided(profile, None, client, manifest, tombstones, transcript_text).await
+}
+
+/// [`extract`] under `guidance`: the deployment's guidance for this stage
+/// is the last section of the extraction prompt, and a prompt without
+/// guidance is the one [`extract`] sends. The repair prompt asks for the
+/// reply's form alone and holds no guidance.
+pub(crate) async fn extract_guided(
+    profile: &DistillerProfile,
+    guidance: Option<&StageGuidance>,
+    client: &dyn LlmClient,
+    manifest: &[RecordMeta],
+    tombstones: &[TombstoneMeta],
+    transcript_text: &str,
+) -> Result<Vec<RawParsedOp>, DistillerError> {
+    let prompt = with_guidance(
+        guidance,
+        render_prompt(profile, manifest, tombstones, transcript_text),
+    );
     let reply = complete_text(client, profile, prompt).await?;
     match parse_ops(&reply) {
         Ok(ops) => Ok(ops),
@@ -1385,6 +1434,8 @@ pub type CompactionObserved = Arc<dyn Fn(&str, &str) + Send + Sync>;
 pub struct DistillerEngine {
     profile: DistillerProfile,
     config: DistillerConfig,
+    /// What the engine was given beside its config ([`Self::with_options`]).
+    options: DistillerOptions,
     handle: Arc<dyn DistillerClientHandle>,
     provider: Arc<dyn AgentMemoryProvider>,
     tombstones: Arc<dyn TombstoneSource>,
@@ -1440,6 +1491,7 @@ impl DistillerEngine {
         Self {
             profile,
             config,
+            options: DistillerOptions::default(),
             handle,
             provider,
             tombstones,
@@ -1456,6 +1508,20 @@ impl DistillerEngine {
             compaction_observed: Mutex::new(None),
             detached: Mutex::default(),
         }
+    }
+
+    /// This engine with `options` in the place of the ones it has. An
+    /// engine that is given none runs as [`Self::new`] made it.
+    #[must_use]
+    pub fn with_options(mut self, options: DistillerOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    /// The deployment's guidance every extraction prompt of this engine
+    /// ends with, if it was given one.
+    pub fn guidance(&self) -> Option<&StageGuidance> {
+        self.options.guidance.as_ref()
     }
 
     /// Start `run` as a detached run of this engine, unless the engine's
@@ -1800,6 +1866,7 @@ impl DistillerEngine {
                     run_id,
                     written,
                     quarantined,
+                    guidance_version = self.guidance().map(StageGuidance::version),
                     "agent memory distiller: run completed"
                 );
             }
@@ -2002,8 +2069,9 @@ impl DistillerEngine {
                 });
             }
         };
-        let raw_ops = match extract(
+        let raw_ops = match extract_guided(
             &self.profile,
+            self.guidance(),
             &*client,
             &manifest,
             &tombstones,
@@ -2018,8 +2086,9 @@ impl DistillerEngine {
                 self.handle.invalidate();
                 let retried = match self.handle.client().await {
                     Ok(client) => {
-                        extract(
+                        extract_guided(
                             &self.profile,
+                            self.guidance(),
                             &*client,
                             &manifest,
                             &tombstones,
@@ -2495,6 +2564,9 @@ mod tests {
     use crate::memory::records::RecordStatus;
     use futures::stream;
     use std::sync::Mutex as StdMutex;
+
+    mod render_once;
+    mod stage_guidance;
 
     /// Memory recalled into a turn is not evidence. An injected-context row
     /// (what memory delivers with a turn, a person's operator memory among

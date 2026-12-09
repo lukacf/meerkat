@@ -4332,14 +4332,32 @@ async fn kickoff_notices_to_a_dormant_peer_wake_it_once() {
     fixture.finish().await;
 }
 
-/// How long an actor command may wait while a kickoff notice is being
-/// delivered to a peer that is not live. The actor's own inline step budget
-/// is 2 s; a notice awaited on the actor held it for the sender's whole send
-/// budget (30 s).
-const ACTOR_ANSWER_BOUND: Duration = Duration::from_secs(5);
+/// How long an actor command may take to answer while a kickoff notice is
+/// being delivered to a peer that is not live; a stop and a destroy, which
+/// do more than one actor step, are held to it too. The bound has two things
+/// to tell apart. An actor that is free answers within its own inline step
+/// budget (2 s), and on a loaded host its answers have taken up to eight and
+/// a half seconds with nothing held (a stop; a destroy, which retires the
+/// active members and clears the mob's persisted storage before it answers).
+/// A notice awaited on the actor holds it for as long as the notice's send
+/// lasts: the sender's whole send budget (30 s) where the peer cannot be
+/// woken, and until the row lets the send go where the row holds it, which
+/// these rows do only after they have measured. The bound stands between
+/// the two, clear of both: no wait can be put in its place, because what
+/// these rows assert is the time itself.
+const ACTOR_ANSWER_BOUND: Duration = Duration::from_secs(20);
 /// The longest a row waits for one actor command before it reports the
 /// actor as held.
 const ACTOR_HELD_CAP: Duration = Duration::from_mins(2);
+/// How long a row waits for a kickoff notice it expects to arrive, or for a
+/// notice's send to start. The wait ends as soon as the fact is there. It is
+/// shorter than the sender's send budget (30 s), so that a notice which was
+/// sent only after an earlier notice of the same member and peer had run
+/// that budget out still fails its row. And it is longer than the five
+/// seconds these waits had, which a loaded host does not always meet with
+/// nothing wrong: a started notice that joined its peer's wake was still
+/// absent 5.3 s after the peer was live.
+const NOTICE_WAIT: Duration = Duration::from_secs(20);
 
 /// A mob whose workers are wired to each other by role at their spawn, so a
 /// new worker's kickoff notices go to every worker seated before it.
@@ -4466,12 +4484,13 @@ async fn kickoff_notices_received(
 }
 
 /// The notices every pair of `peers` and `members` holds, once each pair
-/// holds its started notice or `wait` ended.
+/// holds its started notice or [`NOTICE_WAIT`] ended. The wait ends as soon
+/// as they do. A notice that held the actor shows in the actor's answer
+/// time, which the rows measure for themselves.
 async fn kickoff_notices_settled(
     fixture: &WakeFixture,
     peers: &[AgentIdentity],
     members: &[AgentIdentity],
-    wait: Duration,
 ) -> Vec<Vec<String>> {
     let read = || async {
         let mut received = Vec::new();
@@ -4482,7 +4501,7 @@ async fn kickoff_notices_settled(
         }
         received
     };
-    let _ = tokio::time::timeout(wait, async {
+    let _ = tokio::time::timeout(NOTICE_WAIT, async {
         loop {
             let received = read().await;
             if received
@@ -4547,7 +4566,6 @@ async fn a_kickoff_notice_to_a_waking_peer_leaves_the_actor_free() {
         &fixture,
         std::slice::from_ref(&peer),
         std::slice::from_ref(&member),
-        STEP,
     )
     .await;
     assert!(
@@ -4627,7 +4645,7 @@ async fn kickoffs_resolving_together_notify_waking_peers_once_without_holding_th
             "a peer's own wake did not finish: {woken:?}"
         );
     }
-    let received = kickoff_notices_settled(&fixture, &peers, &members, STEP * 2).await;
+    let received = kickoff_notices_settled(&fixture, &peers, &members).await;
     let started_once = vec!["mob.kickoff_started".to_string()];
     assert!(
         slowest_answer < ACTOR_ANSWER_BOUND
@@ -4894,7 +4912,6 @@ async fn a_members_later_kickoff_notice_waits_for_its_earlier_one_to_the_same_pe
         &fixture,
         std::slice::from_ref(&peer),
         std::slice::from_ref(&member),
-        STEP,
     )
     .await;
     assert!(
@@ -4996,9 +5013,10 @@ fn kickoff_notice_records(
         .collect()
 }
 
-/// Wait (up to [`STEP`]) until `done` holds; whether it did.
+/// Wait (up to [`NOTICE_WAIT`]) until `done` holds; whether it did. The
+/// wait ends as soon as it does.
 async fn reached(done: impl Fn() -> bool) -> bool {
-    tokio::time::timeout(STEP, async {
+    tokio::time::timeout(NOTICE_WAIT, async {
         while !done() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -5008,15 +5026,16 @@ async fn reached(done: impl Fn() -> bool) -> bool {
 }
 
 /// The kickoff notices of `from` in `peer`'s transcript once it holds
-/// `count` of them or [`STEP`] ended, read again after a pause in which a
-/// further copy would land.
+/// `count` of them or [`NOTICE_WAIT`] ended, read again after a pause in
+/// which a further copy would land. The wait ends as soon as the count is
+/// there.
 async fn kickoff_notice_kinds_settled(
     fixture: &WakeFixture,
     peer: &AgentIdentity,
     from: &AgentIdentity,
     count: usize,
 ) -> Vec<String> {
-    let _ = tokio::time::timeout(STEP, async {
+    let _ = tokio::time::timeout(NOTICE_WAIT, async {
         while kickoff_notice_kinds(fixture, peer, from).await.len() < count {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -5057,7 +5076,6 @@ async fn a_kickoff_notice_to_a_live_peer_does_not_wait_for_the_members_notice_to
         &fixture,
         std::slice::from_ref(&live),
         std::slice::from_ref(&member),
-        STEP,
     )
     .await;
     let held_residency = fixture.residency(&held);
@@ -5071,7 +5089,6 @@ async fn a_kickoff_notice_to_a_live_peer_does_not_wait_for_the_members_notice_to
         &fixture,
         std::slice::from_ref(&held),
         std::slice::from_ref(&member),
-        STEP,
     )
     .await;
     assert!(
@@ -5325,8 +5342,7 @@ async fn a_kickoff_notice_whose_preparation_fails_for_one_peer_is_recorded_and_t
     let member = spawn_kickoff_member(&fixture, "notice-prep-member").await;
     wait_kickoff_started(&fixture, &member).await;
     let served = [first, last];
-    let received =
-        kickoff_notices_settled(&fixture, &served, std::slice::from_ref(&member), STEP).await;
+    let received = kickoff_notices_settled(&fixture, &served, std::slice::from_ref(&member)).await;
     let failing_received = kickoff_notices_received(&fixture, &failing, &member).await;
     let records: Vec<CapturedFields> = ["mob.kickoff_starting", "mob.kickoff_started"]
         .into_iter()
@@ -5378,8 +5394,7 @@ async fn a_kickoff_notice_whose_send_to_a_live_peer_fails_is_recorded_and_the_ot
     let member = spawn_kickoff_member(&fixture, "notice-send-member").await;
     wait_kickoff_started(&fixture, &member).await;
     let served = [first, last];
-    let received =
-        kickoff_notices_settled(&fixture, &served, std::slice::from_ref(&member), STEP).await;
+    let received = kickoff_notices_settled(&fixture, &served, std::slice::from_ref(&member)).await;
     let failing_received = kickoff_notices_received(&fixture, &failing, &member).await;
     let records: Vec<CapturedFields> = ["mob.kickoff_starting", "mob.kickoff_started"]
         .into_iter()
@@ -5735,8 +5750,8 @@ async fn a_stop_with_a_kickoff_in_flight_does_not_wait_for_the_notice_it_emits_a
          {stop_answered_after:?} after the member's run ended (bound {ACTOR_ANSWER_BOUND:?}) \
          with the notice (arrived, sent) {held_at_stop:?} ((1, 0) expected) and \
          {recorded_at_stop} record(s) of it (0 expected); the destroy answered {destroyed:?} \
-         after {destroy_answered_after:?}; {sent_after_destroy} send(s) of the notice went on \
-         after the destroy (0 expected)"
+         after {destroy_answered_after:?} (the same bound); {sent_after_destroy} send(s) of \
+         the notice went on after the destroy (0 expected)"
     );
     assert!(
         records.len() == 1

@@ -343,6 +343,216 @@ async def test_agent_memory_purge_rpc_name_params_and_result():
 
 
 @pytest.mark.asyncio
+async def test_agent_memory_verdicts_rpc_name_params_and_result():
+    """Listing the open verdicts names the identity and reads each record whole."""
+    record = {
+        "record_id": "mem-1",
+        "memory_id": "mem-2",
+        "kind": "fact",
+        "title": "Watering day",
+        "description": "",
+        "body": "The beds are watered on Fridays.",
+        "tags": ["beds"],
+        "trust": "agent_observed",
+        "created_at_ms": 10,
+        "updated_at_ms": 20,
+        "usage": {
+            "injected_count": 3,
+            "turn_injections": 2,
+            "last_injected_at_ms": 15,
+            "explicit_recall_count": 1,
+            "last_recalled_at_ms": None,
+            "judged_useful_count": 0,
+            "last_useful_at_ms": None,
+        },
+        "verdicts": [
+            {
+                "run_id": "dream-1",
+                "verdict": "dead_weight",
+                "rationale": "no reply depended on it",
+                "created_at_ms": 30,
+            }
+        ],
+    }
+    handle, calls = make_mock_mob_handle({
+        "meta/agent_memory/verdicts": {
+            "records": [record],
+            "next_cursor": "30:mem-2",
+        },
+    })
+
+    page = await handle.list_agent_memory_verdicts(
+        "identity:desk", realm="example", cursor="7:mem-0", limit=8
+    )
+    await handle.list_agent_memory_verdicts("identity:desk")
+
+    assert calls == [
+        (
+            "meta/agent_memory/verdicts",
+            {
+                "identity": "identity:desk",
+                "realm": "example",
+                "cursor": "7:mem-0",
+                "limit": 8,
+            },
+        ),
+        ("meta/agent_memory/verdicts", {"identity": "identity:desk"}),
+    ]
+    assert page.next_cursor == "30:mem-2"
+    (under,) = page.records
+    assert (under.record_id, under.memory_id) == ("mem-1", "mem-2")
+    assert under.body == "The beds are watered on Fridays."
+    assert under.tags == ("beds",)
+    assert (under.created_at_ms, under.updated_at_ms) == (10, 20)
+    assert under.usage.injected_count == 3
+    assert under.usage.turn_injections == 2
+    assert under.usage.last_injected_at_ms == 15
+    assert under.usage.last_recalled_at_ms is None
+    assert [(verdict.run_id, verdict.verdict) for verdict in under.verdicts] == [
+        ("dream-1", "dead_weight")
+    ]
+    assert under.verdicts[0].rationale == "no reply depended on it"
+
+
+@pytest.mark.asyncio
+async def test_agent_memory_verdicts_last_page_has_no_cursor():
+    """The last page answers no cursor, and a page that is no page is refused."""
+    handle, _ = make_mock_mob_handle({
+        "meta/agent_memory/verdicts": {"records": [], "next_cursor": None},
+    })
+
+    page = await handle.list_agent_memory_verdicts("identity:desk")
+
+    assert page.records == ()
+    assert page.next_cursor is None
+
+    handle, _ = make_mock_mob_handle({
+        "meta/agent_memory/verdicts": {"records": [{"record_id": "mem-1"}]},
+    })
+    with pytest.raises(ValueError):
+        await handle.list_agent_memory_verdicts("identity:desk")
+
+
+@pytest.mark.asyncio
+async def test_agent_memory_keep_rpc_name_params_and_result():
+    """A keep names the identity, the record and the reason, and who answered."""
+    handle, calls = make_mock_mob_handle({
+        "meta/agent_memory/keep": {
+            "record_id": "mem-1",
+            "memory_id": "mem-2",
+            "kept": True,
+            "settled": 2,
+        },
+    })
+
+    kept = await handle.keep_agent_memory(
+        "identity:desk",
+        "mem-1",
+        reason="still how the beds are watered",
+        resolver="member",
+        realm="example",
+    )
+    await handle.keep_agent_memory("identity:desk", "mem-1", reason="still true")
+
+    assert calls == [
+        (
+            "meta/agent_memory/keep",
+            {
+                "identity": "identity:desk",
+                "record_id": "mem-1",
+                "reason": "still how the beds are watered",
+                "resolver": "member",
+                "realm": "example",
+            },
+        ),
+        (
+            "meta/agent_memory/keep",
+            {
+                "identity": "identity:desk",
+                "record_id": "mem-1",
+                "reason": "still true",
+            },
+        ),
+    ]
+    assert kept.kept is True
+    assert (kept.record_id, kept.memory_id, kept.settled) == ("mem-1", "mem-2", 2)
+
+    handle, _ = make_mock_mob_handle({
+        "meta/agent_memory/keep": {"record_id": "mem-9", "kept": False, "settled": 0},
+    })
+    missing = await handle.keep_agent_memory("identity:desk", "mem-9", reason="mine")
+    assert missing.kept is False
+    assert missing.memory_id is None
+    assert missing.settled == 0
+    assert missing.not_applied is None
+    assert kept.not_applied is None
+
+
+@pytest.mark.asyncio
+async def test_agent_memory_keep_that_was_not_applied_says_why():
+    """A keep that was not applied carries its kind and its reason."""
+    handle, _ = make_mock_mob_handle({
+        "meta/agent_memory/keep": {
+            "record_id": "mem-1",
+            "memory_id": "mem-2",
+            "kept": False,
+            "settled": 0,
+            "not_applied": {
+                "kind": "writes_held",
+                "reason": "session tainted by an untrusted page",
+            },
+        },
+    })
+    held = await handle.keep_agent_memory(
+        "identity:desk", "mem-1", reason="still true", resolver="member"
+    )
+    assert held.kept is False
+    assert held.settled == 0
+    assert (held.record_id, held.memory_id) == ("mem-1", "mem-2")
+    assert held.not_applied is not None
+    assert held.not_applied.kind == "writes_held"
+    assert held.not_applied.reason == "session tainted by an untrusted page"
+
+    # A kind this SDK does not know is kept as it came: the keep was not
+    # applied, whatever the kind.
+    handle, _ = make_mock_mob_handle({
+        "meta/agent_memory/keep": {
+            "record_id": "mem-1",
+            "memory_id": "mem-2",
+            "kept": False,
+            "settled": 0,
+            "not_applied": {"kind": "a_kind_of_a_later_release", "reason": ""},
+        },
+    })
+    later = await handle.keep_agent_memory("identity:desk", "mem-1", reason="still true")
+    assert later.kept is False
+    assert later.not_applied is not None
+    assert later.not_applied.kind == "a_kind_of_a_later_release"
+
+    for answer in (
+        # Applied and not applied at once.
+        {
+            "record_id": "mem-1",
+            "memory_id": "mem-2",
+            "kept": True,
+            "settled": 1,
+            "not_applied": {"kind": "writes_held", "reason": "held"},
+        },
+        {"record_id": "mem-1", "kept": False, "settled": 0, "not_applied": "held"},
+        {"record_id": "mem-1", "kept": False, "settled": 0, "not_applied": {}},
+        {
+            "record_id": "mem-1",
+            "kept": False,
+            "settled": 0,
+            "not_applied": {"kind": "writes_held"},
+        },
+    ):
+        handle, _ = make_mock_mob_handle({"meta/agent_memory/keep": answer})
+        with pytest.raises(ValueError):
+            await handle.keep_agent_memory("identity:desk", "mem-1", reason="still true")
+
+
+@pytest.mark.asyncio
 async def test_agent_memory_update_and_manifest_rpc_names_and_params():
     """update/manifest must hit the v2 durable-memory RPCs with exact params."""
     handle, calls = make_mock_mob_handle({
@@ -428,6 +638,78 @@ async def test_agent_memory_manifest_optional_params_omitted():
     assert calls[0][1] == {"identity": "identity:luka"}
     assert manifest[0].rank is None
     assert manifest[0].description == ""
+
+
+@pytest.mark.asyncio
+async def test_pending_agent_memory_promotions_rpc_name_params_and_result():
+    """The promotions that wait are read by realm and answered typed: the
+    gate, the target scope, the rationale and the source whole. A promotion
+    whose gate has ended or whose source is gone carries ``None`` there, and
+    a field a later gateway adds is ignored."""
+    handle, calls = make_mock_mob_handle({
+        "meta/agent_memory/pending_promotions": {
+            "realm": "example",
+            "promotions": [
+                {
+                    "pending_id": "gate-pending-v2-abc-000001",
+                    "record_id": "mem-7",
+                    "scope_kind": "mob",
+                    "scope_key": "front-desk",
+                    "rationale": "every agent hands requests to that desk",
+                    "created_at_ms": 1_700_000_000_000,
+                    "gate": {
+                        "requested_approver": "archivist",
+                        "deadline_at_ms": 1_700_000_060_000,
+                        "added_later": 1,
+                    },
+                    "source": {
+                        "form": "record",
+                        "scope_kind": "identity",
+                        "scope_key": "clerk",
+                        "owner": "clerk",
+                        "kind": "fact",
+                        "title": "The archive desk closes at noon on Fridays",
+                        "description": "",
+                        "body": "Requests handed in later wait until Monday.",
+                        "quarantine_reason": "llm_writes=quarantined policy",
+                    },
+                    "added_later": True,
+                },
+                {
+                    "pending_id": "gate-pending-v2-abc-000004",
+                    "record_id": "prop-2",
+                    "scope_kind": "mob",
+                    "scope_key": "front-desk",
+                    "rationale": None,
+                    "created_at_ms": 1_700_000_000_500,
+                    "gate": None,
+                    "source": None,
+                },
+            ],
+        },
+    })
+
+    waiting = await handle.pending_agent_memory_promotions(realm="example")
+    await handle.pending_agent_memory_promotions()
+
+    assert calls == [
+        ("meta/agent_memory/pending_promotions", {"realm": "example"}),
+        ("meta/agent_memory/pending_promotions", {}),
+    ]
+    first, second = waiting
+    assert first.pending_id == "gate-pending-v2-abc-000001"
+    assert (first.record_id, first.scope_kind, first.scope_key) == ("mem-7", "mob", "front-desk")
+    assert first.rationale == "every agent hands requests to that desk"
+    assert first.gate is not None
+    assert first.gate.requested_approver == "archivist"
+    assert first.gate.deadline_at_ms == 1_700_000_060_000
+    assert first.source is not None
+    assert (first.source.form, first.source.owner, first.source.kind) == ("record", "clerk", "fact")
+    assert first.source.title == "The archive desk closes at noon on Fridays"
+    assert first.source.description == ""
+    assert first.source.body == "Requests handed in later wait until Monday."
+    assert first.source.quarantine_reason == "llm_writes=quarantined policy"
+    assert (second.rationale, second.gate, second.source) == (None, None, None)
 
 
 @pytest.mark.asyncio

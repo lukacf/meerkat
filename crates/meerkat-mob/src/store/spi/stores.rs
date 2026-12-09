@@ -130,10 +130,13 @@ impl private::MobEventStoreSealed for SpiMobEventStore {
             .await
     }
 
-    /// M: events appended, creation record.
+    /// M: events appended, creation record. The creation's event, its owner
+    /// binding when it has one and the creation record leave in the one
+    /// batch of this write.
     async fn append_creation(
         &self,
         event: NewMobEvent,
+        owner_binding: Option<NewMobEvent>,
         incarnation: meerkat_core::service::MobIncarnationId,
         provenance: &crate::MobProvenance,
     ) -> Result<MobEvent, MobStoreError> {
@@ -146,7 +149,7 @@ impl private::MobEventStoreSealed for SpiMobEventStore {
                 touch,
                 self.bundle
                     .events
-                    .append_creation(event, incarnation, provenance),
+                    .append_creation(event, owner_binding, incarnation, provenance),
             )
             .await
     }

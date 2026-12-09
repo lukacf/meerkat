@@ -5437,7 +5437,9 @@ fn parse_cli_control_scope(
     let wire: meerkat_contracts::WireControlScope =
         serde_json::from_value(serde_json::Value::String(raw.to_string())).map_err(|_| {
             anyhow::anyhow!(
-                "invalid scope '{raw}' (expected one of: list, read_history,                  subscribe_events, send_command, cancel, retire, wire_topology,                  live, admin_host, admin_grants)"
+                "invalid scope '{raw}' (expected one of: list, read_history, \
+                 subscribe_events, send_command, cancel, retire, wire_topology, \
+                 live, admin_host, admin_grants)"
             )
         })?;
     Ok(meerkat_mob::machines::mob_machine::ControlScope::from(wire))
@@ -19217,6 +19219,29 @@ impl SurfaceScheduleMobHost for CliScheduleMobHost {
                     .await
             }
             None => meerkat::surface::MobIdentityHolding::CannotSay,
+        }
+    }
+
+    /// Which member of a mob a name names is the stock mob host's to say,
+    /// over the hydrated mob state. The question is put for a delivery,
+    /// inside a fired occurrence, so the mob state is hydrated for it as a
+    /// delivery hydrates it. A mob state that cannot be hydrated now is no
+    /// statement about the name: the question is put again.
+    async fn member_named(&self, mob_id: &str, name: &str) -> meerkat::surface::MobMemberNamed {
+        match get_or_hydrate_cli_mob_state(
+            &self.scope,
+            Arc::clone(&self.service),
+            Arc::clone(&self.runtime_adapter),
+            Arc::clone(&self.mob_state_cache),
+        )
+        .await
+        {
+            Ok(state) => {
+                meerkat_mob_mcp::MobMcpScheduleHost::new(state)
+                    .member_named(mob_id, name)
+                    .await
+            }
+            Err(_) => meerkat::surface::MobMemberNamed::NotNow,
         }
     }
 

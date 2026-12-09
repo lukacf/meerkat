@@ -71,7 +71,9 @@ pub use public_mcp::{
     public_tools_list_without_workgraph, wrap_public_tool_payload,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use schedule_host::{JudgedMobState, MobMcpScheduleHost, MobScheduleWriteJudge};
+pub use schedule_host::{
+    JudgedMobState, MobMcpScheduleHost, MobScheduleWriteJudge, member_named_in,
+};
 pub use surface::wire_mob_tools;
 pub use temporary_council::{
     MergeBackPolicy, TEMPORARY_COUNCIL_CLAIM_LEASE, TEMPORARY_COUNCIL_CLEANUP_BUDGET,
@@ -12090,6 +12092,10 @@ impl MobMcpState {
             Ok(opening) => (Some(opening), None),
             Err(refusal) => (None, Some(refusal)),
         };
+        // What the create opened and what it left there, for the resolution
+        // of a create that fails ([`Self::resolve_failed_create`]).
+        let mut opened_store = None;
+        let mut creation_kept = None;
         let built = async {
             if let Some(refusal) = workgraph_refusal {
                 return Err(refusal);
@@ -12108,6 +12114,7 @@ impl MobMcpState {
             )
             .await?;
             let (storage, storage_path, fresh_file) = self.storage_for_new_mob(&mob_id).await?;
+            opened_store.clone_from(&storage_path);
             // A mobpack create is the host's own: its composition builds
             // it, when it installed one.
             let (builder, on_managed) = self
@@ -12119,24 +12126,37 @@ impl MobMcpState {
                     None,
                 )
                 .await?;
-            let handle = builder
+            // A create that fails after it wrote the mob's creation
+            // destroys that mob again before it answers.
+            let handle = match builder
                 .with_provenance(meerkat_mob::MobProvenance::Host)
-                .create()
-                .await?;
+                .create_or_destroy()
+                .await
+            {
+                Ok(handle) => handle,
+                Err(failure) => {
+                    creation_kept = failure.creation_kept;
+                    return Err(failure.error);
+                }
+            };
             Ok::<_, MobError>((handle, storage_path, on_managed))
         }
         .await;
         let (handle, storage_path, on_managed) = match built {
             Ok(built) => built,
             Err(error) => {
-                // The create ended without a mob: the id is free again in
-                // this step, and a create that waited for this one takes
-                // it.
-                self.hosted
-                    .write()
-                    .await
-                    .resolve_create_failed(&mob_id, &attempt);
-                return Err(error);
+                // The create ended without a mob of its own: its record is
+                // resolved over what it left, and a create that waited for
+                // this one takes the id when it is free.
+                return Err(self
+                    .resolve_failed_create(
+                        &mob_id,
+                        &attempt,
+                        opened_store.as_deref(),
+                        creation_kept,
+                        error,
+                    )
+                    .await);
             }
         };
         if !self
@@ -12387,6 +12407,10 @@ impl MobMcpState {
             Ok(opening) => (Some(opening), None),
             Err(refusal) => (None, Some(refusal)),
         };
+        // What the create opened and what it left there, for the resolution
+        // of a create that fails ([`Self::resolve_failed_create`]).
+        let mut opened_store = None;
+        let mut creation_kept = None;
         let built = async {
             if let Some(refusal) = workgraph_refusal {
                 return Err(refusal);
@@ -12439,6 +12463,7 @@ impl MobMcpState {
                 .await?;
             }
             let (storage, storage_path, fresh_file) = self.storage_for_new_mob(&mob_id).await?;
+            opened_store.clone_from(&storage_path);
             let child = owner_bridge_session_authority.as_ref().is_some_and(
                 |(_, destroy_on_owner_archive, _, _)| {
                     child_tool_policy::is_child_mob(*destroy_on_owner_archive)
@@ -12497,20 +12522,36 @@ impl MobMcpState {
                 builder = builder.with_callback_claim_verifier(claim_verifier);
             }
             let creation = provenance.clone();
-            let handle = builder.with_provenance(provenance).create().await?;
+            // A create that fails after it wrote the mob's creation
+            // destroys that mob again before it answers.
+            let handle = match builder
+                .with_provenance(provenance)
+                .create_or_destroy()
+                .await
+            {
+                Ok(handle) => handle,
+                Err(failure) => {
+                    creation_kept = failure.creation_kept;
+                    return Err(failure.error);
+                }
+            };
             Ok::<_, MobError>((handle, storage_path, on_managed, creation))
         }
         .await;
         let (handle, storage_path, on_managed, creation) = match built {
             Ok(built) => built,
             Err(error) => {
-                // The create ended without a mob: the id is free again in
-                // this step.
-                self.hosted
-                    .write()
-                    .await
-                    .resolve_create_failed(&mob_id, &attempt);
-                return Err(error);
+                // The create ended without a mob of its own: its record is
+                // resolved over what it left.
+                return Err(self
+                    .resolve_failed_create(
+                        &mob_id,
+                        &attempt,
+                        opened_store.as_deref(),
+                        creation_kept,
+                        error,
+                    )
+                    .await);
             }
         };
         let incarnation = handle.live_incarnation();
@@ -13552,8 +13593,9 @@ impl MobMcpState {
     /// default mob's store is its declaration's and is never looked for.
     /// Only a regular file is a store here, as in the census.
     /// A store that holds no mob (its event log is empty and no creation
-    /// record names a mob: what a create of this state leaves when it
-    /// fails before it wrote a creation) is not listed, and the create
+    /// record names a mob: what a create leaves whose process ended before
+    /// it wrote a creation; a create that fails removes the store it made)
+    /// is not listed, and the create
     /// takes the file over; the look opens the store once to read that. A
     /// store whose empty log lost the creation its record names is listed,
     /// and its load quarantines it. One window stays: a file placed between
@@ -13583,8 +13625,8 @@ impl MobMcpState {
             // No store file is there for a census to list.
             _ => return,
         }
-        // A store that holds no mob is no stored mob's. A create of this
-        // state that failed before it wrote a creation leaves one, and the
+        // A store that holds no mob is no stored mob's. A create whose
+        // process ended before it wrote a creation leaves one, and the
         // next create under the id takes that file over, as it did before
         // this look existed. A store whose log is empty while its creation
         // record still names a mob has lost its creation: it is listed,
@@ -13659,6 +13701,133 @@ impl MobMcpState {
         drop(hosted);
         self.workgraph_host_start(mob_id).await;
         true
+    }
+
+    /// The create that holds `attempt` ended without a mob of its own:
+    /// resolve its record over what the create left at `store`, the store
+    /// file it opened (`None`: a mob in memory), and answer the caller.
+    ///
+    /// The record is resolved as failed, which frees the id, only over a
+    /// place that holds no mob:
+    ///
+    /// - The file holds no mob (the create wrote none, or it destroyed the
+    ///   mob it had written): the file is removed, whether or not this
+    ///   create made it, and the id is free again in this step. The caller
+    ///   is answered the create's own failure, and a retry is a create.
+    /// - The file still holds the mob the create wrote and could not destroy
+    ///   again (`creation_kept`, the reason): the store is kept as found.
+    ///   In one step under the hosted set's lock the create's record is
+    ///   released and the file is listed and quarantined, so the id is never
+    ///   free while the file holds a mob, and in this process nothing starts
+    ///   that mob on its own: only an explicit retry of the store's restore
+    ///   does ([`Self::mob_restore_retry`]). The quarantine is this
+    ///   process's record and is not kept across a restart: the next start
+    ///   restores the kept store like any other, and the mob then runs
+    ///   without a retry. The caller is answered the quarantine, whose
+    ///   cause is why the mob could not be destroyed; the create's own
+    ///   failure is logged with the mob's id.
+    /// - The file holds a mob this create did not write (a store put at the
+    ///   place between the create's look and its open): the create's record
+    ///   is released and the file is listed in the same step, as the census
+    ///   lists a store it missed. The caller is answered the create's own
+    ///   failure.
+    ///
+    /// The declared store of the host's default mob is its launch's: it is
+    /// never removed, listed or quarantined here, and its record goes back
+    /// to waiting for the launch's next serve.
+    async fn resolve_failed_create(
+        &self,
+        mob_id: &MobId,
+        attempt: &Arc<hosted_set::AttemptToken>,
+        store: Option<&Path>,
+        creation_kept: Option<MobError>,
+        error: MobError,
+    ) -> MobError {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(path) = store.filter(|path| !self.hosted.is_default_store(path))
+            && self.failed_create_left_a_mob_at(path).await
+        {
+            let listed_under = self.census_mob_id(path).await;
+            let Some(kept) = creation_kept else {
+                let mut hosted = self.hosted.write().await;
+                hosted.resolve_create_failed(mob_id, attempt);
+                hosted.list(path, &listed_under);
+                return error;
+            };
+            tracing::warn!(
+                mob_id = %mob_id,
+                store = %path.display(),
+                error = %error,
+                "a mob create failed and the mob it had created could not be destroyed again: \
+                 its store is kept as found and quarantined"
+            );
+            let quarantine = StoreQuarantine {
+                mob_id: Some(mob_id.clone()),
+                class: meerkat_mob::MobQuarantineClass::ResumeRefused,
+                cause: kept,
+            };
+            let mut hosted = self.hosted.write().await;
+            hosted.resolve_create_failed(mob_id, attempt);
+            if hosted.list(path, &listed_under)
+                && let hosted_set::LoadAdmission::Admitted { attempt: load, .. } =
+                    hosted.admit_load_at(path)
+            {
+                let quarantined = hosted.resolve_attempt(path, Err(quarantine));
+                drop(load);
+                if let Err(quarantined) = quarantined {
+                    return quarantined;
+                }
+            }
+            return error;
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = store;
+        if let Some(kept) = creation_kept {
+            tracing::warn!(
+                mob_id = %mob_id,
+                error = %kept,
+                "a failed mob create could not destroy the mob it had created"
+            );
+        }
+        self.hosted
+            .write()
+            .await
+            .resolve_create_failed(mob_id, attempt);
+        error
+    }
+
+    /// Whether the store file at `path`, which a create that failed had
+    /// opened, still holds a mob. A file that holds none (an empty event
+    /// log and no live creation record: the create wrote no creation, or
+    /// the mob it wrote was destroyed again) is removed here, whether or
+    /// not this create made the file, as the census sweeps an empty store;
+    /// a file that is not there holds none either.
+    /// A store that cannot be read is answered as holding a mob: it is kept.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn failed_create_left_a_mob_at(&self, path: &Path) -> bool {
+        match tokio::fs::symlink_metadata(path).await {
+            Ok(metadata) if metadata.file_type().is_file() => {}
+            // No store file is there: nothing holds a mob.
+            _ => return false,
+        }
+        let holds_no_mob = match self.open_mob_store(path) {
+            Ok(storage) => {
+                matches!(storage.is_event_log_empty().await, Ok(true))
+                    && matches!(storage.unfinalized_creation_mob().await, Ok(None))
+            }
+            Err(_) => false,
+        };
+        if !holds_no_mob {
+            return true;
+        }
+        if let Err(error) = Self::remove_storage_files(Some(path)).await {
+            tracing::error!(
+                store = %path.display(),
+                error = %error,
+                "the store file of a failed create holds no mob and was not removed"
+            );
+        }
+        false
     }
 
     /// A create built a mob and its record no longer holds the create:
@@ -22131,9 +22300,29 @@ mod tests {
         };
     }
 
+    /// How long a row waits for work it started before it reports a hang.
+    ///
+    /// Every wait under it ends as soon as its event happens, so it costs a
+    /// passing row nothing. It is above the slowest such wait measured on a
+    /// starved host (the whole library in one process at 192 test threads on
+    /// two processors) and below the four minutes after which the CI test
+    /// profiles end a test, so a wait that never ends still fails with the
+    /// row's own message.
+    pub(crate) const HANG_GUARD: Duration = Duration::from_mins(3);
+
+    /// How long a row that waits for a flag rests between two looks. A wait
+    /// that spins on `yield_now` keeps a processor, and on a host with more
+    /// test threads than processors that is time taken from the work the
+    /// row waits for.
+    const LOOK_INTERVAL: Duration = Duration::from_millis(5);
+
     // The lineage of a mob and of a member across the hosted set.
     #[cfg(not(target_arch = "wasm32"))]
     mod lineage_rows;
+
+    // What a create that answers an error leaves behind.
+    #[cfg(not(target_arch = "wasm32"))]
+    mod create_refusal_rows;
 
     /// What a conditioned release does with each answer of its read of the
     /// seat and of the roster (`MobMcpState::conditioned_release_scope`).
@@ -22505,6 +22694,11 @@ mod tests {
     // The member inbox read at this surface's door.
     #[cfg(not(target_arch = "wasm32"))]
     mod member_inbox_wire_rows;
+
+    // The holder of an item that a claim names by its name alone, woken at
+    // a wait's deadline through the real mob host.
+    #[cfg(not(target_arch = "wasm32"))]
+    mod plain_named_holder_rows;
 
     /// Debug-stack budget for the console observation path.
     ///
@@ -28710,9 +28904,9 @@ mod tests {
             let restored = Arc::clone(&restored);
             tokio::spawn(async move { restored.mob_list().await })
         };
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_GUARD, async {
             while !hold.reached.load(std::sync::atomic::Ordering::SeqCst) {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(LOOK_INTERVAL).await;
             }
         })
         .await
@@ -28730,9 +28924,9 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         hold.release.notify_one();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_GUARD, async {
             while !restored.hosted.read().await.is_managed(&mob_id) {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(LOOK_INTERVAL).await;
             }
         })
         .await
@@ -32170,7 +32364,7 @@ mod tests {
         hold: &TeardownPreflightHold,
     ) {
         let mut future = std::pin::pin!(future);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + HANG_GUARD;
         while !hold.reached.load(std::sync::atomic::Ordering::SeqCst) {
             assert!(
                 tokio::time::Instant::now() < deadline,
@@ -32179,7 +32373,7 @@ mod tests {
             tokio::select! {
                 biased;
                 _ = &mut future => panic!("the transfer completed before its preflight"),
-                () = tokio::task::yield_now() => {}
+                () = tokio::time::sleep(LOOK_INTERVAL) => {}
             }
         }
     }
@@ -35982,7 +36176,7 @@ mod tests {
         assert!(!restore_has_run(&state).await, "nothing has restored yet");
 
         let _dispatcher = MobMcpDispatcher::new(state.clone());
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(HANG_GUARD, async {
             while !restore_has_run(&state).await {
                 sleep(Duration::from_millis(5)).await;
             }
@@ -36494,9 +36688,9 @@ mod tests {
             let running = running.clone();
             tokio::spawn(async move { restored.mob_restore_retry(&running).await })
         };
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_GUARD, async {
             while !hold.reached.load(std::sync::atomic::Ordering::SeqCst) {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(LOOK_INTERVAL).await;
             }
         })
         .await
@@ -36512,11 +36706,12 @@ mod tests {
                 .any(|row| row.mob_id == running && row.retrying),
             "{inventory:?}"
         );
-        let concurrent =
-            tokio::time::timeout(Duration::from_secs(5), restored.mob_status(&running))
-                .await
-                .expect("a verb during an attempt in flight does not wait for it")
-                .expect_err("the mob is quarantined while the attempt runs");
+        // The attempt stays parked until the row releases it below, so a
+        // verb or a second retry that waited for it would never answer.
+        let concurrent = tokio::time::timeout(HANG_GUARD, restored.mob_status(&running))
+            .await
+            .expect("a verb during an attempt in flight does not wait for it")
+            .expect_err("the mob is quarantined while the attempt runs");
         assert!(
             matches!(
                 &concurrent,
@@ -36527,11 +36722,10 @@ mod tests {
             ),
             "{concurrent:?}"
         );
-        let second =
-            tokio::time::timeout(Duration::from_secs(5), restored.mob_restore_retry(&running))
-                .await
-                .expect("a second retry does not wait for the first")
-                .expect_err("a second retry is refused while one runs");
+        let second = tokio::time::timeout(HANG_GUARD, restored.mob_restore_retry(&running))
+            .await
+            .expect("a second retry does not wait for the first")
+            .expect_err("a second retry is refused while one runs");
         assert!(
             matches!(&second, MobError::MobQuarantined { .. }),
             "{second:?}"
@@ -36608,9 +36802,9 @@ mod tests {
 
     /// Wait until `hold` is reached.
     async fn hold_reached(hold: &InsertHold, what: &str) {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_GUARD, async {
             while !hold.reached.load(std::sync::atomic::Ordering::SeqCst) {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(LOOK_INTERVAL).await;
             }
         })
         .await
@@ -36680,7 +36874,7 @@ mod tests {
         );
 
         answer_hold.release.notify_one();
-        let answered = tokio::time::timeout(Duration::from_secs(10), verb)
+        let answered = tokio::time::timeout(HANG_GUARD, verb)
             .await
             .expect("the verb answers")
             .expect("the verb task joins");
@@ -36758,11 +36952,11 @@ mod tests {
         assert!(!quarantine_row(&restored, &running).await.retrying);
 
         drop_a_verb_inside_its_re_attempt(&restored, &running).await;
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_GUARD, async {
             while !restored.hosted.read().await.is_managed(&running)
                 || keeps_quarantine_record(&restored, &running).await
             {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                tokio::time::sleep(LOOK_INTERVAL).await;
             }
         })
         .await
@@ -36800,9 +36994,9 @@ mod tests {
         assert!(!quarantine_row(&restored, &running).await.retrying);
 
         drop_a_verb_inside_its_re_attempt(&restored, &running).await;
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_GUARD, async {
             while restored.handle_for(&running).await.is_err() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                tokio::time::sleep(LOOK_INTERVAL).await;
             }
         })
         .await
@@ -36894,13 +37088,13 @@ mod tests {
                 .expect("the quarantined mobs read")
                 .is_empty()
         );
-        let matches = tokio::time::timeout(
-            Duration::from_secs(5),
-            restored.session_member_matches(&member_session),
-        )
-        .await
-        .expect("a member lookup does not wait for the re-attempt")
-        .expect("the member lookup reads the managed mob");
+        // The re-attempt stays parked until the row releases it below, so a
+        // lookup that waited for it would never answer.
+        let matches =
+            tokio::time::timeout(HANG_GUARD, restored.session_member_matches(&member_session))
+                .await
+                .expect("a member lookup does not wait for the re-attempt")
+                .expect("the member lookup reads the managed mob");
         assert!(
             matches
                 .iter()
@@ -38155,10 +38349,17 @@ mod tests {
             .await
             .expect("create explicit mob");
         let storage_path = destroy_test_storage_path(root.path(), &mob_id);
+        // The handle is taken through a command the mob's actor answered.
+        // The actor reads the store on its own while it starts (it scans the
+        // mob's identity intents, through the same read-only door) and takes
+        // no command before that scan returned. Were that scan the read that
+        // takes the park below, no command of the destroy would be answered,
+        // the hook would never be called a second time, and nothing would
+        // release the park.
         let events = state
-            .handle_for(&mob_id)
+            .admitted_handle_for(&mob_id, ControlScope::List)
             .await
-            .expect("mob handle")
+            .expect("mob handle, once the mob's actor answers")
             .events();
 
         // The next store read of the database parks with its connection
@@ -38199,9 +38400,15 @@ mod tests {
 
         // The released read may still be returning when the cleanup's bounded
         // retries end; the same caller's retry continues the cleanup then.
+        // Each destroy is bounded: one whose commands the mob's actor never
+        // takes would otherwise wait without end, since only the destroy's
+        // own cleanup calls the hook that releases the park.
         let deadline = Instant::now() + Duration::from_mins(1);
         let report = loop {
-            match state.mob_destroy(&mob_id).await {
+            let answered = tokio::time::timeout(HANG_GUARD, state.mob_destroy(&mob_id))
+                .await
+                .expect("the destroy answers while a store read of its mob is parked");
+            match answered {
                 Ok(report) => break report,
                 Err(MobMcpDestroyError::Incomplete { report }) if Instant::now() < deadline => {
                     assert!(
@@ -39309,7 +39516,8 @@ mod tests {
         ]
     }
 
-    /// The refusal of one agent mob tool call, answered within a minute.
+    /// The refusal of one agent mob tool call, answered within the rows'
+    /// hang guard.
     async fn mob_tool_refusal(
         surface: &AgentMobToolSurface,
         tool: &'static str,
@@ -39321,9 +39529,9 @@ mod tests {
             name: tool,
             args: &raw,
         });
-        let answer = tokio::time::timeout(Duration::from_mins(1), call)
+        let answer = tokio::time::timeout(HANG_GUARD, call)
             .await
-            .unwrap_or_else(|_| panic!("{tool} answers within a minute"));
+            .unwrap_or_else(|_| panic!("{tool} answers"));
         match answer {
             Err(refusal) => refusal,
             Ok(outcome) => panic!(
@@ -39913,7 +40121,7 @@ mod tests {
         let raw =
             serde_json::value::RawValue::from_string(list_members.to_string()).expect("raw args");
         let listed = tokio::time::timeout(
-            Duration::from_mins(1),
+            HANG_GUARD,
             creator.dispatch(ToolCallView {
                 id: "creator-list",
                 name: "mob_list_members",
@@ -41750,7 +41958,7 @@ mod tests {
             let mob_id = mob_id.clone();
             async move { dispatch_destroy(&surface, &mob_id).await.map(|_| ()) }
         });
-        tokio::time::timeout(Duration::from_secs(30), wait_until_reached(&archive))
+        tokio::time::timeout(HANG_GUARD, wait_until_reached(&archive))
             .await
             .expect("the native destroy archives its member");
         requester.abort();
@@ -41762,7 +41970,7 @@ mod tests {
         );
         archive.release.notify_one();
 
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(HANG_GUARD, async {
             while !existing_storage_files(&storage_path).is_empty() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -41773,7 +41981,7 @@ mod tests {
         // verifies the removal before it records that nothing is owed, and
         // a running attempt counts as owed.
         let recorded = recorded_destroy(&state, &mob_id).await;
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(HANG_GUARD, async {
             while recorded.cleanup_owed() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -46579,9 +46787,11 @@ mod tests {
                 .expect("the task")
         }
 
-        /// A call that must not wait for the launch's serve.
+        /// A call that must not wait for the launch's serve. What it must
+        /// not wait for does not happen until its row goes on, so a call
+        /// that waited would not answer: the bound is a hang guard.
         async fn at_once<T>(call: impl std::future::Future<Output = T>, what: &str) -> T {
-            tokio::time::timeout(Duration::from_secs(20), call)
+            tokio::time::timeout(HANG_GUARD, call)
                 .await
                 .unwrap_or_else(|_| panic!("{what} does not wait for the launch's serve"))
         }
@@ -48628,7 +48838,7 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             assert_eq!(
                 tokio::time::timeout(
-                    Duration::from_secs(30),
+                    HANG_GUARD,
                     state.mob_create_definition(explicit_definition("created-dropped")),
                 )
                 .await
@@ -52260,7 +52470,7 @@ mod tests {
             );
             assert_eq!(mob_store_files(root.path()), 1);
 
-            let torn_down = tokio::time::timeout(Duration::from_mins(1), lazy.sweep_dormant_mobs())
+            let torn_down = tokio::time::timeout(HANG_GUARD, lazy.sweep_dormant_mobs())
                 .await
                 .expect("the sweep finishes");
             assert_eq!(torn_down, vec![mob_id.clone()], "the sweep tore it down");
@@ -52609,7 +52819,7 @@ mod tests {
                 Ok(meerkat_mob::LiveDurableSourceObservation::Archived),
             );
             let torn_down = tokio::time::timeout(
-                Duration::from_mins(1),
+                HANG_GUARD,
                 lazy.scavenge_orphaned_bridge_session_scoped_mobs(),
             )
             .await
@@ -52931,7 +53141,7 @@ mod tests {
                 "the census leaves the mob not loaded"
             );
             assert!(
-                tokio::time::timeout(Duration::from_mins(1), lazy.sweep_dormant_mobs())
+                tokio::time::timeout(HANG_GUARD, lazy.sweep_dormant_mobs())
                     .await
                     .expect("the sweep finishes")
                     .is_empty(),
@@ -57599,11 +57809,10 @@ mod tests {
         }
 
         /// A create of this state that fails after it made its store, and
-        /// before it wrote a creation, leaves a store that holds no mob
-        /// (here: a definition without a profile, which the mob's own
-        /// create refuses). The same id is free for the next create: the
-        /// store a failed create left is no stored mob's, under the
-        /// on-demand policy as under the eager one.
+        /// before it wrote a creation, removes that store again: it holds
+        /// no mob (here: a definition without a profile, which the mob's
+        /// own create refuses). The same id is free for the next create,
+        /// under the on-demand policy as under the eager one.
         async fn a_failed_create_leaves_its_id_free(policy: MobRestorePolicy, id: &str) {
             let svc = Arc::new(MockSessionSvc::new());
             let root = tempfile::tempdir().expect("tempdir");
@@ -57623,8 +57832,8 @@ mod tests {
             );
             assert_eq!(
                 mob_store_files(root.path()),
-                1,
-                "the failed create left the store it made under the root"
+                0,
+                "the failed create removed the store it made under the root"
             );
 
             let created = state

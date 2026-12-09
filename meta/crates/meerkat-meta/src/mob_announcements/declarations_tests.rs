@@ -2405,6 +2405,7 @@ async fn options_at_the_applied_revision_with_other_content_warn_once() {
         .with_max_level(tracing::Level::WARN)
         .with_writer(move || writer.clone())
         .finish();
+    let _anchor = crate::test_diagnostics::capture_anchor();
     let _logging = tracing::subscriber::set_default(subscriber);
     let restarted = service_on(
         &harness,

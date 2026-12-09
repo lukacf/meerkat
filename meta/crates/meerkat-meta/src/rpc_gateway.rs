@@ -24101,8 +24101,35 @@ external_addressable = true
     // The gateway keypair signs cross-mob control responses (peers with
     // this gateway's pubkey pinned verify them) and backs meta/peer_pubkey.
     // Persistent boots keep it stable across restarts in the state dir;
-    // ephemeral boots mint a per-process key.
+    // ephemeral boots mint a per-process key. A candidate launch mints
+    // none: it writes nothing to the state directory it shares with the
+    // authoritative launch, so over a directory without a key it goes on
+    // with no signing identity and signs nothing.
     let gateway_peer_keys = match persistent_state.as_ref() {
+        Some(state_path) if !runtime.speaks_for_composition() => {
+            match crate::GatewayPeerKeys::load_if_present(state_path) {
+                Ok(Some(keys)) => Some(keys),
+                Ok(None) => {
+                    tracing::warn!(
+                        state_dir = %state_path.display(),
+                        "candidate launch census: the state directory holds no gateway signing \
+                         key and none is minted; this launch signs nothing, and the \
+                         authoritative launch mints the key at its next start"
+                    );
+                    None
+                }
+                Err(error) => {
+                    return Err(fail_init(
+                        &request_id,
+                        -32603,
+                        format!(
+                            "failed to load the gateway peer key under {}: {error}",
+                            state_path.display()
+                        ),
+                    ));
+                }
+            }
+        }
         Some(state_path) => {
             // Read before the load, which mints a key when it finds none.
             let key_path = state_path.join(crate::GATEWAY_PEER_KEY_FILE);
@@ -24119,7 +24146,7 @@ external_addressable = true
                             },
                         );
                     }
-                    keys
+                    Some(keys)
                 }
                 Err(error) => {
                     return Err(fail_init(
@@ -24133,12 +24160,16 @@ external_addressable = true
                 }
             }
         }
-        None => crate::GatewayPeerKeys::ephemeral(),
+        None => Some(crate::GatewayPeerKeys::ephemeral()),
     };
-    runtime.set_gateway_peer_keys(gateway_peer_keys);
+    if let Some(gateway_peer_keys) = gateway_peer_keys {
+        runtime.set_gateway_peer_keys(gateway_peer_keys);
+    }
     // The load of the paired runtime hosts' file, which installing the keys
     // just made: a refused file leaves no pairing in force, and until now
-    // said so to nobody.
+    // said so to nobody. A candidate launch that found no key installed
+    // none and loaded no such file: a directory that holds pairings and no
+    // key is refused above.
     start_missing_trust
         .entries
         .extend(runtime.runtime_host_pairings_missing_trust());
@@ -25390,10 +25421,33 @@ impl crate::MemoryGatingBridge for GatewayMemoryGatingBridge {
 /// ([`promotions_a_candidate_leaves`]); the next start of the launch that
 /// speaks for the composition settles it.
 ///
+/// The promotions that wait are read before the steward listens. From its
+/// registration on, the runtime tells the steward of the timeouts the
+/// restore of the gating state applied
+/// ([`UnifiedRuntime::register_gating_resolution_observer`]), by a task of
+/// its own, and the steward settles their promotions as the replay here
+/// does. A promotion is settled by whichever of the two comes first, and
+/// the other finds it settled and does nothing. A set read after the
+/// registration would hold such a promotion or not by which came first,
+/// and the number this returns would follow it.
+///
 /// Returns the number of promotions settled.
 async fn serve_steward_promotion_gates(
     runtime: &Arc<UnifiedRuntime>,
     steward: &Arc<crate::memory::StewardEngine>,
+) -> usize {
+    serve_steward_promotion_gates_then(runtime, steward, std::future::ready(())).await
+}
+
+/// [`serve_steward_promotion_gates`], with `once_the_steward_listens`
+/// awaited between the steward's registration and the replay of the ends
+/// that came before it. A gateway awaits nothing there. A row holds the
+/// replay until the steward has settled what the runtime told it, which is
+/// the other of the two orders a start can take.
+async fn serve_steward_promotion_gates_then(
+    runtime: &Arc<UnifiedRuntime>,
+    steward: &Arc<crate::memory::StewardEngine>,
+    once_the_steward_listens: impl std::future::Future<Output = ()>,
 ) -> usize {
     if !runtime.speaks_for_composition() {
         match promotions_a_candidate_leaves(runtime, steward).await {
@@ -25422,13 +25476,28 @@ async fn serve_steward_promotion_gates(
         }
         return 0;
     }
+    let waiting = match steward.waiting_promotions().await {
+        Ok(waiting) => Some(waiting),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "agent memory steward: the promotions that wait could not be read; none is \
+                 settled at this start"
+            );
+            None
+        }
+    };
     runtime
         .register_gating_resolution_observer(Arc::new(crate::PromotionGateResolver::new(
             Arc::clone(steward),
             tokio::runtime::Handle::current(),
         )))
         .await;
-    let settled = settle_promotions_whose_gate_ended(runtime, steward).await;
+    once_the_steward_listens.await;
+    let settled = match &waiting {
+        Some(waiting) => settle_promotions_whose_gate_ended(runtime, steward, waiting).await,
+        None => 0,
+    };
     if settled > 0 {
         tracing::info!(
             settled,
@@ -25690,23 +25759,20 @@ async fn gate_ends_no_steward_heard(
 /// and a start that cannot write it settles nothing.
 ///
 /// A promotion under a pre-epoch sequential pending id is left as it is, as
-/// a notice under one is. Returns how many promotions this call settled; a
-/// later call finds them settled.
+/// a notice under one is.
+///
+/// `waiting` is the promotions that waited before the steward listened
+/// ([`serve_steward_promotion_gates`] reads them there). The steward may
+/// settle one of them while this runs, on hearing from the runtime of the
+/// timeout its gate got when the gating state was restored; the replay
+/// then finds it settled and does nothing. Returns how many of `waiting`
+/// no longer wait once the replay is through, the same number whichever of
+/// the two settled them; a later call finds them settled.
 async fn settle_promotions_whose_gate_ended(
     runtime: &UnifiedRuntime,
     steward: &crate::memory::StewardEngine,
+    waiting: &[crate::memory::capabilities::PendingPromotion],
 ) -> usize {
-    let waiting = match steward.waiting_promotions().await {
-        Ok(waiting) => waiting,
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                "agent memory steward: the promotions that wait could not be read; none is \
-                 settled at this start"
-            );
-            return 0;
-        }
-    };
     if waiting.is_empty() {
         return 0;
     }
@@ -25733,7 +25799,7 @@ async fn settle_promotions_whose_gate_ended(
         return 0;
     }
     let mut replayed = false;
-    for promotion in &waiting {
+    for promotion in waiting {
         // A gate held past its deadline is ended by the owner's next call
         // that applies deadlines, and this launch's steward hears of it.
         for notice in gate_ends_no_steward_heard(runtime, promotion).await.ends {
@@ -25741,7 +25807,8 @@ async fn settle_promotions_whose_gate_ended(
                 pending_id = %notice.pending_id,
                 record_id = %promotion.record_id,
                 cause = %notice.cause,
-                "agent memory steward: replaying the end of a gate no steward heard"
+                "agent memory steward: replaying the end of a gate that ended before the \
+                 steward listened"
             );
             steward.resolve_gating_notice(notice).await;
             replayed = true;
@@ -25750,8 +25817,9 @@ async fn settle_promotions_whose_gate_ended(
     if !replayed {
         return 0;
     }
-    // What this call settled: the promotions that waited and no longer do.
-    // A promotion re-keyed to a successor it still waits on is not one.
+    // What this start settled: the promotions that waited before the steward
+    // listened and no longer do. A promotion re-keyed to a successor it
+    // still waits on is not one.
     match steward.waiting_promotions().await {
         Ok(still_waiting) => {
             let still_waiting: BTreeSet<&str> = still_waiting
@@ -28802,14 +28870,16 @@ mod gateway_session_not_held_jobs_tests {
 
         /// Collect this thread's log lines at WARN and above until the guard is
         /// dropped.
-        fn collect(&self) -> tracing::subscriber::DefaultGuard {
-            tracing::subscriber::set_default(
+        fn collect(&self) -> (tracing::subscriber::DefaultGuard, tracing::Dispatch) {
+            let anchor = crate::test_diagnostics::capture_anchor();
+            let guard = tracing::subscriber::set_default(
                 tracing_subscriber::fmt()
                     .with_writer(self.clone())
                     .with_ansi(false)
                     .with_max_level(tracing::Level::WARN)
                     .finish(),
-            )
+            );
+            (guard, anchor)
         }
     }
 
@@ -28833,6 +28903,33 @@ mod gateway_session_not_held_jobs_tests {
         fn make_writer(&'a self) -> Self::Writer {
             self.clone()
         }
+    }
+
+    #[test]
+    fn recovery_log_capture_records_a_callsite_another_thread_reached_first() {
+        const PROBE: &str = "job recovery warning capture probe";
+        const BELOW_WARN: &str = "job recovery capture excludes info";
+
+        fn warn_probe() {
+            tracing::warn!("{PROBE}");
+        }
+
+        let logged = Logged::default();
+        let _logging = logged.collect();
+        std::thread::spawn(|| {
+            tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
+                warn_probe();
+                tracing::callsite::rebuild_interest_cache();
+            });
+        })
+        .join()
+        .expect("the callsite probe thread completes");
+        warn_probe();
+        tracing::info!("{BELOW_WARN}");
+
+        let text = logged.text();
+        assert_eq!(text.matches(PROBE).count(), 1, "{text}");
+        assert!(!text.contains(BELOW_WARN), "{text}");
     }
 
     /// Which of the two listed sessions the session service does not hold.
@@ -34520,6 +34617,12 @@ mod steward_promotion_gate_tests {
         /// speak for the mob's composition and stands beside the launch
         /// that does.
         ListeningInACandidate,
+        /// The steward listens, and the start replays the ends that came
+        /// before it only once the steward has settled every promotion
+        /// that waited: the order in which the steward, told by the runtime
+        /// of a timeout the restore applied, settles its promotion before
+        /// the start's replay reaches it.
+        ListeningAndSettlingFirst,
     }
 
     /// A launch whose steward can ask a promotion and whose host can read
@@ -34644,7 +34747,9 @@ mod steward_promotion_gate_tests {
                     ))),
                 })
                 .with_composition_authority(match wired {
-                    Steward::Listening | Steward::NotListening => {
+                    Steward::Listening
+                    | Steward::NotListening
+                    | Steward::ListeningAndSettlingFirst => {
                         crate::mob_composition_manifest::CompositionAuthority::Authoritative
                     }
                     Steward::ListeningInACandidate => {
@@ -34745,6 +34850,26 @@ mod steward_promotion_gate_tests {
             let settled_at_start = match wired {
                 Steward::Listening | Steward::ListeningInACandidate => {
                     serve_steward_promotion_gates(&runtime, &steward).await
+                }
+                Steward::ListeningAndSettlingFirst => {
+                    serve_steward_promotion_gates_then(&runtime, &steward, async {
+                        // The steward settles what the runtime tells it in a
+                        // task of its own. The replay is held until no
+                        // promotion waits any more.
+                        crate::test_wait::poll_until(
+                            "the steward settles every promotion that waited, on hearing of \
+                             the end of its gate from the runtime",
+                            crate::test_wait::STRUCTURAL_BACKSTOP,
+                            async || {
+                                steward
+                                    .waiting_promotions()
+                                    .await
+                                    .is_ok_and(|waiting| waiting.is_empty())
+                            },
+                        )
+                        .await;
+                    })
+                    .await
                 }
                 Steward::NotListening => 0,
             };
@@ -35462,6 +35587,49 @@ mod steward_promotion_gate_tests {
             pending_id,
             "a new gate"
         );
+        let _ = launch.shut_down().await;
+    }
+
+    /// A start counts a promotion the same whichever of two paths settles
+    /// it first. A gate whose deadline passed while the gateway was down
+    /// ends when the gating state is restored. The runtime tells the
+    /// steward of that end once it listens, by a task of its own, and the
+    /// start replays the same end. Here the replay is held until the
+    /// steward has settled the promotion on hearing of it. The start counts
+    /// it all the same: it read the promotions that wait before the steward
+    /// listened. The promotion is settled once, as a timeout settles one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_counts_the_promotion_its_steward_settled_before_the_replay() {
+        let launch = Launch::first().await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        let state = launch.shut_down().await;
+        // The gateway stays down past the gate's deadline.
+        let mut stored = state.gating_state().await;
+        let request = stored
+            .pending
+            .iter_mut()
+            .find(|entry| entry.pending_id == pending_id)
+            .expect("the stored gating state holds the gate");
+        request.deadline_at_ms = request.created_at_ms;
+        state.store_gating_state(Some(&stored)).await;
+
+        let launch = Launch::start(state, json!({}), Steward::ListeningAndSettlingFirst).await;
+        assert_eq!(
+            launch.settled_at_start, 1,
+            "the start counts the promotion its steward settled before the replay"
+        );
+        assert_eq!(launch.promotion(&pending_id), "expired");
+        launch.audit_row("timeout_fallback", &pending_id).await;
+        assert!(launch.pending().await.is_empty());
+        assert!(
+            launch.shared_titles().await.is_empty(),
+            "a timeout approves nothing"
+        );
+        assert!(matches!(
+            launch.record(&note).await.status,
+            RecordStatus::Quarantined { .. }
+        ));
         let _ = launch.shut_down().await;
     }
 

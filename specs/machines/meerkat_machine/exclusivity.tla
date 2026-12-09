@@ -4845,96 +4845,110 @@ GuardEnabled_RecoverSupervisorRevocationPendingDestroyed ==
     /\ (supervisor_revoke_pending_peer_id = None)
     /\ (supervisor_revoked_peer_id = None)
 
-GuardEnabled_RecoverSupervisorRotationOperationInitializing(arg_phase, rejection) ==
+GuardEnabled_RecoverSupervisorRotationOperationInitializing(operation_id, arg_phase, rejection) ==
     /\ phase = "Initializing"
     /\ (session_id # None)
     /\ (IF (supervisor_rotation_phase = None) THEN TRUE ELSE (IF (supervisor_rotation_phase = Some("Completed")) THEN TRUE ELSE (supervisor_rotation_phase = Some("Rejected"))))
     /\ (supervisor_binding_kind = "Unbound")
     /\ (IF ((arg_phase = "Rejected") /\ (rejection # None)) THEN TRUE ELSE ((arg_phase # "Rejected") /\ (rejection = None)))
+    /\ (IF ((arg_phase # "PreviousRevokePending") /\ (arg_phase # "NextPublishPending")) THEN TRUE ELSE ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases)))
 
-GuardEnabled_RecoverSupervisorRotationOperationIdle(arg_phase, rejection) ==
+GuardEnabled_RecoverSupervisorRotationOperationIdle(operation_id, arg_phase, rejection) ==
     /\ phase = "Idle"
     /\ (session_id # None)
     /\ (IF (supervisor_rotation_phase = None) THEN TRUE ELSE (IF (supervisor_rotation_phase = Some("Completed")) THEN TRUE ELSE (supervisor_rotation_phase = Some("Rejected"))))
     /\ (supervisor_binding_kind = "Unbound")
     /\ (IF ((arg_phase = "Rejected") /\ (rejection # None)) THEN TRUE ELSE ((arg_phase # "Rejected") /\ (rejection = None)))
+    /\ (IF ((arg_phase # "PreviousRevokePending") /\ (arg_phase # "NextPublishPending")) THEN TRUE ELSE ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases)))
 
-GuardEnabled_RecoverSupervisorRotationOperationAttached(arg_phase, rejection) ==
+GuardEnabled_RecoverSupervisorRotationOperationAttached(operation_id, arg_phase, rejection) ==
     /\ phase = "Attached"
     /\ (session_id # None)
     /\ (IF (supervisor_rotation_phase = None) THEN TRUE ELSE (IF (supervisor_rotation_phase = Some("Completed")) THEN TRUE ELSE (supervisor_rotation_phase = Some("Rejected"))))
     /\ (supervisor_binding_kind = "Unbound")
     /\ (IF ((arg_phase = "Rejected") /\ (rejection # None)) THEN TRUE ELSE ((arg_phase # "Rejected") /\ (rejection = None)))
+    /\ (IF ((arg_phase # "PreviousRevokePending") /\ (arg_phase # "NextPublishPending")) THEN TRUE ELSE ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases)))
 
-GuardEnabled_RecoverSupervisorRotationOperationRunning(arg_phase, rejection) ==
+GuardEnabled_RecoverSupervisorRotationOperationRunning(operation_id, arg_phase, rejection) ==
     /\ phase = "Running"
     /\ (session_id # None)
     /\ (IF (supervisor_rotation_phase = None) THEN TRUE ELSE (IF (supervisor_rotation_phase = Some("Completed")) THEN TRUE ELSE (supervisor_rotation_phase = Some("Rejected"))))
     /\ (supervisor_binding_kind = "Unbound")
     /\ (IF ((arg_phase = "Rejected") /\ (rejection # None)) THEN TRUE ELSE ((arg_phase # "Rejected") /\ (rejection = None)))
+    /\ (IF ((arg_phase # "PreviousRevokePending") /\ (arg_phase # "NextPublishPending")) THEN TRUE ELSE ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases)))
 
-GuardEnabled_RecoverSupervisorRotationOperationRetired(arg_phase, rejection) ==
+GuardEnabled_RecoverSupervisorRotationOperationRetired(operation_id, arg_phase, rejection) ==
     /\ phase = "Retired"
     /\ (session_id # None)
     /\ (IF (supervisor_rotation_phase = None) THEN TRUE ELSE (IF (supervisor_rotation_phase = Some("Completed")) THEN TRUE ELSE (supervisor_rotation_phase = Some("Rejected"))))
     /\ (supervisor_binding_kind = "Unbound")
     /\ (IF ((arg_phase = "Rejected") /\ (rejection # None)) THEN TRUE ELSE ((arg_phase # "Rejected") /\ (rejection = None)))
+    /\ (IF ((arg_phase # "PreviousRevokePending") /\ (arg_phase # "NextPublishPending")) THEN TRUE ELSE ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases)))
 
-GuardEnabled_RecoverSupervisorRotationOperationStopped(arg_phase, rejection) ==
+GuardEnabled_RecoverSupervisorRotationOperationStopped(operation_id, arg_phase, rejection) ==
     /\ phase = "Stopped"
     /\ (session_id # None)
     /\ (IF (supervisor_rotation_phase = None) THEN TRUE ELSE (IF (supervisor_rotation_phase = Some("Completed")) THEN TRUE ELSE (supervisor_rotation_phase = Some("Rejected"))))
     /\ (supervisor_binding_kind = "Unbound")
     /\ (IF ((arg_phase = "Rejected") /\ (rejection # None)) THEN TRUE ELSE ((arg_phase # "Rejected") /\ (rejection = None)))
+    /\ (IF ((arg_phase # "PreviousRevokePending") /\ (arg_phase # "NextPublishPending")) THEN TRUE ELSE ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases)))
 
-GuardEnabled_RecoverSupervisorRotationOperationDestroyed(arg_phase, rejection) ==
+GuardEnabled_RecoverSupervisorRotationOperationDestroyed(operation_id, arg_phase, rejection) ==
     /\ phase = "Destroyed"
     /\ (session_id # None)
     /\ (IF (supervisor_rotation_phase = None) THEN TRUE ELSE (IF (supervisor_rotation_phase = Some("Completed")) THEN TRUE ELSE (supervisor_rotation_phase = Some("Rejected"))))
     /\ (supervisor_binding_kind = "Unbound")
     /\ (IF ((arg_phase = "Rejected") /\ (rejection # None)) THEN TRUE ELSE ((arg_phase # "Rejected") /\ (rejection = None)))
+    /\ (IF ((arg_phase # "PreviousRevokePending") /\ (arg_phase # "NextPublishPending")) THEN TRUE ELSE ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases)))
 
 GuardEnabled_RecoverSupervisorRotationTerminalReceiptInitializing(operation_id, arg_phase, rejection) ==
     /\ phase = "Initializing"
     /\ (IF (arg_phase = "Completed") THEN TRUE ELSE (arg_phase = "Rejected"))
     /\ (IF ((arg_phase = "Rejected") /\ (rejection # None)) THEN TRUE ELSE ((arg_phase = "Completed") /\ (rejection = None)))
     /\ ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases))
+    /\ (IF (supervisor_rotation_operation_id # Some(operation_id)) THEN TRUE ELSE ((supervisor_rotation_phase # Some("PreviousRevokePending")) /\ (supervisor_rotation_phase # Some("NextPublishPending"))))
 
 GuardEnabled_RecoverSupervisorRotationTerminalReceiptIdle(operation_id, arg_phase, rejection) ==
     /\ phase = "Idle"
     /\ (IF (arg_phase = "Completed") THEN TRUE ELSE (arg_phase = "Rejected"))
     /\ (IF ((arg_phase = "Rejected") /\ (rejection # None)) THEN TRUE ELSE ((arg_phase = "Completed") /\ (rejection = None)))
     /\ ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases))
+    /\ (IF (supervisor_rotation_operation_id # Some(operation_id)) THEN TRUE ELSE ((supervisor_rotation_phase # Some("PreviousRevokePending")) /\ (supervisor_rotation_phase # Some("NextPublishPending"))))
 
 GuardEnabled_RecoverSupervisorRotationTerminalReceiptAttached(operation_id, arg_phase, rejection) ==
     /\ phase = "Attached"
     /\ (IF (arg_phase = "Completed") THEN TRUE ELSE (arg_phase = "Rejected"))
     /\ (IF ((arg_phase = "Rejected") /\ (rejection # None)) THEN TRUE ELSE ((arg_phase = "Completed") /\ (rejection = None)))
     /\ ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases))
+    /\ (IF (supervisor_rotation_operation_id # Some(operation_id)) THEN TRUE ELSE ((supervisor_rotation_phase # Some("PreviousRevokePending")) /\ (supervisor_rotation_phase # Some("NextPublishPending"))))
 
 GuardEnabled_RecoverSupervisorRotationTerminalReceiptRunning(operation_id, arg_phase, rejection) ==
     /\ phase = "Running"
     /\ (IF (arg_phase = "Completed") THEN TRUE ELSE (arg_phase = "Rejected"))
     /\ (IF ((arg_phase = "Rejected") /\ (rejection # None)) THEN TRUE ELSE ((arg_phase = "Completed") /\ (rejection = None)))
     /\ ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases))
+    /\ (IF (supervisor_rotation_operation_id # Some(operation_id)) THEN TRUE ELSE ((supervisor_rotation_phase # Some("PreviousRevokePending")) /\ (supervisor_rotation_phase # Some("NextPublishPending"))))
 
 GuardEnabled_RecoverSupervisorRotationTerminalReceiptRetired(operation_id, arg_phase, rejection) ==
     /\ phase = "Retired"
     /\ (IF (arg_phase = "Completed") THEN TRUE ELSE (arg_phase = "Rejected"))
     /\ (IF ((arg_phase = "Rejected") /\ (rejection # None)) THEN TRUE ELSE ((arg_phase = "Completed") /\ (rejection = None)))
     /\ ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases))
+    /\ (IF (supervisor_rotation_operation_id # Some(operation_id)) THEN TRUE ELSE ((supervisor_rotation_phase # Some("PreviousRevokePending")) /\ (supervisor_rotation_phase # Some("NextPublishPending"))))
 
 GuardEnabled_RecoverSupervisorRotationTerminalReceiptStopped(operation_id, arg_phase, rejection) ==
     /\ phase = "Stopped"
     /\ (IF (arg_phase = "Completed") THEN TRUE ELSE (arg_phase = "Rejected"))
     /\ (IF ((arg_phase = "Rejected") /\ (rejection # None)) THEN TRUE ELSE ((arg_phase = "Completed") /\ (rejection = None)))
     /\ ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases))
+    /\ (IF (supervisor_rotation_operation_id # Some(operation_id)) THEN TRUE ELSE ((supervisor_rotation_phase # Some("PreviousRevokePending")) /\ (supervisor_rotation_phase # Some("NextPublishPending"))))
 
 GuardEnabled_RecoverSupervisorRotationTerminalReceiptDestroyed(operation_id, arg_phase, rejection) ==
     /\ phase = "Destroyed"
     /\ (IF (arg_phase = "Completed") THEN TRUE ELSE (arg_phase = "Rejected"))
     /\ (IF ((arg_phase = "Rejected") /\ (rejection # None)) THEN TRUE ELSE ((arg_phase = "Completed") /\ (rejection = None)))
     /\ ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases))
+    /\ (IF (supervisor_rotation_operation_id # Some(operation_id)) THEN TRUE ELSE ((supervisor_rotation_phase # Some("PreviousRevokePending")) /\ (supervisor_rotation_phase # Some("NextPublishPending"))))
 
 GuardEnabled_EnsureSessionWithExecutorIdle ==
     /\ phase = "Idle"

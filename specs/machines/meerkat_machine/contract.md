@@ -1669,6 +1669,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `supervisor_publish_pending_consistency`
 - `supervisor_rotation_receipt_consistency`
 - `supervisor_rotation_terminal_receipts_closed_shape`
+- `supervisor_rotation_pending_excludes_terminal_receipt`
 - `supervisor_rotation_phase_shape`
 - `tool_grant_open_names_are_gated`
 - `tool_grant_not_mounted_are_not_gated`
@@ -8560,6 +8561,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `no_incomplete_rotation`
   - `supervisor_unbound`
   - `rejection_matches_phase`
+  - `pending_operation_not_terminal`
 - To: `Initializing`
 
 ### `RecoverSupervisorRotationOperationIdle`
@@ -8570,6 +8572,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `no_incomplete_rotation`
   - `supervisor_unbound`
   - `rejection_matches_phase`
+  - `pending_operation_not_terminal`
 - To: `Idle`
 
 ### `RecoverSupervisorRotationOperationAttached`
@@ -8580,6 +8583,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `no_incomplete_rotation`
   - `supervisor_unbound`
   - `rejection_matches_phase`
+  - `pending_operation_not_terminal`
 - To: `Attached`
 
 ### `RecoverSupervisorRotationOperationRunning`
@@ -8590,6 +8594,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `no_incomplete_rotation`
   - `supervisor_unbound`
   - `rejection_matches_phase`
+  - `pending_operation_not_terminal`
 - To: `Running`
 
 ### `RecoverSupervisorRotationOperationRetired`
@@ -8600,6 +8605,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `no_incomplete_rotation`
   - `supervisor_unbound`
   - `rejection_matches_phase`
+  - `pending_operation_not_terminal`
 - To: `Retired`
 
 ### `RecoverSupervisorRotationOperationStopped`
@@ -8610,6 +8616,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `no_incomplete_rotation`
   - `supervisor_unbound`
   - `rejection_matches_phase`
+  - `pending_operation_not_terminal`
 - To: `Stopped`
 
 ### `RecoverSupervisorRotationOperationDestroyed`
@@ -8620,6 +8627,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `no_incomplete_rotation`
   - `supervisor_unbound`
   - `rejection_matches_phase`
+  - `pending_operation_not_terminal`
 - To: `Destroyed`
 
 ### `RecoverSupervisorRotationTerminalReceiptInitializing`
@@ -8629,6 +8637,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `terminal_phase`
   - `rejection_matches_phase`
   - `receipt_not_recovered`
+  - `receipt_does_not_complete_pending_operation`
 - To: `Initializing`
 
 ### `RecoverSupervisorRotationTerminalReceiptIdle`
@@ -8638,6 +8647,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `terminal_phase`
   - `rejection_matches_phase`
   - `receipt_not_recovered`
+  - `receipt_does_not_complete_pending_operation`
 - To: `Idle`
 
 ### `RecoverSupervisorRotationTerminalReceiptAttached`
@@ -8647,6 +8657,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `terminal_phase`
   - `rejection_matches_phase`
   - `receipt_not_recovered`
+  - `receipt_does_not_complete_pending_operation`
 - To: `Attached`
 
 ### `RecoverSupervisorRotationTerminalReceiptRunning`
@@ -8656,6 +8667,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `terminal_phase`
   - `rejection_matches_phase`
   - `receipt_not_recovered`
+  - `receipt_does_not_complete_pending_operation`
 - To: `Running`
 
 ### `RecoverSupervisorRotationTerminalReceiptRetired`
@@ -8665,6 +8677,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `terminal_phase`
   - `rejection_matches_phase`
   - `receipt_not_recovered`
+  - `receipt_does_not_complete_pending_operation`
 - To: `Retired`
 
 ### `RecoverSupervisorRotationTerminalReceiptStopped`
@@ -8674,6 +8687,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `terminal_phase`
   - `rejection_matches_phase`
   - `receipt_not_recovered`
+  - `receipt_does_not_complete_pending_operation`
 - To: `Stopped`
 
 ### `RecoverSupervisorRotationTerminalReceiptDestroyed`
@@ -8683,6 +8697,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `terminal_phase`
   - `rejection_matches_phase`
   - `receipt_not_recovered`
+  - `receipt_does_not_complete_pending_operation`
 - To: `Destroyed`
 
 ### `EnsureSessionWithExecutorIdle`

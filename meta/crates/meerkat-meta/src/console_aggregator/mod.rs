@@ -339,6 +339,9 @@ struct AggregatorInner {
     // more is owed. The owed pass keeps the latest requested registration
     // incarnation.
     targeted_session_backfills: tokio::sync::Mutex<BTreeMap<String, Option<OwedSessionPass>>>,
+    // Wakes the slots that wait out their session's own share of a wait
+    // when a pass becomes owed to a slot ([`wait_out_session_share`]).
+    session_pass_asked: tokio::sync::Notify,
     opportunistic_session_backfills: tokio::sync::Mutex<BTreeSet<String>>,
     // Coalesce live host observations independently of blocking history reads.
     // Keys and pending native targets contain no tool result or UI data.
@@ -1559,6 +1562,7 @@ impl MetaConsoleAggregator {
                 event_tx,
                 active_session_backfills: tokio::sync::Mutex::new(BTreeMap::new()),
                 targeted_session_backfills: tokio::sync::Mutex::new(BTreeMap::new()),
+                session_pass_asked: tokio::sync::Notify::new(),
                 opportunistic_session_backfills: tokio::sync::Mutex::new(BTreeSet::new()),
                 session_backfill_permits: Arc::new(Semaphore::new(
                     options.max_concurrent_session_backfills,
@@ -1694,6 +1698,7 @@ impl MetaConsoleAggregator {
                 event_tx: owner.event_tx.clone(),
                 active_session_backfills: tokio::sync::Mutex::new(BTreeMap::new()),
                 targeted_session_backfills: tokio::sync::Mutex::new(BTreeMap::new()),
+                session_pass_asked: tokio::sync::Notify::new(),
                 opportunistic_session_backfills: tokio::sync::Mutex::new(BTreeSet::new()),
                 session_backfill_permits: owner.session_backfill_permits.clone(),
                 session_backfill_authorities: std::sync::Mutex::new(BTreeMap::new()),
@@ -11490,8 +11495,9 @@ impl std::error::Error for HistoryPassRunAgain {}
 /// The least a pass that has to be run again waits
 /// ([`session_pass_wait`]).
 const SESSION_PASS_AGAIN_FIRST: Duration = Duration::from_millis(250);
-/// The most a pass that has to be run again waits: as long as a member's
-/// status stays unread after reads that did not answer
+/// The most a pass that has to be run again waits before its session's own
+/// share of the wait ([`session_pass_share`]): as long as a member's status
+/// stays unread after reads that did not answer
 /// ([`STATUS_UNKNOWN_BACKOFF_MAX`]).
 const SESSION_PASS_AGAIN_LONGEST: Duration = STATUS_UNKNOWN_BACKOFF_MAX;
 
@@ -11500,10 +11506,12 @@ const SESSION_PASS_AGAIN_LONGEST: Duration = STATUS_UNKNOWN_BACKOFF_MAX;
 /// ([`session_pass_floor`]), and after `again_in_a_row` passes in a row
 /// that have to be run again ([`HistoryPassRunAgain`]) the floor or a
 /// quarter of a second, whichever is longer, doubled for each such pass
-/// after the first, thirty seconds at most. A console log that another
-/// connection keeps committing to costs each session a pass per wait, not a
-/// pass per commit, and a session is read again thirty seconds after the
-/// commits stop at the latest.
+/// after the first, thirty seconds at most. The pass that is run again then
+/// waits its session's own share of that wait ([`session_pass_share`]):
+/// thirty plus up to twenty-eight for the session's share. A console log
+/// that another connection keeps committing to costs each session a pass
+/// per wait, not a pass per commit, and a session is read again that long
+/// after the commits stop at the latest.
 fn session_pass_wait(session_id: &str, pass_took: Duration, again_in_a_row: u32) -> Duration {
     let floor = session_pass_floor(session_id, pass_took);
     if again_in_a_row == 0 {
@@ -11513,6 +11521,55 @@ fn session_pass_wait(session_id: &str, pass_took: Duration, again_in_a_row: u32)
         .max(SESSION_PASS_AGAIN_FIRST)
         .saturating_mul(1 << again_in_a_row.saturating_sub(1).min(16))
         .min(SESSION_PASS_AGAIN_LONGEST)
+}
+
+/// The share of `wait` that a pass of `session_id` which is run again
+/// waits on top of it: the last hexadecimal digit of the session's id, in
+/// sixteenths of the wait (none to fifteen sixteenths). One commit of
+/// another connection fails the pass of every session that was reading,
+/// and without a share of their own those passes would be run again at the
+/// same moment after every wait; the share is fixed by the id, so they are
+/// run again apart, and as far apart each time. With the longest wait that
+/// is thirty plus up to twenty-eight for the session's share.
+fn session_pass_share(session_id: &str, wait: Duration) -> Duration {
+    let sixteenths = session_id
+        .chars()
+        .next_back()
+        .and_then(|last| last.to_digit(16))
+        .unwrap_or(0);
+    wait.saturating_mul(sixteenths) / 16
+}
+
+/// Wait out `share`, the session's own share of the wait before a pass
+/// that is run again ([`session_pass_share`]), in the slot `active_key`.
+/// Only the pass that is run again waits for it: a pass that is owed to
+/// the slot when the share begins, or that becomes owed while it runs (a
+/// forced request, or one that asks the settled read), ends it at once.
+async fn wait_out_session_share(inner: &AggregatorInner, active_key: &str, share: Duration) {
+    if share.is_zero() {
+        return;
+    }
+    let ends = tokio::time::Instant::now() + share;
+    loop {
+        // Listen before the look: a pass that becomes owed after the look
+        // wakes this wait.
+        let asked = inner.session_pass_asked.notified();
+        tokio::pin!(asked);
+        asked.as_mut().enable();
+        let owed = inner
+            .targeted_session_backfills
+            .lock()
+            .await
+            .get(active_key)
+            .is_some_and(Option::is_some);
+        if owed {
+            return;
+        }
+        tokio::select! {
+            () = tokio::time::sleep_until(ends) => return,
+            () = &mut asked => {}
+        }
+    }
 }
 
 /// Run the pass that was asked of `target`'s session, in the session's one
@@ -11531,8 +11588,12 @@ fn session_pass_wait(session_id: &str, pass_took: Duration, again_in_a_row: u32)
 /// flight: the pass in flight reads for it, and what changes after that
 /// pass has read is asked again by the next discovery sweep.
 /// A pass the console log changed under ([`HistoryPassRunAgain`]) is run
-/// again by the slot after its wait, and said in the log each time. While
-/// the slot waits it holds nothing of a registration: what it owes and
+/// again by the slot after its wait, and said in the log each time. It
+/// waits its session's own share of that wait more
+/// ([`session_pass_share`]), so that the sessions whose passes failed
+/// together are run again apart; a pass that is owed to the slot ends that
+/// share at once ([`wait_out_session_share`]).
+/// While the slot waits it holds nothing of a registration: what it owes and
 /// what it runs again are kept without the registration's entry
 /// ([`WaitingSessionPass`]) and get it back after the wait, so a runtime
 /// that is shut down while a slot of its sessions waits is not kept alive
@@ -11590,6 +11651,9 @@ async fn run_targeted_session_history_backfill(
                         pass: WaitingSessionPass::of(&target),
                         force_refresh,
                     });
+                    // A slot that waits out its session's own share of a
+                    // wait runs what is owed now.
+                    inner.session_pass_asked.notify_waiters();
                 }
                 return Ok(());
             }
@@ -11641,6 +11705,12 @@ async fn run_targeted_session_history_backfill(
         let wait = session_pass_wait(&session_id, started.elapsed(), again_in_a_row);
         if !wait.is_zero() {
             tokio::time::sleep(wait).await;
+        }
+        if run_again.is_some() {
+            // A pass that is run again waits its session's own share of
+            // the wait more, unless a pass is owed to the slot.
+            wait_out_session_share(&inner, &active_key, session_pass_share(&session_id, wait))
+                .await;
         }
         let mut active = inner.targeted_session_backfills.lock().await;
         // What is owed, and a pass that is run again, get the entry of

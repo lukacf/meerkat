@@ -4019,3 +4019,41 @@ async fn a_request_of_the_registration_that_takes_the_key_runs_for_it_after_the_
     runtime.mob_handle().stop().await?;
     Ok(())
 }
+
+/// A session's own share of a wait is the last hexadecimal digit of its id
+/// in sixteenths of the wait: none for a 0, half for an 8, fifteen
+/// sixteenths for an f in either case of the letter. With the longest wait
+/// that is thirty plus up to twenty-eight for the session's share. An id
+/// that does not end in such a digit has no share.
+#[test]
+fn a_sessions_share_of_a_wait_is_the_last_digit_of_its_id_in_sixteenths() {
+    let half_a_second = Duration::from_millis(500);
+    assert_eq!(
+        session_pass_share("0199f3c2-0000-7000-8000-0000000000a0", half_a_second),
+        Duration::ZERO
+    );
+    assert_eq!(
+        session_pass_share("0199f3c2-0000-7000-8000-0000000000a8", half_a_second),
+        Duration::from_millis(250)
+    );
+    assert_eq!(
+        session_pass_share(
+            "0199F3C2-0000-7000-8000-0000000000AF",
+            Duration::from_secs(16)
+        ),
+        Duration::from_secs(15)
+    );
+    assert_eq!(SESSION_PASS_AGAIN_LONGEST, Duration::from_secs(30));
+    assert_eq!(
+        session_pass_share(
+            "0199f3c2-0000-7000-8000-0000000000af",
+            SESSION_PASS_AGAIN_LONGEST
+        ),
+        Duration::from_millis(28_125)
+    );
+    assert_eq!(
+        session_pass_share("a session", half_a_second),
+        Duration::ZERO
+    );
+    assert_eq!(session_pass_share("", half_a_second), Duration::ZERO);
+}

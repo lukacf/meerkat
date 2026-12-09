@@ -1180,10 +1180,19 @@ async fn a_wake_whose_durable_provision_is_busy_ends_retryable_and_its_retry_res
 /// A wake whose provision meets a store that cannot serve the build of its
 /// durable session now ends for a retry: the member is dormant again, never
 /// broken, and once the store serves again its next wake in the same process
-/// builds it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// builds it. The failure here is one of unknown kind: a store error whose
+/// source is no typed session store error, which reads as a store that
+/// cannot serve now. The member is not recorded broken for it, so the
+/// refused wake says so where its host reads it: one warning that names the
+/// member, the cause and the store's own error.
+///
+/// A current-thread runtime, so the actor's warning reaches this thread's
+/// capture.
+#[tokio::test]
 async fn a_wake_whose_durable_provision_meets_an_unavailable_store_ends_retryable_and_its_retry_resumes()
  {
+    // A second registered dispatch keeps callsite interest per thread.
+    let _anchor = tracing::Dispatch::new(tracing_subscriber::Registry::default());
     let (resumed, service, member, session) = restarted_with_a_dormant_worker().await;
     service
         .set_create_session_failure_error(&session, || {
@@ -1193,12 +1202,32 @@ async fn a_wake_whose_durable_provision_meets_an_unavailable_store_ends_retryabl
         })
         .await;
 
+    let (warnings, capture) = capture_warnings();
     let first = wake_and_read(&resumed, &service, &member).await;
+    drop(capture);
     service.clear_create_session_failure(&session).await;
 
     first
         .assert_retryable_and_resumed_by_the_next_wake(&resumed, &service, &member)
         .await;
+    let warnings = warnings.lock().expect("captured warnings lock");
+    let warned = warnings
+        .iter()
+        .filter(|fields| {
+            field(fields, "tracing.level") == Some("WARN")
+                && field(fields, "agent_identity") == Some(member.as_str())
+                && field(fields, "cause") == Some("RestoreUnavailable")
+                && field(fields, "reason").is_some_and(|reason| {
+                    reason.contains("the session store cannot serve the build now")
+                })
+        })
+        .count();
+    assert_eq!(
+        warned, 1,
+        "the refused wake writes one warning that names the member, the cause \
+         (RestoreUnavailable) and the store's own error; the warnings and errors of the wake: \
+         {warnings:?}"
+    );
 }
 
 /// A wake whose provision is refused because another runtime owner hosts

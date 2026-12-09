@@ -1600,6 +1600,95 @@ async fn the_reads_that_name_no_agent_are_listed_to_a_caller_who_views_some_agen
     }
 }
 
+/// The reference application of `host` as a console with no access
+/// configuration, whose sign-in's `accounts` are `accounts`, for the rows'
+/// administrator, [`STRANGER`] and [`READER`].
+fn console_with_no_access_configuration(host: &UnifiedRuntime, accounts: &str) -> axum::Router {
+    let decisions = crate::console_auth_config::parse_console_auth_config(&serde_json::json!({
+        "shared_secret": SIGNING_SECRET,
+        "accounts": accounts,
+        "email_allowlist": [ADMIN, STRANGER, READER],
+    }))
+    .expect("console sign-in configuration");
+    host.build_reference_app_router(decisions)
+}
+
+/// A Console that enforces no rule answers the reads that name no agent as
+/// it did, whole. On one whose access rules are not enforced, on one with
+/// no access configuration, and on such a one whose sign-in names no
+/// persons, a caller no rule names and a caller a rule gives the view of
+/// one agent each read every agent of the list and of the directory, the
+/// mob's profiles, and by its operation id the operation another caller
+/// asked. The rules cut an answer only where they are enforced.
+#[tokio::test]
+async fn a_console_that_enforces_no_rule_answers_the_reads_that_name_no_agent_whole() {
+    let every_agent = ["desk", "front", LEDGER, SCOUT];
+    for (console, has_the_rules, accounts) in [
+        ("rules that are not enforced", true, "personal"),
+        ("no access configuration", false, "personal"),
+        (
+            "no access configuration and a sign-in that names no persons",
+            false,
+            "shared",
+        ),
+    ] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut host = launch_of_the_rows(&temp).await;
+        let app = if has_the_rules {
+            console_under(&mut host, access_of_the_rows(false), accounts).0
+        } else {
+            console_with_no_access_configuration(&host, accounts)
+        };
+        let created = scout_and_ledger_created(&app).await;
+        let by_the_operation =
+            serde_json::json!({ "operation_id": created["result"]["operation_id"] });
+        let mut answers = Vec::new();
+        for person in [STRANGER, READER] {
+            answers.push((
+                person,
+                console_rpc(&app, person, IDENTITY_LIST, serde_json::json!({})).await,
+                console_rpc(&app, person, IDENTITY_DIRECTORY, serde_json::json!({})).await,
+                console_rpc(&app, person, IDENTITY_OPERATION, by_the_operation.clone()).await,
+            ));
+        }
+        shut_down(&host, &[]).await;
+        assert_eq!(created["result"]["outcome"], "done", "{console}: {created}");
+        assert!(
+            created["result"]["operation_id"].is_string(),
+            "{console}: the create names its operation: {created}"
+        );
+        for (person, list, directory, operation) in answers {
+            assert_eq!(
+                listed_names(&list["result"]),
+                every_agent,
+                "{console}, {person}: the list names every agent: {list}"
+            );
+            assert_eq!(
+                peer_names(&directory["result"]),
+                every_agent,
+                "{console}, {person}: the directory names every agent: {directory}"
+            );
+            assert_eq!(
+                profile_names(&directory["result"]),
+                Some(vec!["worker".to_string()]),
+                "{console}, {person}: and the mob's profiles: {directory}"
+            );
+            assert_eq!(
+                (
+                    &operation["result"]["outcome"],
+                    &operation["result"]["operation_id"]
+                ),
+                (
+                    &serde_json::json!("done"),
+                    &created["result"]["operation_id"]
+                ),
+                "{console}, {person}: the operation another caller asked is read by its id: \
+                 {operation}"
+            );
+        }
+    }
+}
+
 /// The preview of the mob's next start names no agent either, and is not
 /// one of the four: the door judges it on no agent, as it was written, so a
 /// caller who views agents by a rule that names them is refused it and is

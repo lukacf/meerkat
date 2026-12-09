@@ -63,9 +63,11 @@ const BARRED: &str = "barred@example.test";
 const DRIVER: &str = "driver@example.test";
 
 /// Every person of the rows, each with whether the door makes a member for
-/// them under a name no rule lists, and whether it makes one under some
-/// name. Each views and sends to [`SOURCE`] by a rule that names it, so a
-/// fork of it is refused them for the spawn alone.
+/// them under a name no rule lists, and whether their rules give the spawn
+/// under some name. For [`OF_THE_SOURCE`] that name is the seated source's
+/// own, so the door makes no member under it in these rows. Each views and
+/// sends to [`SOURCE`] by a rule that names it, so a fork of it is refused
+/// them for the spawn alone.
 const PEOPLE: [(&str, bool, bool); 12] = [
     (BY_NO_SELECTOR, true, true),
     (OF_EVERY_NAME, true, true),
@@ -178,27 +180,42 @@ fn rules_of_the_rows() -> Vec<AccessRule> {
     rules
 }
 
-/// A Console with sign-in over a runtime whose sessions persist, with
-/// [`SOURCE`] seated and one turn of it committed, under
-/// [`rules_of_the_rows`], enforced, with [`ROOT`] its administrator. Every
-/// person of the rows may sign in.
-async fn console_of_the_rows()
--> Result<(tempfile::TempDir, MobRuntime, Router), Box<dyn std::error::Error + Send + Sync>> {
-    let (temp_dir, runtime) = runtime("member-making-rows").await?;
-    seeded_member(&runtime, "worker", SOURCE, &[("team", "blue")]).await?;
-    let controller = AccessController::new(AccessControlConfig {
-        enabled: true,
+/// The access configuration of the rows: [`rules_of_the_rows`], enforced or
+/// not, with [`ROOT`] its administrator.
+fn access_of_the_rows(
+    enforced: bool,
+) -> Result<AccessController, Box<dyn std::error::Error + Send + Sync>> {
+    Ok(AccessController::new(AccessControlConfig {
+        enabled: enforced,
         admins: vec![ROOT.to_string()],
         rules: rules_of_the_rows(),
         ..AccessControlConfig::default()
-    })?;
-    let mut console = enforced_console(&runtime, Some(controller));
+    })?)
+}
+
+/// A Console with sign-in over a runtime whose sessions persist, with
+/// [`SOURCE`] seated and one turn of it committed, under `access` (no
+/// access configuration when it is `None`). Every person of the rows may
+/// sign in.
+async fn console_under(
+    access: Option<AccessController>,
+) -> Result<(tempfile::TempDir, MobRuntime, Router), Box<dyn std::error::Error + Send + Sync>> {
+    let (temp_dir, runtime) = runtime("member-making-rows").await?;
+    seeded_member(&runtime, "worker", SOURCE, &[("team", "blue")]).await?;
+    let mut console = enforced_console(&runtime, access);
     console
         .decisions
         .auth
         .email_allowlist
         .extend(PEOPLE.iter().map(|(person, _, _)| (*person).to_string()));
     Ok((temp_dir, runtime, console_json_router_with_state(console)))
+}
+
+/// The Console of the rows ([`console_under`]) under [`rules_of_the_rows`],
+/// enforced, with [`ROOT`] its administrator.
+async fn console_of_the_rows()
+-> Result<(tempfile::TempDir, MobRuntime, Router), Box<dyn std::error::Error + Send + Sync>> {
+    console_under(Some(access_of_the_rows(true)?)).await
 }
 
 /// The bearer token `person` signs in with.
@@ -466,5 +483,68 @@ async fn a_rule_that_lists_a_name_gives_the_spawn_of_that_name_alone() -> TestRe
             .is_some(),
         "the side chat is a member"
     );
+    Ok(())
+}
+
+/// A Console that enforces no rule tells every caller it may make members,
+/// and makes them. On one with no access configuration, and on one under
+/// the rows' rules while they are not enforced, a person no rule gives the
+/// spawn and a person a deny keeps from every name each read yes in the two
+/// flags, are listed the five methods that make a member, and are forked a
+/// side chat. The flags and the list follow the rules only where the rules
+/// are enforced.
+#[tokio::test]
+async fn a_console_that_enforces_no_rule_says_yes_and_makes_the_member() -> TestResult {
+    for (console, access) in [
+        ("no access configuration", None),
+        (
+            "rules that are not enforced",
+            Some(access_of_the_rows(false)?),
+        ),
+    ] {
+        let (_temp_dir, runtime, app) = console_under(access).await?;
+        for (index, person) in [DRIVER, KEPT_FROM_EVERY_NAME].into_iter().enumerate() {
+            let bearer = signed_in(person);
+            let experience = experience_of(&app, &bearer).await;
+            let capabilities =
+                console_rpc_as(&app, Some(&bearer), "meta/capabilities", json!({})).await;
+            let side_chat = format!("{SOURCE}-side-{index}");
+            let fork = fork_on_console(&app, Some(&bearer), SOURCE, &side_chat).await;
+            assert_eq!(
+                experience["runtime_capabilities"]["can_spawn_members"],
+                json!(true),
+                "{console}, {person}: the experience's flag: {experience:#}"
+            );
+            assert_eq!(
+                capabilities["result"]["runtime_capabilities"]["can_spawn_members"],
+                json!(true),
+                "{console}, {person}: the flag of meta/capabilities: {capabilities:#}"
+            );
+            let methods = capabilities["result"]["methods"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let listed: Vec<&str> = MAKE_A_MEMBER
+                .into_iter()
+                .filter(|method| methods.contains(&json!(method)))
+                .collect();
+            assert_eq!(
+                listed, MAKE_A_MEMBER,
+                "{console}, {person}: the five methods that make a member are listed"
+            );
+            assert!(
+                fork["error"].is_null(),
+                "{console}, {person}: the fork is made: {fork:#}"
+            );
+            assert!(
+                runtime
+                    .handle()
+                    .get_member(&AgentIdentity::from(side_chat.as_str()))
+                    .await?
+                    .is_some(),
+                "{console}, {person}: the side chat is a member"
+            );
+        }
+    }
     Ok(())
 }

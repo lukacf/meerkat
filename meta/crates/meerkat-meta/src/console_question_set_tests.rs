@@ -1687,6 +1687,18 @@ async fn an_invalid_answer_leaves_the_set_open() {
             }),
             refused("subject_changed"),
         ),
+        // The digest is judged before the answers are: a set shown on
+        // another digest is not told which of its answers would be at fault.
+        (
+            "wrong digest with an answer the set does not take",
+            json!({
+                "pending_id": pending_id,
+                "decision": "approve",
+                "presented_digest": Sha256Digest::of(b"another set").to_string(),
+                "answers": [choice("q1", "z")],
+            }),
+            refused("subject_changed"),
+        ),
         (
             "no digest",
             json!({ "pending_id": pending_id, "decision": "reject" }),
@@ -1764,6 +1776,16 @@ async fn an_invalid_answer_leaves_the_set_open() {
                 .is_some_and(|sentence| !sentence.is_empty()),
             "{label}: a refusal keeps its sentence: {answer}"
         );
+        // The sentence says what the rule says: a decision that is no
+        // string is not called a missing one.
+        if label == "a decision that is no word" {
+            assert!(
+                answer["error"]["message"]
+                    .as_str()
+                    .is_some_and(|sentence| sentence.contains("decision must be a string")),
+                "{label}: {answer}"
+            );
+        }
         assert_eq!(phase, DecisionPhase::Open, "{label}");
     }
     assert!(
@@ -1818,7 +1840,7 @@ fn as_it_was_held(row: &StoredDecision) -> (DecisionPhase, bool, bool, Option<u6
 
 /// One field of an answer is invalid, on the Console and on stdio: the
 /// refusal names the field, typed; the set is the same open request, with
-/// nothing recorded for the attempt; the corrected answer on the same
+/// nothing recorded on the decision; the corrected answer on the same
 /// pending id is taken; a further answer is refused as to a set that is no
 /// longer open; and the asking member is told of each set exactly once,
 /// with the corrected answers.
@@ -2077,6 +2099,33 @@ async fn the_host_is_told_the_field_of_its_request() {
                 "presented_digest",
                 json!(Sha256Digest::of(b"another set").to_string()),
             ),
+            refused("subject_changed"),
+        ),
+        // The digest is judged before the answers are, and before any
+        // evidence is built: a set shown on another digest answers the
+        // decision's own refusal whatever else the request carries.
+        (
+            "another digest with an answer the set does not take",
+            {
+                let mut params = with(
+                    "presented_digest",
+                    json!(Sha256Digest::of(b"another set").to_string()),
+                );
+                params["answers"] = json!([choice("q1", "z")]);
+                params
+            },
+            refused("subject_changed"),
+        ),
+        (
+            "another digest with a reason the evidence cannot hold",
+            {
+                let mut params = with(
+                    "presented_digest",
+                    json!(Sha256Digest::of(b"another set").to_string()),
+                );
+                params["reason"] = json!("x".repeat(5000));
+                params
+            },
             refused("subject_changed"),
         ),
     ];
@@ -2349,8 +2398,10 @@ async fn a_caller_who_may_not_decide_is_told_of_no_field() {
 
 /// A candidate launch decides nothing and reads no field: its Console
 /// answers a decide of an open set with the candidate's own refusal, for an
-/// invalid answer as for a valid one, the stdio surface refuses the method
-/// by the same rule, and the set is as it was held.
+/// invalid answer as for a valid one, and the set is as it was held. The
+/// stdio half asks the rule the stdio dispatch asks before any method's arm
+/// (`crate::rpc::candidate_launch_refusal`), with the same requests: it
+/// pins what that rule answers a decide, not where the dispatch asks it.
 #[tokio::test]
 async fn a_candidate_launch_refuses_a_decide_before_any_field() {
     use crate::mob_composition_manifest::CompositionAuthority;
@@ -2483,7 +2534,9 @@ fn acknowledgement(alert: &StoredDecision) -> Value {
 /// Console), a missing decision, a missing digest and one that is none, and
 /// `answers`, which an acknowledgement does not carry; on stdio a missing
 /// `approver_id` too. Another digest than the alert's stays the decision's
-/// own refusal. The alert stays as it was held with nothing recorded for an
+/// own refusal, on stdio also beside a reason too long for the evidence to
+/// hold: the hand-off judges the alert before it builds any evidence. The
+/// alert stays as it was held with nothing recorded on the decision for an
 /// attempt, the acknowledgement is then taken on the same alert, and a
 /// further one is refused as to an alert that is no longer open.
 #[tokio::test]
@@ -2578,6 +2631,22 @@ async fn an_alerts_invalid_field_is_named_and_the_same_alert_is_then_acknowledge
         "no approver",
         acknowledgement(&on_stdio),
         field_invalid(request_field("approver_id"), "required"),
+    ));
+    // Another digest than the alert's is the decision's own refusal
+    // whatever else the request carries: also beside a reason too long for
+    // the evidence to hold, which the hand-off would otherwise meet first.
+    stdio_faults.push((
+        "another digest with a reason the evidence cannot hold",
+        {
+            let mut params = as_the_host(with(
+                &on_stdio,
+                "presented_digest",
+                json!(Sha256Digest::of(b"another alert").to_string()),
+            ));
+            params["reason"] = json!("x".repeat(5000));
+            params
+        },
+        refused("subject_changed"),
     ));
     for (label, params, data) in stdio_faults {
         let answer = on_the_wire(crate::rpc::alert_methods::gating_decide_alert(
@@ -2846,7 +2915,8 @@ fn only_a_rule_of_the_answers_names_a_field() {
 
 /// The presented digest of a decide is read, or named: `required` where
 /// the request carries none, `malformed` where it carries a value that is
-/// no digest, with the sentence each had before.
+/// no digest. The sentence says the same as the rule: a value that is no
+/// string is not called a missing one.
 #[test]
 fn the_presented_digest_is_read_or_named() {
     use crate::ask_user::decide_field::presented_digest;
@@ -2857,10 +2927,12 @@ fn the_presented_digest_is_read_or_named() {
         Ok(digest)
     );
     let required = "presented_digest required: the subject_digest of the alert as it was shown";
-    for (params, reason) in [
-        (json!({}), "required"),
-        (json!({ "presented_digest": null }), "required"),
-        (json!({ "presented_digest": 7 }), "malformed"),
+    let no_string =
+        "presented_digest must be a string: the subject_digest of the alert as it was shown";
+    for (params, reason, sentence) in [
+        (json!({}), "required", required),
+        (json!({ "presented_digest": null }), "required", required),
+        (json!({ "presented_digest": 7 }), "malformed", no_string),
     ] {
         let invalid = presented_digest(&params, "alert").expect_err("no digest");
         assert_eq!(
@@ -2868,7 +2940,7 @@ fn the_presented_digest_is_read_or_named() {
             field_invalid(request_field("presented_digest"), reason),
             "{params}"
         );
-        assert_eq!(invalid.sentence(), required, "{params}");
+        assert_eq!(invalid.sentence(), sentence, "{params}");
     }
     let none =
         presented_digest(&json!({ "presented_digest": "abc" }), "alert").expect_err("no digest");
@@ -3014,8 +3086,10 @@ async fn the_host_answers_a_set_on_stdio() {
         }),
         json!(4),
     );
-    // The stdio decide reads its request as every gating decide does:
-    // the words it takes are the ones it took before.
+    // The set was answered by now: it takes no decision, so `deny`, a word
+    // stdio does not take, is not read. The answer is the decision's own
+    // refusal and names no field. (The word against an open set:
+    // `the_host_is_told_the_field_of_its_request`.)
     let deny = crate::rpc::question_set_methods::gating_decide_question_set(
         console.runtime.ask_user_slot(),
         &json!({
@@ -3031,12 +3105,9 @@ async fn the_host_answers_a_set_on_stdio() {
 
     let unnamed = unnamed.error.expect("an approver id is required");
     assert_eq!(unnamed.code, -32602);
-    assert_eq!(
-        deny.error.as_ref().map(|error| error.code),
-        Some(-32602),
-        "{:?}",
-        deny.error
-    );
+    let deny = deny.error.expect("an answered set takes no decision");
+    assert_eq!(deny.code, -32602);
+    assert_eq!(deny.data, Some(refused("not_open")), "{deny:?}");
     assert!(unnamed.message.contains("approver_id"), "{unnamed:?}");
     assert_eq!(phase_after_unnamed, DecisionPhase::Open);
     assert_eq!(

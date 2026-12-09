@@ -41,7 +41,7 @@ const RESERVED_NAMESPACE: &str = "$serde_json::private::";
 const RESERVED_KEY: &str = "$serde_json::private::RawValue";
 const SERVER: &str = "scripted";
 /// How long a row waits for what must happen, on the paused clock.
-const LIMIT: Duration = Duration::from_secs(60);
+const LIMIT: Duration = Duration::from_mins(1);
 /// How long a caller in a row waits for a call that nothing ends.
 const CALLERS_BOUND: Duration = Duration::from_secs(5);
 
@@ -368,7 +368,8 @@ async fn through_the_stdio_transport(lines: &[Line]) -> Outcome {
     let (client, server) = tokio::io::duplex(1024 * 1024);
     let (read, write) = tokio::io::split(client);
     let (server_read, mut server_write) = tokio::io::split(server);
-    let mut transport = ProtectedStdioTransport::new(read, write, Default::default());
+    let mut transport =
+        ProtectedStdioTransport::new(read, write, Default::default()).for_server(SERVER);
     for line in lines {
         server_write.write_all(line).await.unwrap();
         server_write.write_all(b"\n").await.unwrap();
@@ -530,12 +531,13 @@ async fn an_answer_that_cannot_be_decoded_for_another_reason_ends_its_request() 
 
 /// A line this host does not decode that is no answer with a readable id
 /// ends no request: nothing is handed on for it, one parse error without an
-/// id is written back as before, and one warning names the transport and
-/// the line's size and nothing of the line. That holds for a line that is no
-/// JSON, for an id that is no integer and no string (an object, also one
-/// under a reserved key whose text is a waiting request's id, null, a
-/// fraction, an array), for two ids, for no id, for a `method` member
-/// whatever it holds, and for a request or a notification of the server's.
+/// id is written back as before, and one warning names the server, the
+/// transport and the line's size, and nothing of the line. That holds for a
+/// line that is no JSON, for an id that is no integer and no string (an
+/// object, also one under a reserved key whose text is a waiting request's
+/// id, null, a fraction, an array), for two ids, for no id, for a `method`
+/// member whatever it holds, and for a request or a notification of the
+/// server's.
 #[tokio::test(start_paused = true)]
 async fn a_line_that_is_no_answer_with_a_readable_id_ends_no_request_and_is_refused_as_before() {
     let next = plain_answer(&json!(99), "next");
@@ -555,12 +557,14 @@ async fn a_line_that_is_no_answer_with_a_readable_id_ends_no_request_and_is_refu
         assert_parse_error_written_back(name, &outcome.written_back[0]);
         let warnings = logged.warnings_about_a_line();
         let size = format!("bytes={}", line.len());
+        let server = format!("server={SERVER}");
         if warnings.len() != 1
             || !warnings[0].contains("transport=\"stdio\"")
             || !warnings[0].split_whitespace().any(|field| field == size)
+            || !warnings[0].split_whitespace().any(|field| field == server)
         {
             wrong.push(format!(
-                "{name}: no single warning with {size}: {warnings:?}"
+                "{name}: no single warning with {server} and {size}: {warnings:?}"
             ));
         }
         logged.assert_holds_nothing_of_a_line();
@@ -717,7 +721,7 @@ fn scripted_stdio(script: Script) -> (StdioTransport, WrittenBack) {
         }
     });
     (
-        ProtectedStdioTransport::new(read, write, Default::default()),
+        ProtectedStdioTransport::new(read, write, Default::default()).for_server(SERVER),
         written_back,
     )
 }
@@ -912,7 +916,9 @@ async fn an_answer_to_the_handshake_that_is_not_decoded_fails_the_setup_as_a_pro
         tokio::time::timeout(LIMIT, ().serve(transport))
             .await
             .expect("the handshake ends when its answer arrives");
-    let error = served.err().expect("the handshake fails");
+    let Err(error) = served else {
+        panic!("the handshake succeeded");
+    };
     assert_eq!(
         classify_initialize_error(&error, None),
         McpStdioSetupFailureClass::ProtocolError,
@@ -944,7 +950,9 @@ async fn an_answer_to_tool_discovery_that_is_not_decoded_fails_the_setup_as_a_pr
     )
     .await
     .expect("tool discovery ends when its answer arrives");
-    let error = listed.err().expect("tool discovery fails");
+    let Err(error) = listed else {
+        panic!("tool discovery succeeded");
+    };
     assert_eq!(
         *established.lock().unwrap(),
         Some(McpStdioSetupFailureClass::ProtocolError),

@@ -2046,6 +2046,7 @@ impl McpConnection {
                 match client
                     .serve(
                         ProtectedStdioTransport::new(stdout, stdin, protected_metadata.clone())
+                            .for_server(&config.name)
                             .with_end_record(custody.diagnostics_handle()),
                     )
                     .await

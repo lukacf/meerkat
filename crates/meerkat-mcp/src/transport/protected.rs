@@ -6,7 +6,7 @@ use std::io;
 use std::sync::{Arc, RwLock};
 
 use futures::{SinkExt, StreamExt, stream::BoxStream};
-use rmcp::model::{ClientJsonRpcMessage, ClientRequest, ServerJsonRpcMessage};
+use rmcp::model::{ClientJsonRpcMessage, ClientRequest, RequestId, ServerJsonRpcMessage};
 use rmcp::service::RoleClient;
 use rmcp::transport::Transport;
 use serde_json::{Map, Value};
@@ -347,7 +347,110 @@ fn ignored_notification(value: &Value) -> bool {
 
 enum InputFrame {
     Message(Box<ServerJsonRpcMessage>),
-    ParseError,
+    /// An answer this host did not decode, for the request it could tell.
+    UndecodedAnswer(RequestId),
+    /// Any other line this host did not decode: its size in bytes.
+    Refused {
+        bytes: usize,
+    },
+}
+
+impl InputFrame {
+    /// The frame of a line this host did not decode.
+    fn undecoded(line: &[u8]) -> Self {
+        match answered_request(line) {
+            Some(id) => Self::UndecodedAnswer(id),
+            None => Self::Refused { bytes: line.len() },
+        }
+    }
+}
+
+/// What a request is told whose answer this host did not decode. The server
+/// answered, so whatever the request did there stands.
+pub(crate) const UNDECODED_ANSWER: &str = "this host could not read the server's answer to this request and discarded it; \
+     this does not undo anything the request did";
+
+/// The error that ends the request `id` in the place of an answer this host
+/// did not decode: the fixed text, and nothing of the answer.
+fn undecoded_answer(id: RequestId) -> ServerJsonRpcMessage {
+    ServerJsonRpcMessage::error(
+        rmcp::ErrorData::parse_error(UNDECODED_ANSWER, None),
+        Some(id),
+    )
+}
+
+/// Whether `error` is the one this host makes for an answer it did not
+/// decode. The server sent no such error: it answered.
+pub(crate) fn is_undecoded_answer(error: &rmcp::ErrorData) -> bool {
+    error.code == rmcp::model::ErrorCode::PARSE_ERROR && error.message == UNDECODED_ANSWER
+}
+
+/// The request a line answers, read from the line without decoding it.
+///
+/// `Some` for a line that is a JSON object with exactly one `id` member
+/// that is an integer or a string, and no `method` member. A request or a
+/// notification of the server's has a `method`, whatever it holds; a line
+/// that is no JSON object, and an id that is anything else, name no
+/// request. No JSON value is built of any member: every member but the id
+/// is skipped unread, and the id is taken by a visitor of its own, because
+/// the protocol library's id type reads its id through a JSON value.
+fn answered_request(line: &[u8]) -> Option<RequestId> {
+    #[derive(serde::Deserialize)]
+    struct Head {
+        #[serde(default)]
+        id: Option<AnswerId>,
+        #[serde(default)]
+        method: Present,
+    }
+    let head: Head = serde_json::from_slice(line).ok()?;
+    if head.method.0 {
+        return None;
+    }
+    head.id.map(|id| id.0)
+}
+
+/// A request id as the protocol has it, an integer or a string, taken by a
+/// visitor of its own.
+struct AnswerId(RequestId);
+
+impl<'de> serde::Deserialize<'de> for AnswerId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct IntegerOrString;
+
+        impl serde::de::Visitor<'_> for IntegerOrString {
+            type Value = AnswerId;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an integer or a string")
+            }
+
+            fn visit_i64<E>(self, integer: i64) -> Result<AnswerId, E> {
+                Ok(AnswerId(RequestId::Number(integer)))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, integer: u64) -> Result<AnswerId, E> {
+                i64::try_from(integer)
+                    .map(|integer| AnswerId(RequestId::Number(integer)))
+                    .map_err(|_| E::custom("an id out of range"))
+            }
+
+            fn visit_str<E>(self, string: &str) -> Result<AnswerId, E> {
+                Ok(AnswerId(RequestId::String(string.into())))
+            }
+        }
+
+        deserializer.deserialize_any(IntegerOrString)
+    }
+}
+
+/// Whether a member is there, whatever it holds.
+#[derive(Default)]
+struct Present(bool);
+
+impl<'de> serde::Deserialize<'de> for Present {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        <serde::de::IgnoredAny as serde::Deserialize>::deserialize(deserializer).map(|_| Self(true))
+    }
 }
 
 struct ProtectedInputCodec {
@@ -362,8 +465,15 @@ impl ProtectedInputCodec {
         if bytes.is_empty() {
             return None;
         }
+        // Asked of the line's bytes before anything of it is decoded: an
+        // object keyed in the namespace the JSON layer reserves for itself
+        // is not read back as the object it is, so a line that uses such a
+        // key is not decoded at all.
+        if meerkat_core::ReservedJsonKey::in_request_bytes(bytes).is_some() {
+            return Some(InputFrame::undecoded(bytes));
+        }
         let Ok(mut value) = serde_json::from_slice::<Value>(bytes) else {
-            return Some(InputFrame::ParseError);
+            return Some(InputFrame::undecoded(bytes));
         };
         self.state.strip(&mut value);
         let ignored = ignored_notification(&value);
@@ -373,7 +483,7 @@ impl ProtectedInputCodec {
                 Some(InputFrame::Message(Box::new(message)))
             }
             Err(_) if ignored => None,
-            Err(_) => Some(InputFrame::ParseError),
+            Err(_) => Some(InputFrame::undecoded(bytes)),
         }
     }
 }
@@ -460,6 +570,8 @@ pub(crate) struct ProtectedStdioTransport<R: AsyncRead, W: AsyncWrite> {
     /// Where the attempt records why receiving ended, while its router
     /// holds it.
     end: std::sync::Weak<crate::stdio_diagnostics::StdioAttemptRecord>,
+    /// The server's configured name, for what this transport logs.
+    server: String,
 }
 
 /// The stdio writer and the custody of every request whose bytes it may
@@ -500,7 +612,14 @@ impl<R: AsyncRead, W: AsyncWrite> ProtectedStdioTransport<R, W> {
                 unflushed: Vec::new(),
             }))),
             end: std::sync::Weak::new(),
+            server: String::new(),
         }
+    }
+
+    /// This transport, naming `server` in what it logs.
+    pub(crate) fn for_server(mut self, server: &str) -> Self {
+        self.server = server.to_owned();
+        self
     }
 
     /// This transport, recording why receiving ended in `record`.
@@ -546,8 +665,20 @@ where
         loop {
             match self.read.next().await {
                 Some(Ok(InputFrame::Message(message))) => return Some(*message),
-                Some(Ok(InputFrame::ParseError)) => {
-                    tracing::debug!("MCP input refused: invalid JSON-RPC frame");
+                // The request is told at once, in the place of the answer
+                // this host did not decode. Nothing is written back: the
+                // server answered, it asked nothing.
+                Some(Ok(InputFrame::UndecodedAnswer(id))) => return Some(undecoded_answer(id)),
+                Some(Ok(InputFrame::Refused { bytes })) => {
+                    // The line's size, and nothing of the line. It ends no
+                    // request: one it was meant for ends when its caller
+                    // stops waiting.
+                    tracing::warn!(
+                        server = %self.server,
+                        transport = "stdio",
+                        bytes,
+                        "MCP input refused: invalid JSON-RPC frame"
+                    );
                     let error = ClientJsonRpcMessage::error(
                         rmcp::ErrorData::parse_error("Parse error", None),
                         None,

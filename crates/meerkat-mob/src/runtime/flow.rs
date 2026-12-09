@@ -3412,6 +3412,63 @@ mod completed_output_value_tests {
         );
     }
 
+    /// The member's text is walked as the text it is. The JSON layer reads
+    /// an object whose one key is its own key for raw values as the JSON
+    /// that key's string holds, so a walk of the parsed value alone does not
+    /// find the key. Such a text, bare or in a code fence, at the top or
+    /// nested, is the step's output fault and not the value its string
+    /// holds; so is a text the JSON layer itself refuses for that key. The
+    /// fault names the namespace each time.
+    #[test]
+    fn a_text_output_whose_object_holds_only_the_key_the_json_layer_reserves_is_the_fault() {
+        let step_id = StepId::from("step-1");
+        let target = AgentIdentity::from("worker-1");
+        for text in [
+            // The key alone, its string JSON. The first text is the one a
+            // structured output reply is refused for
+            // (`a_reply_with_a_key_the_json_layer_reserves_is_an_invalid_output`
+            // in meerkat-core): the same text is refused at both places.
+            r#"{"$serde_json::private::RawValue":"{\"item\":\"private-notes\"}"}"#,
+            r#"{"$serde_json::private::RawValue":"{\"approved\":true}"}"#,
+            "```json\n{\"$serde_json::private::RawValue\":\"{\\\"approved\\\":true}\"}\n```",
+            r#"{"verdict":{"$serde_json::private::RawValue":"{\"approved\":true}"}}"#,
+            r#"[{"$serde_json::private::RawValue":"1"}]"#,
+            // Texts the JSON layer refuses for the key: another key behind
+            // it, and a value that is no string.
+            r#"{"$serde_json::private::RawValue":"{}","approved":true}"#,
+            r#"{"$serde_json::private::RawValue":{"approved":true}}"#,
+        ] {
+            let parsed = parse_output_value(text, &step_id, &target, &StepOutputFormat::Json)
+                .map(|value| value.to_string())
+                .map_err(|fault| fault.to_string());
+            let completed =
+                completed_output_value(text, None, &step_id, &target, &StepOutputFormat::Json)
+                    .map(|value| value.to_string())
+                    .map_err(|fault| fault.to_string());
+            let recovered = super::recovered_completed_output_value(
+                text,
+                None,
+                &step_id,
+                &target,
+                &StepOutputFormat::Json,
+            )
+            .map(|value| value.to_string());
+            for (reader, read) in [
+                ("the text's parse", parsed),
+                ("a completed step", completed),
+                ("a recovered step", recovered),
+            ] {
+                match read {
+                    Err(said) => assert!(
+                        said.contains("a key that begins with `$serde_json::private::`"),
+                        "{reader} of {text}: the fault names the namespace: {said}"
+                    ),
+                    Ok(value) => panic!("{reader} of {text}: taken as {value}"),
+                }
+            }
+        }
+    }
+
     /// An output that only resembles such a key is taken on both arms, and a
     /// text-format step keeps its raw text whatever it holds.
     #[test]

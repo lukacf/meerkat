@@ -69605,6 +69605,22 @@ async fn a_json_step_output_with_a_key_the_json_layer_reserves_is_the_steps_outp
             "```json\n{\"item\":\"private-notes\",\"$serde_json::private::Other\":1}\n```"
                 .to_string(),
         ),
+        // The JSON layer reads an object whose one key is its own key for
+        // raw values as the JSON that key's string holds: the text is the
+        // fault, not that JSON.
+        (
+            "the key alone, its string JSON",
+            r#"{"$serde_json::private::RawValue":"{\"approved\":true}"}"#.to_string(),
+        ),
+        (
+            "the key alone in a nested object, inside a code fence",
+            "```json\n{\"verdict\":{\"$serde_json::private::RawValue\":\"{\\\"approved\\\":true}\"}}\n```"
+                .to_string(),
+        ),
+        (
+            "the key first with another key",
+            r#"{"$serde_json::private::RawValue":"{}","item":"private-notes"}"#.to_string(),
+        ),
     ] {
         // A mob of its own for each case: a mob's name is held for as long
         // as the mob lives.

@@ -1267,6 +1267,140 @@ fn unexpected_answer() -> IdentityRefusal {
     })
 }
 
+/// What the next start of a mob would do with each of its long-term agents,
+/// and where each one's session stands: a read that starts nothing. It is
+/// not of the family: it reads the launch's identity runtime, which holds
+/// the roster the launch was given.
+pub(crate) const IDENTITY_LAUNCH_PREVIEW: &str = "meta/identity/launch_preview";
+
+/// Who asks for a launch preview ([`handle_identity_launch_preview`]).
+#[derive(Clone, Copy)]
+pub(crate) enum LaunchPreviewCaller<'a> {
+    /// The stdio gateway's host: every agent the launch registered, and the
+    /// revision of the mob's stored definition.
+    Host,
+    /// A Console caller, with its view where the Console has an access
+    /// configuration: the agents the view shows (every registered agent
+    /// where there is no view), and the revision for an administrator of
+    /// that configuration alone.
+    Console(Option<&'a AccessView>),
+}
+
+/// `meta/identity/launch_preview`
+/// ([`crate::identity_first::IdentityRuntime::launch_preview`]). The answer
+/// promises nothing about a later start, and it names the agents this
+/// launch registered only: a stored agent the roster no longer lists is not
+/// in it.
+///
+/// The method takes no parameter. The roster previewed is the one this
+/// launch was given, so a request that carries any member is refused: a
+/// roster sent with the request would otherwise look previewed and not be.
+///
+/// A Console caller under a view is answered the agents the view shows,
+/// each decided by name and again as its registered record reads it (its
+/// profile as its role, and its labels), as the family decides an agent it
+/// lists. Nothing is read of an agent the view does not show, Core is asked
+/// of none of them, and the answer is the one a launch that registered the
+/// shown agents alone would give: it carries no count and no trace of the
+/// others. `revision`, the revision of the mob's stored definition, is
+/// answered to the host and to an administrator of the Console's access
+/// configuration, and to no other caller.
+///
+/// A read, on a candidate launch too: it writes nothing and wakes no agent.
+pub(crate) async fn handle_identity_launch_preview(
+    mob: &MobHandle,
+    identity_runtime: &crate::identity_first::IdentityRuntime,
+    caller: LaunchPreviewCaller<'_>,
+    response_id: Value,
+    params: &Value,
+) -> JsonRpcResponse {
+    let answered = |result: Option<Value>, error: Option<JsonRpcError>| JsonRpcResponse {
+        jsonrpc: JSONRPC_VERSION.to_string(),
+        id: response_id.clone(),
+        result,
+        error,
+    };
+    let refused = |code: i64, message: String| {
+        answered(
+            None,
+            Some(JsonRpcError {
+                code,
+                message,
+                data: None,
+            }),
+        )
+    };
+    match params {
+        Value::Null => {}
+        Value::Object(members) => {
+            if let Some(member) = members.keys().next() {
+                return refused(
+                    -32602,
+                    format!(
+                        "unsupported parameter: {member} ({IDENTITY_LAUNCH_PREVIEW} takes none: \
+                         it previews the roster this launch was given)"
+                    ),
+                );
+            }
+        }
+        _ => return refused(-32602, "params must be an object".to_owned()),
+    }
+    let (view, shows_revision) = match caller {
+        LaunchPreviewCaller::Host => (None, true),
+        LaunchPreviewCaller::Console(view) => (view, view.is_some_and(AccessView::is_admin)),
+    };
+    let preview = match view {
+        None => identity_runtime.launch_preview().await,
+        Some(view) => {
+            identity_runtime
+                .launch_preview_of(&|spec: &crate::identity_first::DurableAgentSpec| {
+                    let name = spec.identity.as_str();
+                    view.can_view_agent(name)
+                        && view_allows_record(
+                            view,
+                            crate::access::ACTION_AGENT_VIEW,
+                            name,
+                            spec.profile.as_str(),
+                            &spec.labels,
+                        )
+                })
+                .await
+        }
+    };
+    let preview = match preview {
+        Ok(preview) => preview,
+        Err(error) => return answered(None, Some(super::identity_json_rpc_error(&error))),
+    };
+    let mut result = match serde_json::to_value(&preview) {
+        Ok(Value::Object(result)) => result,
+        Ok(_) => return refused(-32603, "launch preview answer is not an object".to_owned()),
+        Err(error) => {
+            return refused(
+                -32603,
+                format!("launch preview answer did not serialize: {error}"),
+            );
+        }
+    };
+    if shows_revision {
+        match mob.definition_revision().await {
+            Ok(Some(revision)) => {
+                result.insert("revision".to_owned(), json!(revision));
+            }
+            // A mob whose log holds no definition has no revision to name.
+            Ok(None) => {}
+            Err(error) => {
+                return refused(
+                    -32603,
+                    format!(
+                        "the revision of the mob's stored definition could not be read: {error}"
+                    ),
+                );
+            }
+        }
+    }
+    answered(Some(Value::Object(result)), None)
+}
+
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
@@ -2015,17 +2149,32 @@ mod tests {
         for method in [
             "meta/identity/warm",
             "meta/identity/guidance_status",
+            "meta/identity/launch_preview",
             "meta/identity/resolved_tools",
             "meta/identity/routing_status",
         ] {
             assert!(!is_identity_family_method(method), "{method}");
         }
+        assert_eq!(IDENTITY_LAUNCH_PREVIEW, "meta/identity/launch_preview");
     }
 
     /// A candidate launch refuses every writer of the family and serves
-    /// every read.
+    /// every read, the preview of the mob's next start among them: a
+    /// candidate is where that preview is read before the authoritative
+    /// launch starts.
     #[test]
     fn a_candidate_launch_refuses_the_writers_and_serves_the_reads() {
+        assert!(
+            crate::rpc::candidate_launch_refusal(
+                false,
+                None,
+                IDENTITY_LAUNCH_PREVIEW,
+                &json!({}),
+                json!(7)
+            )
+            .is_none(),
+            "a candidate launch serves the launch preview"
+        );
         for method in IDENTITY_FAMILY_METHODS {
             let refusal =
                 crate::rpc::candidate_launch_refusal(false, None, method, &json!({}), json!(7));

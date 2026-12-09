@@ -36,6 +36,7 @@ pub(crate) mod mob_hosting;
 pub(crate) mod mob_methods;
 pub(crate) mod operator_methods;
 pub(crate) mod params;
+pub(crate) mod pending_promotion_methods;
 pub(crate) mod purge_methods;
 pub(crate) mod question_set_methods;
 pub(crate) mod realm_mcp_methods;
@@ -46,6 +47,7 @@ pub(crate) mod storage_methods;
 mod subscribe_methods;
 pub(crate) mod tool_grant_methods;
 pub(crate) mod topology_methods;
+pub(crate) mod verdict_methods;
 pub(crate) mod work_order_exchange_methods;
 pub(crate) mod work_order_methods;
 pub(crate) mod work_register_methods;
@@ -2284,6 +2286,7 @@ pub(crate) const CANDIDATE_LAUNCH_REFUSED_METHODS: &[&str] = &[
     "meta/agent_memory/update",
     "meta/agent_memory/forget",
     "meta/agent_memory/forget_in_scope",
+    "meta/agent_memory/keep",
     "meta/mob_labels/set",
     "meta/mob_labels/delete",
     "meta/run_labels/set",
@@ -2853,7 +2856,7 @@ async fn handle_unified_rpc_json_inner(
     // a method: each mob has the family of its own agents, and its arm
     // takes the family of the mob the request names.
     // `meta/identity/warm`, `meta/identity/guidance_status`,
-    // `meta/identity/resolved_tools` and
+    // `meta/identity/launch_preview`, `meta/identity/resolved_tools` and
     // `meta/identity/routing_status` are not of the family and are served
     // for the mob a request names too.
     // A request that names no mob, or the launch mob, never meets this.
@@ -3356,6 +3359,7 @@ async fn handle_unified_rpc_json_inner(
                     "meta/status_identity_bootstrap",
                     "meta/wait_identity_bootstrap",
                     "meta/identity/warm",
+                    "meta/identity/launch_preview",
                 ]);
             }
             if identity_ctx
@@ -3460,6 +3464,28 @@ async fn handle_unified_rpc_json_inner(
             // sets are (the process's, whatever mob a request names): named
             // last, after every method an earlier release named.
             methods.push("meta/gating/alerts");
+            // The open usage-audit verdicts on an identity's records and the
+            // answer that a record is kept: listed wherever the provider
+            // keeps such verdicts, with or without a steward (an empty page
+            // is a truthful answer), and named after every method an earlier
+            // release named.
+            if identity_ctx
+                .and_then(|ctx| ctx.agent_memory_provider.as_ref())
+                .is_some_and(|provider| provider.supports_verdict_review())
+            {
+                methods.push(verdict_methods::VERDICTS_METHOD);
+                methods.push(verdict_methods::KEEP_METHOD);
+            }
+            // The promotions a steward staged behind a gate, read by the
+            // host with their sources: served where the memory provider has
+            // the steward's surface, which keeps them. Named after every
+            // method an earlier release named.
+            if identity_ctx
+                .and_then(|ctx| ctx.agent_memory_provider.as_ref())
+                .is_some_and(|provider| provider.as_steward_store().is_some())
+            {
+                methods.push(pending_promotion_methods::PENDING_PROMOTIONS_METHOD);
+            }
             // H1/H2 storage durability resolution — same object as
             // `meta/status`; `null` when the spec was composed externally
             // without a declaration.
@@ -4536,6 +4562,66 @@ async fn handle_unified_rpc_json_inner(
                 agent_memory_params_for(for_the_launch_mob, identity_runtime, &request.params)
                     .await;
             purge_methods::handle_purge(identity_runtime, &params, response_id).await
+        }
+        "meta/agent_memory/pending_promotions" => {
+            let identity_ctx = request_identity!();
+            let identity_runtime = match identity_ctx.map(|ctx| &*ctx.runtime) {
+                Some(identity_runtime) => identity_runtime,
+                None => {
+                    return maybe_error_response(
+                        is_notification,
+                        response_id,
+                        -32601,
+                        "agent memory is not configured".to_string(),
+                    );
+                }
+            };
+            let params =
+                agent_memory_params_for(for_the_launch_mob, identity_runtime, &request.params)
+                    .await;
+            pending_promotion_methods::handle_pending_promotions(
+                runtime,
+                identity_runtime,
+                &params,
+                response_id,
+            )
+            .await
+        }
+        "meta/agent_memory/verdicts" => {
+            let identity_ctx = request_identity!();
+            let identity_runtime = match identity_ctx.map(|ctx| &*ctx.runtime) {
+                Some(identity_runtime) => identity_runtime,
+                None => {
+                    return maybe_error_response(
+                        is_notification,
+                        response_id,
+                        -32601,
+                        "agent memory is not configured".to_string(),
+                    );
+                }
+            };
+            let params =
+                agent_memory_params_for(for_the_launch_mob, identity_runtime, &request.params)
+                    .await;
+            verdict_methods::handle_verdicts(identity_runtime, &params, response_id).await
+        }
+        "meta/agent_memory/keep" => {
+            let identity_ctx = request_identity!();
+            let identity_runtime = match identity_ctx.map(|ctx| &*ctx.runtime) {
+                Some(identity_runtime) => identity_runtime,
+                None => {
+                    return maybe_error_response(
+                        is_notification,
+                        response_id,
+                        -32601,
+                        "agent memory is not configured".to_string(),
+                    );
+                }
+            };
+            let params =
+                agent_memory_params_for(for_the_launch_mob, identity_runtime, &request.params)
+                    .await;
+            verdict_methods::handle_keep(identity_runtime, &params, response_id).await
         }
         "meta/agent_memory/manifest" => {
             let identity_ctx = request_identity!();
@@ -6682,6 +6768,32 @@ async fn handle_unified_rpc_json_inner(
                 },
                 Err(e) => identity_error_response(response_id, &e),
             }
+        }
+        // What the next start of the mob would do with each agent this
+        // launch registered, and where each one's session stands: a read of
+        // the mob's identity runtime and of Core's records, served by a
+        // candidate launch too. It writes nothing and wakes no agent, and
+        // its answer promises nothing about a later start.
+        "meta/identity/launch_preview" => {
+            let mob = request_mob!();
+            let identity_ctx = request_identity!();
+            let identity_rt = match identity_ctx {
+                Some(ctx) => ctx.runtime.runtime(),
+                None => return maybe_identity_not_configured(is_notification, response_id),
+            };
+            with_read_deadline(
+                "meta/identity/launch_preview",
+                "Core's preview of the launch's roster and its records of the agents' sessions",
+                response_id.clone(),
+                identity_methods::handle_identity_launch_preview(
+                    &mob.mob_handle(),
+                    identity_rt,
+                    identity_methods::LaunchPreviewCaller::Host,
+                    response_id,
+                    &request.params,
+                ),
+            )
+            .await
         }
         "meta/status_identity_bootstrap" => {
             let identity_ctx = request_identity!();

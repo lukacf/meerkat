@@ -877,6 +877,8 @@ class MetaBuilder:
                         "maxOutputTokens",
                         "write_scopes",
                         "writeScopes",
+                        "promotion_gate",
+                        "promotionGate",
                     }
                 )
                 if unknown:
@@ -917,6 +919,18 @@ class MetaBuilder:
                     steward_wire["write_scopes"] = steward["write_scopes"]
                 elif "writeScopes" in steward:
                     steward_wire["write_scopes"] = steward["writeScopes"]
+                # Who decides the steward's promotion gates and how long one
+                # stays open: the gate's `requested_approver` and
+                # `approval_timeout_ms`. The gateway validates both; a
+                # gateway older than the key refuses it.
+                if "promotion_gate" in steward:
+                    steward_wire["promotion_gate"] = _promotion_gate_wire(
+                        steward["promotion_gate"]
+                    )
+                elif "promotionGate" in steward:
+                    steward_wire["promotion_gate"] = _promotion_gate_wire(
+                        steward["promotionGate"]
+                    )
                 wire["steward"] = steward_wire
             else:
                 wire["steward"] = steward
@@ -1607,6 +1621,40 @@ def _stage_max_output_tokens(stage: Mapping[str, Any], name: str) -> Any:
             "with different values; give one of them"
         )
     return snake if snake is not _ABSENT else camel
+
+
+def _promotion_gate_wire(gate: Any) -> Any:
+    """The gateway's form of the steward's ``promotion_gate`` option.
+
+    A mapping is sent with the gateway's key names; a key it does not know is
+    refused here. Any other value is sent as given: the gateway refuses it.
+    """
+    if not isinstance(gate, Mapping):
+        return gate
+    unknown = sorted(
+        set(gate)
+        - {
+            "requested_approver",
+            "requestedApprover",
+            "approval_timeout_ms",
+            "approvalTimeoutMs",
+        }
+    )
+    if unknown:
+        raise ValueError(
+            "agent_memory steward promotion_gate got unsupported option(s): "
+            + ", ".join(unknown)
+        )
+    wire: dict[str, Any] = {}
+    if "requested_approver" in gate:
+        wire["requested_approver"] = gate["requested_approver"]
+    elif "requestedApprover" in gate:
+        wire["requested_approver"] = gate["requestedApprover"]
+    if "approval_timeout_ms" in gate:
+        wire["approval_timeout_ms"] = gate["approval_timeout_ms"]
+    elif "approvalTimeoutMs" in gate:
+        wire["approval_timeout_ms"] = gate["approvalTimeoutMs"]
+    return wire
 
 
 class Meta:

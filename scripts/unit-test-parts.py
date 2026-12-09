@@ -1037,7 +1037,7 @@ def unread_feature_lines(tree):
     lint = (
         '#![cfg_attr(all(feature="' + tree.split + '",not(all('
         + ",".join(f'feature="{tree.prefix}{part}"' for part in range(1, tree.parts + 1))
-        + "))),allow(unused_imports,dead_code))]"
+        + "))),allow(unused_imports,dead_code,clippy::items_after_test_module))]"
     )
     lint_lines = set()
     lines = tree.files.get(root, [])

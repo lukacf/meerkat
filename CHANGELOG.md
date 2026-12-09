@@ -1382,6 +1382,38 @@ them.
   too, and the mob cannot tell the two apart: for such a member the line
   is the INFO one until the member is woken.
 
+- A host store writer no longer gives its realm up for a batch of its own
+  that a dropped commit left with the host. A commit runs on a task of its
+  own. When that task was dropped while the host held its batch (the
+  runtime it ran on ended, or the task panicked there), the scopes of the
+  batch were poisoned, which is right, but the batch was recorded nowhere:
+  the writer recorded what a batch did only when its commit returned. If
+  the host had applied the batch, the writer's next re-acquire found a
+  scope one version ahead of what it had recorded, read the batch as
+  another writer's, and poisoned the whole realm ("another writer committed
+  while this one was stopped; reopen the realm"), so every scope refused
+  until the process reopened the realm. A batch is now remembered from
+  before it is handed to the host until the host acknowledges it, as a
+  batch whose outcome stays unknown already was: the re-acquire accepts
+  each of its scopes at its previous or its next version, and the writer
+  resumes. The dropped call's scopes stay poisoned until the realm is
+  reopened, as before. The batches that write and delete chunks pass the
+  same record. What a re-acquire accepts for a remembered batch is what it
+  already accepted for one of unknown outcome, no wider: each of its
+  scopes at its previous or its next version. So after a call dropped
+  inside its settle, a batch of another writer that leaves exactly that
+  scope at one of those two versions is not told apart from the
+  remembered one; the scope is poisoned in this process and refuses until
+  the realm is reopened. A batch that another writer committed to any
+  other scope while this one was stopped still keeps it down, and so does
+  a further batch on a remembered scope. Not repaired: a dropped batch
+  that the host applies after the re-acquire's listing. It carries the old
+  token, which a host that keeps the fence refuses by then; if one let it
+  land, the following re-acquire gives the realm up, as before. A caller
+  cancelled while it waits for its commit was never affected (the commit's
+  task runs on and records its batch), nor was a process that ends soon
+  after the runtime of its commits has ended: it does not re-acquire.
+
 - MCP over stdio: a tool call whose answer this host cannot decode fails at
   once. Such an answer was refused with a parse error written back to the
   server, and the call it answered kept waiting: the model was told a

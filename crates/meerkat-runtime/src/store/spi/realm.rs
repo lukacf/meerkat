@@ -101,7 +101,10 @@
 //! settle whose retry budget runs out first stops typed as well
 //! ([`SpiError::UnsettledPastRetryBudget`]). A
 //! batch whose outcome stays unknown is remembered as such, so a later
-//! re-acquire does not read it as another writer's. The realm keeps every
+//! re-acquire does not read it as another writer's. So is a batch whose call
+//! was dropped while the host held it (the call's task ended with its
+//! runtime): a batch is remembered from before it is handed to the host
+//! until the host acknowledges it. The realm keeps every
 //! poisoned scope with its cause ([`SpiRealm::poisoned_scopes`]), and a read
 //! across many scopes refuses only while a scope of a family it reads is
 //! poisoned ([`SpiRealm::check_cross_scope_read_of`]).
@@ -958,10 +961,11 @@ pub struct SpiRealm {
     /// listing installs it: a re-acquire compares only with a baseline the
     /// open installed, and without one it neither acquires nor lists.
     known_heads: StdMutex<Option<HashMap<(ScopeKind, String), ScopeVersion>>>,
-    /// Scopes a batch with an unknown outcome touched, with every version
-    /// (`None`: absent) each may be at: the batch may or may not have
-    /// landed. A re-acquire accepts any of them; a later landed batch
-    /// on the scope settles it.
+    /// Scopes touched by a batch that was handed to the host and is not
+    /// acknowledged (its settle is running, ended with the outcome unknown,
+    /// or was dropped with its call), with every version (`None`: absent)
+    /// each may be at: the batch may or may not have landed. A re-acquire
+    /// accepts any of them; a landed batch on the scope settles it.
     uncertain: StdMutex<HashMap<(ScopeKind, String), Vec<Option<ScopeVersion>>>>,
     cells: StdMutex<HashMap<ScopeId, Arc<ScopeCell>>>,
     /// Which calls wait for a scope's cell or for an adapter's gate, and how
@@ -1863,11 +1867,13 @@ impl SpiRealm {
         if let Some(waiting) = self.wait_out_holder(Instant::now()) {
             return Err(waiting);
         }
-        // No batch with the old token may be in flight, and the open's
-        // listing is over: the open holds the gate until it installed the
-        // baseline, or until the writer fence heard that its listing failed
-        // (then the fence refuses the re-acquire below: the realm is never
-        // served, and there is nothing to compare a listing with).
+        // No call may be sending a batch with the old token (one that a
+        // dropped call left with the host is remembered as unsettled), and
+        // the open's listing is over: the open holds the gate until it
+        // installed the baseline, or until the writer fence heard that its
+        // listing failed (then the fence refuses the re-acquire below: the
+        // realm is never served, and there is nothing to compare a listing
+        // with).
         let _no_commits = self.fence_gate.write().await;
         let started = Instant::now();
         let Some(mut step) = self.begin_reacquire()? else {
@@ -2178,9 +2184,10 @@ impl SpiRealm {
     }
 
     /// Whether a fresh listing shows only batches this writer wrote: every
-    /// scope at the version this writer last saw or wrote, or, for a scope a
-    /// batch with an unknown outcome touched, at any version that batch
-    /// leaves possible; and exactly the recorded conflicts
+    /// scope at the version this writer last saw or wrote, or, for a scope
+    /// touched by a batch the host never acknowledged (its outcome unknown,
+    /// or its call dropped), at any version that batch leaves possible; and
+    /// exactly the recorded conflicts
     /// ([`listed_conflicts_match`]). `None` while the open has not installed
     /// the baseline: such a listing proves nothing either way.
     fn listing_matches(&self, listed: &Listing) -> Option<bool> {
@@ -2280,7 +2287,10 @@ impl SpiRealm {
     }
 
     /// Record what a landed batch did to the scope versions this writer
-    /// knows. Nothing commits before the open's listing installed them.
+    /// knows. Nothing commits before the open's listing installed them. The
+    /// batch's unsettled record goes with it: an acknowledged batch leaves
+    /// each of its scopes known at its next version, and a re-acquire
+    /// accepts no other.
     fn record_landed(&self, batch: &CommitBatch) {
         let mut known = lock(&self.known_heads);
         let mut uncertain = lock(&self.uncertain);
@@ -2298,10 +2308,14 @@ impl SpiRealm {
         }
     }
 
-    /// Record a batch whose outcome stays unknown: each scope it touched
-    /// may be at its previous or its next version. Its scopes are
-    /// poisoned; this keeps a re-acquire from reading the batch as
-    /// another writer's.
+    /// Record a batch whose outcome is not known: each scope it touched
+    /// may be at its previous or its next version. Written before the batch
+    /// is handed to the host ([`Self::commit_recorded`]) and removed when
+    /// the host acknowledges it ([`Self::record_landed`]). It stands after a
+    /// settle that ends with the outcome unknown, and after one that never
+    /// ends because its call was dropped. A commit's scopes are poisoned by
+    /// then (a chunk delete has no scope of its own to poison), and this
+    /// record keeps a re-acquire from reading the batch as another writer's.
     fn record_unsettled(&self, batch: &CommitBatch) {
         let mut uncertain = lock(&self.uncertain);
         for update in batch.updates() {
@@ -2318,17 +2332,24 @@ impl SpiRealm {
 
     /// Commit `batch` ([`Self::commit_settled`]) and record what it did to
     /// the scope versions this writer knows, landed or unknown.
+    ///
+    /// The batch is recorded as unsettled before it is handed to the host,
+    /// and as landed once the settle says so. A call dropped inside the
+    /// settle (its task's runtime ended, or the task panicked there) writes
+    /// no record of its own; the earlier one stands, as it does for a settle
+    /// that ends with the outcome unknown, so a batch the host applied for a
+    /// dropped call is not read as another writer's at the next re-acquire.
+    ///
+    /// Every caller holds a share of the fence gate across this call, and a
+    /// listing is compared with these records only while the gate is held
+    /// whole: no listing meets the record of a batch whose call still runs.
     async fn commit_recorded(&self, batch: &CommitBatch) -> Result<(), SpiError> {
-        match self.commit_settled(batch).await {
-            Ok(()) => {
-                self.record_landed(batch);
-                Ok(())
-            }
-            Err(error) => {
-                self.record_unsettled(batch);
-                Err(error)
-            }
+        self.record_unsettled(batch);
+        let outcome = self.commit_settled(batch).await;
+        if outcome.is_ok() {
+            self.record_landed(batch);
         }
+        outcome
     }
 
     /// Lose the realm to `cause`, in words `text`: every call refuses until
@@ -4097,7 +4118,8 @@ impl ArmedScopes {
                 Err(error)
             }
             // The task panicked or its runtime shut down: it dropped its
-            // armed scopes, which poisoned them.
+            // armed scopes, which poisoned them, and a batch it had handed
+            // to the host stays remembered as unsettled.
             Err(error) => Err(SpiError::Misuse(format!(
                 "the host commit task failed: {error}"
             ))),

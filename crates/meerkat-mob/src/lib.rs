@@ -420,12 +420,12 @@ pub use runtime::{
     MemberReloadRefusal, MemberRespawnReceipt, MemberRunState, MemberSessionActivity,
     MemberShutdownOutcome, MemberStatusSessionView, MemberStatusViewSource, MemberTargetAbsence,
     MemberTurnEventSender, MemberTurnHandle, MemberTurnOptions, MemberUnregisterSettlement,
-    MemberUnregisterState, MobActorTaskWait, MobActorTaskWatch, MobBuilder, MobDestroyError,
-    MobDestroyMemberRefusal, MobDestroyReport, MobEventRouterConfig, MobEventRouterHandle,
-    MobEventsSubscription, MobEventsSubscriptionConfig, MobHandle, MobMachineStateChanges,
-    MobMemberEndpointOwner, MobMemberEndpointStatus, MobMemberPeerEndpoint, MobMemberSnapshot,
-    MobMemberStatus, MobPeerConnectivitySnapshot, MobRespawnError, MobSessionService,
-    MobShutdownReport, MobSpawnManyFailure, MobState, MobUnreachablePeer,
+    MemberUnregisterState, MobActorTaskWait, MobActorTaskWatch, MobBuilder, MobCreateFailure,
+    MobDestroyError, MobDestroyMemberRefusal, MobDestroyReport, MobEventRouterConfig,
+    MobEventRouterHandle, MobEventsSubscription, MobEventsSubscriptionConfig, MobHandle,
+    MobMachineStateChanges, MobMemberEndpointOwner, MobMemberEndpointStatus, MobMemberPeerEndpoint,
+    MobMemberSnapshot, MobMemberStatus, MobPeerConnectivitySnapshot, MobRespawnError,
+    MobSessionService, MobShutdownReport, MobSpawnManyFailure, MobState, MobUnreachablePeer,
     MobWireMembersBatchReport, OwnedMemberTargetAdmission, PeerMessageReceipt, PeerTarget,
     PreviousMemberCleanupReport, QueuedInputsOnShutdown, RequeueMaxAge, ResumeRejectionKind,
     ResumeSessionLoad, ResumeVerdictTerminality, ResumedMemberView, RetirementSettlement,
@@ -457,8 +457,9 @@ pub use runtime::{
 };
 pub use runtime::{
     DECLARED_APPLY_CHUNK, DeclaredBuild, DeclaredEntry, DeclaredEntryNote, DeclaredEntryOutcome,
-    DeclaredEntryRefusal, DeclaredEntryVerdict, DeclaredRoster, DeclaredRosterOutcome,
-    FirstBootRequest, NotAdoptedReason, UnlistedEntryOutcome,
+    DeclaredEntryPreview, DeclaredEntryRefusal, DeclaredEntryVerdict, DeclaredResume,
+    DeclaredRoster, DeclaredRosterOutcome, DeclaredRosterPreview, FirstBootRequest,
+    NotAdoptedReason, UnlistedEntryOutcome,
 };
 #[cfg(feature = "openai-live")]
 pub use runtime::{

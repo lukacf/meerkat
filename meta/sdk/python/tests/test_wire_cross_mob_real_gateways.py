@@ -14,10 +14,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import re
 import socket
-import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -27,38 +25,24 @@ import pytest
 from meerkat_meta import MEMBER_STATE_ACTIVE, MEMBER_STATE_BROKEN, Meta
 from meerkat_meta.errors import RpcError
 
+from .gateway_lookup import find_gateway, report
+
 
 def _resolve_gateway_bin() -> str:
-    override = os.environ.get("META_GATEWAY_BIN")
-    if override is not None:
-        # Never discover a different binary for an explicitly invalid path.
-        # An absolute path also prevents Popen from searching PATH for a bare name.
-        return os.path.realpath(override) if override.strip() else ""
-    repo_root = Path(__file__).resolve().parents[3]
-    try:
-        result = subprocess.run(
-            [str(repo_root / "scripts" / "repo-cargo"), "--print-env", "CARGO_TARGET_DIR"],
-            cwd=repo_root,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-    except (OSError, subprocess.CalledProcessError):
-        return ""
-    for line in result.stdout.splitlines():
-        if line.startswith("CARGO_TARGET_DIR="):
-            target_dir = line.split("=", 1)[1].strip()
-            if target_dir:
-                return str(Path(target_dir) / "debug" / "rpc_gateway")
-    return ""
+    """The gateway the rows of this file, and of the files that share this
+    lookup, run against: the one ``META_GATEWAY_BIN`` names, or else the one
+    this tree built, with either Cargo wrapper (see ``gateway_lookup``).
+    Empty where there is none."""
+    return find_gateway().path
 
 
-_GATEWAY_BIN = _resolve_gateway_bin()
+_GATEWAY = report(find_gateway())
+_GATEWAY_BIN = _GATEWAY.path
+# Why a row that runs against ``_GATEWAY_BIN`` is skipped where there is no
+# gateway: every path that was looked at, and the command that builds one.
+_NO_GATEWAY = _GATEWAY.missing_reason()
 
-pytestmark = pytest.mark.skipif(
-    not (_GATEWAY_BIN and os.path.isfile(_GATEWAY_BIN)),
-    reason="META_GATEWAY_BIN not set to a built rpc_gateway",
-)
+pytestmark = pytest.mark.skipif(not _GATEWAY.found, reason=_NO_GATEWAY)
 
 _MODEL = "wire-cross-mob-fake"
 _LOCAL_MODEL_FIELDS = (

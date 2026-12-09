@@ -222,8 +222,9 @@ pub use boot_plan::{
 mod declared_apply;
 pub use declared_apply::{
     DECLARED_APPLY_CHUNK, DeclaredBuild, DeclaredEntry, DeclaredEntryNote, DeclaredEntryOutcome,
-    DeclaredEntryRefusal, DeclaredEntryVerdict, DeclaredRoster, DeclaredRosterOutcome,
-    FirstBootRequest, NotAdoptedReason, UnlistedEntryOutcome,
+    DeclaredEntryPreview, DeclaredEntryRefusal, DeclaredEntryVerdict, DeclaredResume,
+    DeclaredRoster, DeclaredRosterOutcome, DeclaredRosterPreview, FirstBootRequest,
+    NotAdoptedReason, UnlistedEntryOutcome,
 };
 mod dormant_seat;
 pub use dormant_seat::DormantSeatOutcome;
@@ -521,7 +522,7 @@ pub(crate) use builder::recovered_lifecycle_quiesce_intent;
 pub use builder::{
     ControllingAcceptorConfig, LocalMemberAcceptorMaterialSource, MemberAcceptorRegistration,
 };
-pub use builder::{MobBeforeActivation, MobBuilder};
+pub use builder::{MobBeforeActivation, MobBuilder, MobCreateFailure};
 pub use builder::{
     StartAdmittedDestroyCustody, StartAdmittedDestroyCustodyWatch, start_admitted_destroy_custody,
 };

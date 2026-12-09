@@ -2268,12 +2268,14 @@ mod tests {
         async fn append_creation(
             &self,
             event: NewMobEvent,
+            owner_binding: Option<NewMobEvent>,
             incarnation: meerkat_core::service::MobIncarnationId,
             provenance: &crate::MobProvenance,
         ) -> Result<MobEvent, MobStoreError> {
             private::MobEventStoreSealed::append_creation(
                 &self.inner,
                 event,
+                owner_binding,
                 incarnation,
                 provenance,
             )

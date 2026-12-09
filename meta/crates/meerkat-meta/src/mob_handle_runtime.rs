@@ -218,6 +218,102 @@ pub(crate) fn durable_inputs_owe_work(
     Some(owes)
 }
 
+/// What one read of a session's notice attempts found settled
+/// ([`MobRuntime::settled_notice_attempts`]). An attempt is the run and the
+/// input of one boundary append.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct SettledNoticeAttempts {
+    /// Every attempt the read found settled.
+    pub(crate) settled: BTreeSet<(uuid::Uuid, uuid::Uuid)>,
+    /// Those of `settled` whose input the read found in a terminal phase
+    /// with its completion finalized. Nothing in production moves an input
+    /// out of that state, so no later read of such an attempt answers
+    /// otherwise: a caller that keeps it need not ask about the attempt
+    /// again.
+    pub(crate) finalized: BTreeSet<(uuid::Uuid, uuid::Uuid)>,
+}
+
+/// Test seam for [`MobRuntime::settled_notice_attempts`]: what the reads of
+/// a session's notice attempts answer in a row, in place of the durable
+/// runtime store, and how many attempts each read asked about. A session no
+/// row scripted is read from the store, as outside a test.
+#[cfg(test)]
+pub(crate) mod notice_attempt_reads {
+    use std::collections::{BTreeSet, HashMap};
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    use super::SettledNoticeAttempts;
+
+    /// What every read of a scripted session's attempts answers.
+    #[derive(Clone, Copy)]
+    enum Scripted {
+        /// Every attempt asked about is settled: its input stands in a
+        /// terminal phase with its completion finalized.
+        Finalized,
+        /// Every attempt asked about is settled for now: its input waits in
+        /// the queue again.
+        Requeued,
+    }
+
+    static SCRIPTED: LazyLock<Mutex<HashMap<String, Scripted>>> = LazyLock::new(Default::default);
+    static ASKED: LazyLock<Mutex<HashMap<String, Vec<usize>>>> = LazyLock::new(Default::default);
+
+    /// Answer every later read of `session_id`'s attempts as settled with
+    /// its input finalized.
+    pub(crate) fn answer_finalized(session_id: &str) {
+        script(session_id, Scripted::Finalized);
+    }
+
+    /// Answer every later read of `session_id`'s attempts as settled with
+    /// its input back in the queue.
+    pub(crate) fn answer_requeued(session_id: &str) {
+        script(session_id, Scripted::Requeued);
+    }
+
+    fn script(session_id: &str, scripted: Scripted) {
+        SCRIPTED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(session_id.to_string(), scripted);
+    }
+
+    /// How many attempts each read of `session_id` so far asked about,
+    /// oldest read first.
+    pub(crate) fn asked(session_id: &str) -> Vec<usize> {
+        ASKED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The scripted answer to a read of `attempts` of `session_id`, if a row
+    /// scripted the session. The read is counted.
+    pub(super) fn answer(
+        session_id: &str,
+        attempts: &BTreeSet<(uuid::Uuid, uuid::Uuid)>,
+    ) -> Option<SettledNoticeAttempts> {
+        let scripted = *SCRIPTED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(session_id)?;
+        ASKED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(session_id.to_string())
+            .or_default()
+            .push(attempts.len());
+        Some(SettledNoticeAttempts {
+            settled: attempts.clone(),
+            finalized: match scripted {
+                Scripted::Finalized => attempts.clone(),
+                Scripted::Requeued => BTreeSet::new(),
+            },
+        })
+    }
+}
+
 pub(crate) const DELEGATE_IDLE_RETIRE_SECS_LABEL: &str = "implicit_delegate_idle_retire_secs";
 pub(crate) const DELEGATE_IDLE_RETIRE_DISABLED_LABEL: &str = "disabled";
 
@@ -15953,23 +16049,33 @@ impl MobRuntime {
 
     /// Observe whether an exact previous append attempt can still be applying.
     /// This projects existing runtime authority; it does not advance an input.
+    ///
+    /// Each attempt asked about is read from the durable runtime store: its
+    /// input's row and, for a terminal input, the rows of its completion.
+    /// The answer says which of the settled attempts stand on a finalized
+    /// input ([`SettledNoticeAttempts::finalized`]), so a caller that asks
+    /// again leaves those out.
     pub(crate) async fn settled_notice_attempts(
         &self,
         session_id_str: &str,
-        attempts: &BTreeSet<(String, String)>,
-    ) -> BTreeSet<(String, String)> {
+        attempts: &BTreeSet<(uuid::Uuid, uuid::Uuid)>,
+    ) -> SettledNoticeAttempts {
         use meerkat_runtime::input_state::InputLifecycleState;
         use meerkat_runtime::service_ext::SessionServiceRuntimeExt;
-        let mut settled = BTreeSet::new();
+        #[cfg(test)]
+        if let Some(scripted) = notice_attempt_reads::answer(session_id_str, attempts) {
+            return scripted;
+        }
+        let mut found = SettledNoticeAttempts::default();
         let Ok(session_id) = meerkat_core::types::SessionId::parse(session_id_str) else {
-            return settled;
+            return found;
         };
         // The hot driver may already reflect a transition whose persistence
         // failed. Only the composition's actual durable store grants negative
         // evidence here. Custom/ephemeral runtimes without it keep provisional
         // notices until an exact discard event or positive history arrives.
         let Some(store) = self.process.durable_runtime_store.as_ref() else {
-            return settled;
+            return found;
         };
         let runtime_id = meerkat_runtime::LogicalRuntimeId::for_session(&session_id);
         let adapter = self
@@ -15977,11 +16083,8 @@ impl MobRuntime {
             .session_service
             .as_ref()
             .and_then(|service| observed_runtime_adapter(service.as_ref()));
-        for (run_id, input_id) in attempts {
-            let Ok(input_uuid) = uuid::Uuid::parse_str(input_id) else {
-                continue;
-            };
-            let input = meerkat_core::lifecycle::InputId(input_uuid);
+        for &(run_id, input_id) in attempts {
+            let input = meerkat_core::lifecycle::InputId(input_id);
             let Ok(Some(state)) = store.load_input_state(&runtime_id, &input).await else {
                 continue;
             };
@@ -15992,7 +16095,7 @@ impl MobRuntime {
                 .seed
                 .last_run_id
                 .as_ref()
-                .is_some_and(|run| run.to_string() == *run_id);
+                .is_some_and(|run| run.0 == run_id);
             let newer_attempt = state.seed.last_run_id.is_some() && !same_attempt;
             let queued = state.seed.phase == InputLifecycleState::Queued;
             let terminal = matches!(
@@ -16011,10 +16114,16 @@ impl MobRuntime {
                 false
             };
             if newer_attempt || queued || finalized {
-                settled.insert((run_id.clone(), input_id.clone()));
+                found.settled.insert((run_id, input_id));
+            }
+            // The read found a terminal phase and a finalized completion,
+            // which nothing in production moves an input out of: this
+            // attempt reads settled from now on.
+            if finalized {
+                found.finalized.insert((run_id, input_id));
             }
         }
-        settled
+        found
     }
 
     /// Whether the composition's durable runtime store holds an input of

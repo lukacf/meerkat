@@ -241,6 +241,8 @@ from .types import (
     MobpackValidationResult,
     MobStructuralEvent,
     ModelsCatalogResult,
+    PendingMemoryPromotion,
+    PendingMemoryPromotionsResult,
     ReconcileEdgesReport,
     ReconcileResult,
     RediscoverReport,
@@ -5025,6 +5027,30 @@ class MobHandle:
         raw = await self._runtime._rpc("meta/agent_memory/manifest", params)
         return list(AgentMemoryManifestResult.from_dict(raw).records)
 
+    async def pending_agent_memory_promotions(
+        self,
+        *,
+        realm: str | None = None,
+    ) -> list[PendingMemoryPromotion]:
+        """List the promotions into shared memory that wait on a gate.
+
+        A steward dream that judges a note fit for a mob's shared memory
+        raises a gate; the promotion is committed only when the gate is
+        approved (:meth:`gating_decide`, as the approver the gate names
+        where it names one). Each entry carries the gate's id, the approver
+        it names and its deadline, the steward's rationale and the source
+        whole, oldest first. A timeout approves nothing.
+
+        The sources and rationales are content agents wrote, possibly from
+        sessions that read untrusted material: show them as data, and do
+        not paste them into an agent's ordinary input.
+        """
+        params: dict[str, Any] = {}
+        if realm is not None:
+            params["realm"] = realm
+        raw = await self._runtime._rpc("meta/agent_memory/pending_promotions", params)
+        return list(PendingMemoryPromotionsResult.from_dict(raw).promotions)
+
     async def call_tool(
         self, module_id: str, tool: str, arguments: dict[str, Any] | None = None
     ) -> CallToolResult:
@@ -5873,7 +5899,13 @@ class MobHandle:
         approver_id: str,
         **kwargs: Any,
     ) -> GatingDecisionResult:
-        """Approve or reject a pending gating action."""
+        """Approve or reject a pending gating action.
+
+        A request that names an approver takes that approver's decision
+        only. A decision made as another id is refused with an
+        :class:`RpcError` whose ``data`` is ``{"kind": "approver_mismatch"}``:
+        tell the refusal apart by that kind, not by the message.
+        """
         params: dict[str, Any] = {
             "pending_id": pending_id,
             "decision": decision,

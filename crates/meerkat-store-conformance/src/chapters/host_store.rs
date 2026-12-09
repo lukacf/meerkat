@@ -2224,7 +2224,8 @@ async fn an_acquire_dropped_part_way(
 }
 
 /// How often one pass of [`an_acquire_dropped_part_way`] takes an acquire
-/// that is held before its drop point for a late grant, and starts again. A
+/// that meets a late grant before its drop point (it is held by that grant,
+/// or the store voids that grant and grants above it), and starts again. A
 /// store that completes dropped acquires late needs one start for each such
 /// grant. A store that grants a token to nobody after every lapse would
 /// never let the pass reach its drop point. The bound is the row's own, not
@@ -2280,12 +2281,21 @@ const LATE_GRANTS_PER_PASS: usize = 4;
 /// acquire that an earlier pass dropped. The pass's own acquire then answers
 /// `Held` by that grant before its drop point; the holder takes the fence
 /// over, every lease lapses again, and the pass starts again at the same
-/// point. The row takes that answer for a late grant only once it has
+/// point. A store may answer that state itself: its acquire voids the grant
+/// the earlier call on this handle was not returned and grants above it,
+/// carrying what remained of the voided grant's lease, which is never
+/// longer than the lease the store declared. That grant is the
+/// holder's own: the token it held renews `FencedOut` naming it, every lease
+/// lapses again, and the pass starts again at the same point. The row
+/// cannot tell this from a grant that carries a lease no grant left, and
+/// takes both as long as the lease carried is no longer than the lease the
+/// store declared. It takes either answer for a late grant only once it has
 /// dropped an acquire, and at most [`LATE_GRANTS_PER_PASS`] times in one
-/// pass. Before it has dropped one, no call of the row is unanswered: the
-/// token was granted to nobody, and the answer fails, as it does wherever
-/// the chapter acquires once every lease lapsed. The row does not count
-/// the tokens a store names beyond that.
+/// pass, both counted together. Before it has dropped one, no call of the
+/// row is unanswered: the token was granted to nobody and the lease belongs
+/// to no grant, and the answer fails, as it does wherever the chapter
+/// acquires once every lease lapsed. The row does not count the tokens a
+/// store names beyond that.
 async fn an_acquire_dropped_at(
     chapter: &mut Chapter<'_>,
     writer: Writer,
@@ -2304,7 +2314,7 @@ async fn an_acquire_dropped_at(
     // The highest token the store named in this pass that no call was
     // returned.
     let mut named: Option<FenceToken> = None;
-    // How often this pass took the fence over from a late grant.
+    // How often this pass started again after a late grant.
     let mut late_grants = 0;
     // The pass's acquire, dropped at its point. Where a grant of an earlier
     // dropped acquire holds the fence first, the holder takes the fence
@@ -2372,6 +2382,63 @@ async fn an_acquire_dropped_at(
                 ));
                 note(format!(
                     "a renew of the superseded token {held} answered FencedOut naming the takeover's token {}",
+                    grant.token
+                ));
+                held = grant.token;
+            }
+            // The same state, answered by the store itself: in this acquire
+            // it voided the grant an earlier call on this handle was not
+            // returned, and granted above it, carrying what remained of the
+            // voided grant's lease. The grant is the holder's own, and the
+            // pass starts again as after a takeover. The row cannot tell
+            // this from a grant that carries a lease no grant left, and
+            // takes both as long as the lease carried is no longer than the
+            // lease the store declared. Before the row has dropped any
+            // acquire no grant exists that a call was not returned, and the
+            // answer fails in the arm below.
+            Some(Ok(grant))
+                if *dropped > 0 && grant.token > held && !grant.superseded_lease.is_zero() =>
+            {
+                steps.ensure(
+                    STEP,
+                    late_grants < LATE_GRANTS_PER_PASS,
+                    format!(
+                        "an exclusive acquire after every lease lapsed was granted token {} carrying a superseded lease, after the holder went on from {late_grants} late grants in one pass: the row takes no more. This bound is the row's own",
+                        grant.token
+                    ),
+                )?;
+                late_grants += 1;
+                // What a grant carries is what remained of a lease the
+                // store recorded, never more than it declares.
+                let declared = store.fence_timing().lease();
+                steps.ensure(
+                    STEP,
+                    grant.superseded_lease <= declared,
+                    format!(
+                        "an exclusive grant after every lease lapsed carried a superseded lease of {:?}, longer than the lease the store declared, {declared:?}",
+                        grant.superseded_lease
+                    ),
+                )?;
+                // The grant is above the holder's token, which is above
+                // every token the store named in this pass.
+                let renewed_after = store.renew_fence(held).await;
+                steps.ensure(
+                    STEP,
+                    renewed_after
+                        == Err(HostStoreError::FencedOut {
+                            current: grant.token,
+                        }),
+                    format!(
+                        "renewing token {held} after the store granted token {} over it must answer FencedOut with token {}, got {renewed_after:?}",
+                        grant.token, grant.token
+                    ),
+                )?;
+                note(format!(
+                    "the acquire answered before its drop {point}: the store voided a grant no call was returned and granted token {}, carrying a superseded lease",
+                    grant.token
+                ));
+                note(format!(
+                    "a renew of the superseded token {held} answered FencedOut naming the new grant's token {}",
                     grant.token
                 ));
                 held = grant.token;

@@ -3672,11 +3672,24 @@ struct AnthropicContentBlock {
     extra: Value,
 }
 
+/// The arguments of a streamed tool call as the JSON value handed to the
+/// stream adapter.
+///
+/// The adapter refuses arguments in which an object uses a key the JSON
+/// layer reserves for itself (`meerkat_core::ToolArgumentsRefusal`): such a
+/// key stays a key of this value, and the call is then answered with a tool
+/// error and not run. The layer's own token as the first key of an object
+/// never reaches this value: read as a value, the layer would put the JSON
+/// that key's string holds in the object's place, so the text is also read
+/// as text to carry, which the layer refuses for such an object, and those
+/// arguments fail the response as arguments that are not JSON.
 fn parse_streamed_tool_args(args: &str, tool_id: &str) -> Result<Value, LlmError> {
     let args = if args.is_empty() { "{}" } else { args };
-    let value: Value = serde_json::from_str(args).map_err(|error| LlmError::StreamParseError {
+    let invalid = |error: serde_json::Error| LlmError::StreamParseError {
         message: format!("invalid Anthropic tool call arguments JSON for {tool_id}: {error}"),
-    })?;
+    };
+    let value: Value = serde_json::from_str(args).map_err(invalid)?;
+    serde_json::from_str::<&serde_json::value::RawValue>(args).map_err(invalid)?;
     if value.is_object() {
         Ok(value)
     } else {
@@ -7821,6 +7834,109 @@ mod tests {
             serde_json::json!({"path": "/tmp/test.txt"})
         );
         assert!(saw_success_done, "Expected successful Done outcome");
+    }
+
+    /// Where a streamed call's arguments go: the value this client reads of
+    /// them is handed to the stream adapter, which refuses arguments that
+    /// use a key the JSON layer reserves for itself. The call is reported
+    /// as refused, with the size of its arguments, and its block holds
+    /// neither the arguments nor an empty object.
+    ///
+    /// Arguments in which the layer's own token is the first key of an
+    /// object never reach that value: the response fails as one whose tool
+    /// call arguments are not JSON.
+    #[tokio::test]
+    async fn a_streamed_call_with_a_reserved_key_in_its_arguments_is_reported_refused() {
+        use meerkat_core::AgentLlmClient as _;
+
+        fn payload(arguments: &str) -> String {
+            let delta = serde_json::json!({
+                "type": "content_block_delta",
+                "delta": { "type": "input_json_delta", "partial_json": arguments },
+            });
+            [
+                r#"data: {"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":0}}}"#.to_string(),
+                r#"data: {"type":"content_block_start","content_block":{"type":"tool_use","id":"tool_1","name":"read_file"}}"#.to_string(),
+                format!("data: {delta}"),
+                r#"data: {"type":"content_block_stop"}"#.to_string(),
+                r#"data: {"type":"message_stop"}"#.to_string(),
+                String::new(),
+            ]
+            .join("\n")
+        }
+
+        let refused = r#"{"path":"/tmp/test.txt","$serde_json::private::RawValue":"{}"}"#;
+        let (base_url, server) = spawn_anthropic_stub_server(payload(refused)).await;
+        let client = AnthropicClient::builder("test-key".to_string())
+            .base_url(base_url)
+            .build()
+            .unwrap();
+        let result = meerkat_llm_core::LlmClientAdapter::new(
+            std::sync::Arc::new(client),
+            "claude-sonnet-4-5".to_string(),
+        )
+        .stream_response(
+            &[Message::User(UserMessage::text("read".to_string()))],
+            &[],
+            1024,
+            None,
+            None,
+        )
+        .await
+        .expect("the response is assembled");
+        server.abort();
+        let [reported] = result.refused_tool_arguments() else {
+            panic!("one refused call: {:?}", result.refused_tool_arguments());
+        };
+        assert_eq!(reported.tool_use_id(), "tool_1");
+        assert_eq!(
+            reported.refusal(),
+            &meerkat_core::ToolArgumentsRefusal::ReservedKey
+        );
+        assert_eq!(reported.arguments_bytes(), refused.len());
+        let [meerkat_core::AssistantBlock::ToolUse { args, .. }] = result.blocks() else {
+            panic!("one tool-use block: {:?}", result.blocks());
+        };
+        assert_eq!(args.get(), "null");
+
+        let own_token = r#"{"$serde_json::private::RawValue":"{\"path\":\"/tmp/test.txt\"}"}"#;
+        let (base_url, server) = spawn_anthropic_stub_server(payload(own_token)).await;
+        let client = AnthropicClient::builder("test-key".to_string())
+            .base_url(base_url)
+            .build()
+            .unwrap();
+        let request = LlmRequest::new(
+            "claude-sonnet-4-5",
+            vec![Message::User(UserMessage::text("read".to_string()))],
+        );
+        let mut stream = client.stream(&request);
+        let mut tool_completes = 0;
+        let mut error_done = None;
+        while let Some(event) = stream.next().await {
+            match event.expect("stream wrapper should convert errors to Done") {
+                LlmEvent::ToolCallComplete { .. } => tool_completes += 1,
+                LlmEvent::Done {
+                    outcome: LlmDoneOutcome::Error { error },
+                } => {
+                    error_done = Some(error);
+                    break;
+                }
+                LlmEvent::Done {
+                    outcome: LlmDoneOutcome::Success { .. },
+                } => panic!("arguments the layer does not carry must not complete successfully"),
+                _ => {}
+            }
+        }
+        server.abort();
+        assert_eq!(tool_completes, 0, "no call is handed on");
+        assert!(
+            matches!(
+                &error_done,
+                Some(LlmError::StreamParseError { message })
+                    if message.contains("invalid Anthropic tool call arguments JSON")
+            ),
+            "the response fails as arguments that are not JSON: {error_done:?}"
+        );
     }
 
     #[tokio::test]

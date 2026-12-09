@@ -1,7 +1,7 @@
 // The Work orders panel's door in the Console app: what the gateway offers
 // (from its `meta/capabilities` answer), the panel's api over the console's
-// commands, and the values the panel is handed (members, titles, the items
-// the caller holds). The app passes values in; nothing here reads state.
+// commands, and the values the panel is handed (the titles of members and
+// of items). The app passes values in; nothing here reads state.
 //
 // The order doors are served for the mob a request names: a request for a
 // hosted team names its mob, a request for the launch team names none (as
@@ -14,10 +14,11 @@ import { useEffect, useRef, type ReactNode } from "react";
 import { CONSOLE_COMMAND_NAMES, type ConsoleCommandName } from "./headless";
 import { CONSOLE_RPC_METHODS } from "./contract";
 import { workGraphOwnerMemberEntry } from "./workgraph-layout";
-import { workGraphClaimOwnedBy } from "./workgraph-actions";
+import { workGraphItemReadRefused } from "./workgraph-read";
 import { mobIdParam } from "./network";
 import type { WorkOrderDoor, WorkOrderWrite } from "./work-orders";
-import type { WorkOrderHeldItem, WorkOrderMember, WorkOrdersApi, WorkOrdersAsked } from "../panels/WorkOrdersPanel";
+import { workOrderItemWordsIn } from "./work-order-item-titles";
+import type { WorkOrdersApi, WorkOrdersAsked } from "../panels/WorkOrdersPanel";
 import type { AgentDirectory } from "../../../packages/console-components/src/panel-kit/agents";
 import { mobState } from "../../../packages/console-core/src/mobs";
 import type { WorkGraphWireItem } from "../types";
@@ -31,14 +32,22 @@ import type { WorkGraphWireItem } from "../types";
  * that read's sentence for it and offers no write there. */
 export const WORK_ORDERS_FEATURE = "work_orders.v1";
 
-/** The reads the panel's three lists make. */
+/** The feature a gateway names beside {@link WORK_ORDERS_FEATURE} where
+ * its door lists every order of a team to this caller: an operator of the
+ * host (the host's own door; a Console caller where access control is not
+ * enforced, or one who holds the runtime's admin permission). `orders/list`
+ * then takes `all: true`. A caller it is not named to is refused that
+ * list, and the panel does not ask for it. */
+export const WORK_ORDERS_ALL_FEATURE = "work_orders.all.v1";
+
+/** The reads the panel's lists make. */
 const LIST_METHODS: readonly string[] = [CONSOLE_RPC_METHODS.workOrderList, CONSOLE_RPC_METHODS.workOrderPending];
 
-/** Every order write. The door's access check is one for all of them, so
- * the caller holds all or none; the panel's writes are offered only where
- * every one is listed. */
+/** Every order write the panel sends. The door's access check is one for
+ * all of them, so the caller holds all or none; the panel's writes are
+ * offered only where every one is listed. The panel sends no offer: agents
+ * make work orders. */
 const WRITE_METHODS: readonly string[] = [
-  CONSOLE_RPC_METHODS.workOrderOffer,
   CONSOLE_RPC_METHODS.workOrderWithdraw,
   CONSOLE_RPC_METHODS.workOrderAccept,
   CONSOLE_RPC_METHODS.workOrderDecline,
@@ -52,11 +61,12 @@ export interface ConsoleWorkOrdersOffer {
   panel: boolean;
   /** Every order write is listed. */
   writes: boolean;
-  /** The read of one order by its id is listed. */
-  readOne: boolean;
+  /** The list of every order of a team: the gateway names its feature to
+   * this caller, which says that the caller is an operator of the host. */
+  all: boolean;
 }
 
-export const NO_CONSOLE_WORK_ORDERS: ConsoleWorkOrdersOffer = { panel: false, writes: false, readOne: false };
+export const NO_CONSOLE_WORK_ORDERS: ConsoleWorkOrdersOffer = { panel: false, writes: false, all: false };
 
 /**
  * What `meta/capabilities` offers of work orders. The panel is offered only
@@ -75,7 +85,7 @@ export function consoleWorkOrdersOffer(
   return {
     panel,
     writes: WRITE_METHODS.every((method) => methods.has(method)),
-    readOne: methods.has(CONSOLE_RPC_METHODS.workOrderGet),
+    all: features.has(WORK_ORDERS_ALL_FEATURE),
   };
 }
 
@@ -84,32 +94,20 @@ export function consoleWorkOrdersOffer(
  * - `readOnly` is the console's own read-only flag.
  * - `writes` says whether the gateway lists the order writes for this
  *   caller.
- * - `operator` says whether the caller is an operator of the host, from the
- *   Console's own access view: access control is known not to be enforced
- *   (then every caller is one), or the caller is a listed access admin.
- *   A caller who holds the runtime's admin permission by a rule, without
- *   being a listed admin, is NOT recognised here: the console has no read
- *   that says so, and the operator's form is then not shown (fail closed;
- *   the gateway would still take that caller's request).
+ * - `operator` says whether the caller is an operator of the host. The
+ *   gateway says it, and nothing else does: it names the feature of the
+ *   list of every order to an operator and to nobody else. The console
+ *   works it out from no rule and no role of its own.
  */
-export function consoleWorkOrderDoor(input: {
-  readOnly: boolean;
-  offer: ConsoleWorkOrdersOffer;
-  /** Whether the host enforces access control; undefined where the console
-   * has not read it. */
-  accessEnforced: boolean | undefined;
-  /** `whoami`'s word that the caller is a listed access admin. */
-  callerCanAdminister: boolean | undefined;
-}): WorkOrderDoor {
+export function consoleWorkOrderDoor(input: { readOnly: boolean; offer: ConsoleWorkOrdersOffer }): WorkOrderDoor {
   return {
     readOnly: input.readOnly,
     writes: input.offer.writes === true,
-    operator: input.accessEnforced === false || input.callerCanAdminister === true,
+    operator: input.offer.all === true,
   };
 }
 
 const WRITE_COMMANDS: Readonly<Record<WorkOrderWrite, ConsoleCommandName>> = {
-  offer: CONSOLE_COMMAND_NAMES.workOrderOffer,
   withdraw: CONSOLE_COMMAND_NAMES.workOrderWithdraw,
   accept: CONSOLE_COMMAND_NAMES.workOrderAccept,
   decline: CONSOLE_COMMAND_NAMES.workOrderDecline,
@@ -340,7 +338,14 @@ export function workOrderRunTelling(run: RunWorkOrderCommand, told: (answered: b
  * choice is waking at this moment: a mount in that time shows the team the
  * person chose, and reads it.
  */
-export function WorkOrdersTeamMount(props: { asleep: boolean; onNotTheChoice: () => void; children: ReactNode }): ReactNode {
+export function WorkOrdersTeamMount(props: {
+  asleep: boolean;
+  onNotTheChoice: () => void;
+  /** What stands in the panel's place while nothing of the team is shown:
+   * it reads nothing. */
+  fallback?: ReactNode;
+  children: ReactNode;
+}): ReactNode {
   // Whether this mount found its team asleep, until its team is one that is not.
   const foundAsleep = useRef(props.asleep);
   if (!props.asleep) foundAsleep.current = false;
@@ -350,7 +355,7 @@ export function WorkOrdersTeamMount(props: { asleep: boolean; onNotTheChoice: ()
     // Said once, for what this mount found.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  return foundAsleep.current ? null : props.children;
+  return foundAsleep.current ? props.fallback ?? null : props.children;
 }
 
 /** What a request for a team names beside its own params: the hosted
@@ -404,14 +409,21 @@ export function workOrderCommandError(error: unknown): unknown {
  * The panel's api over the console's commands, for one team: every request
  * names the team as {@link workOrderTeamParams} says (the launch team of a
  * console of one launch: nothing is added to the params).
- * - "Waiting for me" is `orders/pending` with `role: "acceptor"` in so
- *   many words (the door's default part is the offerer's).
- * - "My orders" on a side is `orders/list` with `mine` the side.
+ * - The offers that wait for the caller are `orders/pending` with
+ *   `role: "acceptor"` in so many words (the door's default part is the
+ *   offerer's).
+ * - The caller's orders on a side are `orders/list` with `mine` the side.
+ * - Every order of the team is `orders/list` with `all: true` and nothing
+ *   else: the gateway serves it to an operator of the host.
  * - A write is the door's method of that name, with the params as given.
- * - The read of one order by its id is handed in only where the gateway
- *   lists it.
+ * - One work item is the read of that item by its id
+ *   (`meta/workgraph/get`), at the team's door like every other request:
+ *   the panel takes its title and its description from it. A refusal that
+ *   says the gateway has no such item for this caller
+ *   ({@link workOrderItemReadRefused}) is an answer that gives no item;
+ *   any other error rejects, and says nothing of the item.
  */
-export function consoleWorkOrdersApi(input: { door: WorkOrderDoor; offer: ConsoleWorkOrdersOffer; run: RunWorkOrderCommand; team?: WorkOrderTeam | null }): WorkOrdersApi {
+export function consoleWorkOrdersApi(input: { door: WorkOrderDoor; run: RunWorkOrderCommand; team?: WorkOrderTeam | null }): WorkOrdersApi {
   const named = workOrderTeamParams(input.team);
   // The team is named last: nothing a request carries can name another.
   const forTeam = (params: Record<string, unknown>) => (Object.keys(named).length > 0 ? { ...params, ...named } : params);
@@ -420,46 +432,47 @@ export function consoleWorkOrdersApi(input: { door: WorkOrderDoor; offer: Consol
   const from = (cursor: string | undefined) => (cursor ? { cursor } : {});
   return {
     door: input.door,
-    read: (asked: WorkOrdersAsked, cursor?: string) => asked.list === "pending"
-      ? call(CONSOLE_COMMAND_NAMES.workOrderPending, { role: "acceptor", ...from(cursor) })
-      : call(CONSOLE_COMMAND_NAMES.workOrderList, { mine: asked.side, ...from(cursor) }),
+    read: (asked: WorkOrdersAsked, cursor?: string) => {
+      if (asked.list === "pending") return call(CONSOLE_COMMAND_NAMES.workOrderPending, { role: "acceptor", ...from(cursor) });
+      if (asked.list === "all") return call(CONSOLE_COMMAND_NAMES.workOrderList, { all: true, ...from(cursor) });
+      return call(CONSOLE_COMMAND_NAMES.workOrderList, { mine: asked.side, ...from(cursor) });
+    },
     send: (write: WorkOrderWrite, params: Record<string, unknown>) => call(WRITE_COMMANDS[write], params),
-    ...(input.offer.readOne === true ? { readOne: (orderId: string) => call(CONSOLE_COMMAND_NAMES.workOrderGet, { order_id: orderId }) } : {}),
+    readItem: (itemId: string) => call(CONSOLE_COMMAND_NAMES.workgraphGet, { id: itemId }).then(
+      workOrderItemWordsIn,
+      (error: unknown) => {
+        if (workOrderItemReadRefused(error)) return null;
+        throw error;
+      },
+    ),
   };
 }
 
-/** The part of a roster agent the member picker reads. */
-export interface WorkOrderRosterAgent {
-  identity?: string | null;
-  member_id?: string | null;
-}
-
 /**
- * The members work can be offered to in a team: the agents behind that
- * team's door (`teamMobId`; null for the launch door), each by the name the
- * team's order door lowers (the agent's identity as that door knows it)
- * and with its title. An agent behind another door is not one: the team's
- * door would read its name as a member of its own. `doorOf` is the
- * console's own table of doors.
+ * Whether an error of the read of one work item says that the gateway has
+ * no such item for this caller, so that asking again would be answered the
+ * same:
+ * - an answered error that the WorkGraph panel's own read of one item
+ *   takes for the gateway's word that the item is not there for the caller
+ *   ({@link workGraphItemReadRefused}: the work graph's own refusal of the
+ *   read, one answer for an id no item holds and for an item the caller is
+ *   not shown, and the console's refusal of the caller's access), told by
+ *   its code and kind and never by its text. The two panels read that door
+ *   by one rule, which is that function's; this one hands it the answered
+ *   error from either member the command path carries it in;
+ * - a request the console did not send (the method is not listed for this
+ *   caller, or the caller is not signed in). Here the two panels differ on
+ *   purpose: the WorkGraph panel takes it for a read that failed, and this
+ *   panel keeps it as no item, since the next read would not be sent
+ *   either.
+ * Any other error says nothing of the item (the team could not be reached,
+ * the gateway failed, no answer came): the read is not kept, and is made
+ * again with the next read of the lists.
  */
-export function workOrderMembers<TAgent extends WorkOrderRosterAgent>(
-  agents: readonly TAgent[],
-  titleOf: (agent: TAgent) => string,
-  doorOf: (rowKey: string) => { mobId: string | null; identity: string },
-  teamMobId: string | null,
-): WorkOrderMember[] {
-  const members: WorkOrderMember[] = [];
-  const named = new Set<string>();
-  for (const agent of agents) {
-    const rowKey = (agent.identity || agent.member_id || "").trim();
-    if (!rowKey) continue;
-    const door = doorOf(rowKey);
-    const name = door.identity.trim();
-    if (door.mobId !== teamMobId || !name || named.has(name)) continue;
-    named.add(name);
-    members.push({ name, title: titleOf(agent).trim() || name });
-  }
-  return members;
+export function workOrderItemReadRefused(error: unknown): boolean {
+  const failure = (error ?? {}) as { rpcError?: unknown; responseRpcError?: unknown; workOrderNotSent?: unknown };
+  if (failure.workOrderNotSent === true) return true;
+  return workGraphItemReadRefused({ rpcError: failure.rpcError ?? failure.responseRpcError });
 }
 
 /** A title for an owner's id, where the roster has one: the directory's
@@ -470,7 +483,10 @@ export function workOrderOwnerTitle(ownerId: string, directory: AgentDirectory |
   return entry?.label.trim() || undefined;
 }
 
-/** The titles of the work items the app holds, by item id. */
+/** The titles of the work items the app holds, by item id. The app holds
+ * the items of its own WorkGraph read, which are not every item an order
+ * can be about: the panel reads the title of an item this has none for
+ * from the gateway, one item at a time (lib/work-order-item-titles.ts). */
 export function workOrderItemTitles(items: readonly WorkGraphWireItem[] | undefined): (itemId: string) => string | undefined {
   const titles = new Map<string, string>();
   for (const item of items ?? []) {
@@ -478,17 +494,4 @@ export function workOrderItemTitles(items: readonly WorkGraphWireItem[] | undefi
     if (item.id && title) titles.set(item.id, title);
   }
   return (itemId) => titles.get(itemId);
-}
-
-/** The items the caller holds and may hand over: the items the app holds
- * whose claim is the caller's own, each with the revision that was read
- * (an item without one cannot be named in an offer). */
-export function workOrderHeldItems(items: readonly WorkGraphWireItem[] | undefined, principal: string | undefined): WorkOrderHeldItem[] {
-  const held: WorkOrderHeldItem[] = [];
-  for (const item of items ?? []) {
-    if (!item.id || !workGraphClaimOwnedBy(item, principal)) continue;
-    if (typeof item.revision !== "number" || !Number.isSafeInteger(item.revision) || item.revision < 0) continue;
-    held.push({ id: item.id, title: item.title?.trim() || "A work item", revision: item.revision });
-  }
-  return held;
 }

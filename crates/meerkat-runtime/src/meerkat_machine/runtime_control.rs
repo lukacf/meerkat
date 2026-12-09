@@ -15234,8 +15234,10 @@ impl MeerkatMachine {
     }
 
     /// Mint the distinct one-use provider-context delivery authority for an
-    /// exact released worker result. The result text is digest-bound here and
-    /// never enters the canonical SessionDocument cursor lifecycle.
+    /// exact released delegation result: the worker's answer, or the host
+    /// sentence that stands in for an answer the worker did not give. The
+    /// result text is digest-bound here and never enters the canonical
+    /// SessionDocument cursor lifecycle.
     pub async fn authorize_live_delegation_result_delivery(
         &self,
         release: &crate::live_execution::LiveDelegationResultReleaseAuthority,

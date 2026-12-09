@@ -28701,16 +28701,16 @@ function createQuestionSetResource(input) {
         } else if (refusal.kind === "not_open" || refusal.kind === "expired") {
           const timedOut = refusal.kind === "not_open" && set3.deadlineAtMs !== void 0 && env2.now() >= set3.deadlineAtMs;
           remove(pendingId, timedOut ? "expired" : refusal.kind);
-        } else if (refusal.kind === "not_accepted") {
-          unsettled.set(pendingId, { phase: "refused", action, ...sent, refusal, error: refusal.words });
         } else if (refusal.kind === "not_sent" && previous3?.phase === "failed") {
           setDecision(pendingId, previous3);
-        } else {
+        } else if (refusal.kind === "field_invalid" || refusal.kind === "access_denied" || refusal.kind === "approver_unauthenticated") {
           if (refusal.kind === "access_denied") hold = { reason: "no_permission", reads: 1 };
           else if (refusal.kind === "approver_unauthenticated") hold = { reason: "sign_in", reads: 1 };
           if (hold) publish(access());
           if (refusal.kind === "field_invalid") decisionJobs.delete(pendingId);
           setDecision(pendingId, { phase: "refused", action, ...sent, refusal, error: refusal.words });
+        } else {
+          unsettled.set(pendingId, { phase: "refused", action, ...sent, refusal, error: refusal.words });
         }
       } finally {
         ++decisionGeneration;
@@ -29070,15 +29070,15 @@ function createAlertResource(input) {
         } else if (refusal.kind === "not_open" || refusal.kind === "expired") {
           const timedOut = refusal.kind === "not_open" && alert.deadlineAtMs !== void 0 && env2.now() >= alert.deadlineAtMs;
           remove(pendingId, timedOut ? "expired" : refusal.kind);
-        } else if (refusal.kind === "not_accepted" || refusal.kind === "field_invalid") {
-          unsettled.set(pendingId, { phase: "refused", refusal, error: refusal.words });
         } else if (refusal.kind === "not_sent" && previous3?.phase === "failed") {
           setDecision(pendingId, previous3);
-        } else {
+        } else if (refusal.kind === "access_denied" || refusal.kind === "approver_unauthenticated") {
           if (refusal.kind === "access_denied") hold = { reason: "no_permission", reads: 1 };
           else if (refusal.kind === "approver_unauthenticated") hold = { reason: "sign_in", reads: 1 };
           if (hold) publish(access());
           setDecision(pendingId, { phase: "refused", refusal, error: refusal.words });
+        } else {
+          unsettled.set(pendingId, { phase: "refused", refusal, error: refusal.words });
         }
       } finally {
         ++decisionGeneration;
@@ -100736,7 +100736,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "1ba313f6f1be".trim() : "";
+  const named = true ? "08d9b227d4bc".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

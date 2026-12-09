@@ -306,10 +306,11 @@ export function createAlertResource(input: {
    * read-only, through the decide's own read (`reads`) and until the
    * successful read after it. */
   let hold: { reason: "sign_in" | "no_permission"; reads: number } | undefined;
-  /** The refusals that wait for a read: the gateway answers an id that is
+  /** The refusals that wait for a read. The gateway answers an id that is
    * not pending the same way as a request it does not accept, and only the
-   * list says which it was. By the alert's id, what the card says if the
-   * alert is still listed. */
+   * list says which it was; a refusal that does not say the alert stands as
+   * it was shown leaves it to the list to say what the alert is now. By the
+   * alert's id, what the card says if the alert is still listed. */
   const unsettled = new Map<string, AlertDecisionState>();
   const access = (): Pick<AlertSnapshot, "readOnly" | "readOnlyReason"> => {
     if (input.readOnly === true) return { readOnly: true, readOnlyReason: input.readOnlyReason };
@@ -495,24 +496,30 @@ export function createAlertResource(input: {
           // none, someone else acknowledged it or it was withdrawn.
           const timedOut = refusal.kind === "not_open" && alert.deadlineAtMs !== undefined && env.now() >= alert.deadlineAtMs;
           remove(pendingId, timedOut ? "expired" : refusal.kind);
-        } else if (refusal.kind === "not_accepted" || refusal.kind === "field_invalid") {
-          // The alert reads as sending until a read has said whether it is
-          // still listed; it is never shown as refused before that. A field
-          // the gateway named waits like a refusal that names no reason: an
-          // acknowledgement holds nothing a person corrects, so its card
-          // has nothing to offer before the read.
-          unsettled.set(pendingId, { phase: "refused", refusal, error: refusal.words });
         } else if (refusal.kind === "not_sent" && previous?.phase === "failed") {
           // A retry that never reached the gateway's decide says nothing
           // about the earlier acknowledgement, which may have arrived.
           setDecision(pendingId, previous);
-        } else {
+        } else if (refusal.kind === "access_denied" || refusal.kind === "approver_unauthenticated") {
           // What the gateway said of the person holds for every card: each
-          // would be refused in turn.
+          // would be refused in turn. It is shown at once.
           if (refusal.kind === "access_denied") hold = { reason: "no_permission", reads: 1 };
           else if (refusal.kind === "approver_unauthenticated") hold = { reason: "sign_in", reads: 1 };
           if (hold) publish(access());
           setDecision(pendingId, { phase: "refused", refusal, error: refusal.words });
+        } else {
+          // Every other refusal waits for the read that follows it. A
+          // request the gateway did not accept does not say whether its
+          // alert is still there. A field the gateway named is not a
+          // person's to correct: an acknowledgement holds nothing a person
+          // fills in. An alert that changed, a person who is not one of
+          // those who can acknowledge it, a caller the gateway did not take
+          // and a request that was not sent do not say that the alert stands
+          // as it was shown. The alert reads as sending until that read has
+          // ended and is never shown as refused before: until then this
+          // acknowledgement is not over, and its card would offer one that
+          // sends nothing.
+          unsettled.set(pendingId, { phase: "refused", refusal, error: refusal.words });
         }
       } finally {
         ++decisionGeneration;

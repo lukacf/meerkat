@@ -864,11 +864,153 @@ struct HostPairingFile {
     hosts: BTreeMap<String, HostPairingRecord>,
 }
 
-/// Borrowed mirror of [`HostPairingFile`] used for writing, so persisting
-/// never clones the whole table.
+/// The one member of the pairing file this build knows: its table of hosts.
+const HOSTS_MEMBER: &str = "hosts";
+
+/// The members of a pairing record this build knows: [`HostPairingRecord`]'s
+/// own, by the names the file writes. A unit row keeps this list equal to
+/// what a record serializes: a member the record had and this list lacked
+/// would be kept as unknown and written twice.
+const KNOWN_RECORD_MEMBERS: &[&str] = &[
+    "endpoint",
+    "host_label",
+    "paired_at_unix_secs",
+    "pairing_generation",
+    "control_audience",
+    "last_facts",
+    "last_health_status",
+    "last_seen_unix_secs",
+];
+
+/// A JSON object's members as a file wrote them: each value is the file's
+/// own text, never a re-encoding.
+type MembersAsWritten = BTreeMap<String, Box<serde_json::value::RawValue>>;
+
+/// One record of a pairing file as the file wrote it, beside this build's
+/// reading of it.
+#[derive(Debug, Clone)]
+struct RecordAsRead {
+    /// The record's whole text in the file.
+    text: Box<serde_json::value::RawValue>,
+    /// This build's reading of that text, as the load took it: a record
+    /// that still equals it has not been changed since.
+    record: HostPairingRecord,
+    /// The record's members this build does not know, as the file wrote
+    /// them. Empty for a record that holds none, or that is not written as
+    /// an object.
+    unknown: MembersAsWritten,
+}
+
+/// What a pairing file held when it was loaded, as the file wrote it, so
+/// that a save changes only what this build changed: the members of the
+/// file beside its table of hosts, which this build does not know, and
+/// every record. A later build may have written into either.
+///
+/// [`HostPairingStore::save`] writes the file's own members back unchanged.
+/// It writes a record this build has not changed since it read it back as
+/// its own text, whole. It writes a record this build has changed (paired
+/// again, or observed) from this build's members, followed by the record's
+/// own members this build does not know, unchanged. So a save by this build
+/// is not what removes what a later build wrote, with one limit: in a
+/// record this build changes, members nested in the cached facts
+/// (`last_facts`) are written as this build knows them. Cached facts are a
+/// copy of what the host says about itself: a build that knows such a
+/// member writes it again at its own next probe of the host.
+///
+/// Nothing reads the kept text to decide anything, and this build does not
+/// honour a member it does not know.
+#[derive(Debug, Clone, Default)]
+struct KeptPairingText {
+    /// Members of the file itself, beside its table of hosts.
+    file: MembersAsWritten,
+    /// By canonical host key: each record the load read.
+    records: BTreeMap<String, RecordAsRead>,
+}
+
+impl KeptPairingText {
+    /// Take apart `text`, a pairing file the typed decode has accepted:
+    /// the members of the file beside its table of hosts, and by host key
+    /// as the file writes it each record's whole text with the record's
+    /// members this build does not know.
+    ///
+    /// It decides nothing and never fails: a file or a table that is not a
+    /// JSON object has no named member to keep, and a record that is not
+    /// one has no member this build could fail to know.
+    fn read(
+        text: &str,
+    ) -> (
+        MembersAsWritten,
+        BTreeMap<String, (Box<serde_json::value::RawValue>, MembersAsWritten)>,
+    ) {
+        let Ok(mut file) = serde_json::from_str::<MembersAsWritten>(text) else {
+            return (MembersAsWritten::new(), BTreeMap::new());
+        };
+        let records = file
+            .remove(HOSTS_MEMBER)
+            .and_then(|hosts| serde_json::from_str::<MembersAsWritten>(hosts.get()).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(host_key, record)| {
+                let mut unknown =
+                    serde_json::from_str::<MembersAsWritten>(record.get()).unwrap_or_default();
+                unknown.retain(|name, _| !KNOWN_RECORD_MEMBERS.contains(&name.as_str()));
+                (host_key, (record, unknown))
+            })
+            .collect();
+        (file, records)
+    }
+}
+
+/// What a loaded pairing file holds that this build does not know, by name:
+/// what [`HostPairingStore`] keeps and writes back, for a start to report.
+/// Names only, never a value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PairingMembersNotKnown {
+    /// Members of the file itself, beside its table of hosts; sorted.
+    pub(crate) file: Vec<String>,
+    /// Each record that holds such members, in host key order: its host
+    /// key, and the members' names, sorted.
+    pub(crate) records: Vec<(String, Vec<String>)>,
+}
+
+/// Borrowed mirror of the pairing file used for writing, so persisting
+/// never clones a record: the table of hosts, then the members of the file
+/// this build does not know, as the file wrote them.
 #[derive(Debug, Serialize)]
 struct HostPairingFileRef<'a> {
-    hosts: &'a BTreeMap<String, HostPairingRecord>,
+    hosts: BTreeMap<&'a str, HostPairingRecordRef<'a>>,
+    #[serde(flatten)]
+    kept: &'a MembersAsWritten,
+}
+
+/// One record as a save writes it.
+#[derive(Debug)]
+enum HostPairingRecordRef<'a> {
+    /// A record this build has not changed since it read it: the file's own
+    /// text, whole.
+    AsRead(&'a serde_json::value::RawValue),
+    /// A record this build wrote or changed.
+    Written(WrittenRecordRef<'a>),
+}
+
+impl Serialize for HostPairingRecordRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::AsRead(text) => text.serialize(serializer),
+            Self::Written(written) => written.serialize(serializer),
+        }
+    }
+}
+
+/// A record this build wrote or changed, as it is written: this build's
+/// members, then the record's own members this build does not know, as the
+/// file wrote them.
+#[derive(Debug, Serialize)]
+struct WrittenRecordRef<'a> {
+    #[serde(flatten)]
+    record: &'a HostPairingRecord,
+    #[serde(flatten)]
+    unknown: Option<&'a MembersAsWritten>,
 }
 
 /// One record of a pairing file that this build cannot decode: the host key
@@ -930,6 +1072,9 @@ pub(crate) fn undecodable_pairing_records(path: &Path) -> Vec<UndecodablePairing
 pub struct HostPairingStore {
     path: PathBuf,
     hosts: BTreeMap<String, HostPairingRecord>,
+    /// What the file held that this build does not know, written back
+    /// unchanged at every save.
+    kept: KeptPairingText,
 }
 
 impl HostPairingStore {
@@ -941,6 +1086,14 @@ impl HostPairingStore {
     /// defaulting here would forget every pinned host key and make the
     /// next pairing accept any key at a known endpoint. Forgetting a pin
     /// must be an explicit operator act.
+    ///
+    /// A member this build does not know, of the file or of a record, does
+    /// not stop the load, as before. The store now keeps the file's own
+    /// such members and every record as the file wrote them, so that
+    /// [`Self::save`] changes only what this build changed: a later build
+    /// wrote what this build does not know, and a save by this build must
+    /// not be what removes it. This build does not honour such a member,
+    /// and a gateway's start reports the names of the ones it holds.
     pub fn load(path: impl Into<PathBuf>) -> Result<Self, HostPairingError> {
         let path = path.into();
         let text = match std::fs::read_to_string(&path) {
@@ -949,6 +1102,7 @@ impl HostPairingStore {
                 return Ok(Self {
                     path,
                     hosts: BTreeMap::new(),
+                    kept: KeptPairingText::default(),
                 });
             }
             Err(err) => {
@@ -963,6 +1117,11 @@ impl HostPairingStore {
                 path: path.display().to_string(),
                 reason: err.to_string(),
             })?;
+        let (kept_of_the_file, mut records_as_written) = KeptPairingText::read(&text);
+        let mut kept = KeptPairingText {
+            file: kept_of_the_file,
+            records: BTreeMap::new(),
+        };
         let mut hosts = BTreeMap::new();
         let mut endpoints = BTreeMap::<String, String>::new();
         for (raw_key, record) in file.hosts {
@@ -982,10 +1141,38 @@ impl HostPairingStore {
                     presented_host_key_b64: key,
                 });
             }
+            if let Some((text, unknown)) = records_as_written.remove(&raw_key) {
+                kept.records.insert(
+                    key.clone(),
+                    RecordAsRead {
+                        text,
+                        record: record.clone(),
+                        unknown,
+                    },
+                );
+            }
             endpoints.insert(record.endpoint.clone(), key.clone());
             hosts.insert(key, record);
         }
-        Ok(Self { path, hosts })
+        Ok(Self { path, hosts, kept })
+    }
+
+    /// The names of what this store holds that this build does not know and
+    /// keeps for a later build: the file's own members beside its table of
+    /// hosts, and each record's own members.
+    pub(crate) fn members_not_known(&self) -> PairingMembersNotKnown {
+        PairingMembersNotKnown {
+            file: self.kept.file.keys().cloned().collect(),
+            records: self
+                .kept
+                .records
+                .iter()
+                .filter(|(_, as_read)| !as_read.unknown.is_empty())
+                .map(|(host_key, as_read)| {
+                    (host_key.clone(), as_read.unknown.keys().cloned().collect())
+                })
+                .collect(),
+        }
     }
 
     /// The file this store persists to.
@@ -1113,8 +1300,12 @@ impl HostPairingStore {
 
     /// Drop a pairing. Returns whether one was present. This is the only
     /// way a pinned key is ever released.
+    ///
+    /// What the record held that this build does not know goes with it: a
+    /// host paired again afterwards starts as a record this build wrote.
     pub fn forget(&mut self, host_key_b64: &str) -> Result<bool, HostPairingError> {
         let key = canonical_host_key(host_key_b64)?;
+        self.kept.records.remove(&key);
         Ok(self.hosts.remove(&key).is_some())
     }
 
@@ -1144,7 +1335,32 @@ impl HostPairingStore {
                 reason: err.to_string(),
             })?;
         }
-        let file = HostPairingFileRef { hosts: &self.hosts };
+        // A record this build has not changed since it read it goes back as
+        // the file wrote it. A record this build wrote or changed is this
+        // build's members, then the record's own members this build does
+        // not know. Then the file's own members this build does not know.
+        // A file this build wrote, and nothing else touched, is written
+        // with the bytes it always had.
+        let file = HostPairingFileRef {
+            hosts: self
+                .hosts
+                .iter()
+                .map(|(host_key, record)| {
+                    let as_read = self.kept.records.get(host_key);
+                    let written = match as_read {
+                        Some(as_read) if as_read.record == *record => {
+                            HostPairingRecordRef::AsRead(&as_read.text)
+                        }
+                        _ => HostPairingRecordRef::Written(WrittenRecordRef {
+                            record,
+                            unknown: as_read.map(|as_read| &as_read.unknown),
+                        }),
+                    };
+                    (host_key.as_str(), written)
+                })
+                .collect(),
+            kept: &self.kept.file,
+        };
         let text = serde_json::to_string_pretty(&file).map_err(|err| HostPairingError::Encode {
             reason: err.to_string(),
         })?;
@@ -1532,6 +1748,9 @@ pub struct RemoteHostLifecycle {
     store: tokio::sync::Mutex<HostPairingStore>,
     reconnect: tokio::sync::Mutex<BTreeMap<String, HostReconnectState>>,
     policy: HostReconnectPolicy,
+    /// What the pairing file held, when this lifecycle loaded it, that this
+    /// build does not know: a fact of the start, for its report.
+    members_not_known_at_load: PairingMembersNotKnown,
 }
 
 impl RemoteHostLifecycle {
@@ -1540,6 +1759,7 @@ impl RemoteHostLifecycle {
         policy: HostReconnectPolicy,
     ) -> Result<Self, HostPairingError> {
         let store = HostPairingStore::load(path)?;
+        let members_not_known_at_load = store.members_not_known();
         let reconnect = store
             .hosts()
             .map(|(key, _)| (key.to_string(), HostReconnectState::new(policy)))
@@ -1548,7 +1768,15 @@ impl RemoteHostLifecycle {
             store: tokio::sync::Mutex::new(store),
             reconnect: tokio::sync::Mutex::new(reconnect),
             policy,
+            members_not_known_at_load,
         })
+    }
+
+    /// The names of what the pairing file held, when this lifecycle loaded
+    /// it, that this build does not know. The store keeps those members and
+    /// writes them back unchanged; nothing honours them.
+    pub(crate) fn members_not_known_at_load(&self) -> &PairingMembersNotKnown {
+        &self.members_not_known_at_load
     }
 
     pub async fn contains(&self, host_key_b64: &str) -> Result<bool, HostPairingError> {
@@ -2228,6 +2456,145 @@ mod tests {
         assert_eq!(undecodable_pairing_records(&readable), Vec::new());
     }
 
+    /// The list of a record's members this build knows is the record's own:
+    /// a record with every optional member set serializes exactly those
+    /// names. A member the record gained without the list would be kept as
+    /// unknown beside itself and written twice.
+    #[test]
+    fn the_known_members_of_a_record_are_the_records_own() {
+        let host = GatewayPeerKeys::ephemeral();
+        let record = HostPairingRecord {
+            endpoint: "tcp://10.0.0.7:7801".to_string(),
+            host_label: "worker-host-a".to_string(),
+            paired_at_unix_secs: 1,
+            pairing_generation: 1,
+            control_audience: Some("worker-contact".to_string()),
+            last_facts: Some(facts_for(&host)),
+            last_health_status: Some(RuntimeHostHealthStatus::Ok),
+            last_seen_unix_secs: Some(2),
+        };
+        let serde_json::Value::Object(members) =
+            serde_json::to_value(&record).expect("encode the record")
+        else {
+            panic!("a record is written as an object");
+        };
+        let mut written: Vec<&str> = members.keys().map(String::as_str).collect();
+        written.sort_unstable();
+        let mut known = KNOWN_RECORD_MEMBERS.to_vec();
+        known.sort_unstable();
+        assert_eq!(written, known);
+    }
+
+    /// A pairing file that holds one record with two members this build
+    /// does not know, one record with none, and a member of its own beside
+    /// its table of hosts.
+    fn a_pairing_file_a_later_build_wrote(with_members: &str, plain: &str) -> String {
+        format!(
+            r#"{{
+  "format_of_a_later_build": {{"n": 2}},
+  "hosts": {{
+    "{with_members}": {{
+      "endpoint": "tcp://10.0.0.7:7801",
+      "host_label": "a host a later build paired",
+      "paired_at_unix_secs": 1,
+      "pairing_generation": 1,
+      "last_facts": null,
+      "rotation_mark": [1, 2,3],
+      "a_member_of_a_later_form": {{ "revoked":  false }}
+    }},
+    "{plain}": {{
+      "endpoint": "tcp://10.0.0.8:7801",
+      "host_label": "a host this build paired",
+      "paired_at_unix_secs": 2
+    }}
+  }}
+}}"#
+        )
+    }
+
+    /// The store names what it keeps for a later build, and nothing else: a
+    /// record's members this build does not know, sorted, by its host key;
+    /// the file's own beside its table of hosts. A member this build knows
+    /// is not named, written as `null` or not.
+    #[test]
+    fn the_store_names_the_members_it_keeps_for_a_later_build() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("hosts.json");
+        let with_members = GatewayPeerKeys::ephemeral().pubkey_b64();
+        let plain = GatewayPeerKeys::ephemeral().pubkey_b64();
+        std::fs::write(
+            &path,
+            a_pairing_file_a_later_build_wrote(&with_members, &plain),
+        )
+        .expect("write the pairing file");
+
+        let store = HostPairingStore::load(&path).expect("the file loads");
+        assert_eq!(store.hosts().count(), 2, "both pairings are in force");
+        assert_eq!(
+            store.members_not_known(),
+            PairingMembersNotKnown {
+                file: vec!["format_of_a_later_build".to_string()],
+                records: vec![(
+                    with_members,
+                    vec![
+                        "a_member_of_a_later_form".to_string(),
+                        "rotation_mark".to_string()
+                    ]
+                )],
+            }
+        );
+
+        let empty = HostPairingStore::load(dir.path().join("absent.json")).expect("no file");
+        assert_eq!(empty.members_not_known(), PairingMembersNotKnown::default());
+    }
+
+    /// Forgetting a pairing drops what its record held that this build does
+    /// not know: the host paired again is a record this build wrote. What
+    /// the file and the other records hold is kept.
+    #[test]
+    fn forgetting_a_pairing_drops_what_its_record_kept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("hosts.json");
+        let with_members = GatewayPeerKeys::ephemeral();
+        let plain = GatewayPeerKeys::ephemeral().pubkey_b64();
+        std::fs::write(
+            &path,
+            a_pairing_file_a_later_build_wrote(&with_members.pubkey_b64(), &plain),
+        )
+        .expect("write the pairing file");
+
+        let mut store = HostPairingStore::load(&path).expect("the file loads");
+        assert!(
+            store
+                .forget(&with_members.pubkey_b64())
+                .expect("a usable key"),
+            "the pairing was there"
+        );
+        store
+            .pair(&verified_for(&with_members, "tcp://10.0.0.7:7801"), 9)
+            .expect("pair the host again");
+        store.save().expect("save");
+
+        let reloaded = HostPairingStore::load(&path).expect("reload");
+        assert_eq!(
+            reloaded.members_not_known(),
+            PairingMembersNotKnown {
+                file: vec!["format_of_a_later_build".to_string()],
+                records: Vec::new(),
+            },
+            "the record paired again holds this build's members only"
+        );
+        let text = std::fs::read_to_string(&path).expect("the saved file");
+        assert!(
+            !text.contains("rotation_mark") && !text.contains("a_member_of_a_later_form"),
+            "{text}"
+        );
+        assert!(
+            text.contains(r#""format_of_a_later_build": {"n": 2}"#),
+            "{text}"
+        );
+    }
+
     #[test]
     fn a_pairing_file_cannot_pin_two_identities_to_one_endpoint() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2250,7 +2617,7 @@ mod tests {
         ]);
         std::fs::write(
             &path,
-            serde_json::to_vec(&HostPairingFileRef { hosts: &hosts }).expect("encode fixture"),
+            serde_json::to_vec(&serde_json::json!({ "hosts": hosts })).expect("encode fixture"),
         )
         .expect("write fixture");
 

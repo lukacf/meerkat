@@ -3007,25 +3007,55 @@ impl UnifiedRuntime {
     }
 
     /// What the load of the paired runtime hosts' file left missing when the
-    /// gateway's keys were installed: the file, with the load's own error,
-    /// when the load was refused, and after it each record of the file that
-    /// does not decode. Empty when the file loaded or was absent, and for a
-    /// gateway that keeps no state root. It only reads: the load's refusal
-    /// stands as it is.
+    /// gateway's keys were installed, or found that this build does not
+    /// know.
+    ///
+    /// When the load was refused: the file, with the load's own error, and
+    /// after it each record of the file that does not decode. When the file
+    /// loaded: the file, when it holds members of its own that this build
+    /// does not know, and after it each record that holds such members, by
+    /// host key, with the members' names. The store keeps those members and
+    /// writes them back unchanged, and this build does not honour them.
+    ///
+    /// Empty when the file loaded with nothing this build does not know, or
+    /// was absent, and for a gateway that keeps no state root. It only
+    /// reads: the load's refusal stands as it is.
     pub(crate) fn runtime_host_pairings_missing_trust(&self) -> Vec<MissingTrust> {
-        let Some(error) = self
-            .remote_host_lifecycle_error
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-        else {
-            return Vec::new();
-        };
         let Some(path) = self.gateway_peer_keys().and_then(|keys| {
             keys.state_root()
                 .map(|root| root.join(crate::runtime::remote_host::HOST_PAIRING_FILE_NAME))
         }) else {
             return Vec::new();
+        };
+        let refused = self
+            .remote_host_lifecycle_error
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(error) = refused else {
+            let Some(lifecycle) = self
+                .remote_host_lifecycle
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+            else {
+                return Vec::new();
+            };
+            let not_known = lifecycle.members_not_known_at_load();
+            let mut kept = Vec::new();
+            if !not_known.file.is_empty() {
+                kept.push(MissingTrust::RuntimeHostPairingsMembersUnknown {
+                    path: path.display().to_string(),
+                    members: not_known.file.clone(),
+                });
+            }
+            kept.extend(not_known.records.iter().map(|(host_key, members)| {
+                MissingTrust::RuntimeHostPairingMembersUnknown {
+                    host_key: host_key.clone(),
+                    members: members.clone(),
+                }
+            }));
+            return kept;
         };
         let mut missing = vec![MissingTrust::RuntimeHostPairingsUnreadable {
             path: path.display().to_string(),
@@ -3954,7 +3984,9 @@ fn length_prefixed(text: &str) -> Option<(&str, &str)> {
     Some((rest.get(..length)?, rest.get(length..)?))
 }
 
-/// One piece of trust a gateway's start found missing.
+/// One piece of trust a gateway's start found missing, or holds and cannot
+/// honour: the two kinds of members a later build wrote into the pairing
+/// file are of the second sort.
 ///
 /// A report only: no start is refused for one, and nothing is repaired,
 /// paired or sent again because of one. Each entry says what the start
@@ -3971,6 +4003,18 @@ pub(crate) enum MissingTrust {
     /// One record of that file does not decode in this build: its host key
     /// as the file writes it, and the decode's own reason.
     RuntimeHostPairingUnreadable { host_key: String, detail: String },
+    /// The file of paired runtime hosts at `path` loaded, and holds members
+    /// of its own, beside its table of hosts, that this build does not
+    /// know: their names. A later build wrote them. This build keeps them
+    /// and writes them back unchanged, and does not honour them.
+    RuntimeHostPairingsMembersUnknown { path: String, members: Vec<String> },
+    /// One record of that file reads, so its pairing is in force, and holds
+    /// members this build does not know: its host key and the members'
+    /// names. Kept and written back unchanged, and not honoured, as above.
+    RuntimeHostPairingMembersUnknown {
+        host_key: String,
+        members: Vec<String>,
+    },
     /// A recorded cross-gateway link this build cannot read, by the key of
     /// its document: its wake contact is not given to its mob. `link` holds
     /// what the key says, when it has the form this build writes.
@@ -3989,6 +4033,10 @@ impl MissingTrust {
             }
             Self::RuntimeHostPairingsUnreadable { .. } => "runtime_host_pairings_unreadable",
             Self::RuntimeHostPairingUnreadable { .. } => "runtime_host_pairing_unreadable",
+            Self::RuntimeHostPairingsMembersUnknown { .. } => {
+                "runtime_host_pairings_members_unknown"
+            }
+            Self::RuntimeHostPairingMembersUnknown { .. } => "runtime_host_pairing_members_unknown",
             Self::CrossGatewayLinkUnreadable { .. } => "cross_gateway_link_unreadable",
         }
     }
@@ -4005,6 +4053,12 @@ impl MissingTrust {
             }
             Self::RuntimeHostPairingUnreadable { host_key, detail } => {
                 serde_json::json!({ "kind": kind, "host_key": host_key, "detail": detail })
+            }
+            Self::RuntimeHostPairingsMembersUnknown { path, members } => {
+                serde_json::json!({ "kind": kind, "path": path, "members": members })
+            }
+            Self::RuntimeHostPairingMembersUnknown { host_key, members } => {
+                serde_json::json!({ "kind": kind, "host_key": host_key, "members": members })
             }
             Self::CrossGatewayLinkUnreadable { key, link } => {
                 let mut entry = serde_json::json!({ "kind": kind, "key": key });
@@ -5155,6 +5209,30 @@ mod tests {
                 "kind": "runtime_host_pairing_unreadable",
                 "host_key": "a-key",
                 "detail": "why",
+            })
+        );
+        assert_eq!(
+            MissingTrust::RuntimeHostPairingsMembersUnknown {
+                path: "/state/runtime-host-pairings.json".to_string(),
+                members: vec!["a_member".to_string()],
+            }
+            .to_json(),
+            serde_json::json!({
+                "kind": "runtime_host_pairings_members_unknown",
+                "path": "/state/runtime-host-pairings.json",
+                "members": ["a_member"],
+            })
+        );
+        assert_eq!(
+            MissingTrust::RuntimeHostPairingMembersUnknown {
+                host_key: "a-key".to_string(),
+                members: vec!["a_member".to_string(), "another".to_string()],
+            }
+            .to_json(),
+            serde_json::json!({
+                "kind": "runtime_host_pairing_members_unknown",
+                "host_key": "a-key",
+                "members": ["a_member", "another"],
             })
         );
         let key = cross_gateway_link_key("ops", "lead", "peer");

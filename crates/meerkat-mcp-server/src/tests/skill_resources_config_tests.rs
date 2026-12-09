@@ -3,12 +3,15 @@
 //!
 //! A session run through `meerkat_run` after the realm declares a resource
 //! has the two read-only skill resource tools and reads what is declared
-//! under each named key. The `meerkat_config` tool does not change the
-//! section, in the realm's own document or in what the realm composes
-//! along its parent chain: which files of the host a skill resource tool
-//! reads is the host's to administer, in the document or through its own
-//! writers, like the entries that launch a process. A write of the tool
-//! that leaves the section as it is still goes through.
+//! under each named key. The `meerkat_config` tool adds nothing to the
+//! section and widens nothing in it, in the realm's own document or in what
+//! the realm composes along its parent chain: which files of the host a
+//! skill resource tool reads is the host's to administer, in the document
+//! or through its own writers, like the entries that launch a process. A
+//! write of the tool that keeps the section, or narrows it, goes through,
+//! as the removal of a launching entry does. What counts is what a skill is
+//! served: a removal after which a skill reads a file it does not read now
+//! is refused as well.
 
 use super::*;
 
@@ -236,13 +239,14 @@ async fn a_realm_declaration_of_skill_resources_is_served_to_a_session_run_after
     );
 }
 
-/// The config tool does not add to, change or take from `skills.resources`:
-/// a patch and a full replace that would are refused as invalid params
+/// The config tool adds nothing to `skills.resources` and widens nothing in
+/// it: a patch and a full replace that would are refused as invalid params
 /// with the typed refusal of a section the host administers, and nothing
-/// is written. A write that restates the section as the host stored it is
-/// not refused for it.
+/// is written. A write that keeps what the section grants goes through,
+/// restated as it is stored or written in another order, and so does one
+/// that narrows it; what the tool took away it does not put back.
 #[tokio::test]
-async fn the_config_tool_does_not_add_or_change_a_skill_resource_declaration() {
+async fn the_config_tool_does_not_add_or_widen_a_skill_resource_declaration() {
     let plugin = Plugin::new();
     let llm = Arc::new(ToolCallScriptLlmClient::default());
     let state = server(&llm).await;
@@ -323,16 +327,21 @@ async fn the_config_tool_does_not_add_or_change_a_skill_resource_declaration() {
         ))
         .await,
     );
-    assert_eq!(config_tool_get(&state).await, declared);
-
-    // Taking a declaration away is a change of the section as well.
-    let narrowed = json!({ "skills": [Plugin::key("alpha")], "shared_documents": [] });
+    let mut another = plugin.resources();
+    another["shared_documents"]
+        .as_array_mut()
+        .expect("shared documents")
+        .push(json!({
+            "plugin_root": plugin.root,
+            "document": "docs/glossary.md",
+            "skills": [Plugin::key("alpha")],
+        }));
     refused(
-        "a patch that takes a declaration away",
+        "a patch that declares one more shared document",
         Box::pin(handle_tools_call(
             &state,
             "meerkat_config",
-            &json!({ "action": "patch", "patch": { "skills": { "resources": narrowed } } }),
+            &json!({ "action": "patch", "patch": { "skills": { "resources": another } } }),
         ))
         .await,
     );
@@ -365,6 +374,67 @@ async fn the_config_tool_does_not_add_or_change_a_skill_resource_declaration() {
         after["config"]["skills"]["resources"],
         plugin.resources(),
         "the host's declaration is as it was"
+    );
+
+    // The same grants written in another order are no wider.
+    let mut reordered = plugin.resources();
+    reordered["shared_documents"][0]["skills"] = json!([Plugin::key("beta"), Plugin::key("alpha")]);
+    Box::pin(handle_tools_call(
+        &state,
+        "meerkat_config",
+        &json!({ "action": "patch", "patch": { "skills": { "resources": reordered } } }),
+    ))
+    .await
+    .expect("a patch that grants the same in another order goes through");
+
+    // Narrowing goes through, as the removal of a launching entry does:
+    // the shared document is taken away, and `alpha` keeps its own
+    // resources.
+    let narrowed = json!({ "skills": [Plugin::key("alpha")], "shared_documents": [] });
+    Box::pin(handle_tools_call(
+        &state,
+        "meerkat_config",
+        &json!({ "action": "patch", "patch": { "skills": { "resources": narrowed } } }),
+    ))
+    .await
+    .expect("a patch that takes a declaration away goes through");
+    let narrowed_envelope = config_tool_get(&state).await;
+    assert_eq!(
+        narrowed_envelope["config"]["skills"]["resources"], narrowed,
+        "the section is stored as narrowed"
+    );
+
+    // What the tool took away it does not put back: that is a widening.
+    refused(
+        "a patch that puts the removed declaration back",
+        Box::pin(handle_tools_call(
+            &state,
+            "meerkat_config",
+            &json!({
+                "action": "patch",
+                "patch": { "skills": { "resources": plugin.resources() } },
+            }),
+        ))
+        .await,
+    );
+    assert_eq!(config_tool_get(&state).await, narrowed_envelope);
+
+    // Narrowing to nothing: the section is no longer answered.
+    Box::pin(handle_tools_call(
+        &state,
+        "meerkat_config",
+        &json!({
+            "action": "patch",
+            "patch": { "skills": { "resources": { "skills": [], "shared_documents": [] } } },
+        }),
+    ))
+    .await
+    .expect("a patch that takes every declaration away goes through");
+    assert!(
+        config_tool_get(&state).await["config"]["skills"]
+            .get("resources")
+            .is_none(),
+        "a section that declares nothing is not answered"
     );
 }
 
@@ -430,6 +500,199 @@ async fn the_config_tool_does_not_change_the_skill_resources_a_realm_composes() 
     .expect("a parent edge to a realm that declares nothing commits");
     let committed = std::fs::read_to_string(&team_document).unwrap();
     assert!(committed.contains("parent = \"plain\""), "{committed}");
+}
+
+/// What a realm composes may be narrowed through the tool as its own
+/// section may: a parent edge moved from a realm that declares skill
+/// resources to one that declares none takes the declaration out of force,
+/// and commits.
+#[tokio::test]
+async fn the_config_tool_may_narrow_the_skill_resources_a_realm_composes() {
+    let temp = tempfile::tempdir().unwrap();
+    let team_text = "[realm.team]\nparent = \"library\"\n";
+    let library_text = format!(
+        "[realm.library]\n\n[skills.resources]\nskills = [{{ source_uuid = \"{SOURCE}\", \
+         skill_name = \"alpha\" }}]\n"
+    );
+    let plain_text = "[realm.plain]\n\nmax_tokens = 512\n";
+    let (state, team_document) = config_state_over_realm_documents(
+        &temp,
+        &[
+            ("library", library_text.as_str()),
+            ("plain", plain_text),
+            ("team", team_text),
+        ],
+        "team",
+    )
+    .await;
+
+    Box::pin(handle_tools_call(
+        &state,
+        "meerkat_config",
+        &json!({"action": "patch", "patch": {"realm": {"team": {"parent": "plain"}}}}),
+    ))
+    .await
+    .expect("a parent edge that takes a declaration out of force commits");
+    let committed = std::fs::read_to_string(&team_document).unwrap();
+    assert!(committed.contains("parent = \"plain\""), "{committed}");
+
+    // The edge back would bring the declaration into force again.
+    let refusal = Box::pin(handle_tools_call(
+        &state,
+        "meerkat_config",
+        &json!({"action": "patch", "patch": {"realm": {"team": {"parent": "library"}}}}),
+    ))
+    .await
+    .expect_err("the edge back to the declaring realm is refused");
+    assert_eq!(refusal.code, -32602, "{}", refusal.message);
+    assert_eq!(
+        refusal.data,
+        Some(json!({"type": "confinement_administration_required"})),
+        "{}",
+        refusal.message
+    );
+    assert_eq!(std::fs::read_to_string(&team_document).unwrap(), committed);
+}
+
+/// What counts is what a skill is served, not how many declarations a
+/// document holds. Of two shared documents that give one skill one listed
+/// name for two files, the later one is not served; a write that removes
+/// the earlier one would bring the later one into force, so the skill
+/// would read a file it does not read now. That removal is refused, in the
+/// realm's own document and in what the realm composes; removing the one
+/// that is not served goes through.
+#[tokio::test]
+async fn the_config_tool_refuses_a_removal_that_brings_a_declaration_into_force() {
+    let shared = |plugin_root: &str| {
+        json!({
+            "plugin_root": plugin_root,
+            "document": "docs/conventions.md",
+            "skills": [Plugin::key("alpha")],
+        })
+    };
+    let shared_toml = |plugin_root: &str| {
+        format!(
+            "[[skills.resources.shared_documents]]\nplugin_root = \"{plugin_root}\"\ndocument = \
+             \"docs/conventions.md\"\nskills = [{{ source_uuid = \"{SOURCE}\", skill_name = \
+             \"alpha\" }}]\n"
+        )
+    };
+    let refused = |what: &str, result: Result<Value, ToolCallError>| {
+        let refusal = result.expect_err(what);
+        assert_eq!(refusal.code, -32602, "{what}: {}", refusal.message);
+        assert_eq!(
+            refusal.data,
+            Some(json!({"type": "confinement_administration_required"})),
+            "{what}: {}",
+            refusal.message
+        );
+        assert!(
+            refusal.message.contains("skills.resources")
+                && refusal.message.contains("nothing was written"),
+            "{what}: {}",
+            refusal.message
+        );
+    };
+
+    // The realm's own document, written by hand, holds both: the one under
+    // `/opt/first` is served, the one under `/opt/second` is not.
+    let temp = tempfile::tempdir().unwrap();
+    let team_text = format!(
+        "[realm.team]\n\n{}\n{}",
+        shared_toml("/opt/first"),
+        shared_toml("/opt/second")
+    );
+    let (state, team_document) =
+        config_state_over_realm_documents(&temp, &[("team", team_text.as_str())], "team").await;
+    let before = config_tool_get(&state).await;
+
+    // While the document holds a declaration the source refuses, a write
+    // of another key is refused with the typed data of that declaration.
+    let wrong = Box::pin(handle_tools_call(
+        &state,
+        "meerkat_config",
+        &json!({"action": "patch", "patch": {"max_tokens": 2048}}),
+    ))
+    .await
+    .expect_err("a document that holds a refused declaration takes no other write");
+    assert_eq!(wrong.code, -32602, "{}", wrong.message);
+    assert_eq!(
+        wrong.data,
+        Some(json!({
+            "type": "skill_resource_declaration_refused",
+            "key": "skills.resources.shared_documents[1]",
+            "reason": "listing_name_taken",
+        })),
+        "{}",
+        wrong.message
+    );
+
+    refused(
+        "a patch that removes the served declaration",
+        Box::pin(handle_tools_call(
+            &state,
+            "meerkat_config",
+            &json!({
+                "action": "patch",
+                "patch": {"skills": {"resources": {"shared_documents": [shared("/opt/second")]}}},
+            }),
+        ))
+        .await,
+    );
+    assert_eq!(
+        std::fs::read_to_string(&team_document).unwrap(),
+        team_text,
+        "the realm document keeps its bytes"
+    );
+    assert_eq!(config_tool_get(&state).await, before);
+
+    Box::pin(handle_tools_call(
+        &state,
+        "meerkat_config",
+        &json!({
+            "action": "patch",
+            "patch": {"skills": {"resources": {"shared_documents": [shared("/opt/first")]}}},
+        }),
+    ))
+    .await
+    .expect("a patch that removes the declaration that is not served goes through");
+
+    // The same through the chain: the parent's declaration is served, the
+    // realm's own is not, and an edge away from the parent would bring the
+    // realm's own into force.
+    let temp = tempfile::tempdir().unwrap();
+    let library_text = format!("[realm.library]\n\n{}", shared_toml("/opt/first"));
+    let team_text = format!(
+        "[realm.team]\nparent = \"library\"\n\n{}",
+        shared_toml("/opt/second")
+    );
+    let plain_text = "[realm.plain]\n\nmax_tokens = 512\n";
+    let (state, team_document) = config_state_over_realm_documents(
+        &temp,
+        &[
+            ("library", library_text.as_str()),
+            ("plain", plain_text),
+            ("team", team_text.as_str()),
+        ],
+        "team",
+    )
+    .await;
+    let before = config_tool_get(&state).await;
+    refused(
+        "a parent edge away from the realm whose declaration is served",
+        Box::pin(handle_tools_call(
+            &state,
+            "meerkat_config",
+            &json!({"action": "patch", "patch": {"realm": {"team": {"parent": "plain"}}}}),
+        ))
+        .await,
+    );
+    assert_eq!(
+        std::fs::read_to_string(&team_document).unwrap(),
+        team_text,
+        "the realm document keeps its bytes"
+    );
+    assert_eq!(config_tool_get(&state).await, before);
 }
 
 /// A full replace through the tool may state the section as declaring

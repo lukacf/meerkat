@@ -6,11 +6,12 @@
  */
 
 // Type-only import (erased at runtime — no module cycle).
-import type { ToolArtifactRef, ToolHandler } from "./models.js";
+import type { ToolArtifactRef, ToolDiscovery, ToolHandler } from "./models.js";
 import {
   parseToolArtifactRef,
   toolArtifactRefToWire,
   validateToolArtifactRef,
+  validateToolDiscovery,
 } from "./models.js";
 // errors.ts imports nothing, so this runtime import adds no cycle.
 import { ContractMismatchError } from "./errors.js";
@@ -3697,6 +3698,12 @@ export interface ExternalToolDef {
   readonly inputSchema: Record<string, unknown>;
   /** Installed artifact this handler came from; verified by the gateway. */
   readonly artifact?: ToolArtifactRef;
+  /**
+   * Whether the tool may wait behind the member's deferred tool catalog
+   * (`"deferred"`) or is sent with every request (`"inline"`). Absent: unsaid,
+   * and the gateway sends the tool with every request.
+   */
+  readonly discovery?: ToolDiscovery;
 }
 
 export function parseExternalToolDef(raw: unknown): ExternalToolDef {
@@ -3706,9 +3713,13 @@ export function parseExternalToolDef(raw: unknown): ExternalToolDef {
     description: String(d.description ?? ""),
     inputSchema: asRecord(d.input_schema),
   };
-  return d.artifact !== undefined && d.artifact !== null
-    ? { ...tool, artifact: parseToolArtifactRef(d.artifact) }
-    : tool;
+  const withArtifact: ExternalToolDef =
+    d.artifact !== undefined && d.artifact !== null
+      ? { ...tool, artifact: parseToolArtifactRef(d.artifact) }
+      : tool;
+  return d.discovery !== undefined && d.discovery !== null
+    ? { ...withArtifact, discovery: d.discovery as ToolDiscovery }
+    : withArtifact;
 }
 
 export function externalToolDefToDict(
@@ -3720,6 +3731,7 @@ export function externalToolDefToDict(
     input_schema: tool.inputSchema,
   };
   if (tool.artifact !== undefined) out.artifact = toolArtifactRefToWire(tool.artifact);
+  if (tool.discovery !== undefined) out.discovery = validateToolDiscovery(tool.discovery);
   return out;
 }
 
@@ -3796,6 +3808,12 @@ export interface AgentBuildDraftToolOptions {
   inputSchema?: Record<string, unknown>;
   /** Installed artifact this handler came from; verified by the gateway. */
   artifact?: ToolArtifactRef;
+  /**
+   * `"deferred"` lets the tool wait behind the member's deferred tool
+   * catalog; without it the tool is sent with every request, as before. Only
+   * the options form takes it.
+   */
+  discovery?: ToolDiscovery;
 }
 
 export interface AgentBuildDraft {
@@ -3888,6 +3906,7 @@ export function parseAgentBuildDraft(raw: unknown): AgentBuildDraft {
       const description = options.description ?? "";
       const inputSchema = options.inputSchema ?? { type: "object" };
       const artifact = options.artifact;
+      const discovery = options.discovery;
       if (typeof name !== "string") {
         throw new TypeError(
           `tool name must be a string, got ${typeof name}: ${String(name)}`,
@@ -3899,13 +3918,19 @@ export function parseAgentBuildDraft(raw: unknown): AgentBuildDraft {
         );
       }
       // Build and validate the replacement first: a refused registration
-      // leaves the previous definition, artifact and handler untouched.
-      const replacement: ExternalToolDef =
+      // leaves the previous definition, artifact, discovery and handler
+      // untouched.
+      const described: ExternalToolDef =
         artifact !== undefined
           ? { name, description, inputSchema, artifact: validateToolArtifactRef(artifact) }
           : { name, description, inputSchema };
+      const replacement: ExternalToolDef =
+        discovery !== undefined
+          ? { ...described, discovery: validateToolDiscovery(discovery) }
+          : described;
       // Registering a name again replaces its definition wholesale: a
-      // registration without an artifact never inherits the previous one's.
+      // registration without an artifact never inherits the previous one's,
+      // nor its discovery.
       const existing = externalTools.findIndex((tool) => tool.name === name);
       if (existing >= 0) externalTools.splice(existing, 1);
       externalTools.push(replacement);

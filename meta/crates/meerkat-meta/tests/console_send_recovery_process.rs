@@ -768,11 +768,12 @@ fn a_candidate_startup_leaves_an_interrupted_console_send_for_the_authoritative_
     boot_c.shutdown_and_reap();
 }
 
-/// The frames retention keeps however old they are, as a condition on a
-/// row of the Console store.
-const KEPT_BY_RETENTION: &str = "((kind = 'user_input' AND source_kind = 'send') \
-     OR kind IN ('mcp_app', 'private_reply', 'console_log_pruned', 'identity_respawned', \
-                 'identity_retired', 'identity_reset', 'identity_deleted'))";
+/// Frame kinds a turn leaves in the Console store that retention removes
+/// once they are old, as a condition on a row of that store. A sample of
+/// the kinds the rule names, not the rule.
+const REMOVED_BY_RETENTION: &str = "kind IN ('text_delta', 'text_complete', 'run_started', \
+     'run_completed', 'turn_started', 'turn_completed', 'runtime_notice_snapshot', \
+     'assistant_history_snapshot')";
 
 /// One number read from the Console store under `state`. None while the
 /// store cannot be read.
@@ -785,29 +786,61 @@ fn console_store_number(state: &Path, sql: &str) -> Option<i64> {
     connection.query_row(sql, [], |row| row.get(0)).ok()
 }
 
-/// The keys of the frames the Console store under `state` holds, read once
-/// the gateway exited.
-fn console_frame_keys(state: &Path) -> Vec<String> {
+/// A frame of the Console store as a comparison holds it: its cursor, key,
+/// time, kind, status, version and payload.
+type ConsoleFrameRow = (i64, String, i64, String, String, i64, String);
+
+/// The frames the Console store under `state` holds, in cursor order, read
+/// once the gateway exited.
+fn console_frame_rows(state: &Path) -> Vec<ConsoleFrameRow> {
     let connection = rusqlite::Connection::open_with_flags(
         state.join("meta_console.sqlite3"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .expect("open the Console store read-only");
     let mut statement = connection
-        .prepare("SELECT dedupe_key FROM console_frames ORDER BY cursor_seq")
-        .expect("prepare the key query");
+        .prepare(
+            "SELECT cursor_seq, dedupe_key, timestamp_ms, kind, status, frame_version, \
+             payload_json FROM console_frames ORDER BY cursor_seq",
+        )
+        .expect("prepare the frame query");
     statement
-        .query_map([], |row| row.get(0))
-        .expect("query the keys")
-        .collect::<Result<Vec<String>, _>>()
-        .expect("read the keys")
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+            ))
+        })
+        .expect("query the frames")
+        .collect::<Result<Vec<ConsoleFrameRow>, _>>()
+        .expect("read the frames")
+}
+
+/// The number a candidate's census line gives for `would_remove`, once the
+/// line is in `lines`.
+fn census_would_remove(lines: &[String]) -> Option<i64> {
+    let line = lines
+        .iter()
+        .find(|line| line.contains("candidate launch census") && line.contains("would_remove="))?;
+    let number = line.split("would_remove=").nth(1)?;
+    number
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .ok()
 }
 
 /// A launch that declares a console log retention removes the frames older
 /// than it and keeps the send's record. A candidate launch over the same
 /// state, with the same retention, removes none: its startup census counts
 /// what the authoritative launch will remove, and every frame the store
-/// held is still there when it exits.
+/// held is there as it was when it exits, with no record of a run.
 #[test]
 fn a_console_log_retention_removes_old_frames_and_a_candidate_launch_removes_none() {
     const HOUR_MS: i64 = 60 * 60 * 1_000;
@@ -863,19 +896,21 @@ fn a_console_log_retention_removes_old_frames_and_a_candidate_launch_removes_non
             )
             .expect("the newest aged frame")
     };
-    let old_removable = format!(
+    let old_of_a_removed_kind = format!(
         "SELECT COUNT(*) FROM console_frames \
-         WHERE timestamp_ms < {aged_before_ms} AND NOT {KEPT_BY_RETENTION}"
+         WHERE timestamp_ms < {aged_before_ms} AND {REMOVED_BY_RETENTION}"
     );
-    let removable = console_store_number(state.path(), &old_removable).expect("read the store");
-    assert!(removable > 0, "the turn left rows retention removes");
+    assert!(
+        console_store_number(state.path(), &old_of_a_removed_kind).expect("read the store") > 0,
+        "the turn left rows retention removes"
+    );
     let sends = send_frame_statuses(state.path());
     assert_eq!(
         sends.len(),
         1,
         "the store holds the send's record: {sends:?}"
     );
-    let held = console_frame_keys(state.path());
+    let held = console_frame_rows(state.path());
 
     // Boot B, a candidate with a retention of one hour: it counts and
     // removes nothing.
@@ -890,28 +925,42 @@ fn a_console_log_retention_removes_old_frames_and_a_candidate_launch_removes_non
             "console_log": retention
         }),
     );
+    let mut would_remove = None;
     let census = eventually(SETTLE_TIMEOUT, || {
-        candidate.stderr.lock().is_ok_and(|lines| {
-            lines.iter().any(|line| {
-                line.contains("candidate launch census")
-                    && line.contains(&format!("would_remove={removable}"))
-            })
-        })
+        would_remove = candidate
+            .stderr
+            .lock()
+            .ok()
+            .and_then(|lines| census_would_remove(&lines));
+        would_remove.is_some()
     });
     assert!(
         census,
-        "the candidate's census counts the {removable} frames\n{}",
+        "the candidate logs its census\n{}",
         candidate.stderr_tail()
+    );
+    let would_remove = would_remove.expect("asserted above");
+    assert!(
+        would_remove > 0,
+        "the census counts frames the authoritative launch will remove"
     );
     candidate.shutdown_and_reap();
     drop(candidate);
-    let after_candidate = console_frame_keys(state.path());
-    for key in &held {
+    let recorded = "SELECT COUNT(*) FROM console_frames WHERE kind = 'console_log_pruned'";
+    let after_candidate = console_frame_rows(state.path());
+    for frame in &held {
         assert!(
-            after_candidate.contains(key),
-            "the candidate removed the frame {key}"
+            after_candidate.contains(frame),
+            "the candidate removed or changed the frame {} ({})",
+            frame.1,
+            frame.3
         );
     }
+    assert_eq!(
+        console_store_number(state.path(), recorded),
+        Some(0),
+        "the candidate leaves no record of a run"
+    );
 
     // Boot C, authoritative with the same retention: its first run removes
     // the old rows and leaves its record.
@@ -922,7 +971,6 @@ fn a_console_log_retention_removes_old_frames_and_a_candidate_launch_removes_non
         None,
         &json!({ "console_log": retention }),
     );
-    let recorded = "SELECT COUNT(*) FROM console_frames WHERE kind = 'console_log_pruned'";
     assert!(
         eventually(SETTLE_TIMEOUT, || {
             console_store_number(state.path(), recorded).is_some_and(|records| records > 0)
@@ -933,9 +981,9 @@ fn a_console_log_retention_removes_old_frames_and_a_candidate_launch_removes_non
     boot_c.shutdown_and_reap();
     drop(boot_c);
     assert_eq!(
-        console_store_number(state.path(), &old_removable),
+        console_store_number(state.path(), &old_of_a_removed_kind),
         Some(0),
-        "no row older than the retention is left but what retention keeps"
+        "no row of a removed kind that is older than the retention is left"
     );
     assert_eq!(
         console_store_number(
@@ -943,8 +991,18 @@ fn a_console_log_retention_removes_old_frames_and_a_candidate_launch_removes_non
             "SELECT json_extract(payload_json, '$.removed') FROM console_frames \
              WHERE kind = 'console_log_pruned' ORDER BY cursor_seq LIMIT 1",
         ),
-        Some(removable),
-        "the record counts what the run removed"
+        Some(would_remove),
+        "the record counts what the run removed, which is what the candidate counted"
+    );
+    let left: Vec<i64> = console_frame_rows(state.path())
+        .into_iter()
+        .map(|frame| frame.0)
+        .collect();
+    let gone = held.iter().filter(|frame| !left.contains(&frame.0)).count();
+    assert_eq!(
+        i64::try_from(gone).ok(),
+        Some(would_remove),
+        "as many of the frames the store held are gone"
     );
     assert_eq!(
         send_frame_statuses(state.path()),

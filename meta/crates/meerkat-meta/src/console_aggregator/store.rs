@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
 use super::retention::{
-    CONSOLE_LOG_PRUNED_FRAME_KIND, ConsoleLogPrune, ConsoleLogPruned, SEND_RECORD_FRAME_KIND,
+    CONSOLE_LOG_PRUNED_FRAME_KIND, ConsoleLogPrune, ConsoleLogPruned, SEND_RECORD_FRAME_KIND, Walk,
     WalkedFrame, marker_payload, retention_keeps, retention_keeps_kind, walk_old_end,
 };
 use super::types::{
@@ -654,13 +654,14 @@ pub trait ConsoleLogStore: Send + Sync {
     /// An opaque witness that existing frame provenance and cursor positions
     /// have not been replaced or removed. Appending rows may preserve it, and
     /// so may removing superseded delta rows
-    /// ([`Self::compact_message_deltas`]) and removing frames by age
-    /// ([`Self::remove_frames_older_than`]). No prefix reuse depends on a
-    /// delta row. A prefix read that still names a frame removed by age does
-    /// not store that frame again, which is what the session-history
-    /// projection's cutoff asks of a fresh read too; were the witness to
-    /// change with every retention run, every member's next history pass
-    /// would read all of that member's frames again.
+    /// ([`Self::compact_message_deltas`]): no prefix reuse depends on a
+    /// delta row. A removal of frames by age
+    /// ([`Self::remove_frames_older_than`]) replaces it, at every step that
+    /// removes a frame: a session-history pass keeps a reading of a member's
+    /// frames between two passes (the last snapshot of each kind among it),
+    /// and a reading that outlived the frames it names would answer for
+    /// frames that are gone. So every member's next pass after such a step
+    /// reads that member's frames once from the first that is left.
     /// Stores without this guarantee return None, disabling prefix reuse.
     async fn history_prefix_revision(&self) -> ConsoleLogResult<Option<String>> {
         Ok(None)
@@ -715,12 +716,19 @@ pub trait ConsoleLogStore: Send + Sync {
     /// such frame that is not older. The frames of every mob the log holds
     /// are walked. No cursor is given out again.
     ///
+    /// The newest frame of each mob beside the default one is kept too,
+    /// whatever its kind and age: the end of that mob's cursors does not
+    /// move back, so a reader of that mob who holds the cursor of a removed
+    /// frame is answered. (The default mob's end is the run's record.)
+    ///
     /// A step with a record ([`ConsoleLogPrune::marker`]) removes, and in
     /// the same transaction adds what it removed to the run's one record, a
     /// frame of the default mob under the record's key: written by the
     /// first step that removes a frame, updated by each later step of the
-    /// run. A step without a record is a census: it removes nothing and
-    /// answers what a removal would take.
+    /// run. A step that removed a frame replaces the prefix witness
+    /// ([`Self::history_prefix_revision`]) before any other reader of the
+    /// log comes in. A step without a record is a census: it removes
+    /// nothing, replaces nothing and answers what a removal would take.
     ///
     /// The answer ([`ConsoleLogPruned`]) says how many frames went, by kind,
     /// whether the step ended on its limit, the cursor the walk ended at
@@ -1444,6 +1452,15 @@ impl ConsoleLogStore for InMemoryConsoleLogStore {
             .state
             .lock()
             .map_err(|_| boxed_error("console log lock poisoned"))?;
+        // The newest frame of each mob beside the default one stays: the
+        // end of that mob's cursors does not move back.
+        let mut newest_of_the_other_mobs: BTreeMap<&str, u64> = BTreeMap::new();
+        for (seq, frame) in &state.frames {
+            if let Some(mob) = self.default_mob.stored(frame.mob_id.as_ref()) {
+                newest_of_the_other_mobs.insert(mob, *seq);
+            }
+        }
+        let ends: BTreeSet<u64> = newest_of_the_other_mobs.into_values().collect();
         let walk = walk_old_end(
             state
                 .frames
@@ -1455,7 +1472,7 @@ impl ConsoleLogStore for InMemoryConsoleLogStore {
                     seq: *seq,
                     timestamp_ms: frame.timestamp_ms,
                     kind: frame.kind.as_str(),
-                    kept: retention_keeps(frame),
+                    kept: ends.contains(seq) || retention_keeps(frame),
                 }),
             prune,
         );
@@ -1466,9 +1483,15 @@ impl ConsoleLogStore for InMemoryConsoleLogStore {
         for (seq, _) in &walk.remove {
             remove_in_memory_frame(&mut state, *seq);
         }
+        // Frames went: no reading of a member's frames made before this step
+        // stands ([`ConsoleLogStore::history_prefix_revision`]). Replaced
+        // under the lock the removal was made under, so no reader sees the
+        // log without them under the witness it had.
+        if !walk.remove.is_empty() {
+            state.prefix_revision = uuid::Uuid::new_v4();
+        }
         // The run's one record: written by the first step that removes a
-        // frame, and updated by every later step of the run. The prefix
-        // revision stands: see [`ConsoleLogStore::history_prefix_revision`].
+        // frame, and updated by every later step of the run.
         if let Some(seq) = state.dedupe_to_seq.get(&marker.dedupe_key).copied() {
             if let Some(record) = state.frames.get_mut(&seq) {
                 record.payload =
@@ -1723,7 +1746,9 @@ where
 pub struct SqliteConsoleLogStore {
     conn: Arc<Mutex<Connection>>,
     watermarks: Arc<Mutex<HashMap<(String, String), String>>>,
-    prefix_revision: Mutex<uuid::Uuid>,
+    /// Shared with the work a blocking thread runs for this store: a
+    /// retention step replaces it while it holds the connection.
+    prefix_revision: Arc<Mutex<uuid::Uuid>>,
     /// Database file path; `:memory:` for in-memory stores (where the
     /// per-operation fence guard degrades to a no-op).
     db_path: PathBuf,
@@ -2208,6 +2233,42 @@ fn ensure_mob_keyed(conn: &mut Connection) -> ConsoleLogResult<()> {
 const NEWEST_OF_THE_DEFAULT_MOB: &str =
     "SELECT cursor_seq FROM console_frames WHERE {mob} = '' ORDER BY cursor_seq DESC LIMIT 1";
 
+/// The cursor of the newest frame of each mob the log behind `conn` holds
+/// beside the default mob: the frames a retention step keeps so that the
+/// end of each such mob's cursors does not move back. A log without the mob
+/// column holds no frame of another mob. Each mob is found by a seek of the
+/// index of one mob's frames in cursor order, so the cost follows the
+/// number of mobs and not the number of frames.
+///
+/// The statement names the mob column outright, so it is prepared only
+/// once the log is seen to have it; a caller holds the log in a
+/// transaction, and a log never loses the column.
+fn newest_of_the_other_mobs(conn: &Connection) -> ConsoleLogResult<BTreeSet<u64>> {
+    if !mob_keyed(conn) {
+        return Ok(BTreeSet::new());
+    }
+    let mut statement = conn
+        .prepare_cached(
+            "WITH RECURSIVE other_mobs(mob) AS (
+                 SELECT MIN(mob_id) FROM console_frames WHERE mob_id > ''
+                 UNION ALL
+                 SELECT (SELECT MIN(mob_id) FROM console_frames
+                         WHERE mob_id > other_mobs.mob)
+                 FROM other_mobs WHERE other_mobs.mob IS NOT NULL
+             )
+             SELECT (SELECT MAX(cursor_seq) FROM console_frames
+                     WHERE mob_id = other_mobs.mob)
+             FROM other_mobs WHERE other_mobs.mob IS NOT NULL",
+        )
+        .map_err(into_boxed)?;
+    let ends = statement
+        .query_map([], |row| row.get::<_, Option<i64>>(0))
+        .map_err(into_boxed)?
+        .collect::<rusqlite::Result<Vec<Option<i64>>>>()
+        .map_err(into_boxed)?;
+    Ok(ends.into_iter().flatten().map(|seq| seq as u64).collect())
+}
+
 /// The frame's mob column as a statement names it on a log without the
 /// column: the empty mob, the value every frame of such a log has, written
 /// as an expression that names the column. While `console_frames` has no
@@ -2292,7 +2353,7 @@ impl SqliteConsoleLogStore {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             watermarks: Arc::new(Mutex::new(watermarks)),
-            prefix_revision: Mutex::new(uuid::Uuid::new_v4()),
+            prefix_revision: Arc::new(Mutex::new(uuid::Uuid::new_v4())),
             db_path,
             dedupe_durability,
             default_mob: BoundDefaultMob::default(),
@@ -2462,7 +2523,7 @@ impl SqliteConsoleLogStore {
     /// is `db_path` ([`ConsoleLogStore::remove_frames_older_than`]). The
     /// whole step runs on the thread that calls this: the fence, the wait
     /// for the connection, the look at the log's version, the walk, the
-    /// removals and the run's record.
+    /// removals, the run's record and the new prefix witness.
     ///
     /// A step that removes takes the log's write lock before it reads, and
     /// waits for it as any write does: what it walks is then what it
@@ -2470,9 +2531,14 @@ impl SqliteConsoleLogStore {
     /// transaction that read first and wrote afterwards would be refused
     /// as soon as another connection held that lock or had committed since
     /// the read. A census only reads.
+    ///
+    /// A step that removed a frame replaces `prefix_revision` after its
+    /// commit and before it gives the connection back, so no reader of the
+    /// log sees it without those frames under the witness it had.
     fn remove_step(
         conn: &Mutex<Connection>,
         db_path: &Path,
+        prefix_revision: &Mutex<uuid::Uuid>,
         prune: &ConsoleLogPrune,
     ) -> ConsoleLogResult<ConsoleLogPruned> {
         let after = prune
@@ -2492,57 +2558,57 @@ impl SqliteConsoleLogStore {
             conn.transaction()
         }
         .map_err(into_boxed)?;
+        // The newest frame of each mob beside the default one stays: the
+        // end of that mob's cursors does not move back.
+        let ends = newest_of_the_other_mobs(&tx)?;
         // The walk reads a frame's cursor, time and kind, which a row holds
         // before its payload, and what wrote the frame only where the kind
-        // is the send record's, the one kind decided by it: no payload of a
-        // frame that stays is read. One row past the walk's limit says
-        // whether the log goes on. The frames of every mob are walked: the
-        // statement names no mob.
-        let mut rows = tx
-            .prepare_cached(
-                "SELECT cursor_seq, timestamp_ms, kind,
-                        CASE WHEN kind = ?3 THEN source_kind END
-                 FROM console_frames WHERE cursor_seq > ?1
-                 ORDER BY cursor_seq ASC LIMIT ?2",
-            )
-            .map_err(into_boxed)?;
-        let walked: Vec<(u64, u64, String, Option<String>)> = rows
-            .query_map(
-                params![
+        // is the send record's, the one kind decided by it (that column
+        // lies behind the payload in the row). It reads rows until the walk
+        // ends and none after: the limit is one row past the most a step
+        // walks, the row that says whether the log goes on. The frames of
+        // every mob are walked: the statement names no mob.
+        let mut walk = Walk::default();
+        {
+            let mut statement = tx
+                .prepare_cached(
+                    "SELECT cursor_seq, timestamp_ms, kind,
+                            CASE WHEN kind = ?3 THEN source_kind END
+                     FROM console_frames WHERE cursor_seq > ?1
+                     ORDER BY cursor_seq ASC LIMIT ?2",
+                )
+                .map_err(into_boxed)?;
+            let mut rows = statement
+                .query(params![
                     after,
                     prune.walk_limit().saturating_add(1) as i64,
                     SEND_RECORD_FRAME_KIND
-                ],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)? as u64,
-                        row.get::<_, i64>(1)? as u64,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, Option<String>>(3)?,
-                    ))
-                },
-            )
-            .map_err(into_boxed)?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(into_boxed)?;
-        drop(rows);
-        let walk = walk_old_end(
-            walked
-                .iter()
-                .map(|(seq, timestamp_ms, kind, source)| WalkedFrame {
-                    seq: *seq,
-                    timestamp_ms: *timestamp_ms,
-                    kind: kind.as_str(),
-                    kept: retention_keeps_kind(
-                        kind,
+                ])
+                .map_err(into_boxed)?;
+            while let Some(row) = rows.next().map_err(into_boxed)? {
+                let seq = row.get::<_, i64>(0).map_err(into_boxed)? as u64;
+                let timestamp_ms = row.get::<_, i64>(1).map_err(into_boxed)? as u64;
+                let kind = row.get::<_, String>(2).map_err(into_boxed)?;
+                let source = row.get::<_, Option<String>>(3).map_err(into_boxed)?;
+                let kept = ends.contains(&seq)
+                    || retention_keeps_kind(
+                        &kind,
                         source
                             .as_deref()
                             .map(ConsoleFrameSourceKind::from_str)
                             .as_ref(),
-                    ),
-                }),
-            prune,
-        );
+                    );
+                let frame = WalkedFrame {
+                    seq,
+                    timestamp_ms,
+                    kind: &kind,
+                    kept,
+                };
+                if !walk.look(&frame, prune) {
+                    break;
+                }
+            }
+        }
         let mut pruned = walk.pruned(prune);
         let Some(marker) = &prune.marker else {
             // A census: the transaction read, and ends with nothing written.
@@ -2562,8 +2628,7 @@ impl SqliteConsoleLogStore {
         }
         // The run's one record: written by the first step that removes a
         // frame, and updated by every later step of the run, in the
-        // transaction that removes. The prefix revision stands: see
-        // [`ConsoleLogStore::history_prefix_revision`].
+        // transaction that removes.
         let earlier = tx
             .query_row(
                 "SELECT payload_json FROM console_frames WHERE dedupe_key = ?1",
@@ -2617,6 +2682,14 @@ impl SqliteConsoleLogStore {
             None => false,
         };
         tx.commit().map_err(into_boxed)?;
+        // Frames went: no reading of a member's frames made before this step
+        // stands. Replaced while the step still holds the connection.
+        if !walk.remove.is_empty() {
+            *prefix_revision
+                .lock()
+                .map_err(|_| boxed_error("console prefix revision lock poisoned"))? =
+                uuid::Uuid::new_v4();
+        }
         if recorded {
             pruned.marker = select_frame_by_dedupe(&conn, "", &marker.dedupe_key)?;
         }
@@ -3260,11 +3333,14 @@ impl ConsoleLogStore for SqliteConsoleLogStore {
     ) -> ConsoleLogResult<ConsoleLogPruned> {
         // A step waits for the log's one connection and then reads and
         // removes up to a thousand rows on it: work for a blocking thread,
-        // as a page read is.
+        // as a page read is. The step replaces the prefix witness itself,
+        // while it holds the connection.
         let conn = Arc::clone(&self.conn);
         let db_path = self.db_path.clone();
+        let prefix_revision = Arc::clone(&self.prefix_revision);
         let prune = prune.clone();
-        on_a_blocking_thread(move || Self::remove_step(&conn, &db_path, &prune)).await
+        on_a_blocking_thread(move || Self::remove_step(&conn, &db_path, &prefix_revision, &prune))
+            .await
     }
 
     async fn clear_frames(&self) -> ConsoleLogResult<()> {

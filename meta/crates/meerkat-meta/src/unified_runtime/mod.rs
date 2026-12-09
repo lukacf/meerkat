@@ -3068,10 +3068,11 @@ impl UnifiedRuntime {
     /// Declare how long this runtime's console log keeps the frames
     /// retention removes (see
     /// [`ConsoleLogRetention`](crate::console_aggregator::ConsoleLogRetention)):
-    /// the console projection removes older frames from the old end of the
-    /// log, at its start and then every hour. A runtime that declares none
-    /// keeps every frame. A candidate launch removes nothing and logs once
-    /// how many frames the authoritative launch will remove.
+    /// the console projection removes older removable frames from the old
+    /// end of the log, at its start and then every hour. A runtime that
+    /// declares none keeps every frame. A candidate launch removes nothing:
+    /// it reads the old end of the log once and logs how many frames the
+    /// first step of the authoritative launch's run will remove.
     ///
     /// Refused when the console log store the runtime holds cannot remove
     /// frames by age

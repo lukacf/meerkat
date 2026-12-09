@@ -6,20 +6,28 @@
 //!
 //! # What goes, and when
 //!
-//! One rule says what a run never removes ([`retention_keeps`]): the frames
-//! a person looks back for stay (a send record, a private reply, an agent
-//! lifecycle record, an app locator and the record of each earlier run).
-//! Every other frame is removable.
+//! One rule says what a run may remove ([`retention_keeps`]): a frame of a
+//! kind this release names as removable (the live agent events, the
+//! transcript rows and snapshots the console reads from a session's
+//! history, the console's update and gap markers, a temporary member's
+//! spawn and retirement, memory events). Every other frame stays, however
+//! old: the frames a person looks back for (a send record, a private reply,
+//! an agent lifecycle record, an app locator and the record of each earlier
+//! run), and every frame of a kind this release does not name. A later
+//! release may write a frame it wants kept; a gateway of this release that
+//! is started over its log with a retention still declared removes none of
+//! them. The newest frame of each mob the gateway hosts beside its own
+//! stays too, so the end of that mob's cursors never moves back.
 //!
 //! A run removes from the old end of the log. It walks the frames in the
 //! order they were stored, steps over the kept ones, removes each removable
 //! frame that is older than the retention, and stops at the first removable
 //! frame that is not. So a frame is removed once it, and every removable
 //! frame stored before it, is older than the retention. A frame's time is
-//! never later than the moment it was stored, so every frame is gone at the
-//! latest one retention after it was stored, and never earlier than one
-//! retention after its own time. A transcript row stored late with an older
-//! time stays up to one retention after it was stored.
+//! never later than the moment it was stored, so a removable frame is gone
+//! at the first run after one retention since it was stored, and never
+//! earlier than one retention after its own time. A transcript row stored
+//! late with an older time stays up to one retention after it was stored.
 //!
 //! The walk needs no index on the frames' time and reads nothing of what
 //! stays: a run's work is in proportion to what it removes. A frame stamped
@@ -29,7 +37,12 @@
 //!
 //! The session-history projection holds itself to the same cutoff
 //! ([`history_cutoff_ms`]), so a transcript row a run removed is not stored
-//! again.
+//! again. A step that removes frames replaces the log's prefix witness
+//! ([`ConsoleLogStore::history_prefix_revision`]): a pass keeps a reading
+//! of a member's frames between two passes (the last snapshot of each kind
+//! among it), and a reading that outlived the frames it names would answer
+//! for frames that are gone. The next pass of each session therefore reads
+//! that member's frames once from the first that is left.
 //!
 //! # The record of a run
 //!
@@ -50,7 +63,6 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::store::{ConsoleLogResult, ConsoleLogStore};
-use super::thread::PRIVATE_REPLY_FRAME_KIND;
 use super::types::{
     ConsoleCursor, ConsoleFrame, ConsoleFrameSourceKind, ConsoleTimelineEvent, ConsoleTimelineMode,
     ConsoleTimelineWindowQuery,
@@ -61,40 +73,62 @@ use super::{AggregatorInner, MetaConsoleAggregator};
 pub const CONSOLE_LOG_PRUNED_FRAME_KIND: &str = "console_log_pruned";
 
 /// The frame kind of a console send's record. A transcript row of what a
-/// person wrote has the same kind and is no send record: the record is the
-/// frame the send wrote ([`ConsoleFrameSourceKind::Send`]).
+/// person wrote, and the live event of it, have the same kind and are no
+/// send record: the record is the frame the send wrote
+/// ([`ConsoleFrameSourceKind::Send`]).
 pub(super) const SEND_RECORD_FRAME_KIND: &str = "user_input";
 
-/// The frame kind of an app locator.
-const APP_LOCATOR_FRAME_KIND: &str = "mcp_app";
-
-/// The live event kinds that record an agent's lifecycle: respawned,
-/// retired, reset, deleted.
-const AGENT_LIFECYCLE_EVENT_KINDS: [&str; 4] = [
-    "identity_respawned",
-    "identity_retired",
-    "identity_reset",
-    "identity_deleted",
+/// The frame kinds of the console's own making that retention removes once
+/// they are old. With the agent event kinds this release names
+/// ([`meerkat_contracts::KNOWN_AGENT_EVENT_TYPES`]) and a frame of the send
+/// record's kind that no send wrote, these are the removable frames
+/// ([`retention_keeps_kind`]). A frame of any other kind stays: the kinds
+/// retention keeps by name (a private reply, an agent lifecycle record, an
+/// app locator, the record of a run) are simply not here, and neither is a
+/// kind this release does not know.
+const REMOVABLE_CONSOLE_FRAME_KINDS: [&str; 28] = [
+    // Rows the session-history projection writes under a kind of its own.
+    "assistant_message",
+    "assistant_image",
+    "system_notice",
+    // The two history snapshots: each is replaced by the next.
+    "runtime_notice_snapshot",
+    "assistant_history_snapshot",
+    // Update markers and gap markers.
+    "frame_updated",
+    "replay_unavailable",
+    // What the console adds to a turn's rows.
+    "interaction_started",
+    "message_delivery_failed",
+    // The spawn and the retirement of a temporary member.
+    "member_spawned",
+    "member_retired",
+    // Memory events (`crate::memory::events`).
+    "memory.conflict.signal",
+    "memory.write.quarantined",
+    "memory.taint.transition",
+    "memory.record.promoted",
+    "memory.promotion.pending_gate",
+    "memory.dream.started",
+    "memory.dream.completed",
+    "memory.dream.skipped",
+    "memory.quarantine.verdict",
+    "memory.quarantine.release_blocked",
+    "memory.budget.denied",
+    "memory.harvest.completed",
+    "memory.distill.timed_out",
+    "memory.hygiene.proposed",
+    "memory.hygiene.applied",
+    "memory.hygiene.blocked",
+    "memory.hygiene.skipped",
 ];
 
-/// The frame kinds retention keeps whatever wrote the frame. A frame of the
-/// send record's kind ([`SEND_RECORD_FRAME_KIND`]) is the one frame decided
-/// by what wrote it; a frame of any other kind is removable
-/// ([`retention_keeps_kind`]).
-const KEPT_FRAME_KINDS: [&str; 7] = [
-    APP_LOCATOR_FRAME_KIND,
-    PRIVATE_REPLY_FRAME_KIND,
-    CONSOLE_LOG_PRUNED_FRAME_KIND,
-    AGENT_LIFECYCLE_EVENT_KINDS[0],
-    AGENT_LIFECYCLE_EVENT_KINDS[1],
-    AGENT_LIFECYCLE_EVENT_KINDS[2],
-    AGENT_LIFECYCLE_EVENT_KINDS[3],
-];
-
-/// The version of the rule that says what retention keeps
-/// ([`retention_keeps`]). A run's record names the rule its walk kept by:
+/// The version of the rule that says what retention removes
+/// ([`retention_keeps`]). A run's record names the rule its walk went by:
 /// a start walks on from a record's cursor only when the record names this
-/// rule, so a release that keeps other frames walks the old end again.
+/// rule. A release that names more kinds as removable raises it, and so
+/// walks the old end again: the frames of those kinds that earlier walks
+/// stepped over lie before every recorded cursor.
 const KEEP_RULE: u64 = 1;
 
 /// The most frames one step of a run removes: one transaction of the log.
@@ -104,8 +138,9 @@ const RETENTION_STEP_FRAMES: usize = 1_000;
 /// long run of kept frames ends and says that more remains.
 const WALKED_PER_REMOVED: usize = 16;
 
-/// The pause between two steps of one run: the log is free for every other
-/// writer and reader in between.
+/// The shortest pause between two steps of one run. A pause is as long as
+/// the step before it took and never shorter than this, so the log is free
+/// for every other writer and reader for at least half of a run.
 const RETENTION_STEP_PAUSE: Duration = Duration::from_millis(10);
 
 /// How often a launch that removes runs its retention.
@@ -223,8 +258,9 @@ impl std::error::Error for ConsoleLogRetentionError {}
 pub enum ConsoleLogRetentionMode {
     /// The launch speaks for its composition: its runs remove.
     Remove,
-    /// A candidate launch: its runs remove nothing and count what the
-    /// authoritative launch will remove.
+    /// A candidate launch: its one run removes nothing. It reads the old
+    /// end of the log once and counts what the first step of the
+    /// authoritative launch's run will remove.
     CensusOnly,
 }
 
@@ -390,14 +426,26 @@ pub struct ConsoleLogRetentionRun {
     pub removed_by_kind: BTreeMap<String, u64>,
     /// The run's record in the log. None when the run removed nothing.
     pub marker: Option<ConsoleFrame>,
-    /// A candidate launch's count of the frames the authoritative launch
-    /// will remove. None on a launch that removes.
+    /// A candidate launch's count of the frames the first step of the
+    /// authoritative launch's run will remove: its census is that one step
+    /// and no more. None on a launch that removes.
     pub would_remove: Option<u64>,
+    /// A candidate launch's census ended on its limit: further frames would
+    /// go after the ones it counted. False on a launch that removes.
+    pub would_remove_more: bool,
 }
 
-/// Whether retention keeps `frame` however old it is: a send record, a
-/// private reply, an agent lifecycle record, an app locator and the record
-/// of a retention run. Every other frame is removable.
+/// Whether retention keeps `frame` however old it is. A run removes only a
+/// frame of a kind this release names as removable: a live agent event, a
+/// transcript row or a snapshot the console read from a session's history,
+/// an update or gap marker, a temporary member's spawn or retirement, a
+/// memory event. Every other frame is kept: a send record, a private
+/// reply, an agent lifecycle record, an app locator, the record of a
+/// retention run, and a frame of any kind this release does not name.
+///
+/// A store keeps one more frame, which this rule does not see: the newest
+/// frame of each mob beside the default one
+/// ([`ConsoleLogStore::remove_frames_older_than`]).
 #[must_use]
 pub fn retention_keeps(frame: &ConsoleFrame) -> bool {
     retention_keeps_kind(&frame.kind, Some(&frame.source.kind))
@@ -405,13 +453,19 @@ pub fn retention_keeps(frame: &ConsoleFrame) -> bool {
 
 /// [`retention_keeps`] by a frame's kind and what wrote it. Only a frame of
 /// the send record's kind is decided by what wrote it, so a store reads the
-/// source of no other frame and passes None for it. A frame of the send
-/// record's kind whose source is not given is kept.
+/// source of no other frame and passes None for it. Such a frame is
+/// removable when the live event stream or the session-history projection
+/// wrote it, and kept otherwise: the send's own record, and a frame whose
+/// source is not given or is none this release knows.
 pub(super) fn retention_keeps_kind(kind: &str, source: Option<&ConsoleFrameSourceKind>) -> bool {
     if kind == SEND_RECORD_FRAME_KIND {
-        return source.is_none_or(|source| *source == ConsoleFrameSourceKind::Send);
+        return !matches!(
+            source,
+            Some(ConsoleFrameSourceKind::ConsoleEvent | ConsoleFrameSourceKind::SessionHistory)
+        );
     }
-    KEPT_FRAME_KINDS.contains(&kind)
+    !(REMOVABLE_CONSOLE_FRAME_KINDS.contains(&kind)
+        || meerkat_contracts::KNOWN_AGENT_EVENT_TYPES.contains(&kind))
 }
 
 /// One frame as the walk of a step sees it.
@@ -435,9 +489,40 @@ pub(super) struct Walk {
     pub(super) held_before: Option<u64>,
     /// The walk ended on a limit ([`ConsoleLogPruned::more`]).
     pub(super) more: bool,
+    /// How many frames the walk has gone past.
+    looked_at: usize,
 }
 
 impl Walk {
+    /// Look at the next frame of the log, in the order the frames were
+    /// stored. False: the walk ends before this frame, and no further frame
+    /// is read for it.
+    pub(super) fn look(&mut self, frame: &WalkedFrame<'_>, prune: &ConsoleLogPrune) -> bool {
+        if self.looked_at == prune.walk_limit() {
+            self.more = true;
+            return false;
+        }
+        if !frame.kept {
+            if frame.timestamp_ms > prune.now_ms {
+                // Stepped over: the next run begins before it and looks at
+                // it again.
+                self.held_before.get_or_insert(frame.seq.saturating_sub(1));
+            } else if frame.timestamp_ms >= prune.cutoff_ms {
+                // The first removable frame that is not yet old: the walk
+                // ends before it, whatever lies behind it.
+                return false;
+            } else if self.remove.len() == prune.limit {
+                self.more = true;
+                return false;
+            } else {
+                self.remove.push((frame.seq, frame.kind.to_string()));
+            }
+        }
+        self.walked_to = Some(frame.seq);
+        self.looked_at += 1;
+        true
+    }
+
     /// The cursor the next run walks on after, and whether it is held
     /// ([`ConsoleLogPruned::walked_through`], [`ConsoleLogPruned::held`]).
     pub(super) fn walked_through(&self, prune: &ConsoleLogPrune) -> (Option<ConsoleCursor>, bool) {
@@ -475,37 +560,18 @@ impl Walk {
 }
 
 /// Walk `frames`, the log's frames after the step's cursor in the order they
-/// were stored, and decide the step. Both bundled stores decide by this one
-/// walk.
+/// were stored, and decide the step ([`Walk::look`]). Both bundled stores
+/// decide by this one walk; it takes no frame from `frames` past the one it
+/// ends before.
 pub(super) fn walk_old_end<'a>(
     frames: impl Iterator<Item = WalkedFrame<'a>>,
     prune: &ConsoleLogPrune,
 ) -> Walk {
     let mut walk = Walk::default();
-    // `walked` counts the frames looked at before this one: every frame the
-    // loop goes past is one of them.
-    for (walked, frame) in frames.enumerate() {
-        if walked == prune.walk_limit() {
-            walk.more = true;
+    for frame in frames {
+        if !walk.look(&frame, prune) {
             break;
         }
-        if !frame.kept {
-            if frame.timestamp_ms > prune.now_ms {
-                // Stepped over: the next run begins before it and looks at
-                // it again.
-                walk.held_before.get_or_insert(frame.seq.saturating_sub(1));
-            } else if frame.timestamp_ms >= prune.cutoff_ms {
-                // The first removable frame that is not yet old: the walk
-                // ends before it, whatever lies behind it.
-                break;
-            } else if walk.remove.len() == prune.limit {
-                walk.more = true;
-                break;
-            } else {
-                walk.remove.push((frame.seq, frame.kind.to_string()));
-            }
-        }
-        walk.walked_to = Some(frame.seq);
     }
     walk
 }
@@ -761,6 +827,7 @@ impl MetaConsoleAggregator {
             removed_by_kind: BTreeMap::new(),
             marker: None,
             would_remove: None,
+            would_remove_more: false,
         };
         let removes = declared.mode == ConsoleLogRetentionMode::Remove;
         let first = if removes {
@@ -785,26 +852,30 @@ impl MetaConsoleAggregator {
             ConsoleLogPrune::census(cutoff_ms, now_ms, RETENTION_STEP_FRAMES)
         };
         let mut step = first.after(start);
-        let mut counted = 0_u64;
         loop {
+            // The step's own time, on the runtime's clock: the pause that
+            // follows is as long.
+            let began = tokio::time::Instant::now();
             let done = store.remove_frames_older_than(&step).await?;
-            if removes {
-                run.removed = run.removed.saturating_add(done.removed);
-                for (kind, count) in &done.removed_by_kind {
-                    *run.removed_by_kind.entry(kind.clone()).or_default() += count;
-                }
-                if done.marker.is_some() {
-                    run.marker.clone_from(&done.marker);
-                }
-                // A candidate's walk removes nothing, so what it walked
-                // through is not what a removing walk may begin after.
-                if !state.keep_walk_start(clears, done.walked_through.clone()) {
-                    // The timeline was cleared under the run: what it
-                    // walked names no frame of the log that follows.
-                    break;
-                }
-            } else {
-                counted = counted.saturating_add(done.removed);
+            let took = began.elapsed();
+            if !removes {
+                // A candidate launch reads the old end once: its census is
+                // this one step, however long the log.
+                run.would_remove = Some(done.removed);
+                run.would_remove_more = done.more;
+                break;
+            }
+            run.removed = run.removed.saturating_add(done.removed);
+            for (kind, count) in &done.removed_by_kind {
+                *run.removed_by_kind.entry(kind.clone()).or_default() += count;
+            }
+            if done.marker.is_some() {
+                run.marker.clone_from(&done.marker);
+            }
+            if !state.keep_walk_start(clears, done.walked_through.clone()) {
+                // The timeline was cleared under the run: what it walked
+                // names no frame of the log that follows.
+                break;
             }
             if !done.more {
                 break;
@@ -819,7 +890,10 @@ impl MetaConsoleAggregator {
                 break;
             }
             step = step.following(&done);
-            tokio::time::sleep(RETENTION_STEP_PAUSE).await;
+            // Every other reader and writer of the log has it for at least
+            // as long as the step held it: half of a run, however slow the
+            // disk under the log.
+            tokio::time::sleep(took.max(RETENTION_STEP_PAUSE)).await;
         }
         if removes {
             if let Some(record) = &run.marker {
@@ -840,15 +914,16 @@ impl MetaConsoleAggregator {
                     });
             }
         } else {
-            run.would_remove = Some(counted);
             // One line, at the level of the other censuses of a candidate
             // launch.
             tracing::warn!(
-                would_remove = counted,
+                would_remove = run.would_remove.unwrap_or(0),
+                more = run.would_remove_more,
                 through_ms = cutoff_ms,
                 retention_ms = declared.retention.retention_ms(),
                 "candidate launch census: the console log retention removes nothing here; the \
-                 authoritative launch will remove these frames"
+                 authoritative launch will remove these frames in the first step of its run, \
+                 and further frames after them where more is true"
             );
         }
         Ok(Some(run))

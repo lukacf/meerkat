@@ -1035,6 +1035,10 @@ async fn a_candidate_launch_removes_nothing_and_counts_what_will_go() -> TestRes
     assert_eq!(run.removed, 0);
     assert_eq!(run.marker, None);
     assert_eq!(run.would_remove, Some(seeded.old_removable.len() as u64));
+    assert!(
+        !run.would_remove_more,
+        "the one step reached the end of what is old"
+    );
     assert_eq!(dump_every_table(&path), before);
     Ok(())
 }
@@ -1788,6 +1792,10 @@ async fn a_candidate_launch_takes_its_census_in_one_step() -> TestResult {
         run.would_remove,
         Some(1_000),
         "it counts what the first step of a removing run takes"
+    );
+    assert!(
+        run.would_remove_more,
+        "and says that further frames would go after them"
     );
     assert_eq!(run.removed, 0);
     assert_eq!(stored(store.as_ref()).await?.len(), 1_100);

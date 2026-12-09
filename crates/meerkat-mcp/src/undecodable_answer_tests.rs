@@ -1647,12 +1647,13 @@ async fn a_json_body_that_names_no_request_fails_its_call_as_before() {
 }
 
 /// The events the stream of a transport hands on of an event stream with
-/// the body `body`, served over a real socket.
+/// the body `body`, served over a real socket; an error when the stream
+/// hands on one.
 async fn handed_on(
     body: String,
     state: ProtectedMetadataState,
     legacy: bool,
-) -> Vec<sse_stream::Sse> {
+) -> Result<Vec<sse_stream::Sse>, String> {
     use futures::StreamExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/events", listener.local_addr().unwrap());
@@ -1673,17 +1674,19 @@ async fn handed_on(
     events
         .into_iter()
         .collect::<Result<_, _>>()
-        .expect("no event of the stream is an error")
+        .map_err(|error| format!("the stream handed on an error: {error:?}"))
 }
 
 /// What a stream hands on where the stream itself or the protocol library is
 /// the next to decode a message event: on a streamable HTTP stream, and on
 /// either stream once its connection has sent protected metadata. An answer
-/// that uses a reserved key is handed on as the fixed error for its request,
-/// an event that uses one and names no request is not handed on, and an
-/// answer that uses none is handed on as the message it is. (On a legacy SSE
-/// stream without protected metadata the transport asks for itself before it
-/// decodes; the rows above run that.)
+/// that uses a reserved key is handed on as the fixed error for its request.
+/// Of an event that uses one and names no request, nothing of the data is
+/// handed on. An answer that uses none is handed on as the message it is.
+/// Each of the three events is handed on under its own id, so the stream's
+/// resumption cursor moves as it did before. (On a legacy SSE stream without
+/// protected metadata the transport asks for itself before it decodes; the
+/// rows above run that.)
 #[tokio::test]
 async fn a_stream_hands_on_no_message_event_that_uses_a_reserved_key_where_it_is_decoded_next() {
     let (keyed_id, plain_id) = (json!(7), json!(8));
@@ -1694,9 +1697,15 @@ async fn a_stream_hands_on_no_message_event_that_uses_a_reserved_key_where_it_is
         .expect("the table has the line")
         .1;
     let plain = plain_answer(&plain_id, "kept");
+    let event_ids = ["first", "second", "third"];
     let mut body = String::new();
-    for line in [&keyed_answer, &names_no_request, &plain] {
-        body.push_str("event: message\ndata: ");
+    for (event_id, line) in event_ids
+        .into_iter()
+        .zip([&keyed_answer, &names_no_request, &plain])
+    {
+        body.push_str("event: message\nid: ");
+        body.push_str(event_id);
+        body.push_str("\ndata: ");
         body.push_str(&String::from_utf8_lossy(line));
         body.push_str("\n\n");
     }
@@ -1724,18 +1733,56 @@ async fn a_stream_hands_on_no_message_event_that_uses_a_reserved_key_where_it_is
         ),
     ];
     for (stream, state, legacy) in streams {
-        let messages: Vec<Value> = handed_on(body.clone(), state, legacy)
+        let events = handed_on(body.clone(), state, legacy)
             .await
-            .into_iter()
-            .map(|event| serde_json::from_str(event.data.as_deref().unwrap_or_default()).unwrap())
+            .unwrap_or_else(|error| panic!("{stream}: {error}"));
+        let handed_on_ids: Vec<&str> = events
+            .iter()
+            .map(|event| event.id.as_deref().unwrap_or_default())
             .collect();
-        assert_eq!(messages.len(), 2, "{stream}: {messages:?}");
-        assert_eq!(fixed_error(&messages[0], &keyed_id), Ok(()), "{stream}");
-        assert_eq!(messages[1]["id"], plain_id, "{stream}");
+        assert_eq!(handed_on_ids, event_ids, "{stream}");
+        let message = |event: &sse_stream::Sse| -> Value {
+            serde_json::from_str(event.data.as_deref().unwrap_or_default())
+                .unwrap_or_else(|error| panic!("{stream}: {error}"))
+        };
         assert_eq!(
-            messages[1]["result"]["content"][0]["text"], "kept",
+            fixed_error(&message(&events[0]), &keyed_id),
+            Ok(()),
             "{stream}"
         );
+        assert_eq!(events[1].data, None, "{stream}");
+        let kept = message(&events[2]);
+        assert_eq!(kept["id"], plain_id, "{stream}");
+        assert_eq!(kept["result"]["content"][0]["text"], "kept", "{stream}");
+    }
+}
+
+/// On every road of this part, an answer that only mentions the reserved
+/// namespace (in a string value, in a longer key, in a shorter key, in the
+/// text of a content entry) uses no reserved key, and is delivered as the
+/// answer it is.
+#[tokio::test]
+async fn an_answer_that_only_mentions_the_reserved_namespace_is_delivered_on_every_road() {
+    let args = json!({});
+    for road in [
+        Road::EventStream,
+        Road::JsonBody,
+        Road::LegacySse,
+        Road::LegacySseOtherKind,
+    ] {
+        let connection = http_connection(road).await;
+        for (name, _) in answers_that_only_mention_the_namespace(&json!(0)) {
+            let delivered = tokio::time::timeout(AT_ONCE, connection.call_tool(name, &args)).await;
+            let Ok(Ok(blocks)) = delivered else {
+                panic!("{road:?} {name}: {delivered:?}");
+            };
+            let shown = format!("{blocks:?}");
+            assert!(
+                shown.contains("$serde_json::private"),
+                "{road:?} {name}: {shown}"
+            );
+        }
+        let _ = tokio::time::timeout(LIMIT, connection.close()).await;
     }
 }
 

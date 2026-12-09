@@ -39,6 +39,8 @@ them.
 
 - **Readers of `tool_catalog_search` results (behavior change, not measured by the gate):** `tool_catalog_search` answers permitted tools only. A tool the session's tool filters do not allow, or that a closed tool grant gate holds back, has no row in a search and is not counted in `total_matches`. Such a tool used to be returned with its name, its description and the status `blocked_by_filter`; that status is no longer produced, and neither the name nor the description of such a tool is in a search result (for a gated tool, the description could be read there before a grant and no longer can). The deferred-catalog notice and its typed delta do not offer a tool the filters do not allow: it is not announced as available, a tool that was never offered is never named, and a tool that was announced, is still deferred and is later disallowed is reported once as no longer available, as a tool its source dropped is. A search whose tool scope cannot be read names no entry: it returns no result and `temporarily_unavailable` as its `empty_result_status`, the same for every query, where it returned one row per deferrable entry. Tool load and call behaviour is unchanged: a load of such a tool is refused (`not_filterable`) and a call of it is refused by the session's tool policy, as before. The filters are the session's standing ones (the tools its model can use, an inherited ceiling, the launch tool policy, a staged filter). A single turn's overlay is not one of them, and neither the search, the notice nor the load consults it: in a turn whose overlay blocks a deferred tool, a search still finds the tool, the notice still offers it and a load made in that turn is accepted, while no request of that turn carries the tool's definition and a call of it in that turn answers `access_denied`. A reader of search results that looked for a `blocked_by_filter` row to learn that a tool is denied finds no row now; read a denial from the host's own tool policy.
 
+- **Rust hosts matching the MeerkatMachine kernel's `TransitionId` exhaustively:** `meerkat_machine_kernels::generated::meerkat::TransitionId` gains `DestroyUnbound`, after the last variant already published, `ResolveLiveContextAppendAmbiguousRevokedRunning`. No published variant moves. Add an arm for it, or a wildcard. It is the transition a destroy takes for a registration that holds no whole runtime binding (see Fixed).
+
 ### Added
 
 - The exclusivity checker proves fifteen supervisor epoch pairs using known
@@ -685,6 +687,24 @@ them.
   made. A session whose stored row is gone answers "session not found"
   too, and the mob cannot tell the two apart: for such a member the line
   is the INFO one until the member is woken.
+
+- Destroying a session whose runtime registration holds no runtime binding
+  no longer announces a destroyed runtime. `MeerkatMachine` answered
+  `Destroy` with a `RuntimeDestroyed` effect whether or not the registration
+  held a binding, so a registration with no runtime id, or with a runtime id
+  and no fence (what a reset leaves), produced a notice that named an empty
+  runtime id or fence 0. A mob that composes the session received it as
+  `ObserveRuntimeDestroyed` and did not act on it: it matched no live
+  member, or it failed the member's fence check and the refusal was logged
+  as an error. Such a registration is now destroyed without a notice, as it
+  is already retired without one. A registration that holds both its
+  runtime id and its fence announces its destroy as before. A registration
+  that has not initialized was destroyed only with a runtime id; it now
+  needs the fence as well, a difference no transition of the machine can
+  reach, because none leaves an uninitialized registration with a runtime
+  id and no fence. `meerkat-machine-kernels` with the opt-in `test-oracle`
+  feature refused a destroy in these states with an evaluation error and
+  now gives the generated authority's answer.
 
 - Mob work-submission refusal guards no longer overlap when a request names
   a stale session and the member is retiring or lacks a delivery route.

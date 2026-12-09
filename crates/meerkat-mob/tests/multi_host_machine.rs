@@ -1263,6 +1263,8 @@ fn host_generation_recovery_takes_the_maximum_in_every_recovery_phase() {
             let other = host_id("independent-host");
             let mut state = MobMachineAuthority::new().state().clone();
             state.lifecycle_phase = phase;
+            // A stopped snapshot must carry the stop admission hold.
+            state.member_run_starts_held = phase == MobPhase::Stopped;
             state
                 .host_binding_generation_highwater
                 .insert(host.clone(), logged);

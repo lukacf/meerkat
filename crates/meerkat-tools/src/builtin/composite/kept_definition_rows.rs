@@ -367,6 +367,71 @@ fn a_changed_model_list_shows_in_the_model_switch_definition() {
     }
 }
 
+/// A builtin that is registered under a name twice, each registration with
+/// a description of its own. No constructor or registration method does
+/// this.
+struct TwiceRegistered(&'static str);
+
+const TWICE: &str = "twice_registered";
+
+#[async_trait]
+impl BuiltinTool for TwiceRegistered {
+    fn name(&self) -> &'static str {
+        TWICE
+    }
+
+    fn def(&self) -> ToolDef {
+        ToolDef::new(
+            self.name(),
+            self.0,
+            json!({"type": "object", "properties": {}, "required": []}),
+        )
+    }
+
+    fn default_enabled(&self) -> bool {
+        true
+    }
+
+    async fn call(&self, _args: Value) -> Result<ToolOutput, BuiltinToolError> {
+        Ok(ToolOutput::Json(json!({})))
+    }
+}
+
+/// Two tools under one name are both listed, each with its own definition,
+/// as they were: only the tool that owns a name is listed with a kept
+/// definition.
+#[test]
+fn a_second_tool_of_a_name_is_listed_with_its_own_definition() {
+    let registrations = ["The first registration.", "The second registration."];
+    let mut composite = composite();
+    for description in registrations {
+        composite
+            .dispatcher
+            .builtin_tools
+            .push(Arc::new(TwiceRegistered(description)));
+    }
+    composite.dispatcher.allowed_tools.insert(TWICE.to_string());
+
+    for listing in 1..=3 {
+        let in_catalog: Vec<String> = composite
+            .dispatcher
+            .tool_catalog()
+            .iter()
+            .filter(|entry| entry.tool.name == TWICE)
+            .map(|entry| entry.tool.description.clone())
+            .collect();
+        let in_tools: Vec<String> = composite
+            .dispatcher
+            .tools()
+            .iter()
+            .filter(|tool| tool.name == TWICE)
+            .map(|tool| tool.description.clone())
+            .collect();
+        assert_eq!(in_catalog, registrations, "catalogue listing {listing}");
+        assert_eq!(in_tools, registrations, "tool listing {listing}");
+    }
+}
+
 /// Every registration change builds the definitions again, once: nothing
 /// built for an earlier registration is listed after it.
 #[test]

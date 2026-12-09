@@ -221,30 +221,42 @@ fn a_condition_host_that_comes_and_goes_shows_in_the_next_listing() {
     assert_eq!(create(&tools.scoped), without_host);
 }
 
-/// Wrapped tools that build their definitions at every listing, and
-/// remember each one they handed out.
+/// Wrapped tools that build their definitions at every listing, each
+/// stating which listing it was built at, and remember each one they
+/// handed out.
 #[derive(Default)]
 struct RebuildingTools {
     handed_out: Mutex<Vec<Weak<ToolDef>>>,
 }
 
+impl RebuildingTools {
+    const IN_ONE_LISTING: usize = 2;
+
+    /// The definition of `name` as listing number `listing` builds it.
+    fn definition(name: &str, listing: usize) -> ToolDef {
+        ToolDef::new(
+            name,
+            format!("Built at listing {listing}."),
+            json!({"type": "object", "properties": {}, "required": []}),
+        )
+    }
+
+    /// How many listings these tools have made.
+    fn listings(&self) -> usize {
+        self.handed_out.lock().unwrap().len() / Self::IN_ONE_LISTING
+    }
+}
+
 #[async_trait]
 impl AgentToolDispatcher for RebuildingTools {
     fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+        let mut handed_out = self.handed_out.lock().unwrap();
+        let listing = handed_out.len() / Self::IN_ONE_LISTING + 1;
         let tools: Vec<Arc<ToolDef>> = [CREATE, "meerkat_schedule_list"]
             .into_iter()
-            .map(|name| {
-                Arc::new(ToolDef::new(
-                    name,
-                    "Built at every listing.",
-                    json!({"type": "object", "properties": {}, "required": []}),
-                ))
-            })
+            .map(|name| Arc::new(Self::definition(name, listing)))
             .collect();
-        self.handed_out
-            .lock()
-            .unwrap()
-            .extend(tools.iter().map(Arc::downgrade));
+        handed_out.extend(tools.iter().map(Arc::downgrade));
         tools.into()
     }
 
@@ -255,7 +267,7 @@ impl AgentToolDispatcher for RebuildingTools {
 
 /// Nothing is kept of a wrapped definition that is listed no more: over
 /// wrapped tools that build theirs at every listing, each listing shows
-/// what is built from that listing's definitions, and afterwards the
+/// what is built from that listing's own definitions, and afterwards the
 /// adapter holds on to the definitions of one listing at most.
 #[test]
 fn nothing_is_kept_of_a_wrapped_definition_that_is_listed_no_more() {
@@ -264,21 +276,25 @@ fn nothing_is_kept_of_a_wrapped_definition_that_is_listed_no_more() {
         Arc::clone(&wrapped) as Arc<dyn AgentToolDispatcher>,
         SessionId::new(),
     );
-    let in_one_listing = wrapped.tools().len();
+    let assert_built_from_the_latest = |shown: &[Arc<ToolDef>], when: &str| {
+        let listing = wrapped.listings();
+        assert_eq!(shown.len(), RebuildingTools::IN_ONE_LISTING, "{when}");
+        for tool in shown {
+            let built =
+                current_session_tool_def(&RebuildingTools::definition(tool.name.as_str(), listing));
+            assert_eq!(as_json(tool), as_json(&built), "{when}");
+        }
+    };
 
     for listing in 1..=LISTINGS {
         let catalog = scoped.tool_catalog();
+        let in_catalog: Vec<Arc<ToolDef>> = catalog
+            .iter()
+            .map(|entry| Arc::clone(&entry.tool))
+            .collect();
+        assert_built_from_the_latest(&in_catalog, &format!("catalogue listing {listing}"));
         let tools = scoped.tools();
-        assert_eq!(catalog.len(), in_one_listing, "listing {listing}");
-        assert_eq!(tools.len(), in_one_listing, "listing {listing}");
-        for tool in catalog.iter().map(|entry| &entry.tool).chain(tools.iter()) {
-            let built = current_session_tool_def(&ToolDef::new(
-                tool.name.clone(),
-                "Built at every listing.",
-                json!({"type": "object", "properties": {}, "required": []}),
-            ));
-            assert_eq!(as_json(tool), as_json(&built), "listing {listing}");
-        }
+        assert_built_from_the_latest(&tools, &format!("tool listing {listing}"));
     }
 
     let handed_out = wrapped.handed_out.lock().unwrap();
@@ -287,9 +303,10 @@ fn nothing_is_kept_of_a_wrapped_definition_that_is_listed_no_more() {
         .filter(|definition| definition.strong_count() > 0)
         .count();
     assert!(
-        still_held <= in_one_listing,
+        still_held <= RebuildingTools::IN_ONE_LISTING,
         "of the {} definitions the wrapped tools handed out, {still_held} are still held; one \
-         listing has {in_one_listing}",
-        handed_out.len()
+         listing has {}",
+        handed_out.len(),
+        RebuildingTools::IN_ONE_LISTING
     );
 }

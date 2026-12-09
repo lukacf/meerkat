@@ -12096,10 +12096,9 @@ fn parse_gateway_runtime_options(
                 }
             }
             _ => {
-                return Err(
-                    "runtime_options.live must be a boolean or an object                      ({enabled?, public_base_url?, seed_max_chars?})"
-                        .to_string(),
-                );
+                return Err("runtime_options.live must be a boolean or an object \
+                     ({enabled?, public_base_url?, seed_max_chars?})"
+                    .to_string());
             }
         };
     }
@@ -24512,6 +24511,12 @@ external_addressable = true
     // member that breaks later is in `meta/status` only.
     let broken_members =
         crate::mob_handle_runtime::broken_member_facts_of(&runtime.mob_handle()).await;
+    // The agents whose stored record this build cannot read, as `meta/status`
+    // names them: Core holds each name reserved and nothing acts on it. Read
+    // from the machine state the mob's actor last published and one read of
+    // their rows, so it builds no member either.
+    let unreadable_identities =
+        crate::mob_handle_runtime::unreadable_identities_of(&runtime.mob_handle()).await;
     let mut init_result = json!({
         "http_base_url": http_base_url,
         // Proxy-facing base the launch advertised through
@@ -24546,6 +24551,20 @@ external_addressable = true
     if !broken_members.is_empty() {
         init_result["broken_members"] =
             crate::unified_runtime::http::broken_members_json(&broken_members);
+    }
+    // Present only when the mob holds an agent whose record this build
+    // cannot read, as in `meta/status`: a start that read every record
+    // writes the result it always wrote. A list Core refused is said to be
+    // unknown, never written as empty. Wire-additive.
+    match &unreadable_identities {
+        Ok(unreadable) if unreadable.is_empty() => {}
+        Ok(unreadable) => {
+            init_result["unreadable_identities"] =
+                crate::unified_runtime::http::unreadable_identities_json(unreadable);
+        }
+        Err(error) => {
+            init_result["unreadable_identities_error"] = Value::String(error.to_string());
+        }
     }
     // The decisions the connection tells its host of without a list are
     // read here, before Ready is published: the list of the open decisions
@@ -24585,6 +24604,23 @@ external_addressable = true
              (`broken_members` in the init result and in `meta/status` names each with its \
              reason)"
         );
+    }
+    // Under the same rule: names only, nothing of what a row says.
+    match &unreadable_identities {
+        Ok(unreadable) if unreadable.is_empty() => {}
+        Ok(unreadable) => tracing::warn!(
+            unreadable_identity_count = unreadable.len(),
+            identities = %crate::unified_runtime::http::unreadable_identity_names_for_log(unreadable),
+            "the mob's start found agents whose stored record this build cannot read: nothing \
+             acts on them until their record reads (`unreadable_identities` in the init result \
+             and in `meta/status` names each)"
+        ),
+        Err(error) => tracing::warn!(
+            %error,
+            "the mob's identity entries could not be listed at ready: whether the mob holds an \
+             agent with a record this build does not read is not known \
+             (`unreadable_identities_error` in the init result)"
+        ),
     }
     // The dispatch loop's one SIGINT/SIGTERM listener, registered before any
     // work is admitted and held across every admission below. A signal that

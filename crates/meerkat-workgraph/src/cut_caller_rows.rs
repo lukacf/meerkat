@@ -539,3 +539,145 @@ fn a_call_cut_before_its_store_write_writes_nothing_and_tells_nothing() {
     let told = observed.recorder.taken();
     assert!(told.is_empty(), "nothing was told: {told:?}");
 }
+
+/// The places that tell of a write, read from the sources.
+///
+/// A notice its caller gives outside a unit is lost with a cut caller, and
+/// a site with no cut row of its own would lose it unseen. The rows above
+/// cut seven kinds of write. This module holds every site to the form.
+///
+/// In the service no notice is given through the caller's own value
+/// (`self.notify_item(`, `self.notify_binding(`): each is given through the
+/// copy a unit is handed (`service.notify_...`), inside that unit. In the
+/// order service the two notices of a step, the item's and the host's of an
+/// order that moved, are given in one function, which is the step's unit.
+///
+/// The sources are read as the formatter leaves them: a unit begins on a
+/// line that holds `.unit(` and ends on the first later line that is `})`
+/// at the same indentation.
+mod the_places_that_tell {
+    const SERVICE: &str = include_str!("service.rs");
+    const SERVICE_TARGETS: &str = include_str!("service/targets.rs");
+    const ORDER_SERVICE: &str = include_str!("order_service.rs");
+
+    /// The lines of `source` that are code, each with its number.
+    fn code(source: &str) -> Vec<(usize, &str)> {
+        source
+            .lines()
+            .enumerate()
+            .map(|(index, line)| (index + 1, line))
+            .filter(|(_, line)| !line.trim_start().starts_with("//"))
+            .collect()
+    }
+
+    fn indentation(line: &str) -> usize {
+        line.len() - line.trim_start().len()
+    }
+
+    /// The line a unit begins on, for a line inside one: the nearest line
+    /// before `at` that holds `.unit(`, with no end of that unit between
+    /// the two.
+    fn unit_around(lines: &[(usize, &str)], at: usize) -> Option<usize> {
+        let before: Vec<&(usize, &str)> = lines.iter().filter(|(number, _)| *number < at).collect();
+        let (begins, begin) = before
+            .iter()
+            .rev()
+            .find(|(_, line)| line.contains(".unit("))
+            .map(|(number, line)| (*number, *line))?;
+        let end = format!("{}}})", " ".repeat(indentation(begin)));
+        let ended = before
+            .iter()
+            .any(|(number, line)| *number > begins && **line == end);
+        (!ended).then_some(begins)
+    }
+
+    /// The notices a service source gives through a unit's copy of the
+    /// service: each with the line its unit begins on.
+    fn told_through_units(name: &str, source: &str) -> Vec<usize> {
+        let lines = code(source);
+        let by_the_caller: Vec<&(usize, &str)> = lines
+            .iter()
+            .filter(|(_, line)| {
+                line.contains("self.notify_item(") || line.contains("self.notify_binding(")
+            })
+            .collect();
+        assert!(
+            by_the_caller.is_empty(),
+            "{name}: a notice is given by the caller's own service value, outside a unit: \
+             {by_the_caller:?}"
+        );
+        lines
+            .iter()
+            .filter(|(_, line)| {
+                line.contains("service.notify_item(") || line.contains("service.notify_binding(")
+            })
+            .map(|(number, line)| {
+                unit_around(&lines, *number).unwrap_or_else(|| {
+                    panic!("{name}:{number}: a notice outside a unit: {}", line.trim())
+                })
+            })
+            .collect()
+    }
+
+    fn units(told: &[usize]) -> usize {
+        let mut units = told.to_vec();
+        units.dedup();
+        units.len()
+    }
+
+    /// Every notice of an item or binding write is given inside a unit:
+    /// sixteen notices of fourteen units in the service, five of four in
+    /// its part for targets.
+    #[test]
+    fn every_notice_of_an_item_write_is_given_inside_a_unit() {
+        let service = told_through_units("service.rs", SERVICE);
+        assert_eq!(
+            (service.len(), units(&service)),
+            (16, 14),
+            "the notices of service.rs and the units that give them: {service:?}"
+        );
+        let targets = told_through_units("service/targets.rs", SERVICE_TARGETS);
+        assert_eq!(
+            (targets.len(), units(&targets)),
+            (5, 4),
+            "the notices of service/targets.rs and the units that give them: {targets:?}"
+        );
+    }
+
+    /// The notices of an order step are given in one function, which the
+    /// order service calls once, inside a unit.
+    #[test]
+    fn the_notices_of_an_order_step_are_given_inside_its_unit() {
+        let lines = code(ORDER_SERVICE);
+        let numbers_of = |what: &str| -> Vec<usize> {
+            lines
+                .iter()
+                .filter(|(_, line)| line.contains(what))
+                .map(|(number, _)| *number)
+                .collect()
+        };
+        let [begins] = numbers_of("async fn committed_step_and_its_notices(")[..] else {
+            panic!("the function that gives a step's notices is declared once");
+        };
+        let ends = lines
+            .iter()
+            .find(|(number, line)| *number > begins && *line == "    }")
+            .map(|(number, _)| *number)
+            .expect("the function ends");
+        for notice in ["self.notify_item(", ".exchange_order_moved("] {
+            let given = numbers_of(notice);
+            assert!(
+                matches!(given[..], [at] if begins < at && at < ends),
+                "`{notice}` is given once, inside the function of a step's notices \
+                 (lines {begins} to {ends}): {given:?}"
+            );
+        }
+        let [called] = numbers_of(".committed_step_and_its_notices(")[..] else {
+            panic!("the function that gives a step's notices is called once");
+        };
+        assert!(
+            unit_around(&lines, called).is_some(),
+            "order_service.rs:{called}: a step's commit and notices are made outside a unit"
+        );
+    }
+}

@@ -221,8 +221,8 @@ mod native {
             drop(runtime.spawn(async move {
                 // Held while the rest runs and given back when this task
                 // ends: with the rest's answer, with a panic inside the
-                // rest, or with the runtime. The place is given back
-                // first, so whoever waits for the count finds it free.
+                // rest, or with the runtime. Nothing stands on which of
+                // the two is given back first.
                 let _counted = counted;
                 let _place = place;
                 rest.await;

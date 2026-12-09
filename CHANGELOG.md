@@ -343,8 +343,10 @@ them.
   its deadline while a write of it is under way in the store keeps its
   place until that write has been made and told, so the session's next
   WorkGraph call is applied after it; a call cut at any other point lets
-  the next one start at once. A host that hands the bare tool surface to an
-  agent, with no
+  the next one start at once. The cost: that next call waits for the cut
+  write, which is at most the store's wait for the file's write lock (one
+  minute) and the write itself, and its own deadline runs meanwhile. A host
+  that hands the bare tool surface to an agent, with no
   such adapter, gets no order: the store work of a response's calls then
   runs at the same time. What changes for a caller: a deadline or an abort
   can now end the caller while its transaction is still running; before,

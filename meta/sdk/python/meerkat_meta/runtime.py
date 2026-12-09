@@ -64,6 +64,7 @@ from .errors import (
     SYSTEM_ROW_PRUNE_REFUSED_KIND,
     TRANSCRIPT_REVISION_CONFLICT_KIND,
     TOOL_GRANT_REQUEST_REFUSED_KIND,
+    MOB_HOST_OUTCOME_UNCERTAIN_KIND,
     REALM_MCP_OUTCOME_UNKNOWN_KIND,
     REALM_MCP_REFUSED_KIND,
     REALM_MCP_UNAVAILABLE_KIND,
@@ -90,6 +91,7 @@ from .errors import (
     TranscriptRevisionConflictError,
     ToolGrantRequestRefusedError,
     DecisionFieldInvalidError,
+    MobHostOutcomeUncertainError,
     RealmMcpOutcomeUnknownError,
     RealmMcpRefusedError,
     RealmMcpUnavailableError,
@@ -496,6 +498,13 @@ def _rpc_error_from_payload(
         )
     if code == -32602 and data_kind == REALM_MCP_REFUSED_KIND:
         return RealmMcpRefusedError(
+            message,
+            request_id=request_id,
+            method=method,
+            data=data,
+        )
+    if code == -32602 and data_kind == MOB_HOST_OUTCOME_UNCERTAIN_KIND:
+        return MobHostOutcomeUncertainError(
             message,
             request_id=request_id,
             method=method,
@@ -8787,10 +8796,10 @@ class MobHandle:
 
         One :class:`MobHostStatus` for each host a bind was started for: a
         bound host with its endpoint, authority epoch and declared
-        capabilities, and a host whose bind is open or failed
-        (``bind_phase == "requested"``) with none of them. The read asks no
-        host anything, changes nothing, and is served by a candidate launch.
-        A mob no host was bound to answers an empty list.
+        capabilities, and a host whose bind is open, was refused or is
+        unfinished (``bind_phase == "requested"``) with none of them. The
+        read asks no host anything, changes nothing, and is served by a
+        candidate launch. A mob no host was bound to answers an empty list.
         """
         raw = await self._runtime._rpc("meta/mob_hosts/list", {})
         return mob_hosts_from_dict(raw)
@@ -8813,16 +8822,29 @@ class MobHandle:
         when you call this and do not store it elsewhere.
 
         The call reaches what the gateway's own connection may do and no
-        more. A refusal of the mob is raised as the
+        more. What the mob answers is raised as the
         :class:`~meerkat_meta.errors.RpcError` the gateway answered, with
-        the mob's code and data. A candidate launch refuses every bind
-        (``-32047``, ``kind`` ``candidate_launch``). A bind the host
-        refuses (a token that is not the host's, or one an earlier bind
-        used) binds nothing and leaves the host listed as ``requested``;
-        :meth:`revoke_host` clears it. The host writes a new descriptor
-        once a bind has used its token, so read the file again for a bind
-        after a revoke. Binding a bound host again answers the same
-        binding.
+        the mob's code, data and message. A candidate launch refuses every
+        bind (``-32047``, ``kind`` ``candidate_launch``).
+
+        A refusal binds nothing, and the mob keeps running. ``-32026`` with
+        ``data == {"host": host_id}``: the bind made no connection to the
+        descriptor's address and nothing was sent. ``-32602`` with no data:
+        the host rejected it (a token that is not the host's or that an
+        earlier bind used, or a host another mob of the same id holds).
+        ``-32028``: the host has since ended the binding the mob's entry was
+        made against. After each the host is listed as ``requested``, and
+        :meth:`revoke_host` clears it. The host writes a new descriptor once
+        a bind has used its token, so read the file again for a bind after
+        a revoke. Binding a host that is already bound to this mob answers
+        the same binding.
+
+        An outcome that is not known is not a refusal: when the host's
+        address took the bind and no usable answer came, this raises
+        :class:`~meerkat_meta.errors.MobHostOutcomeUncertainError`, the
+        mob's actor has stopped, and the gateway has to be started again
+        before the mob takes any work. A bind of the same host at the same
+        address then settles it.
 
         The gateway waits for the member host before it answers, so the
         transport waits at least 90 seconds for this answer. A caller
@@ -8858,8 +8880,21 @@ class MobHandle:
         other members are left as they are.
 
         A candidate launch refuses every revoke (``-32047``, ``kind``
-        ``candidate_launch``), and a refusal of the mob is raised as the
+        ``candidate_launch``), and what the mob answers is raised as the
         :class:`~meerkat_meta.errors.RpcError` the gateway answered.
+
+        A bound host that is down cannot be revoked: the mob ends a binding
+        only with the host's answer. The revoke is refused ``-32026`` with
+        ``data == {"host": host_id}``, nothing was sent, the host stays
+        ``bound`` and the mob keeps running. The revoke is then owed: a bind
+        of that host is refused until it has gone through. Call this again
+        once the host listens at its address; a gateway that is started
+        again sends the owed revoke itself.
+
+        When the host's address took the revoke and no usable answer came,
+        the outcome is not known and this raises
+        :class:`~meerkat_meta.errors.MobHostOutcomeUncertainError`: the
+        mob's actor has stopped until the gateway is started again.
 
         The gateway waits for a bound host to end its members before it
         answers, so the transport waits at least 150 seconds for this

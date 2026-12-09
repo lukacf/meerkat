@@ -20,6 +20,8 @@ import {
   AnnouncementRefusedError,
   CapabilityUnavailableError,
   ContractMismatchError,
+  MOB_HOST_OUTCOME_UNCERTAIN_KIND,
+  MobHostOutcomeUncertainError,
   RpcError,
 } from "../src/errors.js";
 import { MetaRuntime, MobHandle } from "../src/runtime.js";
@@ -374,8 +376,8 @@ describe("MobHandle member host wrappers", () => {
       "meta/mob_hosts/revoke": refusal,
       "meta/mob_hosts/list": { result: { hosts: [] } },
     });
-    for (const call of [handle.bindHost(DESCRIPTOR), handle.revokeHost(HOST_ID)]) {
-      const error = await rejection(call);
+    for (const call of [() => handle.bindHost(DESCRIPTOR), () => handle.revokeHost(HOST_ID)]) {
+      const error = await rejection(call());
       assert.ok(error instanceof AnnouncementRefusedError);
       assert.equal(error.code, -32047);
       assert.equal(error.kind, "candidate_launch");
@@ -390,11 +392,17 @@ describe("MobHandle member host wrappers", () => {
   });
 
   it("throw a refusal of the mob with the code and data it came with", async () => {
-    const refusals: Array<[number, Record<string, unknown>]> = [
+    const refusals: Array<[number, Record<string, unknown> | undefined]> = [
       // A caller without the mob's host scope.
       [-32025, { required: "admin_host", presented: ["list"] }],
-      // A host that did not answer in time.
+      // A host whose address took no connection: nothing was sent to it.
+      [-32026, { host: HOST_ID }],
+      // A request the mob could not send within its wait.
       [-32026, { host: HOST_ID, timeout_ms: 60000 }],
+      // A host that has since ended the binding the mob's entry names.
+      [-32028, {}],
+      // A host that refused the proof made from the token: no data.
+      [-32602, undefined],
       // A mob this gateway does not serve.
       [
         -32602,
@@ -402,18 +410,99 @@ describe("MobHandle member host wrappers", () => {
       ],
     ];
     for (const [code, data] of refusals) {
-      const refusal: Reply = { error: { code, message: "refused", data } };
+      const refusal: Reply = {
+        error: data === undefined ? { code, message: "refused" } : { code, message: "refused", data },
+      };
       const { handle } = scripted({
         "meta/mob_hosts/bind": refusal,
         "meta/mob_hosts/revoke": refusal,
       });
-      for (const call of [handle.bindHost(DESCRIPTOR), handle.revokeHost(HOST_ID)]) {
-        const error = await rejection(call);
+      for (const call of [() => handle.bindHost(DESCRIPTOR), () => handle.revokeHost(HOST_ID)]) {
+        const error = await rejection(call());
         assert.ok(error instanceof RpcError);
         assert.equal(error.code, code);
         assert.deepEqual(error.data, data);
+        // A refusal is no unknown outcome.
+        assert.equal(error instanceof MobHostOutcomeUncertainError, false);
       }
     }
+  });
+
+  /**
+   * What a gateway answers for a command that was sent to a member host and
+   * whose outcome is not known.
+   */
+  const uncertain = (command: string): Record<string, unknown> => ({
+    code: -32602,
+    message: `${command} outcome for host '${HOST_ID}' is uncertain after request send: peer delivery acknowledgement was not observed`,
+    data: {
+      kind: "mob_host_command_outcome_uncertain",
+      command,
+      host_id: HOST_ID,
+      cause: "peer delivery acknowledgement was not observed",
+      cause_data: null,
+      actor_stopped: true,
+    },
+  });
+
+  it("throw an outcome that is not known as its own error", async () => {
+    // A bind or a revoke that was sent and not settled is no refusal: the
+    // SDK's error says which command, for which host, and that the mob
+    // stopped.
+    const { handle } = scripted({
+      "meta/mob_hosts/bind": { error: uncertain("bind_host") },
+      "meta/mob_hosts/revoke": { error: uncertain("revoke_host") },
+    });
+    const calls: Array<[Promise<unknown>, string]> = [
+      [handle.bindHost(DESCRIPTOR), "bind_host"],
+      [handle.revokeHost(HOST_ID), "revoke_host"],
+    ];
+    for (const [call, command] of calls) {
+      const error = await rejection(call);
+      assert.ok(error instanceof MobHostOutcomeUncertainError);
+      assert.ok(error instanceof RpcError);
+      assert.equal(error.code, -32602);
+      assert.deepEqual([error.command, error.hostId, error.actorStopped], [command, HOST_ID, true]);
+      assert.deepEqual(error.data, uncertain(command).data);
+      assert.equal(String(error).includes(TOKEN), false);
+      assert.equal(held(error).includes(TOKEN), false);
+    }
+  });
+
+  it("take only the code with the kind for an unknown outcome", async () => {
+    const others: Array<Record<string, unknown>> = [
+      // The kind under another code is not this error.
+      { code: -32603, message: "x", data: { kind: "mob_host_command_outcome_uncertain" } },
+      // Another kind under the code is not this error.
+      { code: -32602, message: "x", data: { kind: "mob_durability_fail_stop" } },
+      // The text alone says nothing to the SDK.
+      { code: -32602, message: "BindHost outcome for host 'h' is uncertain after request send" },
+    ];
+    for (const other of others) {
+      const { handle } = scripted({ "meta/mob_hosts/bind": { error: other } });
+      const error = await rejection(handle.bindHost(DESCRIPTOR));
+      assert.ok(error instanceof RpcError);
+      assert.equal(error instanceof MobHostOutcomeUncertainError, false);
+    }
+  });
+
+  it("read of an unknown outcome what the gateway sent and no more", () => {
+    // Members the gateway did not send are not made up, and a command this
+    // SDK does not know is kept as it came.
+    const bare = new MobHostOutcomeUncertainError("x", "", "", {
+      kind: MOB_HOST_OUTCOME_UNCERTAIN_KIND,
+    });
+    assert.deepEqual([bare.command, bare.hostId, bare.actorStopped], [null, null, false]);
+    const newer = new MobHostOutcomeUncertainError("x", "", "", {
+      kind: MOB_HOST_OUTCOME_UNCERTAIN_KIND,
+      command: "probe_host",
+      host_id: 7,
+      actor_stopped: "yes",
+    });
+    assert.deepEqual([newer.command, newer.hostId, newer.actorStopped], ["probe_host", null, false]);
+    assert.equal(MOB_HOST_OUTCOME_UNCERTAIN_KIND, "mob_host_command_outcome_uncertain");
+    assert.equal(sdk.MobHostOutcomeUncertainError, MobHostOutcomeUncertainError);
+    assert.equal(sdk.MOB_HOST_OUTCOME_UNCERTAIN_KIND, MOB_HOST_OUTCOME_UNCERTAIN_KIND);
   });
 
   it("wait longer for a bind and a revoke than the gateway waits for the host", async () => {

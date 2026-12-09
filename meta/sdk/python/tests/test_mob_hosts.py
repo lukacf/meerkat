@@ -29,9 +29,11 @@ from meerkat_meta import (
     MobRevokeHostResult,
 )
 from meerkat_meta.errors import (
+    MOB_HOST_OUTCOME_UNCERTAIN_KIND,
     AnnouncementRefusedError,
     CapabilityUnavailableError,
     ContractMismatchError,
+    MobHostOutcomeUncertainError,
     RpcError,
 )
 from meerkat_meta.runtime import MobHandle
@@ -350,8 +352,14 @@ async def test_a_candidate_launch_refusal_is_raised_typed():
     [
         # A caller without the mob's host scope.
         (-32025, {"required": "admin_host", "presented": ["list"]}),
-        # A host that did not answer in time.
+        # A host whose address took no connection: nothing was sent to it.
+        (-32026, {"host": HOST_ID}),
+        # A request the mob could not send within its wait.
         (-32026, {"host": HOST_ID, "timeout_ms": 60000}),
+        # A host that has since ended the binding the mob's entry names.
+        (-32028, {}),
+        # A host that refused the proof made from the token: no data.
+        (-32602, None),
         # A mob this gateway does not serve.
         (
             -32602,
@@ -360,13 +368,99 @@ async def test_a_candidate_launch_refusal_is_raised_typed():
     ],
 )
 async def test_a_refusal_of_the_mob_is_raised_with_the_code_and_data_it_came_with(code, data):
-    refusal = {"error": {"code": code, "message": "refused", "data": data}}
+    error = {"code": code, "message": "refused"}
+    if data is not None:
+        error["data"] = data
+    refusal = {"error": error}
     handle, _ = _handle({"meta/mob_hosts/bind": refusal, "meta/mob_hosts/revoke": refusal})
     for call in (handle.bind_host(DESCRIPTOR), handle.revoke_host(HOST_ID)):
         with pytest.raises(RpcError) as raised:
             await call
         assert raised.value.code == code
         assert raised.value.data == data
+        # A refusal is no unknown outcome.
+        assert not isinstance(raised.value, MobHostOutcomeUncertainError)
+
+
+def _uncertain(command: str) -> dict:
+    """What a gateway answers for a command that was sent to a member host
+    and whose outcome is not known."""
+    return {
+        "code": -32602,
+        "message": (
+            f"{command} outcome for host '{HOST_ID}' is uncertain after request send: "
+            "peer delivery acknowledgement was not observed"
+        ),
+        "data": {
+            "kind": "mob_host_command_outcome_uncertain",
+            "command": command,
+            "host_id": HOST_ID,
+            "cause": "peer delivery acknowledgement was not observed",
+            "cause_data": None,
+            "actor_stopped": True,
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_an_outcome_that_is_not_known_is_raised_typed():
+    """A bind or a revoke that was sent and not settled is no refusal: the
+    SDK raises its own error for it, which says which command, for which
+    host, and that the mob stopped."""
+    handle, _ = _handle(
+        {
+            "meta/mob_hosts/bind": {"error": _uncertain("bind_host")},
+            "meta/mob_hosts/revoke": {"error": _uncertain("revoke_host")},
+        }
+    )
+    for call, command in (
+        (handle.bind_host(DESCRIPTOR), "bind_host"),
+        (handle.revoke_host(HOST_ID), "revoke_host"),
+    ):
+        with pytest.raises(MobHostOutcomeUncertainError) as raised:
+            await call
+        error = raised.value
+        assert isinstance(error, RpcError) and error.code == -32602
+        assert (error.command, error.host_id, error.actor_stopped) == (command, HOST_ID, True)
+        assert error.data == _uncertain(command)["data"]
+        assert TOKEN not in str(error) and TOKEN not in repr(error.__dict__)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        # The kind under another code is not this error.
+        {"code": -32603, "message": "x", "data": {"kind": "mob_host_command_outcome_uncertain"}},
+        # Another kind under the code is not this error.
+        {"code": -32602, "message": "x", "data": {"kind": "mob_durability_fail_stop"}},
+        # The text alone says nothing to the SDK.
+        {"code": -32602, "message": "BindHost outcome for host 'h' is uncertain after request send"},
+    ],
+)
+async def test_only_the_code_with_the_kind_is_an_unknown_outcome(error):
+    handle, _ = _handle({"meta/mob_hosts/bind": {"error": error}})
+    with pytest.raises(RpcError) as raised:
+        await handle.bind_host(DESCRIPTOR)
+    assert not isinstance(raised.value, MobHostOutcomeUncertainError)
+
+
+def test_an_unknown_outcome_reads_what_the_gateway_sent_and_no_more():
+    """Members the gateway did not send are not made up, and a command this
+    SDK does not know is kept as it came."""
+    bare = MobHostOutcomeUncertainError("x", data={"kind": MOB_HOST_OUTCOME_UNCERTAIN_KIND})
+    assert (bare.command, bare.host_id, bare.actor_stopped) == (None, None, False)
+    newer = MobHostOutcomeUncertainError(
+        "x",
+        data={
+            "kind": MOB_HOST_OUTCOME_UNCERTAIN_KIND,
+            "command": "probe_host",
+            "host_id": 7,
+            "actor_stopped": "yes",
+        },
+    )
+    assert (newer.command, newer.host_id, newer.actor_stopped) == ("probe_host", None, False)
+    assert MOB_HOST_OUTCOME_UNCERTAIN_KIND == "mob_host_command_outcome_uncertain"
 
 
 @pytest.mark.asyncio
@@ -490,6 +584,8 @@ def test_the_types_are_exported():
         "MobRevokeHostResult",
         "MOB_HOST_BIND_PHASE_BOUND",
         "MOB_HOST_BIND_PHASE_REQUESTED",
+        "MobHostOutcomeUncertainError",
+        "MOB_HOST_OUTCOME_UNCERTAIN_KIND",
     ):
         assert hasattr(meerkat_meta, name) and name in meerkat_meta.__all__, name
     assert (MOB_HOST_BIND_PHASE_REQUESTED, MOB_HOST_BIND_PHASE_BOUND) == ("requested", "bound")

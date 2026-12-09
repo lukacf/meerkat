@@ -7718,9 +7718,11 @@ export interface MobHostCapabilities {
  *
  * `hostId` is the host's id: the value a bind answers, a revoke takes and an
  * agent's `placement` names. `bindPhase` is `"bound"` or `"requested"` (a
- * bind that is open or failed: the mob committed nothing for the host, and a
- * revoke clears it); a word this SDK does not know is kept as it came, and
- * `bound` says whether the mob holds a committed binding.
+ * bind that is open, was refused or is unfinished: the mob committed nothing
+ * for the host. A revoke clears the entry of a refused bind; an unfinished
+ * bind, one whose outcome is not known, is settled by binding again); a word
+ * this SDK does not know is kept as it came, and `bound` says whether the mob
+ * holds a committed binding.
  *
  * `endpoint`, `authorityEpoch` and `capabilities` are the facts a bind
  * commits. They are `null` for a host that is not bound: nothing is known of

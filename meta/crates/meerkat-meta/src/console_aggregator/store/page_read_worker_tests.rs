@@ -617,6 +617,41 @@ async fn on_a_runtime_a_page_is_read_off_its_callers_thread() -> ConsoleLogResul
     Ok(())
 }
 
+/// The count of a member's frames up to a cursor
+/// ([`ConsoleLogStore::member_frames_through`]) waits for the log's one
+/// connection as a page read does, and its count without the streamed delta
+/// rows reads each of the member's rows: on a runtime both run on a thread
+/// that is not their caller's.
+#[tokio::test]
+async fn on_a_runtime_a_members_frames_are_counted_off_the_callers_thread() -> ConsoleLogResult<()>
+{
+    let store = SqliteConsoleLogStore::in_memory()?;
+    let stored = store.append_if_absent(member_frame("counted")).await?.frame;
+    let since = store
+        .history_prefix_revision()
+        .await?
+        .ok_or("the log answers no revision")?;
+    let caller = std::thread::current().id();
+    for (with_streamed_deltas, frames) in [(true, 1), (false, 0)] {
+        let read_on = note_the_reading_thread();
+        let counted = store
+            .member_frames_through(&since, None, MEMBER, &stored.cursor, with_streamed_deltas)
+            .await?;
+        assert_eq!(
+            counted,
+            Some(frames),
+            "the member's one frame is a streamed delta row"
+        );
+        assert_ne!(
+            reading_thread(&read_on)?,
+            caller,
+            "the count ran on its caller's thread (streamed deltas counted: \
+             {with_streamed_deltas})"
+        );
+    }
+    Ok(())
+}
+
 /// With no runtime in the context of the call there is no other thread to
 /// hand the page to: the read runs where it is called, and answers.
 #[test]

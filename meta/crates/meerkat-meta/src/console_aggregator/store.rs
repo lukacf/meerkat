@@ -1653,12 +1653,15 @@ where
 /// a page is read. With no runtime in the context of the call the page is
 /// read on the caller's thread. A caller that is dropped while its page is
 /// read does not stop the read, which ends after that one page and changes
-/// nothing. A panic inside the read is the caller's. Every other operation
-/// runs on the caller's thread.
+/// nothing. A panic inside the read is the caller's. The count of a member's
+/// frames ([`ConsoleLogStore::member_frames_through`]) is handed over the
+/// same way: it waits for the same connection, and its count without the
+/// streamed delta rows reads each of the member's rows. Every other
+/// operation runs on the caller's thread.
 pub struct SqliteConsoleLogStore {
     conn: Arc<Mutex<Connection>>,
     watermarks: Arc<Mutex<HashMap<(String, String), String>>>,
-    prefix_revision: Mutex<uuid::Uuid>,
+    prefix_revision: Arc<Mutex<uuid::Uuid>>,
     /// Database file path; `:memory:` for in-memory stores (where the
     /// per-operation fence guard degrades to a no-op).
     db_path: PathBuf,
@@ -2227,7 +2230,7 @@ impl SqliteConsoleLogStore {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             watermarks: Arc::new(Mutex::new(watermarks)),
-            prefix_revision: Mutex::new(uuid::Uuid::new_v4()),
+            prefix_revision: Arc::new(Mutex::new(uuid::Uuid::new_v4())),
             db_path,
             dedupe_durability,
             default_mob: BoundDefaultMob::default(),
@@ -2302,8 +2305,9 @@ impl SqliteConsoleLogStore {
     /// caller that reads page after page, as a session history pass reads a
     /// member's frames, is suspended at every page. A caller that is dropped
     /// while its page is read leaves a read of one page, which changes
-    /// nothing. Only the page reads are handed over: the store's other
-    /// operations run on the caller's thread.
+    /// nothing. Only the page reads and the count of a member's frames
+    /// ([`ConsoleLogStore::member_frames_through`]) are handed over: the
+    /// store's other operations run on the caller's thread.
     async fn windowed_frames(
         &self,
         query: ConsoleTimelineWindowQuery,
@@ -2925,49 +2929,63 @@ impl ConsoleLogStore for SqliteConsoleLogStore {
         with_streamed_deltas: bool,
     ) -> ConsoleLogResult<Option<u64>> {
         let through = cursor_seq_i64(through)?;
-        let _fence = self.operation_fence()?;
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| boxed_error("console log lock poisoned"))?;
-        refuse_a_later_version(&conn)?;
-        // The revision is this store's own id and the file's data version
-        // ([`Self::history_prefix_revision`]). The own id moves when this
-        // store clears its frames, after which cursors are given out again,
-        // or removes a mob's: no count stands across either. The data
-        // version moves at a commit of another connection, and the counts
-        // below are what tells whether that commit took a frame.
-        {
-            let own = self
-                .prefix_revision
+        // A store is told its default mob once, before it serves, so the
+        // mob is read where the call is made.
+        let mob = mob_column(self.default_mob.stored(mob_id)).to_string();
+        let conn = Arc::clone(&self.conn);
+        let own_revision = Arc::clone(&self.prefix_revision);
+        let db_path = self.db_path.clone();
+        let since = since.to_string();
+        let identity = identity.to_string();
+        // The count waits for the log's one connection, and the count
+        // without the delta rows reads each of the member's rows, as many
+        // as a read of every page of them: it is handed to a blocking
+        // thread, as a page read is.
+        on_a_blocking_thread(move || {
+            let _fence = Self::fence_of(&db_path)?;
+            let conn = conn
                 .lock()
-                .map_err(|_| boxed_error("console prefix revision lock poisoned"))?;
-            if since.split_once(':').map(|(own_then, _)| own_then) != Some(own.to_string().as_str())
+                .map_err(|_| boxed_error("console log lock poisoned"))?;
+            refuse_a_later_version(&conn)?;
+            // The revision is this store's own id and the file's data
+            // version ([`Self::history_prefix_revision`]). The own id moves
+            // when this store clears its frames, after which cursors are
+            // given out again, or removes a mob's: no count stands across
+            // either. The data version moves at a commit of another
+            // connection, and the counts below are what tells whether
+            // that commit took a frame.
             {
-                return Ok(None);
+                let own = own_revision
+                    .lock()
+                    .map_err(|_| boxed_error("console prefix revision lock poisoned"))?;
+                if since.split_once(':').map(|(own_then, _)| own_then)
+                    != Some(own.to_string().as_str())
+                {
+                    return Ok(None);
+                }
             }
-        }
-        let mob = mob_column(self.default_mob.stored(mob_id));
-        let frames: rusqlite::Result<i64> = if with_streamed_deltas {
-            with_member_sql(&conn, MEMBER_FRAMES_THROUGH, |sql| {
-                conn.prepare_cached(sql)?
-                    .query_row(params![identity, mob, through], |row| row.get(0))
-            })
-        } else {
-            with_member_sql(&conn, MEMBER_FRAMES_THROUGH_WITHOUT_DELTAS, |sql| {
-                conn.prepare_cached(sql)?.query_row(
-                    params![
-                        identity,
-                        mob,
-                        through,
-                        ConsoleDeltaKind::Text.delta_frame_kind(),
-                        ConsoleDeltaKind::Reasoning.delta_frame_kind(),
-                    ],
-                    |row| row.get(0),
-                )
-            })
-        };
-        Ok(u64::try_from(frames.map_err(into_boxed)?).ok())
+            let frames: rusqlite::Result<i64> = if with_streamed_deltas {
+                with_member_sql(&conn, MEMBER_FRAMES_THROUGH, |sql| {
+                    conn.prepare_cached(sql)?
+                        .query_row(params![identity, mob, through], |row| row.get(0))
+                })
+            } else {
+                with_member_sql(&conn, MEMBER_FRAMES_THROUGH_WITHOUT_DELTAS, |sql| {
+                    conn.prepare_cached(sql)?.query_row(
+                        params![
+                            identity,
+                            mob,
+                            through,
+                            ConsoleDeltaKind::Text.delta_frame_kind(),
+                            ConsoleDeltaKind::Reasoning.delta_frame_kind(),
+                        ],
+                        |row| row.get(0),
+                    )
+                })
+            };
+            Ok(u64::try_from(frames.map_err(into_boxed)?).ok())
+        })
+        .await
     }
 
     async fn compact_message_deltas(

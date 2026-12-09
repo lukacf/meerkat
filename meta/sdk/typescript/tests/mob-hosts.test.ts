@@ -325,6 +325,25 @@ describe("MobHandle member host wrappers", () => {
     assert.equal(capabilities.liveEndpoint, "ws://127.0.0.1:1");
   });
 
+  it("read a host whose engine version is empty", () => {
+    // The wire states only that the version is a string. A host that reports
+    // an empty one is read with it, so that one such host does not turn the
+    // whole listing into a contract mismatch; a version that is no string
+    // is one.
+    const capabilities = parseMobHostCapabilities({ ...CAPABILITIES, engine_version: "" });
+    assert.equal(capabilities.engineVersion, "");
+    const host = parseMobHostStatus({
+      ...BOUND_HOST,
+      capabilities: { ...CAPABILITIES, engine_version: "" },
+    });
+    assert.equal(host.bound, true);
+    assert.equal(host.capabilities?.engineVersion, "");
+    assert.throws(
+      () => parseMobHostCapabilities({ ...CAPABILITIES, engine_version: 9 }),
+      ContractMismatchError,
+    );
+  });
+
   it("refuse a listing this SDK cannot read as a contract mismatch", async () => {
     // Never a mob without hosts, and never a host without its facts.
     for (const answer of [

@@ -5568,6 +5568,15 @@ def _host_text(data: dict[str, Any], name: str, owner: str) -> str:
     return value
 
 
+def _host_string(data: dict[str, Any], name: str, owner: str) -> str:
+    """A member that is a string and may be empty: the wire states no more
+    of it (a host's engine version, for one)."""
+    value = data.get(name)
+    if not isinstance(value, str):
+        raise ContractMismatchError(f"{owner}.{name} must be a string")
+    return value
+
+
 def _host_optional_text(data: dict[str, Any], name: str, owner: str) -> str | None:
     value = data.get(name)
     if value is not None and not isinstance(value, str):
@@ -5633,7 +5642,7 @@ class MobHostCapabilities:
         return cls(
             protocol_min=_host_count(answer, "protocol_min", owner),
             protocol_max=_host_count(answer, "protocol_max", owner),
-            engine_version=_host_text(answer, "engine_version", owner),
+            engine_version=_host_string(answer, "engine_version", owner),
             durable_sessions=_host_flag(answer, "durable_sessions", owner),
             autonomous_members=_host_flag(answer, "autonomous_members", owner),
             hard_cancel_member=_host_flag(answer, "hard_cancel_member", owner),

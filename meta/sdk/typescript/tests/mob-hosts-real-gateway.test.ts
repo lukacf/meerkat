@@ -53,7 +53,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { createServer } from "node:net";
+import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 
@@ -414,18 +414,40 @@ class MemberHost {
   }
 
   /**
-   * Start the stopped host again and resolve the descriptor it then wrote. A
-   * host mints a bootstrap token at every start and writes its descriptor as
-   * the last thing before it answers for its identity, so a descriptor with
-   * another token than the one the host left says that the host serves
-   * again. Its address takes connections a little earlier: a request sent as
-   * soon as something listens there can reach the host before it answers.
+   * Start the stopped host again and resolve the descriptor it then wrote,
+   * once the host serves. A host mints a bootstrap token at every start, so
+   * a descriptor with another token than the one the host left is this
+   * start's; and the host serves once its address takes a connection. Which
+   * of the two comes first is the host's own order, so the row waits for
+   * both: a request sent before the later one could reach a host that does
+   * not answer yet, or no host at all.
    */
   async startAgain(): Promise<Record<string, unknown>> {
     const left = this.lastDescriptor().bootstrap_token;
     assert.equal(typeof left, "string");
     this.start();
-    return this.descriptor(left as string);
+    const descriptor = await this.descriptor(left as string);
+    const address = String(descriptor.address);
+    const target = address.replace(/^tcp:\/\//, "");
+    const name = target.slice(0, target.lastIndexOf(":"));
+    const port = Number(target.slice(target.lastIndexOf(":") + 1));
+    const deadline = Date.now() + 60_000;
+    for (;;) {
+      // Connect and close: the host drops a connection that sends nothing.
+      const accepted = await new Promise<boolean>((resolve) => {
+        const socket = connect({ host: name, port });
+        const ended = (answer: boolean) => {
+          socket.destroy();
+          resolve(answer);
+        };
+        socket.setTimeout(1_000, () => ended(false));
+        socket.once("connect", () => ended(true));
+        socket.once("error", () => ended(false));
+      });
+      if (accepted) return descriptor;
+      assert.ok(Date.now() < deadline, `nothing listens at ${address}`);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
   }
 
   async stop(): Promise<void> {

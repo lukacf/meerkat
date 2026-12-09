@@ -269,6 +269,21 @@ def test_a_host_that_states_no_tracked_cancel_has_none():
     assert capabilities.live_endpoint == "ws://127.0.0.1:1"
 
 
+def test_a_host_whose_engine_version_is_empty_is_still_read():
+    """The wire states only that the version is a string. A host that
+    reports an empty one is read with it, so that one such host does not
+    turn the whole listing into a contract mismatch; a version that is no
+    string is one."""
+    capabilities = MobHostCapabilities.from_dict({**CAPABILITIES, "engine_version": ""})
+    assert capabilities.engine_version == ""
+    host = MobHostStatus.from_dict(
+        {**BOUND_HOST, "capabilities": {**CAPABILITIES, "engine_version": ""}}
+    )
+    assert host.bound and host.capabilities.engine_version == ""
+    with pytest.raises(ContractMismatchError):
+        MobHostCapabilities.from_dict({**CAPABILITIES, "engine_version": 9})
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "answer",

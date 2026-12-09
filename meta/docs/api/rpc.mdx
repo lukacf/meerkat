@@ -7566,8 +7566,11 @@ The answers are Meerkat's own wire types for the same verbs (`mob/hosts`,
   state directory lists the hosts the mob holds as it left them, a host bound
   again after a revoke included.
 - The gateway waits for the member host before it answers: up to a minute
-  for a bind and up to two for a revoke. A caller whose own wait ends first
-  reads `list` to learn what the mob holds.
+  for a bind and up to two for a revoke. The mob takes no other command
+  while it waits: a send to one of its members, for one, is answered only
+  when the bind or the revoke has ended. `list`, the roster and the status
+  are read from what the mob has published and still answer. A caller whose
+  own wait ends first reads `list` to learn what the mob holds.
 - A candidate launch refuses `bind` and `revoke` (`-32047`
   `candidate_launch`), before anything is read or written, and serves `list`.
 - The descriptor holds the member host's one-time bootstrap token. It appears
@@ -7600,10 +7603,9 @@ descriptor that names the right address.
 
 A `revoke` refused `-32026` is owed: the host is down, and the mob ends a
 binding only with the host's answer. Until it has gone through, a `bind` of
-that host is refused. Send the same `revoke` again once the host serves at
-its address again (a host that was started again has written its descriptor
-again). A gateway that is started again while the host is down still lists
-the host `bound`, and the revoke is still owed.
+that host is refused. Send the same `revoke` again once the host's address
+takes connections again. A gateway that is started again while the host is
+down still lists the host `bound`, and the revoke is still owed.
 
 ### When the outcome is not known
 

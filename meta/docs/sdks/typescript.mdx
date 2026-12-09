@@ -1429,8 +1429,11 @@ was refused or is unfinished, has `null` for all of them.
     binding.
 - **Waits.** The gateway waits for the member host before it answers, so the
   transport waits at least 90 seconds for a bind and 150 for a revoke (and
-  its own request timeout when that is longer). A caller whose wait ends
-  first reads `hosts()` to learn what the mob holds.
+  its own request timeout when that is longer). The mob takes no other
+  command while it waits: a `send` to a member is answered only when the
+  bind or the revoke has ended, and `hosts()`, the roster and the status
+  still answer. A caller whose wait ends first reads `hosts()` to learn what
+  the mob holds.
 - **An outcome that is not known** is not a refusal. When the host's address
   took a bind or a revoke and no usable answer came, the call rejects with
   `MobHostOutcomeUncertainError` (an `RpcError`, `-32602`): `command` is

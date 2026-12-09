@@ -7884,6 +7884,18 @@ function hostText(answer: Record<string, unknown>, name: string, owner: string):
   return value;
 }
 
+/**
+ * A member that is a string and may be empty: the wire states no more of it
+ * (a host's engine version, for one).
+ */
+function hostString(answer: Record<string, unknown>, name: string, owner: string): string {
+  const value = answer[name];
+  if (typeof value !== "string") {
+    throw new ContractMismatchError(`${owner}.${name} must be a string`);
+  }
+  return value;
+}
+
 function hostOptionalText(
   answer: Record<string, unknown>,
   name: string,
@@ -7936,7 +7948,7 @@ export function parseMobHostCapabilities(
   return {
     protocolMin: hostCount(answer, "protocol_min", owner),
     protocolMax: hostCount(answer, "protocol_max", owner),
-    engineVersion: hostText(answer, "engine_version", owner),
+    engineVersion: hostString(answer, "engine_version", owner),
     durableSessions: hostFlag(answer, "durable_sessions", owner),
     autonomousMembers: hostFlag(answer, "autonomous_members", owner),
     hardCancelMember: hostFlag(answer, "hard_cancel_member", owner),

@@ -414,15 +414,26 @@ class MemberHost:
 
     async def start_again(self) -> dict:
         """Start the stopped host again and return the descriptor it then
-        wrote. A host mints a bootstrap token at every start and writes its
-        descriptor as the last thing before it answers for its identity, so
-        a descriptor with another token than the one the host left says that
-        the host serves again. Its address takes connections a little
-        earlier: a request sent as soon as something listens there can reach
-        the host before it answers."""
+        wrote, once the host serves. A host mints a bootstrap token at every
+        start, so a descriptor with another token than the one the host left
+        is this start's; and the host serves once its address takes a
+        connection. Which of the two comes first is the host's own order, so
+        the row waits for both: a request sent before the later one could
+        reach a host that does not answer yet, or no host at all."""
         left = json.loads(self.descriptor_path.read_text())["bootstrap_token"]
         self.start()
-        return await self.descriptor(other_than=left)
+        descriptor = await self.descriptor(other_than=left)
+        name, port = descriptor["address"].removeprefix("tcp://").rsplit(":", 1)
+        deadline = time.monotonic() + 60
+        while True:
+            # Connect and close: the host drops a connection that sends
+            # nothing.
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.settimeout(1)
+                if probe.connect_ex((name, int(port))) == 0:
+                    return descriptor
+            assert time.monotonic() < deadline, f"nothing listens at {descriptor['address']}"
+            await asyncio.sleep(0.05)
 
     def stop(self) -> None:
         if self.process is None:

@@ -38,13 +38,13 @@
 //! A scope guard is let go through the record however it was taken, when
 //! its holder gives it to [`HandoffRecord::release`];
 //! [`super::realm::ArmedScopes`] does that for every guard it holds. Every
-//! call an adapter serves lets its scopes go that way, also a scope it took
-//! by a try-lock of the cell: the commit that poisons a scope for a stray
-//! touch, and the mob adapter's identity write fence. The guards that are
-//! dropped where they stand are taken by an adapter while it opens, before
-//! it serves a call on those scopes: the runtime adapter's open, the mob
-//! adapter's claim of its families, and the load of a mob storage under its
-//! opening gate.
+//! call an adapter serves lets its scopes go that way. One of them takes
+//! its scope outside the record: the mob adapter's identity write fence,
+//! which is synchronous and takes the identity scope by a try-lock of its
+//! cell. The guards that are dropped where they stand are taken by an
+//! adapter while it opens, before it serves a call on those scopes: the
+//! runtime adapter's open, the mob adapter's claim of its families, and the
+//! load of a mob storage under its opening gate.
 //!
 //! The record also keeps, per scope, the store call that holds it and since
 //! when, for a call that gave its name
@@ -63,6 +63,13 @@
 //! from a release that found no call queued for it and went to the release
 //! thread for another lock of the same call.
 //!
+//! The fence's try-lock is the one take the mark does not see. A scope that
+//! is let go with a call counted for it which has not yet joined the lock's
+//! own queue is free for an instant, and the fence can take it then. A call
+//! that waits while that fenced write runs says that the scope was let go
+//! and is not yet taken by a call queued for it: true as worded, for the
+//! length of one fenced write.
+//!
 //! For an adapter's gate it keeps the call that has the gate whole and the
 //! calls queued to have it whole ([`HandoffRecord::try_whole`],
 //! [`HandoffRecord::try_or_queue_whole`]). A call that waits for a share
@@ -72,10 +79,35 @@
 //! scopes. Calls that only take a share are not recorded, so a share costs
 //! what it did.
 //!
-//! A line about a wait is written while the wait lasts and once more when a
-//! wait that was reported ends. By then the record speaks of the call that
-//! waited, which has the lock, or of calls behind it, so that last line
-//! names the lock alone ([`WaitEnded`]).
+//! What a line about a wait prints. A wait that has lasted two seconds is
+//! reported with a warning, and again every five seconds while it lasts; a
+//! wait that was reported writes one more warning when it ends
+//! ([`meerkat_core::slow_await::warn_if_slow`], which also writes a debug
+//! line when any watched wait starts and ends). A line carries three
+//! fields:
+//!
+//! - `step`: fixed words for the kind of wait: for a scope, for a share of
+//!   the gate, for the gate whole, for the end of a controller custody of
+//!   the in-memory image;
+//! - `elapsed_ms`: how long this wait has lasted;
+//! - `scope`: the lock, and what the record says of it at that moment. The
+//!   lock is a scope's id (`<tag>:<key>`), "the gate" or "the in-memory
+//!   image". Of a scope the line says which store method holds it and for
+//!   how long, or since when it was let go and is not yet taken, or that
+//!   its holder is not on record. Of the gate it says which method has it
+//!   whole and for how long, or which method has waited longest to have it
+//!   whole and for how long; a call that waits for the gate whole is told
+//!   which method inside the gate has held a scope longest, and for how
+//!   long. Of the image it says for how long a controller custody has held
+//!   it.
+//!
+//! A line names other calls only, never the call whose wait it reports.
+//! The line that ends a wait names the lock alone ([`WaitEnded`]): by then
+//! the record speaks of the call that waited, which has the lock, or of
+//! calls behind it. No stored value reaches a line. One part of a scope's
+//! id is left out of every line about a wait: the key of a continuation key
+//! binding, which holds the binding's owner and a key that a caller
+//! supplied. Such a scope is named by its family alone ([`ScopeInLine`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -164,11 +196,30 @@ enum ScopeNow {
     NotOnRecord,
 }
 
-/// A wait for a scope, as a line about it names it: the scope, and what the
-/// record says of it: the store call that holds it and for how long, or
-/// since when it is let go and not taken, or that its holder is not on
-/// record. Read when the line is written, so each line speaks of that
-/// moment. Once the wait is over ([`Self::finish`]) it is the scope alone.
+/// A scope as a line about a wait names it: by its id, `<tag>:<key>`, with
+/// one exception. The key of a continuation key binding holds the binding's
+/// owner and a key that a caller supplied, and a log line is read by people
+/// and systems that the caller never gave it to. Such a scope is named by
+/// its family alone, "a ck scope", and its key is in no line about a wait.
+struct ScopeInLine<'a>(&'a ScopeId);
+
+impl std::fmt::Display for ScopeInLine<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.family == super::runtime::KEY_BINDING_FAMILY {
+            write!(f, "a {} scope", self.0.family.tag)
+        } else {
+            write!(f, "{}", self.0)
+        }
+    }
+}
+
+/// A wait for a scope, as a line about it names it: the scope
+/// ([`ScopeInLine`]), and what the record says of it: the store call that
+/// holds it and for how long, or since when it is let go and not taken, or
+/// that its holder is not on record. Read when the line is written, so each
+/// line speaks of that moment. Once the wait is over ([`Self::finish`]) it
+/// is the scope alone. The call whose wait the line reports is never named
+/// by it.
 pub(crate) struct ScopeWait<'a> {
     record: &'a HandoffRecord,
     id: &'a ScopeId,
@@ -194,24 +245,23 @@ impl<'a> ScopeWait<'a> {
 
 impl std::fmt::Display for ScopeWait<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let scope = ScopeInLine(self.id);
         if self.ended.get() {
-            return write!(f, "{}", self.id);
+            return write!(f, "{scope}");
         }
         match self.record.scope_now(self.cell) {
             ScopeNow::Held(holder) => write!(
                 f,
-                "{} held by {} for {} ms",
-                self.id,
+                "{scope} held by {} for {} ms",
                 holder.call,
                 holder.millis()
             ),
             ScopeNow::LetGo(since) => write!(
                 f,
-                "{}, let go {} ms ago and not yet taken by a call queued for it",
-                self.id,
+                "{scope}, let go {} ms ago and not yet taken by a call queued for it",
                 since.elapsed().as_millis()
             ),
-            ScopeNow::NotOnRecord => write!(f, "{} held by a call that is not on record", self.id),
+            ScopeNow::NotOnRecord => write!(f, "{scope} held by a call that is not on record"),
         }
     }
 }

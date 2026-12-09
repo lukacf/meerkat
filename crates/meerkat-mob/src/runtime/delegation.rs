@@ -524,6 +524,11 @@ pub struct DelegationExecutionOutcome {
     /// only when it is so.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     retirement_pending: bool,
+    /// Whether the mob's member tool audience hides the helper from the
+    /// member the call was made for, as the run's seat recorded it (see
+    /// [`DelegationRunFailure::helper_hidden_from_caller`]).
+    #[serde(skip)]
+    helper_hidden_from_caller: Option<bool>,
     #[serde(skip)]
     live: Option<LiveDelegationTerminalEvidence>,
 }
@@ -561,6 +566,17 @@ impl DelegationExecutionOutcome {
         } else {
             DelegationHelperRetirement::Retired
         }
+    }
+
+    /// Whether the mob's member tool audience hides the helper from the
+    /// member the call was made for, asked when the helper was seated, with
+    /// the labels of its roster row: the answer a surface gives the caller
+    /// about a helper that may have left the roster by now. `None` when the
+    /// audience was not asked: the delegation was not run for a caller's
+    /// bounded wait ([`DelegationExecutionService::execute`]).
+    #[must_use]
+    pub const fn helper_hidden_from_caller(&self) -> Option<bool> {
+        self.helper_hidden_from_caller
     }
 
     #[must_use]
@@ -1787,6 +1803,8 @@ impl DelegationExecutionService {
                 turn,
                 retirement_error,
                 retirement_pending: false,
+                // No caller's bounded wait: the audience was not asked.
+                helper_hidden_from_caller: None,
                 live,
             }),
             DelegationTurnTerminal::Failed(error) => Err(DelegationExecutionError::Turn {
@@ -1846,6 +1864,7 @@ impl DelegationExecutionService {
             turn,
             retirement_error: None,
             retirement_pending: false,
+            helper_hidden_from_caller: Self::seat_audience(seat),
             live,
         };
         let heard = caller.is_some_and(|caller| {
@@ -1949,6 +1968,7 @@ impl DelegationExecutionService {
             turn,
             retirement_error: None,
             retirement_pending: false,
+            helper_hidden_from_caller: Self::seat_audience(seat),
             live,
         };
         let heard = caller.is_some_and(|caller| {
@@ -2047,6 +2067,7 @@ impl DelegationExecutionService {
                         turn,
                         retirement_error: None,
                         retirement_pending: false,
+                        helper_hidden_from_caller: Self::seat_audience(seat),
                         live,
                     };
                     if settled_tx.send(Box::new(outcome)).is_err() {
@@ -2263,10 +2284,16 @@ impl DelegationExecutionService {
     /// retirement at the moment its own wait has ended, with `retired` the
     /// channel its run tells the retirement's outcome on. `None`: the caller
     /// answers that the retirement is still under way.
+    ///
+    /// The channel is closed first, so that the run's send and this read
+    /// cannot miss each other: an outcome the run told before the close is
+    /// read here and is the caller's answer, and one it tells after it is
+    /// refused to the run, which logs it. No outcome is in neither.
     fn retirement_told_by_now(
-        _retired: &mut tokio::sync::oneshot::Receiver<Option<String>>,
+        retired: &mut tokio::sync::oneshot::Receiver<Option<String>>,
     ) -> Option<Option<String>> {
-        None
+        retired.close();
+        retired.try_recv().ok()
     }
 
     /// The task of one bounded delegation (see [`Self::execute_within`]):
@@ -2444,6 +2471,13 @@ impl DelegationExecutionService {
             helper_session_id: seated.as_ref().and_then(|seated| seated.session_id.clone()),
             helper_hidden_from_caller: seated.as_ref().and_then(|seated| seated.hidden_from_caller),
         }
+    }
+
+    /// The member tool audience's answer for the helper a bounded run
+    /// seated, as the run's seat holds it: what a completed delegation's
+    /// outcome carries for its caller.
+    fn seat_audience(seat: &RunSeat) -> Option<bool> {
+        seat.seated().and_then(|seated| seated.hidden_from_caller)
     }
 
     /// Answer the caller of one bounded delegation. A caller that was

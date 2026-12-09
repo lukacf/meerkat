@@ -509,6 +509,17 @@ them.
   audiences. A keyed create under a host's admission fence runs on the
   caller's thread as before, and so does a call made with no tokio runtime;
   the attention ledger is not handed over. Nothing stored changes.
+- SQLite realms: opening a stored session reads less of it. A load checks
+  the session's stored head against its rows, and that check read some of
+  the session's compaction records twice: the ones made since the head's
+  lineage was last re-based, which is every record the store keeps for a
+  session of up to four compactions under the default retention, and
+  between none and all of them for an older session. It reads each record
+  once now. A resume with a run in flight checked the session's committed
+  boundary twice and checks it once. Every check is made as before and
+  nothing stored changes; what a caller can see is time, at a session's
+  first use after a restart, where several such loads follow each other,
+  and right after a compaction.
 - The work order guidance (the built-in `work-orders` skill, now version 5)
   and the description of `workgraph_order_pending` say when an agent reads
   the offers made to it: once when its turn begins and when a party tells it

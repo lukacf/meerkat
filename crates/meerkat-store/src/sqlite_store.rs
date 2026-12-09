@@ -6259,6 +6259,25 @@ fn replay_head_canonical_history_in_txn(
     tx: &Transaction<'_>,
     head: &SessionHead,
 ) -> Result<Option<VerifiedHeadCanonicalTranscriptHistory>, SessionStoreError> {
+    Ok(replay_head_canonical_history_with_rows_in_txn(tx, head)?.map(|replayed| replayed.history))
+}
+
+/// What [`replay_head_canonical_history_with_rows_in_txn`] rebuilt, with the
+/// rewrite rows it read for it: every row the store retains for the session,
+/// in order, the first at `first_generation`.
+struct ReplayedHeadCanonicalHistory {
+    history: VerifiedHeadCanonicalTranscriptHistory,
+    first_generation: u64,
+    rows: Vec<(u64, RewriteRow)>,
+}
+
+/// [`replay_head_canonical_history_in_txn`], answering the rewrite rows it
+/// read beside the graph, for a caller that replays row lineage from them in
+/// the same transaction and so need not read them again.
+fn replay_head_canonical_history_with_rows_in_txn(
+    tx: &Transaction<'_>,
+    head: &SessionHead,
+) -> Result<Option<ReplayedHeadCanonicalHistory>, SessionStoreError> {
     let id = &head.id;
     if head.rewrite_count == 0 {
         if head.rewrite_prefix != TranscriptRewritePrefixAccumulator::empty()
@@ -6340,7 +6359,12 @@ fn replay_head_canonical_history_in_txn(
         })?,
         None => replay_whole_head_canonical_graph_in_txn(tx, head, &indexed, edges, graph_prefix)?,
     };
-    bind_replayed_history_live_tail_in_txn(tx, head, &indexed, history)
+    let history = bind_replayed_history_live_tail_in_txn(tx, head, &indexed, history)?;
+    Ok(history.map(|history| ReplayedHeadCanonicalHistory {
+        history,
+        first_generation,
+        rows: indexed,
+    }))
 }
 
 /// The pre-retention replay: resolve the original graph anchor from the
@@ -6454,7 +6478,7 @@ fn replay_head_canonical_rows_in_txn(
     owner: HeadMetadataProjectionOwner,
 ) -> Result<ReplayedHeadCanonicalRows, SessionStoreError> {
     let id = &head.id;
-    let history = replay_head_canonical_history_in_txn(tx, head)?;
+    let replayed_history = replay_head_canonical_history_with_rows_in_txn(tx, head)?;
     let anchor = head.row_lineage_anchor.as_ref().ok_or_else(|| {
         SessionStoreError::InvalidTranscriptRewrite {
             id: id.clone(),
@@ -6462,12 +6486,29 @@ fn replay_head_canonical_rows_in_txn(
         }
     })?;
     refuse_rows_below_retention_cut_in_txn(tx, id, anchor.rewrite_count())?;
-    let indexed =
-        indexed_rewrite_rows_range_in_txn(tx, id, anchor.rewrite_count(), head.rewrite_count)?;
     let post_anchor_rewrite_count = head
         .rewrite_count
         .checked_sub(anchor.rewrite_count())
         .ok_or_else(|| SessionStoreError::Corrupted(id.clone()))?;
+    // The rewrite rows after the anchor. The history replay read every row
+    // the store retains for the session in this transaction, and the anchor
+    // is not below the retention cut, so they are the tail of what it read.
+    let (history, indexed) = match replayed_history {
+        Some(ReplayedHeadCanonicalHistory {
+            history,
+            first_generation,
+            mut rows,
+        }) => {
+            let before_anchor = anchor
+                .rewrite_count()
+                .checked_sub(first_generation)
+                .and_then(|before| usize::try_from(before).ok())
+                .filter(|before| *before <= rows.len())
+                .ok_or_else(|| SessionStoreError::Corrupted(id.clone()))?;
+            (Some(history), rows.split_off(before_anchor))
+        }
+        None => (None, Vec::new()),
+    };
     if u64::try_from(indexed.len()).ok() != Some(post_anchor_rewrite_count) {
         return Err(SessionStoreError::Corrupted(id.clone()));
     }
@@ -6840,6 +6881,57 @@ pub fn verify_physical_head_retains_boundary_prefix_for_runtime_in_txn(
     boundary_head: &SessionHead,
     physical_head: &SessionHead,
 ) -> Result<meerkat_core::VerifiedSessionHeadMaterialization, SessionStoreError> {
+    verify_physical_head_retains_boundary_prefix_in_txn(tx, boundary_head, None, physical_head)
+}
+
+/// [`verify_physical_head_retains_boundary_prefix_for_runtime_in_txn`] for a
+/// caller that verified `boundary_head` in this transaction already:
+/// `boundary` is what [`verify_runtime_boundary_head_canonical_in_txn`]
+/// answered for it, and the boundary is not verified a second time. Every
+/// other check is the same, the comparison of the boundary's verified row
+/// prefix with the head's included.
+///
+/// A verification of another head in the boundary's place is refused.
+#[doc(hidden)]
+pub fn verify_physical_head_retains_verified_boundary_prefix_for_runtime_in_txn(
+    tx: &Transaction<'_>,
+    boundary_head: &SessionHead,
+    boundary: &meerkat_core::VerifiedSessionHeadMaterialization,
+    physical_head: &SessionHead,
+) -> Result<meerkat_core::VerifiedSessionHeadMaterialization, SessionStoreError> {
+    verify_physical_head_retains_boundary_prefix_in_txn(
+        tx,
+        boundary_head,
+        Some(boundary),
+        physical_head,
+    )
+}
+
+/// Whether `verified` is a verification of `head`: the same session, strand,
+/// counts and exact row, rewrite and graph commitments. A verification
+/// attaches the head's metadata projection to its own copy of the head, so
+/// the two are compared by what the store authenticates of the transcript.
+fn verification_is_of_head(
+    verified: &meerkat_core::VerifiedSessionHeadMaterialization,
+    head: &SessionHead,
+) -> bool {
+    let of = verified.head();
+    of.id == head.id
+        && of.strand == head.strand
+        && of.head_revision == head.head_revision
+        && of.message_count == head.message_count
+        && of.message_row_prefix == head.message_row_prefix
+        && of.rewrite_count == head.rewrite_count
+        && of.rewrite_prefix == head.rewrite_prefix
+        && of.graph_prefix == head.graph_prefix
+}
+
+fn verify_physical_head_retains_boundary_prefix_in_txn(
+    tx: &Transaction<'_>,
+    boundary_head: &SessionHead,
+    verified_boundary: Option<&meerkat_core::VerifiedSessionHeadMaterialization>,
+    physical_head: &SessionHead,
+) -> Result<meerkat_core::VerifiedSessionHeadMaterialization, SessionStoreError> {
     if boundary_head.id != physical_head.id
         || boundary_head.restored_session_version()? != physical_head.restored_session_version()?
         || boundary_head.created_at != physical_head.created_at
@@ -6853,11 +6945,27 @@ pub fn verify_physical_head_retains_boundary_prefix_for_runtime_in_txn(
         }
     })?;
     verify_head_rewrite_prefix_descent_in_txn(tx, boundary_head, physical_head)?;
-    let boundary = verify_head_canonical_with_metadata_owner_in_txn(
-        tx,
-        boundary_head,
-        HeadMetadataProjectionOwner::RuntimeBoundary,
-    )?;
+    let verified_here;
+    let boundary = match verified_boundary {
+        Some(boundary) => {
+            if !verification_is_of_head(boundary, boundary_head) {
+                return Err(SessionStoreError::Internal(format!(
+                    "session {}: the verification handed in for the runtime boundary is of \
+                     another head",
+                    boundary_head.id
+                )));
+            }
+            boundary
+        }
+        None => {
+            verified_here = verify_head_canonical_with_metadata_owner_in_txn(
+                tx,
+                boundary_head,
+                HeadMetadataProjectionOwner::RuntimeBoundary,
+            )?;
+            &verified_here
+        }
+    };
     if boundary
         .exact_row_prefix_at(boundary_head.message_count)
         .as_ref()
@@ -6871,24 +6979,6 @@ pub fn verify_physical_head_retains_boundary_prefix_for_runtime_in_txn(
         HeadMetadataProjectionOwner::PhysicalHead,
     )?;
     physical.with_verified_ancestor_row_prefix(expected_boundary_prefix.clone())
-}
-
-/// [`verify_physical_head_retains_boundary_prefix_for_runtime_in_txn`] for a
-/// caller that verified `boundary_head` in this transaction already:
-/// `boundary` is what [`verify_runtime_boundary_head_canonical_in_txn`]
-/// answered for it.
-#[doc(hidden)]
-pub fn verify_physical_head_retains_verified_boundary_prefix_for_runtime_in_txn(
-    tx: &Transaction<'_>,
-    boundary_head: &SessionHead,
-    _boundary: &meerkat_core::VerifiedSessionHeadMaterialization,
-    physical_head: &SessionHead,
-) -> Result<meerkat_core::VerifiedSessionHeadMaterialization, SessionStoreError> {
-    verify_physical_head_retains_boundary_prefix_for_runtime_in_txn(
-        tx,
-        boundary_head,
-        physical_head,
-    )
 }
 
 /// What the store proved about a physical head that carries transcript

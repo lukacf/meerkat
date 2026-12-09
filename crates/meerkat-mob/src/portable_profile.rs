@@ -685,6 +685,27 @@ mod tests {
         assert_eq!(rehydrated.tools.deny, ["shell", "council"]);
     }
 
+    /// The portable form of a profile carries no tool discovery choice: a
+    /// profile that states one is projected as the same profile without it,
+    /// and the profile rehydrated from that form states none.
+    #[test]
+    fn a_tool_discovery_choice_does_not_travel_in_the_portable_profile() {
+        let without = access_profile(Vec::new());
+        let mut with = without.clone();
+        with.tools.discovery = crate::profile::ToolDiscoveryConfig {
+            mode: Some(meerkat_core::ToolDiscoveryMode::Deferred),
+            inline: vec!["orders_lookup".to_string()],
+        };
+        let portable = project(&with).expect("a profile that states a choice is projected");
+        assert_eq!(
+            portable,
+            project(&without).expect("forward projection"),
+            "the choice is no part of the portable form"
+        );
+        let rehydrated = rehydrate_portable_profile(&portable).expect("rehydrate");
+        assert!(rehydrated.tools.discovery.is_unset());
+    }
+
     #[test]
     fn mcp_access_ceiling_round_trips_exactly() {
         let mut stdio = meerkat_core::mcp_config::McpServerConfig::stdio(

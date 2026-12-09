@@ -1864,25 +1864,42 @@ pub(crate) mod tests {
         assert_eq!(config.mcp_servers[0].name, "planner");
     }
 
-    /// A profile's `tools.discovery` choice is carried by every member
-    /// build as its `tool_discovery`, a resume included, and reaches the
-    /// build options the session service is handed. A profile without the
-    /// sub-table builds with the default, which states nothing.
-    #[tokio::test]
-    async fn the_member_build_carries_the_profiles_tool_discovery_choice() {
-        let def = sample_definition();
-        let lead_name = ProfileName::from("lead");
-        let lead_identity = AgentIdentity::from("lead-1");
-        let plain = def.profiles[&lead_name].as_inline().unwrap().clone();
-        let mut stated = plain.clone();
-        stated.tools.discovery.mode = Some(meerkat_core::ToolDiscoveryMode::Deferred);
-        stated.tools.discovery.inline = vec!["orders_lookup".to_string()];
-        let base = |profile| BuildAgentConfigParams {
+    /// `sample_definition` whose role `lead` states `discovery`, and that
+    /// role's profile.
+    fn definition_with_lead_discovery(
+        discovery: crate::profile::ToolDiscoveryConfig,
+    ) -> (MobDefinition, Profile) {
+        let mut def = sample_definition();
+        let lead = def
+            .profiles
+            .get_mut(&ProfileName::from("lead"))
+            .and_then(|binding| binding.as_inline_mut())
+            .expect("lead profile is inline");
+        lead.tools.discovery = discovery;
+        let lead = lead.clone();
+        (def, lead)
+    }
+
+    fn deferred_with_a_pin() -> crate::profile::ToolDiscoveryConfig {
+        crate::profile::ToolDiscoveryConfig {
+            mode: Some(meerkat_core::ToolDiscoveryMode::Deferred),
+            inline: vec!["orders_lookup".to_string()],
+        }
+    }
+
+    fn no_choice() -> crate::profile::ToolDiscoveryConfig {
+        crate::profile::ToolDiscoveryConfig::default()
+    }
+
+    /// The build config of a member of role `lead` of `def` whose build runs
+    /// on `profile`.
+    async fn lead_build_on(def: &MobDefinition, profile: &Profile) -> AgentBuildConfig {
+        build_agent_config(BuildAgentConfigParams {
             mob_id: &def.id,
-            profile_name: &lead_name,
-            agent_identity: &lead_identity,
+            profile_name: &ProfileName::from("lead"),
+            agent_identity: &AgentIdentity::from("lead-1"),
             profile,
-            definition: &def,
+            definition: def,
             realm_profile_store: None,
             external_tools: None,
             compaction_curator_override: None,
@@ -1895,12 +1912,20 @@ pub(crate) mod tests {
             tool_access_policy: None,
             inherited_tool_filter: None,
             system_prompt_override: None,
-        };
+        })
+        .await
+        .expect("build_agent_config")
+    }
 
-        let fresh = build_agent_config(base(&stated))
-            .await
-            .expect("build_agent_config");
-        assert_eq!(fresh.tool_discovery, stated.tools.discovery.to_build());
+    /// A role's `tools.discovery` choice is carried by the build of its
+    /// member as `tool_discovery`, a resume included, and reaches the build
+    /// options the session service is handed. A role without the sub-table
+    /// builds its members with the default, which states nothing.
+    #[tokio::test]
+    async fn the_member_build_carries_its_roles_tool_discovery_choice() {
+        let (def, lead) = definition_with_lead_discovery(deferred_with_a_pin());
+        let fresh = lead_build_on(&def, &lead).await;
+        assert_eq!(fresh.tool_discovery, deferred_with_a_pin().to_build());
         assert!(fresh.tool_discovery.asks_for_deferral());
         assert!(fresh.tool_discovery.inline.contains("orders_lookup"));
         let request = to_create_session_request(&fresh, "Hello mob".to_string().into());
@@ -1912,7 +1937,25 @@ pub(crate) mod tests {
 
         let session_id = SessionId::new();
         let resumed = build_resumed_agent_config(BuildResumedAgentConfigParams {
-            base: base(&stated),
+            base: BuildAgentConfigParams {
+                mob_id: &def.id,
+                profile_name: &ProfileName::from("lead"),
+                agent_identity: &AgentIdentity::from("lead-1"),
+                profile: &lead,
+                definition: &def,
+                realm_profile_store: None,
+                external_tools: None,
+                compaction_curator_override: None,
+                context: None,
+                labels: None,
+                additional_instructions: None,
+                shell_env: None,
+                mob_tool_authority_context: None,
+                mob_incarnation: Some(crate::tests::fresh_live_incarnation()),
+                tool_access_policy: None,
+                inherited_tool_filter: None,
+                system_prompt_override: None,
+            },
             expected_session_id: &session_id,
             resume_from_role: None,
             resumed_session: resumed_session_with_metadata(session_id.clone()),
@@ -1921,16 +1964,71 @@ pub(crate) mod tests {
         .expect("build_resumed_agent_config");
         assert_eq!(
             resumed.tool_discovery, fresh.tool_discovery,
-            "a resume reads the profile again"
+            "a resume reads the role's table again"
         );
 
-        let unstated = build_agent_config(base(&plain))
-            .await
-            .expect("build_agent_config");
+        let (def, lead) = definition_with_lead_discovery(no_choice());
+        let unstated = lead_build_on(&def, &lead).await;
         assert!(unstated.tool_discovery.is_unset());
         assert_eq!(
             unstated.tool_discovery,
             meerkat_core::ToolDiscovery::default()
+        );
+    }
+
+    /// The choice is the role's, as it stands in the definition when the
+    /// build runs, whatever profile the build runs on. A member whose record
+    /// holds a profile (its spawn carried a profile of its own, or a tool
+    /// category override) is built on that record at every later build, and
+    /// an adopted identity's member is built on the portable form of its
+    /// profile, which carries no choice: both follow their role's current
+    /// table.
+    #[tokio::test]
+    async fn a_build_on_another_profile_than_its_roles_carries_the_roles_current_discovery_choice()
+    {
+        let (stating, with_choice) = definition_with_lead_discovery(deferred_with_a_pin());
+        let (unstating, without_choice) = definition_with_lead_discovery(no_choice());
+
+        // A profile without the sub-table under a role that states a choice:
+        // a record taken before the role stated it, or the rehydrated portable
+        // form of the role's profile.
+        assert_eq!(
+            lead_build_on(&stating, &without_choice)
+                .await
+                .tool_discovery,
+            deferred_with_a_pin().to_build(),
+            "a choice the role states reaches a member built on a profile that holds none"
+        );
+
+        // A record that holds a choice the role has since dropped.
+        assert!(
+            lead_build_on(&unstating, &with_choice)
+                .await
+                .tool_discovery
+                .is_unset(),
+            "a choice the role dropped does not stay with a member built on an older record"
+        );
+    }
+
+    /// CONTROL. A build whose role no longer resolves (the role is gone from
+    /// the definition) takes the choice of the profile it runs on: a member
+    /// whose role is gone keeps what its recorded profile says.
+    #[tokio::test]
+    async fn a_build_whose_role_is_gone_keeps_the_discovery_choice_of_the_profile_it_runs_on() {
+        let (mut gone, _) = definition_with_lead_discovery(no_choice());
+        gone.profiles.remove(&ProfileName::from("lead"));
+        let (_, with_choice) = definition_with_lead_discovery(deferred_with_a_pin());
+        let (_, without_choice) = definition_with_lead_discovery(no_choice());
+        assert_eq!(
+            lead_build_on(&gone, &with_choice).await.tool_discovery,
+            deferred_with_a_pin().to_build(),
+            "without a role to read, the profile the build runs on states the choice"
+        );
+        assert!(
+            lead_build_on(&gone, &without_choice)
+                .await
+                .tool_discovery
+                .is_unset()
         );
     }
 

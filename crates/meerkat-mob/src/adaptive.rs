@@ -4098,6 +4098,81 @@ mod tests {
         assert_eq!(refused_profile(error), "collector");
     }
 
+    /// A profile's tool discovery choice is its host's to state. An inline
+    /// profile of a layer decision is written by the planning model, so one
+    /// that carries `tools.discovery` (a mode, or a pinned name) is refused
+    /// with the key named, and no layer is compiled from it. A profile
+    /// template is the host's own: the layer compiled from it holds its
+    /// choice.
+    #[test]
+    fn an_adaptive_layer_refuses_an_inline_profile_that_states_a_tool_discovery_choice() {
+        let mut policy = compile_policy();
+        policy.allow_inline_profiles = true;
+        // The inline profile as a planning output carries it: the profile's
+        // JSON with the sub-table under its tools.
+        let inline_stating = |discovery: &serde_json::Value| {
+            let mut written = serde_json::to_value(profile()).expect("a profile serializes");
+            written["tools"]["discovery"] = discovery.clone();
+            serde_json::from_value::<LayerProfile>(serde_json::json!({ "inline": written }))
+                .expect("the planning output's inline profile is read")
+        };
+        let with_verifier = |layer_profile: LayerProfile| {
+            let mut plan = layer_plan();
+            plan.profiles
+                .insert(ProfileName::from("verifier"), layer_profile);
+            plan
+        };
+
+        // Control: an inline profile that states no choice compiles.
+        compile_layer(
+            &with_verifier(LayerProfile::Inline {
+                inline: Box::new(profile()),
+            }),
+            &compile_context(),
+            &policy,
+        )
+        .expect("an inline profile without the sub-table compiles");
+
+        for discovery in [
+            serde_json::json!({ "mode": "deferred" }),
+            serde_json::json!({ "mode": "inline" }),
+            serde_json::json!({ "inline": ["orders_lookup"] }),
+            serde_json::json!({ "mode": "deferred", "inline": ["orders_lookup"] }),
+        ] {
+            let plan = with_verifier(inline_stating(&discovery));
+            match compile_layer(&plan, &compile_context(), &policy) {
+                Err(AdaptiveError::InvalidAdaptiveIdentity {
+                    field: "inline profile tools.discovery",
+                    value,
+                    ..
+                }) => assert_eq!(value, "verifier", "{discovery}"),
+                Err(other) => panic!("{discovery}: expected the discovery refusal, got {other}"),
+                Ok(_) => panic!("{discovery}: a layer was compiled from the inline profile"),
+            }
+        }
+
+        // The host's own template keeps its choice, and the compiled layer's
+        // profile holds it.
+        let mut context = compile_context();
+        let template = context
+            .profile_templates
+            .get_mut(&ProfileName::from("verifier"))
+            .expect("the verifier template");
+        template.tools.discovery.mode = Some(meerkat_core::ToolDiscoveryMode::Deferred);
+        template.tools.discovery.inline = vec!["orders_lookup".to_string()];
+        let stated = template.tools.discovery.clone();
+        let compiled = compile_layer(&layer_plan(), &context, &compile_policy())
+            .expect("a template that states a discovery choice compiles");
+        assert_eq!(
+            compiled.definition.profiles[&ProfileName::from("verifier")]
+                .as_inline()
+                .expect("an inline binding")
+                .tools
+                .discovery,
+            stated
+        );
+    }
+
     /// The 12-hour OpenAI prompt-cache TTL is left out of the pinned schema,
     /// which the released schema does not carry. (Fails-old: the derived
     /// enum value reached the schema and changed the pin.)

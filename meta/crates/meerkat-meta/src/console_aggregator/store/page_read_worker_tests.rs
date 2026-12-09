@@ -617,6 +617,41 @@ async fn on_a_runtime_a_page_is_read_off_its_callers_thread() -> ConsoleLogResul
     Ok(())
 }
 
+/// The count of a member's frames up to a cursor
+/// ([`ConsoleLogStore::member_frames_through`]) waits for the log's one
+/// connection as a page read does, and its count without the streamed delta
+/// rows reads each of the member's rows: on a runtime both run on a thread
+/// that is not their caller's.
+#[tokio::test]
+async fn on_a_runtime_a_members_frames_are_counted_off_the_callers_thread() -> ConsoleLogResult<()>
+{
+    let store = SqliteConsoleLogStore::in_memory()?;
+    let stored = store.append_if_absent(member_frame("counted")).await?.frame;
+    let since = store
+        .history_prefix_revision()
+        .await?
+        .ok_or("the log answers no revision")?;
+    let caller = std::thread::current().id();
+    for (with_streamed_deltas, frames) in [(true, 1), (false, 0)] {
+        let read_on = note_the_reading_thread();
+        let counted = store
+            .member_frames_through(&since, None, MEMBER, &stored.cursor, with_streamed_deltas)
+            .await?;
+        assert_eq!(
+            counted,
+            Some(frames),
+            "the member's one frame is a streamed delta row"
+        );
+        assert_ne!(
+            reading_thread(&read_on)?,
+            caller,
+            "the count ran on its caller's thread (streamed deltas counted: \
+             {with_streamed_deltas})"
+        );
+    }
+    Ok(())
+}
+
 /// With no runtime in the context of the call there is no other thread to
 /// hand the page to: the read runs where it is called, and answers.
 #[test]
@@ -822,6 +857,38 @@ async fn a_read_whose_caller_left_before_its_turn_reads_nothing() -> ConsoleLogR
         );
     }
     assert_eq!(PageRead::Frames.of(&store).await?.len(), 1);
+    Ok(())
+}
+
+/// The count of a member's frames
+/// ([`ConsoleLogStore::member_frames_through`]) is a read for its caller
+/// alone as well: a count whose caller left while it waited for the
+/// connection runs no statement, with the streamed delta rows and without
+/// them.
+#[tokio::test]
+async fn a_count_whose_caller_left_before_its_turn_counts_nothing() -> ConsoleLogResult<()> {
+    let store = SqliteConsoleLogStore::in_memory()?;
+    let stored = store.append_if_absent(member_frame("counted")).await?.frame;
+    let since = store
+        .history_prefix_revision()
+        .await?
+        .ok_or("the log answers no revision")?;
+    for with_streamed_deltas in [true, false] {
+        let count =
+            store.member_frames_through(&since, None, MEMBER, &stored.cursor, with_streamed_deltas);
+        assert!(
+            !looked_at_the_log_for_a_caller_that_left(&store, count).await?,
+            "the count read the log for a caller that had left (streamed deltas counted: \
+             {with_streamed_deltas})"
+        );
+    }
+    assert_eq!(
+        store
+            .member_frames_through(&since, None, MEMBER, &stored.cursor, true)
+            .await?,
+        Some(1),
+        "a count whose caller waits answers"
+    );
     Ok(())
 }
 

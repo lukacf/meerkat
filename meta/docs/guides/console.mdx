@@ -1530,6 +1530,88 @@ checks a five-second summary budget while retaining exact context values:
   console_voice_summary_live_latency_and_context_retention -- --ignored --nocapture
 ```
 
+### Work orders
+
+The **Work orders** panel (the nav entry beside WorkGraph, shown where the
+gateway serves work orders to you) lists the work orders the gateway shows
+you in one list, with one order in a detail view beside it. Agents make
+work orders, with their own tools: the panel has no form to offer work.
+[Work orders](/guides/work-orders) describes what an order is.
+
+- **What is listed.** Your own orders, newest first, with the offers that
+  wait for your answer on top. An operator of the host is also listed every
+  other order of the team (see [Who sees which](#who-sees-which-work-orders)).
+- **A row** says what the work is, who offered it and who took it (or who it
+  was offered to), how it stands and when it last changed. People and agents
+  are named: an agent by its name in the roster, or by its own name where
+  the roster no longer has it, and a person by the name they sign in with.
+  Your own side of an order reads "you". Ids are technical details of the
+  detail view.
+- **The work's name.** An order about new work is named by the title its
+  offer gave. An order about a work item is named by the item's title, and
+  an order that was accepted is about the item its acceptance created. The
+  Console takes that title from the work items its WorkGraph view holds.
+  It holds none in a page that never showed WorkGraph, none of another
+  team, and by default no finished one: WorkGraph reads finished items only
+  while they are shown there. For an item it does not hold the panel
+  asks the gateway for that one item (`meta/workgraph/get`), once in the
+  session of the page, for the orders it lists, right after it read them:
+  one read by id for each such item, four at a time. Until the answer is
+  there, and where you may not read the item, the order reads "A work
+  item", never the item's id.
+- **Filters.** **Waiting for an answer**, **In progress** and **Ended**
+  filter the list by how an order stands, each with its count. **Mine**,
+  offered where every order of the team is listed, shows your own orders
+  only.
+- **The detail view** adds how the order stands in words (what was offered,
+  and what became of it), the holder's
+  result where the order was closed as completed (their own report, not a
+  check of it), the work that was asked for (the description its offer gave
+  of new work, or the description of the item the order is about, which
+  comes with the panel's read of that item; where the Console already
+  holds the item's title, the panel reads the item when the detail opens),
+  the terms of the offer, and the order's history: who did what, and when.
+- **What you can do** is in the detail view: accept or decline an offer made
+  to you, take back an offer you made, close what you accepted (naming
+  evidence recorded on the item), and end an order you offered whose holder
+  is gone. An operator ends an accepted order it is no party of where its
+  holder is gone, and can do nothing else to such an order. Ending an order
+  cannot be taken back, so the panel asks first. Every request names the
+  version of the order the panel showed, and the panel says what the gateway
+  answered.
+- **Nothing to show.** A team without orders says so in the list's place, as
+  does a filter that shows none. A list that could not be read says why and
+  offers **Retry**; a team whose mob has no work ledger says that it keeps
+  no work orders.
+- A read-only console and a candidate launch list the orders and offer no
+  action.
+
+With hosted teams the panel shows one team at a time, chosen in its header
+(see [Work orders](/guides/work-orders#what-works-in-this-release)).
+
+#### Who sees which work orders
+
+The panel shows what the gateway's reads answer, and the gateway decides
+that for the signed-in caller:
+
+| Caller | Listed |
+|--------|--------|
+| A person who is no operator | The orders they are a party of: offered by them or to them. An order between two other parties is not listed, and reads as one that does not exist |
+| An operator of the host | Every order of the team: their own, and the orders between agents and other people |
+
+An operator is a caller the host's access rules give `runtime.admin`; on a
+Console whose host enforces no access control every signed-in caller is one.
+It is the caller that could already read any one order by its id: the list
+(`meta/workgraph/orders/list` with `all: true`) is that read made for each
+order of the team, and reaches no order that read does not. The gateway
+names the feature `work_orders.all.v1` in `meta/capabilities` to an
+operator, and the panel asks for the list only then; a caller who is no
+operator and asks for it is refused (`access denied: runtime.admin`). The
+gateway judges every request: a caller whose right is taken away while the
+panel is open is refused the next read of that list, a next page included,
+and the panel then shows that caller's own orders and keeps nothing it had
+read as an operator.
+
 ### Signals rail - event feed
 
 The right column shows user-meaningful signals: requests, assistant replies, peer messages, image events, relevant tool activity, and alert levels. Low-level transport envelopes, scaffold prompts, raw checksum tokens, and raw tool metadata are filtered out before reaching the user-facing view.
@@ -1607,7 +1689,10 @@ one item with everything that blocks it and everything it blocks, across
 goals. That picture opens as Fit shows it.
 On a pane too narrow to hold the drawer beside it (under 900 px) the drawer
 closes as the picture opens; on a wider pane the drawer stays beside the
-picture. **Back to all work** returns, with the item brought back into view.
+picture. An item that finishes while its picture is shown with the drawer
+closed is hidden with the finished items, and the picture ends at the next
+refresh; where its drawer is open the item stays, and the picture with it.
+**Back to all work** returns, with the item brought back into view.
 The keyboard focus follows each way: to the item's card, or to the drawer
 where one opens with the picture. A click on a card, or Enter on it, opens
 that item's drawer again. The wheel scrolls the picture, Ctrl

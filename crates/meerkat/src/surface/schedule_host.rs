@@ -793,23 +793,27 @@ pub enum MobIdentityHolding {
     CannotSay,
 }
 
-/// Which member of a mob a name names, as the mob's host states it from the
-/// mob's recorded membership ([`SurfaceScheduleMobHost::member_named`]). It
+/// Which member of a mob a holder's key names, as the mob's host states it
+/// from the mob's recorded membership: the member a name alone names
+/// ([`SurfaceScheduleMobHost::member_named`]), or the member the id of a
+/// member owner key names ([`SurfaceScheduleMobHost::member_keyed`]). It
 /// is a fact for the host's own composition, asked for the delivery of one
 /// wake: no caller, tool or wire answer carries it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MobMemberNamed {
     /// Exactly one member of the mob is named: `member_id` is its id as the
-    /// mob's roster holds it. A delivery for that id is asked next, and
-    /// decides as it does for a member named by its id.
+    /// mob's roster holds it. A delivery is asked next, and decides as it
+    /// does for a member named by its id: for a name, a delivery for that
+    /// id; for a member owner key, the delivery by the key itself.
     Member { member_id: String },
     /// This host answers for the mob, and the mob's membership holds no
-    /// member the name names, or two. Nobody is woken for the name.
+    /// member the name or the id names that this host wakes as a holder, or
+    /// two. Nobody is woken for it.
     NoMember,
     /// This host answers for the mob and cannot read its membership now: the
     /// mob is stopped, or it could not be read. That is no statement about
-    /// the name: the question is put again.
+    /// the name or the id: the question is put again.
     NotNow,
     /// This host states no such fact: it does not answer for the mob, or it
     /// does not answer this question.
@@ -915,6 +919,45 @@ pub trait SurfaceScheduleMobHost: Send + Sync {
     /// The default states no fact.
     async fn member_named(&self, mob_id: &str, name: &str) -> MobMemberNamed {
         let _ = (mob_id, name);
+        MobMemberNamed::CannotSay
+    }
+
+    /// Which member of the mob `mob_id` the id `member_id` of a holder's
+    /// member owner key names, among the members this host wakes as the
+    /// holder of a work item.
+    ///
+    /// A claim can name the holder of a work item by a member owner key,
+    /// which holds a mob and a member id. The wait host asks this for such
+    /// a key, for the wake a wait owes the holder of its item, in the realm
+    /// of the key's own mob, inside the fired occurrence that would deliver
+    /// the wake and before that delivery, and for nothing else: a waiter
+    /// named by such a key is not asked for.
+    ///
+    /// A host that answers states whom it wakes as a holder under the id.
+    /// [`MobMemberNamed::Member`]: a member, and the wake is then delivered
+    /// by the key itself, whatever id the answer names, exactly as without
+    /// the question. [`MobMemberNamed::NoMember`]: the mob holds no member
+    /// under the id that this host wakes as a holder; nobody is woken, the
+    /// wait is told, and the wake ends as undeliverable once the wait's
+    /// deadline plus the fixed age has passed, as for a holder's name that
+    /// names no member. [`MobMemberNamed::NotNow`]: it cannot read the
+    /// mob's membership now, and the question is put again. A host that
+    /// gives one answer for every id it wakes nobody under, whatever the
+    /// reason, tells a reader of the wait nothing about which ids the mob
+    /// holds.
+    ///
+    /// Answering may load the mob as a delivery to one of its members
+    /// would; it starts no member and delivers nothing. An implementation
+    /// writes no log line that names the mob or the id beside its answer,
+    /// and no caller is answered with it. A host that wraps another
+    /// forwards this method, or the wrapped host is never asked.
+    ///
+    /// The default states no fact, and the wake is delivered by the key
+    /// exactly as without the question: what a delivery finds of a member
+    /// that ended, or of an id the mob never held, is then the delivery's
+    /// to say.
+    async fn member_keyed(&self, mob_id: &str, member_id: &str) -> MobMemberNamed {
+        let _ = (mob_id, member_id);
         MobMemberNamed::CannotSay
     }
 

@@ -1872,7 +1872,9 @@ role or for a label gives no fork, since the side chat has a new name and
 neither a role nor a label when the spawn is judged.
 `runtime_capabilities.can_spawn_members`, in `GET /console/experience` and
 in the Console's `meta/capabilities`, is that answer for a name no rule
-lists, so it says whether the caller can open side chats. A
+lists: it says whether the caller may make a side chat's member at all. The
+fork of one agent is still decided on that agent, and needs `agent.view`
+and `agent.send` on it. A
 refused check answers `-32030` naming the action, as does an agent whose
 lineage already fills the access rules' walk (the agent and seven
 ancestors; `reason: "lineage_too_deep"`), since no one but an admin could
@@ -2722,7 +2724,12 @@ The words and the reasons are closed vocabularies: a new one is a breaking
 change. The sentences in `detail` are for a person to read and may change.
 
 On the Console (`POST /console/rpc`) the method needs `agent.view` and is
-served for the launch mob. A caller is answered the agents the caller may
+served for the launch mob. It is served to an administrator and to a caller
+a rule gives `agent.view` with no resource selector: a caller who views
+agents only through a rule that selects some is refused it, though
+[`meta/identity/list`](#meta%2Fidentity%2Flist-and-meta%2Fidentity%2Fget)
+is served to that caller (see [On the Console](#on-the-console)). A caller
+is answered the agents the caller may
 view, each decided as
 [`meta/identity/list`](#meta%2Fidentity%2Flist-and-meta%2Fidentity%2Fget)
 decides an agent it lists: by its name, and again as its registered record
@@ -3481,7 +3488,19 @@ later, its removal included.
 does and withdraws its held decision; it answers `{operation_id,
 decision_id}`, or `decision_not_found` when none is held. The requester
 that asked for the change withdraws it, and so does the host's operator on
-the stdio gateway, for any held change.
+the stdio gateway, for any held change. A requester's own change that has
+ended answers `decision_closed` with its `state`. Another requester's
+change, named by its operation id, answers `decision_not_found` whatever
+became of it, to every caller but the host's operator: on main after Meta
+0.9.21 whose the change is is asked before anything of its decision is
+read. In 0.9.15 through 0.9.21 such a withdrawal answered `decision_closed`
+with the state, or the kind of the refusal the change ended with, once the
+change had ended, and `decision_not_found` while it was still held. Whose
+a change is is read from its operation id, so a person a host names as the
+`proposer` of a change it asks does not withdraw that change: its decision
+records that person as its requester, the operation is the host's, and the
+person reads `decision_not_found` (in 0.9.21 that person could withdraw
+it by its operation id).
 
 `meta/identity/changes_hold` takes `{held, reason?}` and answers `{held}`.
 While changes are held, every change of the family is refused the retryable
@@ -3544,7 +3563,9 @@ peers, next?}`: each profile of the mob with whether the caller may create
 an agent of it, and each agent with whether the caller may list it as a
 peer. A verdict is `allowed`, `needs_decision` (with `lines`) or
 `not_allowed` (with `reason`, when the rule gives one). It is advisory: the
-change itself is judged when it is asked.
+change itself is judged when it is asked. On the Console, a caller who
+views agents only through a rule with a resource selector reads `profiles`
+empty (see [on the Console](#on-the-console)).
 
 `meta/identity/plan` takes a change's own params and `change` (`create`,
 `update`, `archive`, `unarchive`, `remove` or `adopt`) and answers what the
@@ -4220,9 +4241,12 @@ answers the caller's own operations; another requester's operation, named
 by its `operation_id`, reads as `unknown` unless the caller has
 `runtime.admin`. `meta/identity/withdraw` is the signed-in person's who
 asked for the change: a caller the Console could not verify withdraws
-nothing. A `get` names the peers the caller may view, and no page's `next`
+nothing, and another requester's change answers `decision_not_found` in
+every state, to an administrator too (see `meta/identity/withdraw` above).
+A `get` names the peers the caller may view, and no page's `next`
 names an agent the caller may not view. The reads need
-`agent.view`: `get` on the named agent, and a list and the directory leave
+`agent.view`: `get` on the named agent, and a list and the directory on
+some agent of the mob (see below), and those two leave
 out the agents the caller may not view. A `get`, a `plan` and a change of
 one agent (`update`, `archive`, `unarchive`, `remove`, `adopt`) that name an
 agent the caller may not view answer exactly as for a name no agent holds
@@ -4247,6 +4271,35 @@ A caller who holds a change on an agent it may not view (a caller who views
 no agent, for one) is listed the change, and each such call is answered as
 for a name no agent holds, as said above. See
 [What gets enforced](/concepts/access-control#what-gets-enforced).
+
+On main after Meta 0.9.21, the four methods that name no agent (`list`,
+`directory`, `operation` and `withdraw`) are served, for the mob a request
+is for, to a caller who holds `agent.view` on some agent of that mob as far
+as the rules tell: by a rule with no resource selector, or by an allow rule
+that names the action for the caller and selects that mob (a rule with no
+`mobs` selects the default mob, one with `mobs` the mobs it lists), unless
+a deny rule with no resource selector takes the view. In 0.9.21 only a rule
+with no resource selector passed them, so a caller whose rule selects
+agents was refused the directory an edit form reads. A caller who views
+agents of one mob only is refused the four for another mob. What they
+answer is cut to the caller as before: a list and the directory leave out
+the agents the caller may not view, so a caller whom a scoped deny keeps
+from every agent reads an empty list, and an operation read and a
+withdrawal are the caller's own. The directory names the mob's `profiles`
+to an administrator and to a caller who views agents by a rule with no
+resource selector. A caller served through a selector reads `profiles`
+empty, a rule that selects a whole mob with `mobs` included. In the stock
+Console that person's edit form shows the agent's own profile and the peers
+that person views, and the New agent form lists no profile; a move to
+another profile is made by naming the profile in `meta/identity/update`. On
+a Console that signs nobody in, every caller is the host on its `console`
+surface, so an operation asked there is no one caller's own: a caller
+served through a selector reads it as `unknown`, since its outcome may name
+an agent that caller may not view, and a caller who views agents by a rule
+with no resource selector reads it as before. The Console lists the four to
+a caller an allow rule gives `agent.view`, whatever the rule selects,
+unless a deny rule with no resource selector takes it. A caller who may
+create agents and views none is refused the directory, as in 0.9.21.
 
 The caller is the requester the policy judges: a signed-in person
 (`{"kind": "human"}`), or the host on its `console` surface for a Console
@@ -6356,6 +6409,8 @@ Later gateways may add fields to the result, to a promotion, to its gate and to 
 
 Resolve a logical destination to a physical route.
 
+A resolution is one call to the host's router module. A candidate launch (`runtime_options.mob_composition.authority = "candidate"`) calls no module and refuses the method with `-32047` (`data.kind = "candidate_launch"`); `meta/routing/routes/list` still answers there.
+
 <Accordion title="Parameters">
 | Param | Type | Required | Description |
 |-------|------|----------|-------------|
@@ -7714,7 +7769,8 @@ reference of the twelve methods, all under `meta/workgraph/`:
   caller, and `orders/close` closes an order the caller holds;
 - `orders/sever` ends an accepted order whose holder is gone;
 - `orders/get`, `orders/list` and `orders/pending` read the caller's own
-  orders;
+  orders, and `orders/list` with `all` lists every order of the mob to an
+  operator of the host;
 - `orders/pairs` lists the pairs of the host's exchange whose orders the
   caller may follow, and a read that names such a pair shows the orders
   sent under it (see
@@ -7747,7 +7803,7 @@ that is a member's own offer, which the gateway carries (see
 | `meta/workgraph/orders/close` | yes | yes, ABAC `workgraph.manage`; also needs `can_mutate` |
 | `meta/workgraph/orders/sever` | yes | yes, ABAC `workgraph.manage`; also needs `can_mutate`. For an order the caller did not offer it also needs `runtime.admin` |
 | `meta/workgraph/orders/get` | yes | yes, ABAC `workgraph.view`. For an order the caller is no party of it also needs `runtime.admin`, or a request that names a pair the caller follows |
-| `meta/workgraph/orders/list` | yes | yes, ABAC `workgraph.view` |
+| `meta/workgraph/orders/list` | yes | yes, ABAC `workgraph.view`. With `all: true` it also needs `runtime.admin` |
 | `meta/workgraph/orders/pending` | yes | yes, ABAC `workgraph.view` |
 | `meta/workgraph/orders/pairs` | yes | yes, ABAC `workgraph.view` |
 | `meta/workgraph/exchanges/get` | yes | yes, ABAC `runtime.admin` |
@@ -7766,17 +7822,18 @@ The gateway asks the WorkGraph membership source, when installed, for that
 same principal's item audiences. Being a party to an order or an operator
 of the host does not make the principal a member of an item's audience.
 
-**Operators.** A caller that carries the host's operator mark may do two
+**Operators.** A caller that carries the host's operator mark may do three
 things on an order it is no party of: read that one order by its id with
-`orders/get`, and end it with `orders/sever` where its holder is gone, at
-the version it read. The stdio gateway's caller carries the mark. A Console
-caller carries it only with `runtime.admin`; on a Console whose host
-enforces no access control every caller carries it, so every such caller can
-end any accepted order whose holder is gone. An operator lists nothing it is
-no party of: `orders/list` and `orders/pending` stay the caller's own. For
-every other caller, and for every other method, an order the caller is no
-party of answers as an order that does not exist, but for a follower's
-read of a pair.
+`orders/get`; list the mob's orders with `orders/list` and `all: true`,
+each as `orders/get` reads it; and end one with `orders/sever` where its
+holder is gone, at the version it read. The stdio gateway's caller carries
+the mark. A Console caller carries it only with `runtime.admin`; on a
+Console whose host enforces no access control every caller carries it, so
+every such caller can list the mob's orders and end any accepted order
+whose holder is gone. Without `all`, `orders/list` and `orders/pending`
+stay the caller's own, for an operator too. For every other caller, and
+for every other method, an order the caller is no party of answers as an
+order that does not exist, but for a follower's read of a pair.
 
 **Followers.** A caller that may view both mobs of a pair of the host's
 exchange follows the orders between them. At the door of the pair's
@@ -7805,12 +7862,13 @@ six writes with `workgraph.manage` where the Console takes changes, and
 methods answer `-32041` `workgraph_unavailable` on a runtime with no
 WorkGraph service.
 
-Two names in `meta/capabilities.feature_capabilities` say the same in one
+Three names in `meta/capabilities.feature_capabilities` say the same in one
 check each, on both doors:
 
 | Feature | Meaning |
 |---------|---------|
 | `work_orders.v1` | This door serves work orders to this caller: the mob has a WorkGraph, and the caller may read its orders. A client checks for it before it shows work orders |
+| `work_orders.all.v1` | This door lists every order of the mob to this caller: `orders/list` takes `all: true` (see [`orders/list`](#meta%2Fworkgraph%2Forders%2Flist-and-meta%2Fworkgraph%2Forders%2Fpending)). Named beside `work_orders.v1`, and only to an operator of the host: the stdio gateway's caller, a Console caller with `runtime.admin`, and every Console caller where the host enforces no access control. A caller that is no operator is refused that list, whether the name is listed or not. A client checks for it before it asks for the list; a gateway that does not name it at all (0.9.21 and earlier) refuses the member `all` as an unknown field (`-32602`) |
 | `work_orders.launch_declaration.v1` | The declaration the launch carried is the applied one (see [`exchanges/apply`](#meta%2Fworkgraph%2Fexchanges%2Fapply)). It says nothing of any member: a declared member still needs an `exchanges/apply` in the current load. An `exchanges/apply` of another revision at run time puts that declaration in the launch's place, and the name is no longer listed from then on; applying the same revision again changes nothing about it. Named only to a caller that may read the exchange: the stdio gateway's caller, and a Console caller with `runtime.admin` |
 
 **Storage.** Orders are kept where the WorkGraph is. On a gateway with
@@ -8286,13 +8344,15 @@ Both list orders the caller is a party of, newest first, each as a
 `WorkOrderRead`, and answer `{orders, next_cursor}`. `next_cursor` is `null`
 on the last page; otherwise pass it back as `cursor`. A page holds at most
 `limit` orders (100 when absent, at most 1000). Whatever a filter names, no
-order of which the caller is no party is ever listed.
+order of which the caller is no party is ever listed, with one exception:
+an operator's list of every order of the mob (`all`, below).
 
 `orders/list` takes Core's filter, every member optional:
 
 | Param | Meaning |
 |-------|---------|
 | `mine` | `acceptor` (orders offered to the caller), `offerer` (orders the caller offered) or `holder` (orders the caller accepted and still holds) |
+| `all` | `true`: every order of the mob, for an operator of the host (below). `false`, `null` or absent: the caller's own orders. Any other value is refused (`-32602`) |
 | `states` | Orders in one of these states; every state when absent |
 | `item_id`, `parent_item_id` | Orders about this item; orders delegated under this parent item |
 | `acceptor`, `offerer` | Orders whose party has this designation, in Core's form (`{kind: "local", key: {kind, id}}`); the `{kind: "member", member}` form is read by `orders/offer` only |
@@ -8306,6 +8366,36 @@ waits for its decision). It takes the other filter members too; `mine` and
 `states` are set by the method and a value sent for them is replaced. An
 offer whose stated time has run out is still listed until a commit records
 the expiry; its `standing` says so.
+
+**Every order of the mob.** `orders/list` with `all: true` lists every
+order of the mob the request names, newest first, to an operator of the
+host (see [Which door has which](#which-door-has-which)). Each order is the
+`WorkOrderRead` that `orders/get` answers that caller for the order's id,
+so the list reaches no order that read does not: an order whose item an
+item audience hides from the caller is left out, as `orders/get` answers
+it as an order that does not exist. The other filter members select and
+page as without `all`, over every order of the mob. Two members do not go
+with it: with `mine` the list is the caller's own part, as without `all`;
+and `all` with `exchange` is refused (`-32602`), since a pair is followed
+without it. `orders/pending` and `orders/get` take no `all` (`-32602`, an
+unknown field).
+
+A Console caller that is no operator is refused: `-32030`
+`access denied: runtime.admin` with `data.kind` `access_denied`, the answer
+of every Console method that needs that grant, and it is the same whether
+the mob has orders or none. The refusal is judged at every request: a
+cursor grants nothing, and a caller that is an operator no more is refused
+the next page. The list writes nothing: a read-only Console and a
+candidate launch serve it.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 10,
+  "method": "meta/workgraph/orders/list",
+  "params": { "all": true, "states": ["offered", "accepted"], "limit": 50 }
+}
+```
 
 To a caller that follows the pair it names in `exchange` (see
 [Following the orders of a pair](#following-the-orders-of-a-pair)), an

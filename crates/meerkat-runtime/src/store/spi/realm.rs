@@ -171,6 +171,7 @@ use super::SpiError;
 use super::codec::{
     self, CHUNK_TAG, ChunkHeadV1, ChunkRef, FORMAT_V1, PinnedV1, RowOp, ScopeHeadV1, WindowV1,
 };
+use super::handoff::{HandoffRecord, ScopeWait};
 use super::writer_fence::{
     HostStoreWriterFenceEffect as FenceEffect, HostStoreWriterFenceInput as FenceInput,
     HostStoreWriterFenceMachineAuthority, HostStoreWriterFenceMachineMutator,
@@ -963,6 +964,9 @@ pub struct SpiRealm {
     /// on the scope settles it.
     uncertain: StdMutex<HashMap<(ScopeKind, String), Vec<Option<ScopeVersion>>>>,
     cells: StdMutex<HashMap<ScopeId, Arc<ScopeCell>>>,
+    /// Which calls wait for a scope's cell or for an adapter's gate, and how
+    /// those locks are let go ([`super::handoff`]).
+    handoff: HandoffRecord,
     listed: StdMutex<HashMap<String, Vec<ListedHead>>>,
     /// Families claimed so far, with the refusal of a claim that failed.
     claimed: StdMutex<HashMap<&'static str, Result<(), String>>>,
@@ -1278,6 +1282,7 @@ impl SpiRealm {
             known_heads: StdMutex::new(None),
             uncertain: StdMutex::new(HashMap::new()),
             cells: StdMutex::new(HashMap::new()),
+            handoff: HandoffRecord::default(),
             listed: StdMutex::new(HashMap::new()),
             claimed: StdMutex::new(HashMap::new()),
             chunks: StdMutex::new(HashMap::new()),
@@ -2796,13 +2801,74 @@ impl SpiRealm {
     }
 
     /// Lock several scopes in [`ScopeId`] order (deadlock free), once each.
+    ///
+    /// A scope that is free is taken at once. A call that has to wait is
+    /// counted in the realm's hand-over record while it is queued
+    /// ([`super::handoff`]), so the scope's holder lets it go on the release
+    /// thread. Dropping this future leaves the queues it joined the same way.
+    /// A wait that lasts is reported with what the record says of the scope
+    /// then: the store call that holds it, when that call gave its name
+    /// ([`Self::lock_scopes_for`]), or that it was let go and is not taken
+    /// yet.
     pub async fn lock_scopes(&self, ids: &[ScopeId]) -> Vec<ScopeGuard> {
-        let unique: BTreeSet<&ScopeId> = ids.iter().collect();
-        let mut guards = Vec::with_capacity(unique.len());
-        for id in unique {
-            guards.push(self.cell(id).lock_owned().await);
+        self.lock_scopes_as(None, ids).await
+    }
+
+    /// [`Self::lock_scopes`] for the store call `call`: while it holds a
+    /// scope, a call that waits for that scope is told its name. The scopes
+    /// must be let go through [`ArmedScopes`], which ends the record.
+    pub(crate) async fn lock_scopes_for(
+        &self,
+        call: &'static str,
+        ids: &[ScopeId],
+    ) -> Vec<ScopeGuard> {
+        self.lock_scopes_as(Some(call), ids).await
+    }
+
+    async fn lock_scopes_as(&self, call: Option<&'static str>, ids: &[ScopeId]) -> Vec<ScopeGuard> {
+        /// The scopes locked so far: a drop while a later one is waited for
+        /// lets them go as a release does.
+        struct Locked<'a> {
+            record: &'a HandoffRecord,
+            guards: Vec<ScopeGuard>,
         }
-        guards
+        impl Drop for Locked<'_> {
+            fn drop(&mut self) {
+                self.record.release(std::mem::take(&mut self.guards), None);
+            }
+        }
+
+        let unique: BTreeSet<&ScopeId> = ids.iter().collect();
+        let mut locked = Locked {
+            record: &self.handoff,
+            guards: Vec::with_capacity(unique.len()),
+        };
+        for id in unique {
+            let cell = self.cell(id);
+            let guard = match self.handoff.try_or_queue_scope(id, &cell, call) {
+                Ok(guard) => guard,
+                Err(queued) => {
+                    let wait = ScopeWait::new(&self.handoff, id, &cell);
+                    meerkat_core::slow_await::warn_if_slow(
+                        &wait,
+                        "host store: wait for a scope",
+                        Box::pin(async {
+                            let guard = queued.wait(Box::pin(cell.lock_owned())).await;
+                            wait.finish();
+                            guard
+                        }),
+                    )
+                    .await
+                }
+            };
+            locked.guards.push(guard);
+        }
+        std::mem::take(&mut locked.guards)
+    }
+
+    /// The realm's hand-over record, for an adapter's own gate.
+    pub(crate) fn handoff(&self) -> &HandoffRecord {
+        &self.handoff
     }
 
     /// The pinned values of a scope, chunked ones read and verified. A
@@ -3949,6 +4015,16 @@ impl ArmedScopes {
         self
     }
 
+    /// Lock `ids` into these scopes, which hold none yet, for the store call
+    /// `call` ([`SpiRealm::lock_scopes_for`]). An adapter that takes its gate
+    /// first holds it here while it waits for the scopes, so a call dropped
+    /// in that wait lets the gate go as a release does.
+    pub(crate) async fn lock_for(&mut self, call: &'static str, ids: &[ScopeId]) {
+        debug_assert!(self.guards.is_empty(), "these scopes are locked already");
+        let realm = Arc::clone(&self.realm);
+        self.guards = realm.lock_scopes_for(call, ids).await;
+    }
+
     /// From now on a drop poisons every held scope: call it right before the
     /// in-memory change starts.
     pub fn arm(&mut self) {
@@ -4038,6 +4114,12 @@ impl Drop for ArmedScopes {
                     .poison_scope(guard, ScopePoisonCause::Dropped, cause);
             }
         }
+        // Through the hand-over record: in place when no call is queued for
+        // a scope or for the gate, on the release thread otherwise, the
+        // scopes before the gate.
+        self.realm
+            .handoff
+            .release(std::mem::take(&mut self.guards), self.gate.take());
     }
 }
 

@@ -11818,7 +11818,9 @@ impl AgentFactory {
             skill_inventory_section;
 
         // 11a. Product guidance: a text the product owns, matched to this
-        // build by the tools it composed and never by a caller's word. A
+        // build by the tools it composed and the tools its own policy and
+        // its inherited ceiling show the model, and never by a caller's
+        // word. A
         // session this build creates reads it in its first prompt, as the
         // builtin skill it is, or, when that prompt is pinned to the
         // member's portable spec, at its first fresh run start on every
@@ -11846,7 +11848,41 @@ impl AgentFactory {
         };
         let mut product_guidance: Vec<meerkat_core::ProductGuidance> = Vec::new();
         if let Some(guidance) = meerkat_workgraph::work_order_product_guidance() {
-            let applicable = meerkat_workgraph::work_order_tools_composed(&prompt_tool_defs);
+            // The text tells an agent how to use the order tools, so it is
+            // for a build that mounts the tools it names and shows the model
+            // at least one order tool. Two filters of the build hide a name
+            // for good: the one its execution policy makes (a declared deny
+            // list, a launch deny list, the complement of an allow list),
+            // and the ceiling the session inherited from the session that
+            // spawned it, which this build is handed or finds stored in the
+            // session it continues, and which a later build only narrows.
+            // They are composed by the tool scope's own rule, so a build
+            // that shows the model none of the order tools at any run is not
+            // matched. A grant gate, a filter staged for the session and
+            // read-only intent are not read here: none of them is a fact of
+            // the build that hides a name for good.
+            let stored_ceiling = session
+                .tool_visibility_state()
+                .ok()
+                .flatten()
+                .map(|state| state.inherited_base_filter);
+            let build_filters: Vec<ToolFilter> = tool_execution_policy
+                .as_ref()
+                .map(meerkat_core::ToolExecutionPolicy::static_visibility_filter)
+                .into_iter()
+                .chain(
+                    initial_visibility_state
+                        .as_ref()
+                        .map(|handoff| handoff.filter().clone()),
+                )
+                .chain(stored_ceiling)
+                .collect();
+            let shown_by_build = meerkat_core::ToolScope::compose(&build_filters);
+            let shows_an_order_tool = meerkat_workgraph::work_order_tool_names()
+                .into_iter()
+                .any(|name| shown_by_build.allows(name));
+            let applicable = meerkat_workgraph::work_order_tools_composed(&prompt_tool_defs)
+                && shows_an_order_tool;
             let key = guidance.skill_key();
             let mut born_with = false;
             // A spec-pinned build keeps its first prompt a pure function of

@@ -602,64 +602,156 @@ async fn the_fired_occurrence_counts_what_ended_for_an_occurrence_that_ended_for
     );
 }
 
-/// A scan leaves a latest-only schedule alone while its planning is owed. An
-/// occurrence leaving Pending makes the schedule's refill due, so after a
-/// scan that claimed the newest, the schedule's planning is owed: a second
-/// scan with no refill between claims nothing of it, although a later
-/// occurrence has become due. A schedule that fires each overdue occurrence
-/// is not held.
+/// A scan leaves a latest-only schedule alone while its planning is owed. A
+/// first claim makes the schedule's refill due. Only then does the row add a
+/// later overdue occurrence, so the next scan sees it with planning still
+/// owed, without a sleep deciding how many interval boundaries passed. A
+/// schedule that fires each overdue occurrence is not held.
 #[tokio::test]
 async fn the_sqlite_scan_leaves_a_latest_only_schedule_alone_while_its_planning_is_owed() {
     let dir = tempfile::tempdir().expect("tempdir");
     for (name, held) in [("held.sqlite3", true), ("each.sqlite3", false)] {
         let service = sqlite_service(&dir, name);
-        // Due half a second ago and then every second: the second due time
-        // passes during the row.
-        let first_due_utc = Utc::now() - Duration::milliseconds(500);
+        let now = Utc::now();
+        // The automatic horizon stays ahead of this scene. Its due rows are
+        // committed explicitly, as in the outage rows above.
+        let first_automatic_due_utc = now + Duration::hours(1);
         let created = tool(
             &service,
             "meerkat_schedule_create",
             if held {
-                latest_only_schedule(first_due_utc, 1)
+                latest_only_schedule(first_automatic_due_utc, 600)
             } else {
-                interval_schedule(first_due_utc, 1, catch_up())
+                interval_schedule(first_automatic_due_utc, 600, catch_up())
             },
         )
         .await;
+        let schedule = service
+            .get(&schedule_id_of(&created))
+            .await
+            .expect("the schedule reads");
+        let planned = |ordinal: u64, due_at_utc: DateTime<Utc>| {
+            Occurrence::planned_write_from_schedule(
+                &schedule,
+                OccurrenceOrdinal(ordinal),
+                due_at_utc,
+            )
+            .expect("the occurrence authority plans the occurrence")
+        };
+        let first_planned = service
+            .store()
+            .commit_occurrence_write(planned(1000, now - Duration::seconds(60)))
+            .await
+            .expect("the first due occurrence is committed");
+        let first_id = first_planned.occurrence_id.clone();
         let lease = firing_lease(&service).await;
         let first = claim_scan(&service, &lease, 64).await;
-        assert_eq!(
-            first.transitions.len(),
-            1,
-            "{name}: the due occurrence is claimed"
+        assert!(
+            first.row_faults.is_empty(),
+            "{name}: {:?}",
+            first.row_faults
         );
+        assert_eq!(first.transitions.len(), 1, "{name}: one due occurrence");
+        assert_eq!(
+            (
+                &first.transitions[0].occurrence_id,
+                first.transitions[0].phase,
+                first.transitions[0].attempt_count,
+            ),
+            (&first_id, OccurrencePhase::Claimed, 1),
+            "{name}: the first due occurrence is claimed once"
+        );
+        let refill = service
+            .store()
+            .read_due_refill_candidates(64)
+            .await
+            .expect("the owed planning reads");
+        assert!(
+            refill.row_faults.is_empty(),
+            "{name}: {:?}",
+            refill.row_faults
+        );
+        assert_eq!(
+            refill.candidates.len(),
+            1,
+            "{name}: the claim makes planning owed"
+        );
+        assert_eq!(
+            refill.candidates[0].schedule.schedule_id,
+            schedule.schedule_id
+        );
+        assert!(refill.candidates[0].refill_at_utc <= refill.store_now_utc);
 
-        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        // This write makes the later due row visible only after the first
+        // claim. It does not refill the schedule or settle its owed planning.
+        let second_planned = service
+            .store()
+            .commit_occurrence_write(planned(1001, now - Duration::seconds(30)))
+            .await
+            .expect("the later due occurrence is committed");
+        let second_id = second_planned.occurrence_id.clone();
+        let still_owed = service
+            .store()
+            .read_due_refill_candidates(64)
+            .await
+            .expect("the planning still owed after the insert reads");
+        assert!(
+            still_owed.row_faults.is_empty(),
+            "{name}: {:?}",
+            still_owed.row_faults
+        );
+        assert_eq!(
+            still_owed
+                .candidates
+                .iter()
+                .map(|candidate| (&candidate.schedule.schedule_id, candidate.refill_at_utc))
+                .collect::<Vec<_>>(),
+            [(&schedule.schedule_id, refill.candidates[0].refill_at_utc)],
+            "{name}: inserting a due occurrence leaves the same planning owed"
+        );
+        assert!(still_owed.candidates[0].refill_at_utc <= still_owed.store_now_utc);
         let second = claim_scan(&service, &lease, 64).await;
         assert!(
             second.row_faults.is_empty(),
             "{name}: {:?}",
             second.row_faults
         );
-        let claimed = stored_until(&service, &created, Utc::now())
-            .await
-            .into_iter()
-            .filter(|occurrence| occurrence.attempt_count > 0)
-            .count();
         if held {
             assert!(
                 second.transitions.is_empty(),
                 "{name}: nothing of the schedule is claimed or ended while its planning is owed"
             );
-            assert_eq!(claimed, 1);
         } else {
             assert_eq!(
                 second.transitions.len(),
                 1,
-                "{name}: a schedule that fires each overdue occurrence is not held"
+                "{name}: every newly due occurrence is claimed even though planning is owed"
             );
-            assert_eq!(claimed, 2);
+            assert_eq!(second.transitions[0].occurrence_id, second_id);
         }
+        let due = stored_until(&service, &created, now).await;
+        assert_eq!(
+            due.iter()
+                .map(|occurrence| (
+                    &occurrence.occurrence_id,
+                    occurrence.phase,
+                    occurrence.attempt_count,
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (&first_id, OccurrencePhase::Claimed, 1),
+                (
+                    &second_id,
+                    if held {
+                        OccurrencePhase::Pending
+                    } else {
+                        OccurrencePhase::Claimed
+                    },
+                    if held { 0 } else { 1 },
+                ),
+            ],
+            "{name}: the first claim stays claimed and only the fires-each policy claims the later due row"
+        );
     }
 }
 

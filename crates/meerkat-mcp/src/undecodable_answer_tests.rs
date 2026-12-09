@@ -12,14 +12,19 @@
 //! warning tells its size, and the request it may have been meant for ends
 //! when its caller stops waiting.
 //!
-//! Every row runs with the clock paused: a wait that nothing can end is over
-//! at once, and a wait that something ends takes no time.
+//! Every stdio row that waits runs with the clock paused: a wait that
+//! nothing can end is over at once, and a wait that something ends takes no
+//! time.
+//!
+//! The last part of the file states the same for an answer over streamable
+//! HTTP and over legacy SSE, through the production clients against scripted
+//! servers on real sockets, where the clock cannot be paused.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::McpConnection;
 use crate::McpError;
 use crate::stdio_diagnostics::{classify_initialize_error, classify_service_error};
-use crate::transport::protected::ProtectedStdioTransport;
+use crate::transport::protected::{ProtectedMetadataState, ProtectedStdioTransport};
 use meerkat_core::McpServerConfig;
 use meerkat_core::mcp_attachment::McpStdioSetupFailureClass;
 use rmcp::ServiceExt;
@@ -190,9 +195,10 @@ fn other_undecodable_answers(id: &Value) -> Vec<(&'static str, Line)> {
 /// Lines this host does not decode that are no answer with a readable id,
 /// each with its name. `id` is the id of a request that is waiting. The
 /// first is no JSON; those that follow are JSON objects that use a reserved
-/// key, so none of them is decoded; the last six are JSON and no object, the
+/// key, so none of them is decoded; the next six are JSON and no object, the
 /// waiting request's id among them, alone and as the first element of an
-/// array.
+/// array; the last is an answer written as an array (see
+/// [`answer_as_an_array`]) whose result uses a reserved key.
 fn lines_that_end_no_request(id: &Value) -> Vec<(&'static str, Line)> {
     let keyed = format!("{{\"{RESERVED_KEY}\":{}}}", Member::NoJson.text());
     let result = format!("\"result\":{{\"content\":[],\"structuredContent\":{keyed}}}");
@@ -255,7 +261,66 @@ fn lines_that_end_no_request(id: &Value) -> Vec<(&'static str, Line)> {
         ("empty_array", line("[]".to_string())),
         ("the_id_alone", line(format!("{id}"))),
         ("null_alone", line("null".to_string())),
+        (
+            "answer_as_an_array_with_a_reserved_key",
+            line(format!(
+                "[\"2.0\",{id},{{\"content\":[],\"structuredContent\":{keyed}}}]"
+            )),
+        ),
     ]
+}
+
+/// The tool the scripted server answers with [`answer_as_an_array`].
+const ANSWER_AS_AN_ARRAY: &str = "answer_as_an_array";
+
+/// An answer to the request `id` written as an array of an answer's members
+/// in the protocol's order: the version marker, the id, the result. The
+/// protocol library's answer type is read from an array by position, so such
+/// a line is decoded as the answer it holds, and always was.
+fn answer_as_an_array(id: &Value) -> Line {
+    format!("[\"2.0\",{id},{{\"content\":[{{\"type\":\"text\",\"text\":\"kept\"}}]}}]").into_bytes()
+}
+
+/// Answers this host does not decode that name another request than `id`,
+/// each with its name: a number that no request has, and `id` written as a
+/// string, each under a version marker that is not the protocol's and with
+/// a result that uses a reserved key.
+fn undecodable_answers_to_another_request(id: &Value) -> Vec<(&'static str, Line)> {
+    let nobodys = json!(id.as_i64().unwrap_or_default() + 1000);
+    let as_a_string = json!(id.to_string());
+    let wrong_version = |named: &Value| {
+        format!("{{\"jsonrpc\":\"9.9\",\"id\":{named},\"result\":{{}}}}").into_bytes()
+    };
+    vec![
+        (
+            "wrong_version_for_a_number_nobody_has",
+            wrong_version(&nobodys),
+        ),
+        (
+            "wrong_version_for_the_id_as_a_string",
+            wrong_version(&as_a_string),
+        ),
+        (
+            "reserved_key_for_a_number_nobody_has",
+            Place::StructuredContent.answer(Member::NoJson, &nobodys),
+        ),
+        (
+            "reserved_key_for_the_id_as_a_string",
+            Place::StructuredContent.answer(Member::NoJson, &as_a_string),
+        ),
+    ]
+}
+
+/// The tool the scripted server answers with
+/// [`answer_with_a_reserved_key_behind_a_mark`].
+const RESERVED_KEY_BEHIND_A_MARK: &str = "reserved_key_behind_a_byte_order_mark";
+
+/// An answer to the request `id` that uses a reserved key, with a byte order
+/// mark in front of it.
+fn answer_with_a_reserved_key_behind_a_mark(id: &Value) -> Line {
+    let mut line = b"\xef\xbb\xbf".to_vec();
+    line.extend_from_slice(&Place::StructuredContent.answer(Member::NoJson, id));
+    line
 }
 
 /// A request of the server's own under the id `id` that uses a reserved key.
@@ -357,13 +422,17 @@ impl Logged {
         self.lines_about_a_line("DEBUG")
     }
 
-    /// The logged lines of `level` that name a transport. A line's level is
-    /// its second word, after its time.
+    /// The logged lines of `level` that a transport of this crate wrote
+    /// about a line. A logged line's level is its second word, after its
+    /// time; its origin follows, behind the names of the spans it was
+    /// logged in.
     fn lines_about_a_line(&self, level: &str) -> Vec<String> {
         self.text()
             .lines()
             .filter(|line| {
-                line.split_whitespace().nth(1) == Some(level) && line.contains("transport=")
+                line.split_whitespace().nth(1) == Some(level)
+                    && line.contains(" meerkat_mcp::transport")
+                    && line.contains("transport=")
             })
             .map(str::to_string)
             .collect()
@@ -375,6 +444,32 @@ impl Logged {
         assert!(
             !text.contains(SENTINEL) && !text.contains(RESERVED_NAMESPACE),
             "a log line holds part of a line this host did not decode:\n{text}"
+        );
+    }
+
+    /// What this crate logged, for a failure's message.
+    fn of_this_crate(&self) -> String {
+        self.text()
+            .lines()
+            .filter(|line| line.contains(" meerkat_mcp::"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Nothing of a line this host did not decode was logged by this crate.
+    /// For a row over real sockets, where the scripted server's own HTTP
+    /// stack logs too.
+    fn assert_this_crate_logged_nothing_of_a_line(&self) {
+        let text = self.text();
+        let told: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains(" meerkat_mcp::"))
+            .filter(|line| line.contains(SENTINEL) || line.contains(RESERVED_NAMESPACE))
+            .collect();
+        assert!(
+            told.is_empty(),
+            "a log line of this crate holds part of a line this host did not decode:\n{}",
+            told.join("\n")
         );
     }
 }
@@ -394,7 +489,7 @@ async fn through_the_stdio_transport(lines: &[Line]) -> Outcome {
     let (read, write) = tokio::io::split(client);
     let (server_read, mut server_write) = tokio::io::split(server);
     let mut transport =
-        ProtectedStdioTransport::new(read, write, Default::default()).for_server(SERVER);
+        ProtectedStdioTransport::new(read, write, ProtectedMetadataState::for_server(SERVER));
     for line in lines {
         server_write.write_all(line).await.unwrap();
         server_write.write_all(b"\n").await.unwrap();
@@ -667,6 +762,18 @@ async fn an_answer_that_only_mentions_the_reserved_namespace_is_decoded_as_befor
     assert_eq!(logged.warnings_about_a_line(), Vec::<String>::new());
 }
 
+/// A known limit, pinned: a line that is an answer written as an array of
+/// its members in the protocol's order is decoded as the answer it holds, as
+/// before, and nothing is written back.
+#[tokio::test(start_paused = true)]
+async fn a_line_that_is_an_answer_as_an_array_is_decoded_as_the_answer_it_holds_as_before() {
+    let id = json!(7);
+    let as_an_object: Value = serde_json::from_slice(&plain_answer(&id, "kept")).unwrap();
+    let outcome = through_the_stdio_transport(&[answer_as_an_array(&id)]).await;
+    assert_eq!(outcome.handed_on, vec![as_an_object]);
+    assert_eq!(outcome.written_back, Vec::<Value>::new());
+}
+
 /// What the scripted server does besides answering tool calls.
 #[derive(Clone, Copy, Default)]
 struct Script {
@@ -753,9 +860,14 @@ fn tool_answer(tool: &str, id: &Value) -> Vec<Line> {
         .into_iter()
         .chain(lines_that_end_no_request(id))
         .chain(answers_that_only_mention_the_namespace(id))
+        .chain(undecodable_answers_to_another_request(id))
         .find(|(name, _)| *name == tool);
     match named {
         Some((_, line)) => vec![line],
+        None if tool == ANSWER_AS_AN_ARRAY => vec![answer_as_an_array(id)],
+        None if tool == RESERVED_KEY_BEHIND_A_MARK => {
+            vec![answer_with_a_reserved_key_behind_a_mark(id)]
+        }
         None if tool == REQUEST_FIRST => vec![server_request(id), plain_answer(id, "done")],
         None if tool == STRAY_FIRST => {
             let nobodys = json!(id.as_i64().unwrap_or_default() + 1000);
@@ -807,7 +919,7 @@ fn scripted_stdio(script: Script) -> (StdioTransport, WrittenBack) {
         }
     });
     (
-        ProtectedStdioTransport::new(read, write, Default::default()).for_server(SERVER),
+        ProtectedStdioTransport::new(read, write, ProtectedMetadataState::for_server(SERVER)),
         written_back,
     )
 }
@@ -838,8 +950,17 @@ async fn stdio_connection(script: Script) -> (McpConnection, WrittenBack) {
 /// tool call with the fixed text and nothing of the answer; else what
 /// happened instead.
 async fn fixed_failure_of(connection: &McpConnection, tool: &str) -> Result<McpError, String> {
+    fixed_failure_within(connection, tool, LIMIT).await
+}
+
+/// [`fixed_failure_of`] for a call that must end within `limit`.
+async fn fixed_failure_within(
+    connection: &McpConnection,
+    tool: &str,
+    limit: Duration,
+) -> Result<McpError, String> {
     let args = json!({});
-    let Ok(outcome) = tokio::time::timeout(LIMIT, connection.call_tool(tool, &args)).await else {
+    let Ok(outcome) = tokio::time::timeout(limit, connection.call_tool(tool, &args)).await else {
         return Err(format!("{tool}: the call was still waiting"));
     };
     let error = match outcome {
@@ -1160,3 +1281,707 @@ pub(crate) async fn tool_calls_failed_over_stdio() -> Vec<(String, McpError)> {
 pub(crate) const TOLD: &str = FIXED_TEXT;
 /// What no such failure may show.
 pub(crate) const NEVER_SHOWN: [&str; 2] = [SENTINEL, RESERVED_NAMESPACE];
+
+// Streamable HTTP and legacy SSE.
+//
+// The rows below run through the production clients against scripted servers
+// on real sockets, so their waits are real. A call that must end at once has
+// `AT_ONCE`, far below any tool time limit and far above what a loaded host
+// needs; the calls of a row are made together, so a row whose calls all wait
+// takes one such wait.
+
+/// How long a call may take that must end at once.
+const AT_ONCE: Duration = Duration::from_secs(20);
+/// How long a caller waits for a call that nothing ends.
+const CALLERS_REAL_BOUND: Duration = Duration::from_secs(2);
+
+/// The road a tool call's answer takes to this host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Road {
+    /// Streamable HTTP, the call answered with an event stream that stays
+    /// open, as a server holds it until it has answered.
+    EventStream,
+    /// Streamable HTTP, the call answered with a JSON body.
+    JsonBody,
+    /// Legacy SSE: every answer comes over the connection's one event stream.
+    LegacySse,
+    /// Legacy SSE, the answers to tool calls in events of a kind that is not
+    /// the protocol's. The legacy transport decodes the data of every event,
+    /// whatever its kind, and always has.
+    LegacySseOtherKind,
+}
+
+/// An event kind that is not the protocol's.
+const OTHER_KIND: &str = "other";
+
+impl Road {
+    /// The transport's name in what this host logs.
+    fn transport(self) -> &'static str {
+        match self {
+            Self::EventStream | Self::JsonBody => "streamable-http",
+            Self::LegacySse | Self::LegacySseOtherKind => "sse",
+        }
+    }
+
+    /// Whether every answer comes over the connection's one event stream.
+    fn is_legacy(self) -> bool {
+        matches!(self, Self::LegacySse | Self::LegacySseOtherKind)
+    }
+}
+
+/// The lines of a scripted answer, without their line ends.
+fn lines_of(answer: &[u8]) -> impl Iterator<Item = &[u8]> {
+    answer
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+}
+
+/// A connection through the production client of `road` to a scripted
+/// server. Over streamable HTTP the handshake and tool discovery are answered
+/// with JSON bodies and the server has no stream of its own (GET answers
+/// 405).
+async fn http_connection(road: Road) -> McpConnection {
+    use axum::response::IntoResponse;
+    use futures::StreamExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let authority = listener.local_addr().unwrap().to_string();
+    let url = format!("http://{authority}/mcp");
+    let app = if road.is_legacy() {
+        let endpoint_event = format!("event: endpoint\ndata: http://{authority}/mcp/messages\n\n");
+        let (answers, unanswered) =
+            tokio::sync::mpsc::unbounded_channel::<(&'static str, Vec<u8>)>();
+        let unanswered = Arc::new(Mutex::new(Some(unanswered)));
+        axum::Router::new().fallback(move |method: axum::http::Method, body: axum::body::Bytes| {
+            let answers = answers.clone();
+            let unanswered = unanswered.clone();
+            let endpoint_event = endpoint_event.clone();
+            async move {
+                if method == axum::http::Method::GET {
+                    let Some(pending) = unanswered.lock().unwrap().take() else {
+                        return axum::http::StatusCode::CONFLICT.into_response();
+                    };
+                    let messages = futures::stream::unfold(pending, |mut pending| async move {
+                        let (kind, line) = pending.recv().await?;
+                        let mut event = format!("event: {kind}\ndata: ").into_bytes();
+                        event.extend_from_slice(&line);
+                        event.extend_from_slice(b"\n\n");
+                        Some((event, pending))
+                    });
+                    let events = futures::stream::once(async move { endpoint_event.into_bytes() })
+                        .chain(messages)
+                        .map(Ok::<_, std::convert::Infallible>);
+                    return (
+                        [("content-type", "text/event-stream")],
+                        axum::body::Body::from_stream(events),
+                    )
+                        .into_response();
+                }
+                if let Ok(request) = serde_json::from_slice::<Value>(&body)
+                    && let Some(answer) = scripted_answer(&request, Script::default())
+                {
+                    // The handshake and tool discovery are answered in
+                    // events of the protocol's kind on either legacy road.
+                    let kind =
+                        if road == Road::LegacySseOtherKind && request["method"] == "tools/call" {
+                            OTHER_KIND
+                        } else {
+                            "message"
+                        };
+                    for line in lines_of(&answer) {
+                        let _ = answers.send((kind, line.to_vec()));
+                    }
+                }
+                axum::http::StatusCode::ACCEPTED.into_response()
+            }
+        })
+    } else {
+        let post = move |body: axum::body::Bytes| async move {
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            let Some(answer) = scripted_answer(&request, Script::default()) else {
+                return axum::http::StatusCode::ACCEPTED.into_response();
+            };
+            let session = ("mcp-session-id", "s-1");
+            if road == Road::EventStream && request["method"] == "tools/call" {
+                let mut events = Vec::new();
+                for line in lines_of(&answer) {
+                    events.extend_from_slice(b"data: ");
+                    events.extend_from_slice(line);
+                    events.extend_from_slice(b"\n\n");
+                }
+                let held_open = futures::stream::once(async move { events })
+                    .chain(futures::stream::pending())
+                    .map(Ok::<_, std::convert::Infallible>);
+                (
+                    [("content-type", "text/event-stream"), session],
+                    axum::body::Body::from_stream(held_open),
+                )
+                    .into_response()
+            } else {
+                let body = lines_of(&answer).next().unwrap_or_default().to_vec();
+                ([("content-type", "application/json"), session], body).into_response()
+            }
+        };
+        axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(post)
+                .get(|| async { axum::http::StatusCode::METHOD_NOT_ALLOWED })
+                .delete(|| async { axum::http::StatusCode::OK }),
+        )
+    };
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let config = if road.is_legacy() {
+        McpServerConfig::sse(SERVER, url, Default::default())
+    } else {
+        McpServerConfig::streamable_http(SERVER, url, Default::default())
+    };
+    tokio::time::timeout(LIMIT, McpConnection::connect(&config))
+        .await
+        .expect("the connection is made")
+        .expect("the server accepts the handshake")
+}
+
+/// The names of the tools the scripted server answers with a reserved key:
+/// the answers of the table, and one behind a byte order mark.
+fn keyed_tools() -> Vec<String> {
+    Place::ALL
+        .into_iter()
+        .flat_map(|place| Member::ALL.map(|member| place.tool(member)))
+        .chain([RESERVED_KEY_BEHIND_A_MARK.to_string()])
+        .collect()
+}
+
+/// What each call of `tools`, made together, did instead of failing at once
+/// with the fixed text.
+async fn not_failed_at_once(connection: &McpConnection, tools: &[String]) -> Vec<String> {
+    futures::future::join_all(
+        tools
+            .iter()
+            .map(|tool| fixed_failure_within(connection, tool, AT_ONCE)),
+    )
+    .await
+    .into_iter()
+    .filter_map(Result::err)
+    .collect()
+}
+
+/// Which calls of `tools`, made together, ended by themselves before their
+/// caller stopped waiting, each with how it ended.
+async fn ended_by_themselves(connection: &McpConnection, tools: &[&'static str]) -> Vec<String> {
+    let args = json!({});
+    futures::future::join_all(tools.iter().map(|tool| {
+        let args = &args;
+        async move {
+            tokio::time::timeout(CALLERS_REAL_BOUND, connection.call_tool(tool, args))
+                .await
+                .ok()
+                .map(|ended| format!("{tool}: the call ended by itself: {ended:?}"))
+        }
+    }))
+    .await
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// Every answer in `tools` ends its call at once with the fixed failure on
+/// `road`, and the connection goes on serving.
+async fn every_answer_ends_its_call_on(road: Road, tools: Vec<String>) {
+    let connection = http_connection(road).await;
+    let wrong = not_failed_at_once(&connection, &tools).await;
+    assert!(
+        wrong.is_empty(),
+        "{road:?}: {} of {} calls did not fail at once with the fixed text:\n{}",
+        wrong.len(),
+        tools.len(),
+        wrong.join("\n")
+    );
+    assert_still_serving(&connection).await;
+    let _ = tokio::time::timeout(LIMIT, connection.close()).await;
+}
+
+/// Over a streamable HTTP event stream, a tool call whose answer uses a
+/// reserved key fails at once with the fixed text, whatever stands under the
+/// key and wherever the key is.
+#[tokio::test]
+async fn an_answer_that_uses_a_reserved_key_ends_its_call_on_a_streamable_http_event_stream() {
+    every_answer_ends_its_call_on(Road::EventStream, keyed_tools()).await;
+}
+
+/// Over a streamable HTTP JSON body, which this host decodes itself, the
+/// same holds for an answer that uses a reserved key and for one that cannot
+/// be decoded for another reason.
+#[tokio::test]
+async fn an_answer_this_host_does_not_decode_ends_its_call_on_a_streamable_http_json_body() {
+    let mut tools = keyed_tools();
+    tools.extend(
+        other_undecodable_answers(&json!(0))
+            .into_iter()
+            .map(|(name, _)| name.to_string()),
+    );
+    every_answer_ends_its_call_on(Road::JsonBody, tools).await;
+}
+
+/// Over legacy SSE, whose events this host decodes itself, the same holds
+/// for an answer that uses a reserved key and for one that cannot be decoded
+/// for another reason. (An event is text, so the cause that is no UTF-8 does
+/// not arise.)
+#[tokio::test]
+async fn an_answer_this_host_does_not_decode_ends_its_call_over_legacy_sse() {
+    let mut tools = keyed_tools();
+    tools.extend(["wrong_version".to_string(), "nested_too_deep".to_string()]);
+    every_answer_ends_its_call_on(Road::LegacySse, tools).await;
+}
+
+/// A known limit, pinned: the events of a streamable HTTP event stream are
+/// decoded by the protocol library, and an event that uses no reserved key
+/// and that it cannot decode for another reason is dropped there, as before.
+/// Its call ends when its caller stops waiting.
+#[tokio::test]
+async fn an_event_the_protocol_library_cannot_decode_for_another_reason_still_ends_no_call() {
+    let connection = http_connection(Road::EventStream).await;
+    let ended = ended_by_themselves(
+        &connection,
+        &["wrong_version", "nested_too_deep", "array_of_the_id"],
+    )
+    .await;
+    assert_eq!(ended, Vec::<String>::new());
+    assert_still_serving(&connection).await;
+    let _ = tokio::time::timeout(LIMIT, connection.close()).await;
+}
+
+/// The names of the lines that use a reserved key and name no request.
+fn keyed_lines_that_end_no_request() -> Vec<&'static str> {
+    lines_that_end_no_request(&json!(0))
+        .into_iter()
+        .filter(|(_, line)| String::from_utf8_lossy(line).contains(RESERVED_NAMESPACE))
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// An event that names no request this host can end ends no call on `road`:
+/// each call of `tools` is still waiting when its caller stops waiting, and
+/// the connection goes on serving. The first such event of the connection is
+/// warned about and every later one is a debug line, each with the server's
+/// name, the transport and the event's size, and nothing of the event.
+async fn events_that_name_no_request_end_no_call_on(road: Road, tools: Vec<&'static str>) {
+    let logged = Logged::from(tracing::Level::DEBUG);
+    let connection = http_connection(road).await;
+    let ended = ended_by_themselves(&connection, &tools).await;
+    assert_eq!(ended, Vec::<String>::new(), "{road:?}");
+    assert_still_serving(&connection).await;
+    let _ = tokio::time::timeout(LIMIT, connection.close()).await;
+
+    let warnings = logged.warnings_about_a_line();
+    let later = logged.debug_lines_about_a_line();
+    let all = logged.of_this_crate();
+    assert_eq!(warnings.len(), 1, "{road:?}: {warnings:?}\n{all}");
+    assert!(warnings[0].contains("logged at DEBUG"), "{warnings:?}");
+    assert_eq!(later.len(), tools.len() - 1, "{road:?}: {later:?}\n{all}");
+    let server = format!("server={SERVER}");
+    let transport = format!("transport=\"{}\"", road.transport());
+    for line in warnings.iter().chain(&later) {
+        let size = line
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix("bytes="))
+            .and_then(|size| size.parse::<usize>().ok());
+        assert!(
+            line.split_whitespace().any(|field| field == server)
+                && line.split_whitespace().any(|field| field == transport)
+                && size.is_some_and(|size| size > 0),
+            "{road:?}: {line}"
+        );
+    }
+    logged.assert_this_crate_logged_nothing_of_a_line();
+}
+
+/// Over a streamable HTTP event stream, an event that uses a reserved key
+/// and names no request ends no call and is not handed to the protocol
+/// library.
+#[tokio::test]
+async fn an_event_that_names_no_request_ends_no_call_on_a_streamable_http_event_stream() {
+    events_that_name_no_request_end_no_call_on(
+        Road::EventStream,
+        keyed_lines_that_end_no_request(),
+    )
+    .await;
+}
+
+/// Over legacy SSE, an event that names no request ends no call, whether it
+/// uses a reserved key or is no JSON at all.
+#[tokio::test]
+async fn an_event_that_names_no_request_ends_no_call_over_legacy_sse() {
+    let tools = lines_that_end_no_request(&json!(0))
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    events_that_name_no_request_end_no_call_on(Road::LegacySse, tools).await;
+}
+
+/// The legacy SSE transport decodes the data of every event, whatever its
+/// kind. An answer that uses a reserved key and comes in an event of a kind
+/// that is not the protocol's is not decoded either, and ends its call the
+/// same way.
+#[tokio::test]
+async fn an_answer_that_uses_a_reserved_key_ends_its_call_in_an_event_of_another_kind() {
+    every_answer_ends_its_call_on(Road::LegacySseOtherKind, keyed_tools()).await;
+}
+
+/// Over legacy SSE, an event of another kind that uses a reserved key and
+/// names no request ends no call, is not decoded, and is logged like an
+/// event of the protocol's kind.
+#[tokio::test]
+async fn an_event_of_another_kind_that_names_no_request_ends_no_call_over_legacy_sse() {
+    events_that_name_no_request_end_no_call_on(
+        Road::LegacySseOtherKind,
+        keyed_lines_that_end_no_request(),
+    )
+    .await;
+}
+
+/// As before, over legacy SSE: an event of another kind that uses no
+/// reserved key is a message when its data decodes as one, and is passed
+/// over without a word when it does not. Nothing says that such an event
+/// was meant as a message, so it ends no call, even where its data has the
+/// shape of an answer.
+#[tokio::test]
+async fn an_event_of_another_kind_without_a_reserved_key_is_read_as_before_over_legacy_sse() {
+    let logged = Logged::from(tracing::Level::DEBUG);
+    let connection = http_connection(Road::LegacySseOtherKind).await;
+    let tools: Vec<&'static str> = lines_that_end_no_request(&json!(0))
+        .into_iter()
+        .filter(|(_, line)| !String::from_utf8_lossy(line).contains(RESERVED_NAMESPACE))
+        .map(|(name, _)| name)
+        .chain(["wrong_version"])
+        .collect();
+    let ended = ended_by_themselves(&connection, &tools).await;
+    assert_eq!(ended, Vec::<String>::new());
+    // The answer to this call comes in an event of the other kind too.
+    assert_still_serving(&connection).await;
+    let _ = tokio::time::timeout(LIMIT, connection.close()).await;
+
+    let all = logged.of_this_crate();
+    assert_eq!(
+        logged.warnings_about_a_line(),
+        Vec::<String>::new(),
+        "{all}"
+    );
+    assert_eq!(
+        logged.debug_lines_about_a_line(),
+        Vec::<String>::new(),
+        "{all}"
+    );
+}
+
+/// Each call of `tools`, answered with a streamable HTTP JSON body, fails at
+/// once as such a body failed its call before: with the transport's own
+/// failure, not with the fixed text, and with nothing of the body in it. The
+/// connection goes on serving.
+async fn bodies_fail_their_call_with_the_transports_own_text(tools: Vec<&'static str>) {
+    let connection = http_connection(Road::JsonBody).await;
+    let args = json!({});
+    let outcomes = futures::future::join_all(tools.iter().map(|tool| {
+        let (connection, args) = (&connection, &args);
+        async move {
+            let ended = tokio::time::timeout(AT_ONCE, connection.call_tool(tool, args)).await;
+            (*tool, ended)
+        }
+    }))
+    .await;
+    let mut wrong = Vec::new();
+    for (tool, ended) in outcomes {
+        let shown = match ended {
+            Err(_) => {
+                wrong.push(format!("{tool}: the call was still waiting"));
+                continue;
+            }
+            Ok(Ok(blocks)) => {
+                wrong.push(format!("{tool}: the call returned {blocks:?}"));
+                continue;
+            }
+            Ok(Err(error)) => format!("{error} {error:?}"),
+        };
+        if !shown.contains("invalid MCP JSON-RPC response")
+            || shown.contains(FIXED_TEXT)
+            || shown.contains(SENTINEL)
+            || shown.contains(RESERVED_NAMESPACE)
+        {
+            wrong.push(format!("{tool}: {shown}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "these bodies did not fail their call as before:\n{}",
+        wrong.join("\n")
+    );
+    assert_still_serving(&connection).await;
+    let _ = tokio::time::timeout(LIMIT, connection.close()).await;
+}
+
+/// A streamable HTTP JSON body that names no request fails its call as
+/// before: the call ends with the transport's own failure, not with the
+/// fixed text, and nothing of the body is in it. That holds also for a body
+/// whose id is an object under a reserved key with a waiting request's id
+/// as its text.
+#[tokio::test]
+async fn a_json_body_that_names_no_request_fails_its_call_as_before() {
+    let tools: Vec<&'static str> = lines_that_end_no_request(&json!(0))
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    bodies_fail_their_call_with_the_transports_own_text(tools).await;
+}
+
+/// A streamable HTTP JSON body is the answer to the request that was posted.
+/// One this host does not decode that names another request (a number no
+/// request has, or the posted id written as a string) fails the posted call
+/// as before, with the transport's own failure: it is not taken for an
+/// answer to the request it names, and the posted call is not left waiting.
+#[tokio::test]
+async fn a_json_body_that_names_another_request_fails_the_posted_call_as_before() {
+    let tools: Vec<&'static str> = undecodable_answers_to_another_request(&json!(0))
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    bodies_fail_their_call_with_the_transports_own_text(tools).await;
+}
+
+/// The events the stream of a transport hands on of an event stream with
+/// the body `body`, served over a real socket; an error when the stream
+/// hands on one.
+async fn handed_on(
+    body: String,
+    state: ProtectedMetadataState,
+    legacy: bool,
+) -> Result<Vec<sse_stream::Sse>, String> {
+    use futures::StreamExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/events", listener.local_addr().unwrap());
+    let app = axum::Router::new().fallback(move || {
+        let body = body.clone();
+        async move { ([("content-type", "text/event-stream")], body) }
+    });
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let response = reqwest::get(&url).await.unwrap();
+    let events: Vec<_> = tokio::time::timeout(
+        LIMIT,
+        crate::transport::protected::protected_sse_stream(response, state, legacy).collect(),
+    )
+    .await
+    .expect("the stream ends with its body");
+    events
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .map_err(|error| format!("the stream handed on an error: {error:?}"))
+}
+
+/// What a stream hands on where the stream itself or the protocol library is
+/// the next to decode a message event: on a streamable HTTP stream, and on
+/// either stream once its connection has sent protected metadata. An answer
+/// that uses a reserved key is handed on as the fixed error for its request.
+/// Of an event that uses one and names no request, nothing of the data is
+/// handed on. An answer that uses none is handed on as the message it is.
+/// Each of the three events is handed on under its own id, so the stream's
+/// resumption cursor moves as it did before. (On a legacy SSE stream without
+/// protected metadata the transport asks for itself before it decodes; the
+/// rows above run that.)
+#[tokio::test]
+async fn a_stream_hands_on_no_message_event_that_uses_a_reserved_key_where_it_is_decoded_next() {
+    let (keyed_id, plain_id) = (json!(7), json!(8));
+    let keyed_answer = Place::StructuredContent.answer(Member::Json, &keyed_id);
+    let names_no_request = lines_that_end_no_request(&keyed_id)
+        .into_iter()
+        .find(|(name, _)| *name == "notification_of_the_server")
+        .expect("the table has the line")
+        .1;
+    let plain = plain_answer(&plain_id, "kept");
+    let event_ids = ["first", "second", "third"];
+    let mut body = String::new();
+    for (event_id, line) in event_ids
+        .into_iter()
+        .zip([&keyed_answer, &names_no_request, &plain])
+    {
+        body.push_str("event: message\nid: ");
+        body.push_str(event_id);
+        body.push_str("\ndata: ");
+        body.push_str(&String::from_utf8_lossy(line));
+        body.push_str("\n\n");
+    }
+    let having_sent_protected_metadata = || {
+        let state = ProtectedMetadataState::for_server(SERVER);
+        let metadata = serde_json::Map::from_iter([("example.test/key".to_string(), json!("v"))]);
+        state.register(&metadata).expect("the metadata is taken");
+        state
+    };
+    let streams = [
+        (
+            "streamable HTTP",
+            ProtectedMetadataState::for_server(SERVER),
+            false,
+        ),
+        (
+            "streamable HTTP, protected metadata sent",
+            having_sent_protected_metadata(),
+            false,
+        ),
+        (
+            "legacy SSE, protected metadata sent",
+            having_sent_protected_metadata(),
+            true,
+        ),
+    ];
+    for (stream, state, legacy) in streams {
+        let events = handed_on(body.clone(), state, legacy)
+            .await
+            .unwrap_or_else(|error| panic!("{stream}: {error}"));
+        let handed_on_ids: Vec<&str> = events
+            .iter()
+            .map(|event| event.id.as_deref().unwrap_or_default())
+            .collect();
+        assert_eq!(handed_on_ids, event_ids, "{stream}");
+        let message = |event: &sse_stream::Sse| -> Value {
+            serde_json::from_str(event.data.as_deref().unwrap_or_default())
+                .unwrap_or_else(|error| panic!("{stream}: {error}"))
+        };
+        assert_eq!(
+            fixed_error(&message(&events[0]), &keyed_id),
+            Ok(()),
+            "{stream}"
+        );
+        assert_eq!(events[1].data, None, "{stream}");
+        let kept = message(&events[2]);
+        assert_eq!(kept["id"], plain_id, "{stream}");
+        assert_eq!(kept["result"]["content"][0]["text"], "kept", "{stream}");
+    }
+}
+
+/// On every road of this part, an answer that only mentions the reserved
+/// namespace (in a string value, in a longer key, in a shorter key, in the
+/// text of a content entry) uses no reserved key, and is delivered as the
+/// answer it is.
+#[tokio::test]
+async fn an_answer_that_only_mentions_the_reserved_namespace_is_delivered_on_every_road() {
+    let args = json!({});
+    for road in [
+        Road::EventStream,
+        Road::JsonBody,
+        Road::LegacySse,
+        Road::LegacySseOtherKind,
+    ] {
+        let connection = http_connection(road).await;
+        for (name, _) in answers_that_only_mention_the_namespace(&json!(0)) {
+            let delivered = tokio::time::timeout(AT_ONCE, connection.call_tool(name, &args)).await;
+            let Ok(Ok(blocks)) = delivered else {
+                panic!("{road:?} {name}: {delivered:?}");
+            };
+            let shown = format!("{blocks:?}");
+            assert!(
+                shown.contains("$serde_json::private"),
+                "{road:?} {name}: {shown}"
+            );
+        }
+        let _ = tokio::time::timeout(LIMIT, connection.close()).await;
+    }
+}
+
+/// A known limit, pinned: an answer written as an array of its members in
+/// the protocol's order is decoded as the answer it holds on every road of
+/// this part, as before, by the protocol library and by this host's own
+/// decodes alike. (The same array with a result that uses a reserved key is
+/// one of the lines that end no request.)
+#[tokio::test]
+async fn an_answer_as_an_array_is_decoded_as_the_answer_it_holds_on_every_road() {
+    let args = json!({});
+    for road in [
+        Road::EventStream,
+        Road::JsonBody,
+        Road::LegacySse,
+        Road::LegacySseOtherKind,
+    ] {
+        let connection = http_connection(road).await;
+        let delivered =
+            tokio::time::timeout(AT_ONCE, connection.call_tool(ANSWER_AS_AN_ARRAY, &args)).await;
+        let Ok(Ok(blocks)) = delivered else {
+            panic!("{road:?}: {delivered:?}");
+        };
+        let shown = format!("{blocks:?}");
+        assert!(shown.contains("kept"), "{road:?}: {shown}");
+        let _ = tokio::time::timeout(LIMIT, connection.close()).await;
+    }
+}
+
+/// The decoder that a JSON body and a sanitized event go through. A message
+/// that uses a reserved key is refused undecoded, as is one that cannot be
+/// decoded for another reason. Read as an answer in an event, such a message
+/// is the fixed error for the request it names, and is refused when it names
+/// none. Read as the JSON body that answers a posted request, it is the
+/// fixed error only when it names that request, and is refused when it names
+/// another or none, so that it makes no message at all. A message that only
+/// mentions the namespace is decoded as it was written, and an answer
+/// written as an array in the protocol's order is decoded as the answer it
+/// holds, as before.
+#[test]
+fn the_shared_decoder_refuses_what_it_does_not_decode_and_answers_for_an_answer() {
+    use rmcp::model::RequestId;
+    let state = ProtectedMetadataState::default();
+    let id = json!(7);
+    let (posted, another) = (RequestId::Number(7), RequestId::Number(8));
+    let undecoded = Place::ALL
+        .into_iter()
+        .flat_map(|place| Member::ALL.map(|member| (place.tool(member), place.answer(member, &id))))
+        .chain(
+            other_undecodable_answers(&id)
+                .into_iter()
+                .map(|(name, line)| (name.to_string(), line)),
+        )
+        .chain([(
+            RESERVED_KEY_BEHIND_A_MARK.to_string(),
+            answer_with_a_reserved_key_behind_a_mark(&id),
+        )]);
+    for (name, line) in undecoded {
+        assert!(state.parse(&line).is_err(), "{name}");
+        for in_its_place in [
+            state.parse_answer(&line),
+            state.parse_body(&line, Some(&posted)),
+        ] {
+            let in_its_place = in_its_place.unwrap_or_else(|_| panic!("{name}"));
+            let in_its_place = serde_json::to_value(in_its_place).unwrap();
+            assert_eq!(fixed_error(&in_its_place, &id), Ok(()), "{name}");
+        }
+        assert!(state.parse_body(&line, Some(&another)).is_err(), "{name}");
+        assert!(state.parse_body(&line, None).is_err(), "{name}");
+    }
+    for (name, line) in lines_that_end_no_request(&id) {
+        assert!(state.parse(&line).is_err(), "{name}");
+        assert!(state.parse_answer(&line).is_err(), "{name}");
+        assert!(state.parse_body(&line, Some(&posted)).is_err(), "{name}");
+    }
+    for (name, line) in undecodable_answers_to_another_request(&id) {
+        assert!(state.parse(&line).is_err(), "{name}");
+        assert!(state.parse_body(&line, Some(&posted)).is_err(), "{name}");
+    }
+    for (name, line) in answers_that_only_mention_the_namespace(&id) {
+        let as_written: Value = serde_json::from_slice(&line).unwrap();
+        for decoded in [
+            state.parse(&line),
+            state.parse_answer(&line),
+            state.parse_body(&line, Some(&posted)),
+        ] {
+            let decoded = decoded.unwrap_or_else(|_| panic!("{name}"));
+            assert_eq!(serde_json::to_value(decoded).unwrap(), as_written, "{name}");
+        }
+    }
+    let as_an_array = answer_as_an_array(&id);
+    let as_an_object: Value = serde_json::from_slice(&plain_answer(&id, "kept")).unwrap();
+    for decoded in [
+        state.parse(&as_an_array),
+        state.parse_answer(&as_an_array),
+        state.parse_body(&as_an_array, Some(&posted)),
+    ] {
+        let decoded = decoded.expect("an answer as an array is decoded");
+        assert_eq!(serde_json::to_value(decoded).unwrap(), as_an_object);
+    }
+}

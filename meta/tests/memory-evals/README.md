@@ -69,6 +69,29 @@ stage; profile changes gate on the deterministic lanes in CI today, and on live
 scorecard non-regression wherever provider auth resolves (no CI lane supplies
 credentials yet — see the design doc's §11 as-built note).
 
+### Prompt bundles
+
+A prompt bundle is the text a stage sends, with `{{name}}` placeholders the
+stage fills in one pass: each placeholder is replaced where it stands, and
+what is filled in is never read as a placeholder.
+
+A bundle may open with a comment for the people who maintain it. That comment
+is not sent. It is the HTML comment (from `<!--` to the first `-->`) that
+begins the first line of the bundle that is neither blank nor a Markdown
+heading (the bundle's title). With it go the rest of the line it ends on,
+where that is blank, and the blank lines that follow. A comment further down
+the bundle, and one that is never closed, are the bundle's own text and are
+sent.
+
+Each placeholder of the stage must stand in the text that is sent. A bundle
+that names a placeholder in its opening comment alone is refused: by
+`scripts/memory-evals --check`, and by the stage's profile loader when the
+profile is loaded.
+
+The steward's bundle is cut into phases at its `<!-- phase:NAME -->` markers
+and has no such comment. The text before the first marker is not sent, each
+phase is sent whole, and each phase must hold its own placeholders.
+
 ## Selector fixtures (`fixtures/selector/*.json`)
 
 One JSON file per case:

@@ -1,0 +1,137 @@
+import { fireEvent, render } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { WorkGraphWireEdge, WorkGraphWireItem } from "../types";
+import { WorkGraphGraphView } from "./WorkGraphGraphView";
+
+// The Graph a person can find their way in: links between goals drawn on
+// demand, a focus on one item's dependencies, a wheel that scrolls and a
+// Fit that shows the whole picture.
+
+function item(id: string, minute: number, overrides: Partial<WorkGraphWireItem> = {}): WorkGraphWireItem {
+  const at = new Date(Date.parse("2026-11-18T09:00:00Z") + minute * 60_000).toISOString();
+  return { id, title: id, status: "open", revision: 1, created_at: at, updated_at: at, ...overrides } as WorkGraphWireItem;
+}
+const parent = (child: string, of: string): WorkGraphWireEdge => ({ kind: "parent", from_id: child, to_id: of });
+const blocks = (from: string, to: string): WorkGraphWireEdge => ({ kind: "blocks", from_id: from, to_id: to });
+
+// Two goals; a blocks b inside the first, b blocks c in the second, c blocks d.
+const items = [
+  item("g1", 0, { title: "First goal" }),
+  item("a", 1, { title: "Alpha" }),
+  item("b", 2, { title: "Beta" }),
+  item("side", 3, { title: "Side job" }),
+  item("g2", 4, { title: "Second goal" }),
+  item("c", 5, { title: "Gamma" }),
+  item("d", 6, { title: "Delta" }),
+];
+const edges = [
+  parent("a", "g1"), parent("b", "g1"), parent("side", "g1"), parent("c", "g2"), parent("d", "g2"),
+  blocks("a", "b"), blocks("b", "c"), blocks("c", "d"),
+];
+
+function sizeTheCanvas(width = 900, height = 520) {
+  vi.spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue({
+    x: 0, y: 0, top: 0, left: 0, right: width, bottom: height, width, height, toJSON: () => ({}),
+  } as DOMRect);
+  vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(width);
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(height);
+}
+
+beforeEach(() => {
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+});
+afterEach(() => vi.restoreAllMocks());
+
+const nodeIds = (root: HTMLElement) =>
+  Array.from(root.querySelectorAll('[data-testid="workgraph-graph-node"]')).map((node) => node.getAttribute("data-item-id")!).sort();
+const edgeKinds = (root: HTMLElement) =>
+  Array.from(root.querySelectorAll('[data-testid="workgraph-graph-edge"]')).length;
+const node = (root: HTMLElement, id: string) =>
+  Array.from(root.querySelectorAll('[data-testid="workgraph-graph-node"]')).find((element) => element.getAttribute("data-item-id") === id)!;
+const transformOf = (view: ReturnType<typeof render>) => view.getByTestId("workgraph-graph-viewport").getAttribute("transform") ?? "";
+const scaleOf = (transform: string) => Number(/scale\(([\d.]+)\)/.exec(transform)?.[1] ?? "1");
+const shiftOf = (transform: string) => /translate\(([-\d.]+)[ ,]+([-\d.]+)\)/.exec(transform)?.slice(1, 3).map(Number) ?? [0, 0];
+
+describe("WorkGraphGraphView links between goals", () => {
+  it("draws a link between goals only for the selected item, and counts it on the cards until then", () => {
+    const view = render(<WorkGraphGraphView items={items} edges={edges} attention={[]} />);
+    // Inside a goal: a to b, c to d. Between goals: b to c, left out.
+    expect(edgeKinds(view.container)).toBe(2);
+    expect(node(view.container, "b").querySelector(".workgraph-graph__node-links")?.textContent).toBe("1");
+    expect(node(view.container, "c").querySelector(".workgraph-graph__node-links")?.textContent).toBe("1");
+    expect(node(view.container, "a").querySelector(".workgraph-graph__node-links")).toBeNull();
+    view.rerender(<WorkGraphGraphView items={items} edges={edges} attention={[]} selectedId="c" />);
+    expect(edgeKinds(view.container)).toBe(3);
+    expect(node(view.container, "c").querySelector(".workgraph-graph__node-links")).toBeNull();
+  });
+
+  it("draws every link when asked to", () => {
+    const view = render(<WorkGraphGraphView items={items} edges={edges} attention={[]} crossFrameLinks="all" />);
+    expect(edgeKinds(view.container)).toBe(3);
+  });
+});
+
+describe("WorkGraphGraphView focus", () => {
+  it("draws one item with all that blocks it and all it blocks, and leads back to all work", () => {
+    const onFocus = vi.fn();
+    const view = render(<WorkGraphGraphView items={items} edges={edges} attention={[]} focusId="c" onFocus={onFocus} />);
+    expect(nodeIds(view.container)).toEqual(["a", "b", "c", "d"]);
+    expect(edgeKinds(view.container)).toBe(3);
+    expect(view.container.querySelectorAll(".cc-viz-frame").length).toBe(0);
+    const bar = view.getByTestId("workgraph-focus");
+    expect(bar.textContent?.includes("Gamma")).toBe(true);
+    expect(bar.textContent?.includes("2 before it")).toBe(true);
+    expect(bar.textContent?.includes("1 after it")).toBe(true);
+    fireEvent.click(view.getByTestId("workgraph-focus-exit"));
+    expect(onFocus.mock.calls).toEqual([[null]]);
+  });
+
+  it("offers the focus from the drawer of an item that has dependencies, and not otherwise", () => {
+    const onFocus = vi.fn();
+    const view = render(<WorkGraphGraphView items={items} edges={edges} attention={[]} selectedId="b" onFocus={onFocus} />);
+    fireEvent.click(view.getByTestId("workgraph-focus-item"));
+    expect(onFocus.mock.calls).toEqual([["b"]]);
+    view.rerender(<WorkGraphGraphView items={items} edges={edges} attention={[]} selectedId="side" onFocus={onFocus} />);
+    expect(view.queryByTestId("workgraph-focus-item")).toBeNull();
+  });
+
+  it("goes back to all work when the focused item is no longer in the ledger", () => {
+    const view = render(<WorkGraphGraphView items={items} edges={edges} attention={[]} focusId="gone" />);
+    expect(view.queryByTestId("workgraph-focus")).toBeNull();
+    expect(nodeIds(view.container)).toEqual(["a", "b", "c", "d", "g1", "g2", "side"]);
+  });
+});
+
+describe("WorkGraphGraphView movement", () => {
+  it("scrolls on a plain wheel and zooms with Ctrl held", () => {
+    sizeTheCanvas();
+    const view = render(<WorkGraphGraphView items={items} edges={edges} attention={[]} />);
+    const frame = view.getByTestId("workgraph-graph-frame");
+    const start = transformOf(view);
+    fireEvent.wheel(frame, { deltaY: 120, clientX: 300, clientY: 200 });
+    const scrolled = transformOf(view);
+    expect(scaleOf(scrolled)).toBe(scaleOf(start));
+    expect(shiftOf(scrolled)[1]).toBe(shiftOf(start)[1] - 120);
+    expect(shiftOf(scrolled)[0]).toBe(shiftOf(start)[0]);
+    fireEvent.wheel(frame, { deltaY: -120, clientX: 300, clientY: 200, ctrlKey: true });
+    expect(scaleOf(transformOf(view)) > scaleOf(scrolled)).toBe(true);
+  });
+
+  it("fits the whole picture, however tall, when Fit is pressed", () => {
+    sizeTheCanvas(900, 520);
+    const many = [item("goal", 0), ...Array.from({ length: 60 }, (_, index) => item(`i${index}`, index + 1))];
+    const under = many.slice(1).map((entry) => parent(entry.id!, "goal"));
+    const view = render(<WorkGraphGraphView items={many} edges={under} attention={[]} />);
+    // The picture opens at a scale a person can read, from its top.
+    expect(scaleOf(transformOf(view)) >= 0.85).toBe(true);
+    fireEvent.click(view.getByTestId("workgraph-graph-fit"));
+    const fitted = scaleOf(transformOf(view));
+    expect(fitted < 0.85).toBe(true);
+    expect(fitted >= 0.25).toBe(true);
+    // A refresh keeps the view the person chose.
+    const kept = transformOf(view);
+    view.rerender(<WorkGraphGraphView items={[...many, item("late", 200)]} edges={[...under, parent("late", "goal")]} attention={[]} />);
+    expect(transformOf(view)).toBe(kept);
+  });
+});

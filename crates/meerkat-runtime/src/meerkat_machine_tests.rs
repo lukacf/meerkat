@@ -60872,7 +60872,9 @@ const RUNTIME_PARITY_SHELL_ANSWERS: &[RuntimeParityShellAnswer] = &[
 /// Why a row that does not agree is marked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RuntimeParityMarkKind {
-    /// A defect of the machine whose repair has not landed yet.
+    /// A defect of the machine whose repair has not landed yet. No row
+    /// carries this mark at present.
+    #[allow(dead_code)]
     KnownDefect,
     /// The oracle cannot evaluate an input the call stages, so the row is
     /// one-sided: the runtime side is shown and nothing is compared. The
@@ -60893,12 +60895,6 @@ struct RuntimeParityMarkedRow {
     reason: &'static str,
 }
 
-const RUNTIME_PARITY_DESTROY_UNBOUND_DETAIL: &str = "evaluation:Destroy:expected map, found None";
-const RUNTIME_PARITY_DESTROY_UNBOUND_REASON: &str = "the Destroy arm has no bound-runtime guard \
-     and builds its RuntimeDestroyed effect from the runtime id and the fence token, which are \
-     absent on a registration that holds no runtime binding; the oracle refuses to read the \
-     absent options, the generated authority reads the default of each (an empty id, fence 0) \
-     and fires";
 const RUNTIME_PARITY_RECONFIGURE_ORACLE_DETAIL: &str =
     "invalid_input:field `previous_visibility_state` does not match declared type";
 const RUNTIME_PARITY_RECONFIGURE_ORACLE_REASON: &str = "the machine binds the capability \
@@ -60917,27 +60913,6 @@ const RUNTIME_PARITY_ABANDON_ORACLE_REASON: &str = "a destroy of a running sessi
      list is proven on the fork, and nothing of the row is compared with the oracle";
 
 const RUNTIME_PARITY_MARKED_ROWS: &[RuntimeParityMarkedRow] = &[
-    RuntimeParityMarkedRow {
-        phase: RuntimeParityPhase::Idle,
-        input: SchemaMeerkatMachineInputVariant::Destroy,
-        kind: RuntimeParityMarkKind::KnownDefect,
-        kernel_detail: RUNTIME_PARITY_DESTROY_UNBOUND_DETAIL,
-        reason: RUNTIME_PARITY_DESTROY_UNBOUND_REASON,
-    },
-    RuntimeParityMarkedRow {
-        phase: RuntimeParityPhase::Retired,
-        input: SchemaMeerkatMachineInputVariant::Destroy,
-        kind: RuntimeParityMarkKind::KnownDefect,
-        kernel_detail: RUNTIME_PARITY_DESTROY_UNBOUND_DETAIL,
-        reason: RUNTIME_PARITY_DESTROY_UNBOUND_REASON,
-    },
-    RuntimeParityMarkedRow {
-        phase: RuntimeParityPhase::Stopped,
-        input: SchemaMeerkatMachineInputVariant::Destroy,
-        kind: RuntimeParityMarkKind::KnownDefect,
-        kernel_detail: RUNTIME_PARITY_DESTROY_UNBOUND_DETAIL,
-        reason: RUNTIME_PARITY_DESTROY_UNBOUND_REASON,
-    },
     RuntimeParityMarkedRow {
         phase: RuntimeParityPhase::Idle,
         input: SchemaMeerkatMachineInputVariant::ReconfigureSessionLlmIdentity,

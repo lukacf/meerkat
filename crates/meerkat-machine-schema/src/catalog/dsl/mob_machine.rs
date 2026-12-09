@@ -3447,6 +3447,46 @@ macro_rules! mob_catalog_machine_dsl {
             ExplicitResumeMemberOperationOwnerEnded { agent_identity: AgentIdentity },
         }
 
+        // The same symbolic definitions drive Rust, TLA and the guard
+        // checker. A missing host phase is not Bound; a retained tombstone
+        // can authorize cleanup in that state, but never active-carrier work.
+        helper mob_machine_placed_carrier_binding_active(
+            member_placement: Map<AgentIdentity, HostId>,
+            current_binding_generations: Map<AgentIdentity, u64>,
+            host_bind_phase: Map<HostId, Enum<HostBindPhase>>,
+            host_binding_generations: Map<HostId, u64>,
+            agent_identity: AgentIdentity
+        ) -> bool {
+            if member_placement.contains_key(agent_identity) {
+                host_bind_phase.get_copied(member_placement.get_cloned(agent_identity).get("value")) == Some(HostBindPhase::Bound)
+                && current_binding_generations.contains_key(agent_identity)
+                && current_binding_generations.get_copied(agent_identity).get("value") > 0
+                && host_binding_generations.get_copied(member_placement.get_cloned(agent_identity).get("value"))
+                    == current_binding_generations.get_copied(agent_identity)
+            } else {
+                false
+            }
+        }
+
+        helper mob_machine_placed_carrier_binding_confirmed_revoked(
+            member_placement: Map<AgentIdentity, HostId>,
+            current_binding_generations: Map<AgentIdentity, u64>,
+            host_bind_phase: Map<HostId, Enum<HostBindPhase>>,
+            confirmed_revocations: Set<HostBindingGenerationTombstone>,
+            agent_identity: AgentIdentity
+        ) -> bool {
+            if member_placement.contains_key(agent_identity) && current_binding_generations.contains_key(agent_identity) {
+                current_binding_generations.get_copied(agent_identity).get("value") > 0
+                && host_bind_phase.get_copied(member_placement.get_cloned(agent_identity).get("value")) != Some(HostBindPhase::Bound)
+                && confirmed_revocations.contains(mob_machine_host_binding_generation_tombstone(
+                    member_placement.get_cloned(agent_identity).get("value"),
+                    current_binding_generations.get_copied(agent_identity).get("value")
+                ))
+            } else {
+                false
+            }
+        }
+
         // One total, pure classifier over desired authority, lease ownership,
         // and fresh observed realization. The ordering is deliberately
         // resource-local: an unavailable later resource cannot stall an
@@ -5831,6 +5871,12 @@ macro_rules! mob_catalog_machine_dsl {
                         || left.generation != right.generation
                         || left.fence_token != right.fence_token
                         || left.input_id != right.input_id)))
+        }
+
+        invariant kickoff_starting_excludes_pending_and_cancelled {
+            for_all(identity in self.member_kickoff_starting,
+                self.member_kickoff_pending.contains(identity) == false
+                && self.member_kickoff_cancelled.contains(identity) == false)
         }
 
         invariant placed_kickoff_custody_sets_are_disjoint {
@@ -20664,16 +20710,18 @@ macro_rules! mob_catalog_machine_dsl {
             to Running
         }
 
+        // The journal can contain a newer bind attempt than the durable row,
+        // which records the last revoked binding. Merge both recovery sources
+        // as floors; a stale active binding is still rejected by RecoverHostBinding.
         transition RecoverHostBindingGenerationHighwater {
             per_phase [Running, Stopped, Completed, Destroyed]
             on signal RecoverHostBindingGenerationHighwater { host_id, binding_generation }
             guard "binding_generation_positive" { binding_generation > 0 }
-            guard "binding_generation_not_regressed" {
-                self.host_binding_generation_highwater.contains_key(host_id) == false
-                || binding_generation >= self.host_binding_generation_highwater.get_copied(host_id).get("value")
-            }
             update {
-                self.host_binding_generation_highwater.insert(host_id, binding_generation);
+                if self.host_binding_generation_highwater.contains_key(host_id) == false
+                    || binding_generation > self.host_binding_generation_highwater.get_copied(host_id).get("value") {
+                    self.host_binding_generation_highwater.insert(host_id, binding_generation);
+                }
             }
             to Running
         }
@@ -42117,21 +42165,6 @@ macro_rules! mob_catalog_machine_dsl {
                 .all(|obligation| obligation.agent_identity != *agent_identity)
         }
 
-        fn mob_machine_placed_carrier_binding_active(
-            member_placement: &std::collections::BTreeMap<AgentIdentity, HostId>,
-            current_binding_generations: &std::collections::BTreeMap<AgentIdentity, u64>,
-            host_bind_phase: &std::collections::BTreeMap<HostId, HostBindPhase>,
-            host_binding_generations: &std::collections::BTreeMap<HostId, u64>,
-            agent_identity: &AgentIdentity,
-        ) -> bool {
-            let Some(host) = member_placement.get(agent_identity) else {
-                return false;
-            };
-            host_bind_phase.get(host) == Some(&HostBindPhase::Bound)
-                && current_binding_generations.get(agent_identity).is_some_and(|generation| {
-                    *generation > 0 && host_binding_generations.get(host) == Some(generation)
-                })
-        }
 
         fn mob_machine_host_binding_generation_tombstone(
             host_id: &HostId,
@@ -42143,26 +42176,6 @@ macro_rules! mob_catalog_machine_dsl {
             }
         }
 
-        fn mob_machine_placed_carrier_binding_confirmed_revoked(
-            member_placement: &std::collections::BTreeMap<AgentIdentity, HostId>,
-            current_binding_generations: &std::collections::BTreeMap<AgentIdentity, u64>,
-            host_bind_phase: &std::collections::BTreeMap<HostId, HostBindPhase>,
-            confirmed_revocations: &std::collections::BTreeSet<HostBindingGenerationTombstone>,
-            agent_identity: &AgentIdentity,
-        ) -> bool {
-            let Some(host) = member_placement.get(agent_identity) else {
-                return false;
-            };
-            let Some(generation) = current_binding_generations.get(agent_identity) else {
-                return false;
-            };
-            *generation > 0
-                && host_bind_phase.get(host) != Some(&HostBindPhase::Bound)
-                && confirmed_revocations.contains(&HostBindingGenerationTombstone {
-                    host_id: host.clone(),
-                    binding_generation: *generation,
-                })
-        }
 
         fn mob_machine_placed_cleanup_obligation(
             agent_identity: &AgentIdentity,
@@ -46414,3 +46427,11 @@ mod origin_custody_guard_tests {
         index > 0 && (chars[index - 1].is_alphanumeric() || chars[index - 1] == '_')
     }
 }
+
+#[cfg(test)]
+#[path = "mob_binding_helpers_tests.rs"]
+mod binding_helper_tests;
+
+#[cfg(test)]
+#[path = "kickoff_phase_recovery_tests.rs"]
+mod kickoff_phase_recovery_tests;

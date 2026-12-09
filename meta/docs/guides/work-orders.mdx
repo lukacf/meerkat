@@ -118,8 +118,10 @@ role should not have to its `deny` list (see
 [Mob profile tools](/reference/configuration#mob-profile-tools)) with the
 upgrade: a member is offered the tools from its first build on the new
 release. An earlier release does not know the names and refuses to build
-a member whose list names one, so take them out again before stepping
-back.
+a member whose list names one (unless that check is deferred, as for a
+profile that declares an MCP server without a tool list: see
+[Denying individual tools](https://docs.rkat.ai/guides/mobs#denying-individual-tools)),
+so take them out again before stepping back.
 
 A member that the exchange declaration names also sends new work to a
 member of another mob, with the same offer tool: see

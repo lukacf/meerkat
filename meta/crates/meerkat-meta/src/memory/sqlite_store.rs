@@ -59,6 +59,7 @@ use super::staged::{
 
 mod audit_verdicts;
 pub(crate) mod purge;
+pub(crate) mod review_by;
 mod set_aside;
 
 pub(crate) use set_aside::SetAsideOutcome;
@@ -1717,6 +1718,10 @@ impl SqliteAgentMemoryStore {
         self.owned_before(false)?;
         meerkat_sqlite::apply_domain_migrations(&mut conn, &META_MEMORY_DOMAIN)
             .map_err(sqlite_store_err)?;
+        // A storage of review-by times of a later version than this build
+        // knows is said once, here, for this open of the realm file. It is
+        // one read of the ledger and writes nothing.
+        review_by::warn_of_a_later_storage(&conn, realm);
         let now = now_ms();
         // Stage GC spares tokens referenced by a still-pending gated
         // promotion (§10.2) — the operator's decision window outranks the
@@ -1960,16 +1965,26 @@ impl SqliteAgentMemoryStore {
     }
 
     /// The recall of `request`'s selection over the active records of
-    /// `scope`, whatever identity and realm the request names.
+    /// `scope`, whatever identity and realm the request names. The records
+    /// whose review-by time has passed come after the others
+    /// ([`review_by::past_due_revisions`]); a realm file that holds no
+    /// times answers the order it always did.
     fn recall_in_scope_blocking(
         &self,
         scope: &MemoryScope,
         request: &AgentMemoryRecallRequest,
     ) -> Result<Vec<AgentMemoryRecord>, AgentMemoryError> {
-        let records =
-            self.with_realm_conn(scope.realm(), |conn| active_scope_records(conn, scope))?;
+        let now = now_ms();
+        let (records, past_due) = self.with_realm_conn(scope.realm(), |conn| {
+            Ok((
+                active_scope_records(conn, scope)?,
+                review_by::past_due_revisions(conn, scope, now)?,
+            ))
+        })?;
         let projected = records.into_iter().map(project_record).collect();
-        Ok(select_recall_records(projected, request))
+        Ok(select_recall_records(projected, request, |record| {
+            past_due.contains(&record.memory_id)
+        }))
     }
 
     fn remember_blocking(
@@ -2211,17 +2226,21 @@ impl SqliteAgentMemoryStore {
     }
 
     /// The active records of `scope` that `request` selects, each as a whole
-    /// and under its record id.
+    /// and under its record id, in the order of
+    /// [`Self::recall_in_scope_blocking`].
     fn recall_whole_blocking(
         &self,
         scope: &MemoryScope,
         request: &AgentMemoryRecallRequest,
     ) -> Result<Vec<WholeMemoryRecord>, AgentMemoryError> {
+        let now = now_ms();
         self.with_realm_conn(scope.realm(), |conn| {
             let records = active_scope_records(conn, scope)?;
+            let past_due = review_by::past_due_revisions(conn, scope, now)?;
             let selected = select_recall_records(
                 records.iter().cloned().map(project_record).collect(),
                 request,
+                |record| past_due.contains(&record.memory_id),
             );
             let mut by_revision: HashMap<MemoryId, super::records::MemoryRecord> = records
                 .into_iter()
@@ -3492,6 +3511,29 @@ impl AgentMemoryProvider for SqliteAgentMemoryStore {
         true
     }
 
+    async fn set_review_by(
+        &self,
+        scope: &MemoryScope,
+        memory_id: &str,
+        review_by_ms: Option<u64>,
+        author: MemoryAuthor,
+    ) -> Result<crate::identity_first::agent_memory::ReviewByOutcome, AgentMemoryError> {
+        let store = self.clone();
+        let scope = scope.clone();
+        let memory_id = memory_id.to_string();
+        run_blocking(move || store.set_review_by_blocking(&scope, &memory_id, review_by_ms, author))
+            .await
+    }
+
+    async fn review_by_of(
+        &self,
+        scope: &MemoryScope,
+    ) -> Result<Vec<crate::identity_first::agent_memory::RecordReviewBy>, AgentMemoryError> {
+        let store = self.clone();
+        let scope = scope.clone();
+        run_blocking(move || store.review_by_of_blocking(&scope)).await
+    }
+
     fn as_taintable(&self) -> Option<Arc<dyn TaintableStore>> {
         Some(Arc::new(self.clone()))
     }
@@ -4225,15 +4267,24 @@ impl StewardStore for SqliteAgentMemoryStore {
                 // the verdict is now (the verdict, its rationale, its time)
                 // and leaves what settled the first as it is: a kept
                 // verdict stays kept, by its keeper and at its time.
+                //
+                // The words about a purged record are not stored again: a
+                // verdict on a record that is purged at this moment is stored
+                // without its rationale (`purge::RATIONALE_UNLESS_PURGED_SQL`),
+                // by a first save and by a second one.
+                let insert = format!(
+                    "INSERT INTO dream_audit_verdicts \
+                     (run_id, record_id, verdict, rationale, created_at_ms) \
+                     VALUES (?1, ?2, ?3, {}, ?5) \
+                     ON CONFLICT(run_id, record_id) DO UPDATE SET \
+                     verdict = excluded.verdict, rationale = excluded.rationale, \
+                     created_at_ms = excluded.created_at_ms",
+                    purge::RATIONALE_UNLESS_PURGED_SQL
+                );
                 let tx = conn.transaction().map_err(sql_err)?;
                 for (record_id, verdict, rationale) in &verdicts {
                     tx.execute(
-                        "INSERT INTO dream_audit_verdicts \
-                         (run_id, record_id, verdict, rationale, created_at_ms) \
-                         VALUES (?1, ?2, ?3, ?4, ?5) \
-                         ON CONFLICT(run_id, record_id) DO UPDATE SET \
-                         verdict = excluded.verdict, rationale = excluded.rationale, \
-                         created_at_ms = excluded.created_at_ms",
+                        &insert,
                         rusqlite::params![run_id, record_id, verdict, rationale, now],
                     )
                     .map_err(sql_err)?;
@@ -4543,7 +4594,22 @@ impl MemoryPanelStore for SqliteAgentMemoryStore {
             store.with_realm_conn(&realm, |conn| {
                 let mut stmt = conn
                     .prepare(
-                        "SELECT run_id, record_id, verdict, rationale, created_at_ms,                          resolved_at_ms, resolution FROM dream_audit_verdicts                          WHERE resolved_at_ms IS NULL                          ORDER BY created_at_ms DESC, record_id ASC LIMIT ?1",
+                        // An open verdict on a record that was forgotten or purged is
+                        // left out here, in the query, so that `limit` counts the
+                        // records somebody might still correct. Such a verdict is open
+                        // only where nothing settled it: a release that settled none
+                        // left it, and this store's open settled none. A verdict whose
+                        // record this file does not hold is listed as before.
+                        "SELECT v.run_id, v.record_id, v.verdict, v.rationale, v.created_at_ms, \
+                         v.resolved_at_ms, v.resolution \
+                         FROM dream_audit_verdicts AS v \
+                         LEFT JOIN records AS r ON r.memory_id = v.record_id \
+                         WHERE v.resolved_at_ms IS NULL \
+                           AND (r.memory_id IS NULL \
+                                OR NOT (r.status_kind = 'tombstoned' \
+                                        OR (r.status_kind = 'superseded' \
+                                            AND r.title = '' AND r.body = ''))) \
+                         ORDER BY v.created_at_ms DESC, v.record_id ASC LIMIT ?1",
                     )
                     .map_err(sql_err)?;
                 let rows = stmt
@@ -5813,12 +5879,21 @@ fn apply_op(
             Ok(memory_id)
         }
         StagedOp::Tombstone { id, .. } => {
+            // A tombstone of a record's active revision forgets the record,
+            // and its review-by time goes with it in this transaction. A
+            // tombstone of any other revision (an earlier one withdrawn by
+            // its own id, or an edit that was held for review) leaves the
+            // record its time.
+            let forgets_the_record = review_by::is_active_revision(conn, id)?;
             conn.execute(
                 "UPDATE records SET status_kind = 'tombstoned', status_detail = NULL, \
                  tombstoned_at_ms = ?1, updated_at_ms = ?1 WHERE memory_id = ?2",
                 params![now as i64, id],
             )
             .map_err(sql_err)?;
+            if forgets_the_record {
+                review_by::drop_time_of_record(conn, &first_revision_id(conn, id)?)?;
+            }
             Ok(id.clone())
         }
         StagedOp::Retier { id, trust, .. } => {
@@ -6458,12 +6533,31 @@ fn project_record(record: super::records::MemoryRecord) -> AgentMemoryRecord {
 /// §8.3 WorkingSet(k): top-K ranked (steward ordering) ∪ recent/unranked
 /// slice (unranked, or updated since their last rank), newest first, the
 /// union capped at 2*k. Full: every active record, ranked first.
+///
+/// A record whose review-by time has passed at `now` is listed after the
+/// others, in both tiers: each of the two groups keeps the order above. In
+/// the working set, which is bounded, such a record is therefore the first
+/// to fall out, whatever its rank. A scope in which no record is past its
+/// time is listed by the statements above alone, with the bounds they
+/// always had.
 fn scope_manifest(
     conn: &Connection,
     scope: &MemoryScope,
     tier: ManifestTier,
     now: u64,
 ) -> Result<Vec<RecordMeta>, AgentMemoryError> {
+    let past_due = review_by::past_due_revisions(conn, scope, now)?;
+    // A stable partition: the rows that are not past their time, then the
+    // ones that are.
+    let demote = |rows: &mut Vec<RecordMeta>| {
+        if !past_due.is_empty() {
+            rows.sort_by_key(|meta| past_due.contains(&meta.id));
+        }
+    };
+    // Each bounded read takes as many rows more as there are records past
+    // their time, so that the rows it keeps after the partition are the
+    // ones it would have read had those records been ordered last.
+    let widened = |bound: usize| (bound + past_due.len()) as i64;
     let to_meta = |row: &rusqlite::Row<'_>| -> rusqlite::Result<RecordMeta> {
         let kind: String = row.get(1)?;
         let updated_at: i64 = row.get(4)?;
@@ -6492,7 +6586,9 @@ fn scope_manifest(
             let rows = stmt
                 .query_map(params![scope.kind_str(), scope.key()], to_meta)
                 .map_err(sql_err)?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)
+            let mut rows = rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)?;
+            demote(&mut rows);
+            Ok(rows)
         }
         ManifestTier::WorkingSet(k) => {
             let mut stmt = conn
@@ -6503,11 +6599,13 @@ fn scope_manifest(
                      ORDER BY working_set_rank ASC, updated_at_ms DESC, rowid DESC LIMIT ?3"
                 ))
                 .map_err(sql_err)?;
-            let ranked = stmt
-                .query_map(params![scope.kind_str(), scope.key(), k as i64], to_meta)
+            let mut ranked = stmt
+                .query_map(params![scope.kind_str(), scope.key(), widened(k)], to_meta)
                 .map_err(sql_err)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(sql_err)?;
+            demote(&mut ranked);
+            ranked.truncate(k);
             let mut stmt = conn
                 .prepare(&format!(
                     "SELECT {META_COLUMNS} FROM records \
@@ -6517,25 +6615,26 @@ fn scope_manifest(
                      ORDER BY updated_at_ms DESC, created_at_ms DESC, rowid DESC LIMIT ?3"
                 ))
                 .map_err(sql_err)?;
-            let recent = stmt
+            let mut recent = stmt
                 .query_map(
-                    params![scope.kind_str(), scope.key(), (2 * k) as i64],
+                    params![scope.kind_str(), scope.key(), widened(2 * k)],
                     to_meta,
                 )
                 .map_err(sql_err)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(sql_err)?;
+            demote(&mut recent);
+            recent.truncate(2 * k);
             let cap = 2 * k;
             let mut seen = std::collections::HashSet::new();
             let mut union = Vec::new();
             for meta in ranked.into_iter().chain(recent) {
-                if union.len() >= cap {
-                    break;
-                }
                 if seen.insert(meta.id.clone()) {
                     union.push(meta);
                 }
             }
+            demote(&mut union);
+            union.truncate(cap);
             Ok(union)
         }
     }
@@ -6678,6 +6777,7 @@ mod tests {
     use std::error::Error;
 
     mod forget_log;
+    mod review_by;
 
     fn identity() -> Result<AgentIdentity, Box<dyn Error>> {
         AgentIdentity::parse("identity:luka").map_err(|err| {

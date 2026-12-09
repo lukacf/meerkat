@@ -1,6 +1,6 @@
 //! The product-guidance run-start seam of the agent.
 //!
-//! A build matches product guidance to its session by its composed tools
+//! A build matches product guidance to its session by the product's rule
 //! and tells the session's document authority what it observed, and the
 //! agent it makes carries what the build says of the run-start road. A
 //! fresh content run starts here: before anything is resolved, the agent

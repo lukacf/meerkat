@@ -8353,7 +8353,7 @@ async fn console_send_identity_first_governed(
         && let (Some(member_id), Some(generation)) =
             (status.member_id.as_deref(), status.generation)
         && fire.names(member_id)
-        && !fire.lets_through(generation).await
+        && !Box::pin(fire.lets_through(generation)).await
     {
         return Err(ConsoleSendError::State(
             "the fire of a scheduled send was not let through to the member it was read against",

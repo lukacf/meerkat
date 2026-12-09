@@ -4318,7 +4318,7 @@ impl MetaConsoleAggregator {
             && !resolved.nested()
             && fire.names(resolved.member.agent_identity.as_str())
             && let Some((runtime_id, _fence)) = resolved.member.binding_atoms()
-            && !fire.lets_through(runtime_id.generation).await
+            && !Box::pin(fire.lets_through(runtime_id.generation)).await
         {
             return Err(ConsoleSendError::State(
                 "the fire of a scheduled send was not let through to the member it was read against",

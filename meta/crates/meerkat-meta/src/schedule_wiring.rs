@@ -5744,10 +5744,14 @@ impl InternalDeliveryScheduleMobHost {
                 journal: &lane.handle,
                 admitted_before,
             };
-            match read
-                .fires
-                .read_in_hand(in_hand, fire, &read.schedules, mob_id, member_id)
-                .await
+            match Box::pin(read.fires.read_in_hand(
+                in_hand,
+                fire,
+                &read.schedules,
+                mob_id,
+                member_id,
+            ))
+            .await
             {
                 FireRead::Deliver => {}
                 FireRead::Kept(detail) => {

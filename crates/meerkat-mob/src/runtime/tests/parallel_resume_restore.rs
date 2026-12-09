@@ -1489,8 +1489,12 @@ async fn a_wake_whose_new_session_create_is_refused_for_the_session_limit_is_ret
 /// How a member of a [`KilledMob`] came to the kill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BeforeKill {
-    /// Spawned: its session is born.
+    /// Spawned on comms: its session is born, and the mob records its
+    /// endpoint.
     Built,
+    /// Spawned while the mob could read no comms runtime for its session: its
+    /// session is born, and the mob records no endpoint for it.
+    BuiltWithoutEndpoint,
     /// Seated Dormant and never built: its session is unborn.
     Seated,
 }
@@ -1523,6 +1527,9 @@ struct KilledMob {
     /// Whether MobMachine held each member's seat session unborn at the kill,
     /// in roster order.
     unborn_at_the_kill: Vec<bool>,
+    /// Whether MobMachine recorded an endpoint for each member at the kill,
+    /// in roster order.
+    endpoint_at_the_kill: Vec<bool>,
     /// The members' comms identity root.
     keys: tempfile::TempDir,
 }
@@ -1563,27 +1570,36 @@ impl KilledMob {
                     };
                     session_id.clone()
                 }
-                BeforeKill::Built => {
+                BeforeKill::Built | BeforeKill::BuiltWithoutEndpoint => {
+                    let session = SessionId::new();
+                    if *kind == BeforeKill::BuiltWithoutEndpoint {
+                        // The mob reads no comms runtime for this session, so
+                        // the spawn records no endpoint for the member. The
+                        // restarted service does not keep this: the member's
+                        // restored runtime presents an endpoint again.
+                        service.set_missing_comms_runtime(&session).await;
+                    }
+                    spec.fresh_session_id = Some(session.clone());
                     handle.spawn_spec(spec).await.expect("spawn a worker");
-                    handle
-                        .resolve_bridge_session_id(&identity)
-                        .await
-                        .expect("a session-backed worker")
+                    session
                 }
             };
             sessions.push((identity, session));
         }
         handle.status().await.expect("the mob answers");
-        let unborn_at_the_kill = {
+        let (unborn_at_the_kill, endpoint_at_the_kill): (Vec<bool>, Vec<bool>) = {
             let state = handle.machine_state_watch_rx.borrow();
             sessions
                 .iter()
                 .map(|(identity, _)| {
-                    state.member_seat_session_unborn.contains(
-                        &crate::machines::mob_machine::AgentIdentity::from_domain(identity),
+                    let identity =
+                        crate::machines::mob_machine::AgentIdentity::from_domain(identity);
+                    (
+                        state.member_seat_session_unborn.contains(&identity),
+                        state.member_peer_endpoints.contains_key(&identity),
                     )
                 })
-                .collect()
+                .unzip()
         };
         // The process is killed. Nothing stops the mob, so its journal still
         // says Running, and the restarted session service holds its durable
@@ -1598,6 +1614,7 @@ impl KilledMob {
             storage: restart_storage,
             sessions,
             unborn_at_the_kill,
+            endpoint_at_the_kill,
             keys,
         }
     }
@@ -1636,13 +1653,31 @@ impl KilledMob {
     }
 }
 
+/// The events of the pass that name `identity`, in order.
+fn pass_events_of(events: &[RestorePassEvent], identity: &AgentIdentity) -> Vec<RestorePassEvent> {
+    events
+        .iter()
+        .filter(|event| {
+            let (RestorePassEvent::PermitRequested(member)
+            | RestorePassEvent::RestoreStarted(member)
+            | RestorePassEvent::RestoreFinished(member)
+            | RestorePassEvent::TurnStarted(member)
+            | RestorePassEvent::TurnFinished(member)) = event;
+            member == identity
+        })
+        .cloned()
+        .collect()
+}
+
 /// Start a killed mob of one unborn seat and one member with a born session
 /// (`kinds`, in roster order) with the born member's turn held. While it is
-/// held, the born member's restore has finished and the seat's restore has
-/// not started: the start restores its born members, restore and turn,
-/// before it builds an unborn seat. Once the born member's turn has returned
-/// the seat's restore starts, once, and the start leaves both members active
-/// on the sessions they had at the kill.
+/// held, the born member's restore has finished and nothing of the seat's
+/// restore has started, not even its ask for a permit: the start restores
+/// its born members, restore and turn, before it builds an unborn seat. Once
+/// the born member's turn has returned the seat's restore asks for its
+/// permit and starts, once; the seat's session is created once, and the
+/// start leaves both members live and active on the sessions they had at the
+/// kill.
 async fn assert_a_start_restores_its_born_member_before_its_unborn_seat(
     label: &str,
     kinds: [BeforeKill; 2],
@@ -1654,6 +1689,7 @@ async fn assert_a_start_restores_its_born_member_before_its_unborn_seat(
         .expect("the mob holds one unborn seat");
     let born_index = 1 - seat_index;
     let (seat, born) = (killed_worker(seat_index), killed_worker(born_index));
+    let seat_session = mob.sessions[seat_index].1.clone();
     // The two kinds, as MobMachine held them at the kill: a rig that does
     // not make them fails here, before anything is started.
     assert_eq!(
@@ -1663,6 +1699,12 @@ async fn assert_a_start_restores_its_born_member_before_its_unborn_seat(
         ),
         (true, false),
         "{label}: at the kill {seat}'s seat session is unborn and {born}'s session is born"
+    );
+    assert_eq!(
+        mob.endpoint_at_the_kill[born_index],
+        kinds[born_index] == BeforeKill::Built,
+        "{label}: at the kill the mob records an endpoint for {born} only when it was built on \
+         comms"
     );
 
     let probe = restore_pass_probe::install(&mob.mob_id);
@@ -1678,7 +1720,7 @@ async fn assert_a_start_restores_its_born_member_before_its_unborn_seat(
     // seat's restore by now; the wait gives a later start room to show.
     let _ = tokio::time::timeout(
         SETTLE,
-        probe.wait_for(|events| events.contains(&RestorePassEvent::RestoreStarted(seat.clone()))),
+        probe.wait_for(|events| !pass_events_of(events, &seat).is_empty()),
     )
     .await;
     let while_held = probe.events();
@@ -1693,10 +1735,11 @@ async fn assert_a_start_restores_its_born_member_before_its_unborn_seat(
         "{label}: {born}'s turn starts: {while_held:?} (the start answered {:?})",
         started.as_ref().err()
     );
-    assert!(
-        !while_held.contains(&RestorePassEvent::RestoreStarted(seat.clone())),
-        "{label}: while {born}'s turn is held, the restore of {seat}, the unborn seat, has not \
-         started: {while_held:?}"
+    assert_eq!(
+        pass_events_of(&while_held, &seat),
+        Vec::<RestorePassEvent>::new(),
+        "{label}: while {born}'s turn is held, nothing of the restore of {seat}, the unborn \
+         seat, has started: {while_held:?}"
     );
     let resumed = started.unwrap_or_else(|error| panic!("{label}: the start succeeds: {error}"));
     let position = |event: RestorePassEvent| {
@@ -1707,8 +1750,9 @@ async fn assert_a_start_restores_its_born_member_before_its_unborn_seat(
     };
     assert!(
         position(RestorePassEvent::TurnFinished(born.clone()))
-            < position(RestorePassEvent::RestoreStarted(seat.clone())),
-        "{label}: {seat}'s restore starts after {born}'s turn has returned: {events:?}"
+            < position(RestorePassEvent::PermitRequested(seat.clone())),
+        "{label}: {seat}'s restore asks for its permit after {born}'s turn has returned: \
+         {events:?}"
     );
     for member in [&seat, &born] {
         assert_eq!(
@@ -1719,7 +1763,22 @@ async fn assert_a_start_restores_its_born_member_before_its_unborn_seat(
             1,
             "{label}: {member} is restored once: {events:?}"
         );
+        assert_eq!(
+            resumed.member_materialization_for_test(member),
+            Some(crate::machines::mob_machine::MemberMaterializationPhase::Live),
+            "{label}: {member} is Live after the start"
+        );
     }
+    assert_eq!(
+        mob.service
+            .recorded_create_requests()
+            .await
+            .iter()
+            .filter(|record| record.session_id == seat_session)
+            .count(),
+        1,
+        "{label}: the seat's session was created once"
+    );
     for (identity, status, on_its_own_session) in mob.members_after(&resumed).await {
         assert_eq!(
             status.as_deref(),
@@ -1770,7 +1829,36 @@ async fn a_start_restores_a_born_member_before_it_builds_an_unborn_seat_behind_i
     .await;
 }
 
-/// The control of the two rows above: a start whose boot set holds no unborn
+/// The same for a member with a born session and no recorded endpoint, the
+/// seat ahead of it in the roster. The start orders its boot set by whether
+/// a member's session is born, not by whether the mob records an endpoint
+/// for the member: such a member's endpoint is not in the replayed state, so
+/// no check could name it as the holder of a place the seat's first build
+/// takes.
+///
+/// At 6016853498 the pass restores the two side by side, as in the rows
+/// above.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_restores_a_born_member_with_no_endpoint_before_an_unborn_seat_ahead_of_it() {
+    assert_a_start_restores_its_born_member_before_its_unborn_seat(
+        "killed-start-seat-first-no-endpoint",
+        [BeforeKill::Seated, BeforeKill::BuiltWithoutEndpoint],
+    )
+    .await;
+}
+
+/// The same with the born member that has no recorded endpoint ahead of the
+/// seat in the roster.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_restores_a_born_member_with_no_endpoint_before_an_unborn_seat_behind_it() {
+    assert_a_start_restores_its_born_member_before_its_unborn_seat(
+        "killed-start-born-first-no-endpoint",
+        [BeforeKill::BuiltWithoutEndpoint, BeforeKill::Seated],
+    )
+    .await;
+}
+
+/// The control of the rows above: a start whose boot set holds no unborn
 /// seat restores it in one pass, as it did before them. Two members with born
 /// sessions, the first one's turn held: the second is restored in the same
 /// round, while the first one's turn is held, and is applied after it. Both

@@ -950,7 +950,9 @@ release's product does not depend on (`require_ci_green`):
   same wrapper: it gives a build or a check of `meerkat-meta`'s library test
   target rustc's dependency graph (`-C incremental`), without which that one
   compilation passes the compiler's 32-bit task limit, and hands every other
-  crate to sccache unchanged.
+  crate to sccache unchanged. `meta-ci.yml`'s three unit part jobs (pull
+  requests only, hosted runners) keep sccache itself: that compilation with
+  the graph needs about 15 GiB.
 - `unit`: `nextest --lib --bins --profile ci-pr` (`fast` plus a 4-minute hung-test kill; a
   row names only the target kinds its packages have, so the binary-only
   rkat and surface-build-fixtures run `--bins`) for

@@ -23,6 +23,52 @@ const MOB_COMMAND_CHANNEL_CAPACITY: usize = 4096;
 pub(super) const RECOVERED_PHASE_INTENT_FIRST_ATTEMPT_WAIT: std::time::Duration =
     std::time::Duration::from_secs(5);
 
+/// The pause after the first failed try of a host revoke that a restart
+/// found unfinished and took up again.
+#[cfg(feature = "runtime-adapter")]
+const RECOVERED_HOST_REVOCATION_FIRST_PAUSE: std::time::Duration =
+    std::time::Duration::from_millis(25);
+
+/// The longest pause between two tries of such a revoke, for every failure
+/// but the one below.
+#[cfg(feature = "runtime-adapter")]
+const RECOVERED_HOST_REVOCATION_PAUSE_CAP: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The longest pause between two tries of such a revoke while the host's
+/// address takes no connection. Each try holds the mob's actor for as long
+/// as its dial lasts: a refused dial returns at once, and a dial that hangs
+/// is cut by the send's wait (30 seconds, the default `ack_timeout_secs`,
+/// which the bridge's own comms runtime is always built with). At a minute
+/// a host whose dials hang holds the actor at most a third of the time, and
+/// a host that came back is revoked within a minute with nobody asking; a
+/// `revoke_host` call revokes it at once.
+#[cfg(feature = "runtime-adapter")]
+const RECOVERED_HOST_REVOCATION_UNREACHABLE_PAUSE_CAP: std::time::Duration =
+    std::time::Duration::from_mins(1);
+
+/// The pause after a failed try of a recovered host revoke. The first
+/// failure waits [`RECOVERED_HOST_REVOCATION_FIRST_PAUSE`], and each later
+/// one twice the pause before it, up to the cap of the failure it follows:
+/// a host whose address takes no connection is tried less and less often,
+/// down to once a minute, and any other failure is back at the two-second
+/// cap at once.
+#[cfg(feature = "runtime-adapter")]
+fn recovered_host_revocation_pause(
+    previous: Option<std::time::Duration>,
+    error: &MobError,
+) -> std::time::Duration {
+    let cap = if matches!(error, MobError::HostUnreachable { .. }) {
+        RECOVERED_HOST_REVOCATION_UNREACHABLE_PAUSE_CAP
+    } else {
+        RECOVERED_HOST_REVOCATION_PAUSE_CAP
+    };
+    previous
+        .map_or(RECOVERED_HOST_REVOCATION_FIRST_PAUSE, |previous| {
+            previous.saturating_mul(2)
+        })
+        .min(cap)
+}
+
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 type RuntimeStartFuture = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<MobHandle, MobError>> + Send + 'static>,
@@ -13670,12 +13716,18 @@ impl MobBuilder {
                     actor.spawn_work("recovered_host_revocation", async move {
                     #[cfg(test)]
                     let _startup_worker_guard = ActorOwnedStartupWorkerGuard::new(actor_runtime_id);
-                    let mut retry_delay = std::time::Duration::from_millis(25);
+                    let mut last_pause = None;
                     loop {
                         match revoke_handle.revoke_host(&host_id).await {
                             Ok(_) => break,
                             Err(MobError::ActorCommandChannelClosed) => break,
                             Err(error) => {
+                                // A host whose address takes no connection
+                                // is tried less and less often, so that its
+                                // tries do not keep the actor busy; see the
+                                // pause's caps.
+                                let retry_delay =
+                                    recovered_host_revocation_pause(last_pause, &error);
                                 tracing::warn!(
                                     mob_id = %revoke_handle.mob_id(),
                                     host_id = %host_id,
@@ -13684,9 +13736,7 @@ impl MobBuilder {
                                     "automatic recovery of durable host revoke remains incomplete"
                                 );
                                 tokio::time::sleep(retry_delay).await;
-                                retry_delay = retry_delay
-                                    .saturating_mul(2)
-                                    .min(std::time::Duration::from_secs(2));
+                                last_pause = Some(retry_delay);
                             }
                         }
                     }
@@ -22434,6 +22484,62 @@ mod tests {
                     } if completed == &operation_id && host_id == "host-peer"
                 )),
             "recovery closes the exact op before a later same-epoch rebind can be exposed"
+        );
+    }
+
+    /// The retry of a revoke that a restart took up again waits longer and
+    /// longer while the host's address takes no connection, up to a minute,
+    /// so that its tries do not keep the actor busy. Every other failure
+    /// keeps the pauses it had (25 ms doubling to two seconds), and returns
+    /// to them at once after a host that was unreachable.
+    #[cfg(feature = "runtime-adapter")]
+    #[test]
+    fn recovered_host_revocation_pause_grows_to_a_minute_only_while_the_host_is_unreachable() {
+        use std::time::Duration;
+
+        let unreachable = MobError::HostUnreachable {
+            host_id: "host-peer".to_string(),
+            address: "tcp://127.0.0.1:4311".to_string(),
+            detail: "no connection was made".to_string(),
+        };
+        let other = MobError::Internal("the host answered a refusal".to_string());
+        let pauses_of = |error: &MobError, tries: usize| {
+            let mut last_pause = None;
+            (0..tries)
+                .map(|_| {
+                    let pause = recovered_host_revocation_pause(last_pause, error);
+                    last_pause = Some(pause);
+                    pause.as_millis()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            pauses_of(&other, 10),
+            [25, 50, 100, 200, 400, 800, 1600, 2000, 2000, 2000],
+            "every other failure keeps the pauses it had"
+        );
+        assert_eq!(
+            pauses_of(&unreachable, 14),
+            [
+                25, 50, 100, 200, 400, 800, 1600, 3200, 6400, 12800, 25600, 51200, 60000, 60000
+            ],
+            "an unreachable host is tried less and less often, down to once a minute"
+        );
+
+        let back = recovered_host_revocation_pause(
+            Some(RECOVERED_HOST_REVOCATION_UNREACHABLE_PAUSE_CAP),
+            &other,
+        );
+        assert_eq!(
+            back,
+            Duration::from_secs(2),
+            "another failure after the long pauses is back at two seconds at once"
+        );
+        assert_eq!(
+            recovered_host_revocation_pause(Some(back), &unreachable),
+            Duration::from_secs(4),
+            "and the pauses of an unreachable host grow again from there"
         );
     }
 

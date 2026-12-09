@@ -1,0 +1,351 @@
+//! What a write whose caller is gone still owes: its notices.
+//!
+//! A service write tells the host's commit observer of each item and each
+//! attention binding it advanced, once the store has answered. On the SQLite
+//! store a store call is handed to a blocking thread, so a caller can be
+//! dropped while its call waits there (a tool call past its deadline, an
+//! aborted task), and the write is then made behind it. An observer that is
+//! not told of such a write learns of it at the item's next write or at the
+//! host's next start, and no sooner: a host's pursuit of an item asks its
+//! pursuers only when it is told.
+//!
+//! The rows here hold the service to telling the observer of such a write as
+//! of any other: once, after the commit, and of nothing that was not
+//! written.
+
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+
+use serde_json::json;
+
+use crate::store_worker_rows::{cut_while_its_write_waits, opened};
+use crate::{
+    AttentionBindingRequest, AttentionPauseRequest, ClaimWorkItemRequest, CloseWorkItemRequest,
+    CreateWorkItemRequest, GoalCreateRequest, SqliteWorkGraphStore, UpdateWorkItemRequest,
+    WorkAdmissionKey, WorkAttentionBindingId, WorkGraphCommitNotice, WorkGraphCommitObserver,
+    WorkGraphService, WorkItem, WorkItemFilter, WorkItemId, WorkNamespace, WorkStatus,
+};
+
+/// What one notice names: the item, the binding where it is the notice of
+/// one, and the revision the write left the item at where it is the notice
+/// of an item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Told {
+    item: WorkItemId,
+    binding: Option<WorkAttentionBindingId>,
+    item_revision: Option<u64>,
+}
+
+impl Told {
+    fn of_item(item: &WorkItem) -> Self {
+        Self {
+            item: item.id.clone(),
+            binding: None,
+            item_revision: Some(item.revision),
+        }
+    }
+
+    fn of_binding(item: &WorkItemId, binding: &WorkAttentionBindingId) -> Self {
+        Self {
+            item: item.clone(),
+            binding: Some(binding.clone()),
+            item_revision: None,
+        }
+    }
+}
+
+/// Keeps every notice it is given, in order.
+#[derive(Default)]
+struct Recorder(Mutex<Vec<Told>>);
+
+impl Recorder {
+    /// What the notices given since the last call name, in order.
+    fn taken(&self) -> Vec<Told> {
+        std::mem::take(&mut *self.0.lock().expect("the recorded notices"))
+    }
+}
+
+impl WorkGraphCommitObserver for Recorder {
+    fn committed(&self, notice: WorkGraphCommitNotice) {
+        self.0.lock().expect("the recorded notices").push(Told {
+            item: notice.item_id().clone(),
+            binding: notice.binding_id().cloned(),
+            item_revision: notice.item_revision(),
+        });
+    }
+}
+
+/// A store on a file, a service over it whose observer records, and a
+/// runtime of two workers to make the calls on.
+struct Observed {
+    runtime: tokio::runtime::Runtime,
+    path: std::path::PathBuf,
+    service: WorkGraphService,
+    recorder: Arc<Recorder>,
+    _dir: tempfile::TempDir,
+}
+
+impl Observed {
+    fn new() -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("a runtime of two workers");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("workgraph.sqlite3");
+        let store: Arc<SqliteWorkGraphStore> = opened(&path);
+        let recorder = Arc::new(Recorder::default());
+        let service = WorkGraphService::with_scope(store, "realm", WorkNamespace::default())
+            .with_commit_observer(recorder.clone());
+        Self {
+            runtime,
+            path,
+            service,
+            recorder,
+            _dir: dir,
+        }
+    }
+
+    /// Make `write` through the service and drop its caller while the write
+    /// waits in its store call. When this returns the write has ended.
+    fn cut<W, Answer>(&self, write: impl FnOnce(WorkGraphService) -> W)
+    where
+        W: Future<Output = Answer> + Send + 'static,
+        Answer: Send + 'static,
+    {
+        cut_while_its_write_waits(&self.runtime, &self.path, write(self.service.clone()));
+    }
+
+    fn item(&self, id: &WorkItemId) -> WorkItem {
+        self.runtime
+            .block_on(self.service.get(None, None, id.clone()))
+            .expect("the item")
+    }
+
+    fn items(&self) -> Vec<WorkItem> {
+        self.runtime
+            .block_on(self.service.list(WorkItemFilter::default()))
+            .expect("the items")
+    }
+}
+
+fn titled(title: &str) -> CreateWorkItemRequest {
+    CreateWorkItemRequest {
+        title: title.to_string(),
+        ..Default::default()
+    }
+}
+
+fn described(item: &WorkItem, description: &str) -> UpdateWorkItemRequest {
+    serde_json::from_value(json!({
+        "id": item.id,
+        "expected_revision": item.revision,
+        "description": description,
+    }))
+    .expect("an update")
+}
+
+fn claimed_by_a_worker(item: &WorkItem) -> ClaimWorkItemRequest {
+    serde_json::from_value(json!({
+        "id": item.id,
+        "expected_revision": item.revision,
+        "owner": { "key": { "kind": "label", "id": "a-worker" } },
+    }))
+    .expect("a claim")
+}
+
+fn cancelled(item: &WorkItem) -> CloseWorkItemRequest {
+    CloseWorkItemRequest {
+        id: item.id.clone(),
+        realm_id: None,
+        namespace: None,
+        expected_revision: item.revision,
+        status: WorkStatus::Cancelled,
+    }
+}
+
+fn a_goal() -> GoalCreateRequest {
+    serde_json::from_value(json!({
+        "title": "a goal",
+        "target": {
+            "kind": "session",
+            "session_id": "019e63c2-0000-7000-8000-0000000000c1",
+        },
+        "mode": "pursue",
+    }))
+    .expect("a goal request")
+}
+
+/// A write whose caller is dropped while it waits in its store call is made
+/// behind that caller, and the commit observer is told of it as of any other
+/// write: once for each item and binding it advanced, at the revision the
+/// write left. The row cuts a create, an update, a claim, a close, the
+/// creation of a goal (told for its item and for its binding) and the pause
+/// of the goal's binding.
+#[test]
+fn a_write_whose_caller_is_dropped_in_its_store_call_is_told_once_it_is_made() {
+    let observed = Observed::new();
+
+    // A create.
+    observed.cut(|service| async move { service.create(titled("an item")).await });
+    let created = observed.items().pop().expect("the create was made");
+    assert_eq!(
+        observed.recorder.taken(),
+        [Told::of_item(&created)],
+        "the create"
+    );
+
+    // An update, at the revision its caller read.
+    let update = described(&created, "revised");
+    observed.cut(|service| async move { service.update(update).await });
+    let updated = observed.item(&created.id);
+    assert_eq!(updated.description.as_deref(), Some("revised"));
+    assert_eq!(
+        observed.recorder.taken(),
+        [Told::of_item(&updated)],
+        "the update"
+    );
+
+    // A claim.
+    let claim = claimed_by_a_worker(&updated);
+    observed.cut(|service| async move { service.claim(claim).await });
+    let claimed = observed.item(&created.id);
+    assert!(claimed.claim.is_some(), "the claim was made: {claimed:?}");
+    assert_eq!(
+        observed.recorder.taken(),
+        [Told::of_item(&claimed)],
+        "the claim"
+    );
+
+    // A close.
+    let close = cancelled(&claimed);
+    observed.cut(|service| async move { service.close(close).await });
+    let closed = observed.item(&created.id);
+    assert_eq!(closed.status, WorkStatus::Cancelled);
+    assert_eq!(
+        observed.recorder.taken(),
+        [Told::of_item(&closed)],
+        "the close"
+    );
+
+    // The creation of a goal: its item and its binding, in that order.
+    observed.cut(|service| async move { service.create_goal(a_goal()).await });
+    let goal = observed
+        .items()
+        .into_iter()
+        .find(|item| item.id != created.id)
+        .expect("the goal was made");
+    let told = observed.recorder.taken();
+    let [of_the_item, of_the_binding] = told.as_slice() else {
+        panic!("the creation of a goal is told twice: {told:?}");
+    };
+    assert_eq!(of_the_item, &Told::of_item(&goal), "the goal's item");
+    let binding = of_the_binding
+        .binding
+        .clone()
+        .expect("the second notice names the goal's binding");
+    assert_eq!(
+        of_the_binding,
+        &Told::of_binding(&goal.id, &binding),
+        "the goal's binding"
+    );
+
+    // A pause of that binding.
+    let standing = observed
+        .runtime
+        .block_on(observed.service.attention_binding(AttentionBindingRequest {
+            binding_id: binding.clone(),
+            realm_id: None,
+            namespace: None,
+        }))
+        .expect("the goal's binding")
+        .attention;
+    let pause = AttentionPauseRequest {
+        binding_id: binding.clone(),
+        realm_id: None,
+        namespace: None,
+        expected_revision: standing.machine_state.revision,
+        until: None,
+    };
+    observed.cut(|service| async move { service.pause_attention(pause).await });
+    assert_eq!(
+        observed.recorder.taken(),
+        [Told::of_binding(&goal.id, &binding)],
+        "the pause"
+    );
+}
+
+/// A write whose caller stays is told exactly once, as it was: a write does
+/// not get a second notice from being made as a unit.
+#[test]
+fn a_write_whose_caller_stays_is_told_exactly_once() {
+    let observed = Observed::new();
+    let service = &observed.service;
+
+    let created = observed
+        .runtime
+        .block_on(service.create(titled("an item")))
+        .expect("the create");
+    assert_eq!(observed.recorder.taken(), [Told::of_item(&created)]);
+
+    let updated = observed
+        .runtime
+        .block_on(service.update(described(&created, "revised")))
+        .expect("the update");
+    assert_eq!(observed.recorder.taken(), [Told::of_item(&updated)]);
+
+    let claimed = observed
+        .runtime
+        .block_on(service.claim(claimed_by_a_worker(&updated)))
+        .expect("the claim");
+    assert_eq!(observed.recorder.taken(), [Told::of_item(&claimed)]);
+
+    let closed = observed
+        .runtime
+        .block_on(service.close(cancelled(&claimed)))
+        .expect("the close");
+    assert_eq!(observed.recorder.taken(), [Told::of_item(&closed)]);
+
+    let goal = observed
+        .runtime
+        .block_on(service.create_goal(a_goal()))
+        .expect("the goal");
+    assert_eq!(
+        observed.recorder.taken(),
+        [
+            Told::of_item(&goal.item),
+            Told::of_binding(&goal.item.id, &goal.attention.binding_id),
+        ]
+    );
+}
+
+/// A cut call whose store call writes nothing tells nothing. A create under
+/// a key that already admitted an item is answered that item and makes no
+/// second one; with its caller dropped in the store call it still makes
+/// none, and the observer hears nothing of it.
+#[test]
+fn a_cut_call_that_writes_nothing_tells_nothing() {
+    let observed = Observed::new();
+    let key = || WorkAdmissionKey::new("admitted-once").expect("an admission key");
+
+    observed
+        .runtime
+        .block_on(observed.service.create_idempotent(key(), titled("an item")))
+        .expect("the keyed create");
+    let made = observed.items();
+    assert_eq!(made.len(), 1, "the key admitted one item");
+    assert_eq!(observed.recorder.taken(), [Told::of_item(&made[0])]);
+
+    let again = key();
+    observed
+        .cut(|service| async move { service.create_idempotent(again, titled("an item")).await });
+    assert_eq!(observed.items(), made, "the repeat made no second item");
+    let told = observed.recorder.taken();
+    assert!(
+        told.is_empty(),
+        "nothing is told of a call that wrote nothing: {told:?}"
+    );
+}

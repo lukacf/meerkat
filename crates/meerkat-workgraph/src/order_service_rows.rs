@@ -8925,3 +8925,8 @@ async fn the_offerer_reads_whether_the_other_side_has_its_offer_yet_and_nobody_e
     );
     assert_eq!(asked().len(), before, "a decided order asks nothing");
 }
+
+/// Rows on a SQLite file about a caller that is dropped while its order step
+/// waits in the store call.
+#[cfg(not(target_arch = "wasm32"))]
+mod cut_callers_on_a_file;

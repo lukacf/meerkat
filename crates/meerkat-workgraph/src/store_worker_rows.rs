@@ -412,7 +412,7 @@ fn the_reads_an_agent_makes_most_are_handed_to_a_blocking_thread() {
 /// write waits on its blocking thread. The write is counted for the caller
 /// that left; the row then gives the lock back and waits until the store
 /// work that caller started has ended.
-fn cut_while_its_write_waits<W>(runtime: &tokio::runtime::Runtime, path: &Path, write: W)
+pub(crate) fn cut_while_its_write_waits<W>(runtime: &tokio::runtime::Runtime, path: &Path, write: W)
 where
     W: Future + Send + 'static,
     W::Output: Send + 'static,

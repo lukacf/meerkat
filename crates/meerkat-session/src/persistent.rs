@@ -55546,8 +55546,11 @@ mod tests {
             );
             let written = serde_json::to_string(&authoritative)
                 .unwrap_or_else(|error| panic!("{case}: the session document is written: {error}"));
+            // The tool error names the namespace, as every refusal of such a
+            // key does; nothing of the result itself is held: neither the
+            // key's own name nor the data.
             assert!(
-                !written.contains("$serde_json::private::")
+                !written.contains("RawValue")
                     && !written.contains("private-notes")
                     && !written.contains("[[["),
                 "{case}: the session document holds nothing of the result"

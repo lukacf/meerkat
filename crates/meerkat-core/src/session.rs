@@ -5795,11 +5795,22 @@ impl SessionDeferredTurnState {
     }
 
     /// Stage one callback tool-results message for the next turn.
+    ///
+    /// A callback's result is a tool result entering the session. One the
+    /// session cannot keep (structured data or host data that uses a
+    /// reserved JSON key, nests deeper than a value is kept, or cannot be
+    /// written) is replaced, before anything of it is staged, by the tool
+    /// error that answers its call, as in a round: the staged document
+    /// never holds it.
     pub fn try_stage_tool_results(
         &mut self,
         results: Vec<ToolResult>,
         accepted_at: SystemTime,
     ) -> Result<usize, DeferredToolResultsIngressError> {
+        let results: Vec<ToolResult> = results
+            .into_iter()
+            .map(crate::reserved_json_key::UnkeptToolResult::kept_or_tool_error)
+            .collect();
         let mut incoming_by_id = BTreeMap::new();
         for result in &results {
             if incoming_by_id
@@ -20372,8 +20383,11 @@ mod tests {
             );
             let written = serde_json::to_string(&state)
                 .unwrap_or_else(|error| panic!("{case}: the staged state is written: {error}"));
+            // The tool error names the namespace, as every refusal of such a
+            // key does; nothing of the result itself is held: neither the
+            // key's own name nor the data.
             assert!(
-                !written.contains("$serde_json::private::")
+                !written.contains("RawValue")
                     && !written.contains("private-notes")
                     && !written.contains("[[["),
                 "{case}: the staged state holds nothing of the result: {written}"

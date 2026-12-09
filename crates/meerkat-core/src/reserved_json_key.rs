@@ -210,8 +210,9 @@ impl JsonEntryWalk {
 /// canonical form. Data in which an object uses a reserved key is not read
 /// back as it was written, and some such data cannot be written in that
 /// form at all; data nested deeper than [`MAX_JSON_NESTING`] may be written
-/// into a message that cannot be read back. A tool that a host writes can
-/// hand over such data.
+/// into a message that cannot be read back. The host data of a result is
+/// kept with it as free values, never shown to a model, and the same holds
+/// for it. A tool that a host writes can hand over such data.
 /// The tool has run by the time its result is seen, so its call is answered
 /// with a tool error that says the result was not kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,12 +221,16 @@ pub(crate) enum UnkeptToolResult {
     Fault(JsonEntryFault),
     /// Its structured data cannot be written in the canonical form.
     NotWritable,
+    /// Its host data uses a reserved key or nests too deep. The depth is
+    /// that of the host data as it is written, the map that holds it
+    /// included.
+    HostData(JsonEntryFault),
 }
 
 impl UnkeptToolResult {
     /// What keeps `result` from being kept, where something does.
     pub(crate) fn of(result: &crate::types::ToolResult) -> Option<Self> {
-        result.content.iter().find_map(|block| {
+        let structured = result.content.iter().find_map(|block| {
             let data = block.structured_data()?;
             if let Some(fault) = JsonEntryFault::in_json_text(data.get()) {
                 return Some(Self::Fault(fault));
@@ -233,12 +238,36 @@ impl UnkeptToolResult {
             crate::types::canonicalize_raw_json(data)
                 .is_err()
                 .then_some(Self::NotWritable)
-        })
+        });
+        if structured.is_some() || result.host_metadata.is_empty() {
+            return structured;
+        }
+        JsonEntryFault::in_serialized(&result.host_metadata).map(Self::HostData)
     }
 
     /// The tool error that answers the call in the result's place.
     pub(crate) fn into_tool_error(self) -> crate::error::ToolError {
         crate::error::ToolError::Other(self.to_string())
+    }
+
+    /// `result` as a session keeps it: itself, or, where something keeps
+    /// it from being kept, the tool error that answers its call in its
+    /// place, under the same call id and with its settlement failures.
+    pub(crate) fn kept_or_tool_error(
+        mut result: crate::types::ToolResult,
+    ) -> crate::types::ToolResult {
+        let Some(unkept) = Self::of(&result) else {
+            return result;
+        };
+        let tool_use_id = result.tool_use_id.clone();
+        let settlement_failures = std::mem::take(&mut result.settlement_failures);
+        crate::ops::terminal_tool_outcome_for_error(
+            tool_use_id,
+            unkept
+                .into_tool_error()
+                .with_settlement_failures(settlement_failures),
+        )
+        .result
     }
 }
 
@@ -253,6 +282,11 @@ impl fmt::Display for UnkeptToolResult {
             Self::NotWritable => f.write_str(
                 "Tool result was not kept: its structured data cannot be written as the JSON a \
                  session keeps. This does not undo any entered tool execution.",
+            ),
+            Self::HostData(fault) => write!(
+                f,
+                "Tool result was not kept: its host data uses {fault}. This does not undo any \
+                 entered tool execution."
             ),
         }
     }

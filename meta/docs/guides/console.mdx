@@ -1508,6 +1508,13 @@ work orders, with their own tools: the panel has no form to offer work.
   the roster no longer has it, and a person by the name they sign in with.
   Your own side of an order reads "you". Ids are technical details of the
   detail view.
+- **The work's name.** An order about new work is named by the title its
+  offer gave. An order about a work item is named by the item's title. The
+  Console takes that title from the work items it already holds; for an
+  item it does not hold (a finished item, an item of another team) the
+  panel asks the gateway for that one item (`meta/workgraph/get`), once in
+  the session of the page. Until the answer is there, and where you may not
+  read the item, the order reads "A work item", never the item's id.
 - **Filters.** **Waiting for an answer**, **In progress** and **Ended**
   filter the list by how an order stands, each with its count. **Mine**,
   offered where every order of the team is listed, shows your own orders

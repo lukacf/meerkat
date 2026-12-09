@@ -16,6 +16,7 @@ import { CONSOLE_RPC_METHODS } from "./contract";
 import { workGraphOwnerMemberEntry } from "./workgraph-layout";
 import { mobIdParam } from "./network";
 import type { WorkOrderDoor, WorkOrderWrite } from "./work-orders";
+import { workOrderItemTitleIn } from "./work-order-item-titles";
 import type { WorkOrdersApi, WorkOrdersAsked } from "../panels/WorkOrdersPanel";
 import type { AgentDirectory } from "../../../packages/console-components/src/panel-kit/agents";
 import { mobState } from "../../../packages/console-core/src/mobs";
@@ -414,6 +415,11 @@ export function workOrderCommandError(error: unknown): unknown {
  * - Every order of the team is `orders/list` with `all: true` and nothing
  *   else: the gateway serves it to an operator of the host.
  * - A write is the door's method of that name, with the params as given.
+ * - The title of one work item is the read of that item by its id
+ *   (`meta/workgraph/get`), at the team's door like every other request.
+ *   An answered refusal (the caller may not read the item, or the team has
+ *   none of that id) and a request the console did not send are answers
+ *   that give no title; anything else got no answer, and rejects.
  */
 export function consoleWorkOrdersApi(input: { door: WorkOrderDoor; run: RunWorkOrderCommand; team?: WorkOrderTeam | null }): WorkOrdersApi {
   const named = workOrderTeamParams(input.team);
@@ -430,6 +436,14 @@ export function consoleWorkOrdersApi(input: { door: WorkOrderDoor; run: RunWorkO
       return call(CONSOLE_COMMAND_NAMES.workOrderList, { mine: asked.side, ...from(cursor) });
     },
     send: (write: WorkOrderWrite, params: Record<string, unknown>) => call(WRITE_COMMANDS[write], params),
+    itemTitle: (itemId: string) => call(CONSOLE_COMMAND_NAMES.workgraphGet, { id: itemId }).then(
+      workOrderItemTitleIn,
+      (error: unknown) => {
+        const failure = (error ?? {}) as { rpcError?: unknown; responseRpcError?: unknown; workOrderNotSent?: unknown };
+        if (failure.rpcError !== undefined || failure.responseRpcError !== undefined || failure.workOrderNotSent === true) return null;
+        throw error;
+      },
+    ),
   };
 }
 
@@ -441,7 +455,10 @@ export function workOrderOwnerTitle(ownerId: string, directory: AgentDirectory |
   return entry?.label.trim() || undefined;
 }
 
-/** The titles of the work items the app holds, by item id. */
+/** The titles of the work items the app holds, by item id. The app holds
+ * the items of its own WorkGraph read, which are not every item an order
+ * can be about: the panel reads the title of an item this has none for
+ * from the gateway, one item at a time (lib/work-order-item-titles.ts). */
 export function workOrderItemTitles(items: readonly WorkGraphWireItem[] | undefined): (itemId: string) => string | undefined {
   const titles = new Map<string, string>();
   for (const item of items ?? []) {

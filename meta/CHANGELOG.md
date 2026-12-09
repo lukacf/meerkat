@@ -61,7 +61,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   unchanged: accept or decline an offer, take back an offer, close what you
   accepted, end an order whose holder is gone. The list filters by how an
   order stands. People and agents are named, an agent that left the roster
-  by its own name, and ids are technical details. See
+  by its own name, and ids are technical details. An order about a work
+  item is named by the item's title also where the Console does not hold
+  the item (a finished item, an item of another team): the panel reads
+  that one item from the gateway by its id, once in the session of the
+  page. See
   [Work orders](docs/guides/console.mdx#work-orders) in the Console guide.
   - An operator of the host is listed every order of the team beside its
     own, and ends one whose holder is gone from the order's detail: the form

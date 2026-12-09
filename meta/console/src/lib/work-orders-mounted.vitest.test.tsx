@@ -907,24 +907,37 @@ describe("the Work orders panel in the mounted app", () => {
     expect(screen.queryByTestId("work-orders-unavailable") === null).toBe(true);
   }, 120_000);
 
-  it("titles an order's item only from the chosen team's own work graph: the launch team's items are not a hosted team's", async () => {
+  it("titles an order's item from the chosen team's own door: an item the app does not hold is read there by its id, once, and the launch team's items are not a hosted team's", async () => {
     // The launch team's work graph holds an item the caller has claimed; an item id can be the same in both teams.
     const held = { id: "goal-1", title: "Ship the release", status: "in_progress", revision: 4, claim: { owner: { key: { kind: "principal", id: "operator@example.test" } } } };
     const handover = (mob: string) => ({ ...orderOf(mob, "unused"), kind: "transfer", subject: { item: { item_id: held.id, item_revision: held.revision } } });
-    await startOnTwoTeams({ launch: [handover(LAUNCH_MOB)], hosted: [handover(HOSTED_MOB)] }, { workGraph: { launch: [held], hosted: [] } });
-    // The app has not read a work graph yet: the item has no title here, and its id is not one.
-    await waitingShown("A work item");
-    // WorkGraph is opened: the app now holds the launch door's work items.
-    fireEvent.click(screen.getByTestId("nav:workgraph"));
-    await waitFor(() => expect(document.body.textContent?.includes("Ship the release")).toBe(true), PAGE);
-    fireEvent.click(navEntry()!);
-    // The launch team's order is titled by its item.
+    const twoRoot = await startOnTwoTeams({ launch: [handover(LAUNCH_MOB)], hosted: [handover(HOSTED_MOB)] }, { workGraph: { launch: [held], hosted: [] } });
+    const ITEM_READ = "meta/workgraph/get";
+    // The app has not read a work graph: it holds no title of the item. The panel reads that one item at the launch
+    // team's door, by its id, and names the order by its title; the item's id is no name.
     await waitingShown("Ship the release");
+    expect(sentTo(twoRoot, [ITEM_READ])).toEqual([{ method: ITEM_READ, params: { id: held.id } }]);
+    // No list of items was read for it.
+    expect(sentTo(twoRoot, ["meta/workgraph/snapshot", "meta/workgraph/list"])).toEqual([]);
 
-    // The hosted team's order names an item of the same id: it is not titled by the launch team's item.
+    // The hosted team's order names an item of the same id. Its own door has no such item: the read there names the
+    // team's mob, is refused, and the order is not titled by the launch team's item.
     chooseTeam(SUPPORT_TEAM);
+    await waitFor(() => expect(sentTo(twoRoot, [ITEM_READ])).toEqual([
+      { method: ITEM_READ, params: { id: held.id } },
+      { method: ITEM_READ, params: { id: held.id, mob_id: HOSTED_MOB } },
+    ]), PAGE);
     await waitingShown("A work item");
     expect(screen.getByTestId("work-orders-panel").textContent?.includes("Ship the release")).toBe(false);
+
+    // Back on the launch team: what was read of its item is kept for the session of the page, and is not read again.
+    chooseTeam("");
+    await waitingShown("Ship the release");
+    // The hosted team again: the refusal is kept too.
+    chooseTeam(SUPPORT_TEAM);
+    await waitingShown("A work item");
+    await waitFor(() => expect(screen.getByTestId("work-orders").getAttribute("aria-busy")).toBe("false"), PAGE);
+    expect(sentTo(twoRoot, [ITEM_READ])).toHaveLength(2);
   }, 120_000);
 
   it("is offered on a shared console over several team runtimes: every request names the runtime of the chosen team", async () => {

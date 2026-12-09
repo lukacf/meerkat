@@ -101,7 +101,7 @@ describe("what the gateway's capabilities offer of work orders", () => {
     expect(consoleWorkOrdersOffer({ methods: READS, featureCapabilities: [WORK_ORDERS_ALL_FEATURE, WORK_ORDERS_FEATURE] })).toEqual({ panel: true, writes: false, all: true });
     // Its feature alone opens no panel, and a name that only resembles it opens no list.
     expect(consoleWorkOrdersOffer({ methods: all, featureCapabilities: [WORK_ORDERS_ALL_FEATURE] })).toEqual(NO_CONSOLE_WORK_ORDERS);
-    for (const other of ["work_orders.all", "work_orders.all.v2", "WORK_ORDERS.ALL.V1", "work_orders.visible.v1"]) {
+    for (const other of ["work_orders.all", "work_orders.all.v2", "WORK_ORDERS.ALL.V1", "work_orders.all.v10", " work_orders.all.v1"]) {
       expect(consoleWorkOrdersOffer({ methods: all, featureCapabilities: [WORK_ORDERS_FEATURE, other] }), other).toEqual(PERSON);
     }
   });
@@ -175,11 +175,52 @@ describe("the panel's api over the console's commands", () => {
     for (const call of calls) expect(call.params).toBe(params);
   });
 
-  it("is the two reads and the writes, and nothing else: no read of one order by its id, and no offer", async () => {
+  it("is the lists, the writes and the read of one item's title, and nothing else: no read of one order by its id, and no offer", async () => {
     const { calls, run } = recorded();
     const api = consoleWorkOrdersApi({ door: DOOR, run });
-    expect(Object.keys(api).sort()).toEqual(["door", "read", "send"]);
+    expect(Object.keys(api).sort()).toEqual(["door", "itemTitle", "read", "send"]);
     expect(calls).toEqual([]);
+  });
+
+  it("reads the title of one work item by its id, at the team's door, and says what the gateway answered", async () => {
+    const calls: Array<{ command: string; params: Record<string, unknown> }> = [];
+    const answers: Record<string, unknown> = {
+      "item-1": { item: { id: "item-1", title: " Count the vault ", status: "completed" } },
+      "item-2": { item: { id: "item-2", title: "" } },
+      "item-3": {},
+    };
+    const run = async (command: string, params: Record<string, unknown>) => { calls.push({ command, params }); return answers[params.id as string]; };
+    const api = consoleWorkOrdersApi({ door: DOOR, run });
+    expect(await api.itemTitle?.("item-1")).toBe("Count the vault");
+    // An answer that holds no title gives none.
+    expect(await api.itemTitle?.("item-2")).toBeNull();
+    expect(await api.itemTitle?.("item-3")).toBeNull();
+    // One item by its id: the gateway's read of one item, and no list of items.
+    expect(calls).toEqual([
+      { command: CONSOLE_COMMAND_NAMES.workgraphGet, params: { id: "item-1" } },
+      { command: CONSOLE_COMMAND_NAMES.workgraphGet, params: { id: "item-2" } },
+      { command: CONSOLE_COMMAND_NAMES.workgraphGet, params: { id: "item-3" } },
+    ]);
+    // A hosted team's item is read at that team's door.
+    calls.length = 0;
+    const hosted = consoleWorkOrdersApi({ door: DOOR, run, team: { key: "k", label: "L", mobId: "support", runtimeKey: null, standing: "loaded" } });
+    await hosted.itemTitle?.("item-1");
+    expect(calls).toEqual([{ command: CONSOLE_COMMAND_NAMES.workgraphGet, params: { id: "item-1", mob_id: "support" } }]);
+  });
+
+  it("takes an answered refusal of an item, and a request that was not sent, as no title; an error without an answer stays an error", async () => {
+    const titleFrom = (error: unknown) => consoleWorkOrdersApi({ door: DOOR, run: async () => { throw error; } }).itemTitle?.("item-1").then((title) => ({ title }), (thrown: unknown) => ({ thrown }));
+    // The caller may not read the item, or the team has none of that id: the gateway answered.
+    const hidden = Object.assign(new Error("not found"), { rpcError: { code: -32004, message: "work item not found", data: { kind: "work_item_not_found" } } });
+    const denied = Object.assign(new Error("403"), { httpStatus: 403, responseRpcError: { code: -32030, message: "access denied: workgraph.view", data: { kind: "access_denied" } } });
+    // The console sent nothing: the method is not listed for this caller.
+    const notListed = new ConsoleCapabilityUnavailableError("meta/workgraph/get", { methods: [] });
+    for (const error of [hidden, denied, notListed]) expect(await titleFrom(error)).toEqual({ title: null });
+    // No answer: the item may be asked for again.
+    const lost = Object.assign(new Error("timed out"), { transportFailure: "timeout" });
+    expect(await titleFrom(lost)).toEqual({ thrown: lost });
+    const failed = new Error("connection failed");
+    expect(await titleFrom(failed)).toEqual({ thrown: failed });
   });
 
   it("passes an answered error on unchanged, so the panel tells the refusal by its code", async () => {

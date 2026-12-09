@@ -61,6 +61,12 @@ import {
   type WorkOrderListPage,
 } from "../lib/work-orders-list";
 import {
+  createWorkOrderItemTitles,
+  workOrderItemsWithoutTitle,
+  type WorkOrderItemTitleRead,
+  type WorkOrderItemTitles,
+} from "../lib/work-order-item-titles";
+import {
   Button,
   DetailDrawer,
   DrawerLayout,
@@ -101,7 +107,7 @@ export type WorkOrdersAsked =
   | { list: "all" };
 
 /** What the panel needs of the gateway's order door. The panel sends
- * nothing else, and parses nothing but the answers of these two. */
+ * nothing else, and parses nothing but the answers of these. */
 export interface WorkOrdersApi {
   /** What this console's door takes: a read-only console sends no write,
    * and only a door that says the caller is an operator is asked for
@@ -115,6 +121,11 @@ export interface WorkOrdersApi {
   /** Send an action. Resolves with the gateway's answer as it is; rejects
    * with the transport's error. */
   send: (write: WorkOrderWrite, params: Record<string, unknown>) => Promise<unknown>;
+  /** Read the title of one work item by its id, for an order about an
+   * item the console holds no title of. Resolves with the title, or with
+   * null where the gateway answered and gave none; rejects where no
+   * answer came. A door without it is asked for no item. */
+  itemTitle?: WorkOrderItemTitleRead;
 }
 
 type Load =
@@ -166,6 +177,10 @@ export type WorkOrderActKeys = Map<string, { key: string; content: string }>;
 
 const PAGE_ACT_KEYS: WorkOrderActKeys = new Map();
 
+/** The titles the panel read for itself, where its host hands in no store
+ * of its own: one for the page. */
+const PAGE_ITEM_TITLES: WorkOrderItemTitles = createWorkOrderItemTitles();
+
 /**
  * Work orders: one list of the orders the gateway shows the caller, and
  * one order in a detail view beside it. The console offers no work: agents
@@ -191,6 +206,7 @@ export function WorkOrdersPanel({
   api,
   memberTitle = () => undefined,
   itemTitle = () => undefined,
+  readTitles = PAGE_ITEM_TITLES,
   newKey = () => createConsoleId("work-order"),
   actKeys = PAGE_ACT_KEYS,
   teamControl,
@@ -202,6 +218,11 @@ export function WorkOrdersPanel({
   memberTitle?: (ownerId: string) => string | undefined;
   /** A title for an item's id, where the console has one. */
   itemTitle?: (itemId: string) => string | undefined;
+  /** The titles the panel read for itself of the items the console has no
+   * title for, kept for the session of the page; the page's own store
+   * where none is handed in. One store is for one signed-in caller and
+   * one team. */
+  readTitles?: WorkOrderItemTitles;
   newKey?: () => string;
   /** The keys of the unanswered acts of this caller; the page's own store
    * where none is handed in. */
@@ -422,6 +443,29 @@ export function WorkOrdersPanel({
   const open = selected ? orders.find((listed) => listed.order.id === selected) ?? null : null;
   const locked = busy !== null || refreshing;
 
+  // ── The titles of the orders' items ─────────────────────────────────
+  // An order about a work item is named by the item's title: the
+  // console's own title of it first. For an item the console has no title
+  // for (a finished item, an item of another team) the panel asks the
+  // gateway for that one item, once in the session of the page, and names
+  // the order by a neutral word until the answer is there. Only the items
+  // of the orders on screen are asked for.
+  React.useSyncExternalStore(readTitles.subscribe, readTitles.version, readTitles.version);
+  const titleOf = (itemId: string) => itemTitle(itemId) ?? readTitles.titleOf(itemId) ?? undefined;
+  const untitled = workOrderItemsWithoutTitle([...shownOrders, ...(open ? [open] : [])].map((listed) => listed.order), itemTitle);
+  const toRead = React.useRef(untitled);
+  toRead.current = untitled;
+  const readItemTitle = React.useRef(api.itemTitle);
+  readItemTitle.current = api.itemTitle;
+  const untitledKey = JSON.stringify(untitled);
+  React.useEffect(() => {
+    const readTitle = readItemTitle.current;
+    // Asked once the lists are read. A read that got no answer keeps
+    // nothing, and is made again after the next read of the lists.
+    if (!readTitle || refreshing || toRead.current.length === 0) return;
+    readTitles.read(toRead.current, readTitle);
+  }, [readTitles, refreshing, untitledKey]);
+
   // What was said of an order that is no longer listed stays on the
   // screen: the sentence of an answer is never lost with its row.
   const listedPlaces = new Set(orders.flatMap((listed) => (listed.sides.length ? listed.sides : (["operator"] as const)).map((viewer) => placeOf(listed.order, viewer))));
@@ -576,7 +620,7 @@ export function WorkOrdersPanel({
     ];
     return (
       <DetailDrawer
-        title={workOrderSubjectTitle(order.subject, itemTitle)}
+        title={workOrderSubjectTitle(order.subject, titleOf)}
         status={<StatusPill tone={TONE[shown.tone] ?? "neutral"} testId="work-order-detail-state">{shown.label}</StatusPill>}
         subtitle={<span data-testid="work-order-detail-parties">{workOrderPartiesWords(listed, memberTitle)}</span>}
         onClose={() => select(null)}
@@ -641,7 +685,7 @@ export function WorkOrdersPanel({
       <ListRow
         key={order.id}
         testId={`work-order:${placeOf(order, viewer)}`}
-        title={<span className="work-orders__title">{workOrderSubjectTitle(order.subject, itemTitle)}</span>}
+        title={<span className="work-orders__title">{workOrderSubjectTitle(order.subject, titleOf)}</span>}
         subtitle={<span data-testid="work-order-parties">{workOrderPartiesWords(listed, memberTitle)}</span>}
         meta={(
           <>

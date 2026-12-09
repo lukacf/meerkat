@@ -272,6 +272,7 @@ import type { ConsoleHealthSnapshot, WorkGraphWireItem } from "./types";
 import { SchedulesSection } from "./panels/SchedulesSection";
 import { SchedulesPanel } from "./panels/SchedulesPanel";
 import { WorkOrdersPanel, type WorkOrderActKeys } from "./panels/WorkOrdersPanel";
+import { createWorkOrderItemTitles, type WorkOrderItemTitles } from "./lib/work-order-item-titles";
 import {
   NO_CONSOLE_WORK_ORDERS,
   consoleWorkOrderDoor,
@@ -4061,10 +4062,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   }, []);
   // The keys of the unanswered acts, one store per signed-in caller and
   // per team: a key kept for one person's act is never sent as another's,
-  // and an act on one team's order never reuses another team's key.
-  const workOrderKeys = React.useRef<{ principal: string | undefined; byTeam: Map<string, WorkOrderActKeys> }>({ principal: undefined, byTeam: new Map() });
+  // and an act on one team's order never reuses another team's key. The
+  // titles the panel read of the items of a team's orders are kept the
+  // same way, for the session of the page: what the gateway answered one
+  // caller about an item is never shown to another.
+  const workOrderKeys = React.useRef<{ principal: string | undefined; byTeam: Map<string, WorkOrderActKeys>; titlesByTeam: Map<string, WorkOrderItemTitles> }>({ principal: undefined, byTeam: new Map(), titlesByTeam: new Map() });
   if (workOrderKeys.current.principal !== workGraphClaimant) {
-    workOrderKeys.current = { principal: workGraphClaimant, byTeam: new Map() };
+    workOrderKeys.current = { principal: workGraphClaimant, byTeam: new Map(), titlesByTeam: new Map() };
   }
   const workOrderKeysOf = (teamKey: string): WorkOrderActKeys => {
     let keys = workOrderKeys.current.byTeam.get(teamKey);
@@ -4073,6 +4077,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       workOrderKeys.current.byTeam.set(teamKey, keys);
     }
     return keys;
+  };
+  const workOrderReadTitlesOf = (teamKey: string): WorkOrderItemTitles => {
+    let titles = workOrderKeys.current.titlesByTeam.get(teamKey);
+    if (!titles) {
+      titles = createWorkOrderItemTitles();
+      workOrderKeys.current.titlesByTeam.set(teamKey, titles);
+    }
+    return titles;
   };
   // Signing out: this browser forgets what this user queued and drafted
   // here, the console's other tabs leave at once, then the browser goes to
@@ -8119,6 +8131,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             // member of that mob, whichever team is shown.
             memberTitle={(ownerId) => workOrderOwnerTitle(ownerId, agentDirectory)}
             itemTitle={workOrderItemTitles(teamItems)}
+            readTitles={workOrderReadTitlesOf(team.key)}
             actKeys={workOrderKeysOf(team.key)}
             teamControl={teamControl}
             teamNote={teamsNote}

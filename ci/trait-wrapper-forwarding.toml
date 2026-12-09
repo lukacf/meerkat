@@ -81,9 +81,11 @@ name = "GatewayHostComposition"
 file = "meta/crates/meerkat-meta/src/rpc_gateway.rs"
 min_methods = 24
 
-# The work graph's store. Its three production implementors are stores of
-# their own; the entries are here so that a production wrapper of a store,
-# when one appears, forwards each provided method or gives its reason.
+# The work graph's store. The disabled store, the in-memory store and the
+# SQLite store as it works on the thread that calls it (`OnThisThread`)
+# answer for themselves. `SqliteWorkGraphStore` is a wrapper of that view:
+# it hands each call to it, most of them on a blocking thread, so it
+# forwards each provided method or gives its reason.
 [[trait]]
 name = "WorkGraphStore"
 file = "crates/meerkat-workgraph/src/store.rs"
@@ -444,6 +446,7 @@ keeps_default = [
   { method = "deliver_existing_mob_target", also_default_in = "NoopScheduleMobHost", reason = "the default answers from deliver_mob_target, which this impl defines by handing the target to the refusing host it holds; that host keeps this method at the default as well, so a forward would answer the same" },
   { method = "identity_holding", also_default_in = "NoopScheduleMobHost", reason = "the one implementor it holds is the refusing host for ordinary mob targets, which keeps this method at the default as well: a forward would state no fact, as the default does" },
   { method = "deliver_owned_occurrence_with_wake", also_default_in = "NoopScheduleMobHost", reason = "the default delivers through this impl's own deliver_mob_target and deliver_identity_target: a mob target goes to the refusing host it holds, which keeps this method at the default as well, and an identity target is answered by this impl itself, so that the session host delivers it with its wake; a forward would carry nothing more" },
+  { method = "member_named", reason = "the refusing host it holds answers that no member holds the name, which is false of a member host, whose residents are members of mobs whose membership their controlling host records, and which would end the wake of a holder named by its name as one no member takes: the default, which states no fact, is this host's true answer" },
 ]
 
 [[impl]]
@@ -477,10 +480,16 @@ reason = "the in-memory store itself, over its own state: it holds no other impl
 
 [[impl]]
 trait = "WorkGraphStore"
-target = "SqliteWorkGraphStore"
+target = "OnThisThread<'_>"
 file = "crates/meerkat-workgraph/src/store.rs"
 role = "base"
-reason = "the SQLite store itself, over its own file: it holds no other implementor of the trait"
+reason = "the SQLite store as it works, each operation on the thread that calls it, over its own file: it holds no other implementor of the trait"
+
+[[impl]]
+trait = "WorkGraphStore"
+target = "SqliteWorkGraphStore"
+file = "crates/meerkat-workgraph/src/store/sqlite_hand_over.rs"
+role = "wrapper"
 
 [[trait]]
 name = "CoreExecutor"

@@ -398,7 +398,7 @@ async fn a_controller_restart_resolves_its_pending_remote_turn_once_and_names_th
             .list_members()
             .await
             .iter()
-            .any(|member| member.agent_identity == AgentIdentity::from(MEMBER)),
+            .any(|member| member.agent_identity.as_str() == MEMBER),
         "the member on the member host is on the restarted controller's roster"
     );
     the_agent_is_named_and_its_record_is_as_written(&controller.handle, &later, &as_written).await;

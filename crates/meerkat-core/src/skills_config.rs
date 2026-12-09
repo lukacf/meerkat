@@ -151,6 +151,48 @@ impl SharedSkillDocumentConfig {
     }
 }
 
+/// Why a configuration write refuses a declaration of `[skills.resources]`,
+/// as a stable code. A refused write carries it beside the configuration
+/// key of the declaration, so a caller never reads prose to know what was
+/// refused. The list can grow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SkillResourceRefusalReason {
+    /// A shared document names no skill, so it would grant nothing.
+    NoSkill,
+    /// A shared document's plugin root is not an absolute path.
+    PluginRootNotAbsolute,
+    /// A shared document's path is not a relative path of plain names to a
+    /// Markdown file.
+    DocumentPathRefused,
+    /// A skill would get one listed name for two files: the same document
+    /// path under another plugin root.
+    ListingNameTaken,
+    /// A skill would get more shared documents than one skill is served.
+    TooManySharedDocuments,
+}
+
+impl SkillResourceRefusalReason {
+    /// The code as it is written on the wire and printed.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoSkill => "no_skill",
+            Self::PluginRootNotAbsolute => "plugin_root_not_absolute",
+            Self::DocumentPathRefused => "document_path_refused",
+            Self::ListingNameTaken => "listing_name_taken",
+            Self::TooManySharedDocuments => "too_many_shared_documents",
+        }
+    }
+}
+
+impl std::fmt::Display for SkillResourceRefusalReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Source identity governance controls.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]

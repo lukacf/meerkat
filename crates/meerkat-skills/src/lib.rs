@@ -31,7 +31,8 @@ pub use resolve::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use resource_declarations::{
-    RefusedSkillResourceDeclaration, SkillResourceRefusal, validate_skill_resources,
+    RefusedSkillResourceDeclaration, SkillResourceGrants, SkillResourceRefusal,
+    validate_skill_resources,
 };
 pub use source::{CompositeSkillSource, EmbeddedSkillSource, InMemorySkillSource, NamedSource};
 #[cfg(not(target_arch = "wasm32"))]

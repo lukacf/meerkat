@@ -516,7 +516,12 @@ impl Config {
         // append parent-first, with a child shadowing the same canonical source
         // UUID rather than a merely same-named source. Display names are
         // presentation and may legitimately collide. No removal of inherited
-        // sources.
+        // sources. Skill resource declarations are an append-only overlay as
+        // well: a layer adds to what the layers below it declare, and none
+        // is removed. A declaration equal to one already held (the same
+        // key, or the same plugin root, document and skills) is kept once;
+        // two declarations of one document for different skills both stay,
+        // and the skill source joins them.
         let default_skills = crate::skills_config::SkillsConfig::default();
         if other.skills.enabled != default_skills.enabled {
             self.skills.enabled = other.skills.enabled;
@@ -552,6 +557,16 @@ impl Config {
                 *existing = repo;
             } else {
                 self.skills.repositories.push(repo);
+            }
+        }
+        for key in other.skills.resources.skills {
+            if !self.skills.resources.skills.contains(&key) {
+                self.skills.resources.skills.push(key);
+            }
+        }
+        for document in other.skills.resources.shared_documents {
+            if !self.skills.resources.shared_documents.contains(&document) {
+                self.skills.resources.shared_documents.push(document);
             }
         }
 

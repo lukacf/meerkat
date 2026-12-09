@@ -274,17 +274,23 @@ pub async fn build_agent_config(
 /// choice, whatever is written to the role's realm profile between the two.
 /// The role's current profile is still read here for the mob author's tool
 /// restriction, which is the newest the build can see.
-pub(crate) async fn build_agent_config_under(
-    params: BuildAgentConfigParams<'_>,
-    tool_discovery: &MemberToolDiscovery,
-) -> Result<AgentBuildConfig, MobError> {
-    build_agent_config_reading(params, Some(tool_discovery)).await
+///
+/// A plain function that returns the build's own future: a handed build is
+/// polled at the depth [`build_agent_config`] had before the handing, with
+/// no future of its own around it on its site's worker stack.
+pub(crate) fn build_agent_config_under<'a>(
+    params: BuildAgentConfigParams<'a>,
+    tool_discovery: &'a MemberToolDiscovery,
+) -> impl Future<Output = Result<AgentBuildConfig, MobError>> + 'a {
+    build_agent_config_reading(params, Some(tool_discovery))
 }
 
 /// The build of [`build_agent_config`] (`handed` is `None`: the role's
 /// current profile states the tool discovery choice) and of
-/// [`build_agent_config_under`] (the build carries `handed`).
-async fn build_agent_config_reading(
+/// [`build_agent_config_under`] (the build carries `handed`). A site inside
+/// this crate that builds with no composition before it calls this with
+/// `None`, for the same depth.
+pub(crate) async fn build_agent_config_reading(
     params: BuildAgentConfigParams<'_>,
     handed: Option<&MemberToolDiscovery>,
 ) -> Result<AgentBuildConfig, MobError> {
@@ -812,17 +818,18 @@ pub async fn build_resumed_agent_config(
 
 /// [`build_resumed_agent_config`] for a member whose local tool sources
 /// were composed first: the build carries the tool discovery choice that
-/// composition was handed, as [`build_agent_config_under`] does.
-pub(crate) async fn build_resumed_agent_config_under(
-    params: BuildResumedAgentConfigParams<'_>,
-    tool_discovery: &MemberToolDiscovery,
-) -> Result<AgentBuildConfig, MobError> {
-    build_resumed_agent_config_reading(params, Some(tool_discovery)).await
+/// composition was handed, as [`build_agent_config_under`] does, and like it
+/// returns the build's own future.
+pub(crate) fn build_resumed_agent_config_under<'a>(
+    params: BuildResumedAgentConfigParams<'a>,
+    tool_discovery: &'a MemberToolDiscovery,
+) -> impl Future<Output = Result<AgentBuildConfig, MobError>> + 'a {
+    build_resumed_agent_config_reading(params, Some(tool_discovery))
 }
 
 /// The build of [`build_resumed_agent_config`] (`handed` is `None`) and of
 /// [`build_resumed_agent_config_under`] (the build carries `handed`).
-async fn build_resumed_agent_config_reading(
+pub(crate) async fn build_resumed_agent_config_reading(
     params: BuildResumedAgentConfigParams<'_>,
     handed: Option<&MemberToolDiscovery>,
 ) -> Result<AgentBuildConfig, MobError> {

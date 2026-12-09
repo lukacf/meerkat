@@ -527,3 +527,219 @@ async fn stock_local_council_child_loads_its_own_deferred_callback() {
     scene.assert_child("stock council dispatcher with one local participant");
     scene.finish().await;
 }
+
+/// The stock fork route crosses the builtin definition cache without sharing
+/// either session's loaded-name selection. The original three route fixtures
+/// deliberately leave builtins off; this row keeps their helpers unchanged.
+#[tokio::test]
+async fn stock_fork_off_keeps_cached_builtin_definitions_and_session_loads_separate() {
+    let temp = tempfile::tempdir().unwrap();
+    let host = Arc::new(HostTools::new());
+    let trace = Arc::new(Mutex::new(Trace::default()));
+    let route_script = script(Arc::clone(&trace), Arc::clone(&host));
+    let client = Arc::new(ScriptedCouncilClient::new(move |request| {
+        let mut turn = route_script(request);
+        if let ScriptedTurn::ToolCall { id, args, .. } = &mut turn
+            && id.as_str() == "row11-child-load"
+        {
+            // UNLOADED is selected only by the child. The parent's next
+            // request must still omit it after the child has finished.
+            *args = json!({"names":[LOADED, UNLOADED]});
+        }
+        turn
+    }));
+    let external: Arc<dyn AgentToolDispatcher> = host.clone();
+    let state = support::agent_mob_tools_state(temp.path(), client, |state| {
+        state.with_external_tools_provider(Some(Arc::new(move || Some(Arc::clone(&external)))))
+    });
+    state.set_detached_completion_delivery(DetachedCompletionDelivery::Unavailable);
+    let mob_id = MobId::from(format!("row11-cache-{}", uuid::Uuid::new_v4().simple()));
+    let definition = MobDefinition::from_toml(&format!(
+        r#"
+[mob]
+id = "{mob_id}"
+[profiles.worker]
+model = "claude-haiku-4-5-20251001"
+runtime_mode = "turn_driven"
+external_addressable = true
+[profiles.worker.tools]
+builtins = true
+comms = true
+mob = true
+[profiles.worker.tools.discovery]
+mode = "deferred"
+"#
+    ))
+    .unwrap();
+    state.mob_create_definition(definition).await.unwrap();
+    state
+        .mob_spawn(
+            &mob_id,
+            ProfileName::from("worker"),
+            AgentIdentity::from("source"),
+            Some(MobRuntimeMode::TurnDriven),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let handle = state.handle_for(&mob_id).await.unwrap();
+    run(&handle, "source", SOURCE_TASK).await;
+    let source_id = handle
+        .resolve_bridge_session_id(&AgentIdentity::from("source"))
+        .await
+        .unwrap();
+    let source = state
+        .session_service()
+        .load_persisted_session(&source_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let visibility = source.tool_visibility_state().unwrap().unwrap();
+    assert!(visibility.active_requested_deferred_names.contains(LOADED));
+    assert!(
+        !visibility
+            .active_requested_deferred_names
+            .contains(UNLOADED)
+    );
+    let source_prefix = source.messages().to_vec();
+
+    run(&handle, "source", FORK_TASK).await;
+    {
+        let captured = trace.lock().unwrap();
+        assert_eq!(captured.source.len(), 2);
+        assert_eq!(captured.stock_fork.len(), 2);
+        assert_eq!(captured.child.len(), 4);
+        let initial = &captured.source[0];
+        let loaded_source = &captured.source[1];
+        let first_child = &captured.child[0];
+        let loaded_child = &captured.child[2];
+        let returned_source = &captured.stock_fork[1];
+        for name in ["datetime", "task_list", "fork_off", "council"] {
+            assert!(
+                initial.names.iter().any(|offered| offered == name),
+                "the source must mount real cached builtins and stock mob tools: {name}"
+            );
+            assert!(first_child.names.iter().any(|offered| offered == name));
+        }
+        assert!(
+            !initial
+                .names
+                .iter()
+                .any(|name| name == LOADED || name == UNLOADED)
+        );
+        assert!(loaded_source.names.iter().any(|name| name == LOADED));
+        assert!(!loaded_source.names.iter().any(|name| name == UNLOADED));
+        assert!(
+            !first_child
+                .names
+                .iter()
+                .any(|name| name == LOADED || name == UNLOADED)
+        );
+        let refused = result(&captured.child[1].messages, "row11-child-before").unwrap();
+        assert!(refused.is_error && refused.text_content().contains("access_denied"));
+        assert_eq!(first_child.effects, 0);
+        assert_eq!(
+            captured.child[1].effects, 0,
+            "the refused call never entered the host"
+        );
+        assert!(
+            !result(&loaded_child.messages, "row11-child-load")
+                .unwrap()
+                .is_error
+        );
+        assert!(loaded_child.names.iter().any(|name| name == LOADED));
+        assert!(loaded_child.names.iter().any(|name| name == UNLOADED));
+        assert_eq!(loaded_child.effects, 0);
+        assert!(
+            !result(&captured.child[3].messages, "row11-child-after")
+                .unwrap()
+                .is_error
+        );
+        assert_eq!(captured.child[3].effects, 1);
+        assert_eq!(host.effects.load(Ordering::SeqCst), 1);
+        assert!(
+            !result(&returned_source.messages, "row11-stock-fork")
+                .unwrap()
+                .is_error
+        );
+        assert!(returned_source.names.iter().any(|name| name == LOADED));
+        assert!(
+            !returned_source.names.iter().any(|name| name == UNLOADED),
+            "the child-only loaded name must not enter the parent's next request"
+        );
+
+        // Preserve the order and complete serialized definitions of every
+        // tool except the two callbacks whose selection deliberately differs.
+        // In particular, datetime/task_list above witness the real Composite
+        // builtin cache, unlike the custom HostTools callback definitions.
+        let without_callbacks = |request: &Request| {
+            let mut definitions: Vec<ToolDef> = serde_json::from_slice(&request.bytes).unwrap();
+            definitions.retain(|tool| tool.name != LOADED && tool.name != UNLOADED);
+            serde_json::to_vec(&definitions).unwrap()
+        };
+        let stable_definitions = without_callbacks(initial);
+        assert_eq!(stable_definitions, initial.bytes);
+        for request in captured
+            .source
+            .iter()
+            .chain(&captured.stock_fork)
+            .chain(&captured.child)
+        {
+            assert_eq!(
+                without_callbacks(request),
+                stable_definitions,
+                "builtin and other unselected tool definitions keep their exact order and bytes"
+            );
+        }
+        assert_eq!(returned_source.bytes, loaded_source.bytes);
+        assert_ne!(loaded_child.bytes, loaded_source.bytes);
+        assert!(first_child.messages.len() >= source_prefix.len());
+        assert_eq!(
+            serde_json::to_value(&first_child.messages[..source_prefix.len()]).unwrap(),
+            serde_json::to_value(&source_prefix).unwrap(),
+            "the committed source transcript prefix is retained"
+        );
+        eprintln!(
+            "ROW11_CACHE_TRACE {}",
+            json!({
+                "route":"stock fork_off with real builtins",
+                "source_prefix_messages":source_prefix.len(),
+                "stable_definition_bytes":stable_definitions.len(),
+                "stable_definition_names":initial.names,
+                "source_requests":captured.source.iter().map(Request::receipt).collect::<Vec<_>>(),
+                "child_requests":captured.child.iter().map(Request::receipt).collect::<Vec<_>>(),
+                "stock_fork_requests":captured.stock_fork.iter().map(Request::receipt).collect::<Vec<_>>(),
+                "provider_cache_hit_claim":false,
+            })
+        );
+    }
+    let source_after = state
+        .session_service()
+        .load_persisted_session(&source_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let visibility_after = source_after.tool_visibility_state().unwrap().unwrap();
+    assert!(
+        visibility_after
+            .active_requested_deferred_names
+            .contains(LOADED)
+    );
+    assert!(
+        !visibility_after
+            .active_requested_deferred_names
+            .contains(UNLOADED)
+    );
+    Scene {
+        state,
+        handle,
+        mob_id,
+        host,
+        trace,
+        source_prefix,
+        _temp: temp,
+    }
+    .finish()
+    .await;
+}

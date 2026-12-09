@@ -356,6 +356,11 @@ them.
     dropped-acquire row of `meerkat-store-conformance` takes that answer
     once it has dropped an acquire). Core waits it out at an open.
 
+- The address of a starting member host refuses connections until the host
+  is ready; its descriptor is written before that. An immediate bind after
+  descriptor creation can return `HostUnreachable`: nothing was sent, so retry
+  the bind once the host listens.
+
 - Transition-exclusivity checking now connects strict and tolerant map reads
   at known keys and carries equality through pure map reads and set membership.
   This closes twelve Mob work-rejection proof gaps without changing runtime

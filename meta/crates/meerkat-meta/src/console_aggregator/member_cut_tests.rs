@@ -1227,6 +1227,86 @@ impl LiveEvents {
             .count()
     }
 
+    /// Retire the live member `name` and spawn it again under its name. The
+    /// member then holds a new session, returned with one committed
+    /// boundary.
+    async fn spawn_again(&self, name: &str) -> String {
+        let handle = self.committed.runtime.mob_handle();
+        let member = crate::member_comms_id::mob_member_id(name);
+        // The roster is what a lookup reads, so this waits on it and not on
+        // the retirement's own answer; a spawn under the name is taken once
+        // the retirement has let the name go.
+        let settled = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let _ = handle.retire(member.clone()).await;
+            if !handle
+                .list_members_observation_snapshot()
+                .await
+                .iter()
+                .any(|listed| listed.agent_identity == member)
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < settled,
+                "the retired member is still listed"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        while let Err(error) = self.committed.runtime.spawn(spec(name, &[])).await {
+            assert!(
+                tokio::time::Instant::now() < settled,
+                "the member does not spawn again: {error:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let session = self.session_of(name).await;
+        super::tests::commit_fixture_session_boundary(
+            self.committed.durable.as_ref(),
+            &session,
+            "first",
+        )
+        .await;
+        session
+    }
+
+    /// One sweep of the registration, as its discovery loop makes at each
+    /// interval, and the end of the passes it asked for.
+    async fn sweep(&self) {
+        backfill_session_history(
+            self.aggregator.inner.clone(),
+            RUNTIME.to_string(),
+            false,
+            AssistantHistoryRefreshReason::PositiveOnly,
+        )
+        .await
+        .expect("sweep");
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            self.aggregator.history_backfill_converged(),
+        )
+        .await
+        .expect("the passes the sweep asked for end");
+    }
+
+    /// The peers in the member witness the frame of the event `event_id` is
+    /// stored with.
+    async fn witnessed_peers(&self, event_id: &str) -> Vec<String> {
+        let frame = self
+            .aggregator
+            .store()
+            .frame_by_dedupe_key(&format!("console-event:{RUNTIME}:{event_id}"))
+            .await
+            .expect("frame read")
+            .expect("the event's frame is stored");
+        let witness = frame
+            .source
+            .member_provenance
+            .as_ref()
+            .expect("the frame is stored with its member's witness");
+        witness.identity.topology_peers.clone()
+    }
+
     async fn stop(self) {
         let _ = self.committed.runtime.mob_handle().stop().await;
     }
@@ -1255,24 +1335,36 @@ fn live_event(
     }
 }
 
-/// The delta events of one streamed text block of `member`'s `session`.
+/// The delta event `index` of one streamed text block of `member`'s
+/// `session`.
+fn block_delta(member: &str, session: &str, index: usize) -> ConsoleIdentityEventEnvelope {
+    ConsoleIdentityEventEnvelope {
+        event_id: delta_id(member, session, index),
+        interaction_id: None,
+        identity: member.to_string(),
+        event_type: "text_delta".to_string(),
+        timestamp_ms: 1_000,
+        data: json!({
+            "type": "text_delta",
+            "delta": "word ",
+            "assistant_message_id": "0199f3c2-9b1e-7e2a-8c41-6d2f0a1b3c4d",
+            "session_id": session,
+            "source_sequence": index + 1,
+            "source_epoch": "epoch.0.1",
+        }),
+    }
+}
+
+/// The event id of [`block_delta`]'s event.
+fn delta_id(member: &str, session: &str, index: usize) -> String {
+    format!("{member}-{session}-delta-{index}")
+}
+
+/// The first `deltas` delta events of one streamed text block of
+/// `member`'s `session`.
 fn streamed_block(member: &str, session: &str, deltas: usize) -> Vec<ConsoleIdentityEventEnvelope> {
     (0..deltas)
-        .map(|index| ConsoleIdentityEventEnvelope {
-            event_id: format!("{member}-{session}-delta-{index}"),
-            interaction_id: None,
-            identity: member.to_string(),
-            event_type: "text_delta".to_string(),
-            timestamp_ms: 1_000,
-            data: json!({
-                "type": "text_delta",
-                "delta": "word ",
-                "assistant_message_id": "0199f3c2-9b1e-7e2a-8c41-6d2f0a1b3c4d",
-                "session_id": session,
-                "source_sequence": index + 1,
-                "source_epoch": "epoch.0.1",
-            }),
-        })
+        .map(|index| block_delta(member, session, index))
         .collect()
 }
 
@@ -1456,46 +1548,11 @@ async fn a_members_second_session_is_asked_for_by_its_first_event() {
     .await;
     assert_eq!(live.passes_asked_over(&first), 1);
 
-    let handle = live.committed.runtime.mob_handle();
-    let member = crate::member_comms_id::mob_member_id("agent-0");
-    // The roster is what a lookup reads, so the row waits on it and not on
-    // the retirement's own answer; a spawn under the name is taken once the
-    // retirement has let the name go.
-    let settled = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        let _ = handle.retire(member.clone()).await;
-        if !handle
-            .list_members_observation_snapshot()
-            .await
-            .iter()
-            .any(|listed| listed.agent_identity == member)
-        {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < settled,
-            "the retired member is still listed"
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    while let Err(error) = live.committed.runtime.spawn(spec("agent-0", &[])).await {
-        assert!(
-            tokio::time::Instant::now() < settled,
-            "the member does not spawn again: {error:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let second = live.session_of("agent-0").await;
+    let second = live.spawn_again("agent-0").await;
     assert_ne!(
         second, first,
         "the member spawned again holds a new session"
     );
-    super::tests::commit_fixture_session_boundary(
-        live.committed.durable.as_ref(),
-        &second,
-        "first",
-    )
-    .await;
 
     live.project(vec![live_event(
         "second-run",
@@ -1511,6 +1568,160 @@ async fn a_members_second_session_is_asked_for_by_its_first_event() {
     );
     assert_eq!(live.passes_asked_over(&first), 1);
     live.stop().await;
+}
+
+/// An event that names a session its member has left asks nothing of the
+/// session the member holds now. The event is asked about the session it
+/// names, which is held, so no lookup starts; the member's new session is
+/// asked for by its own first event. RED on the base: the event's lookup
+/// finds the member by its name and asks for the pass of the session the
+/// member holds now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_event_of_a_session_its_member_left_asks_nothing_of_the_members_new_session() {
+    let live = LiveEvents::build(2, Arc::new(AllowAllConsoleVisibilityPolicy)).await;
+    let first = live.session_of("agent-0").await;
+    live.project(vec![live_event(
+        "first-run",
+        "agent-0",
+        "run_started",
+        Some(&first),
+    )])
+    .await;
+    assert_eq!(live.passes_asked_over(&first), 1);
+    let second = live.spawn_again("agent-0").await;
+    assert_ne!(second, first);
+
+    live.project(streamed_block("agent-0", &first, 3)).await;
+    assert_eq!(
+        live.passes_asked_over(&second),
+        0,
+        "an event of the session the member left asks nothing of its new session"
+    );
+
+    live.project(vec![live_event(
+        "second-run",
+        "agent-0",
+        "run_started",
+        Some(&second),
+    )])
+    .await;
+    assert_eq!(
+        live.passes_asked_over(&second),
+        1,
+        "the new session's own first event asks for its pass"
+    );
+    live.stop().await;
+}
+
+/// A session whose member the lookup could not find holds nothing, so the
+/// first event after the member can be found looks it up and asks for its
+/// pass, once. Here the policy hides the member at first and shows it
+/// later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_whose_member_could_not_be_found_is_asked_for_once_it_can_be() {
+    let hidden = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let live =
+        LiveEvents::build(2, Arc::new(HideMemberWhile("agent-1", Arc::clone(&hidden)))).await;
+    let session = live.session_of("agent-1").await;
+
+    live.project(vec![live_event(
+        "run",
+        "agent-1",
+        "run_started",
+        Some(&session),
+    )])
+    .await;
+    live.project(vec![block_delta("agent-1", &session, 0)])
+        .await;
+    assert_eq!(
+        live.passes_asked_over(&session),
+        0,
+        "no pass is asked for the session of a member the lookup cannot find"
+    );
+
+    hidden.store(false, std::sync::atomic::Ordering::Release);
+    live.project(vec![block_delta("agent-1", &session, 1)])
+        .await;
+    assert_eq!(
+        live.passes_asked_over(&session),
+        1,
+        "the first event after the member can be found asks for its pass"
+    );
+    live.project(vec![block_delta("agent-1", &session, 2)])
+        .await;
+    assert_eq!(live.passes_asked_over(&session), 1);
+    live.stop().await;
+}
+
+/// A change of a live member's attributes reaches the frames of its running
+/// session with the registration's next sweep. An event of a session already
+/// asked for looks its member up no more, and that lookup was what captured
+/// the member's witness again for the frames after it. Here the member is
+/// wired to a peer in the middle of a streamed block: the deltas stored
+/// before the sweep carry the witness from before the wiring, and the first
+/// delta after the sweep carries the new one. RED on the base: the lookup of
+/// the first delta after the wiring captures the witness again, and the
+/// delta after that one is stored with the peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_members_changed_attributes_reach_its_running_sessions_frames_with_the_next_sweep() {
+    let live = LiveEvents::build(2, Arc::new(AllowAllConsoleVisibilityPolicy)).await;
+    let session = live.session_of("agent-0").await;
+    live.project(vec![live_event(
+        "run",
+        "agent-0",
+        "run_started",
+        Some(&session),
+    )])
+    .await;
+    live.project(vec![block_delta("agent-0", &session, 0)])
+        .await;
+    assert_eq!(
+        live.witnessed_peers(&delta_id("agent-0", &session, 0))
+            .await,
+        Vec::<String>::new(),
+        "the member has no peer yet"
+    );
+
+    live.committed
+        .runtime
+        .mob_handle()
+        .wire(
+            crate::member_comms_id::mob_member_id("agent-0"),
+            crate::member_comms_id::mob_member_id("agent-1"),
+        )
+        .await
+        .expect("wire");
+    for index in [1, 2] {
+        live.project(vec![block_delta("agent-0", &session, index)])
+            .await;
+    }
+    assert_eq!(
+        live.witnessed_peers(&delta_id("agent-0", &session, 2))
+            .await,
+        Vec::<String>::new(),
+        "a frame stored before the sweep carries the witness from before the change"
+    );
+
+    live.sweep().await;
+    live.project(vec![block_delta("agent-0", &session, 3)])
+        .await;
+    assert_eq!(
+        live.witnessed_peers(&delta_id("agent-0", &session, 3))
+            .await
+            .len(),
+        1,
+        "the first frame after the sweep carries the witness with the peer"
+    );
+    live.stop().await;
+}
+
+/// Hides the member named `0` from every console view while `1` is set.
+struct HideMemberWhile(&'static str, Arc<std::sync::atomic::AtomicBool>);
+
+impl ConsoleVisibilityPolicy for HideMemberWhile {
+    fn member_visible(&self, member: &ConsoleMember) -> bool {
+        !(self.1.load(std::sync::atomic::Ordering::Acquire) && member.agent_identity == self.0)
+    }
 }
 
 /// Hides the member named `0` from every console view.

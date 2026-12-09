@@ -2526,19 +2526,21 @@ fn parse_output_value(
     // Strip them and retry before reporting a parse error. Code-fence stripping
     // is a parse normalization; its failure produces the typed fault below.
     let stripped = strip_code_fences(raw);
-    serde_json::from_str(&stripped).map_err(|error| {
-        let excerpt = if raw.chars().count() > 200 {
-            format!("{}...", raw.chars().take(200).collect::<String>())
-        } else {
-            raw.to_string()
-        };
-        StepOutputFault::MalformedJson {
-            step_id: step_id.clone(),
-            target: target.clone(),
-            error: error.to_string(),
-            excerpt,
-        }
+    serde_json::from_str(&stripped).map_err(|error| StepOutputFault::MalformedJson {
+        step_id: step_id.clone(),
+        target: target.clone(),
+        error: error.to_string(),
+        excerpt: output_excerpt(raw),
     })
+}
+
+/// The start of a step's raw output, as its fault shows it.
+fn output_excerpt(raw: &str) -> String {
+    if raw.chars().count() > 200 {
+        format!("{}...", raw.chars().take(200).collect::<String>())
+    } else {
+        raw.to_string()
+    }
 }
 
 fn completed_output_value(
@@ -2548,10 +2550,23 @@ fn completed_output_value(
     target: &AgentIdentity,
     format: &StepOutputFormat,
 ) -> Result<Value, StepOutputFault> {
-    match (format, structured_output) {
-        (StepOutputFormat::Json, Some(value)) => Ok(value),
-        _ => parse_output_value(raw, step_id, target, format),
+    let value = match (format, structured_output) {
+        (StepOutputFormat::Json, Some(value)) => value,
+        _ => parse_output_value(raw, step_id, target, format)?,
+    };
+    // A step's output is written by a model and is kept in the run record.
+    // A value with a key the JSON layer reserves for itself is not read back
+    // as it was written, so such an output is the step's output fault, as
+    // output that is no JSON is, whichever arm it came by.
+    if let Some(found) = meerkat_core::ReservedJsonKey::in_json_value(&value) {
+        return Err(StepOutputFault::MalformedJson {
+            step_id: step_id.clone(),
+            target: target.clone(),
+            error: format!("the output uses {found}"),
+            excerpt: output_excerpt(raw),
+        });
     }
+    Ok(value)
 }
 
 /// Recovery adopter projection through the same parse boundary as a live

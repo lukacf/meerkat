@@ -15,6 +15,8 @@ pub use ephemeral_runtime::{
 mod fatal_error;
 mod input_state_projection;
 pub use input_state_projection::wire_input_state;
+mod json_rpc_line;
+pub use json_rpc_line::{RefusedJsonRpcLine, RefusedJsonRpcLineKind};
 #[cfg(all(
     feature = "session-store",
     feature = "live",

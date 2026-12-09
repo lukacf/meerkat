@@ -101,6 +101,15 @@ pub(super) fn validate_response_text(
     formats: FormatAssertion,
 ) -> Result<ExtractionValidation, AgentError> {
     let json_content = strip_code_fences(content.trim());
+    // A reply is model text. One that uses a key the JSON layer reserves
+    // for itself would not be read back as it was written once it is kept
+    // as the run's structured output, so it is no valid output: the model
+    // is asked again. Walked as text, before the layer reads it.
+    if let Some(found) = crate::ReservedJsonKey::in_json_text(json_content) {
+        return Ok(invalid_validation(format!(
+            "Invalid output: the output uses {found}"
+        )));
+    }
     let parsed = match serde_json::from_str::<Value>(json_content) {
         Ok(parsed) => parsed,
         Err(error) => {

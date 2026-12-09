@@ -21,7 +21,7 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 
 /// The namespace of object keys the JSON layer reserves for itself.
-const RESERVED_KEY_NAMESPACE: &str = "$serde_json::private::";
+const RESERVED_KEY_NAMESPACE: &str = crate::reserved_json_key::RESERVED_JSON_KEY_NAMESPACE;
 
 /// Why a tool call's arguments were refused where they entered the session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,7 +168,7 @@ impl RefusedToolArguments {
 
 /// Whether an object in `value`, at any depth, has a reserved key. Walked
 /// without recursion.
-fn value_uses_reserved_key(value: &Value) -> bool {
+pub(crate) fn value_uses_reserved_key(value: &Value) -> bool {
     let mut pending = vec![value];
     while let Some(value) = pending.pop() {
         match value {
@@ -197,7 +197,13 @@ fn value_uses_reserved_key(value: &Value) -> bool {
 /// object, or a `,` directly inside an object. Text that is not JSON is
 /// walked the same way; the reader that takes the text next refuses it.
 fn json_text_uses_reserved_key(text: &str) -> bool {
-    let bytes = text.as_bytes();
+    json_bytes_use_reserved_key(text.as_bytes())
+}
+
+/// [`json_text_uses_reserved_key`] for the bytes of JSON text as it arrived.
+/// The walk reads bytes only, so bytes that are not UTF-8 are walked like
+/// any others.
+pub(crate) fn json_bytes_use_reserved_key(bytes: &[u8]) -> bool {
     // One entry per open array or object: whether it is an object.
     let mut open: Vec<bool> = Vec::new();
     let mut key_expected = false;

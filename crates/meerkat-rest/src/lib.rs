@@ -28,6 +28,7 @@
 
 pub mod allowed_origins;
 pub mod auth_endpoints;
+mod reserved_json_keys;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod resumed_run_tests;
@@ -3115,9 +3116,14 @@ pub fn router(state: AppState) -> Router {
 
     // Every route, and the answers to a path or a method the router does not
     // know, pass the caller checks: they are layers over the finished router.
+    // Inside them, one layer reads a request's body once and refuses a
+    // request that uses a reserved JSON key before any handler parses it.
     let origins = state.rest_allowed_origins.clone();
     let hosts = state.rest_served_hosts.clone();
-    allowed_origins::answering_allowed_origins_only(r.with_state(state), origins).layer(
+    let r = r.with_state(state).layer(axum::middleware::from_fn(
+        reserved_json_keys::refuse_reserved_json_keys,
+    ));
+    allowed_origins::answering_allowed_origins_only(r, origins).layer(
         axum::middleware::from_fn_with_state(hosts, served_hosts::refuse_host_not_served),
     )
 }
@@ -4879,6 +4885,11 @@ async fn admit_runtime_input_via_webhook(
                 })),
             )
                 .into_response())
+        }
+        // The runtime refused the input before it changed any state: the
+        // caller's request is at fault, not the server.
+        Err(meerkat_runtime::RuntimeDriverError::ValidationFailed { reason }) => {
+            Err(ApiError::BadRequest(reason).into_response())
         }
         Err(err) => Err((
             StatusCode::INTERNAL_SERVER_ERROR,

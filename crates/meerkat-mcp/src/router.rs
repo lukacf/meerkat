@@ -5608,6 +5608,23 @@ impl AgentToolDispatcher for McpRouter {
                         .map_err(|_| McpError::Serialization("invalid MCP host result".into()))
                     })
                     .transpose()?;
+                // The host data is the server's: its definition, its result
+                // and its view. A value in it with a key the JSON layer
+                // reserves for itself would not be read back as it was
+                // written once it is kept with the tool result, so the call
+                // is answered with a tool error and nothing of it is kept.
+                if let Some(found) = host_invocation
+                    .as_ref()
+                    .and_then(meerkat_core::ReservedJsonKey::in_json_value)
+                {
+                    return Err(McpError::ProtocolError {
+                        message: format!(
+                            "the result of MCP tool '{}' carries host data that uses {found}; \
+                             the tool ran, and its result was not kept",
+                            call.name
+                        ),
+                    });
+                }
                 let (blocks, is_error) = crate::protocol::project_tool_result(result, call.name)?;
                 let mut result = ToolResult::with_blocks(call.id.to_string(), blocks, is_error);
                 if let Some(invocation) = host_invocation {

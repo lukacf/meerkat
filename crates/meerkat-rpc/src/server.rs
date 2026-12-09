@@ -1360,6 +1360,51 @@ impl<R: AsyncBufRead + Unpin, W: TransportWriter> RpcServer<R, W> {
             .snapshot()
     }
 
+    /// Answer a line the transport refused before it was parsed, because it
+    /// uses a reserved JSON key: a request under its own id, as an invalid
+    /// request; a callback response by failing the callback that waits for
+    /// it; a notification not at all; a line whose id and kind could not be
+    /// read with a null id. An id too long to echo is answered as none.
+    async fn answer_refused_line(
+        &mut self,
+        refused: meerkat::surface::RefusedJsonRpcLine,
+    ) -> Result<(), ServerError> {
+        use meerkat::surface::RefusedJsonRpcLineKind as Kind;
+
+        let id = refused.id().and_then(|id| match id {
+            serde_json::Value::Number(number) => number.as_i64().map(RpcId::Num),
+            serde_json::Value::String(text) if text.len() <= RPC_MAX_STRING_ID_BYTES => {
+                Some(RpcId::Str(text.clone()))
+            }
+            _ => None,
+        });
+        let refusal = |id: Option<RpcId>| {
+            RpcResponse::error(id, crate::error::INVALID_REQUEST, refused.message())
+        };
+        match refused.kind() {
+            Kind::Notification => {
+                tracing::warn!("dropped a notification that uses a reserved JSON key");
+            }
+            Kind::Response => {
+                let waiting = id.as_ref().and_then(|id| self.pending_callbacks.remove(id));
+                match waiting {
+                    Some(tx) => {
+                        let _ = tx.send(CallbackResponseHandoff::rejected(refusal(id)));
+                    }
+                    None => tracing::warn!(
+                        "dropped a response that uses a reserved JSON key and answers no \
+                         waiting callback"
+                    ),
+                }
+            }
+            // A request, and a line whose id and kind could not be read.
+            _ => {
+                self.transport.write_response(&refusal(id)).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Run the server until EOF or a fatal transport error.
     ///
     /// Requests are dispatched concurrently in spawned tasks so that long-running
@@ -1584,12 +1629,19 @@ impl<R: AsyncBufRead + Unpin, W: TransportWriter> RpcServer<R, W> {
                         }
                         Ok(None) => break, // EOF - clean shutdown
                         Err(TransportError::Parse(err)) => {
-                            let response = RpcResponse::error(
-                                None,
-                                crate::error::PARSE_ERROR,
-                                format!("Parse error: {err}"),
-                            );
-                            self.transport.write_response(&response).await?;
+                            // A line the transport refused for a reserved
+                            // JSON key is answered as its kind asks, under
+                            // its own id where it has one.
+                            if let Some(refused) = self.transport.take_refused_line() {
+                                self.answer_refused_line(refused).await?;
+                            } else {
+                                let response = RpcResponse::error(
+                                    None,
+                                    crate::error::PARSE_ERROR,
+                                    format!("Parse error: {err}"),
+                                );
+                                self.transport.write_response(&response).await?;
+                            }
                         }
                         Err(error @ (TransportError::FrameTooLarge { .. }
                             | TransportError::FrameAdmissionBackpressured { .. }

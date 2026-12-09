@@ -169,6 +169,7 @@ pub mod realtime_transcript_revision;
 pub mod realtime_transcript_sidecar;
 pub mod reasoning_effort;
 pub mod redact;
+mod reserved_json_key;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod resume_identity_cases;
@@ -697,6 +698,7 @@ pub use session::{
 };
 // Product guidance: a compiled-in skill a build matches to its session by
 // its composed tools, and where the session stands with it.
+pub use reserved_json_key::{RESERVED_JSON_KEY_NAMESPACE, ReservedJsonKey};
 pub use session::{
     GuidanceBuildRoad, GuidanceDeferReason, GuidanceRoad, GuidanceRunStartOutcome,
     GuidanceStateError, GuidanceUnavailableReason, ProductGuidance, SESSION_GUIDANCE_STATE_KEY,

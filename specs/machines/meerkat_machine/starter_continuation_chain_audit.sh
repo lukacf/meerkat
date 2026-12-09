@@ -250,7 +250,14 @@ NotAuditWitness${witness}" "${audit_invariants}" AuditSerialFreeView
     echo "error: witness ${witness} is not reachable at bound ${max_steps} (tlc exit ${status})" >&2
     exit 1
   fi
-  python3 "${spec_dir}/audit_admission_trace.py" "${log}" \
+  receipt_args=()
+  # These goals can be reached entirely through reservation/settlement arms.
+  # The checker still refuses a missing receipt for any actual admission step.
+  case "${witness}" in
+    ReservationReachesTheBound|NinthReservationWithheld|KeptAfterAnUnsettledReservation)
+      receipt_args+=(--allow-empty-admissions) ;;
+  esac
+  python3 "${spec_dir}/audit_admission_trace.py" "${log}" "${receipt_args[@]}" \
     --output-dir "${MACHINE_AUDIT_TRACE_DIR:-${work_dir}}/starter_continuation_chain" \
     --audit-source "${spec_dir}/starter_continuation_chain_audit.tla"
   depth="$(grep -cE '^State [0-9]+:' "${log}" || true)"

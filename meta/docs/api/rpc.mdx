@@ -7640,7 +7640,8 @@ revoke again itself, and what follows depends on the host at that start:
   listed `bound` and the revoke stays owed, as after a refused revoke.
 - The host still takes connections and does not answer (a process that
   hangs): the mob does not run. About 30 seconds after the start the
-  outcome is not known again, and so at every start for as long as the host
+  outcome is not known again, and for the launch's own mob the gateway's
+  start fails with it. So it is at every start for as long as the host
   hangs. End the hung host process: its address then refuses the
   connection, and the next start is the case before this one.
 

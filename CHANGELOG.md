@@ -236,6 +236,44 @@ them.
   `LlmStreamResult` that ignores the report gets, for such a call, a block
   whose arguments are not an object and cannot be dispatched.
 
+- `meerkat-skills`: two skills of one plugin can read one shared Markdown
+  document under their own keys, with no copy of it in either skill. A host
+  that builds a `FilesystemSkillSource` in Rust declares it with
+  `FilesystemSkillSource::with_shared_document` and a
+  `SharedSkillDocument::new(plugin_root, document, skills)`: the plugin root
+  (an absolute path), one document by its path inside that root, and the
+  names of the skills that may read it. Each named skill the source loads
+  then lists the document through `skill_list_resources` as
+  `shared/<document>` and reads it through `skill_read_resource` by that
+  path. A skill's own resources are listed under `references/`, so the two
+  names cannot collide, and the declaration serves nothing of a skill's own
+  directory. The grant is exact. A skill the declaration does not name, of
+  the same source or of another, answers what it answered before. Only the
+  listed path reads the document: no other file of the plugin is served, and
+  the document's location relative to the skill (a path with `..`) stays
+  refused. The directory the source is built over must resolve inside the
+  declared plugin root, and the document is opened from that root one part
+  of its path after the other without following a link, so what is read is
+  always a regular file inside the plugin root; a document that is a link,
+  or that lies behind a directory that is a link, is not served, wherever
+  the link leads. A declared path with `..`, `.` or an empty part, one that
+  does not end in a `.md` file name, and a plugin root that is not absolute
+  are refused when the declaration is built. A declared document that is
+  missing or is no regular file is left out of the listing, and its read
+  answers an error that names the cause; the skill's other resources are
+  served as before. The bounds of a skill's own resources hold: a read
+  returns at most `MAX_SKILL_RESOURCE_BYTES` (256 KiB) of UTF-8, and a skill
+  serves at most `MAX_SKILL_RESOURCES` (64) resources, its own and its
+  declared shared documents together. A source that judges links by
+  untrusted paths serves no shared document at a path those name. Nothing is
+  stored with a session: a resumed, rebuilt or forked session is served what
+  its host's source declares. The declaration is off by default and nothing
+  else switches it on: no configuration field, no marker in `SKILL.md`, and
+  no CLI, REST, JSON-RPC, MCP server or Web surface calls it. A source built
+  without it answers every call as before. On a target that is neither Unix
+  nor wasm32 nothing is served. See "Filesystem skill resources" in
+  `docs/guides/skills.mdx`.
+
 - For a host: `SurfaceScheduleMobHost` (`meerkat`) has a new provided
   method, `member_keyed`, answered with `MobMemberNamed`. A mob host can
   say which member the id of a holder's member owner key

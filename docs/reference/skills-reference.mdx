@@ -117,6 +117,16 @@ These five tools are default-disabled in `SkillToolSet`. A custom
 REST, and JSON-RPC sessions do not do so, and a later `ToolScope` allow-list
 cannot make an uncomposed tool callable.
 
+What the two resource tools serve depends on the source. The embedded source
+serves the artifacts registered with a skill. A filesystem source serves
+only what its Rust host declared on it: a named skill's own
+`references/*.md` (`FilesystemSkillSource::with_skill_resources`), and one
+shared document of its plugin for the skills a declaration names, listed
+under each of their keys as `shared/<path inside the plugin root>`
+(`FilesystemSkillSource::with_shared_document`). Both are off until
+declared, and a skill no declaration names answers as before. See
+[Filesystem skill resources](/guides/skills#filesystem-skill-resources).
+
 ## Rendering
 
 Flat inventory renders full key IDs:

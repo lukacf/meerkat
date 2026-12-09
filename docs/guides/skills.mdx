@@ -364,11 +364,11 @@ these implementations with `CompositeDispatcher`:
 | `skill_read_resource` | Read a resource exposed by the source for the selected skill |
 | `skill_invoke_function` | Invoke a skill-defined function with structured arguments |
 
-Resource support depends on the source. In 0.9.19, the stock filesystem source
-loads `SKILL.md`, but `skill_list_resources` and `skill_read_resource` do not
-expose other files in the skill directory. Enabling those tools in a Rust
-host does not change that. The embedded source supports both tools for artifacts
-registered with the selected skill.
+Resource support depends on the source. The embedded source supports both
+tools for artifacts registered with the selected skill. A filesystem source
+serves only what the Rust host that builds it declares on it (see
+[Filesystem skill resources](#filesystem-skill-resources)); a filesystem
+repository resolved from `[[skills.repositories]]` serves no resources.
 
 All five implementations have `default_enabled: false`. A custom embedding must
 explicitly enable the desired names through `BuiltinToolConfig`. Current
@@ -380,6 +380,96 @@ typed `skill_refs` remain available. An allow-list applied later through
 The skill inventory mentions `browse_skills` and `load_skill` only when both
 are composed for the session; on a normal factory-built session, use public
 skill introspection plus typed preload or `skill_refs` instead.
+
+### Filesystem skill resources
+
+A filesystem source serves no resources until the host that builds it says
+which. Both declarations below are Rust calls on `FilesystemSkillSource`. No
+configuration key, no marker in `SKILL.md` and nothing an agent sends
+switches either on. The host composes the source into a
+`CompositeSkillSource`, hands it to `AgentFactory::skill_source`, and enables
+the two resource tools through `BuiltinToolConfig`. Resources are served
+only for a skill the session may load.
+
+**A skill's own resources.** `with_skill_resources(names)` lets each named
+skill list and read the Markdown files directly inside its own `references/`
+directory, each as `references/<name>.md`.
+
+**A shared document of a plugin.** Two skills of one plugin can read one
+maintained Markdown file, with no copy of it in either skill. A plugin here
+is a directory tree that holds the directory the source is built over (that
+directory itself, or one above it) and the documents its skills share:
+
+```text
+/opt/plugins/team/            plugin root
+  docs/conventions.md         the shared document
+  skills/                     the directory the source is built over
+    alpha/SKILL.md
+    beta/SKILL.md
+    gamma/SKILL.md
+```
+
+The host declares three things: the plugin root, the document's path inside
+it, and the skills that may read it.
+
+```rust
+use meerkat_core::skills::{SkillName, SkillScope};
+use meerkat_skills::{FilesystemSkillSource, SharedSkillDocument};
+
+let source = FilesystemSkillSource::new_with_identity(
+    "/opt/plugins/team/skills",
+    SkillScope::Project,
+    source_uuid,
+    Default::default(),
+)
+.with_shared_document(SharedSkillDocument::new(
+    "/opt/plugins/team",
+    "docs/conventions.md",
+    [SkillName::parse("alpha")?, SkillName::parse("beta")?],
+)?);
+```
+
+`alpha` and `beta` each list the document under their own key as
+`shared/docs/conventions.md` (`shared/` followed by the declared path) and
+read it by that path. A skill's own resources are listed under `references/`,
+so the two names cannot collide. The declaration serves nothing of a skill's
+own directory; name the skill with `with_skill_resources` as well if it has
+resources of its own.
+
+The grant is exact:
+
+- `gamma`, which the declaration does not name, neither lists nor reads the
+  document: it answers what it answered without the declaration. So does a
+  skill of any other source.
+- Only the listed path reads the document. No other file of the plugin is
+  served, and the document's location relative to the skill
+  (`../../docs/conventions.md`) stays refused.
+- The directory the source is built over must resolve inside the declared
+  plugin root. A source anywhere else is served nothing by the declaration.
+- The document is opened from the plugin root one part of its path after the
+  other without following a link, so what is read is always a regular file
+  inside the plugin root. A document that is a link, or that lies behind a
+  directory that is a link, is not served, wherever the link leads.
+- The declared path is plain names joined by `/` and ends in a `.md` file
+  name. A path with `..` or `.`, an absolute path and a plugin root that is
+  not absolute are refused when the declaration is built.
+- A source that judges links by untrusted paths (`with_untrusted_targets`)
+  serves no shared document at a path those name.
+
+A declared document that is missing, is not a regular file or lies behind a
+link is left out of the listing, and a read of its path answers an error that
+names the cause. The skill's other resources are served as before. Nothing is
+remembered between calls and nothing about the grant is stored with a
+session: a resumed, rebuilt or forked session is served what the source its
+host builds declares. One declaration is kept per document path; a later one
+for the same path replaces the earlier.
+
+The bounds of a skill's own resources hold for shared documents. A read
+returns at most 256 KiB, and only UTF-8; a longer document is listed with its
+length and its read answers an error. A skill serves at most 64 resources,
+its own and its declared shared documents together; with more, its listing
+and every read answer an error. On Windows a filesystem source serves no
+resources.
 
 ## Invoking skills
 

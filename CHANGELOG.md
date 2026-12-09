@@ -76,18 +76,22 @@ them.
 - A host store call that waits for a scope another call holds no longer
   waits without a word. After two seconds, and then every five seconds while
   it waits, it logs a warning that names the scope and how long it has
-  waited. When the scope is held by a call of the runtime store, the line
-  also names that call's method and how long it has held the scope. A call
-  that waits at the runtime store's gate logs the same way: it names the
-  cross-scope read or the controller custody that has the gate, or the read
-  that is queued for it, and a cross-scope read that waits for the gate names
-  the call inside that has held a scope longest. A call that a controller
-  custody keeps out of the in-memory runtime store says how long that
-  custody has lasted.
+  waited, and it logs one more when a wait that was reported ends. When the
+  scope is held by a call of the runtime store, the line also names that
+  call's method and how long it has held the scope. When the scope was let
+  go for a call that is queued for it and has not taken it yet, the line
+  says so, and since when. A call that waits at the runtime store's gate
+  logs the same way: it names the cross-scope read or the controller custody
+  that has the gate, or the read that is queued for it, and a cross-scope
+  read that waits for the gate names the call inside that has held a scope
+  longest. A call that a controller custody keeps out of the in-memory
+  runtime store says how long that custody has lasted.
 
 - A read of a mob storage kept in a host store lets its scopes go the way a
-  write does. A call queued behind such a read is no longer left behind a
-  task that ended the read and then blocked its worker thread.
+  write does, and so does a runtime write made under the storage's identity
+  fence, which holds the identity scope while the write runs. A call queued
+  behind either is no longer left behind a task that ended it and then
+  blocked its worker thread.
 
 ### Security
 

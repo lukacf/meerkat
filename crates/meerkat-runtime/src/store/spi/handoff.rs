@@ -25,10 +25,22 @@
 //! holds no counted call then). It is never held across an await: no
 //! function that takes it is async past the point where it gives it up.
 //!
-//! Only locks taken through the record are counted. A gate of another
-//! adapter held with the scopes ([`super::realm::ArmedScopes::hold`]) and a
-//! cell locked directly ([`super::realm::SpiRealm::cell`]) are let go as
-//! before: in place when no counted lock of the same release has a queue.
+//! Only waits made through the record are counted. A call that waits for a
+//! gate of another adapter, held with the scopes
+//! ([`super::realm::ArmedScopes::hold`]), or for a cell it locks directly
+//! ([`super::realm::SpiRealm::cell`]), is in no count: a release with only
+//! such calls behind it is made in place.
+//!
+//! A scope guard is let go through the record however it was taken, when
+//! its holder gives it to [`HandoffRecord::release`];
+//! [`super::realm::ArmedScopes`] does that for every guard it holds. Every
+//! call an adapter serves lets its scopes go that way, also a scope it took
+//! by a try-lock of the cell: the commit that poisons a scope for a stray
+//! touch, and the mob adapter's identity write fence. The guards that are
+//! dropped where they stand are taken by an adapter while it opens, before
+//! it serves a call on those scopes: the runtime adapter's open, the mob
+//! adapter's claim of its families, and the load of a mob storage under its
+//! opening gate.
 //!
 //! The record also keeps, per scope, the store call that holds it and since
 //! when, for a call that gave its name

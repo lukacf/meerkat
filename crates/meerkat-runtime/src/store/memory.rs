@@ -5031,7 +5031,7 @@ impl RuntimeStore for InMemoryRuntimeStore {
                     .collect(),
             )?;
 
-            // Single lock acquisition — atomic for in-memory
+            // Single lock acquisition - atomic for in-memory
             inner.runtime_lifecycle.insert(rid.clone(), record);
             sync_runtime_session_catalog_lifecycle(&mut inner, &rid, runtime_state);
             apply_prepared_memory_input_state_mutations(&mut inner, &rid, prepared_input_mutations);

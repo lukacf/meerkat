@@ -243,6 +243,63 @@ them.
   `LlmStreamResult` that ignores the report gets, for such a call, a block
   whose arguments are not an object and cannot be dispatched.
 
+- `meerkat-skills`: two skills of one plugin can read one shared Markdown
+  document under their own keys, with no copy of it in either skill. The
+  declaration is made in Rust on a `FilesystemSkillSource`, by
+  `declare_shared_document` or, in a builder chain, `with_shared_document`.
+  It takes a `SharedSkillDocument::new(plugin_root, document, skills)`,
+  which states the plugin root (an absolute path), one document by its path
+  inside that root, and the names of the skills that may read it. Each
+  named skill the source loads then lists the document through
+  `skill_list_resources` as `shared/<document>` and reads it through
+  `skill_read_resource` by that path. A skill's own resources are listed
+  under `references/`, so the two names cannot collide; the declaration
+  serves nothing of a skill's own directory and takes nothing from it. The
+  grant is exact. A skill the declaration does not name, of the same source
+  or of another, answers what it answered before. Only the listed path
+  reads the document, compared as it is written: no other file of the
+  plugin is served, and the document's location relative to the skill (a
+  path with `..`) stays refused. Each named skill is judged by where its
+  own directory lies: it must be the declared plugin root or lie below it,
+  read from the directories themselves (device and inode) and not from the
+  text of the two paths, so the source may be built over a directory inside
+  the plugin root, over the root itself or over one above it. The plugin
+  root is opened by the declared path, so a link in that path is followed;
+  below the root none is, so what is read is always a regular file inside
+  the plugin root, and a document that is a link, or that lies behind a
+  directory that is a link, is not served, wherever the link leads. The
+  declaration names a path, not a content: whoever can write under the
+  plugin root decides what is read, and a hard link to a file elsewhere
+  cannot be told from a file. A source that judges links by untrusted paths
+  (`with_untrusted_targets`) serves no shared document when those name the
+  plugin root with what is under it, or the document. A declared path with
+  `..`, `.`, an empty part or a backslash, one that does not end in a `.md`
+  file name, and a plugin root that is not absolute are refused when the
+  declaration is built. Several declarations may be made on one source; the
+  same root and document declared again add their skills, and a declaration
+  that would give a skill one listed name for two files, or more than
+  `MAX_SKILL_RESOURCES` (64) shared documents, is refused with an error.
+  `declare_shared_document` leaves the source as it was when it refuses a
+  declaration; `with_shared_document` drops the source with the refusal. A
+  refused declaration answers a `SharedSkillDocumentError`: its `kind()`
+  names the rule that refused it (`SharedSkillDocumentRefusal`), its text
+  says what was declared, and it converts into `SkillError::Load` with that
+  text. A plugin root is compared as it is written when declarations are
+  put together, so declare a plugin root by one spelling. A declared
+  document that is not served (missing, no regular file, behind a link, the
+  skill outside the plugin root) is left out of the listing with a warning
+  in the log, and its read answers an error that names the cause; the
+  skill's own resources, its other shared documents, the other skills and
+  the other sources answer as before, and a skill named only in
+  declarations whose documents are all left out answers an empty listing. A
+  read keeps the bounds of a read of a skill's own resource:
+  `MAX_SKILL_RESOURCE_BYTES` (256 KiB) of UTF-8. Nothing is remembered
+  between calls and nothing is stored with a session: a resumed, rebuilt or
+  forked session is served what the source it is built over declares. A
+  source on which no document is declared answers every call as before. On
+  a target that is neither Unix nor wasm32 nothing is served. See
+  "Filesystem skill resources" in `docs/guides/skills.mdx`.
+
 - For a host: `SurfaceScheduleMobHost` (`meerkat`) has a new provided
   method, `member_keyed`, answered with `MobMemberNamed`. A mob host can
   say which member the id of a holder's member owner key
@@ -559,6 +616,63 @@ them.
     (stored state that cannot be decoded, for one) and every other resume
     refusal.
 
+- A wake that answers a caller and finds every place under the session
+  limit taken no longer breaks its member, and the limit's refusal is typed.
+  For hosts of mobs, and for Rust embedders that matched the refusal.
+  - A session service admits `max_sessions` sessions with live work at a
+    time: a session being created, a first turn that waits to start, a turn
+    that runs or has been admitted. Up to 0.9.21 a seated member whose wake
+    met that limit was recorded broken, as after a failed restore, and
+    stayed broken although the limit clears as soon as such work ends. Now
+    a wake that answers a caller ends retryable there, for a member the mob
+    owes no boot work: a host's or a peer's delivery, or a call that asks
+    for the member itself (`MobHandle::ensure_member_live`, the revival of
+    a member that a host's call finds not live, a peer message that is to
+    leave from the member). The caller is refused
+    (`MobError::MemberWakeRefused` with `resume_gate_unavailable`; a peer
+    sender is told `peer_wake_refused` with that kind and
+    `retryable: true`), nothing of a delivery is accepted or queued, and
+    the member stays dormant and not broken. The caller asks again: a later
+    wake builds the member once a place is free. This holds wherever the
+    wake gets the member's session: created at the wake (a seat's first
+    wake, a member recreated on a new session) or resumed from the session
+    the member already has. Each refused wake writes one WARN line to the
+    host's log with the member, the cause and `Max sessions reached`.
+  - A start is unchanged, and so is every wake the mob opens or owes
+    itself, with one exception below. A member that a start's restore
+    pass, the lift of a stopped mob, the retry of owed boot work or the
+    wiring of a placed peer cannot build for the limit is recorded broken,
+    with `Max sessions reached` in its reason, and so is a member that owes
+    boot work when a caller wakes it first. Such work answers no caller, so
+    the mob itself would repeat it for as long as the limit held, and every
+    member a start builds keeps its place until its first run.
+  - The exception: right after a start, the mob recovers a member the
+    start left out because its runtime registration needed a reload, and
+    it wakes that member as a host would. Past the limit the member is
+    left dormant until its next delivery, where it was recorded broken.
+    Nothing repeats that wake, and its warning names the member and the
+    limit.
+  - One case ends broken although its caller was told to ask again: a
+    member that is wired to a member placed on a member host. The refused
+    wake itself leaves the mob owing that member a wake, and that one wake
+    of the mob's own records the member broken while the limit holds.
+  - A turn of a member that is already live is unchanged. It is accepted,
+    offered three times, and when no place is free it ends failed; a caller
+    that holds the turn is told `turn abandoned: Max sessions reached
+    (<taken>/<limit>)`.
+  - The refusal is `SessionError::session_limit_reached`, a
+    `SessionError::FailedWithData` whose data is
+    `{"kind": "session_limit_reached", "active": <taken>, "max_sessions":
+    <limit>}`, read with `SessionError::is_session_limit_reached()`. It was
+    `SessionError::Agent(AgentError::InternalError(..))`: a Rust host that
+    matched that variant matches the reader now. Every code is the one the
+    refusal had: `SessionError::code()` is `AGENT_ERROR`, JSON-RPC answers
+    `-32603`, the wire error envelope and the browser runtime's envelope
+    say `AGENT_ERROR`. JSON-RPC and the browser runtime now carry the data
+    with it. Its message is `Max sessions reached (<taken>/<limit>)` and no
+    longer begins `agent error: Internal error: `; a failed turn's text
+    names it without `Internal error: `.
+
 - **A tool's definition is built once, not at every listing of the
   tools.** A session's tools are listed several times for each tool call
   (to resolve the call's plan, to validate it and to route it) and once for
@@ -799,6 +913,13 @@ them.
   The job, which runs on a push or a dispatch only, now has 90 minutes. CI
   only.
 
+- A push's `Integration tests` and `Closure tests` jobs get longer limits:
+  the integration job 150 minutes on a push or a dispatch (was 110; a pull
+  request keeps 30) and both waves of the closure tests 180 (was 120),
+  after `Integration tests (connect-console-composition)` was cancelled at
+  110 minutes in the second its tests had passed and the two Connect
+  closure-test rows reached 107 to 115 minutes of 120. CI only.
+
 - A mob that is stopped or completed keeps its actor when a bound member host
   declares another capability record. Every status answer of a member host
   declares the host's whole capability record, and a mob asks each of its
@@ -991,6 +1112,31 @@ them.
   has changed nothing, where the other call used to wait behind the
   repoint.
 
+- A mob that holds a member on a member host can be stopped and resumed by
+  the process that placed the member. A long-running controlling process (a
+  gateway, an RPC server, an SDK host) that stopped and resumed a mob with a
+  member placed on a host since that process started got an error for the
+  resume ("restore: placed member '<id>' has incompatible machine state
+  marker None", a `SharedLifecycleFailure` in Rust), and for every later
+  stop and resume in that process. The mob ran all the same, but a caller
+  that reads the resume's answer took the resume as failed. Each `rkat`
+  command is a process of its own and did not meet it, nor did a controlling
+  process that had restarted since the spawn. `meerkat-mob`: the resume
+  restores each placed member's operation binding, and that restore took
+  only a member the controlling process had recovered at its start, or one
+  that was retiring. A member the running process placed is now taken as
+  the active member it is. By source the check is in every release that
+  has member hosts (read at the tags 0.9.0, 0.9.10, 0.9.19 and 0.9.21); it
+  was run on this tree only. A resume after the revoke of a host that still
+  held a member answered the same error for the same reason, and answers
+  `Ok` now. Such a member keeps its seat until it is retired: the revoke's
+  report names it under `released_members` and the revoke does not unseat
+  it, so it reads active after the resume, as it does after the revoke in a
+  mob that keeps running. Work sent to it is refused at once, today with an
+  internal error that names a machine rejection and not yet with a typed
+  refusal, and a retire of it goes through without its host. See
+  [Multi-Host Placement](docs/guides/mobs.mdx#multi-host-placement).
+
 - A failed hosted mob create now cleans up a written creation or, if that
   cleanup fails, quarantines the retained store for this process. Through the
   hosted mob set (the mob tools, `mob/create`, mobpack creates, a
@@ -1120,8 +1266,8 @@ them.
   not asked, and the mob and its binding stay as they were. Free its host
   by destroying the mob, or by resetting the mob and revoking the host
   then. A mob whose journal already holds a revoke after its completion,
-  written by 0.9.21, is still refused at its start, and nothing here frees
-  it: its host quarantines that mob (`mob_quarantined`, class
+  written by an earlier release, is still refused at its start, and nothing
+  here frees it: its host quarantines that mob (`mob_quarantined`, class
   `resume_refused`) and loads its other mobs, a Meta gateway whose own mob
   it is does not start, and every call that names the mob, a destroy
   included, is answered that refusal. Its host has carried the revoke out

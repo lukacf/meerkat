@@ -1185,17 +1185,20 @@ release's product does not depend on (`require_ci_green`):
   and `wasm-timers` to the push (`example_web_wasm` false, named in
   `deferred_to_push`): the cold wasm build of the runtime's closure alone
   took about 20 minutes. On a push or dispatch `example-web` gets 100 minutes,
-  `integration` 110, `mcp-confinement-positive` 50 and `published-floor` 180
+  `integration` 150, `mcp-confinement-positive` 50 and `published-floor` 180
   (a pull request keeps 25, 30, 40 and 60), `feature-check` 120,
   `closure-check` 90 (120 for a
-  product's all-target part), `clippy` and
-  `closure-tests` 120 (a pull request's Clippy 90; a Clippy row that names
-  meerkat-meta and lints every target 300 on every event) and `main-unit`
+  product's all-target part), `rustdoc` 90, `clippy` 120 (a pull request's
+  Clippy 90; a Clippy row that names
+  meerkat-meta and lints every target 300 on every event), `closure-tests`
+  180 and `main-unit`
   300:
   caps sized from cold runs after a meerkat-core change or a release
-  version bump, which recompiles every workspace crate, and the published
+  version bump, which recompiles every workspace crate, the published
   floor's for the first push after a Core release, when no cache holds the
-  registry copies of the new version yet.
+  registry copies of the new version yet, and the rustdoc job's for a
+  product's row, which compiles the product's whole dependency graph
+  (55m57s on one push, cancelled at 60 minutes on the next).
 - `push: main` only (no budget): `main-unit` over the whole workspace (the
   unit lane's rows verbatim, then the rest of the workspace in packed
   shards; meerkat-mob's own lanes, its feature suites' included, are no rows

@@ -71,7 +71,9 @@ pub use public_mcp::{
     public_tools_list_without_workgraph, wrap_public_tool_payload,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use schedule_host::{JudgedMobState, MobMcpScheduleHost, MobScheduleWriteJudge};
+pub use schedule_host::{
+    JudgedMobState, MobMcpScheduleHost, MobScheduleWriteJudge, member_named_in,
+};
 pub use surface::wire_mob_tools;
 pub use temporary_council::{
     MergeBackPolicy, TEMPORARY_COUNCIL_CLAIM_LEASE, TEMPORARY_COUNCIL_CLEANUP_BUDGET,
@@ -22692,6 +22694,11 @@ mod tests {
     // The member inbox read at this surface's door.
     #[cfg(not(target_arch = "wasm32"))]
     mod member_inbox_wire_rows;
+
+    // The holder of an item that a claim names by its name alone, woken at
+    // a wait's deadline through the real mob host.
+    #[cfg(not(target_arch = "wasm32"))]
+    mod plain_named_holder_rows;
 
     /// Debug-stack budget for the console observation path.
     ///

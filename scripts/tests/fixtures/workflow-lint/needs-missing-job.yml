@@ -1,0 +1,17 @@
+# Workflow lint fixture: a job needs a job the workflow does not define.
+# Expected finding: job "publish" needs job "verify" which does not exist.
+name: Needs a missing job
+on:
+  workflow_dispatch: {}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Build
+        run: echo build
+  publish:
+    needs: [build, verify]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Publish
+        run: echo publish

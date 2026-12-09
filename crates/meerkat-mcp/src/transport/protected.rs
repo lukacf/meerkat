@@ -892,27 +892,29 @@ pub(crate) fn protected_sse_stream(
                 // decoded, here or by rmcp: an event that uses a key in the
                 // namespace the JSON layer reserves for itself is not
                 // decoded at all. An answer ends its request with the fixed
-                // error in its place; any other such event ends no request
-                // and is dropped, logged by its size. The legacy SSE
-                // transport decodes the data of its events itself and asks
-                // each one before it does, so on its stream this applies
-                // only once the connection has sent protected metadata,
-                // when this stream decodes a message event first.
+                // error in its place; of any other such event the data is
+                // dropped, logged by its size, and no request ends. The
+                // event itself is handed on either way, so that its id
+                // moves the stream's resumption cursor as before; neither
+                // rmcp nor the legacy SSE transport reads an event without
+                // data. The legacy SSE transport decodes the data of its
+                // events itself and asks each one before it does, so on its
+                // stream this applies only once the connection has sent
+                // protected metadata, when this stream decodes a message
+                // event first.
                 Ok(mut event)
                     if (!preserve_endpoint || state.has_protected_calls())
                         && carries_a_message(&event)
                         && uses_a_reserved_key(&event) =>
                 {
                     let data = event.data.take().unwrap_or_default();
-                    let in_its_place = answer_for_undecoded(data.as_bytes())
-                        .and_then(|error| serde_json::to_string(&error).ok());
-                    if in_its_place.is_none() {
-                        state.log_refused(transport, data.len());
+                    match answer_for_undecoded(data.as_bytes())
+                        .and_then(|error| serde_json::to_string(&error).ok())
+                    {
+                        Some(error) => event.data = Some(error),
+                        None => state.log_refused(transport, data.len()),
                     }
-                    in_its_place.map(|error| {
-                        event.data = Some(error);
-                        Ok(event)
-                    })
+                    Some(Ok(event))
                 }
                 // Check each event: a stream can start before the first
                 // protected call. Ordinary data stays byte-identical and rmcp

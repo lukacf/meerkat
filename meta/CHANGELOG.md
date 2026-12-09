@@ -529,13 +529,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     next sweep of its runtime, which runs every five seconds, whichever
     comes first. Until now it reached them with the event after next. The
     frames stored in between carry the member's attributes from before the
-    change, and the access rules decide those frames by them, as they
-    decide every stored frame by the attributes it was stored with. A run
-    or interaction start, a read of the identities and a pass at a run's
-    end renew them as before. The same holds for the owner a nested mob
-    gives its member: a member whose attributes were read while its mob's
-    owner was not yet known is withheld from everyone but administrators
-    on the frames stored until the next of these renewals.
+    change. While the Console knows the member, a frame is shown only when
+    both the attributes stored with it and the member's current attributes
+    allow it, so a change that denies takes effect at once, on those
+    frames too, and a change that allows leaves them hidden. Once the
+    member has left, the attributes stored with a frame decide alone, and
+    the frames of that stretch are then shown as the attributes from
+    before a denying change allow. That case existed for the frames of up
+    to two events after a change; it now covers the frames of up to one
+    turn or five seconds. A run or interaction start, a read of the
+    identities and a pass at a run's end renew the attributes as before.
+    The same holds for the owner a nested mob gives its member: a member
+    whose attributes were read while its mob's owner was not yet known is
+    withheld from everyone but administrators on the frames stored until
+    the next of these renewals. See
+    [Timeline frames of members that changed or left](docs/concepts/access-control.mdx#timeline-frames-of-members-that-changed-or-left).
   - An event that names a session its member has left (a retained event
     replayed when a runtime registers or after a lag, or work still in
     flight when a member is reset or spawned again) no longer starts the

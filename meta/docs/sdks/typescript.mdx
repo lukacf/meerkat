@@ -942,8 +942,14 @@ unknown rejects with `RealmMcpOutcomeUnknownError`. See
 ## Session agent builder
 
 `buildAgent`, registered with `.sessionService(builder)`, is asked before a
-member's session is built, for a fresh spawn and for a resume. The gateway
-fills in `SessionBuildOptions` before it calls you:
+member's session is built, for a fresh spawn and for a resume. Once a builder
+is registered the gateway asks it for every member it builds, an identity
+member included. It is asked when the member is built: under the default
+`memberRestore` that is the member's first delivery after a start for every
+member that need not be live at the start, and such a member reads `active`
+before its builder has been asked (see `member_restore` in
+[Configuration](/reference/configuration#sdk-and-gateway-runtime-options)).
+The gateway fills in `SessionBuildOptions` before it calls you:
 
 | Field | Filled in with |
 |-------|----------------|
@@ -955,7 +961,8 @@ fills in `SessionBuildOptions` before it calls you:
 | `forkSource`, `forkSourceIdentity` | On a fork child's builds, the member and session it was forked from and the source's durable identity; `null` otherwise |
 
 From what you return the gateway applies `additionalInstructions` (mint
-builds only), `labels`, `resumeSessionId` and the registered tools.
+builds only; on a resume they are ignored, with a warning in the gateway's
+log), `labels`, `resumeSessionId` and the registered tools.
 
 To tell a resume from a new session, read `resumeSessionId`: it is set on a
 resume only. A spawn that assigned its session's id beforehand is still a

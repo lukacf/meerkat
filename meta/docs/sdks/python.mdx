@@ -1996,8 +1996,14 @@ from a hang.
 
 ## Session agent builder and per-profile tools
 
-`build_agent` runs once per member build on the worker plane (fresh spawn or
-resume). The gateway pre-fills `SessionBuildOptions` before it calls you:
+`build_agent` runs once per member build (fresh spawn or resume). Once a
+session agent builder is registered the gateway asks it for every member it
+builds, an identity member included. It is asked when the member is built:
+under the default `member_restore` that is the member's first delivery after
+a start for every member that need not be live at the start, and such a
+member reads `active` before its builder has been asked (see `member_restore`
+in [Configuration](/reference/configuration#sdk-and-gateway-runtime-options)).
+The gateway pre-fills `SessionBuildOptions` before it calls you:
 
 | Field | Pre-filled with |
 |-------|-----------------|

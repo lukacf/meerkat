@@ -4748,8 +4748,19 @@ class MobHandle:
         body: str,
         tags: list[str] | None = None,
         realm: str | None = None,
+        review_by_ms: int | None = None,
     ) -> AgentMemoryRecord:
-        """Persist a durable memory record for an identity-scoped agent."""
+        """Persist a durable memory record for an identity-scoped agent.
+
+        ``review_by_ms`` gives the record a review-by time, in milliseconds
+        since the Unix epoch: the time after which the record is due for a
+        second look. A record past its time is still recalled and listed,
+        after the records that are not past theirs. The record is written
+        first and its time second: the result's ``review_by_ms`` is the time
+        the record holds then, and where the time could not be stored the
+        record is written all the same and ``review_by_not_stored`` says why
+        (``review_by_not_stored_kind`` is the reason as a token).
+        """
         params: dict[str, Any] = {
             "identity": identity,
             "title": title,
@@ -4759,6 +4770,8 @@ class MobHandle:
             params["realm"] = realm
         if tags is not None:
             params["tags"] = list(tags)
+        if review_by_ms is not None:
+            params["review_by_ms"] = review_by_ms
         raw = await self._runtime._rpc("meta/agent_memory/remember", params)
         return AgentMemoryRecord.from_dict(raw)
 
@@ -4777,7 +4790,9 @@ class MobHandle:
 
         With ``record_id``, read the one record that id names (its active
         version, or nothing when it has none); the selection, the query and
-        ``max_entries`` are then not consulted.
+        ``max_entries`` are then not consulted. A record that holds a
+        review-by time carries it as ``review_by_ms``, and the records past
+        their time come after the others.
         """
         params: dict[str, Any] = {"identity": identity}
         if record_id is not None:
@@ -4963,6 +4978,8 @@ class MobHandle:
         tags: list[str] | None = None,
         realm: str | None = None,
         record_id: str | None = None,
+        review_by_ms: int | None = None,
+        clear_review_by: bool = False,
     ) -> AgentMemoryUpdateResult:
         """Supersede a durable memory record within its lineage.
 
@@ -4979,9 +4996,22 @@ class MobHandle:
         ``memory_id`` to name it by ``record_id`` alone. The result's
         ``memory_id`` is the new version's id and its ``record_id`` the
         record's, which stays the same across updates.
+
+        The record's review-by time stays as it is unless the call names
+        it: ``review_by_ms`` sets or moves it (milliseconds since the Unix
+        epoch) and ``clear_review_by=True`` clears it; naming both is
+        refused before anything is sent. The record is updated first and its
+        time second: the result's ``review_by_ms`` is the time the record
+        holds after a call that set or moved it, and where the time could
+        not be stored the update stands and ``review_by_not_stored`` says
+        why (``review_by_not_stored_kind`` is the reason as a token).
         """
         if memory_id is None and record_id is None:
             raise ValueError("update_agent_memory needs a memory_id or a record_id")
+        if review_by_ms is not None and clear_review_by:
+            raise ValueError(
+                "update_agent_memory takes a review_by_ms or clear_review_by, not both"
+            )
         params: dict[str, Any] = {
             "identity": identity,
             "title": title,
@@ -4995,6 +5025,10 @@ class MobHandle:
             params["realm"] = realm
         if tags is not None:
             params["tags"] = list(tags)
+        if review_by_ms is not None:
+            params["review_by_ms"] = review_by_ms
+        elif clear_review_by:
+            params["review_by_ms"] = None
         raw = await self._runtime._rpc("meta/agent_memory/update", params)
         return AgentMemoryUpdateResult.from_dict(raw)
 
@@ -5011,6 +5045,9 @@ class MobHandle:
 
         ``tier`` is ``"working_set"`` (default; top-K ranked plus the
         recent/unranked slice) or ``"full"``; ``k`` bounds the working set.
+        A row of a record that holds a review-by time carries it as
+        ``review_by_ms``, and the rows of records past their time come after
+        the others.
         """
         params: dict[str, Any] = {"identity": identity}
         if realm is not None:

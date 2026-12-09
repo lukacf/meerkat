@@ -5,9 +5,13 @@
 //! by the boot restore of a member that holds work. The host may need to do
 //! something for that member before it runs, typically publish the tools it
 //! composes for the member's identity. Core asks the host's
-//! [`MemberBuildPreparer`] once per build, off the actor, before the member's
-//! provision, on every wake and every boot-set restore, so a member never runs
-//! with a surface its host has not prepared. The spawn of a store-owned
+//! [`MemberBuildPreparer`] before each provision of the member, off the
+//! actor, on every wake and every boot-set restore, so a member never runs
+//! with a surface its host has not prepared. A build makes one provision,
+//! except a restore whose provision finds the member's stored session
+//! written since its resume was authorized: that provision is taken again
+//! from the session as it then stands, within the same wake or start, and
+//! the host is asked before each (up to four times). The spawn of a store-owned
 //! identity's member (the kickoff spawn of its create, or the seat a start
 //! owes it) is such a build too: it is asked before that spawn's provision,
 //! about the session the spawn names, which no build has created yet, with
@@ -209,7 +213,13 @@ pub struct MemberBuildReport {
 /// ([`crate::MobBuilder::with_member_wake_timeout`]) and then drop it: the
 /// build ends for a retry with nothing built, and the member's next wake
 /// asks again, so a preparer must be safe to drop at any await and to be
-/// asked again. [`Self::member_built`] is awaited for the same bound, in a
+/// asked again. One wake or one start's restore of a member can also ask
+/// [`Self::prepare_member_build`] more than once, up to four times: a
+/// provision that finds the member's stored session written since its resume
+/// was authorized is taken again from the session as it then stands, and
+/// each provision asks before it starts. Only the answer to the last ask is
+/// built from, and nothing was built from the earlier ones.
+/// [`Self::member_built`] is awaited for the same bound, in a
 /// task of the mob's work, and then dropped too: the member stands built,
 /// and the report is not made again for that build, so a host that learns a
 /// fact only from this report needs another way to learn it (the member's
@@ -220,8 +230,11 @@ pub struct MemberBuildReport {
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 pub trait MemberBuildPreparer: Send + Sync {
-    /// Prepare the build of `request.agent_identity`. Called once per build,
-    /// off the actor, before the member's provision.
+    /// Prepare the build of `request.agent_identity`. Called off the actor,
+    /// before each provision of the member: once for a build that makes one
+    /// provision, and once more for each provision a restore takes again
+    /// because the member's stored session was written meanwhile (see the
+    /// trait's documentation).
     async fn prepare_member_build(
         &self,
         request: MemberBuildPreparation,

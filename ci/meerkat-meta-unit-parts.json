@@ -421,6 +421,7 @@
       "mob_handle_runtime::prepared_attempt_tests",
       "mob_status_read::tests",
       "mobpack::durable_worker_tests",
+      "mobpack::other_tool_key_tests",
       "mobpack::tests",
       "native_realm::tests",
       "operator_notice::tests",

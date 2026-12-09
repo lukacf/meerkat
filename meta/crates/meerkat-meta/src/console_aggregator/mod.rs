@@ -1996,6 +1996,9 @@ impl MetaConsoleAggregator {
     fn register_entry(&self, entry: RuntimeEntry) {
         let runtime_key = entry.runtime_key.clone();
         let console_events = entry.console_events.clone();
+        // Read before the entry is kept: a launch that does not speak for
+        // its composition (a candidate) writes no frame.
+        let writes_frames = entry.runtime.speaks_for_composition();
         if let Ok(mut runtimes) = self.inner.runtimes.write() {
             self.inner
                 .has_registered_runtime
@@ -2066,6 +2069,24 @@ impl MetaConsoleAggregator {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .retain(|key, _| !key.starts_with(&prefix));
+        }
+        // The Console log is the authoritative launch's. A candidate's
+        // registration starts no live projection, no replay, no session
+        // history pass and no discovery loop: none of this launch's own
+        // Console events and nothing of its members' session histories is
+        // written into the log, and the Console's reads answer from the
+        // log as the authoritative launch left it.
+        if !writes_frames {
+            self.inner
+                .identity_read_model
+                .refresh_soon(self.inner.clone());
+            tracing::warn!(
+                runtime_key = %runtime_key,
+                "candidate launch census: the Console log is read and not written; this \
+                 launch's own Console events and its members' session histories are not \
+                 projected into it"
+            );
+            return;
         }
         // Re-registering a key replaces its live-projection task: signal the
         // old one before spawning the new (otherwise both would project).
@@ -2188,6 +2209,17 @@ impl MetaConsoleAggregator {
         runtime_key: &str,
         events: Vec<crate::console_contracts::ConsoleIdentityEventEnvelope>,
     ) -> ConsoleLogResult<()> {
+        // The events of a launch that does not speak for its composition
+        // are written at no time: its registration projects none, and
+        // neither does its shutdown.
+        let writes_frames = self.inner.runtimes.read().ok().is_none_or(|runtimes| {
+            runtimes
+                .get(runtime_key)
+                .is_none_or(|entry| entry.runtime.speaks_for_composition())
+        });
+        if !writes_frames {
+            return Ok(());
+        }
         let mut first_error = None;
         for envelope in events {
             if let Err(error) =
@@ -2332,6 +2364,12 @@ impl MetaConsoleAggregator {
                     .await;
             });
         }
+        // A launch that does not speak for its composition writes no frame
+        // of the mob either: its registration starts no live projection,
+        // no replay and no session history pass.
+        if !settles_sends {
+            return Ok(registration_id);
+        }
         // A registration of the same mob replaces its live projection:
         // signal the old one before the new one starts.
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
@@ -2459,6 +2497,11 @@ impl MetaConsoleAggregator {
         let Some(entry) = self.mob_entry_of_registration(mob, registration) else {
             return Ok(());
         };
+        // As for a runtime's own events: nothing of a launch that does not
+        // speak for its composition is written.
+        if !entry.runtime.speaks_for_composition() {
+            return Ok(());
+        }
         let mut first_error = None;
         for envelope in events {
             match project_mob_console_event(&self.inner, &entry, envelope).await {

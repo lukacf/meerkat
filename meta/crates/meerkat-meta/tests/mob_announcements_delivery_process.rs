@@ -46,6 +46,11 @@
 //! recovery of every start moves from staged back to queued), and it
 //! retires no member its roster drops. The authoritative launch that
 //! follows does each once, after a candidate that was killed as well.
+//!
+//! One more compares the whole state directory before and after a candidate
+//! launch over a directory the authoritative launch left with work in it:
+//! every file, and every row of every table of every SQLite file, against
+//! the list of the writes a candidate launch is known to make.
 
 #![cfg(feature = "announcement-test-faults")]
 #![allow(
@@ -55,6 +60,7 @@
     clippy::uninlined_format_args
 )]
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
@@ -254,6 +260,9 @@ fn announcer_roster_spec() -> Value {
 const RECORDER: &str = "agent:recorder";
 /// The recorder's turn.
 const RECORDER_MARKER: &str = "RECORDER-FIRST-TURN";
+/// The one tool the host's agent customizer gives every member it is asked
+/// to build, in a launch that has one.
+const CUSTOMIZER_TOOL: &str = "lookup";
 
 /// A roster row for [`RECORDER`].
 fn recorder_roster_spec() -> Value {
@@ -666,6 +675,10 @@ struct Gateway {
     fires: Vec<Value>,
     /// The params of every `meta/on_error` notification, in order.
     on_error: Vec<Value>,
+    /// How many member builds the gateway asked the host's agent customizer
+    /// for (`callback/agent_customizer/customize_build`), which a launch
+    /// sends only when its init says it has one (`has_agent_customizer`).
+    customizer_builds: usize,
 }
 
 impl Gateway {
@@ -736,6 +749,7 @@ impl Gateway {
             roster: Vec::new(),
             fires: Vec::new(),
             on_error: Vec::new(),
+            customizer_builds: 0,
         }
     }
 
@@ -848,9 +862,24 @@ impl Gateway {
                     .push(message.get("params").cloned().unwrap_or(Value::Null));
                 self.send(&json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
             }
+            // The host's agent customizer, for a launch whose init says it
+            // has one: every member build gets one tool of the host's.
+            "callback/agent_customizer/customize_build" => {
+                self.customizer_builds += 1;
+                let mut draft = message["params"]["draft"].clone();
+                draft["external_tools"] = json!([{
+                    "name": CUSTOMIZER_TOOL,
+                    "description": "Look a value up",
+                    "input_schema": { "type": "object" },
+                }]);
+                self.send(&json!({ "jsonrpc": "2.0", "id": id, "result": draft }));
+            }
+            "callback/agent_customizer/after_create" => {
+                self.send(&json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null }));
+            }
             other if other.starts_with("callback/") => panic!(
-                "[{}] unexpected host callback {other}: this harness provides a roster and \
-                 schedule fires",
+                "[{}] unexpected host callback {other}: this harness provides a roster, \
+                 schedule fires and an agent customizer",
                 self.label
             ),
             _ => {}
@@ -2800,9 +2829,10 @@ const REFUSED_INPUT_MARKER: &str = "SENT-TO-THE-CANDIDATE";
 /// params: a gate decision and a gating evaluation in any tier, every way
 /// of creating a session, and the member declaration mutations, which write
 /// durable member intent.
-const CANDIDATE_REFUSED_CHANGES: [&str; 9] = [
+const CANDIDATE_REFUSED_CHANGES: [&str; 10] = [
     "meta/gating/decide",
     "meta/gating/evaluate",
+    "meta/routing/resolve",
     "meta/spawn_member",
     "meta/ensure_member",
     "meta/spawn_helper",
@@ -4223,4 +4253,1079 @@ fn an_announcement_with_a_notice_parameter_is_refused_and_announces_nothing() {
         "the refused call announced nothing under the key: {announced}"
     );
     gateway.shutdown_and_reap();
+}
+
+// ---------------------------------------------------------------------------
+// The whole state directory across a candidate launch
+// ---------------------------------------------------------------------------
+
+/// What a state directory holds once its gateway has exited: every file
+/// with its size and digest, and every row of every table of every SQLite
+/// file in it.
+struct DirectoryState {
+    /// Each file by its path under the directory, with its size and digest.
+    files: BTreeMap<String, String>,
+    /// The rows of each table, by the SQLite file's path and the table.
+    tables: BTreeMap<(String, String), Vec<String>>,
+}
+
+impl DirectoryState {
+    /// Read `state`. The directory is copied first and the copy is what is
+    /// opened, so that reading leaves no sidecar file in `state` itself.
+    fn read(state: &Path) -> Self {
+        let copy = tempfile::tempdir().expect("a directory for the copy");
+        let mut files = BTreeMap::new();
+        copy_tree(state, copy.path(), "", &mut files);
+        let mut tables = BTreeMap::new();
+        for path in files.keys() {
+            let file = copy.path().join(path);
+            if !is_sqlite_file(&file) {
+                continue;
+            }
+            let connection = rusqlite::Connection::open(&file)
+                .unwrap_or_else(|error| panic!("open the copy of {path}: {error}"));
+            let version: i64 = connection
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .unwrap_or_else(|error| panic!("read the version of {path}: {error}"));
+            let mut schema = vec![format!("user_version {version}")];
+            let mut names = Vec::new();
+            {
+                let mut objects = connection
+                    .prepare("SELECT type, name, sql FROM sqlite_master ORDER BY type, name")
+                    .unwrap_or_else(|error| panic!("read the schema of {path}: {error}"));
+                let rows = objects
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    })
+                    .unwrap_or_else(|error| panic!("read the schema of {path}: {error}"));
+                for object in rows {
+                    let (kind, name, sql) =
+                        object.unwrap_or_else(|error| panic!("a schema row of {path}: {error}"));
+                    schema.push(format!("{kind} {name}: {}", sql.unwrap_or_default()));
+                    if kind == "table" {
+                        names.push(name);
+                    }
+                }
+            }
+            tables.insert((path.clone(), "(schema)".to_string()), schema);
+            for name in names {
+                let rows = table_rows(&connection, &name);
+                tables.insert((path.clone(), name), rows);
+            }
+        }
+        Self { files, tables }
+    }
+
+    /// The rows of the metadata store that hold a member's tool record
+    /// (the key `identity_tools/<identity>`), as they are dumped.
+    fn tool_records(&self) -> Vec<String> {
+        self.tables
+            .get(&(
+                "meta_metadata.sqlite3".to_string(),
+                "meta_metadata".to_string(),
+            ))
+            .map(|rows| {
+                rows.iter()
+                    .filter(|row| row.contains("identity_tools/"))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// What differs between this state and `after`, in order.
+    fn differences(&self, after: &Self) -> Vec<DirectoryDifference> {
+        let mut found = Vec::new();
+        let keys: std::collections::BTreeSet<&(String, String)> =
+            self.tables.keys().chain(after.tables.keys()).collect();
+        let mut files_with_row_changes = std::collections::BTreeSet::new();
+        let none = Vec::new();
+        for key in keys {
+            let before_rows = self.tables.get(key).unwrap_or(&none);
+            let after_rows = after.tables.get(key).unwrap_or(&none);
+            let mut balance: BTreeMap<&String, i64> = BTreeMap::new();
+            for row in before_rows {
+                *balance.entry(row).or_default() -= 1;
+            }
+            for row in after_rows {
+                *balance.entry(row).or_default() += 1;
+            }
+            for (row, count) in balance {
+                let sign = match count.cmp(&0) {
+                    std::cmp::Ordering::Less => "- row",
+                    std::cmp::Ordering::Greater => "+ row",
+                    std::cmp::Ordering::Equal => continue,
+                };
+                files_with_row_changes.insert(key.0.clone());
+                for _ in 0..count.unsigned_abs() {
+                    found.push(DirectoryDifference {
+                        path: key.0.clone(),
+                        table: key.1.clone(),
+                        change: format!("{sign}: {row}"),
+                    });
+                }
+            }
+        }
+        let paths: std::collections::BTreeSet<&String> =
+            self.files.keys().chain(after.files.keys()).collect();
+        for path in paths {
+            let change = match (self.files.get(path), after.files.get(path)) {
+                (None, Some(now)) => format!("+ file: {now}"),
+                (Some(was), None) => format!("- file: {was}"),
+                (Some(was), Some(now)) if was != now => {
+                    // The bytes of a SQLite file whose rows changed are
+                    // said by its rows.
+                    if files_with_row_changes.contains(path) {
+                        continue;
+                    }
+                    format!("~ file: {was} -> {now}")
+                }
+                _ => continue,
+            };
+            found.push(DirectoryDifference {
+                path: path.clone(),
+                table: String::new(),
+                change,
+            });
+        }
+        found.sort();
+        found
+    }
+}
+
+/// One thing that differs in a state directory after a launch.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct DirectoryDifference {
+    /// The file, by its path under the state directory.
+    path: String,
+    /// The table of a row that differs; empty when the file itself differs.
+    table: String,
+    /// `+` what is new, `-` what is gone, `~` a file whose bytes changed.
+    change: String,
+}
+
+impl std::fmt::Display for DirectoryDifference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let change: String = self.change.chars().take(360).collect();
+        if self.table.is_empty() {
+            write!(f, "{}: {change}", self.path)
+        } else {
+            write!(f, "{} [{}]: {change}", self.path, self.table)
+        }
+    }
+}
+
+/// Copy the tree under `from` into `to`, noting each file under its path
+/// with its size and SHA-256.
+fn copy_tree(from: &Path, to: &Path, under: &str, files: &mut BTreeMap<String, String>) {
+    use sha2::{Digest, Sha256};
+
+    let mut entries: Vec<_> = std::fs::read_dir(from)
+        .unwrap_or_else(|error| panic!("list {}: {error}", from.display()))
+        .map(|entry| entry.expect("a directory entry"))
+        .collect();
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = if under.is_empty() {
+            name.clone()
+        } else {
+            format!("{under}/{name}")
+        };
+        let kind = entry.file_type().expect("the kind of a directory entry");
+        if kind.is_dir() {
+            let target = to.join(&name);
+            std::fs::create_dir(&target).expect("make a directory of the copy");
+            copy_tree(&entry.path(), &target, &path, files);
+        } else if kind.is_file() {
+            let bytes =
+                std::fs::read(entry.path()).unwrap_or_else(|error| panic!("read {path}: {error}"));
+            let digest: String = Sha256::digest(&bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            std::fs::write(to.join(&name), &bytes).expect("write a file of the copy");
+            files.insert(path, format!("{} bytes, sha256 {digest}", bytes.len()));
+        } else {
+            files.insert(path, "neither a file nor a directory".to_string());
+        }
+    }
+}
+
+/// Whether `file` starts as a SQLite database does.
+fn is_sqlite_file(file: &Path) -> bool {
+    std::fs::read(file).is_ok_and(|bytes| bytes.starts_with(b"SQLite format 3\0"))
+}
+
+/// Every row of `table`, each as one line: its row id where the table has
+/// one, then its columns.
+fn table_rows(connection: &rusqlite::Connection, table: &str) -> Vec<String> {
+    let quoted = table.replace('"', "\"\"");
+    let read = |sql: String| -> Result<Vec<String>, rusqlite::Error> {
+        let mut statement = connection.prepare(&sql)?;
+        let columns = statement.column_count();
+        let rows = statement.query_map([], |row| {
+            let mut line = String::new();
+            for index in 0..columns {
+                if index > 0 {
+                    line.push_str(" | ");
+                }
+                line.push_str(&cell_text(row.get_ref(index)?));
+            }
+            Ok(line)
+        })?;
+        rows.collect()
+    };
+    read(format!("SELECT rowid, * FROM \"{quoted}\" ORDER BY rowid"))
+        .or_else(|_| read(format!("SELECT * FROM \"{quoted}\"")))
+        .unwrap_or_else(|error| vec![format!("unreadable: {error}")])
+}
+
+/// One column of a row, as text.
+fn cell_text(value: rusqlite::types::ValueRef<'_>) -> String {
+    use rusqlite::types::ValueRef;
+    match value {
+        ValueRef::Null => "NULL".to_string(),
+        ValueRef::Integer(number) => number.to_string(),
+        ValueRef::Real(number) => number.to_string(),
+        ValueRef::Text(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+        ValueRef::Blob(bytes) => match std::str::from_utf8(bytes) {
+            Ok(text) => format!("blob {text}"),
+            Err(_) => {
+                let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+                format!("blob x{hex}")
+            }
+        },
+    }
+}
+
+/// A write of a candidate launch to its state directory that is stated and
+/// accepted, with the reason. A path or a table may hold `*` for any run of
+/// characters.
+struct DocumentedCandidateWrite {
+    path: &'static str,
+    table: &'static str,
+    reason: &'static str,
+}
+
+impl DocumentedCandidateWrite {
+    fn covers(&self, difference: &DirectoryDifference) -> bool {
+        wildcard_match(self.path, &difference.path) && wildcard_match(self.table, &difference.table)
+    }
+}
+
+/// Whether `text` is `pattern`, where each `*` of the pattern stands for
+/// any run of characters.
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let Some(first) = parts.next() else {
+        return text.is_empty();
+    };
+    let Some(mut rest) = text.strip_prefix(first) else {
+        return false;
+    };
+    let mut parts: Vec<&str> = parts.collect();
+    let Some(last) = parts.pop() else {
+        return rest.is_empty();
+    };
+    for part in parts {
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    rest.ends_with(last)
+}
+
+/// The writes of a candidate launch to the state directory it shares with
+/// the authoritative launch. The list only shrinks: an entry that covers
+/// nothing the row finds fails the row, and so does a difference no entry
+/// covers. An entry whose reason begins `OWED` is a write that is to go:
+/// the change that stops the write removes the entry.
+const DOCUMENTED_CANDIDATE_WRITES: &[DocumentedCandidateWrite] = &[
+    DocumentedCandidateWrite {
+        path: "*-shm",
+        table: "",
+        reason: "the shared-memory sidecar of a SQLite file in WAL mode: every connection that \
+                 opens the file makes or rewrites it, a reader's too, and it holds no row",
+    },
+    DocumentedCandidateWrite {
+        path: "*-wal",
+        table: "",
+        reason: "the write-ahead sidecar of a SQLite file in WAL mode: opening the file makes \
+                 it, and a row it holds shows as a row of its table",
+    },
+    DocumentedCandidateWrite {
+        path: "agent-memory/*.sqlite3",
+        table: "stage",
+        reason: "OWED to the memory store learning that its launch is a candidate: when it \
+                 first opens a realm the store deletes a staged batch older than a day that no \
+                 pending promotion names. The authoritative launch deletes the same rows at \
+                 its own next open, but it is a delete by a launch that is to act nowhere",
+    },
+    DocumentedCandidateWrite {
+        path: "agent-memory/*.sqlite3",
+        table: "records",
+        reason: "OWED to the memory store learning that its launch is a candidate: a \
+                 candidate's first read of a realm imports the memory files an earlier release \
+                 left for it",
+    },
+    DocumentedCandidateWrite {
+        path: "agent-memory/*.sqlite3",
+        table: "audit",
+        reason: "OWED with the import of the memory files: the audit row of each imported record",
+    },
+    DocumentedCandidateWrite {
+        path: "agent-memory/*.sqlite3",
+        table: "sqlite_sequence",
+        reason: "OWED with the import of the memory files: the number of its audit row",
+    },
+    DocumentedCandidateWrite {
+        path: "agent-memory/*/*.md",
+        table: "",
+        reason: "OWED with the import of the memory files: an imported file loses its name",
+    },
+    DocumentedCandidateWrite {
+        path: "agent-memory/*/*.md.imported",
+        table: "",
+        reason: "OWED with the import of the memory files: an imported file under its new name",
+    },
+];
+
+/// The member the roster drops, as the mob journals its retirement.
+struct JournaledRetirement {
+    cursor: i64,
+    member: String,
+    session: String,
+}
+
+/// The retirement of a member the mob store under `state` journals with
+/// the session it released.
+fn journaled_retirement(state: &Path) -> JournaledRetirement {
+    let connection = rusqlite::Connection::open_with_flags(
+        state.join("event_log.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("open the mob store read-only");
+    let mut statement = connection
+        .prepare("SELECT cursor, CAST(event_json AS TEXT) FROM mob_events ORDER BY cursor")
+        .expect("prepare the journal read");
+    let rows: Vec<(i64, String)> = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("read the journal")
+        .collect::<Result<_, _>>()
+        .expect("decode the journal");
+    for (cursor, event) in rows {
+        let event: Value = serde_json::from_str(&event).expect("a journal row is JSON");
+        let kind = &event["event"]["kind"];
+        let name: String = kind["type"]
+            .as_str()
+            .unwrap_or_default()
+            .chars()
+            .filter(|letter| *letter != '_')
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if name != "memberretirementstarted" {
+            continue;
+        }
+        if let (Some(member), Some(session)) =
+            (kind["agent_identity"].as_str(), kind["session_id"].as_str())
+        {
+            return JournaledRetirement {
+                cursor,
+                member: member.to_string(),
+                session: session.to_string(),
+            };
+        }
+    }
+    panic!("the mob store journals no member retirement with a session");
+}
+
+/// The file an earlier release kept one member's memory in, for the realm
+/// `default`: the memory store imports it when it opens the realm.
+const MARKDOWN_MEMORY_FILE: &str = "agent-memory/default/agent%3Aspecialist.md";
+
+/// What the authoritative launch left for its next start, written into the
+/// stores as that launch would have left it: one of the two pending
+/// approvals past its deadline, the mob event cursor before the journaled
+/// retirement with the retired member's idle-retire opt-in still stored, a
+/// memory file of an earlier release not yet imported, and a staged memory
+/// batch older than the store keeps one.
+fn leave_work_for_the_next_start(state: &Path) -> String {
+    let retirement = journaled_retirement(state);
+    let metadata = rusqlite::Connection::open(state.join("meta_metadata.sqlite3"))
+        .expect("open the metadata store");
+    let stored: String = metadata
+        .query_row(
+            "SELECT value FROM meta_metadata WHERE mob_id = '' \
+             AND key = 'realm_document/gating/state'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("the launch left its gating state");
+    let mut gating: Value = serde_json::from_str(&stored).expect("the gating state is JSON");
+    let pending = gating["pending"]
+        .as_array_mut()
+        .expect("the gating state lists its pending approvals");
+    assert_eq!(pending.len(), 2, "two approvals are pending: {stored}");
+    pending[0]["created_at_ms"] = json!(1_000);
+    pending[0]["deadline_at_ms"] = json!(2_000);
+    let overdue = pending[0]["pending_id"]
+        .as_str()
+        .expect("a pending approval has an id")
+        .to_string();
+    let rewritten = metadata
+        .execute(
+            "UPDATE meta_metadata SET value = ?1 WHERE mob_id = '' \
+             AND key = 'realm_document/gating/state'",
+            [gating.to_string()],
+        )
+        .expect("store the gating state");
+    assert_eq!(rewritten, 1);
+    metadata
+        .execute(
+            "INSERT OR REPLACE INTO meta_metadata (mob_id, key, value) \
+             VALUES (?1, 'subscription_cursor', ?2)",
+            [MOB_ID.to_string(), (retirement.cursor - 1).to_string()],
+        )
+        .expect("store the event cursor");
+    metadata
+        .execute(
+            "INSERT OR REPLACE INTO meta_metadata (mob_id, key, value) VALUES (?1, ?2, ?3)",
+            [
+                MOB_ID.to_string(),
+                format!("member_idle_retire/{}", retirement.member),
+                json!({
+                    "session_id": retirement.session,
+                    "policy": { "seconds": 3_600 },
+                    "recorded_at": "2026-01-01T00:00:00Z"
+                })
+                .to_string(),
+            ],
+        )
+        .expect("store the idle-retire opt-in");
+    drop(metadata);
+
+    let markdown = state.join(MARKDOWN_MEMORY_FILE);
+    std::fs::create_dir_all(markdown.parent().expect("the realm's directory"))
+        .expect("make the realm's directory");
+    std::fs::write(
+        &markdown,
+        "# Meta Agent Memory\n\n## A fact kept in a file\n\
+         <!-- mobkit-agent-memory {\"memory_id\":\"kept-in-a-file\",\"tags\":[],\
+         \"created_at_ms\":1,\"updated_at_ms\":1} -->\n\
+         The refunds desk closes at five.\n\
+         <!-- /mobkit-agent-memory -->\n",
+    )
+    .expect("write the memory file");
+    let memory = rusqlite::Connection::open(state.join("agent-memory/default.sqlite3"))
+        .expect("open the realm's memory store");
+    memory
+        .execute(
+            "INSERT INTO stage (token, batch, created_at_ms) VALUES ('aged-stage-row', '{}', 1)",
+            [],
+        )
+        .expect("store an aged staged batch");
+    overdue
+}
+
+/// A candidate launch changes the state directory it shares with the
+/// authoritative launch only in the ways [`DOCUMENTED_CANDIDATE_WRITES`]
+/// states. The directory is one the authoritative launch left with work in
+/// it: a member whose turn it kept open with an input queued behind it, a
+/// member its roster dropped, two pending approvals of which one is past
+/// its deadline, mob events it was not shown and the idle-retire opt-in of
+/// the member they retire, Console frames of the members' turns, a memory
+/// record, a memory file of an earlier release, an aged staged batch, and
+/// the tool record of a member built with the tool of the host's agent
+/// customizer.
+/// The candidate is started by the gateway's own launch, answers its reads
+/// and is stopped. Every file of the directory and every row of every
+/// table of every SQLite file in it is compared before and after. The
+/// candidate calls no tool of a host module, and it asks the customizer for
+/// one build, of the member Core restored live, and writes no tool record.
+#[test]
+fn a_candidate_launch_changes_the_state_directory_only_as_documented() {
+    let state = tempfile::tempdir().expect("state dir");
+    let config_dir = tempfile::tempdir().expect("config dir");
+    let log = Arc::new(Mutex::new(ModelLog::default()));
+    let base_url = start_model(Arc::clone(&log));
+    let host_config = config_dir.path().join("config.toml");
+    std::fs::write(&host_config, host_config_text(&base_url)).expect("write host config");
+    // Every launch has the host's router and delivery modules, which log
+    // each request they answer, and the host's own agent customizer, which
+    // gives every member it is asked to build one tool.
+    let calls = config_dir.path().join("module-calls.log");
+    let params = |candidate: bool| {
+        let mut params = init_params(state.path(), &host_config, "eager_materialize", 0);
+        params["runtime_options"]["agent_memory"] = json!(true);
+        params["modules"] = routing_modules(&calls);
+        params["has_agent_customizer"] = json!(true);
+        if candidate {
+            params["runtime_options"]["mob_composition"] = json!({ "authority": "candidate" });
+        }
+        params
+    };
+
+    // Launch 1, authoritative: the recorder runs a turn, so its session is
+    // born.
+    let mut first = boot_with_params(
+        "whole-directory-1",
+        None,
+        vec![roster_spec(), recorder_roster_spec()],
+        params(false),
+    );
+    first.call(
+        "meta/wait_identity_bootstrap",
+        json!({ "timeout_ms": 60_000 }),
+    );
+    first.call(
+        "meta/send",
+        json!({ "identity": RECORDER, "content": format!("{RECORDER_MARKER}: say ok") }),
+    );
+    wait_until(
+        "the recorder's turn to reach the model",
+        SETTLE_TIMEOUT,
+        || turns_on(&log, RECORDER_MARKER) > 0,
+    );
+    first.shutdown_and_reap();
+    let builds_of_the_first = first.customizer_builds;
+    drop(first);
+
+    // Launch 2, authoritative, with a roster that no longer lists the
+    // recorder: it retires that member. It keeps a memory record, raises
+    // two approvals, holds the specialist's turn open and queues an input
+    // behind it.
+    let mut second = boot_with_params(
+        "whole-directory-2",
+        None,
+        vec![roster_spec()],
+        params(false),
+    );
+    second.call(
+        "meta/wait_identity_bootstrap",
+        json!({ "timeout_ms": 60_000 }),
+    );
+    second.call(
+        "meta/agent_memory/remember",
+        json!({
+            "identity": IDENTITY,
+            "title": "Refund desk hours",
+            "body": "The refunds desk answers until six."
+        }),
+    );
+    for action in ["deploy", "rollback"] {
+        let evaluated = second.call(
+            "meta/gating/evaluate",
+            json!({
+                "action": action,
+                "actor_id": "ops",
+                "risk_tier": "r3",
+                "approval_timeout_ms": 604_800_000_u64
+            }),
+        );
+        assert!(
+            evaluated["pending_id"].is_string(),
+            "an R3 action waits for approval: {evaluated}"
+        );
+    }
+    second.call(
+        "meta/send",
+        json!({ "identity": IDENTITY, "content": format!("{HOLD_MARKER}: reconcile the refunds") }),
+    );
+    wait_until("the held turn to reach the model", SETTLE_TIMEOUT, || {
+        log.lock().unwrap().held
+    });
+    second.call(
+        "meta/send",
+        json!({ "identity": IDENTITY, "content": format!("{QUEUED_BEHIND_MARKER}: then summarize") }),
+    );
+    second.shutdown_and_reap();
+    let builds_of_the_second = second.customizer_builds;
+    drop(second);
+    assert!(
+        builds_of_the_first > 0 && builds_of_the_second > 0,
+        "each authoritative launch asks the host's customizer for its members' builds: \
+         {builds_of_the_first} and {builds_of_the_second}"
+    );
+    let overdue = leave_work_for_the_next_start(state.path());
+
+    let before = DirectoryState::read(state.path());
+    let asked_before_the_candidate = std::fs::read_to_string(&calls).unwrap_or_default();
+    // The tool record of a member is written anew at every build of the
+    // member, with a revision one higher and the time of the write. The
+    // authoritative launches built the specialist with the customizer's
+    // tool, so its record is there and names the tool.
+    let tool_records_before = before.tool_records();
+    println!("ROW: tool records before the candidate launch: {tool_records_before:?}");
+    assert!(
+        tool_records_before
+            .iter()
+            .any(|row| row.contains(IDENTITY) && row.contains(CUSTOMIZER_TOOL)),
+        "the authoritative launches recorded the specialist's tools, the customizer's among \
+         them: {tool_records_before:?}"
+    );
+
+    // Launch 3, a candidate over that directory: it answers its reads and
+    // is stopped.
+    let mut candidate =
+        boot_with_params("whole-directory-3", None, vec![roster_spec()], params(true));
+    candidate.call(
+        "meta/wait_identity_bootstrap",
+        json!({ "timeout_ms": 60_000 }),
+    );
+    let pending = candidate.call("meta/gating/pending", json!({}));
+    assert!(
+        pending.to_string().contains(&overdue),
+        "the candidate shows the approval past its deadline as the store holds it: {pending}"
+    );
+    let mut reads = candidate_served_reads();
+    reads.push((
+        "meta/agent_memory/manifest",
+        json!({ "identity": IDENTITY }),
+    ));
+    for (method, params) in reads {
+        let served = candidate.request(method, params, RPC_TIMEOUT);
+        assert!(
+            served["error"]["code"] != json!(-32047),
+            "a candidate still answers {method}: {served}"
+        );
+    }
+    assert_candidate_runs_nothing(&mut candidate, &log);
+    candidate.shutdown_and_reap();
+    let builds_of_the_candidate = candidate.customizer_builds;
+    println!(
+        "ROW: member builds the candidate launch asked the host's customizer for: \
+         {builds_of_the_candidate}"
+    );
+    drop(candidate);
+
+    // What the candidate asked of the host's module programs, which log
+    // every request they answer: it called none of their tools.
+    let asked = std::fs::read_to_string(&calls).unwrap_or_default();
+    let asked_by_the_candidate: Vec<&str> = asked
+        .strip_prefix(asked_before_the_candidate.as_str())
+        .unwrap_or(asked.as_str())
+        .lines()
+        .collect();
+    println!("ROW: what the candidate launch asked of the modules: {asked_by_the_candidate:?}");
+    assert!(
+        asked_by_the_candidate
+            .iter()
+            .all(|line| !line.contains(":call:")),
+        "a candidate launch called a tool of a host module: {asked_by_the_candidate:?}"
+    );
+
+    let after = DirectoryState::read(state.path());
+    let tool_records_after = after.tool_records();
+    println!("ROW: tool records after the candidate launch: {tool_records_after:?}");
+    let differences = before.differences(&after);
+    let mut undocumented = Vec::new();
+    for difference in &differences {
+        match DOCUMENTED_CANDIDATE_WRITES
+            .iter()
+            .find(|entry| entry.covers(difference))
+        {
+            Some(entry) => println!("DOCUMENTED ({}): {difference}", entry.reason),
+            None => {
+                println!("NOT DOCUMENTED: {difference}");
+                undocumented.push(difference.to_string());
+            }
+        }
+    }
+    let unused: Vec<String> = DOCUMENTED_CANDIDATE_WRITES
+        .iter()
+        .filter(|entry| {
+            !differences
+                .iter()
+                .any(|difference| entry.covers(difference))
+        })
+        .map(|entry| format!("{} [{}]: {}", entry.path, entry.table, entry.reason))
+        .collect();
+    assert!(
+        undocumented.is_empty(),
+        "a candidate launch changed its state directory in {} ways no entry of the documented \
+         list covers:\n{}",
+        undocumented.len(),
+        undocumented.join("\n")
+    );
+    assert!(
+        unused.is_empty(),
+        "the documented list holds entries for writes the candidate no longer makes; remove \
+         them:\n{}",
+        unused.join("\n")
+    );
+    // No tool record is written: every one is as it was, its revision and
+    // its time included.
+    assert_eq!(
+        tool_records_before, tool_records_after,
+        "a candidate launch wrote a member's tool record"
+    );
+    // Core restores live the one member that owes work (the specialist's
+    // held turn and the input behind it) and holds its run starts. A
+    // candidate publishes that member's customizer tools once, in its own
+    // process: one build asked of the host's customizer, for a member that
+    // runs nothing here. Nothing of it reaches the directory.
+    assert_eq!(
+        builds_of_the_candidate, 1,
+        "a candidate launch asks the host's customizer for the build of the one member Core \
+         restored live, once"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// What a candidate launch sends to nobody
+// ---------------------------------------------------------------------------
+
+/// The file of a gateway's pairings with runtime hosts, in its state
+/// directory.
+const HOST_PAIRING_FILE: &str = "runtime-host-pairings.json";
+
+/// The endpoint of a paired runtime host: it counts the connections it is
+/// offered and answers none of them.
+struct CountingHost {
+    address: String,
+    connections: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl CountingHost {
+    fn start() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+        let address = format!(
+            "tcp://{}",
+            listener.local_addr().expect("the listener's address")
+        );
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&connections);
+        thread::spawn(move || {
+            for connection in listener.incoming() {
+                if connection.is_ok() {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        });
+        Self {
+            address,
+            connections,
+        }
+    }
+
+    fn connections(&self) -> usize {
+        self.connections.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Write the pairing file of `state` as a gateway paired with one runtime
+/// host at `host`'s endpoint leaves it. Returns the file's bytes.
+fn pair_with(state: &Path, host: &CountingHost) -> Vec<u8> {
+    let mut hosts = serde_json::Map::new();
+    hosts.insert(
+        meerkat_meta::GatewayPeerKeys::ephemeral().pubkey_b64(),
+        json!({
+            "endpoint": host.address,
+            "host_label": "paired-host",
+            "paired_at_unix_secs": 1,
+            "pairing_generation": 1
+        }),
+    );
+    let bytes =
+        serde_json::to_vec_pretty(&json!({ "hosts": hosts })).expect("encode the pairing file");
+    std::fs::write(state.join(HOST_PAIRING_FILE), &bytes).expect("write the pairing file");
+    bytes
+}
+
+/// The `meta/init` params of a candidate launch over `state`.
+fn candidate_params(state: &Path, host_config: &Path) -> Value {
+    let mut params = init_params(state, host_config, "eager_materialize", 0);
+    params["runtime_options"]["mob_composition"] = json!({ "authority": "candidate" });
+    params
+}
+
+/// A candidate launch contacts no runtime host its gateway is paired with,
+/// and leaves the pairing file as it found it. The state directory holds
+/// the gateway's signing key and a pairing with one host, whose endpoint
+/// counts the connections it is offered. A candidate over it is watched
+/// for ten seconds and stopped: the host was offered no connection and the
+/// pairing file holds the bytes it held. The authoritative launch that
+/// follows probes the host, as every launch did.
+#[test]
+fn a_candidate_launch_probes_no_paired_runtime_host() {
+    let state = tempfile::tempdir().expect("state dir");
+    let config_dir = tempfile::tempdir().expect("config dir");
+    let log = Arc::new(Mutex::new(ModelLog::default()));
+    let base_url = start_model(Arc::clone(&log));
+    let host_config = config_dir.path().join("config.toml");
+    std::fs::write(&host_config, host_config_text(&base_url)).expect("write host config");
+
+    // Launch 1, authoritative: the directory gets its stores and the
+    // gateway's signing key.
+    let mut first = boot("paired-host-1", state.path(), &host_config, None);
+    first.shutdown_and_reap();
+    drop(first);
+    let host = CountingHost::start();
+    let pairings = pair_with(state.path(), &host);
+
+    // Launch 2, a candidate.
+    let mut candidate = boot_with_params(
+        "paired-host-2",
+        None,
+        vec![roster_spec()],
+        candidate_params(state.path(), &host_config),
+    );
+    candidate.call(
+        "meta/wait_identity_bootstrap",
+        json!({ "timeout_ms": 60_000 }),
+    );
+    assert_candidate_runs_nothing(&mut candidate, &log);
+    let offered_by_the_candidate = host.connections();
+    candidate.shutdown_and_reap();
+    drop(candidate);
+    let left = std::fs::read(state.path().join(HOST_PAIRING_FILE)).expect("read the pairing file");
+
+    // Launch 3, authoritative: it probes the host it is paired with.
+    let mut third = boot("paired-host-3", state.path(), &host_config, None);
+    wait_until(
+        "the authoritative launch to probe its paired host",
+        SETTLE_TIMEOUT,
+        || {
+            third.pump();
+            host.connections() > offered_by_the_candidate
+        },
+    );
+    third.shutdown_and_reap();
+
+    assert_eq!(
+        offered_by_the_candidate, 0,
+        "a candidate launch connected to a runtime host its gateway is paired with"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&left),
+        String::from_utf8_lossy(&pairings),
+        "a candidate launch rewrote the pairing file"
+    );
+}
+
+/// A candidate launch mints no signing key for its gateway. The state
+/// directory is one the authoritative launch left, with its key file taken
+/// away. A candidate over it starts, answers a read, and is stopped: the
+/// directory still holds no key. The authoritative launch that follows
+/// mints one, as every launch did.
+#[test]
+fn a_candidate_launch_mints_no_gateway_signing_key() {
+    let state = tempfile::tempdir().expect("state dir");
+    let config_dir = tempfile::tempdir().expect("config dir");
+    let log = Arc::new(Mutex::new(ModelLog::default()));
+    let base_url = start_model(Arc::clone(&log));
+    let host_config = config_dir.path().join("config.toml");
+    std::fs::write(&host_config, host_config_text(&base_url)).expect("write host config");
+    let key = state.path().join(meerkat_meta::GATEWAY_PEER_KEY_FILE);
+
+    // Launch 1, authoritative: the directory gets its stores and a key.
+    let mut first = boot("no-key-1", state.path(), &host_config, None);
+    first.shutdown_and_reap();
+    drop(first);
+    assert!(key.exists(), "the authoritative launch mints the key");
+    std::fs::remove_file(&key).expect("take the key file away");
+
+    // Launch 2, a candidate over the directory without a key.
+    let mut candidate = boot_with_params(
+        "no-key-2",
+        None,
+        vec![roster_spec()],
+        candidate_params(state.path(), &host_config),
+    );
+    let status = candidate.request(
+        "meta/status_identity",
+        json!({ "identity": IDENTITY }),
+        RPC_TIMEOUT,
+    );
+    let minted_while_it_ran = key.exists();
+    candidate.shutdown_and_reap();
+    drop(candidate);
+    let left_by_the_candidate = key.exists();
+
+    // Launch 3, authoritative: it mints the key.
+    let mut third = boot("no-key-3", state.path(), &host_config, None);
+    let minted_by_the_authoritative_launch = key.exists();
+    third.shutdown_and_reap();
+
+    assert!(
+        status.get("error").is_none(),
+        "a candidate without a signing key still answers its reads: {status}"
+    );
+    assert!(
+        !minted_while_it_ran && !left_by_the_candidate,
+        "a candidate launch minted the gateway's signing key"
+    );
+    assert!(
+        minted_by_the_authoritative_launch,
+        "the authoritative launch mints the gateway's signing key"
+    );
+}
+
+/// The router and delivery modules of a gateway: the module fixture, which
+/// appends one line to `calls` for every tool call it answers.
+fn routing_modules(calls: &Path) -> Value {
+    let module = |id: &str| {
+        json!({
+            "id": id,
+            "command": env!("CARGO_BIN_EXE_mcp_fixture"),
+            "args": ["--module", id],
+            "boundary": "mcp",
+            "env": { "META_PHASE_C_LOG_PATH": calls }
+        })
+    };
+    json!([module("router"), module("delivery")])
+}
+
+/// How many calls the router module answered, by the lines it appended to
+/// `calls`.
+fn router_calls(calls: &Path) -> usize {
+    std::fs::read_to_string(calls)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.starts_with("router:call:"))
+        .count()
+}
+
+/// A candidate launch resolves no route: `meta/routing/resolve` runs the
+/// host's router module, so a candidate refuses it typed and calls no
+/// module for it. The authoritative launch resolves the same request with
+/// one call to its router.
+#[test]
+fn a_candidate_launch_resolves_no_route_and_calls_no_router_module() {
+    let state = tempfile::tempdir().expect("state dir");
+    let config_dir = tempfile::tempdir().expect("config dir");
+    let log = Arc::new(Mutex::new(ModelLog::default()));
+    let base_url = start_model(Arc::clone(&log));
+    let host_config = config_dir.path().join("config.toml");
+    std::fs::write(&host_config, host_config_text(&base_url)).expect("write host config");
+    let calls = config_dir.path().join("module-calls.log");
+    let resolve = json!({ "recipient": "ops@example.test", "channel": "notification" });
+
+    // Launch 1, authoritative: its router answers the resolution.
+    let mut params = init_params(state.path(), &host_config, "eager_materialize", 0);
+    params["modules"] = routing_modules(&calls);
+    let mut first = boot_with_params("resolve-1", None, vec![roster_spec()], params);
+    let resolved = first.request("meta/routing/resolve", resolve.clone(), RPC_TIMEOUT);
+    let called_by_the_authoritative_launch = router_calls(&calls);
+    first.shutdown_and_reap();
+    drop(first);
+    assert!(
+        resolved.get("error").is_none(),
+        "the authoritative launch resolves the route: {resolved}"
+    );
+    assert_eq!(
+        called_by_the_authoritative_launch, 1,
+        "the authoritative launch's resolution is one call to its router module"
+    );
+
+    // Launch 2, a candidate with the same modules.
+    let mut params = candidate_params(state.path(), &host_config);
+    params["modules"] = routing_modules(&calls);
+    let mut candidate = boot_with_params("resolve-2", None, vec![roster_spec()], params);
+    let refused = candidate.request("meta/routing/resolve", resolve, RPC_TIMEOUT);
+    let called_after_the_candidate = router_calls(&calls);
+    candidate.shutdown_and_reap();
+
+    assert_eq!(
+        (
+            refused["error"]["code"].clone(),
+            refused["error"]["data"]["kind"].clone()
+        ),
+        (json!(-32047), json!("candidate_launch")),
+        "a candidate refuses meta/routing/resolve: {refused}"
+    );
+    assert_eq!(
+        called_after_the_candidate, called_by_the_authoritative_launch,
+        "a candidate launch called the router module"
+    );
+}
+
+/// A candidate launch commits nothing to the Console log, from its start
+/// to its stop. The Console's store takes any commit another connection
+/// makes to the log's file as a change of the whole log (SQLite's
+/// `data_version`, which moves on a commit that changes no row too), and a
+/// change makes a reader of the log start over. So this row does not
+/// compare rows: it holds a connection of its own on the log and reads that
+/// number before the candidate starts, each second while the candidate
+/// idles through three periods of the Console's session history pass, and
+/// after the candidate has stopped.
+#[test]
+fn a_candidate_launch_commits_nothing_to_the_console_log() {
+    let state = tempfile::tempdir().expect("state dir");
+    let config_dir = tempfile::tempdir().expect("config dir");
+    let log = Arc::new(Mutex::new(ModelLog::default()));
+    let base_url = start_model(Arc::clone(&log));
+    let host_config = config_dir.path().join("config.toml");
+    std::fs::write(&host_config, host_config_text(&base_url)).expect("write host config");
+
+    // Launch 1, authoritative: a member's turn, so the log holds frames.
+    let mut first = boot("console-commits-1", state.path(), &host_config, None);
+    first.call(
+        "meta/send",
+        json!({ "identity": IDENTITY, "content": format!("{RECORDER_MARKER}: say ok") }),
+    );
+    wait_until(
+        "the member's turn to reach the model",
+        SETTLE_TIMEOUT,
+        || turns_on(&log, RECORDER_MARKER) > 0,
+    );
+    first.shutdown_and_reap();
+    drop(first);
+
+    let console = rusqlite::Connection::open_with_flags(
+        state.path().join("meta_console.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("open the Console log read-only");
+    let data_version = || -> i64 {
+        console
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .expect("read the log's data version")
+    };
+    let frames: i64 = console
+        .query_row("SELECT COUNT(*) FROM console_frames", [], |row| row.get(0))
+        .expect("count the frames");
+    assert!(
+        frames > 0,
+        "the authoritative launch left frames in the Console log"
+    );
+    let before = data_version();
+
+    // Launch 2, a candidate: started, idle for sixteen seconds, stopped.
+    let mut candidate = boot_with_params(
+        "console-commits-2",
+        None,
+        vec![roster_spec()],
+        candidate_params(state.path(), &host_config),
+    );
+    candidate.call(
+        "meta/wait_identity_bootstrap",
+        json!({ "timeout_ms": 60_000 }),
+    );
+    let mut read = vec![data_version()];
+    let idle = Instant::now();
+    while idle.elapsed() < Duration::from_secs(16) {
+        candidate.pump();
+        thread::sleep(Duration::from_secs(1));
+        read.push(data_version());
+    }
+    candidate.shutdown_and_reap();
+    drop(candidate);
+    read.push(data_version());
+
+    println!(
+        "ROW: the Console log's data version was {before} before the candidate; from its start \
+         to after its stop it read {read:?}"
+    );
+    assert!(
+        read.iter().all(|version| *version == before),
+        "a candidate launch committed to the Console log: its data version was {before} before \
+         the launch and read {read:?} from the launch's start to after its stop"
+    );
 }

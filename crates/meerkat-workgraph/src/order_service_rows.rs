@@ -8933,3 +8933,8 @@ async fn the_offerer_reads_whether_the_other_side_has_its_offer_yet_and_nobody_e
 /// waits in the store call.
 #[cfg(not(target_arch = "wasm32"))]
 mod cut_callers_on_a_file;
+
+/// Rows on a SQLite file about what an order step with an item part reads
+/// of the other items of its realm.
+#[cfg(not(target_arch = "wasm32"))]
+mod item_part_on_a_file;

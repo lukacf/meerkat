@@ -573,6 +573,25 @@ export interface AgentMemoryRecord {
    * names one version. Absent with a provider that keeps no record ids.
    */
   readonly recordId?: string;
+  /**
+   * The record's review-by time, in milliseconds since the Unix epoch: the
+   * time after which it is due for a second look. Absent for a record that
+   * holds none.
+   */
+  readonly reviewByMs?: number;
+  /**
+   * Why the review-by time a remember named was not stored. The record was
+   * written all the same. Absent when the time was stored or none was named.
+   */
+  readonly reviewByNotStored?: string;
+  /**
+   * The same reason as a token: `held` (the write gate holds what the
+   * author writes), `storage_of_a_later_version` (the realm's storage of the
+   * times is of a later version than the gateway knows), `not_supported`
+   * (the memory provider keeps no times), `refused` or `failed`. A token of
+   * a gateway newer than this SDK is kept as it is.
+   */
+  readonly reviewByNotStoredKind?: string;
 }
 
 export interface AgentMemoryForgetResult {
@@ -598,6 +617,55 @@ function recordIdMember(
   return { recordId };
 }
 
+/**
+ * The optional `review_by_ms` of an agent memory answer: `undefined` when
+ * the answer names none, `null` when it says the record holds no time now,
+ * and the time otherwise.
+ */
+function reviewByMsOf(
+  d: Record<string, unknown>,
+  context: string,
+): number | null | undefined {
+  const reviewByMs = d.review_by_ms;
+  if (reviewByMs === undefined || reviewByMs === null) return reviewByMs;
+  if (typeof reviewByMs !== "number" || !Number.isInteger(reviewByMs) || reviewByMs < 0) {
+    throw new Error(`${context}.review_by_ms must be a non-negative integer`);
+  }
+  return reviewByMs;
+}
+
+/**
+ * The optional `review_by_not_stored` and `review_by_not_stored_kind` of an
+ * agent memory answer, as `reviewByNotStored` and `reviewByNotStoredKind`
+ * members.
+ */
+function reviewByNotStoredMember(
+  d: Record<string, unknown>,
+  context: string,
+): { readonly reviewByNotStored?: string; readonly reviewByNotStoredKind?: string } {
+  const reason = d.review_by_not_stored;
+  if (reason !== undefined && reason !== null && typeof reason !== "string") {
+    throw new Error(`${context}.review_by_not_stored must be a string`);
+  }
+  const kind = d.review_by_not_stored_kind;
+  if (kind !== undefined && kind !== null && typeof kind !== "string") {
+    throw new Error(`${context}.review_by_not_stored_kind must be a string`);
+  }
+  return {
+    ...(typeof reason === "string" ? { reviewByNotStored: reason } : {}),
+    ...(typeof kind === "string" ? { reviewByNotStoredKind: kind } : {}),
+  };
+}
+
+/** The review-by time a record holds, as a `reviewByMs` member. */
+function heldReviewByMember(
+  d: Record<string, unknown>,
+  context: string,
+): { readonly reviewByMs?: number } {
+  const reviewByMs = reviewByMsOf(d, context);
+  return reviewByMs === undefined || reviewByMs === null ? {} : { reviewByMs };
+}
+
 export interface AgentMemoryRecallResult {
   readonly records: readonly AgentMemoryRecord[];
 }
@@ -621,6 +689,8 @@ export function parseAgentMemoryRecord(raw: unknown): AgentMemoryRecord {
     createdAtMs,
     updatedAtMs,
     ...recordIdMember(d, "agent_memory_record"),
+    ...heldReviewByMember(d, "agent_memory_record"),
+    ...reviewByNotStoredMember(d, "agent_memory_record"),
   };
 }
 
@@ -910,6 +980,21 @@ export interface AgentMemoryUpdateResult {
    * provider that keeps no record ids.
    */
   readonly recordId?: string;
+  /**
+   * The record's review-by time after an update that named one, in
+   * milliseconds since the Unix epoch: the time it set or moved, or `null`
+   * once it cleared the time. Absent after an update that named no time,
+   * which leaves the record's time as it was.
+   */
+  readonly reviewByMs?: number | null;
+  /**
+   * Why the review-by change an update named was not stored. The update
+   * stands all the same. Absent when the change was stored or none was
+   * named.
+   */
+  readonly reviewByNotStored?: string;
+  /** The same reason as a token (see `AgentMemoryRecord`). */
+  readonly reviewByNotStoredKind?: string;
 }
 
 /** Manifest row: record metadata without the body (an index, not a dump). */
@@ -922,6 +1007,11 @@ export interface AgentMemoryRecordMeta {
   readonly rank: number | null;
   /** The record's id: `id` names the record's active version. */
   readonly recordId?: string;
+  /**
+   * The record's review-by time, in milliseconds since the Unix epoch.
+   * Absent for a record that holds none.
+   */
+  readonly reviewByMs?: number;
 }
 
 export interface AgentMemoryManifestResult {
@@ -930,10 +1020,13 @@ export interface AgentMemoryManifestResult {
 
 export function parseAgentMemoryUpdateResult(raw: unknown): AgentMemoryUpdateResult {
   const d = asRecord(raw);
+  const reviewByMs = reviewByMsOf(d, "agent_memory_update_result");
   return {
     memoryId: requiredStringField(d, "memory_id", "agent_memory_update_result"),
     supersedes: requiredStringField(d, "supersedes", "agent_memory_update_result"),
     ...recordIdMember(d, "agent_memory_update_result"),
+    ...(reviewByMs === undefined ? {} : { reviewByMs }),
+    ...reviewByNotStoredMember(d, "agent_memory_update_result"),
   };
 }
 
@@ -959,6 +1052,7 @@ export function parseAgentMemoryRecordMeta(raw: unknown): AgentMemoryRecordMeta 
     ageDays,
     rank,
     ...recordIdMember(d, "agent_memory_record_meta"),
+    ...heldReviewByMember(d, "agent_memory_record_meta"),
   };
 }
 

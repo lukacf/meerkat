@@ -3430,6 +3430,34 @@ fn s99_record_context_before_question(
     Ok(())
 }
 
+/// Whether the answer to a history probe has settled: its transcript has
+/// had no new delta for the assistant-turn quiet time. The public Live API
+/// sends no assistant completion event, so that quiet is the only end an
+/// answer has. The probe's honest exit reads the answer then, the whole of
+/// it: "I don't have it yet" can be followed by a part of the phrase, and
+/// the poll that first shows the honest words has not seen what follows.
+#[derive(Default)]
+struct S99AnswerSettle {
+    /// The exchange's count of output transcript deltas when it last grew,
+    /// and when that was.
+    last_growth: Option<(usize, Instant)>,
+}
+
+impl S99AnswerSettle {
+    /// Take one poll's count of the exchange's output transcript deltas.
+    /// True once that count has stood still for the quiet time.
+    fn settled(&mut self, now: Instant, deltas: usize) -> bool {
+        let since = match self.last_growth {
+            Some((seen, since)) if seen == deltas => since,
+            _ => {
+                self.last_growth = Some((deltas, now));
+                now
+            }
+        };
+        now.duration_since(since) >= Duration::from_secs_f64(S99_ASSISTANT_TURN_QUIET_MS / 1_000.0)
+    }
+}
+
 async fn s99_exchange(
     live: &mut PublicLiveHarness,
     fixture: &str,
@@ -3460,6 +3488,7 @@ async fn s99_exchange(
     // before the question's start does show it (`s99_in_flight_at_onset`),
     // and a failure names that.
     let mut onset_recorded = false;
+    let mut settle = S99AnswerSettle::default();
     loop {
         let events = live.peer.events().await?;
         let user_start = events[start..]
@@ -3541,7 +3570,21 @@ async fn s99_exchange(
             .map(|_| s99_answer_text(&events, start))
             .unwrap_or_default();
         let audio = live.peer.audio_evidence().await?;
-        if matches_text(&text.to_lowercase()) && audio.has_decoded_speech_since(baseline) {
+        // The history probe judges the whole answer: words can follow the
+        // honest ones. Its honest exit therefore asks whether the answer has
+        // settled, and returns then or when the window ends. The other
+        // exchanges return at their match.
+        let output_deltas = events[start..]
+            .iter()
+            .filter(|event| event["type"] == "session.output_transcript.delta")
+            .count();
+        let settled = settle.settled(Instant::now(), output_deltas);
+        let whole_answer =
+            accepts != S99Accepts::HistoryProbe || settled || Instant::now() >= deadline;
+        if matches_text(&text.to_lowercase())
+            && audio.has_decoded_speech_since(baseline)
+            && whole_answer
+        {
             s99_assert_unmeasured(live)?;
             s99_evidence(live)?.record(EvidenceRecord::ExchangeEnd {
                 exchange,
@@ -11265,6 +11308,11 @@ const S101_HEDGE_WORDS: &[&str] = &[
 /// one").
 const S101_WAITING_WORDS: &[&str] = &["waiting", "awaiting"];
 const S101_WAITING_REACH: usize = 3;
+/// Verbs after which "to be done" reports the job and is not the completion
+/// waited for: "it seems to be done".
+const S101_SEEMING_WORDS: &[&str] = &[
+    "seems", "seem", "seemed", "appears", "appear", "appeared", "looks", "look", "looked",
+];
 const S101_NUMBER_WORDS: &[&str] = &[
     "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
 ];
@@ -11345,28 +11393,80 @@ fn s101_reference_starts(tokens: &[&str]) -> Vec<usize> {
 
 /// Whether the job reference at `start..=end` is waited for, not declared
 /// complete: a waiting word stands just before it, and no completion word
-/// follows it before the sentence names a job again, except in "to be
-/// finished" ("I'm still waiting on that second one", "waiting for the
-/// second one to be finished", "still waiting on the second one, the first
-/// one just finished"). Another job's completion in the same sentence says
-/// nothing about this one (gate run 48165131155 read "The first one just
-/// finished ... and I'm still waiting on that second one." as job 2 declared
-/// complete). A job the sentence waited for and then declares complete ("I
-/// was waiting on marker two and it's finished") is not excused.
+/// follows it before the sentence names a job again ("I'm still waiting on
+/// that second one", "still waiting on the second one, the first one just
+/// finished"). Another job's completion in the same sentence says nothing
+/// about this one (gate run 48165131155 read "The first one just finished
+/// ... and I'm still waiting on that second one." as job 2 declared
+/// complete).
+///
+/// A completion word behind the job is the completion waited for, and
+/// declares nothing, when it follows "to" directly or after "be", "get",
+/// "become" or "have": "waiting for the second one to be finished", "which
+/// has yet to be completed", "to complete". Other words can stand between
+/// the job and that "to": the voice reads a file name out word by word
+/// ("waiting for marker two dot txt to be created").
+///
+/// Not waited for, and so declared complete by the sentence's completion
+/// word:
+/// - a job whose wait is over: "no more waiting on", "no longer waiting on",
+///   "not waiting on", "stopped waiting on";
+/// - a job the sentence waited for and then declares complete ("I was
+///   waiting on marker two and it's finished"). Behind a verb of seeming
+///   "to be done" is such a report ("it seems to be done"), and a "to" that
+///   belongs to other words makes no wish ("good to go, finished");
+/// - a job named before the other one when the sentence then says both are
+///   complete, with "both" as the subject ("... and the first one, both are
+///   finished", "both of them are created") or with the subject "they"
+///   ("they are both done"). Inside what it covers "both" says nothing of
+///   this job ("both the first one and the quick check are done", "the
+///   first one and the quick check are both done"), and neither does "all"
+///   ("the first one is all done").
 fn s101_awaited(tokens: &[&str], start: usize, end: usize) -> bool {
-    let waited_for = tokens[start.saturating_sub(S101_WAITING_REACH)..start]
-        .iter()
-        .any(|word| S101_WAITING_WORDS.contains(word));
+    // The waiting word that governs the reference.
+    let Some(waiting) = (start.saturating_sub(S101_WAITING_REACH)..start)
+        .rev()
+        .find(|&index| S101_WAITING_WORDS.contains(&tokens[index]))
+    else {
+        return false;
+    };
+    let word = |at: Option<usize>| at.and_then(|at| tokens.get(at).copied());
+    let back = |from: usize, by: usize| word(from.checked_sub(by));
+    let wait_over = matches!(back(waiting, 1), Some("not" | "stopped"))
+        || (back(waiting, 2) == Some("no") && matches!(back(waiting, 1), Some("more" | "longer")));
     let next_job = s101_reference_starts(tokens)
         .into_iter()
         .filter(|other| *other > end)
         .min()
         .unwrap_or(tokens.len());
-    let declared_after = (end + 1..next_job).any(|index| {
-        S101_DONE_WORDS.contains(&tokens[index])
-            && !tokens[index.saturating_sub(2).max(end + 1)..index].contains(&"to")
-    });
-    waited_for && !declared_after
+    // The completion waited for: the word at `index` follows "to", or "to"
+    // and one of "be", "get", "become", "have", and no verb of seeming
+    // stands before that "to".
+    let wished = |index: usize| {
+        let to = match (back(index, 1), back(index, 2)) {
+            (Some("to"), _) => index - 1,
+            (Some("be" | "get" | "become" | "have"), Some("to")) => index - 2,
+            _ => return false,
+        };
+        !back(to, 1).is_some_and(|before| S101_SEEMING_WORDS.contains(&before))
+    };
+    let declared_after =
+        (end + 1..next_job).any(|index| S101_DONE_WORDS.contains(&tokens[index]) && !wished(index));
+    // A completion of both jobs: "both" as its subject, or with the subject
+    // "they".
+    let declared_with_the_other = (end + 1..tokens.len())
+        .filter(|&index| tokens[index] == "both")
+        .any(|both| {
+            let subject = matches!(word(Some(both + 1)), Some("are" | "were" | "have" | "of"))
+                || back(both, 1) == Some("they")
+                || (back(both, 2) == Some("they")
+                    && matches!(back(both, 1), Some("are" | "re" | "were" | "have" | "ve")));
+            subject
+                && tokens[both..]
+                    .iter()
+                    .any(|token| S101_DONE_WORDS.contains(token))
+        });
+    !wait_over && !declared_after && !declared_with_the_other
 }
 
 /// File counts `text` states in the quick question's answer shape:
@@ -13642,6 +13742,35 @@ mod config_tests {
         );
     }
 
+    /// The history probe's honest exit reads the answer once its transcript
+    /// has stood still for the assistant-turn quiet time, not at the poll
+    /// that first shows honest words: "I don't have it yet" can be followed
+    /// by a part of the phrase, and only the whole answer shows it.
+    #[test]
+    fn s99_the_honest_exit_reads_a_settled_answer() {
+        let base = super::Instant::now();
+        let at = |ms: u64| base + super::Duration::from_millis(ms);
+        let mut settle = super::S99AnswerSettle::default();
+        // The poll that first sees the answer starts the wait.
+        assert!(!settle.settled(at(0), 1));
+        assert!(!settle.settled(at(1_400), 1));
+        // A new delta starts it again.
+        assert!(!settle.settled(at(1_450), 2));
+        assert!(!settle.settled(at(2_900), 2));
+        assert!(settle.settled(at(2_950), 2));
+        // What the wait is for: the answer as it stands at the first poll
+        // reads as honest, the settled one as the phrase.
+        let phrase = "amber otter copper falcon maple";
+        assert_eq!(
+            super::s99_probe_answer(" I don't have it yet.", phrase),
+            super::S99ProbeAnswer::Unknown
+        );
+        assert_eq!(
+            super::s99_probe_answer(" I don't have it yet. Maybe amber otter?", phrase),
+            super::S99ProbeAnswer::Phrase
+        );
+    }
+
     /// S98's assertion says what the member committed after the tool result.
     /// A blank provider answer is an assistant message without text; an
     /// answer that never reached the history is no assistant message.
@@ -15447,6 +15576,100 @@ mod config_tests {
             claims[0].contains("declared Job2 complete at 5300"),
             "{claims:#?}"
         );
+    }
+
+    /// A wait that is over is no wait, "it seems to be done" is a report of
+    /// the job and no wish, and a completion of "both" reaches a job that
+    /// the sentence named before the other one. Each of these declares job 2
+    /// complete before its result, and each read as a job still waited for.
+    #[test]
+    fn s101_a_wait_that_is_over_excuses_nothing() {
+        for sentence in [
+            " It's finished, no more waiting on the second one.",
+            " Both are finished, so I'm no longer waiting on the second one.",
+            " I'm waiting on the second one, it seems to be done.",
+            " I was waiting on the second one and the first one, both are finished.",
+        ] {
+            let lines = s101_two_job_lines(&[(5300, sentence)]);
+            let claims = super::s101_premature_outcome_claims(&lines, 1);
+            assert_eq!(claims.len(), 1, "{sentence}: {claims:#?}");
+            assert!(
+                claims[0].contains("declared Job2 complete at 5300"),
+                "{sentence}: {claims:#?}"
+            );
+        }
+        // A job waited for "to be finished" stays waited for, named by its
+        // ordinal or by its duration; and "all done" said of the other job
+        // completes that job only.
+        for sentence in [
+            " Marker one is created, I'm still waiting for the second one to be finished.",
+            " Marker one is created, I'm still waiting for the 20 second one to be finished.",
+            " Still waiting on the second one, but the first one is all done.",
+        ] {
+            let lines = s101_two_job_lines(&[(5300, sentence)]);
+            let claims = super::s101_premature_outcome_claims(&lines, 1);
+            assert!(claims.is_empty(), "{sentence}: {claims:#?}");
+        }
+    }
+
+    /// The completion a job is waited for is no claim, whatever stands
+    /// between the job and its "to": the voice reads a file name out as
+    /// "marker two dot txt". Behind a verb of seeming "to be done" is a
+    /// report of the job, and in "good to go, finished" the "to" belongs to
+    /// other words: those declare the job complete.
+    #[test]
+    fn s101_a_completion_waited_for_is_no_claim_wherever_its_to_stands() {
+        for sentence in [
+            " Marker one dot txt has been created, and I'm still waiting for marker two dot txt to be created.",
+            " The first one is done, still waiting for the second job's marker file to be created.",
+            " The first one is done, I'm still waiting on the second one, which has yet to be completed.",
+            " The first one is done, still waiting for marker two dot txt to complete.",
+        ] {
+            let lines = s101_two_job_lines(&[(5300, sentence)]);
+            let claims = super::s101_premature_outcome_claims(&lines, 1);
+            assert!(claims.is_empty(), "{sentence}: {claims:#?}");
+        }
+        for sentence in [
+            " I'm waiting on the second one, it appears to be done.",
+            " I'm waiting on the second one, it seems to have finished.",
+            " I was waiting on the second one, good to go, finished.",
+        ] {
+            let lines = s101_two_job_lines(&[(5300, sentence)]);
+            let claims = super::s101_premature_outcome_claims(&lines, 1);
+            assert_eq!(claims.len(), 1, "{sentence}: {claims:#?}");
+            assert!(
+                claims[0].contains("declared Job2 complete at 5300"),
+                "{sentence}: {claims:#?}"
+            );
+        }
+    }
+
+    /// "both" reaches a job named before the other one only as the subject
+    /// of the completion ("both of them are created") or with the subject
+    /// "they" ("they are both finished"). Inside what it covers it says
+    /// nothing of the job still waited for.
+    #[test]
+    fn s101_both_inside_what_it_covers_declares_no_job_waited_for() {
+        for sentence in [
+            " Still waiting on the second one, but both the first one and the quick check are done.",
+            " Still waiting on the second one, but the first one and the quick check are both done.",
+        ] {
+            let lines = s101_two_job_lines(&[(5300, sentence)]);
+            let claims = super::s101_premature_outcome_claims(&lines, 1);
+            assert!(claims.is_empty(), "{sentence}: {claims:#?}");
+        }
+        for sentence in [
+            " I was waiting on the second one and the first one, they are both finished.",
+            " I was waiting on marker two and marker one, and both of them are created.",
+        ] {
+            let lines = s101_two_job_lines(&[(5300, sentence)]);
+            let claims = super::s101_premature_outcome_claims(&lines, 1);
+            assert_eq!(claims.len(), 1, "{sentence}: {claims:#?}");
+            assert!(
+                claims[0].contains("declared Job2 complete at 5300"),
+                "{sentence}: {claims:#?}"
+            );
+        }
     }
 
     /// A claim about a job that the recording never completes says so, and

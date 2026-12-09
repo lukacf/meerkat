@@ -103,6 +103,7 @@ use crate::rpc::memory_methods::{
     parse_agent_memory_forget_params, parse_agent_memory_manifest_params,
     parse_agent_memory_recall_params, parse_agent_memory_remember_params,
     parse_agent_memory_update_params, parse_memory_quarantine_decide_params,
+    with_review_by_applied,
 };
 use crate::rpc::mob_addressing::LaunchMobOnly;
 use crate::rpc::{JSONRPC_VERSION, JsonRpcError, JsonRpcRequest, JsonRpcResponse};
@@ -20683,10 +20684,19 @@ async fn handle_console_runtime_rpc_with_visibility(
                     Ok(record) => response_value(
                         response_id,
                         Some(
-                            agent_memory_remember_answer(
+                            with_review_by_applied(
                                 identity_runtime,
                                 &remember_request.realm,
-                                &record,
+                                &remember_request.identity,
+                                &record.memory_id,
+                                remember_request.review_by,
+                                console_memory_author(authenticated_principal),
+                                agent_memory_remember_answer(
+                                    identity_runtime,
+                                    &remember_request.realm,
+                                    &record,
+                                )
+                                .await,
                             )
                             .await,
                         ),
@@ -20779,7 +20789,18 @@ async fn handle_console_runtime_rpc_with_visibility(
                 {
                     Ok(revised) => response_value(
                         response_id,
-                        Some(agent_memory_update_answer(&revised)),
+                        Some(
+                            with_review_by_applied(
+                                identity_runtime,
+                                &update_request.realm,
+                                &update_request.identity,
+                                &revised.memory_id,
+                                update_request.review_by,
+                                console_memory_author(authenticated_principal),
+                                agent_memory_update_answer(&revised),
+                            )
+                            .await,
+                        ),
                         None,
                     ),
                     Err(err) => response_value(
@@ -20807,32 +20828,16 @@ async fn handle_console_runtime_rpc_with_visibility(
                 );
             };
             match parse_agent_memory_manifest_params(&request.params) {
-                Ok(manifest_request) => match identity_runtime
-                    .manifest_agent_memory(
-                        &manifest_request.realm,
-                        &manifest_request.identity,
-                        manifest_request.tier,
-                    )
-                    .await
-                {
-                    Ok(records) => response_value(
-                        response_id,
-                        Some(
-                            agent_memory_manifest_answer(
-                                identity_runtime,
-                                &manifest_request.realm,
-                                &records,
-                            )
-                            .await,
+                Ok(manifest_request) => {
+                    match agent_memory_manifest_answer(identity_runtime, manifest_request).await {
+                        Ok(answer) => response_value(response_id, Some(answer), None),
+                        Err(err) => response_value(
+                            response_id,
+                            None,
+                            Some(crate::rpc::agent_memory_rpc_error("manifest", err)),
                         ),
-                        None,
-                    ),
-                    Err(err) => response_value(
-                        response_id,
-                        None,
-                        Some(crate::rpc::agent_memory_rpc_error("manifest", err)),
-                    ),
-                },
+                    }
+                }
                 Err(err) => {
                     invalid_params(response_id, format!("Invalid params: {}", err.message()))
                 }

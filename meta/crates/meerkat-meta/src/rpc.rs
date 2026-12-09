@@ -69,6 +69,7 @@ use memory_methods::{
     parse_agent_memory_manifest_params, parse_agent_memory_recall_params,
     parse_agent_memory_remember_params, parse_agent_memory_update_params,
     parse_memory_index_params, parse_memory_query_params, parse_memory_stores_params,
+    with_review_by_applied,
 };
 use routing_delivery_methods::{
     RoutingDeliveryParamsError, parse_delivery_history_params, parse_delivery_send_params,
@@ -4373,10 +4374,19 @@ async fn handle_unified_rpc_json_inner(
                         jsonrpc: JSONRPC_VERSION.to_string(),
                         id: response_id,
                         result: Some(
-                            agent_memory_remember_answer(
+                            with_review_by_applied(
                                 identity_runtime,
                                 &remember_request.realm,
-                                &record,
+                                &remember_request.identity,
+                                &record.memory_id,
+                                remember_request.review_by,
+                                crate::memory::records::MemoryAuthor::Application,
+                                agent_memory_remember_answer(
+                                    identity_runtime,
+                                    &remember_request.realm,
+                                    &record,
+                                )
+                                .await,
                             )
                             .await,
                         ),
@@ -4542,7 +4552,18 @@ async fn handle_unified_rpc_json_inner(
                     Ok(revised) => JsonRpcResponse {
                         jsonrpc: JSONRPC_VERSION.to_string(),
                         id: response_id,
-                        result: Some(agent_memory_update_answer(&revised)),
+                        result: Some(
+                            with_review_by_applied(
+                                identity_runtime,
+                                &update_request.realm,
+                                &update_request.identity,
+                                &revised.memory_id,
+                                update_request.review_by,
+                                crate::memory::records::MemoryAuthor::Application,
+                                agent_memory_update_answer(&revised),
+                            )
+                            .await,
+                        ),
                         error: None,
                     },
                     Err(err) => JsonRpcResponse {
@@ -4659,34 +4680,22 @@ async fn handle_unified_rpc_json_inner(
                 agent_memory_params_for(for_the_launch_mob, identity_runtime, &request.params)
                     .await;
             match parse_agent_memory_manifest_params(&params) {
-                Ok(manifest_request) => match identity_runtime
-                    .manifest_agent_memory(
-                        &manifest_request.realm,
-                        &manifest_request.identity,
-                        manifest_request.tier,
-                    )
-                    .await
-                {
-                    Ok(records) => JsonRpcResponse {
-                        jsonrpc: JSONRPC_VERSION.to_string(),
-                        id: response_id,
-                        result: Some(
-                            agent_memory_manifest_answer(
-                                identity_runtime,
-                                &manifest_request.realm,
-                                &records,
-                            )
-                            .await,
-                        ),
-                        error: None,
-                    },
-                    Err(err) => JsonRpcResponse {
-                        jsonrpc: JSONRPC_VERSION.to_string(),
-                        id: response_id,
-                        result: None,
-                        error: Some(agent_memory_rpc_error("manifest", err)),
-                    },
-                },
+                Ok(manifest_request) => {
+                    match agent_memory_manifest_answer(identity_runtime, manifest_request).await {
+                        Ok(answer) => JsonRpcResponse {
+                            jsonrpc: JSONRPC_VERSION.to_string(),
+                            id: response_id,
+                            result: Some(answer),
+                            error: None,
+                        },
+                        Err(err) => JsonRpcResponse {
+                            jsonrpc: JSONRPC_VERSION.to_string(),
+                            id: response_id,
+                            result: None,
+                            error: Some(agent_memory_rpc_error("manifest", err)),
+                        },
+                    }
+                }
                 Err(err) => JsonRpcResponse {
                     jsonrpc: JSONRPC_VERSION.to_string(),
                     id: response_id,
@@ -10100,6 +10109,11 @@ pub(crate) mod mob_hosting_tests;
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod hosted_delivery_tests;
 
+/// Rows for a review-by time through the host's agent memory methods.
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod memory_review_by_tests;
+
 /// Test-only: the identity-first member fixtures of this module's tests, for
 /// the live rows that drive a stdio live method through the gateway's
 /// delivery-aware dispatch.
@@ -14582,7 +14596,7 @@ shell = true
     }
 
     /// One stdio call of `method` with `params`: the whole response.
-    async fn agent_memory_call(
+    pub(super) async fn agent_memory_call(
         runtime: &UnifiedRuntime,
         identity_ctx: &IdentityFirstContext,
         method: &str,
@@ -14603,7 +14617,7 @@ shell = true
     /// A runtime that serves the agent memory methods over a SQLite store
     /// under `temp_dir`, with `identity` registered: the runtime, the identity
     /// context of its stdio calls, and the store as the provider it was given.
-    async fn agent_memory_rig(
+    pub(super) async fn agent_memory_rig(
         temp_dir: &tempfile::TempDir,
         namespace: &str,
         identity: &str,

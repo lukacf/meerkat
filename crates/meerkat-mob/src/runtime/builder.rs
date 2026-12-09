@@ -15943,8 +15943,10 @@ async fn restore_resumed_member_body(
 
         // Typed observation FIRST: Active and Revivable both flow into the
         // resumed provisioning/revival transaction below; only a genuinely
-        // ABSENT session may trigger the replacement search, or the create
-        // of a seat's unborn session;
+        // ABSENT session may trigger the replacement search, and only a
+        // seat's unborn session is created: where the session is absent, or
+        // where nothing stands for it but what a failed first create of the
+        // seat left;
         // archived-but-not-revivable is a typed refusal (the transcript is
         // intact on disk; rotating to a replacement session would silently
         // abandon it).

@@ -511,7 +511,7 @@
           "REPO_MAPPING:rules_rust+,rules_cc rules_cc+",
           "REPO_MAPPING:rules_rust+,rules_rust rules_rust+",
           "FILE:@@//Cargo.lock c4f322a07259224da5a6aa431a62bd1af5eac0bc33028343c41400a00c449e51",
-          "FILE:@@//Cargo.toml 9c62a43d173295a121391a16c815a10fb99ba9323804ab47d02f1d0f20e96fa7",
+          "FILE:@@//Cargo.toml ed741caa96618c48c3342cfb82ce4c0353be4e6fc55feb34eb2fef73753b32c9",
           "FILE:@@//crates/meerkat/Cargo.toml 845be4aac2864154434d23ef3cdbec22e8e27bbd711e11d4eba21eedfad8b8b2",
           "FILE:@@//crates/meerkat-anthropic/Cargo.toml 4987b0d77b008da6a1e65425a75b73f7046ab9c368882d672b2503dbad0d8616",
           "FILE:@@//crates/meerkat-auth-core/Cargo.toml 63af0dc3a24fc584f09b6343b5fa37fa65eb8157ccc68768b8f3603a8e02e021",

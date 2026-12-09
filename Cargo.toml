@@ -235,6 +235,23 @@ opt-level = 0
 [profile.release-meta.package.meerkat-live]
 opt-level = 0
 
+# The memory index path builds at 3, the level Core's own release binaries
+# give it: the vector index (hnsw_rs), its distance kernels (anndists) and
+# meerkat-memory, which instantiates the index's generic insert and search
+# code. Measured on main at 951aa7fb49 in this profile: built alone, their
+# three rustc take 32 CPU seconds at 3 and 25 at 1, the largest of them
+# 0.5 GiB; with the memory store measured alone, building the index of a
+# scope of 10,000 rows or more takes 7 to 13% less time at 3, and finalizing
+# a compaction of 300 entries into a loaded scope 8 to 13% less.
+[profile.release-meta.package.hnsw_rs]
+opt-level = 3
+
+[profile.release-meta.package.anndists]
+opt-level = 3
+
+[profile.release-meta.package.meerkat-memory]
+opt-level = 3
+
 [workspace.lints.rust]
 unsafe_code = "deny"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(meerkat_internal_agent_factory_build)", "cfg(meerkat_internal_generated_authority_bridge)"] }

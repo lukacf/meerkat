@@ -98,6 +98,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   for the same work: about 30% less on a scripted workload of tool-call
   rounds, measured on x86_64 Linux. The other crates the release profile
   names keep their levels.
+- The published gateway binaries compile the memory index path at opt-level
+  3: the vector index (`hnsw_rs`), its distance kernels (`anndists`) and
+  `meerkat-memory`. Before, they were compiled at opt-level 1. Nothing
+  changes in an API, on the wire or in behaviour. With the memory store
+  measured alone on x86_64 Linux, building the index of a scope of 10,000
+  rows or more takes 7 to 13% less time, and finalizing a compaction of 300
+  entries into a scope whose index is loaded 8 to 13% less. A scope whose
+  index is not loaded is unaffected.
 
 ### Fixed
 

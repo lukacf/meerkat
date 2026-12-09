@@ -275,6 +275,9 @@ type NoticeObservationCache =
     BoundedProjectionCache<(String, String, String), RuntimeNoticeObservation>;
 type StatusUnknownRedrives =
     BTreeMap<(uuid::Uuid, String, String, String), tokio::sync::oneshot::Sender<()>>;
+/// By runtime key and session, the notice attempts (run and input) a
+/// session's passes read on a finalized input.
+type FinalizedNoticeAttempts = BTreeMap<(String, String), BTreeSet<(uuid::Uuid, uuid::Uuid)>>;
 
 /// Which console aggregator a value names among the aggregators of this
 /// process: one per registry of served runtimes (a policy view has its own).
@@ -328,9 +331,11 @@ struct AggregatorInner {
     event_tx: broadcast::Sender<ConsoleTimelineEvent>,
     active_session_backfills:
         tokio::sync::Mutex<BTreeMap<String, Option<AssistantHistoryRefreshReason>>>,
-    // Each targeted worker owns one key and at most one pending forced read.
-    // Pending targets retain the latest requested registration incarnation.
-    targeted_session_backfills: tokio::sync::Mutex<BTreeMap<String, Option<SessionBackfillTarget>>>,
+    // The passes of one session that events and sweeps ask for share one
+    // slot, forced or not: one runs (or waits after it), and at most one
+    // more is owed. The owed pass keeps the latest requested registration
+    // incarnation.
+    targeted_session_backfills: tokio::sync::Mutex<BTreeMap<String, Option<OwedSessionPass>>>,
     opportunistic_session_backfills: tokio::sync::Mutex<BTreeSet<String>>,
     // Coalesce live host observations independently of blocking history reads.
     // Keys and pending native targets contain no tool result or UI data.
@@ -364,6 +369,22 @@ struct AggregatorInner {
     // Retry intent is independent of the bounded projection cache. It grants
     // no absence authority; every retry rechecks fresh runtime observations.
     assistant_history_retries: std::sync::Mutex<BTreeSet<(uuid::Uuid, String, String, String)>>,
+    /// The notice attempts each session's passes read on a finalized input,
+    /// by runtime key and session ([`settled_notice_attempts_of`]). No later
+    /// read of such an attempt answers otherwise, so a pass asks its runtime
+    /// only about the session's other attempts: what a pass reads from the
+    /// runtime store follows the attempts still open, not every boundary
+    /// append the session ever took. A session's entry goes with its
+    /// runtime's registration, as the notice observations do (the runtime
+    /// registered next under the key may stand over another store), with
+    /// the timeline's frames when they are cleared, and at the discovery
+    /// sweep that finds no member of the registration holding the session
+    /// any more ([`forget_finalized_notice_attempts_of_ended_sessions`]).
+    /// The registration is read under this lock wherever something is kept
+    /// or dropped here for one, and every end of a registration leaves the
+    /// registry before it drops its entries here: nothing is kept for a
+    /// registration that has dropped them.
+    finalized_notice_attempts: std::sync::Mutex<FinalizedNoticeAttempts>,
     /// Retry keys with an armed status-unknown re-drive (one waiter per key):
     /// an idle member whose status read did not answer emits no event of its
     /// own, so its next typed change re-drives the retained retry instead of
@@ -1550,6 +1571,7 @@ impl MetaConsoleAggregator {
                     MemberProvenanceSearchCache::new(MEMBER_PROVENANCE_CACHE_LIMIT),
                 ),
                 assistant_history_retries: std::sync::Mutex::new(BTreeSet::new()),
+                finalized_notice_attempts: std::sync::Mutex::new(BTreeMap::new()),
                 status_unknown_redrives: std::sync::Mutex::new(BTreeMap::new()),
                 #[cfg(test)]
                 status_unknown_redrive_tasks: std::sync::Mutex::new(Vec::new()),
@@ -1682,6 +1704,7 @@ impl MetaConsoleAggregator {
                     MemberProvenanceSearchCache::new(MEMBER_PROVENANCE_CACHE_LIMIT),
                 ),
                 assistant_history_retries: std::sync::Mutex::new(BTreeSet::new()),
+                finalized_notice_attempts: std::sync::Mutex::new(BTreeMap::new()),
                 status_unknown_redrives: std::sync::Mutex::new(BTreeMap::new()),
                 #[cfg(test)]
                 status_unknown_redrive_tasks: std::sync::Mutex::new(Vec::new()),
@@ -2007,6 +2030,11 @@ impl MetaConsoleAggregator {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|(key, _, _), _| key != &runtime_key);
+        self.inner
+            .finalized_notice_attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(key, _), _| key != &runtime_key);
         // Registration replaces any prior runtime under this key, possibly
         // over a different durable store: an authority recorded against the
         // old runtime could equal the new runtime's and wrongly suppress its
@@ -2556,6 +2584,11 @@ impl MetaConsoleAggregator {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|(key, _, _), _| key != runtime_key);
+        self.inner
+            .finalized_notice_attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(key, _), _| key != runtime_key);
     }
 
     /// Unregister a runtime (issue #254 follow-up): removes the registry
@@ -2612,6 +2645,11 @@ impl MetaConsoleAggregator {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|(key, _, _), _| key != runtime_key);
+        self.inner
+            .finalized_notice_attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(key, _), _| key != runtime_key);
         if let Ok(mut shutdowns) = self.inner.live_projection_shutdowns.lock()
             && let Some(shutdown) = shutdowns.remove(runtime_key)
         {
@@ -3551,6 +3589,13 @@ impl MetaConsoleAggregator {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|_, _| false);
+        // The frames every kept attempt was read from are gone with the
+        // rest.
+        owner
+            .finalized_notice_attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         Ok(())
     }
 
@@ -8094,6 +8139,20 @@ async fn backfill_session_history(
         return Ok(());
     };
     let members = Box::pin(member_sources_for_entry(&entry)).await;
+    // The members this sweep lists are the ones a pass of the registration
+    // can be asked for, and each holds the session its pass would read: what
+    // earlier passes kept of any other session is kept for no pass.
+    let mut held = BTreeSet::new();
+    for resolved in &members {
+        if let Some(session_id) = resolved
+            .handle
+            .resolve_bridge_session_id_observation(&resolved.member.agent_identity)
+            .await
+        {
+            held.insert(session_id.to_string());
+        }
+    }
+    forget_finalized_notice_attempts_of_ended_sessions(&inner, &entry, &held);
     let mut targets = Vec::new();
     for resolved in members {
         // A member Core holds seated and not materialized in this process
@@ -8131,7 +8190,33 @@ async fn backfill_session_history(
             session_id,
         });
     }
-    backfill_session_history_targets(inner, targets, force_refresh).await
+    if force_refresh {
+        // A refresh of every session reads each one now and answers when
+        // all are read.
+        return backfill_session_history_targets(inner, targets, force_refresh).await;
+    }
+    // The discovery sweep and the sweep at a registration ask each session's
+    // slot for its pass: a session is not read beside a pass of it that is in
+    // flight or waiting, and a pass the console log changed under is run
+    // again by its slot, after its wait, not by the next sweep.
+    for target in targets {
+        spawn_sweep_session_pass(inner.clone(), target);
+    }
+    Ok(())
+}
+
+/// Ask the slot of `target`'s session for the pass a sweep makes of it
+/// ([`run_targeted_session_history_backfill`]): not forced.
+fn spawn_sweep_session_pass(inner: Arc<AggregatorInner>, target: SessionBackfillTarget) {
+    let activity = BackfillActivity::begin(&inner);
+    tokio::spawn(async move {
+        let _activity = activity;
+        let runtime_key = target.entry.runtime_key.clone();
+        if let Err(err) = run_targeted_session_history_backfill(inner, target, false).await {
+            tracing::warn!(runtime_key = %runtime_key, error = %err,
+                "console session-history backfill failed");
+        }
+    });
 }
 
 /// Whether a member's session history would be recorded under a
@@ -8264,12 +8349,10 @@ struct HistoryRestorationSearch {
     observed_through: u64,
 }
 
+#[cfg(test)]
 impl RuntimeNoticeObservation {
     fn attempt_strings(&self) -> BTreeSet<(String, String)> {
-        self.attempts
-            .iter()
-            .map(|(run, input)| (run.to_string(), input.to_string()))
-            .collect()
+        attempt_strings(&self.attempts)
     }
 }
 
@@ -8457,6 +8540,179 @@ fn apply_notice_snapshot(observation: &mut RuntimeNoticeObservation, frame: &Con
         .sum::<usize>()
         + (observation.canonical_frames.capacity() - observation.canonical_frames.len())
             * std::mem::size_of::<CanonicalHistoryFrame>();
+}
+
+/// The attempts of `observation` that are settled, as the session's runtime
+/// answers now.
+///
+/// The runtime reads every attempt it is asked about from its durable store
+/// ([`crate::mob_handle_runtime::SettledNoticeAttempts`]), so it is asked
+/// only about the attempts no earlier read of this registration found on a
+/// finalized input. Such an attempt reads settled for good, and is answered
+/// from what that read left here (`finalized_notice_attempts`): what a pass
+/// reads from the store follows the attempts still open, not every boundary
+/// append the session ever took.
+///
+/// What a read found finalized is kept only for a registration that is
+/// current when it is kept, and that is read while the lock on what is kept
+/// is held: a registration's end leaves the registry first and takes that
+/// lock to drop its entries after, so it drops whatever a pass kept for it,
+/// and a pass keeps nothing once it has.
+async fn settled_notice_attempts_of(
+    inner: &AggregatorInner,
+    entry: &RuntimeEntry,
+    session_id: &str,
+    observation: &RuntimeNoticeObservation,
+) -> BTreeSet<(String, String)> {
+    let key = (entry.runtime_key.clone(), session_id.to_string());
+    let mut settled = {
+        let mut finalized = inner
+            .finalized_notice_attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match finalized.get_mut(&key) {
+            Some(known) => {
+                // An attempt whose frame the log no longer holds is kept for
+                // no pass.
+                known.retain(|attempt| observation.attempts.contains(attempt));
+                known.clone()
+            }
+            None => BTreeSet::new(),
+        }
+    };
+    let open: BTreeSet<(uuid::Uuid, uuid::Uuid)> =
+        observation.attempts.difference(&settled).copied().collect();
+    if !open.is_empty() {
+        let read = entry
+            .runtime
+            .settled_notice_attempts(session_id, &open)
+            .await;
+        if !read.finalized.is_empty() {
+            let mut finalized = inner
+                .finalized_notice_attempts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if runtime_entry_is_current(inner, entry) {
+                #[cfg(test)]
+                finalized_attempt_keeps::reached(session_id);
+                finalized
+                    .entry(key)
+                    .or_default()
+                    .extend(read.finalized.iter().copied());
+            }
+        }
+        settled.extend(read.settled);
+    }
+    attempt_strings(&settled)
+}
+
+/// `attempts` as the pairs of strings a notice snapshot names them by.
+fn attempt_strings(attempts: &BTreeSet<(uuid::Uuid, uuid::Uuid)>) -> BTreeSet<(String, String)> {
+    attempts
+        .iter()
+        .map(|(run, input)| (run.to_string(), input.to_string()))
+        .collect()
+}
+
+/// Drop what the passes of `entry`'s registration kept of the sessions none
+/// of its members holds any more; `held` are the sessions its listed
+/// members hold now. A retired member's session, the one a member held
+/// before it was seated again, a forgotten identity's: no pass reads such a
+/// session again, so nothing else would drop what was kept of it. A session
+/// that is held again later (a nested mob whose listing failed and answers
+/// again) is asked about in full by its next pass, once.
+fn forget_finalized_notice_attempts_of_ended_sessions(
+    inner: &AggregatorInner,
+    entry: &RuntimeEntry,
+    held: &BTreeSet<String>,
+) {
+    let mut finalized = inner
+        .finalized_notice_attempts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A registration that ended dropped its own entries, and the one that
+    // holds the key now is not judged by this one's members.
+    if !runtime_entry_is_current(inner, entry) {
+        return;
+    }
+    finalized.retain(|(runtime_key, session_id), _| {
+        runtime_key != &entry.runtime_key || held.contains(session_id)
+    });
+}
+
+/// Test seam: how many attempts the passes of `runtime_key`'s registration
+/// keep as read finalized for `session_id`; none when they keep nothing for
+/// the session.
+#[cfg(test)]
+fn finalized_notice_attempts_kept(
+    inner: &AggregatorInner,
+    runtime_key: &str,
+    session_id: &str,
+) -> Option<usize> {
+    inner
+        .finalized_notice_attempts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(runtime_key.to_string(), session_id.to_string()))
+        .map(BTreeSet::len)
+}
+
+/// Test seam: what a row does at the moment a pass, having read its
+/// registration current, is about to keep what its read found finalized
+/// ([`settled_notice_attempts_of`]). The act runs once, on the thread of
+/// the pass.
+#[cfg(test)]
+mod finalized_attempt_keeps {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    type Act = Box<dyn FnOnce() + Send>;
+
+    static ACTS: LazyLock<Mutex<HashMap<String, Act>>> = LazyLock::new(Default::default);
+
+    /// Run `act` when a pass is next about to keep attempts of `session_id`.
+    pub(super) fn before_next_keep(session_id: &str, act: impl FnOnce() + Send + 'static) {
+        ACTS.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(session_id.to_string(), Box::new(act));
+    }
+
+    /// A pass is about to keep attempts of `session_id`.
+    pub(super) fn reached(session_id: &str) {
+        let act = ACTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(session_id);
+        if let Some(act) = act {
+            act();
+        }
+    }
+}
+
+/// Test seam: the sessions whose event passes keep their floor in a row.
+/// The passes of every other row's sessions run without one, so no row's
+/// timing follows how long its passes took.
+#[cfg(test)]
+mod session_pass_floors {
+    use std::collections::HashSet;
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    static KEPT: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+    /// Keep the floor between the event passes of `session_id`.
+    pub(super) fn keep_for(session_id: &str) {
+        KEPT.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(session_id.to_string());
+    }
+
+    /// Whether a row keeps the floor between the event passes of
+    /// `session_id`.
+    pub(super) fn kept_for(session_id: &str) -> bool {
+        KEPT.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(session_id)
+    }
 }
 
 async fn observe_runtime_notice_attempts(
@@ -8693,7 +8949,7 @@ async fn observe_runtime_notice_attempts_with_cache(
         observation.frontier_anchor = fallback_anchor;
     }
     if inner.store.history_prefix_revision().await? != prefix_revision {
-        return Err(std::io::Error::other(
+        return Err(HistoryPassRunAgain(
             "console history prefix changed during assistant history observation; retry required",
         )
         .into());
@@ -9937,10 +10193,8 @@ where
     if !runtime_entry_is_current(&inner, &entry) {
         return Ok(());
     }
-    let mut settled_attempts = entry
-        .runtime
-        .settled_notice_attempts(&session_id, &notice_observation.attempt_strings())
-        .await;
+    let mut settled_attempts =
+        settled_notice_attempts_of(&inner, &entry, &session_id, &notice_observation).await;
     // Only a failure-free pass may admit the pre-read authority: recording it
     // on a failure would suppress retries until the next commit.
     let mut completed_cleanly = true;
@@ -10063,10 +10317,8 @@ where
                 false,
             )
             .await?;
-            settled_attempts = entry
-                .runtime
-                .settled_notice_attempts(&session_id, &notice_observation.attempt_strings())
-                .await;
+            settled_attempts =
+                settled_notice_attempts_of(&inner, &entry, &session_id, &notice_observation).await;
             continue;
         }
         // An unsettled refresh (the member is not idle yet, e.g. a staged or
@@ -10152,10 +10404,8 @@ where
                 false,
             )
             .await?;
-            settled_attempts = entry
-                .runtime
-                .settled_notice_attempts(&session_id, &notice_observation.attempt_strings())
-                .await;
+            settled_attempts =
+                settled_notice_attempts_of(&inner, &entry, &session_id, &notice_observation).await;
             continue;
         }
         let mut mapped_history_cursors = BTreeSet::new();
@@ -10182,7 +10432,7 @@ where
                 )
                 .await?
                 {
-                    return Err(std::io::Error::other(
+                    return Err(HistoryPassRunAgain(
                         "console history prefix changed before assistant snapshot publication; retry required",
                     ).into());
                 }
@@ -10257,7 +10507,7 @@ where
                     )
                     .await?
                 {
-                    return Err(std::io::Error::other(
+                    return Err(HistoryPassRunAgain(
                         "assistant history snapshot lost its registration or prefix witness; retry required",
                     ).into());
                 }
@@ -10712,7 +10962,7 @@ fn spawn_session_history_backfill_target(
     let activity = BackfillActivity::begin(&inner);
     tokio::spawn(async move {
         let _activity = activity;
-        let active_key = targeted_session_history_active_key(&target, force_refresh);
+        let active_key = targeted_session_history_active_key(&target);
         let result =
             run_targeted_session_history_backfill(inner.clone(), target, force_refresh).await;
         if let Err(err) = result {
@@ -11096,12 +11346,131 @@ fn status_read_not_before(
         .filter(|not_before| *not_before > tokio::time::Instant::now())
 }
 
+/// The one pass a session's event passes owe after the pass in flight
+/// ([`run_targeted_session_history_backfill`]).
+struct OwedSessionPass {
+    /// The target of the newest request the pass answers.
+    target: SessionBackfillTarget,
+    /// Whether a request the pass answers was forced.
+    force_refresh: bool,
+}
+
+/// How many times its own duration a pass an event asked for keeps the
+/// next such pass of its session away ([`session_pass_floor`]).
+const SESSION_PASS_FLOOR_MULTIPLE: u32 = 4;
+/// The longest wait [`session_pass_floor`] answers: the interval of the
+/// discovery sweep. A discovery sweep that meets the slot in use asks
+/// nothing of it ([`run_targeted_session_history_backfill`]), so a session
+/// that changes without an event is read by the first such sweep that finds
+/// the slot free.
+const SESSION_PASS_FLOOR_LONGEST: Duration = SESSION_HISTORY_DISCOVERY_INTERVAL;
+
+/// How long after a pass of `session_id` that took `pass_took` the next
+/// pass of the session's slot waits: four times as long as that pass took,
+/// and no longer than the discovery interval. `pass_took` counts from the
+/// moment the pass took the slot, so it holds the wait for a pass permit
+/// and for the session's projection lock as well as the reads. While a
+/// pass takes no more than a quarter of the discovery interval (1.25
+/// seconds), a session whose events keep asking is read a fifth of the time
+/// at most; a longer pass waits the whole interval and no more, so its
+/// share grows with its length (two seconds of pass and five of wait are
+/// two sevenths). The floor spaces a session's passes: it bounds neither a
+/// processor's share nor the time a pass takes. A pass that the gates
+/// stopped took next to nothing and keeps the next one away for as little.
+fn session_pass_floor(session_id: &str, pass_took: Duration) -> Duration {
+    if !session_keeps_pass_floor(session_id) {
+        return Duration::ZERO;
+    }
+    pass_took
+        .saturating_mul(SESSION_PASS_FLOOR_MULTIPLE)
+        .min(SESSION_PASS_FLOOR_LONGEST)
+}
+
+/// Whether the event passes of `session_id` keep their floor: every
+/// session's do.
+#[cfg(not(test))]
+fn session_keeps_pass_floor(_session_id: &str) -> bool {
+    true
+}
+
+/// Whether the event passes of `session_id` keep their floor: in a row,
+/// only where the row asks for it ([`session_pass_floors`]).
+#[cfg(test)]
+fn session_keeps_pass_floor(session_id: &str) -> bool {
+    session_pass_floors::kept_for(session_id)
+}
+
+/// A session history pass that has to be run again: the console log
+/// changed under it (a connection other than this console's own committed
+/// to it between two of the pass's reads), so what the pass read is not one
+/// image of the log. Its text is what a deployment's logs show for such a
+/// pass.
+#[derive(Debug)]
+struct HistoryPassRunAgain(&'static str);
+
+impl std::fmt::Display for HistoryPassRunAgain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for HistoryPassRunAgain {}
+
+/// The least a pass that has to be run again waits
+/// ([`session_pass_wait`]).
+const SESSION_PASS_AGAIN_FIRST: Duration = Duration::from_millis(250);
+/// The most a pass that has to be run again waits: as long as a member's
+/// status stays unread after reads that did not answer
+/// ([`STATUS_UNKNOWN_BACKOFF_MAX`]).
+const SESSION_PASS_AGAIN_LONGEST: Duration = STATUS_UNKNOWN_BACKOFF_MAX;
+
+/// How long the slot of `session_id` waits after a pass that took
+/// `pass_took`, before it runs what is owed or is free: the floor
+/// ([`session_pass_floor`]), and after `again_in_a_row` passes in a row
+/// that have to be run again ([`HistoryPassRunAgain`]) the floor or a
+/// quarter of a second, whichever is longer, doubled for each such pass
+/// after the first, thirty seconds at most. A console log that another
+/// connection keeps committing to costs each session a pass per wait, not a
+/// pass per commit, and a session is read again thirty seconds after the
+/// commits stop at the latest.
+fn session_pass_wait(session_id: &str, pass_took: Duration, again_in_a_row: u32) -> Duration {
+    let floor = session_pass_floor(session_id, pass_took);
+    if again_in_a_row == 0 {
+        return floor;
+    }
+    floor
+        .max(SESSION_PASS_AGAIN_FIRST)
+        .saturating_mul(1 << again_in_a_row.saturating_sub(1).min(16))
+        .min(SESSION_PASS_AGAIN_LONGEST)
+}
+
+/// Run the pass that was asked of `target`'s session, in the session's one
+/// slot.
+///
+/// Every pass of one session shares the slot, forced or not: the pass a
+/// console event of its member asks, the re-drive of a pass that found its
+/// member unsettled or its boundary moved, the first pass of a session, the
+/// pass a read of its member's newest timeline page asks (a person's read
+/// in the Console included), and the pass a sweep makes of it (the
+/// discovery sweep, the sweep at a registration). While one runs,
+/// or waits after it ([`session_pass_wait`]), a request is answered by the
+/// one pass after it, which is forced when any request it answers was. A
+/// request that is neither forced nor asks the settled read is not kept
+/// while the slot is in use, as it was not kept while a pass was in
+/// flight: the pass in flight reads for it, and what changes after that
+/// pass has read is asked again by the next discovery sweep.
+/// A pass the console log changed under ([`HistoryPassRunAgain`]) is run
+/// again by the slot after its wait, and said in the log each time. Only a
+/// refresh of every session that a host calls
+/// ([`MetaConsoleAggregator::refresh_session_history`]) reads outside the
+/// slots, each session once.
 async fn run_targeted_session_history_backfill(
     inner: Arc<AggregatorInner>,
     mut target: SessionBackfillTarget,
-    force_refresh: bool,
+    mut force_refresh: bool,
 ) -> ConsoleLogResult<()> {
-    let active_key = targeted_session_history_active_key(&target, force_refresh);
+    let active_key = targeted_session_history_active_key(&target);
+    let session_id = target.session_id.clone();
     {
         let mut active = inner.targeted_session_backfills.lock().await;
         // Check while admitting under the scheduler lock: an old request must
@@ -11125,17 +11494,26 @@ async fn run_targeted_session_history_backfill(
         match active.entry(active_key.clone()) {
             std::collections::btree_map::Entry::Occupied(mut entry) => {
                 if force_refresh || target.assistant_refresh.permits_session(&target.session_id) {
+                    let owed = entry.get_mut();
                     if !target.assistant_refresh.permits_session(&target.session_id)
-                        && let Some(previous) = entry.get().as_ref()
-                        && previous.entry.registration_id == target.entry.registration_id
-                        && previous.record.identity == target.record.identity
+                        && let Some(previous) = owed.as_ref()
+                        && previous.target.entry.registration_id == target.entry.registration_id
+                        && previous.target.record.identity == target.record.identity
                         && previous
+                            .target
                             .assistant_refresh
                             .permits_session(&target.session_id)
                     {
-                        target.assistant_refresh = previous.assistant_refresh.clone();
+                        target.assistant_refresh = previous.target.assistant_refresh.clone();
                     }
-                    entry.insert(Some(target));
+                    // The pass that answers a forced request is forced,
+                    // whatever is asked after it.
+                    let force_refresh =
+                        force_refresh || owed.as_ref().is_some_and(|pass| pass.force_refresh);
+                    *owed = Some(OwedSessionPass {
+                        target,
+                        force_refresh,
+                    });
                 }
                 return Ok(());
             }
@@ -11145,18 +11523,61 @@ async fn run_targeted_session_history_backfill(
         }
     }
     let mut first_error = None;
+    // The passes of this slot in a row that have to be run again.
+    let mut again_in_a_row: u32 = 0;
     loop {
-        if let Err(error) = backfill_one_session_history(inner.clone(), target, force_refresh).await
-            && first_error.is_none()
-        {
-            first_error = Some(error);
+        let started = tokio::time::Instant::now();
+        // Kept to run the pass again if the console log changes under it.
+        let again = session_keeps_pass_floor(&session_id).then(|| target.clone());
+        let run_again =
+            match backfill_one_session_history(inner.clone(), target, force_refresh).await {
+                Ok(()) => None,
+                Err(error) => {
+                    match again.filter(|_| error.downcast_ref::<HistoryPassRunAgain>().is_some()) {
+                        Some(again) => {
+                            // Said here, once for each such pass: the slot
+                            // runs it again and does not answer it as failed.
+                            tracing::warn!(
+                                active_key = %active_key,
+                                error = %error,
+                                "console targeted session-history backfill failed"
+                            );
+                            Some(again)
+                        }
+                        None => {
+                            if first_error.is_none() {
+                                first_error = Some(error);
+                            }
+                            None
+                        }
+                    }
+                }
+            };
+        again_in_a_row = if run_again.is_some() {
+            again_in_a_row.saturating_add(1)
+        } else {
+            0
+        };
+        // The slot is held through the wait: what is asked meanwhile is
+        // owed, and the pass that answers it starts when the wait ends.
+        let wait = session_pass_wait(&session_id, started.elapsed(), again_in_a_row);
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
         }
         let mut active = inner.targeted_session_backfills.lock().await;
-        if let Some(pending) = active.get_mut(&active_key).and_then(Option::take) {
-            target = pending;
-            // A burst during this pass requests one trailing forced read. New
+        if let Some(owed) = active.get_mut(&active_key).and_then(Option::take) {
+            target = owed.target;
+            // A pass that is run again is asked as it was, whatever else is
+            // owed.
+            force_refresh = owed.force_refresh || (run_again.is_some() && force_refresh);
+            // A burst during this pass requests one trailing read. New
             // triggers during that read can request another, without polling
             // or retaining one job per trigger.
+            drop(active);
+            continue;
+        }
+        if let Some(again) = run_again {
+            target = again;
             drop(active);
             continue;
         }
@@ -11165,13 +11586,11 @@ async fn run_targeted_session_history_backfill(
     }
 }
 
-fn targeted_session_history_active_key(
-    target: &SessionBackfillTarget,
-    force_refresh: bool,
-) -> String {
-    let mode = if force_refresh { "force" } else { "refresh" };
+/// The key of the one slot the passes events ask of `target`'s session
+/// share ([`run_targeted_session_history_backfill`]).
+fn targeted_session_history_active_key(target: &SessionBackfillTarget) -> String {
     format!(
-        "{}:session-history:{}:{mode}",
+        "{}:session-history:{}",
         target.entry.runtime_key, target.session_id
     )
 }
@@ -23759,7 +24178,7 @@ comms = true
             .insert(entry.runtime_key.clone(), entry.clone());
         let mut target = registration_test_target(entry, &session);
         target.assistant_refresh = AssistantHistoryRefreshReason::PositiveOnly;
-        let key = targeted_session_history_active_key(&target, true);
+        let key = targeted_session_history_active_key(&target);
         let gate = HistoryReadGate::new();
         service.script_history([
             ScriptedHistoryRead {
@@ -23799,6 +24218,7 @@ comms = true
                 .get(&key)
                 .and_then(Option::as_ref)
                 .is_some_and(|pending| pending
+                    .target
                     .assistant_refresh
                     .permits_session(&session.to_string())),
             "a later positive-only trigger must preserve the queued negative reconciliation request"

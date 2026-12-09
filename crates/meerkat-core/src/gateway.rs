@@ -40,8 +40,10 @@ fn next_execution_authority_id() -> u64 {
 /// Each composed child listed once per listing.
 ///
 /// A listing is one synchronous computation of a composing dispatcher's
-/// catalog: it starts at the outermost [`ToolGateway::live_catalog_for_dispatcher`]
-/// call on this thread and ends when that call returns. Inside it, a child
+/// catalog or routing search: it starts at the outermost such computation on
+/// this thread (a gateway's or dynamic composite's catalog, a dynamic
+/// composite's routing or declaration search, or one child's listing) and
+/// ends when that returns. Inside it, a child
 /// that was already listed is answered with what it listed, so a composing
 /// child asked for both its catalog and its list does not list its own
 /// children twice, and the asks of one call grow with the composed levels by
@@ -53,6 +55,17 @@ fn next_execution_authority_id() -> u64 {
 /// resolution, the next call) sees what each child lists then. The record
 /// holds a reference to each child it names, so no other dispatcher can take
 /// a recorded child's address while the listing lasts.
+///
+/// Why a record of one listing and not one ask of each child: a child that
+/// is not exact gives two answers a composition needs, its catalog (the
+/// execution contracts it states) and its list (the names it offers), and a
+/// composing child computes each of them from its own children. No single
+/// ask of the trait returns both, so the second answer would list the
+/// grandchildren again; the record lets it reuse what the first listed. A
+/// method that returns both in one pass would replace the record.
+///
+/// A listing is one synchronous call on one thread: no listing path awaits,
+/// and the record is never borrowed while a child is called.
 mod listing_once {
     use crate::AgentToolDispatcher;
     use crate::tool_catalog::ToolCatalogEntry;
@@ -76,29 +89,45 @@ mod listing_once {
     }
 
     /// Open while a child is being listed; the outermost one ends the listing.
+    /// `None` when the thread's record is gone (the thread is ending): that
+    /// listing then lists every child without a record.
     struct Open;
 
     impl Open {
-        fn enter() -> Self {
-            LISTING.with(|listing| listing.borrow_mut().depth += 1);
-            Self
+        fn enter() -> Option<Self> {
+            LISTING
+                .try_with(|listing| listing.borrow_mut().depth += 1)
+                .ok()
+                .map(|()| Self)
         }
     }
 
     impl Drop for Open {
         fn drop(&mut self) {
-            let ended = LISTING.with(|listing| {
-                let mut listing = listing.borrow_mut();
-                listing.depth = listing.depth.saturating_sub(1);
-                if listing.depth == 0 {
-                    std::mem::take(&mut listing.listed)
-                } else {
-                    Vec::new()
-                }
-            });
+            let ended = LISTING
+                .try_with(|listing| {
+                    let mut listing = listing.borrow_mut();
+                    listing.depth = listing.depth.saturating_sub(1);
+                    if listing.depth == 0 {
+                        std::mem::take(&mut listing.listed)
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .unwrap_or_default();
             // The children are released after the record's borrow ends.
             drop(ended);
         }
+    }
+
+    /// Run `listing` as one listing: every child it lists, at any depth and
+    /// however often it is reached, is listed once, and the record ends when
+    /// `listing` returns or unwinds (unless an outer listing is open).
+    pub(super) fn within<R>(listing: impl FnOnce() -> R) -> R {
+        let open = Open::enter();
+        let result = listing();
+        drop(open);
+        result
     }
 
     /// What `child` lists in the current listing, listing it with `list`
@@ -107,25 +136,33 @@ mod listing_once {
         child: &Arc<dyn AgentToolDispatcher>,
         list: fn(&dyn AgentToolDispatcher) -> Arc<[ToolCatalogEntry]>,
     ) -> Arc<[ToolCatalogEntry]> {
-        let recorded = LISTING.with(|listing| {
-            listing
-                .borrow()
-                .listed
-                .iter()
-                .find(|(listed, _)| std::ptr::addr_eq(Arc::as_ptr(listed), Arc::as_ptr(child)))
-                .map(|(_, entries)| Arc::clone(entries))
-        });
+        let recorded = LISTING
+            .try_with(|listing| {
+                listing
+                    .borrow()
+                    .listed
+                    .iter()
+                    .find(|(listed, _)| std::ptr::addr_eq(Arc::as_ptr(listed), Arc::as_ptr(child)))
+                    .map(|(_, entries)| Arc::clone(entries))
+            })
+            .ok()
+            .flatten();
         if let Some(entries) = recorded {
             return entries;
         }
-        let _open = Open::enter();
+        let Some(open) = Open::enter() else {
+            return list(child.as_ref());
+        };
         let entries = list(child.as_ref());
-        LISTING.with(|listing| {
+        // When the thread's record is gone there is nothing to record into;
+        // the listing is already right without it.
+        let _ = LISTING.try_with(|listing| {
             listing
                 .borrow_mut()
                 .listed
                 .push((Arc::clone(child), Arc::clone(&entries)));
         });
+        drop(open);
         entries
     }
 }
@@ -744,24 +781,28 @@ impl AgentToolDispatcher for ToolGateway {
     }
 
     fn tool_catalog(&self) -> Arc<[ToolCatalogEntry]> {
-        let mut seen = std::collections::HashSet::new();
-        let mut result = Vec::new();
-        for (entry_index, entry) in self.entries.iter().enumerate() {
-            for catalog_entry in Self::live_catalog_for_dispatcher(&entry.dispatcher).iter() {
-                // Build-known names are listed only from their recorded owner;
-                // the typed routing table — not catalog iteration order — owns
-                // which dispatcher's entry represents the name.
-                if let Some(&owner_index) = self.routing.get(catalog_entry.tool.name.as_str())
-                    && owner_index != entry_index
-                {
-                    continue;
-                }
-                if seen.insert(catalog_entry.tool.name.clone()) {
-                    result.push(catalog_entry.clone());
+        // One listing: a child reached through more than one entry is
+        // listed once.
+        listing_once::within(|| {
+            let mut seen = std::collections::HashSet::new();
+            let mut result = Vec::new();
+            for (entry_index, entry) in self.entries.iter().enumerate() {
+                for catalog_entry in Self::live_catalog_for_dispatcher(&entry.dispatcher).iter() {
+                    // Build-known names are listed only from their recorded
+                    // owner; the typed routing table, not catalog iteration
+                    // order, owns which dispatcher's entry represents the name.
+                    if let Some(&owner_index) = self.routing.get(catalog_entry.tool.name.as_str())
+                        && owner_index != entry_index
+                    {
+                        continue;
+                    }
+                    if seen.insert(catalog_entry.tool.name.clone()) {
+                        result.push(catalog_entry.clone());
+                    }
                 }
             }
-        }
-        result.into()
+            result.into()
+        })
     }
 
     fn capabilities(&self) -> crate::agent::DispatcherCapabilities {
@@ -1003,35 +1044,43 @@ impl DynamicToolComposite {
     /// The single dispatcher that surfaces `name`, regardless of whether it is
     /// currently callable. `None` when none or several surface it.
     fn declaring_owner(&self, name: &str) -> Option<&dyn AgentToolDispatcher> {
-        let mut owner: Option<&dyn AgentToolDispatcher> = None;
-        for dispatcher in &self.dispatchers {
-            if matches!(
-                Self::entry_routing(dispatcher, name),
-                EntryRouting::NotSurfaced
-            ) {
-                continue;
+        // One listing for the whole search.
+        listing_once::within(|| {
+            let mut owner: Option<&dyn AgentToolDispatcher> = None;
+            for dispatcher in &self.dispatchers {
+                if matches!(
+                    Self::entry_routing(dispatcher, name),
+                    EntryRouting::NotSurfaced
+                ) {
+                    continue;
+                }
+                if owner.is_some() {
+                    return None;
+                }
+                owner = Some(dispatcher.as_ref());
             }
-            if owner.is_some() {
-                return None;
-            }
-            owner = Some(dispatcher.as_ref());
-        }
-        owner
+            owner
+        })
     }
 
     fn resolve_live_routing(&self, name: &str) -> Result<DynamicRouting<'_>, ToolError> {
-        let mut surfaced: Option<(usize, &dyn AgentToolDispatcher, EntryRouting)> = None;
-        for (owner_index, dispatcher) in self.dispatchers.iter().enumerate() {
-            match Self::entry_routing(dispatcher, name) {
-                EntryRouting::NotSurfaced => {}
-                routing => {
-                    if surfaced.is_some() {
-                        return Err(Self::duplicate_tool_error(name));
+        // One listing for the whole search; it ends before the caller reads
+        // the owner's fingerprint.
+        let surfaced = listing_once::within(|| {
+            let mut surfaced: Option<(usize, &dyn AgentToolDispatcher, EntryRouting)> = None;
+            for (owner_index, dispatcher) in self.dispatchers.iter().enumerate() {
+                match Self::entry_routing(dispatcher, name) {
+                    EntryRouting::NotSurfaced => {}
+                    routing => {
+                        if surfaced.is_some() {
+                            return Err(Self::duplicate_tool_error(name));
+                        }
+                        surfaced = Some((owner_index, dispatcher.as_ref(), routing));
                     }
-                    surfaced = Some((owner_index, dispatcher.as_ref(), routing));
                 }
             }
-        }
+            Ok(surfaced)
+        })?;
         Ok(match surfaced {
             Some((owner_index, dispatcher, EntryRouting::Callable)) => {
                 DynamicRouting::Dispatch(owner_index, dispatcher)
@@ -1044,12 +1093,16 @@ impl DynamicToolComposite {
     fn catalog_entries(&self) -> Vec<ToolCatalogEntry> {
         let mut counts: HashMap<ToolName, usize> = HashMap::new();
         let mut result = Vec::new();
-        for dispatcher in &self.dispatchers {
-            for entry in Self::live_catalog_for_dispatcher(dispatcher).iter() {
-                *counts.entry(entry.tool.name.clone()).or_default() += 1;
-                result.push(entry.clone());
+        // One listing: a child reached through more than one of this
+        // composite's children is listed once.
+        listing_once::within(|| {
+            for dispatcher in &self.dispatchers {
+                for entry in Self::live_catalog_for_dispatcher(dispatcher).iter() {
+                    *counts.entry(entry.tool.name.clone()).or_default() += 1;
+                    result.push(entry.clone());
+                }
             }
-        }
+        });
         if counts.values().any(|count| *count > 1) {
             self.warn_of_shared_names(&result, &counts);
         }
@@ -2566,6 +2619,59 @@ mod tests {
             ["first", "inner_tool", "outer_tool", "second"]
         );
         assert_eq!(source.listings.load(Ordering::SeqCst), per_listing);
+    }
+
+    /// The record knows a child by the child itself, not by what it lists:
+    /// two children equal in content are each asked, and a child reached
+    /// twice in one listing (once below a composed level and once directly)
+    /// is asked as if it were reached once.
+    #[test]
+    fn a_listing_tells_equal_children_apart_and_asks_a_shared_child_once() {
+        let counted = |names: &[&str]| {
+            Arc::new(CountedInexactSource {
+                inner: MutableMockDispatcher::new("source", names),
+                listings: std::sync::atomic::AtomicUsize::new(0),
+                panic_next: AtomicBool::new(false),
+            })
+        };
+
+        let first = counted(&["same"]);
+        let second = counted(&["same"]);
+        let side_by_side = DynamicToolComposite::new(vec![
+            Arc::clone(&first) as Arc<dyn AgentToolDispatcher>,
+            Arc::clone(&second) as Arc<dyn AgentToolDispatcher>,
+            Arc::new(MockDispatcher::new("other", &["other_tool"])),
+        ]);
+        let outer = DynamicToolComposite::new(vec![Arc::new(side_by_side)]);
+        // Both list `same`, so neither offers it, as before.
+        assert_eq!(listed_names(&outer.tool_catalog()), ["other_tool"]);
+        let (first_asks, second_asks) = (
+            first.listings.load(Ordering::SeqCst),
+            second.listings.load(Ordering::SeqCst),
+        );
+        assert!(first_asks >= 1 && first_asks == second_asks);
+
+        let shared = counted(&["shared_tool"]);
+        let lone = counted(&["lone_tool"]);
+        let below = DynamicToolComposite::new(vec![
+            Arc::clone(&shared) as Arc<dyn AgentToolDispatcher>,
+            Arc::new(MockDispatcher::new("below", &["below_tool"])),
+        ]);
+        let twice = DynamicToolComposite::new(vec![
+            Arc::new(below) as Arc<dyn AgentToolDispatcher>,
+            Arc::clone(&shared) as Arc<dyn AgentToolDispatcher>,
+        ]);
+        let once = DynamicToolComposite::new(vec![Arc::new(DynamicToolComposite::new(vec![
+            Arc::clone(&lone) as Arc<dyn AgentToolDispatcher>,
+            Arc::new(MockDispatcher::new("below", &["below_tool"])),
+        ])) as Arc<dyn AgentToolDispatcher>]);
+        let _ = twice.tool_catalog();
+        let _ = once.tool_catalog();
+        assert_eq!(
+            shared.listings.load(Ordering::SeqCst),
+            lone.listings.load(Ordering::SeqCst),
+            "a child reached twice in one listing is asked as often as a child reached once"
+        );
     }
 
     #[test]

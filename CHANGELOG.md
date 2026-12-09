@@ -931,20 +931,20 @@ them.
   `NotExternallyAddressable` for missing external or peer-only internal
   delivery, with `StaleSessionBinding` reserved for the remaining stale-session
   cases.
-- One tool call no longer costs more with every tool surface a member
-  carries. Since 0.9.20, when one of an agent's tool sources did not declare
-  its catalogue exact (the default for a host's own `AgentToolDispatcher`),
-  each composed level asked the levels below it twice for their tools, so
-  the work of one call (builtin or external) doubled with every surface
-  added above it (comms, schedule, WorkGraph, memory, mob and host tools):
-  a host whose dispatcher builds its list on each request saw it asked tens
-  of thousands of times for a single call. Each composed level now lists
-  each source below it once per listing, so the cost grows by a fixed amount
-  per level, and the builtin tool set lists its external tools once per
-  catalogue instead of once per external tool name. What is listed, which
-  source wins a name and every refusal are unchanged. A host can still
-  lower its own share by declaring its catalogue exact and answering it
-  without rebuilding.
+- One tool call, and the building of an agent, no longer cost more with
+  every tool surface a member carries. Since 0.9.20, and in 0.9.21, when
+  one of an agent's tool sources did not declare its catalogue exact, the
+  work for one tool call (builtin or external) and for building the agent
+  doubled with every tool surface composed above that source (comms,
+  schedule, WorkGraph, memory, mob and host tools). Every member with the
+  mob tools was such a member, because the mob operator tools do not
+  declare an exact catalogue. A host with its own `AgentToolDispatcher`
+  that builds its list on each request saw that list built many thousands
+  of times for one call. Each source is now listed once per listing, so the
+  work grows by a fixed amount per surface, and the builtin tool set lists
+  its external tools once per catalogue instead of once per external tool
+  name. What is listed, which source wins a name and every refusal are
+  unchanged.
 - Comms: a listener that authenticates its peers checks a received frame
   before it decodes it. Peer authentication is the default
   (`require_peer_auth`), so a deployment that configures nothing has this

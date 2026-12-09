@@ -349,3 +349,241 @@ fn the_builtin_composite_lists_its_external_side_a_bounded_number_of_times() {
         );
     }
 }
+
+/// A source whose list can be replaced and that can be told to panic at its
+/// next list.
+struct ChangingSource {
+    exact: bool,
+    names: std::sync::Mutex<Vec<String>>,
+    panic_next: std::sync::atomic::AtomicBool,
+}
+
+impl ChangingSource {
+    fn new(exact: bool, names: &[&str]) -> Arc<Self> {
+        Arc::new(Self {
+            exact,
+            names: std::sync::Mutex::new(names.iter().map(|name| name.to_string()).collect()),
+            panic_next: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn set(&self, names: &[&str]) {
+        *self.names.lock().unwrap() = names.iter().map(|name| name.to_string()).collect();
+    }
+
+    fn panic_at_the_next_list(&self) {
+        self.panic_next.store(true, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl AgentToolDispatcher for ChangingSource {
+    fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+        assert!(
+            !self.panic_next.swap(false, Ordering::SeqCst),
+            "a source fails inside its listing"
+        );
+        self.names
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|name| {
+                Arc::new(ToolDef::new(
+                    name.as_str(),
+                    "a changing tool",
+                    object_schema(),
+                ))
+            })
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    fn tool_catalog_capabilities(&self) -> ToolCatalogCapabilities {
+        ToolCatalogCapabilities {
+            exact_catalog: self.exact,
+            may_require_catalog_control_plane: false,
+        }
+    }
+
+    fn tool_catalog(&self) -> Arc<[ToolCatalogEntry]> {
+        self.tools()
+            .iter()
+            .map(|tool| ToolCatalogEntry::session_inline(Arc::clone(tool), true))
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    async fn dispatch(&self, call: ToolCallView<'_>) -> Result<ToolDispatchOutcome, ToolError> {
+        Ok(ToolResult::new(call.id.to_string(), "{}".to_string(), false).into())
+    }
+}
+
+fn changing_names(root: &Arc<dyn AgentToolDispatcher>) -> Vec<String> {
+    root.tool_catalog()
+        .iter()
+        .map(|entry| entry.tool.name.to_string())
+        .filter(|name| name.starts_with("x_") || name.starts_with("y_") || name.starts_with("s_"))
+        .collect()
+}
+
+/// Nothing of a listing is kept after it: no reference to a source, also
+/// when a source panics inside the listing, and every later listing sees
+/// what each source lists then. A record that outlived its listing, or a
+/// panic that left it open, would serve a source's old list to the next
+/// call.
+#[test]
+fn nothing_of_a_listing_is_kept_after_it() {
+    for exact in [false, true] {
+        for shape in [
+            "dynamic over dynamic",
+            "dynamic over the builtins",
+            "gateway over dynamic",
+        ] {
+            let x = ChangingSource::new(exact, &["x_one", "x_two"]);
+            let y = ChangingSource::new(exact, &["y_one"]);
+            let s = ChangingSource::new(true, &["s_one"]);
+            let project = TempDir::new().expect("temp project root");
+            let inner: Arc<dyn AgentToolDispatcher> = Arc::new(DynamicToolComposite::new(vec![
+                x.clone() as Arc<dyn AgentToolDispatcher>,
+                y.clone(),
+            ]));
+            let below: Arc<dyn AgentToolDispatcher> = match shape {
+                "dynamic over the builtins" => Arc::new(
+                    CompositeDispatcher::new(
+                        Arc::new(MemoryTaskStore::new()),
+                        &BuiltinToolConfig::default(),
+                        Some(project.path().to_path_buf()),
+                        None,
+                        Some(Arc::clone(&inner)),
+                        None,
+                    )
+                    .expect("composite builds"),
+                ),
+                _ => Arc::clone(&inner),
+            };
+            let root: Arc<dyn AgentToolDispatcher> = match shape {
+                "gateway over dynamic" => Arc::new(
+                    meerkat_core::ToolGateway::new(
+                        Arc::clone(&below),
+                        Some(s.clone() as Arc<dyn AgentToolDispatcher>),
+                    )
+                    .expect("gateway builds"),
+                ),
+                _ => Arc::new(DynamicToolComposite::new(vec![
+                    Arc::clone(&below),
+                    s.clone() as Arc<dyn AgentToolDispatcher>,
+                ])),
+            };
+            let label = format!("exact {exact}, {shape}");
+            let references = || {
+                (
+                    Arc::strong_count(&x),
+                    Arc::strong_count(&y),
+                    Arc::strong_count(&s),
+                    Arc::strong_count(&inner),
+                    Arc::strong_count(&below),
+                )
+            };
+            let before = references();
+
+            let first = changing_names(&root);
+            let _ = root.tools();
+            let _ = root.execution_binding_fingerprint("x_one");
+            assert!(first.contains(&"x_one".to_string()), "{label}: {first:?}");
+            assert_eq!(references(), before, "{label}: a listing kept a reference");
+
+            y.panic_at_the_next_list();
+            let panicked =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| root.tool_catalog()))
+                    .is_err();
+            assert!(panicked, "{label}: the source's panic passes through");
+            assert_eq!(
+                references(),
+                before,
+                "{label}: a listing that panicked kept a reference"
+            );
+
+            let after_panic = changing_names(&root);
+            x.set(&["x_three"]);
+            let after_change = changing_names(&root);
+            y.set(&["y_two", "y_three"]);
+            let after_second_change = changing_names(&root);
+            assert!(after_panic.contains(&"x_one".to_string()), "{label}");
+            assert!(after_change.contains(&"x_three".to_string()), "{label}");
+            assert!(!after_change.contains(&"x_one".to_string()), "{label}");
+            assert!(
+                after_second_change.contains(&"y_three".to_string()),
+                "{label}"
+            );
+            assert!(
+                !after_second_change.contains(&"y_one".to_string()),
+                "{label}"
+            );
+            assert_eq!(
+                references(),
+                before,
+                "{label}: a later listing kept a reference"
+            );
+
+            y.panic_at_the_next_list();
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                root.execution_binding_fingerprint("x_three").is_ok()
+            }))
+            .is_err();
+            x.set(&["x_four"]);
+            let last = changing_names(&root);
+            assert!(
+                panicked,
+                "{label}: the fingerprint read's panic passes through"
+            );
+            assert!(last.contains(&"x_four".to_string()), "{label}: {last:?}");
+            assert!(!last.contains(&"x_three".to_string()), "{label}: {last:?}");
+            assert_eq!(
+                references(),
+                before,
+                "{label}: the last listing kept a reference"
+            );
+        }
+    }
+
+    // Four threads list one composition at once: each sees whole lists, and
+    // nothing is kept after them.
+    let x = ChangingSource::new(false, &["x_one", "x_two"]);
+    let y = ChangingSource::new(false, &["y_one"]);
+    let inner: Arc<dyn AgentToolDispatcher> = Arc::new(DynamicToolComposite::new(vec![
+        x.clone() as Arc<dyn AgentToolDispatcher>,
+        y.clone(),
+    ]));
+    let root: Arc<dyn AgentToolDispatcher> = Arc::new(DynamicToolComposite::new(vec![
+        Arc::clone(&inner),
+        ChangingSource::new(true, &["s_one"]) as Arc<dyn AgentToolDispatcher>,
+    ]));
+    let before = (
+        Arc::strong_count(&x),
+        Arc::strong_count(&y),
+        Arc::strong_count(&inner),
+    );
+    let threads = (0..4)
+        .map(|_| {
+            let root = Arc::clone(&root);
+            std::thread::spawn(move || {
+                (0..500)
+                    .filter(|_| changing_names(&root).len() == 4)
+                    .count()
+            })
+        })
+        .collect::<Vec<_>>();
+    let whole = threads
+        .into_iter()
+        .map(|thread| thread.join().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(whole, vec![500, 500, 500, 500]);
+    assert_eq!(
+        (
+            Arc::strong_count(&x),
+            Arc::strong_count(&y),
+            Arc::strong_count(&inner)
+        ),
+        before
+    );
+}

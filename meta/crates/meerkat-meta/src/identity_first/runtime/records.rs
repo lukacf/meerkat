@@ -105,6 +105,23 @@ pub(super) fn unix_ms_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// What an identity runtime remembers of the tool records it wrote for one
+/// identity ([`IdentityRuntime::write_tools_read_at`]).
+#[derive(Debug, Default)]
+pub(super) struct WrittenTools {
+    /// How many times what was remembered was dropped
+    /// ([`IdentityRuntime::forget_written_tools`]).
+    drops: u64,
+    /// The record last written from tools read since the latest drop.
+    record: Option<IdentityToolRecord>,
+}
+
+/// When the tools of an identity's member were read, or are about to be
+/// ([`IdentityRuntime::tools_read_mark`]): a record written from them is
+/// remembered only when nothing was dropped for the identity since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ToolsReadMark(u64);
+
 /// How a bounded wait for a member's session ended ([`answer_within`]).
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum SessionAnswer<T> {
@@ -219,14 +236,47 @@ impl IdentityRuntime {
 
     /// Record the visible tools of `identity`'s member as of the build Core
     /// just reported: the next build replaces the record, and a read never
-    /// does. A failed write is logged; the record stays as it was.
+    /// does. With `remember`, the record may be remembered as what the
+    /// member offers ([`Self::write_tools_read_at`]): Core read the tools
+    /// right before it reported them. A caller that cannot place that read
+    /// passes `false`, and the record is written and not remembered: the
+    /// report of a build held for unpublished tools, and a report that may
+    /// be an earlier build's. A failed write is logged; the record stays as
+    /// it was.
     pub(crate) async fn record_built_tools(
         &self,
         identity: &AgentIdentity,
         session_id: &SessionId,
         tools: Vec<String>,
+        remember: bool,
     ) {
-        if let Err(error) = self.write_built_tools(identity, session_id, tools).await {
+        let read_at = remember.then(|| self.tools_read_mark(identity));
+        self.record_tools(identity, session_id, tools, read_at)
+            .await;
+    }
+
+    /// Record `tools`, read from `identity`'s member on `session_id` at
+    /// `read_at`, as [`Self::record_built_tools`] records a report's
+    /// ([`Self::write_tools_read_at`]).
+    pub(crate) async fn record_tools_read_at(
+        &self,
+        identity: &AgentIdentity,
+        session_id: &SessionId,
+        tools: Vec<String>,
+        read_at: ToolsReadMark,
+    ) {
+        self.record_tools(identity, session_id, tools, Some(read_at))
+            .await;
+    }
+
+    async fn record_tools(
+        &self,
+        identity: &AgentIdentity,
+        session_id: &SessionId,
+        tools: Vec<String>,
+        read_at: Option<ToolsReadMark>,
+    ) {
+        if let Err(error) = self.write_tools(identity, session_id, tools, read_at).await {
             tracing::warn!(
                 %identity,
                 %error,
@@ -236,19 +286,85 @@ impl IdentityRuntime {
         }
     }
 
-    /// [`Self::record_built_tools`], answering the record written or the
-    /// store's error. Once the store has taken the record, this runtime
-    /// remembers it as the one it last wrote for the identity: what a warm
-    /// answers at once for a member inside a run
-    /// ([`Self::tool_record_of_session`]). It remembers none while no build
-    /// preparer is bound to it: only a preparer tells it that a member is
-    /// built again, so without one it could not know later whether a record
-    /// it wrote is still of the member as built.
+    /// Test builds only: [`Self::write_tools_read_at`] for tools read just
+    /// now. The mark is taken at the call, so the record is remembered
+    /// unless something is dropped for the identity while it is written.
+    #[cfg(test)]
     pub(crate) async fn write_built_tools(
         &self,
         identity: &AgentIdentity,
         session_id: &SessionId,
         tools: Vec<String>,
+    ) -> Result<IdentityToolRecord, crate::runtime::MetadataStoreError> {
+        let read_at = self.tools_read_mark(identity);
+        self.write_tools_read_at(identity, session_id, tools, read_at)
+            .await
+    }
+
+    /// The mark a caller takes before it reads the tools of `identity`'s
+    /// member, and hands to [`Self::write_tools_read_at`] with what it read.
+    pub(crate) fn tools_read_mark(&self, identity: &AgentIdentity) -> ToolsReadMark {
+        ToolsReadMark(
+            self.lock_written_tools()
+                .get(identity)
+                .map_or(0, |written| written.drops),
+        )
+    }
+
+    /// Forget the tool record this runtime remembers writing for `identity`:
+    /// a build of its member is being prepared, or its customizer tools were
+    /// published, so that record is no longer what the member offers. A warm
+    /// of the member in a run answers no record until one is written from
+    /// tools read after this ([`Self::tool_record_of_session`]). The store
+    /// keeps the record, which `meta/identity/resolved_tools` answers for a
+    /// dormant member.
+    pub(crate) fn forget_written_tools(&self, identity: &AgentIdentity) {
+        let mut written = self.lock_written_tools();
+        let written = written.entry(identity.clone()).or_default();
+        written.drops = written.drops.saturating_add(1);
+        written.record = None;
+    }
+
+    fn lock_written_tools(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<AgentIdentity, WrittenTools>> {
+        self.written_tools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Write `tools`, read from `identity`'s member on `session_id` at
+    /// `read_at`, to the identity's tool record, answering the record written
+    /// or the store's error. Once the store has taken the record, this
+    /// runtime remembers it as the one it last wrote for the identity: what a
+    /// warm answers at once for a member inside a run
+    /// ([`Self::tool_record_of_session`]). It does not remember it:
+    /// - when what it remembered was dropped since `read_at`
+    ///   ([`Self::forget_written_tools`]): the tools were read before the
+    ///   member was built again or its customizer tools were published, so
+    ///   the record written from them is no longer what the member offers;
+    /// - while no build preparer is bound to it: only a preparer tells it
+    ///   that a member is built again, so without one it could not know
+    ///   later whether a record it wrote is still of the member as built.
+    pub(crate) async fn write_tools_read_at(
+        &self,
+        identity: &AgentIdentity,
+        session_id: &SessionId,
+        tools: Vec<String>,
+        read_at: ToolsReadMark,
+    ) -> Result<IdentityToolRecord, crate::runtime::MetadataStoreError> {
+        self.write_tools(identity, session_id, tools, Some(read_at))
+            .await
+    }
+
+    /// [`Self::write_tools_read_at`]; with no `read_at` the record is
+    /// written and never remembered.
+    async fn write_tools(
+        &self,
+        identity: &AgentIdentity,
+        session_id: &SessionId,
+        tools: Vec<String>,
+        read_at: Option<ToolsReadMark>,
     ) -> Result<IdentityToolRecord, crate::runtime::MetadataStoreError> {
         let (store, mob_id) = self.identity_record_store();
         let previous = match store.identity_tool_record(&mob_id, identity.as_str()).await {
@@ -276,11 +392,14 @@ impl IdentityRuntime {
             published_at_ms: unix_ms_now(),
         };
         store.set_identity_tool_record(&record).await?;
-        if self.member_build_preparer().is_some() {
-            self.written_tools
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(identity.clone(), record.clone());
+        if let Some(read_at) = read_at
+            && self.member_build_preparer().is_some()
+        {
+            let mut written = self.lock_written_tools();
+            let written = written.entry(identity.clone()).or_default();
+            if ToolsReadMark(written.drops) == read_at {
+                written.record = Some(record.clone());
+            }
         }
         Ok(record)
     }
@@ -337,6 +456,7 @@ impl IdentityRuntime {
         }
         let bound = crate::mob_handle_runtime::LIVE_TOOLS_READ_BOUND;
         let mut closed = self.foreground_cancel.subscribe();
+        let read_at = self.tools_read_mark(identity);
         let read = crate::mob_handle_runtime::live_resolved_tools_for_session(
             session_service,
             identity.as_str(),
@@ -396,7 +516,7 @@ impl IdentityRuntime {
                 });
             }
         };
-        self.write_built_tools(identity, &session_id, snapshot.tools)
+        self.write_tools_read_at(identity, &session_id, snapshot.tools, read_at)
             .await
             .map_err(|error| IdentityRuntimeError::IdentityHistoryUnavailable {
                 identity: identity.clone(),
@@ -406,7 +526,7 @@ impl IdentityRuntime {
 
     /// What a warm answers at once for `identity`'s member inside a run on
     /// `session_id`: the tool record this runtime remembers writing for the
-    /// identity last ([`Self::write_built_tools`]), when it is of that
+    /// identity last ([`Self::write_tools_read_at`]), when it is of that
     /// session. The member's session takes no read until the run has ended,
     /// so nothing is read from it; the store is not read either, and nothing
     /// is written. `None` otherwise, and no record is made up for a member
@@ -414,6 +534,9 @@ impl IdentityRuntime {
     /// - this runtime remembers no record for the identity (it wrote none,
     ///   or wrote it while no build preparer was bound to it), or the one it
     ///   remembers is of another session;
+    /// - what it remembered was dropped and nothing was written from tools
+    ///   read since ([`Self::forget_written_tools`]): the member was built
+    ///   again, or its customizer tools were published;
     /// - the store holds a record this runtime did not write. That one is
     ///   another process's (the launch before this one, whose record a
     ///   restart finds for the same session; a second process over the same
@@ -423,10 +546,9 @@ impl IdentityRuntime {
         identity: &AgentIdentity,
         session_id: &SessionId,
     ) -> Option<IdentityToolRecord> {
-        self.written_tools
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.lock_written_tools()
             .get(identity)
+            .and_then(|written| written.record.as_ref())
             .filter(|record| record.session_id == *session_id)
             .cloned()
     }

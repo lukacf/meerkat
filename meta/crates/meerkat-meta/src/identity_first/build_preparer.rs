@@ -146,9 +146,14 @@ struct PreparerState {
     /// (a composition that read Core's held members before the hold was
     /// staged did not see it).
     held_builds: BTreeSet<MobAgentIdentity>,
-    /// Builds reported before the runtime was bound: the identity, the
-    /// session and the visible tools of each.
-    reports_unbound: Vec<(AgentIdentity, meerkat_core::types::SessionId, Vec<String>)>,
+    /// Builds reported before the runtime was bound.
+    reports_unbound: Vec<UnboundReport>,
+    /// The members a build of which was prepared while an earlier build of
+    /// theirs was still unreported. A report of such a member may be the
+    /// earlier build's, read before the member was built again, so none is
+    /// remembered as what the member offers until a build of it is prepared
+    /// with no report outstanding.
+    reports_unplaced: BTreeSet<MobAgentIdentity>,
     /// The identity each member being built belongs to, from its
     /// preparation, for the report of that build.
     building: BTreeMap<MobAgentIdentity, AgentIdentity>,
@@ -165,6 +170,17 @@ struct PreparerState {
     /// The members whose build was refused while the builds were withheld:
     /// Core holds each one's wakes until its host retries the preparation.
     withheld_members: BTreeSet<MobAgentIdentity>,
+}
+
+/// A build reported before the runtime was bound
+/// ([`PreparerState::reports_unbound`]).
+struct UnboundReport {
+    identity: AgentIdentity,
+    session_id: meerkat_core::types::SessionId,
+    visible_tools: Vec<String>,
+    /// Whether the record written from it may be remembered as what the
+    /// member offers ([`IdentityRuntime::record_built_tools`]).
+    remember: bool,
 }
 
 impl IdentityBuildPreparer {
@@ -317,9 +333,14 @@ impl IdentityBuildPreparer {
             runtime.set_member_build_preparer(Arc::clone(self));
             std::mem::take(&mut state.reports_unbound)
         };
-        for (identity, session_id, visible_tools) in reports {
+        for report in reports {
             runtime
-                .record_built_tools(&identity, &session_id, visible_tools)
+                .record_built_tools(
+                    &report.identity,
+                    &report.session_id,
+                    report.visible_tools,
+                    report.remember,
+                )
                 .await;
         }
     }
@@ -356,6 +377,7 @@ impl IdentityBuildPreparer {
     ) {
         let service = self.session_service.get();
         let bound = crate::mob_handle_runtime::LIVE_TOOLS_READ_BOUND;
+        let read_at = runtime.tools_read_mark(identity);
         let read = crate::mob_handle_runtime::resolved_tools_for_session(
             service,
             identity.as_str(),
@@ -364,7 +386,7 @@ impl IdentityBuildPreparer {
         match tokio::time::timeout(bound, read).await {
             Ok(Ok(snapshot)) => {
                 runtime
-                    .record_built_tools(identity, &session_id, snapshot.tools)
+                    .record_tools_read_at(identity, &session_id, snapshot.tools, read_at)
                     .await;
             }
             Ok(Err(error)) => tracing::debug!(
@@ -445,7 +467,39 @@ impl IdentityBuildPreparer {
     /// held when a host adopted the identity. `management` reads the
     /// identity's management in Core, asked for every build that is not a
     /// registered identity's after the composition.
+    ///
+    /// A build of the identity's member begins here, so the tool record the
+    /// runtime remembers writing for the identity is dropped
+    /// ([`IdentityRuntime::forget_written_tools`]): it is of the member as
+    /// built before. A refused preparation is followed by no build, so no
+    /// report of it is awaited.
     async fn prepare_identity_member<M>(
+        &self,
+        member: &MobAgentIdentity,
+        identity: AgentIdentity,
+        runtime: Option<Arc<IdentityRuntime>>,
+        management: M,
+    ) -> Result<MemberBuildPrepared, MemberBuildPreparationRefusal>
+    where
+        M: std::future::Future<
+                Output = Result<meerkat_mob::MemberIdentityManagement, meerkat_mob::MobError>,
+            > + Send,
+    {
+        if let Some(runtime) = runtime.as_ref() {
+            runtime.forget_written_tools(&identity);
+        }
+        let prepared = self
+            .prepare_build_of(member, identity, runtime, management)
+            .await;
+        if prepared.is_err() {
+            self.lock_state().building.remove(member);
+        }
+        prepared
+    }
+
+    /// [`Self::prepare_identity_member`], once what the runtime remembered
+    /// is dropped.
+    async fn prepare_build_of<M>(
         &self,
         member: &MobAgentIdentity,
         identity: AgentIdentity,
@@ -459,7 +513,19 @@ impl IdentityBuildPreparer {
     {
         {
             let mut state = self.lock_state();
-            state.building.insert(member.clone(), identity.clone());
+            // A report still awaited from an earlier build of the member can
+            // arrive after this point, with tools read before the member was
+            // built again: the member's reports are not remembered until a
+            // build of it is prepared with none outstanding.
+            if state
+                .building
+                .insert(member.clone(), identity.clone())
+                .is_some()
+            {
+                state.reports_unplaced.insert(member.clone());
+            } else {
+                state.reports_unplaced.remove(member);
+            }
             // The seat of this build was composed: the host's customizer
             // ran for the build and its tools are published, so the
             // preparation answers what the composition found.
@@ -643,26 +709,37 @@ impl IdentityBuildPreparer {
     /// preparer held before the composition, reported once the runtime is
     /// composed, is published now
     /// ([`IdentityRuntime::publish_held_member_build`]).
+    ///
+    /// Core read the reported tools at a time the runtime does not see. The
+    /// record written from them is remembered as what the member offers only
+    /// when that read can be placed: not for a build this preparer held
+    /// (its tools may have been read before they were published; the
+    /// publication writes that record itself), and not while a report of an
+    /// earlier build of the member may still arrive.
     async fn record_member_build(
         &self,
         member: &MobAgentIdentity,
         session_id: meerkat_core::types::SessionId,
         visible_tools: Vec<String>,
     ) {
-        let (prepared, held_and_composed) = {
+        let (prepared, held_and_composed, remember) = {
             let mut state = self.lock_state();
             let prepared = state.building.remove(member);
             let held = state.held_builds.remove(member);
+            let remember = !held && !state.reports_unplaced.contains(member);
             state.seat_composed.remove(member);
             if let Some(identity) = &prepared
                 && self.runtime.get().is_none()
             {
-                state
-                    .reports_unbound
-                    .push((identity.clone(), session_id, visible_tools));
+                state.reports_unbound.push(UnboundReport {
+                    identity: identity.clone(),
+                    session_id,
+                    visible_tools,
+                    remember,
+                });
                 return;
             }
-            (prepared, held && state.composed)
+            (prepared, held && state.composed, remember)
         };
         let Some(Ok(runtime)) = self.bound_runtime() else {
             return;
@@ -685,7 +762,7 @@ impl IdentityBuildPreparer {
             }
         };
         runtime
-            .record_built_tools(&identity, &session_id, visible_tools)
+            .record_built_tools(&identity, &session_id, visible_tools, remember)
             .await;
         if held_and_composed {
             runtime

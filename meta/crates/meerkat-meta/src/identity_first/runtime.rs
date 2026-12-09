@@ -4040,14 +4040,17 @@ pub struct IdentityRuntime {
     /// The records of [`Self::identity_records`] for a runtime without a
     /// durable store, and the rotation intents this process is driving.
     process_identity_records: Arc<crate::runtime::InMemoryMetadataStore>,
-    /// The tool record this runtime last wrote for each identity while a
-    /// build preparer was bound to it, kept in this process only: what a
-    /// warm answers at once for a member inside a run, when the record is of
-    /// the member's session (`tool_record_of_session`). The store is not
-    /// read for that answer. Other processes over the same state directory
-    /// write it too (the launch before this one, a candidate launch), and a
-    /// record of theirs describes a member this process did not build.
-    written_tools: StdMutex<BTreeMap<AgentIdentity, crate::runtime::IdentityToolRecord>>,
+    /// What this runtime remembers of the tool records it wrote for each
+    /// identity while a build preparer was bound to it, kept in this process
+    /// only: the record a warm answers at once for a member inside a run,
+    /// when it is of the member's session (`tool_record_of_session`), and
+    /// how often it was dropped because the member was built again or its
+    /// customizer tools were published (`forget_written_tools`). The store
+    /// is not read for that answer. Other processes over the same state
+    /// directory write it too (the launch before this one, a candidate
+    /// launch), and a record of theirs describes a member this process did
+    /// not build.
+    written_tools: StdMutex<BTreeMap<AgentIdentity, records::WrittenTools>>,
     /// Test seam: runs in a held bootstrap right after its freshness read.
     #[cfg(test)]
     held_after_freshness_hook: StdMutex<Option<HeldFreshnessHook>>,
@@ -6127,7 +6130,10 @@ impl IdentityRuntime {
 
     /// [`Self::publish_customizer_tools`] without the release: for a build
     /// Core is about to perform, which starts with no hold. The publication
-    /// clears the identity's last customizer failure.
+    /// clears the identity's last customizer failure, and drops the tool
+    /// record this runtime remembered writing for the identity
+    /// ([`Self::forget_written_tools`]): what the member offers changed with
+    /// the publication.
     async fn publish_customizer_tools_unreleased(
         &self,
         identity: &AgentIdentity,
@@ -6137,6 +6143,7 @@ impl IdentityRuntime {
             return;
         };
         let entry = registry.publish(identity, draft.local_external_tools.dispatcher());
+        self.forget_written_tools(identity);
         draft.local_external_tools = super::types::LocalExternalToolOverlay::new(entry);
         self.customizer_failures
             .write()

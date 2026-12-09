@@ -1630,3 +1630,183 @@ async fn the_report_of_a_build_held_for_unpublished_tools_is_not_answered_for_a_
     );
     Ok(())
 }
+
+/// A record is remembered only when nothing was dropped for the identity
+/// since its tools were read. A warm reads the member's tools, the member is
+/// built again before the warm writes what it read, and the record lands
+/// after the drop: it is written to the store, and it is no answer for the
+/// member in a run. Tools read after the drop are remembered.
+#[tokio::test]
+async fn a_record_of_tools_read_before_a_drop_is_written_and_not_remembered() -> TestResult {
+    let alice = identity("personal:alice");
+    let core = Arc::new(HoldingCore::default());
+    let (runtime, _registry) = runtime_with(&core, None).await?;
+    let preparer = IdentityBuildPreparer::new(false);
+    preparer.bind(&runtime, None).await;
+    let session = SessionId::new();
+
+    let read_before = runtime.tools_read_mark(&alice);
+    let prepared = preparer
+        .prepare_identity_member(
+            &member_of(&alice),
+            alice.clone(),
+            Some(Arc::clone(&runtime)),
+            management(MemberIdentityManagement::CommandDriven),
+        )
+        .await;
+    assert_eq!(prepared, Ok(MemberBuildPrepared::Prepared));
+    let late = runtime
+        .write_tools_read_at(&alice, &session, vec!["search".to_string()], read_before)
+        .await?;
+    assert_eq!(
+        runtime.tool_record_of_session(&alice, &session),
+        None,
+        "the tools were read before the member was built again"
+    );
+    assert_eq!(
+        runtime.last_built_tools(&alice).await?,
+        Some(late),
+        "the record is written all the same"
+    );
+
+    let read_after = runtime.tools_read_mark(&alice);
+    let current = runtime
+        .write_tools_read_at(
+            &alice,
+            &session,
+            vec!["search".to_string(), "lookup".to_string()],
+            read_after,
+        )
+        .await?;
+    assert_eq!(
+        runtime.tool_record_of_session(&alice, &session),
+        Some(current),
+        "tools read after the drop are remembered"
+    );
+    Ok(())
+}
+
+/// A report that may be an earlier build's is written and not remembered.
+/// Core reads a built member's tools before it reports them, and the report
+/// of a build can still be on its way when the member is built again. So
+/// when a build is prepared while an earlier build of the member is
+/// unreported, the reports that follow may list what the member offered
+/// before: none of them is remembered until a build of the member is
+/// prepared with no report outstanding.
+#[tokio::test]
+async fn a_report_that_may_be_an_earlier_builds_is_written_and_not_remembered() -> TestResult {
+    let alice = identity("personal:alice");
+    let core = Arc::new(HoldingCore::default());
+    let (runtime, _registry) = runtime_with(&core, None).await?;
+    let preparer = IdentityBuildPreparer::new(false);
+    preparer.bind(&runtime, None).await;
+    runtime
+        .register(spec(&alice))
+        .await
+        .expect("the identity registers");
+    let session = SessionId::new();
+    let member = member_of(&alice);
+    let prepare = || {
+        preparer.prepare_identity_member(
+            &member,
+            alice.clone(),
+            Some(Arc::clone(&runtime)),
+            management(MemberIdentityManagement::CommandDriven),
+        )
+    };
+    let report = |tools: &[&str]| {
+        preparer.record_member_build(
+            &member,
+            session.clone(),
+            tools.iter().map(ToString::to_string).collect(),
+        )
+    };
+
+    // A build of the member is prepared, and the member is built again
+    // before Core reports that build.
+    assert_eq!(prepare().await, Ok(MemberBuildPrepared::Prepared));
+    assert_eq!(prepare().await, Ok(MemberBuildPrepared::Prepared));
+
+    // Two reports arrive. Either may be the earlier build's.
+    report(&["search"]).await;
+    assert_eq!(
+        runtime.tool_record_of_session(&alice, &session),
+        None,
+        "the first report may be the earlier build's"
+    );
+    report(&["search", "lookup"]).await;
+    assert_eq!(
+        runtime.tool_record_of_session(&alice, &session),
+        None,
+        "no build of the member was prepared since: the second report is not placed either"
+    );
+    let stored = runtime
+        .last_built_tools(&alice)
+        .await?
+        .ok_or("both reports are written to the member's tool record")?;
+    assert_eq!(stored.tools, ["lookup".to_string(), "search".to_string()]);
+
+    // The next build is prepared with no report outstanding: its report is
+    // the member's.
+    assert_eq!(prepare().await, Ok(MemberBuildPrepared::Prepared));
+    report(&["search"]).await;
+    let placed = runtime
+        .tool_record_of_session(&alice, &session)
+        .ok_or("the report of a build prepared with none outstanding is remembered")?;
+    assert_eq!(placed.tools, ["search".to_string()]);
+    Ok(())
+}
+
+/// A refused preparation is followed by no build, so no report of it is
+/// awaited: the next build's report is the member's.
+#[tokio::test]
+async fn a_refused_preparation_leaves_no_report_outstanding() -> TestResult {
+    let alice = identity("personal:alice");
+    let core = Arc::new(HoldingCore::default());
+    let (runtime, _registry) = runtime_with(&core, None).await?;
+    let preparer = IdentityBuildPreparer::new(true);
+    preparer.bind(&runtime, None).await;
+    let session = SessionId::new();
+
+    let refused = preparer
+        .prepare_identity_member(
+            &member_of(&alice),
+            alice.clone(),
+            Some(Arc::clone(&runtime)),
+            std::future::ready(Err(meerkat_mob::MobError::Internal(
+                "the identity's management did not read".to_string(),
+            ))),
+        )
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(MemberBuildPreparationRefusal::Retryable { .. })
+        ),
+        "{refused:?}"
+    );
+
+    // The preparation is asked again and goes through; a host adopted the
+    // identity, so its build is not held.
+    let prepared = preparer
+        .prepare_identity_member(
+            &member_of(&alice),
+            alice.clone(),
+            Some(Arc::clone(&runtime)),
+            management(MemberIdentityManagement::IntentManaged),
+        )
+        .await;
+    assert_eq!(prepared, Ok(MemberBuildPrepared::Prepared));
+    preparer
+        .record_member_build(
+            &member_of(&alice),
+            session.clone(),
+            vec!["search".to_string()],
+        )
+        .await;
+    assert!(
+        runtime.tool_record_of_session(&alice, &session).is_some(),
+        "the refused preparation left no report outstanding"
+    );
+    Ok(())
+}

@@ -48,6 +48,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     [Token usage on completion events](docs/sdks/python.mdx#token-usage-on-completion-events)
     and [Token usage payload](docs/concepts/events.mdx#token-usage-payload).
 
+### Changed
+
+- Python and TypeScript SDKs, `agent_memory` / `agentMemory`: a memory
+  stage (`distiller`, `steward`, `hygienist`) that is given its
+  output-token ceiling under both spellings, `maxOutputTokens` and
+  `max_output_tokens`, with different values is refused by the builder,
+  with an error that names the stage and the two keys. Such a call passed
+  until now: the Python builder took `max_output_tokens` and the TypeScript
+  builder `maxOutputTokens`, without a word. The same value under both
+  spellings is forwarded, and either spelling alone as before.
+- TypeScript SDK, `agentMemory`: the steward and the hygienist forward the
+  ceiling under the snake spelling `max_output_tokens` too, as the Python
+  builder does. The TypeScript builder let that spelling pass its check for
+  unknown options and then left it out, so the value never reached the
+  gateway and nothing said so. A caller that wrote it now has it sent: the
+  steward runs under that ceiling, and a value the gateway refuses
+  (anything but a positive integer) fails `meta/init`. The hygienist is
+  parked, so its ceiling travels on its disabled form and nothing reads it.
+
 ### Fixed
 
 - A member that holds a work item under its own name is now woken when a
@@ -253,21 +272,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   current document nor as a released 0.8.10 envelope, and four warning
   lines of the log; a caller that shows or logs one of them showed the gap
   as written, and no code, kind, member or other word of them changes.
-- Python and TypeScript SDKs, `agent_memory` / `agentMemory`: each of the
-  three memory stages (`distiller`, `steward`, `hygienist`) takes its
-  output-token ceiling under both spellings, `maxOutputTokens` and
-  `max_output_tokens`, and forwards it to the gateway as
-  `max_output_tokens`. The TypeScript builder refused the distiller's
-  ceiling as an unsupported option, though the gateway
-  (`runtime_options.agent_memory.distiller.max_output_tokens`) and the
-  Python builder take it; and for the steward and the hygienist it let the
-  snake spelling pass its check for unknown options and then left it out,
-  so the value never reached the gateway and nothing said so. A stage that
-  is given both spellings with different values is now refused by both
-  builders, with an error that names the stage and the two keys; until now
-  the TypeScript builder used `maxOutputTokens` and the Python builder
-  `max_output_tokens` without a word. The same value under both spellings
-  is forwarded.
+- TypeScript SDK, `agentMemory`: the builder takes the distiller's
+  output-token ceiling, as `maxOutputTokens` or `max_output_tokens`, and
+  forwards it to the gateway as
+  `runtime_options.agent_memory.distiller.max_output_tokens`. It refused
+  the ceiling as an unsupported option, though the gateway and the Python
+  builder take it.
 - **Memory stage prompts are made in one pass, and a distill call sends its
   evidence once.** Two defects in how the distiller, the memory steward and
   the hygienist made a prompt from their prompt bundle are fixed.

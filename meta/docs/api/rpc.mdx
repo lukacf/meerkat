@@ -9,16 +9,23 @@ Meta exposes its operational API over JSON-RPC 2.0. SDK gateways use JSON lines 
 `meta/capabilities` says what a surface serves: its `methods` name the
 methods the gateway serves there for the mob it is asked about, and on a
 Console that enforces access rules they leave out some that the caller's
-rules do not give. The list is not the caller's permission for a method that
-acts on one agent: such a method is judged when it is called, on the agent
-the request names, and is refused where the caller's rules do not give its
-action on that agent (`-32030` `access_denied`, unless the method's section
-names another answer), whether or not the list names the method. Whether a
-caller may act on one agent is said per agent, by the `affordances` of each
-agent in `GET /console/experience` (see
-[What gets enforced](/concepts/access-control#what-gets-enforced)): a client
-offers an agent's actions from that agent's affordances, and reads the list
-for what the gateway serves.
+rules do not give. The list tells a client which methods to offer at all.
+It is not the caller's permission for a method that acts on one agent: such
+a method is judged when it is called, on the agent the request names, and is
+refused where the caller's rules do not give its action on that agent
+(`-32030` `access_denied`, unless the method's section names another
+answer), whether or not the list names the method. For what eight
+affordances name, `GET /console/experience` says the answer agent by agent
+before a call: where access rules are enforced, each listed agent's
+`can_send_message`, `can_manage_schedules`, `can_retire`, `can_respawn`,
+`can_reset`, `can_stop_run`, `can_change_identity` and
+`can_remove_identity` are narrowed by the caller's rules on that agent (see
+[What gets enforced](/concepts/access-control#what-gets-enforced)). For the
+other methods that act on one agent, those of an agent's memory and of its
+tools among them, no affordance says it: the call's own answer does, and
+for a change of an agent's tools the `can_change` of the
+`meta/identity/tools` read says beforehand whether this caller's change
+would be judged on its content.
 
 ## Protocol
 

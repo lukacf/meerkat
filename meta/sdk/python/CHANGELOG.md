@@ -25,14 +25,15 @@ All notable changes to the Python SDK are documented here.
     arguments and positional patterns keep their meaning.
   - See the Meta changelog for what to add up and what not to.
 
-### Fixed
+### Changed
 
 - `agent_memory`: a stage (`distiller`, `steward`, `hygienist`) that is
   given `max_output_tokens` and `maxOutputTokens` with different values is
   refused with a `ValueError` (`agent_memory <stage> got max_output_tokens
-  and maxOutputTokens with different values`); `max_output_tokens` used to
-  win without a word. The same value under both spellings is forwarded,
-  and either spelling alone is forwarded as before.
+  and maxOutputTokens with different values`). Such a call passed until
+  now, and `max_output_tokens` won without a word. The same value under
+  both spellings is forwarded, and either spelling alone is forwarded as
+  before.
 
 ## 0.9.21
 

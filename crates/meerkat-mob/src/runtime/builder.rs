@@ -13464,6 +13464,7 @@ impl MobBuilder {
                 external_peer_reciprocal_trust_targets: BTreeMap::new(),
                 host_binding_incarnations,
                 host_runtime_incarnations: BTreeMap::new(),
+                deferred_host_facts_refreshes: Default::default(),
                 next_peer_delivery_ticket: 0,
                 peer_delivery_tasks: tokio::task::JoinSet::new(),
                 peer_delivery_inflight: BTreeMap::new(),

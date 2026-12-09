@@ -12,16 +12,22 @@ use std::sync::Arc;
 use meerkat_core::types::SessionId;
 use meerkat_mob::DeclaredEntryVerdict as Verdict;
 
+use super::SessionBridge;
 use super::launch_preview::{
     Decided, LaunchChangeKind as Kind, LaunchChangeReason as Reason, LaunchPreviewEntry,
-    LaunchSessionReason as Why, LaunchSessionState as State, NextSession, StoredLife, StoredMember,
-    StoredResume, change_of, entry_of, next_session, standing_of,
+    LaunchSessionReason as Why, LaunchSessionState as State, NextSession, RowSession, StoredLife,
+    StoredMember, StoredResume, change_of, entry_of, next_session, standing_of, stored_life,
+};
+use crate::identity_first::bridge::{
+    BridgeDelivery, DeclaredIdentityResume, MemberRuntimeBinding, ResumeSessionOutcome,
 };
 use crate::identity_first::local_lease::LocalLeaseProvider;
 use crate::identity_first::local_store::LocalContinuityStore;
+use crate::identity_first::types::AgentBuildDraft;
 use crate::identity_first::{
-    AgentAddressability, AgentIdentity, BridgeError, DeclaredIdentityPreview, DurabilityPolicy,
-    DurableAgentSpec, IdentityRuntime, IdentityRuntimeConfig, StoredSessionStanding,
+    AgentAddressability, AgentIdentity, AgentRuntimeId, BridgeError, CoreIdentityEntry,
+    DeclaredIdentityPreview, DurabilityPolicy, DurableAgentSpec, IdentityRuntime,
+    IdentityRuntimeConfig, SessionSnapshot, StoredSessionStanding,
 };
 
 fn id(name: &str) -> AgentIdentity {
@@ -194,13 +200,14 @@ fn an_owed_seat_is_named_by_the_session_core_would_resume() {
 /// only where that session can be continued, as the entry's own session
 /// word says. A session the store holds, and one no build created yet, is
 /// the session the start seats the agent on again. A session that cannot be
-/// continued is not promised, and the sentence names both ends a start has
-/// for it: a fresh session, with the notice that its history is unavailable,
-/// where the stored mob archived the session, and the refusal of the agent
-/// where the session is the one of the launch's pending first-boot row. A
-/// session whose standing did not read is promised only if the store still
-/// holds it, and the sentence says nothing of what the start does otherwise.
-/// The same holds for an owed seat that changes the role.
+/// continued is not promised: it is the one the stored mob archived for the
+/// agent, and the start seats the agent on a fresh session, with the notice
+/// that its history is unavailable. The sentence names no first-boot row:
+/// an agent whose lost session is its pending row's alone is answered by
+/// the row, in a row of its own below. A session whose standing did not read
+/// is promised only if the store still holds it, and the sentence says
+/// nothing of what the start does otherwise. The same holds for an owed
+/// seat that changes the role.
 #[test]
 fn an_owed_seats_sentence_promises_its_session_only_where_it_can_be_continued() {
     let session = SessionId::new();
@@ -240,9 +247,9 @@ fn an_owed_seats_sentence_promises_its_session_only_where_it_can_be_continued() 
             "{sentence}"
         );
         assert!(
-            sentence.contains("archived for the agent")
-                && sentence.contains("pending first-boot row, the start refuses the agent"),
-            "both ends of a session that cannot be continued are named: {sentence}"
+            !sentence.contains("first-boot") && !sentence.contains("refuses"),
+            "the lost session of an agent with no pending first-boot row is its archived one, \
+             and has one end: {sentence}"
         );
 
         let (read_kind, state, sentence) = read(built_under, None);
@@ -262,6 +269,271 @@ fn an_owed_seats_sentence_promises_its_session_only_where_it_can_be_continued() 
             "nothing is said of a session that is not held: {sentence}"
         );
     }
+}
+
+/// An owed seat on the session of the launch's pending first-boot row, where
+/// the session store holds no durable copy of that session, is answered by
+/// what the stored mob's record tells of the session. The row's session
+/// alone: the start refuses the agent by its row, and the preview answers
+/// `refused`, `first_boot_row_refused`, says nothing of the session, and
+/// promises no seat. The session the stored mob archived for the agent: Core
+/// lets it go and seats the agent on a fresh one, as it does without the
+/// row. A record that does not tell which: the preview answers unknown and
+/// promises neither end. While the row's session can be continued, or its
+/// standing did not read, the row changes nothing: the agent is owed its
+/// seat on that session. A verdict that seats nothing is not the row's to
+/// answer.
+///
+/// RED: leave an owed seat's lost session to Core's verdict alone
+/// (`lost_row_session` answering `None`): the row's session alone reads
+/// `keep`, `seat_owed`, on an `unrestorable` session, with the sentence of a
+/// fresh seat the start does not give.
+#[test]
+fn an_owed_seat_on_a_first_boot_rows_lost_session_is_answered_by_the_row() {
+    let session = SessionId::new();
+    let owed = verdict(Verdict::SeatOwed);
+    let read = |row: RowSession, standing: Option<StoredSessionStanding>| {
+        entry_of(
+            &spec("owed", "worker"),
+            &owed,
+            &StoredLife {
+                row_session: Some(row),
+                ..resuming(&session, None)
+            },
+            standing,
+        )
+    };
+
+    let refused = read(RowSession::RowAlone, Some(StoredSessionStanding::Absent));
+    assert_eq!(
+        (refused.change.kind, refused.change.reason),
+        (Kind::Refused, Reason::FirstBootRowRefused),
+        "{refused:?}"
+    );
+    assert_eq!(
+        (refused.session.state, refused.session.reason),
+        (State::UnknownUntilLaunch, Why::NotDecided),
+        "nothing is said of a refused agent's session: {refused:?}"
+    );
+    let sentence = &refused.change.detail;
+    assert!(
+        sentence.contains("first-boot row")
+            && sentence.contains("no durable copy")
+            && sentence.contains("the start refuses the agent"),
+        "{sentence}"
+    );
+    assert!(
+        !sentence.contains("seats") && !sentence.contains("on that session"),
+        "a refused agent is promised no seat: {sentence}"
+    );
+
+    let revived = read(RowSession::Archived, Some(StoredSessionStanding::Absent));
+    assert_eq!(
+        (revived.change.kind, revived.change.reason),
+        (Kind::Keep, Reason::SeatOwed),
+        "{revived:?}"
+    );
+    assert_eq!(
+        (revived.session.state, revived.session.reason),
+        (State::Unrestorable, Why::DurableCopyMissing),
+        "{revived:?}"
+    );
+    assert!(
+        revived.change.detail.contains("on a fresh session")
+            && revived.change.detail.contains("history is unavailable"),
+        "the archived session is let go, as without the row: {revived:?}"
+    );
+
+    let not_told = read(RowSession::NotTold, Some(StoredSessionStanding::Absent));
+    assert_eq!(
+        (not_told.change.kind, not_told.change.reason),
+        (Kind::Unknown, Reason::SeatOwed),
+        "{not_told:?}"
+    );
+    assert_eq!(
+        (not_told.session.state, not_told.session.reason),
+        (State::UnknownUntilLaunch, Why::NotDecided),
+        "{not_told:?}"
+    );
+    assert!(
+        not_told.change.detail.ends_with("is known at the start."),
+        "neither end is promised: {not_told:?}"
+    );
+
+    // The row's session can be continued, or its standing did not read: the
+    // row changes nothing, whatever the record tells of the session.
+    for row in [
+        RowSession::RowAlone,
+        RowSession::Archived,
+        RowSession::NotTold,
+    ] {
+        for (standing, state) in [
+            (Some(StoredSessionStanding::Held), State::Resumable),
+            (Some(StoredSessionStanding::Unborn), State::Fresh),
+            (None, State::UnknownUntilLaunch),
+        ] {
+            let entry = read(row, standing);
+            assert_eq!(
+                (entry.change.kind, entry.change.reason, entry.session.state),
+                (Kind::Keep, Reason::SeatOwed, state),
+                "{row:?} {standing:?}: {entry:?}"
+            );
+        }
+    }
+
+    // A held role move seats nothing, so the start asks Core for no seat on
+    // the row's session: the entry stays Core's verdict.
+    let held = entry_of(
+        &spec("held", "worker"),
+        &verdict(Verdict::RoleMigrationHeld),
+        &StoredLife {
+            row_session: Some(RowSession::RowAlone),
+            ..resuming(&session, Some("lead"))
+        },
+        Some(StoredSessionStanding::Absent),
+    );
+    assert_eq!(
+        (held.change.kind, held.change.reason, held.session.state),
+        (
+            Kind::ChangeRole,
+            Reason::RoleMigrationHeld,
+            State::Unrestorable
+        ),
+        "{held:?}"
+    );
+}
+
+/// What the stored mob's record tells of a pending first-boot row's session
+/// is read from Core's entry of the agent: an entry that archives no session
+/// makes the session the row's alone, one that archives the same session
+/// makes it the agent's archived one, and an entry that archives another
+/// session, or one that did not read, tells neither.
+#[test]
+fn a_first_boot_rows_session_is_read_against_the_entrys_archived_session() {
+    let session = SessionId::new();
+    assert_eq!(
+        RowSession::of(&session, Some(&CoreIdentityEntry::entry())),
+        RowSession::RowAlone
+    );
+    assert_eq!(
+        RowSession::of(
+            &session,
+            Some(&CoreIdentityEntry::entry().with_archived_session(session.clone()))
+        ),
+        RowSession::Archived
+    );
+    assert_eq!(
+        RowSession::of(
+            &session,
+            Some(&CoreIdentityEntry::entry().with_archived_session(SessionId::new()))
+        ),
+        RowSession::NotTold
+    );
+    assert_eq!(RowSession::of(&session, None), RowSession::NotTold);
+}
+
+/// A session bridge that reads no entry of Core's mob: its `identity_entry`
+/// is the trait's default, which answers that the read is not supported.
+struct EntryUnread;
+
+#[async_trait::async_trait]
+impl SessionBridge for EntryUnread {
+    async fn deliver_admitted(
+        &self,
+        _runtime_id: &AgentRuntimeId,
+        _delivery: BridgeDelivery,
+    ) -> Result<SessionId, BridgeError> {
+        Err(BridgeError::Mob("no delivery in this test".to_string()))
+    }
+
+    async fn checkpoint_session(
+        &self,
+        _runtime_id: &AgentRuntimeId,
+        _session_id: &SessionId,
+    ) -> Result<SessionSnapshot, BridgeError> {
+        Err(BridgeError::Mob("no checkpoint in this test".to_string()))
+    }
+
+    async fn create_session(
+        &self,
+        _identity: &AgentIdentity,
+        _spec: &DurableAgentSpec,
+        _draft: &AgentBuildDraft,
+    ) -> Result<MemberRuntimeBinding, BridgeError> {
+        Err(BridgeError::Mob(
+            "no member is created in this test".to_string(),
+        ))
+    }
+
+    async fn resume_session(
+        &self,
+        _identity: &AgentIdentity,
+        _spec: &DurableAgentSpec,
+        _draft: &AgentBuildDraft,
+        _session_id: &SessionId,
+        _resume_from_role: Option<&meerkat_mob::ProfileName>,
+    ) -> Result<ResumeSessionOutcome, BridgeError> {
+        Err(BridgeError::Mob(
+            "no member is resumed in this test".to_string(),
+        ))
+    }
+
+    async fn retire_member(&self, _runtime_id: &AgentRuntimeId) -> Result<(), BridgeError> {
+        Ok(())
+    }
+}
+
+/// Core's entry of an agent that did not read tells nothing of the session
+/// the agent's pending first-boot row resumes it on. The stored life then
+/// holds that session as not told, never as the row's alone, so a lost row
+/// session reads unknown: the row's refusal is never answered on a record
+/// nobody read. A row that starts the agent's fresh life, and no row at all,
+/// carry no resume to read.
+///
+/// RED: read the row's session against an unread entry as against one that
+/// archives no session: the agent reads `refused`, `first_boot_row_refused`.
+#[tokio::test]
+async fn an_entry_that_did_not_read_never_answers_the_rows_refusal() {
+    let session = SessionId::new();
+    let owed = id("owed");
+    let resume = DeclaredIdentityResume::new(session.clone(), None);
+    let request = meerkat_mob::FirstBootRequest::Resume {
+        session_id: session.clone(),
+    };
+
+    let stored = stored_life(&EntryUnread, &owed, Some(&resume), Some(&request)).await;
+    assert_eq!(stored.row_session, Some(RowSession::NotTold), "{stored:?}");
+    assert!(!stored.fresh_row, "{stored:?}");
+    let entry = entry_of(
+        &spec("owed", "worker"),
+        &verdict(Verdict::SeatOwed),
+        &stored,
+        Some(StoredSessionStanding::Absent),
+    );
+    assert_eq!(
+        (entry.change.kind, entry.change.reason),
+        (Kind::Unknown, Reason::SeatOwed),
+        "{entry:?}"
+    );
+
+    let fresh = stored_life(
+        &EntryUnread,
+        &owed,
+        None,
+        Some(&meerkat_mob::FirstBootRequest::Fresh),
+    )
+    .await;
+    assert_eq!(
+        (fresh.row_session, fresh.fresh_row),
+        (None, true),
+        "{fresh:?}"
+    );
+    let no_row = stored_life(&EntryUnread, &owed, Some(&resume), None).await;
+    assert_eq!(
+        (no_row.row_session, no_row.fresh_row),
+        (None, false),
+        "{no_row:?}"
+    );
 }
 
 /// Core's refusals and notes are named as Core gave them; an answer that is

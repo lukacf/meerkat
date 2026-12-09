@@ -471,6 +471,14 @@ async fn a_candidate_launch_acts_on_no_intent_row_its_safety_scan_finds() {
     let candidate = stores
         .launch(MobCompositionAuthority::NonAuthoritative)
         .await;
+    // The start scan runs before the rows appear: it finds none, and the
+    // candidate has nothing to hold back yet.
+    stores.settle(&candidate).await;
+    assert!(
+        stores.census().is_empty(),
+        "a start scan that finds no intent row holds nothing back: {:?}",
+        stores.census()
+    );
     stores.put_intent("adopted", &adopted).await;
     stores.plant_unreadable_intent("unreadable").await;
     stores.settle(&candidate).await;
@@ -497,6 +505,65 @@ async fn a_candidate_launch_acts_on_no_intent_row_its_safety_scan_finds() {
         "the candidate says what it holds back once per start, not once per scan"
     );
     crash_stop_and_release_routes(candidate).await;
+}
+
+/// What a candidate launch holds back, it says in warnings. The line for the
+/// reconcile it did not start and the line for the status it did not write
+/// are WARN lines, as every line of a candidate's census is, so an operator
+/// whose log shows warnings alone sees both. The row reads them through the
+/// capture this crate's rows read warnings by, which takes no line below
+/// WARN. It runs on a runtime of one thread, where the actor writes its
+/// lines on the row's own thread.
+///
+/// RED: write either line below WARN: the capture holds no such line.
+#[tokio::test]
+async fn a_candidate_launch_says_what_it_holds_back_in_warnings() {
+    let stores = MobStores::left_by_a_speaking_launch("candidate-census-warnings", true).await;
+    stores.plant_unreadable_intent("unreadable").await;
+    // A second registered Dispatch, alive as long as the capture, so a
+    // callsite's interest never comes from another thread's default alone.
+    let _anchor = tracing::Dispatch::new(tracing_subscriber::Registry::default());
+    let (captured, _capture) = capture_warnings();
+
+    let candidate = stores
+        .launch(MobCompositionAuthority::NonAuthoritative)
+        .await;
+    stores.settle(&candidate).await;
+    crash_stop_and_release_routes(candidate).await;
+
+    let mob_id = stores.mob_id.to_string();
+    for (opening, identity) in [
+        ("identity reconciliation held back", "adopted"),
+        ("identity reconcile status held back", "unreadable"),
+    ] {
+        let said: Vec<CapturedFields> = captured
+            .lock()
+            .expect("captured warnings lock")
+            .iter()
+            .filter(|fields| {
+                field(fields, "mob_id") == Some(mob_id.as_str())
+                    && field(fields, "message").is_some_and(|message| message.starts_with(opening))
+            })
+            .cloned()
+            .collect();
+        assert_eq!(
+            said.len(),
+            1,
+            "the candidate says once, in a warning, what it holds back ({opening}): {said:?}"
+        );
+        assert_eq!(field(&said[0], "tracing.level"), Some("WARN"), "{said:?}");
+        assert_eq!(
+            field(&said[0], "agent_identity"),
+            Some(identity),
+            "the line names the first identity it was declined for: {said:?}"
+        );
+    }
+    assert_eq!(
+        stores.census().len(),
+        2,
+        "the two lines are the candidate's whole census: {:?}",
+        stores.census()
+    );
 }
 
 /// A speaking launch over the same store reconciles the identity as before:

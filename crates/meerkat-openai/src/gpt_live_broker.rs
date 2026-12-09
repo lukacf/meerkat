@@ -240,10 +240,11 @@ pub enum GptLiveBrokerObservation {
     },
     /// The user turn about to finish continues the utterance of
     /// `delegation`: that delegation was created while this user's turn was
-    /// open (a pause mid-sentence), and this is the next user turn to finish
-    /// before any other client delegation. The protocol has no utterance
-    /// identity, so this is the closest typed stand-in for "the rest of the
-    /// same sentence". Emitted immediately before the turn's `TurnFinished`.
+    /// open (a pause mid-sentence), and this is the next user turn with words
+    /// to finish before any other client delegation. The protocol has no
+    /// utterance identity, so this is the closest typed stand-in for "the rest
+    /// of the same sentence". Emitted immediately before the turn's
+    /// `TurnFinished`.
     UserTurnContinuesDelegation {
         turn: GptLiveTurnRef,
         delegation: GptLiveDelegationRef,

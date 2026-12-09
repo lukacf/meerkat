@@ -3,10 +3,11 @@
 
 use std::collections::BTreeSet;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use futures::{SinkExt, StreamExt, stream::BoxStream};
-use rmcp::model::{ClientJsonRpcMessage, ClientRequest, ServerJsonRpcMessage};
+use rmcp::model::{ClientJsonRpcMessage, ClientRequest, RequestId, ServerJsonRpcMessage};
 use rmcp::service::RoleClient;
 use rmcp::transport::Transport;
 use serde_json::{Map, Value};
@@ -25,18 +26,60 @@ const MAX_METADATA_KEYS: usize = 128;
 #[derive(Clone)]
 pub(crate) struct ProtectedMetadata(pub(crate) Map<String, Value>);
 
-/// Retain key names for the connection lifetime so late server responses are
-/// also scrubbed. This is bounded and contains no values or caller identity.
+/// What the transports of one connection share.
+///
+/// The key names of protected metadata are retained for the connection
+/// lifetime so late server responses are also scrubbed. This is bounded and
+/// contains no values or caller identity. The server's configured name, and
+/// whether the connection has refused a message before, are for what its
+/// transports log.
 #[derive(Clone)]
-pub(crate) struct ProtectedMetadataState(Arc<RwLock<BTreeSet<String>>>);
+pub(crate) struct ProtectedMetadataState {
+    keys: Arc<RwLock<BTreeSet<String>>>,
+    server: Arc<str>,
+    refused_a_message: Arc<AtomicBool>,
+}
 
 impl Default for ProtectedMetadataState {
     fn default() -> Self {
-        Self(Arc::new(RwLock::new(BTreeSet::new())))
+        Self::for_server("")
     }
 }
 
 impl ProtectedMetadataState {
+    /// The state of a connection to the server configured as `server`.
+    pub(crate) fn for_server(server: &str) -> Self {
+        Self {
+            keys: Arc::new(RwLock::new(BTreeSet::new())),
+            server: server.into(),
+            refused_a_message: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Log a message that this host refused and that ends no request: the
+    /// server, the transport and the message's size, and nothing of the
+    /// message. The first one of a connection is warned about and every
+    /// later one is a debug line: a server that writes other text where its
+    /// messages go would otherwise fill a log with one warning per line.
+    pub(crate) fn log_refused(&self, transport: &'static str, bytes: usize) {
+        if self.refused_a_message.swap(true, Ordering::Relaxed) {
+            tracing::debug!(
+                server = %self.server,
+                transport,
+                bytes,
+                "MCP input refused: invalid JSON-RPC frame"
+            );
+        } else {
+            tracing::warn!(
+                server = %self.server,
+                transport,
+                bytes,
+                "MCP input refused: invalid JSON-RPC frame; later ones on this \
+                 connection are logged at DEBUG"
+            );
+        }
+    }
+
     pub(crate) fn register(
         &self,
         metadata: &Map<String, Value>,
@@ -49,7 +92,7 @@ impl ProtectedMetadataState {
             return Err(crate::McpCallContextError::Denied);
         }
         let mut keys = self
-            .0
+            .keys
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let new_keys = metadata.keys().filter(|key| !keys.contains(*key)).count();
@@ -62,7 +105,7 @@ impl ProtectedMetadataState {
 
     pub(crate) fn has_protected_calls(&self) -> bool {
         !self
-            .0
+            .keys
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_empty()
@@ -70,7 +113,7 @@ impl ProtectedMetadataState {
 
     fn strip(&self, value: &mut Value) {
         let keys = self
-            .0
+            .keys
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // These are protocol metadata slots. Tool arguments, structuredContent,
@@ -83,16 +126,58 @@ impl ProtectedMetadataState {
         }
     }
 
+    /// Decode one message of a server. A message that uses a key in the
+    /// namespace the JSON layer reserves for itself is not decoded: an
+    /// object keyed that way is not read back as the object it is.
     pub(crate) fn parse(&self, bytes: &[u8]) -> io::Result<ServerJsonRpcMessage> {
         if bytes.len() > MAX_FRAME_BYTES {
             return Err(invalid_frame());
         }
         let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+        if meerkat_core::ReservedJsonKey::in_request_bytes(bytes).is_some() {
+            return Err(invalid_frame());
+        }
         let mut value: Value = serde_json::from_slice(bytes).map_err(|_| invalid_frame())?;
         self.strip(&mut value);
         let mut message = serde_json::from_value(value).map_err(|_| invalid_frame())?;
         self.strip_typed(&mut message);
         Ok(message)
+    }
+
+    /// [`Self::parse`] for an answer in an event. One this host does not
+    /// decode, whose request it can tell, is the fixed error for that request
+    /// in the answer's place; any other is refused as [`Self::parse`]
+    /// refuses it. Over an event stream the id an answer names is all that
+    /// says which request it answers.
+    pub(crate) fn parse_answer(&self, bytes: &[u8]) -> io::Result<ServerJsonRpcMessage> {
+        self.parse(bytes).or_else(|refused| {
+            if bytes.len() > MAX_FRAME_BYTES {
+                return Err(refused);
+            }
+            answer_for_undecoded(bytes).ok_or(refused)
+        })
+    }
+
+    /// [`Self::parse`] for the JSON body that answers the posted request
+    /// `posted`. A body is the answer to the request that was posted: one
+    /// this host does not decode is the fixed error for that request when it
+    /// names it, and is refused as [`Self::parse`] refuses it when it names
+    /// another request or none. Such a body ends no other request, and the
+    /// posted one fails with the transport's own error.
+    pub(crate) fn parse_body(
+        &self,
+        bytes: &[u8],
+        posted: Option<&RequestId>,
+    ) -> io::Result<ServerJsonRpcMessage> {
+        self.parse(bytes).or_else(|refused| {
+            if bytes.len() > MAX_FRAME_BYTES {
+                return Err(refused);
+            }
+            match answered_request(bytes) {
+                Some(named) if Some(&named) == posted => Ok(undecoded_answer(named)),
+                _ => Err(refused),
+            }
+        })
     }
 
     /// Traverse only rmcp-owned typed metadata. Arbitrary arguments, schemas,
@@ -103,7 +188,7 @@ impl ProtectedMetadataState {
             ServerResult,
         };
         let keys = self
-            .0
+            .keys
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match message {
@@ -198,7 +283,7 @@ impl ProtectedMetadataState {
     ) -> Result<sse_stream::Sse, sse_stream::Error> {
         if let Some(data) = event.data.take() {
             let message = self
-                .parse(data.as_bytes())
+                .parse_answer(data.as_bytes())
                 .map_err(|_| sse_stream::Error::InvalidLine)?;
             event.data =
                 Some(serde_json::to_string(&message).map_err(|_| sse_stream::Error::InvalidLine)?);
@@ -347,7 +432,189 @@ fn ignored_notification(value: &Value) -> bool {
 
 enum InputFrame {
     Message(Box<ServerJsonRpcMessage>),
-    ParseError,
+    /// An answer this host did not decode, for the request it could tell.
+    UndecodedAnswer(RequestId),
+    /// Any other line this host did not decode: its size in bytes.
+    Refused {
+        bytes: usize,
+    },
+}
+
+impl InputFrame {
+    /// The frame of a line this host did not decode.
+    fn undecoded(line: &[u8]) -> Self {
+        match answered_request(line) {
+            Some(id) => Self::UndecodedAnswer(id),
+            None => Self::Refused { bytes: line.len() },
+        }
+    }
+}
+
+/// What a request is told whose answer this host did not decode. The server
+/// answered, so whatever the request did there stands.
+pub(crate) const UNDECODED_ANSWER: &str = "this host could not read the server's answer to this request and discarded it; \
+     this does not undo anything the request did";
+
+/// The error that ends the request `id` in the place of an answer this host
+/// did not decode: the fixed text, and nothing of the answer.
+fn undecoded_answer(id: RequestId) -> ServerJsonRpcMessage {
+    ServerJsonRpcMessage::error(
+        rmcp::ErrorData::parse_error(UNDECODED_ANSWER, None),
+        Some(id),
+    )
+}
+
+/// Whether `error` is the one this host makes for an answer it did not
+/// decode. The server sent no such error: it answered.
+pub(crate) fn is_undecoded_answer(error: &rmcp::ErrorData) -> bool {
+    error.code == rmcp::model::ErrorCode::PARSE_ERROR && error.message == UNDECODED_ANSWER
+}
+
+/// The fixed error for the request that `message` answers, when `message`
+/// is an answer whose request this host can tell without decoding it. For a
+/// message of a server that this host did not decode.
+pub(crate) fn answer_for_undecoded(message: &[u8]) -> Option<ServerJsonRpcMessage> {
+    answered_request(message).map(undecoded_answer)
+}
+
+/// The request a line answers, read from the line without decoding it.
+///
+/// `Some` for a line that is a JSON object with exactly one `id` member
+/// that is an integer or a string, and no `method` member. A request or a
+/// notification of the server's has a `method`, whatever it holds; a line
+/// that is no JSON object, and an id that is anything else, name no
+/// request. No JSON value is built of any member: every member but the id
+/// is skipped unread, and the id is taken by a visitor of its own, because
+/// the protocol library's id type reads its id through a JSON value. A byte
+/// order mark in front of the line is no part of it: this host strips one
+/// before it decodes a line or a body, so the id is read behind one on
+/// every road.
+fn answered_request(line: &[u8]) -> Option<RequestId> {
+    let line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
+    let head: AnswerHead = serde_json::from_slice(line).ok()?;
+    if head.method {
+        return None;
+    }
+    head.id
+}
+
+/// The two members of a line that tell whether it is an answer, and to which
+/// request. It is read from a JSON object and from nothing else: a derived
+/// reader would take an array too, its elements by position.
+struct AnswerHead {
+    id: Option<RequestId>,
+    method: bool,
+}
+
+impl<'de> serde::Deserialize<'de> for AnswerHead {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct AnObject;
+
+        impl<'de> serde::de::Visitor<'de> for AnObject {
+            type Value = AnswerHead;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut members: A,
+            ) -> Result<AnswerHead, A::Error> {
+                let mut head = AnswerHead {
+                    id: None,
+                    method: false,
+                };
+                let mut has_id = false;
+                while let Some(member) = members.next_key::<MemberName>()? {
+                    match member {
+                        MemberName::Id if has_id => {
+                            return Err(serde::de::Error::duplicate_field("id"));
+                        }
+                        MemberName::Id => {
+                            has_id = true;
+                            head.id = members.next_value::<Option<AnswerId>>()?.map(|id| id.0);
+                        }
+                        MemberName::Method => {
+                            members.next_value::<serde::de::IgnoredAny>()?;
+                            head.method = true;
+                        }
+                        MemberName::Other => {
+                            members.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(head)
+            }
+        }
+
+        deserializer.deserialize_map(AnObject)
+    }
+}
+
+/// The name of a member of a line, as far as [`AnswerHead`] reads it.
+enum MemberName {
+    Id,
+    Method,
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for MemberName {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Name;
+
+        impl serde::de::Visitor<'_> for Name {
+            type Value = MemberName;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a member name")
+            }
+
+            fn visit_str<E>(self, name: &str) -> Result<MemberName, E> {
+                Ok(match name {
+                    "id" => MemberName::Id,
+                    "method" => MemberName::Method,
+                    _ => MemberName::Other,
+                })
+            }
+        }
+
+        deserializer.deserialize_identifier(Name)
+    }
+}
+
+/// A request id as the protocol has it, an integer or a string, taken by a
+/// visitor of its own.
+struct AnswerId(RequestId);
+
+impl<'de> serde::Deserialize<'de> for AnswerId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct IntegerOrString;
+
+        impl serde::de::Visitor<'_> for IntegerOrString {
+            type Value = AnswerId;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an integer or a string")
+            }
+
+            fn visit_i64<E>(self, integer: i64) -> Result<AnswerId, E> {
+                Ok(AnswerId(RequestId::Number(integer)))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, integer: u64) -> Result<AnswerId, E> {
+                i64::try_from(integer)
+                    .map(|integer| AnswerId(RequestId::Number(integer)))
+                    .map_err(|_| E::custom("an id out of range"))
+            }
+
+            fn visit_str<E>(self, string: &str) -> Result<AnswerId, E> {
+                Ok(AnswerId(RequestId::String(string.into())))
+            }
+        }
+
+        deserializer.deserialize_any(IntegerOrString)
+    }
 }
 
 struct ProtectedInputCodec {
@@ -362,8 +629,15 @@ impl ProtectedInputCodec {
         if bytes.is_empty() {
             return None;
         }
+        // Asked of the line's bytes before anything of it is decoded: an
+        // object keyed in the namespace the JSON layer reserves for itself
+        // is not read back as the object it is, so a line that uses such a
+        // key is not decoded at all.
+        if meerkat_core::ReservedJsonKey::in_request_bytes(bytes).is_some() {
+            return Some(InputFrame::undecoded(bytes));
+        }
         let Ok(mut value) = serde_json::from_slice::<Value>(bytes) else {
-            return Some(InputFrame::ParseError);
+            return Some(InputFrame::undecoded(bytes));
         };
         self.state.strip(&mut value);
         let ignored = ignored_notification(&value);
@@ -373,7 +647,7 @@ impl ProtectedInputCodec {
                 Some(InputFrame::Message(Box::new(message)))
             }
             Err(_) if ignored => None,
-            Err(_) => Some(InputFrame::ParseError),
+            Err(_) => Some(InputFrame::undecoded(bytes)),
         }
     }
 }
@@ -546,8 +820,15 @@ where
         loop {
             match self.read.next().await {
                 Some(Ok(InputFrame::Message(message))) => return Some(*message),
-                Some(Ok(InputFrame::ParseError)) => {
-                    tracing::debug!("MCP input refused: invalid JSON-RPC frame");
+                // The request is told at once, in the place of the answer
+                // this host did not decode. Nothing is written back: the
+                // server answered, it asked nothing.
+                Some(Ok(InputFrame::UndecodedAnswer(id))) => return Some(undecoded_answer(id)),
+                Some(Ok(InputFrame::Refused { bytes })) => {
+                    // The line's size, and nothing of the line. It ends no
+                    // request: one it was meant for ends when its caller
+                    // stops waiting.
+                    self.read.decoder().state.log_refused("stdio", bytes);
                     let error = ClientJsonRpcMessage::error(
                         rmcp::ErrorData::parse_error("Parse error", None),
                         None,
@@ -578,6 +859,9 @@ where
 
 /// Bound each SSE frame before the SSE parser buffers it. Once protected calls
 /// register metadata, sanitize JSON before rmcp can log or parse those events.
+/// A message event that uses a reserved key is never handed to rmcp as it is,
+/// and never decoded here; the legacy SSE transport (`preserve_endpoint`)
+/// asks every event for itself before it decodes one.
 pub(crate) fn protected_sse_stream(
     response: reqwest::Response,
     state: ProtectedMetadataState,
@@ -621,10 +905,44 @@ pub(crate) fn protected_sse_stream(
                 };
                 futures::future::ready(result)
             });
+    // The transport's name in what is logged of a refused event.
+    let transport = if preserve_endpoint {
+        "sse"
+    } else {
+        "streamable-http"
+    };
     sse_stream::SseStream::from_bytes_stream(bytes)
         .filter_map(move |event| {
             let result = match event {
                 Err(error) => Some(Err(error)),
+                // Asked of a message event's data before anything of it is
+                // decoded, here or by rmcp: an event that uses a key in the
+                // namespace the JSON layer reserves for itself is not
+                // decoded at all. An answer ends its request with the fixed
+                // error in its place; of any other such event the data is
+                // dropped, logged by its size, and no request ends. The
+                // event itself is handed on either way, so that its id
+                // moves the stream's resumption cursor as before; neither
+                // rmcp nor the legacy SSE transport reads an event without
+                // data. The legacy SSE transport decodes the data of its
+                // events itself and asks each one before it does, so on its
+                // stream this applies only once the connection has sent
+                // protected metadata, when this stream decodes a message
+                // event first.
+                Ok(mut event)
+                    if (!preserve_endpoint || state.has_protected_calls())
+                        && carries_a_message(&event)
+                        && uses_a_reserved_key(&event) =>
+                {
+                    let data = event.data.take().unwrap_or_default();
+                    match answer_for_undecoded(data.as_bytes())
+                        .and_then(|error| serde_json::to_string(&error).ok())
+                    {
+                        Some(error) => event.data = Some(error),
+                        None => state.log_refused(transport, data.len()),
+                    }
+                    Some(Ok(event))
+                }
                 // Check each event: a stream can start before the first
                 // protected call. Ordinary data stays byte-identical and rmcp
                 // owns its parsing; the byte-level frame bound above always runs.
@@ -634,23 +952,33 @@ pub(crate) fn protected_sse_stream(
                 }
                 // rmcp ignores heartbeat/extension event classes and empty
                 // data. Do not turn those legal stream frames into failures.
-                Ok(event)
-                    if event
-                        .event
-                        .as_deref()
-                        .is_some_and(|kind| !kind.is_empty() && kind != "message")
-                        || event
-                            .data
-                            .as_deref()
-                            .is_none_or(|data| data.trim().is_empty()) =>
-                {
-                    None
-                }
+                Ok(event) if !carries_a_message(&event) => None,
                 Ok(event) => Some(state.sanitize_sse(event)),
             };
             futures::future::ready(result)
         })
         .boxed()
+}
+
+/// Whether `event` carries a protocol message: an event of the default kind
+/// or of the `message` kind, with data. rmcp reads no other event.
+fn carries_a_message(event: &sse_stream::Sse) -> bool {
+    !event
+        .event
+        .as_deref()
+        .is_some_and(|kind| !kind.is_empty() && kind != "message")
+        && event
+            .data
+            .as_deref()
+            .is_some_and(|data| !data.trim().is_empty())
+}
+
+/// Whether an object in `event`'s data uses a key in the namespace the JSON
+/// layer reserves for itself.
+fn uses_a_reserved_key(event: &sse_stream::Sse) -> bool {
+    event.data.as_deref().is_some_and(|data| {
+        meerkat_core::ReservedJsonKey::in_request_bytes(data.as_bytes()).is_some()
+    })
 }
 
 pub(crate) async fn read_bounded_body(response: reqwest::Response) -> io::Result<Vec<u8>> {

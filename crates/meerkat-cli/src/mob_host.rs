@@ -7,9 +7,10 @@
 //! factory + runtime-backed session service + `MeerkatMachine` → optional
 //! live plane → host
 //! identity (0700 dir / 0600 key) → host comms runtime (no listener of its
-//! own) → host acceptor (TcpBindPolicy first) → `MobHostActor`
-//! (recover-or-create, token mint, descriptor publish, initial member revival)
-//! → member observation recovery → schedule host (real session-target
+//! own) → reserve host TCP address without listening → `MobHostActor`
+//! (recover-or-create, token mint, descriptor publish, initial member revival,
+//! maintenance, responder readiness) → start host acceptor → member observation
+//! recovery → schedule host (real session-target
 //! delivery + actor-projected member identities) → run until SIGINT/SIGTERM →
 //! shutdown in reverse.
 
@@ -1085,8 +1086,9 @@ pub(crate) async fn run_mob_host(args: MobHostArgs, scope: &RuntimeScope) -> any
                 service: Arc::clone(&service),
             }) as Arc<dyn meerkat_runtime::member_observation::DurableEventLogRead>
         });
-    let (acceptor, mut actor) =
-        spawn_member_host_ingress(acceptor_config, |advertised_address| MobHostActorConfig {
+    let (acceptor, actor) = spawn_member_host_ingress(
+        acceptor_config,
+        |advertised_address| MobHostActorConfig {
             host_runtime: Arc::clone(&host_comms.runtime),
             host_dsl: Arc::clone(&host_comms.dsl),
             host_inbox_sender: host_comms.inbox_sender.clone(),
@@ -1117,18 +1119,17 @@ pub(crate) async fn run_mob_host(args: MobHostArgs, scope: &RuntimeScope) -> any
                 forked_participant_source_runtime: Some(capability_source_runtime),
             }),
             forked_participant_sweep_interval: None,
-        })
-        .await?;
+        },
+        |actor| {
+            // Publish residency to schedule tools before waiting on recovery.
+            member_schedule_tools.residents_published(actor.observation_watch());
+        },
+    )
+    .await?;
     let advertised_address = acceptor.advertised_address().to_string();
-    // Who is resident, for the members' schedule tools, before any member
-    // the actor revives takes a turn's input.
-    member_schedule_tools.residents_published(actor.observation_watch());
-    // The constructor transfers revival into the actor's owned task before
-    // returning. Do not start the schedule driver until that task has finished
-    // its host-owned A20 revival walk and initial observation publish: an
-    // overdue exact-session schedule must not claim the member's SessionId
-    // ahead of its exact host incarnation.
-    actor.wait_for_initial_revival().await?;
+    // The ingress composition has waited for the host-owned A20 revival,
+    // initial observation publish, maintenance and responder drain. The
+    // schedule driver cannot claim a revived member ahead of its incarnation.
 
     // 11. Member observation substrate (§7.4 phase 6, DEC-P6E-2): the
     //      machine-wide injected host serving `ReadMemberHistory` /
@@ -1205,13 +1206,29 @@ pub(crate) async fn run_mob_host(args: MobHostArgs, scope: &RuntimeScope) -> any
 async fn spawn_member_host_ingress(
     acceptor_config: meerkat_comms::HostAcceptorConfig,
     actor_config: impl FnOnce(String) -> MobHostActorConfig,
+    actor_started: impl FnOnce(&meerkat_mob::runtime::host_actor::MobHostActorHandle),
 ) -> anyhow::Result<(
     meerkat_comms::HostAcceptorHandle,
     meerkat_mob::runtime::host_actor::MobHostActorHandle,
 )> {
-    let acceptor = meerkat_comms::spawn_host_acceptor(acceptor_config).await?;
-    let actor =
-        spawn_mob_host_actor(actor_config(acceptor.advertised_address().to_string())).await?;
+    // Reserve the real address for descriptor publication, but do not listen
+    // while registry recovery or member revival can leave an envelope unserved.
+    // A peer then gets a definite refused dial and may retry its unsent request.
+    let bound = meerkat_comms::bind_host_acceptor(acceptor_config)?;
+    let mut actor =
+        spawn_mob_host_actor(actor_config(bound.advertised_address().to_string())).await?;
+    actor_started(&actor);
+    if let Err(error) = actor.wait_for_initial_revival().await {
+        actor.shutdown().await;
+        return Err(error.into());
+    }
+    let acceptor = match bound.start() {
+        Ok(acceptor) => acceptor,
+        Err(error) => {
+            actor.shutdown().await;
+            return Err(error.into());
+        }
+    };
     Ok((acceptor, actor))
 }
 
@@ -1285,7 +1302,6 @@ mod tests {
         MemberRowPersistenceAuthority, MobHostActorError, MobHostBindingPersistence,
         MobHostBindingRecord, MobHostRevocationReceipt,
     };
-    use meerkat_mob::store::ForkedParticipantStore as _;
     use meerkat_runtime::RuntimeStore as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1637,31 +1653,35 @@ mod tests {
         let (descriptor_watch_tx, _descriptor_watch_rx) = watch::channel(String::new());
         let runtime = Arc::clone(&host.runtime);
         let startup = tokio::spawn(async move {
-            spawn_member_host_ingress(config, |advertised_address| {
-                address_tx
-                    .send(advertised_address.clone())
-                    .expect("address reader lives");
-                MobHostActorConfig {
-                    host_runtime: host.runtime,
-                    host_dsl: host.dsl,
-                    host_inbox_sender: host.inbox_sender,
-                    host_keypair: keypair,
-                    registry,
-                    persistence,
-                    probe: Arc::new(StartupProbe),
-                    capability_facts: HostCapabilityFacts {
-                        durable_sessions: false,
-                        memory_store: false,
-                        mcp: false,
-                    },
-                    advertised_address,
-                    live_endpoint: None,
-                    descriptor_watch_tx,
-                    descriptor_sink: Arc::new(StartupDescriptorSink),
-                    member_host,
-                    forked_participant_sweep_interval: None,
-                }
-            })
+            spawn_member_host_ingress(
+                config,
+                |advertised_address| {
+                    address_tx
+                        .send(advertised_address.clone())
+                        .expect("address reader lives");
+                    MobHostActorConfig {
+                        host_runtime: host.runtime,
+                        host_dsl: host.dsl,
+                        host_inbox_sender: host.inbox_sender,
+                        host_keypair: keypair,
+                        registry,
+                        persistence,
+                        probe: Arc::new(StartupProbe),
+                        capability_facts: HostCapabilityFacts {
+                            durable_sessions: false,
+                            memory_store: false,
+                            mcp: false,
+                        },
+                        advertised_address,
+                        live_endpoint: None,
+                        descriptor_watch_tx,
+                        descriptor_sink: Arc::new(StartupDescriptorSink),
+                        member_host,
+                        forked_participant_sweep_interval: None,
+                    }
+                },
+                |_| {},
+            )
             .await
         });
         (runtime, address_rx, startup)
@@ -1796,9 +1816,18 @@ mod tests {
             params,
             Some(meerkat_core::comms::PeerAddress::parse(&reply_address).expect("callback route")),
         );
-        let early = startup_connection(&address).await;
-        let refused = matches!(&early, Err(meerkat_comms::TransportError::Io(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused);
+        let mut early = startup_connection(&address).await;
+        let initially_refused = matches!(&early, Err(meerkat_comms::TransportError::Io(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused);
         let deadline = meerkat_comms::host_acceptor::DEFAULT_HOST_ACCEPTOR_READ_DEADLINE;
+        if early.is_err() && boundary != StartupBoundary::BeforeIdentityCommit {
+            // Check again while still held beyond the real connection bound:
+            // an incorrectly early readiness signal may not have started
+            // listening at the instant of the first dial.
+            tokio::time::sleep(deadline + Duration::from_millis(50)).await;
+            early = startup_connection(&address).await;
+        }
+        let refused = initially_refused
+            && matches!(&early, Err(meerkat_comms::TransportError::Io(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused);
         if let Ok(mut connection) = early {
             connection
                 .send(&envelope)
@@ -1814,11 +1843,8 @@ mod tests {
             eprintln!(
                 "startup boundary {boundary:?}: connected before ready, then no ack: {answer:?}"
             );
-        } else if boundary != StartupBoundary::BeforeIdentityCommit {
-            // Even recovery longer than the acceptor's whole-connection
-            // deadline must not retain any sender's bytes for later service.
-            tokio::time::sleep(deadline + Duration::from_millis(50)).await;
         }
+        let startup_finished_while_held = startup.is_finished();
         let held_queue = runtime
             .peer_ingress_queue_snapshot()
             .await
@@ -1866,7 +1892,7 @@ mod tests {
             .expect("read before explicit send")
             .is_some();
         eprintln!(
-            "startup boundary {boundary:?}: refused={refused}, held={}, revoked before explicit retry={revoked_before_retry}",
+            "startup boundary {boundary:?}: refused={refused}, startup finished while held={startup_finished_while_held}, held={}, revoked before explicit retry={revoked_before_retry}",
             held_queue.total_count
         );
         let retry = startup_envelope(
@@ -1901,6 +1927,10 @@ mod tests {
         assert!(
             refused,
             "startup boundary {boundary:?} accepted a connection before its responder was ready"
+        );
+        assert!(
+            !startup_finished_while_held,
+            "startup returned while a readiness obligation was held"
         );
         assert_eq!(
             held_queue.total_count, 0,

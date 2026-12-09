@@ -860,6 +860,38 @@ async fn a_read_whose_caller_left_before_its_turn_reads_nothing() -> ConsoleLogR
     Ok(())
 }
 
+/// The count of a member's frames
+/// ([`ConsoleLogStore::member_frames_through`]) is a read for its caller
+/// alone as well: a count whose caller left while it waited for the
+/// connection runs no statement, with the streamed delta rows and without
+/// them.
+#[tokio::test]
+async fn a_count_whose_caller_left_before_its_turn_counts_nothing() -> ConsoleLogResult<()> {
+    let store = SqliteConsoleLogStore::in_memory()?;
+    let stored = store.append_if_absent(member_frame("counted")).await?.frame;
+    let since = store
+        .history_prefix_revision()
+        .await?
+        .ok_or("the log answers no revision")?;
+    for with_streamed_deltas in [true, false] {
+        let count =
+            store.member_frames_through(&since, None, MEMBER, &stored.cursor, with_streamed_deltas);
+        assert!(
+            !looked_at_the_log_for_a_caller_that_left(&store, count).await?,
+            "the count read the log for a caller that had left (streamed deltas counted: \
+             {with_streamed_deltas})"
+        );
+    }
+    assert_eq!(
+        store
+            .member_frames_through(&since, None, MEMBER, &stored.cursor, true)
+            .await?,
+        Some(1),
+        "a count whose caller waits answers"
+    );
+    Ok(())
+}
+
 /// The two other reads of the store that are handed to a blocking thread:
 /// the send record of an interaction, which passes every frame of its mob
 /// when no send names the interaction, and the last activity of members, a

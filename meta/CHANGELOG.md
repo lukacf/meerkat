@@ -380,19 +380,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `candidate_launch`. A resolution is one call to the host's router
   module, which a candidate no longer makes. `meta/routing/routes/list`
   still answers.
-- A candidate launch writes no frame to the Console log of its own accord
-  and prunes no page of the Console audit log.
+- A candidate launch writes no frame to the Console log and prunes no page
+  of the Console audit log.
   - Its registration with the Console projected its own Console events
     into the log (a frame for its start, and the position of the event
     source) and started the session-history pass over its members. It
     starts none of that now: the Console's reads answer from the log as
     the authoritative launch left it. One `candidate launch census`
     warning says so.
-  - Not stopped yet: the pass over a session's history that a read of the
-    identity list, or of one identity, through the Console asks for. Where
-    a candidate's Console asks for one (for a member that is live in the
-    candidate), it runs as the authoritative launch's would and writes
-    what that pass writes.
+  - No pass over a session's history runs for a candidate, whoever asks
+    for one. A read of the identity list, or of one identity, through the
+    Console asks for such a pass for a member that is live there, as it
+    does on every launch; on a candidate the pass reads nothing and writes
+    nothing, and the frames of that history are left to the authoritative
+    launch.
   - A change a person tries on a candidate's Console is still recorded in
     the Console audit log, as a refusal. The append that closes a page no
     longer removes older pages there: only the authoritative launch
@@ -404,6 +405,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   that waited on the approval was settled only by its seven-day backstop.
   The notices of the restore are now held for the first observer, which is
   told when it registers.
+- A candidate launch records no build of a member. A member's tool record
+  (`identity_tools/<identity>` in the metadata store) is written anew at
+  each build of the member, and stays as the authoritative launch's last
+  build wrote it. A candidate builds no member, so it wrote none before
+  either; the rule now holds for any report of a build that reaches a
+  candidate, and one `candidate launch census` warning names the identity.
 - A candidate launch's agent memory store makes nothing in the state
   directory and writes to no realm file.
   - Until now its first open of a realm deleted the staged batches older

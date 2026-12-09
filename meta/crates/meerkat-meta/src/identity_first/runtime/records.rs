@@ -191,12 +191,25 @@ impl IdentityRuntime {
     /// Record the visible tools of `identity`'s member as of the build Core
     /// just reported: the next build replaces the record, and a read never
     /// does. A failed write is logged; the record stays as it was.
+    ///
+    /// A candidate launch records no build: the record is kept in the
+    /// metadata store it shares with the authoritative launch, and stays as
+    /// that launch's last build wrote it. A candidate builds no member, so
+    /// Core reports none to it; this holds for any report that reaches it.
     pub(crate) async fn record_built_tools(
         &self,
         identity: &AgentIdentity,
         session_id: &SessionId,
         tools: Vec<String>,
     ) {
+        if self.is_candidate_launch() {
+            tracing::warn!(
+                %identity,
+                "candidate launch census: a build of the identity's member is not recorded; \
+                 its tool record stays as the authoritative launch's last build wrote it"
+            );
+            return;
+        }
         if let Err(error) = self.write_built_tools(identity, session_id, tools).await {
             tracing::warn!(
                 %identity,

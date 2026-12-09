@@ -10123,6 +10123,22 @@ where
     if runtime_plane_history_target(&target.record) {
         return Ok(());
     }
+    // A launch that does not speak for its composition (a candidate) runs no
+    // pass over a session's history, whoever asks for one: its registration
+    // asks for none, and a read of the identity list or of one identity
+    // through its Console asks as it does for every launch. The frames of a
+    // session's history and the session's position are the authoritative
+    // launch's to write, into the log it runs from; the registration's
+    // census line says so once for the launch.
+    if !target.entry.runtime.speaks_for_composition() {
+        tracing::debug!(
+            runtime_key = %target.entry.runtime_key,
+            session_id = %target.session_id,
+            "candidate launch: no pass over the session's history runs here; its frames are \
+             left to the authoritative launch"
+        );
+        return Ok(());
+    }
     let _permit = inner
         .session_backfill_permits
         .clone()

@@ -70,9 +70,10 @@ them.
 - A host store call that waits for a lock another call holds no longer
   waits without a word. A wait that has lasted two seconds logs a warning,
   and again every five seconds while it lasts; a wait that was reported logs
-  one more warning when it ends. At debug level every such wait also logs a
-  line when it starts and when it ends, with the same fields. A line carries
-  three fields. `step` is fixed words for the kind of wait: for a scope, for
+  one more warning when it ends. At debug level a wait also logs a line when
+  it starts, and one when it ends if it was never reported. The line at the
+  start carries `step` and `scope`; every other line carries three fields.
+  `step` is fixed words for the kind of wait: for a scope, for
   a share of the runtime store's gate, for the gate whole, or for the end of
   a controller custody of the in-memory runtime store. `elapsed_ms` is how
   long the wait has lasted. `scope` is the lock and what the store knows of
@@ -91,8 +92,8 @@ them.
   the line that ends a wait names the lock alone. No stored value is in a
   line. The key of a continuation key binding, which holds the binding's
   owner and a key that the caller supplied, is left out of these lines: such
-  a scope is named by its family alone, `a ck scope`. The store's other log
-  lines are unchanged.
+  a scope is named by its family alone, `a ck scope`. A browser build logs
+  none of these lines. The store's other log lines are unchanged.
 
 - A read of a mob storage kept in a host store lets its scopes go the way a
   write does, and so does a runtime write made under the storage's identity

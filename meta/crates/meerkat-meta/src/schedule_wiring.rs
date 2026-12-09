@@ -3253,6 +3253,20 @@ impl EndedHolderGuardedMobHost {
             ))),
         }
     }
+
+    /// Test builds only: the fire `fire` (its occurrence, or its schedule
+    /// for a wake outside an occurrence) was read by this guard and let
+    /// through, and the wrapped host has not been asked for its delivery
+    /// yet. A row can have one such fire stand still here
+    /// ([`crate::private_owners::PrivateOwners::stand_the_next_fire_let_through_still_in_tests`]).
+    #[cfg(test)]
+    async fn let_through_in_tests(&self, fire: impl std::fmt::Display) {
+        if let Some(owners) = self.fires.owners.upgrade() {
+            owners
+                .a_fire_is_let_through_in_tests(fire.to_string())
+                .await;
+        }
+    }
 }
 
 /// The Console callers' scheduled sends behind [`EndedHolderFires`]: a
@@ -3371,6 +3385,10 @@ impl SurfaceScheduleMobHost for EndedHolderGuardedMobHost {
         {
             return answer;
         }
+        #[cfg(test)]
+        {
+            self.let_through_in_tests(&occurrence.occurrence_id).await;
+        }
         self.inner
             .deliver_mob_target(occurrence, identity, binding)
             .await
@@ -3409,6 +3427,10 @@ impl SurfaceScheduleMobHost for EndedHolderGuardedMobHost {
         {
             return answer.map(Some);
         }
+        #[cfg(test)]
+        {
+            self.let_through_in_tests(&occurrence.occurrence_id).await;
+        }
         self.inner
             .deliver_identity_target(occurrence, delivery_identity, binding)
             .await
@@ -3442,6 +3464,10 @@ impl SurfaceScheduleMobHost for EndedHolderGuardedMobHost {
                 .await
         {
             return answer.map(Some);
+        }
+        #[cfg(test)]
+        {
+            self.let_through_in_tests(&occurrence.occurrence_id).await;
         }
         self.inner
             .deliver_owned_occurrence_with_wake(occurrence, delivery_identity, wake)
@@ -3500,6 +3526,10 @@ impl SurfaceScheduleMobHost for EndedHolderGuardedMobHost {
             .await
         {
             FireRead::Deliver => {
+                #[cfg(test)]
+                {
+                    self.let_through_in_tests(schedule_id).await;
+                }
                 self.inner
                     .deliver_identity_wake(schedule_id, delivery_identity, binding)
                     .await

@@ -1465,3 +1465,8 @@ async fn a_read_of_the_journal_on_for_a_name_is_bounded_and_notes_that_name_alon
         "the next read for the name starts at the cursor the last one reached"
     );
 }
+
+/// The rows on what a fire addressed to a name reaches once the guard has
+/// read it and let it through, on this rig.
+#[path = "console_private_member_schedule_let_through_tests.rs"]
+mod let_through;

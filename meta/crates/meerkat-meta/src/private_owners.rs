@@ -1500,6 +1500,38 @@ struct Inner {
     /// it, after the mob set answered which mobs it manages.
     #[cfg(test)]
     seed_standstill_in_tests: SeedStandstill,
+    /// Test builds only: where one fire stands still, once a test asked for
+    /// it, after the guard of the fires addressed to a name read it and let
+    /// it through.
+    #[cfg(test)]
+    let_through_standstill_in_tests: LetThroughStandstill,
+}
+
+/// Test builds only: a standstill of one fire that the guard of the fires
+/// addressed to a name has read and let through, before the fire's delivery
+/// is asked for. A test arms it, waits until a fire stands there, changes
+/// who holds the name, and ends it.
+#[cfg(test)]
+#[derive(Default)]
+struct LetThroughStandstill {
+    armed: std::sync::atomic::AtomicBool,
+    /// The fire that stood here: its occurrence, or its schedule for a wake
+    /// outside an occurrence.
+    stood: std::sync::Mutex<Option<String>>,
+    reached: tokio::sync::Notify,
+    ended: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+impl LetThroughStandstill {
+    /// The fire `fire` stands here when a test armed the standstill, once.
+    async fn stand(&self, fire: String) {
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            *self.stood.lock().unwrap_or_else(PoisonError::into_inner) = Some(fire);
+            self.reached.notify_one();
+            self.ended.notified().await;
+        }
+    }
 }
 
 /// Test builds only: a standstill of one seed right after the mob set
@@ -3402,6 +3434,56 @@ impl PrivateOwners {
     #[cfg(test)]
     pub(crate) fn end_the_seeds_standstill_in_tests(&self) {
         self.inner.seed_standstill_in_tests.ended.notify_one();
+    }
+
+    /// Test builds only: the next fire that the guard of the fires
+    /// addressed to a name reads and lets through stands still before its
+    /// delivery is asked for
+    /// ([`Self::a_fire_is_let_through_in_tests`]).
+    #[cfg(test)]
+    pub(crate) fn stand_the_next_fire_let_through_still_in_tests(&self) {
+        self.inner
+            .let_through_standstill_in_tests
+            .armed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test builds only: the fire that stands still
+    /// ([`Self::stand_the_next_fire_let_through_still_in_tests`]), once one
+    /// does within `wait`: its occurrence, or its schedule for a wake
+    /// outside an occurrence.
+    #[cfg(test)]
+    pub(crate) async fn a_fire_let_through_stands_still_in_tests(
+        &self,
+        wait: std::time::Duration,
+    ) -> Option<String> {
+        let standstill = &self.inner.let_through_standstill_in_tests;
+        tokio::time::timeout(wait, standstill.reached.notified())
+            .await
+            .ok()?;
+        standstill
+            .stood
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Test builds only: the fire that stands still goes on to its delivery.
+    #[cfg(test)]
+    pub(crate) fn end_the_fires_standstill_in_tests(&self) {
+        self.inner
+            .let_through_standstill_in_tests
+            .ended
+            .notify_one();
+    }
+
+    /// Test builds only: the guard of the fires addressed to a name read
+    /// the fire `fire` and let it through. The fire stands here while a
+    /// test holds the next such fire
+    /// ([`Self::stand_the_next_fire_let_through_still_in_tests`]).
+    #[cfg(test)]
+    pub(crate) async fn a_fire_is_let_through_in_tests(&self, fire: String) {
+        self.inner.let_through_standstill_in_tests.stand(fire).await;
     }
 
     /// Seed in the background until the seed lands, waiting longer after

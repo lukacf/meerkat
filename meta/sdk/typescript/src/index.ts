@@ -210,6 +210,7 @@ export {
   validateToolArtifactRef,
   type ForkBuildSource,
   type ToolArtifactRef,
+  type ToolDiscovery,
   type MobMemberBinding,
 } from "./models.js";
 // The members' native realm and auth binding (`runtime_options`).

@@ -373,6 +373,50 @@ them.
   a host that keeps those records: its inputs are then ended as interrupted
   and the model is told. Documentation only: no behaviour changes.
 
+- A durable mob member whose restore cannot finish now, for a cause that
+  clears on its own, is retried and is no longer recorded broken. Three
+  causes at the member's provision are read that way from this release: the
+  member's stored session was written while the member was being resumed,
+  the session answered busy, and the session's store could not serve the
+  build now. A store failure of unknown kind (one whose source is no typed
+  session store error) counts as a store that cannot serve now.
+  - The written session is the case that was met. A mob records an operator
+    instruction in a dormant member's session without waking it. When such
+    a record, or any other store-only write of the session, committed after
+    the member's resume had read the session and before its provision, the
+    wake failed with "durable authority changed during resume
+    materialization", the member was held broken, and every later wake
+    answered the same `MemberRestoreFailed` until the process was
+    restarted. A resume now reads again: the session's resume preparation
+    observes and loads again when the two observations around its body
+    differ, and the member's restore takes a fresh resume verdict when its
+    provision finds the authority moved, each a bounded number of times
+    within the one wake. The wake that met the write makes the member ready
+    from the session as written, and an instruction recorded meanwhile is
+    in the built session, written once. Only a session that is written
+    again under every verdict ends its wake for a retry.
+  - What a caller gets: the retryable `MemberWakeRefused`
+    (`resume_gate_unavailable`). The member is dormant, not broken, and its
+    next wake starts clean, in the same process. The same holds at a mob
+    start and on the lift of a stopped mob. The refusal names no cause.
+  - Such a member is retried without end. The mob wakes a member that owes
+    boot work again after 1 s, doubling up to once a minute
+    (`MobBuilder::with_member_wake_retry_backoff`), and every delivery to
+    the member wakes it too. A cause that never clears (a store that fails
+    for good with an error of unknown kind, for one) used to become the
+    member's recorded failure at its first wake. Now every wake of that
+    member is refused for a retry, and the member is never listed broken.
+  - Where the cause is shown: the host's log. Each restore that ends for a
+    retry writes one WARN line with the member, the cause
+    (`RestoreUnavailable`, `ResumeAuthorityMoved` or
+    `SeatCreateUnavailable`) and the error's text; these lines were INFO.
+    One retry stays at INFO: the one the host itself asked for (a build
+    preparation it answered with a retry).
+  - Unchanged: a provision refused because another runtime owner hosts the
+    session breaks the member, and so do a store failure that does not
+    clear on its own (stored state that cannot be decoded, for one) and
+    every other resume refusal.
+
 - **The self-tests that run on every CI event fit a pull request's budget
   again.** The two jobs that run the planner's self-tests on every event
   (`make ci-lanes-selftest`, `make path-classifier-selftest`) had grown to
@@ -617,6 +661,106 @@ them.
   (SQLite, in memory, external storage), so after such an interruption the
   create left nothing or everything. The stored events, their order and
   their cursors are unchanged.
+
+- `meerkat-mob`, `meerkat-comms`: binding a mob to a member host whose
+  address takes no connection no longer stops the mob. When the descriptor
+  given to `rkat mob bind-host` (`mob/bind_host`, `MobHandle::bind_host`)
+  named an address at which nothing listened, a host that did not answer, or
+  an address with no port, the mob's actor stopped: the bind answered
+  "BindHost outcome ... is uncertain after request send", every later command
+  of that mob was refused, and so were its members' sends, retirements and
+  wakes, until the process was restarted. A retry after the restart stopped
+  the mob again, and so did `revoke_host` of a bound host that was down.
+  Nothing had been sent in any of these cases. The comms runtime answered a
+  send that never connected exactly as it answers a frame that was written
+  and not acknowledged, and a mob treats a command with such an outcome as
+  one its receiver may have applied.
+
+  A send that never held a connection to its receiver's address is now told
+  apart: the dial failed, it was still waiting when the send's wait ended,
+  or the address is one that is never dialled. The wait is 30 seconds, the
+  default `ack_timeout_secs`, which a mob's bridge to its hosts and external
+  members always uses. This holds for every command a mob sends to a member
+  host or to an external member, not for a bind and a revoke alone: they
+  all travel the same way, and one whose send made no connection is now
+  reported as not sent where it was reported as possibly delivered. Three
+  kinds of command act on the difference. Every other command fails as it
+  did, and names the transport error where it named an ambiguous delivery.
+
+  - A bind or a revoke of a host is refused with the new
+    `MobError::HostUnreachable` (wire code `host_unavailable` with the host
+    in `details.host` and the address in the message; JSON-RPC code -32026,
+    `rkat` exit status 46), and the mob keeps running. A bind leaves its
+    window `requested`: the same bind can be repeated, and `revoke_host`
+    clears the window. A host with no member of the mob placed on it can
+    also be bound at its right address straight away; a host that was
+    revoked while members were still placed on it keeps the address of the
+    bind after the revoke until that bind commits or `revoke_host` is run.
+    The `requested` entry of a refused bind is not kept across a restart of
+    the controlling process. A retry of a bind that an earlier attempt left
+    uncertain is refused the same way when it reaches nobody, and leaves
+    that attempt's record as it was.
+  - A spawn of an external member whose address takes no connection fails
+    with the transport error ("no connection was made"). The trust
+    installed for it is rolled back and the reservation of its peer id is
+    released, so the same spawn can be made again. It ended as an uncertain
+    cleanup before, which stopped the mob's actor.
+  - A destroy of a mob with a bound host that is down answers incomplete,
+    naming the host's refused revoke, and the same destroy goes through
+    once the host answers at its address. It stopped the mob's actor before.
+
+  A refused revoke is not undone. The host stays bound and the revoke stays
+  started, and until it has gone through the mob treats the host as being
+  revoked: a bind of that host is refused ("has unconfirmed revoke
+  operation"), a supervisor rotation and a destroy, reset or complete of the
+  mob are refused as unfinished, and live-channel operations for the members
+  placed on that host are refused. Run the same revoke again once the host
+  answers at its address. A restart of the controlling mob takes a started
+  revoke up again with nobody asking, as before. While the host stays
+  unreachable its tries now pause longer and longer, up to one minute, so
+  that they do not keep the mob's actor busy; after any other failure they
+  pause at most two seconds, as they did. No command gives a started revoke
+  up.
+
+  A first bind that the host refuses because it is already bound for the
+  mob's id by another supervisor (`AlreadyBound`) no longer stops the mob
+  either. The host changed nothing, so the bind is answered with the host's
+  rejection like a wrong token, the host stays `requested` and `revoke_host`
+  clears it. Once the other binding has ended a retry can be refused as
+  stale (`stale_fence`), with the mob still running: clear the entry with
+  `revoke_host` and bind again, which asks the next generation.
+
+  What does not change: a bind or a revoke that the host's address took and
+  that got no usable answer still has an uncertain outcome, and the mob's
+  actor still stops until a restart. So does one whose own deadline (60
+  seconds for a bind, 120 for a revoke) ends while it is in flight, and so
+  does every rejection of a bind that an earlier attempt left unfinished.
+  This is the case the stop exists for: the host may have applied the
+  command, and after the restart the same command, sent again, is answered
+  by the host from what it recorded, which settles it. Until then
+  `mob hosts` lists the host of an uncertain bind as `requested`. The reply
+  of such a bind, revoke or rebind now says so in its data: the new
+  `MobError::HostCommandOutcomeUncertain` carries `kind`
+  `mob_host_command_outcome_uncertain`, `command` (`bind_host`,
+  `revoke_host` or `rebind_host`), `host_id` and `actor_stopped`. Its text
+  loses the `internal error: ` prefix and is otherwise unchanged, and it has
+  no error code of its own.
+
+  In `meerkat-comms` only the exact-correlation peer requests change
+  (`CommsRuntime::send_peer_request_with_id`,
+  `send_peer_request_with_id_before`, `send_peer_request_at_endpoint`,
+  `send_peer_request_at_endpoint_with_id` and
+  `send_peer_request_at_endpoint_with_id_before`): a send that never held a
+  connection answers `SendError::Transport` and the request is closed in the
+  session's machine, where it answered `SendError::AmbiguousDelivery` and
+  stayed sent. They are the sends a mob's bridge makes every command with,
+  which is how the change reaches all of them. Every other send answers what
+  it did: `CommsCommand` through `send`, the REST, JSON-RPC and MCP sends and
+  an agent's send tools still report a peer that cannot be connected to as
+  `send_ambiguous`. That is by decision: the answer is documented and
+  callers match on it, and changing it for every send is a breaking change
+  of its own. No wire type changes; `MobError` is non-exhaustive and gains
+  two variants, and `MobHostCommand` is new.
 
 - A voice channel keeps working after the provider hands over a request on
   a user turn that holds no words. The voice provider opens a user turn for
@@ -966,6 +1110,28 @@ them.
   member whose deny list holds these names. The tools and their behaviour
   are unchanged.
 
+- An agent that is shown none of the work order tools is no longer given the
+  `work-orders` text. The text was matched to a build by the tools the build
+  mounts, so a mob member whose profile denies all nine order tools
+  (`tools.deny`), a session whose launch policy denies them or admits other
+  tools only, and a spawned member whose inherited tool filter leaves them
+  out were still told how to use tools they do not have: in the first
+  prompt, or as a skill-context block at the next fresh run. The match now
+  also reads what the model is shown: the build's own tool policy, and the
+  tool filter a spawned member inherits from the agent that spawned it
+  (`delegate`, or `mob_spawn_member` with a `tooling`). Where these leave
+  the model none of the nine, the session is not given the text and holds no
+  record of it, and a session that was owed the text and not yet given it
+  reads `not_applicable`. A build that mounts the eight tools the text names
+  (seven of the nine and `workgraph_add_evidence`) and shows the model at
+  least one of the nine is given the text as before. A session that already
+  holds the text keeps it: nothing is taken out of a transcript. A session
+  that was told nothing and is shown the tools by a later build is given the
+  text at its next fresh run; on a governed runtime, where it existed before
+  the text was due, it reads `unavailable` with `governed_host`. A tool
+  grant gate, a filter staged for the session and a read-only declaration do
+  not change the match.
+
 - The WorkGraph reference and the stock `workgraph-workflow` skill say how a
   `blocked` item ends. It holds no claim and cannot take one, so it is closed
   directly with `workgraph_close`, with no claim first, by any caller that has
@@ -1047,6 +1213,19 @@ them.
   nothing kept. A store whose acquire answers at its first poll is not
   dropped and is not affected. Run the chapter against your store before
   you upgrade.
+
+- A mob that holds an unfinished host bind. With an earlier release a bind
+  to an address that took no connection stopped the mob and left the bind
+  recorded as started. That record survives the upgrade: `mob hosts` lists
+  the host as `requested`, and until the bind is finished a `revoke-host`
+  of that host, a bind of it at another address, a destroy, reset or
+  complete of the mob and a supervisor rotation are refused as unfinished.
+  Other hosts can be bound and the mob's members work. Repeating the bind
+  no longer stops the mob while its address takes no connection: it is
+  refused with `host_unavailable`. The record is closed by the same bind
+  reaching the host. If the address was right and the host was down, start
+  the host and run the same `bind-host` again: it commits. A bind whose
+  recorded address was never the host's cannot be given up in this release.
 
 ## [0.9.21] - 2026-12-07
 

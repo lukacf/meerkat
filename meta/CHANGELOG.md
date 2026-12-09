@@ -373,7 +373,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   while it waits for the log's connection and reads its rows: the page is
   read on a blocking thread, so a pass over a member with tens of thousands
   of frames, which held one worker from its first page to its last, now
-  leaves the workers to tool rounds and other work at every page.
+  leaves the workers to tool rounds and other work at every page. The
+  lookup of a console send by its interaction and the read of members'
+  last activity are read the same way. A read whose caller went away while
+  it waited for the connection (a deadline, a dropped request) runs no
+  statement when its turn comes.
 
 - **A scheduled fire addressed to a member by name is read against the
   member that holds the name now.** A launch reads such a fire against its

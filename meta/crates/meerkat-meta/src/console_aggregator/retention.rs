@@ -54,7 +54,12 @@
 //! walks on from its cursor instead of from the old end. A clear of the
 //! timeline sends the next run back to the old end: a log may give its
 //! cursors out again after a clear, so the cursor a run kept names no frame
-//! of the log that follows.
+//! of the log that follows. A step of a run and a clear take turns on the
+//! log, so a run that a clear overtakes makes no further step: one made
+//! there would take frames by a cursor that is gone and leave the run's
+//! record with a cursor that a later start would walk on from, past frames
+//! no run has looked at. A clear made on the store directly, past the
+//! console, is not seen by a run in flight.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -424,7 +429,9 @@ pub struct ConsoleLogRetentionRun {
     pub removed: u64,
     /// The same count by frame kind.
     pub removed_by_kind: BTreeMap<String, u64>,
-    /// The run's record in the log. None when the run removed nothing.
+    /// The run's record in the log. None when the run removed nothing, and
+    /// when a clear of the timeline ended the run: its record went with the
+    /// log.
     pub marker: Option<ConsoleFrame>,
     /// A candidate launch's count of the frames the first step of the
     /// authoritative launch's run will remove: its census is that one step
@@ -644,6 +651,9 @@ pub(super) struct LogRetentionState {
     clears: std::sync::atomic::AtomicU64,
     /// One run at a time.
     run: tokio::sync::Mutex<()>,
+    /// A step of a run and a clear of the timeline take turns
+    /// ([`Self::turn`]).
+    turn: tokio::sync::Mutex<()>,
     /// The runs of this console log were spawned
     /// ([`MetaConsoleAggregator::spawn_log_retention_runs`]).
     runs_spawned: std::sync::atomic::AtomicBool,
@@ -670,10 +680,24 @@ impl LogRetentionState {
         self.clears.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// The timeline was cleared. No cursor a run kept names a frame of the
-    /// log that follows (a log may give its cursors out again after a
-    /// clear), so the next run walks from the old end, and a run in flight
-    /// keeps nothing more ([`Self::keep_walk_start`]).
+    /// The turn a step of a run and a clear of the timeline take on the
+    /// log. The clear holds it while it counts itself
+    /// ([`Self::log_cleared`]) and then empties the log; a step holds it
+    /// while it looks at that count and then removes. So a step is made
+    /// wholly before a clear, on the log as it was, or it finds the count
+    /// moved and is not made: a run that a clear overtook touches nothing
+    /// of the log that follows. The count comes first, so that a clear
+    /// which fails or is dropped part-way has ended that run all the same.
+    pub(super) async fn turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.turn.lock().await
+    }
+
+    /// The timeline is cleared: said by the clear, with the turn held
+    /// ([`Self::turn`]), before it empties the log. No cursor a run kept
+    /// names a frame of the log that follows (a log may give its cursors
+    /// out again after a clear), so the next run walks from the old end,
+    /// and a run in flight makes no further step and keeps nothing more
+    /// ([`Self::keep_walk_start`]).
     pub(super) fn log_cleared(&self) {
         let mut walk_start = self
             .walk_start
@@ -856,7 +880,21 @@ impl MetaConsoleAggregator {
             // The step's own time, on the runtime's clock: the pause that
             // follows is as long.
             let began = tokio::time::Instant::now();
-            let done = store.remove_frames_older_than(&step).await?;
+            let done = {
+                // A step and a clear of the timeline take turns. A run that
+                // a clear overtook ends here, before it touches the log
+                // that follows: it would walk on after a cursor of a log
+                // that is gone, and the record it left there would send a
+                // later start past frames no run has looked at.
+                let _turn = state.turn().await;
+                if state.clears() != clears {
+                    // The record of its steps before the clear went with
+                    // the log.
+                    run.marker = None;
+                    break;
+                }
+                store.remove_frames_older_than(&step).await?
+            };
             let took = began.elapsed();
             if !removes {
                 // A candidate launch reads the old end once: its census is
@@ -874,7 +912,9 @@ impl MetaConsoleAggregator {
             }
             if !state.keep_walk_start(clears, done.walked_through.clone()) {
                 // The timeline was cleared under the run: what it walked
-                // names no frame of the log that follows.
+                // names no frame of the log that follows, and its record
+                // went with the log.
+                run.marker = None;
                 break;
             }
             if !done.more {

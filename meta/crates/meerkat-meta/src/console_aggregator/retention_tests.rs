@@ -747,11 +747,18 @@ async fn a_removed_cursor_is_not_given_out_again_and_a_reader_past_it_reads_on()
 /// unset it keeps the provided forms: it cannot remove frames by age. A
 /// store told how long a step takes ([`Self::taking`]) waits that long, on
 /// the runtime's clock, before each step. It says when a step has returned
-/// ([`Self::stepped`]).
+/// ([`Self::stepped`]). A store told so ([`Self::never_answering_a_clear`])
+/// empties the log at a clear and never answers. A store told so
+/// ([`Self::holding_the_newest_cursor`]) says when the log's newest cursor is
+/// first asked for and holds the answer until it is told to give it.
 struct WatchedStore {
     inner: Arc<dyn ConsoleLogStore>,
     removes: bool,
     each_step: Option<Duration>,
+    clear_never_answers: bool,
+    holds_the_newest_cursor: std::sync::atomic::AtomicBool,
+    newest_cursor_asked: tokio::sync::Notify,
+    newest_cursor_answer: tokio::sync::Notify,
     walked_on_after: std::sync::Mutex<Vec<Option<ConsoleCursor>>>,
     stepped: tokio::sync::Notify,
 }
@@ -770,6 +777,10 @@ impl WatchedStore {
             inner,
             removes: true,
             each_step: None,
+            clear_never_answers: false,
+            holds_the_newest_cursor: std::sync::atomic::AtomicBool::new(false),
+            newest_cursor_asked: tokio::sync::Notify::new(),
+            newest_cursor_answer: tokio::sync::Notify::new(),
             walked_on_after: std::sync::Mutex::new(Vec::new()),
             stepped: tokio::sync::Notify::new(),
         }
@@ -781,6 +792,34 @@ impl WatchedStore {
             each_step: Some(each_step),
             ..self
         }
+    }
+
+    /// The same store, whose clear empties the log and never answers.
+    fn never_answering_a_clear(self) -> Self {
+        Self {
+            clear_never_answers: true,
+            ..self
+        }
+    }
+
+    /// The same store, which holds its first answer of the log's newest
+    /// cursor ([`Self::newest_cursor_asked`]) until it is told to give it
+    /// ([`Self::answer_the_newest_cursor`]).
+    fn holding_the_newest_cursor(self) -> Self {
+        Self {
+            holds_the_newest_cursor: std::sync::atomic::AtomicBool::new(true),
+            ..self
+        }
+    }
+
+    /// Ends once the log's newest cursor was asked for and is held.
+    async fn newest_cursor_asked(&self) {
+        self.newest_cursor_asked.notified().await;
+    }
+
+    /// Lets the held answer of the log's newest cursor go.
+    fn answer_the_newest_cursor(&self) {
+        self.newest_cursor_answer.notify_one();
     }
 
     fn walked_on_after(&self) -> Vec<Option<ConsoleCursor>> {
@@ -832,11 +871,22 @@ impl ConsoleLogStore for WatchedStore {
     }
 
     async fn latest_cursor(&self) -> ConsoleLogResult<Option<ConsoleCursor>> {
+        if self
+            .holds_the_newest_cursor
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.newest_cursor_asked.notify_one();
+            self.newest_cursor_answer.notified().await;
+        }
         self.inner.latest_cursor().await
     }
 
     async fn clear_frames(&self) -> ConsoleLogResult<()> {
-        self.inner.clear_frames().await
+        let cleared = self.inner.clear_frames().await;
+        if self.clear_never_answers {
+            std::future::pending::<()>().await;
+        }
+        cleared
     }
 
     async fn record_source_watermark(
@@ -1139,6 +1189,7 @@ const LATER_ANSWER: &str = "3 A later answer";
 struct LiveSession {
     _temp: tempfile::TempDir,
     runtime: Arc<crate::unified_runtime::UnifiedRuntime>,
+    durable: Arc<dyn meerkat_runtime::RuntimeStore>,
     service: super::tests::DelayedHistorySessionService,
     entry: RuntimeEntry,
     record: ConsoleIdentityRecord,
@@ -1183,11 +1234,25 @@ impl LiveSession {
         Ok(Self {
             _temp: temp,
             runtime,
+            durable,
             service,
             entry,
             record,
             session_id,
         })
+    }
+
+    /// The session commits: its committed boundary moves, as it does when a
+    /// session's transcript changes. A pass over a session nothing was
+    /// committed to since the last complete pass read it reads no
+    /// transcript, so a row whose transcript changes says so first.
+    async fn commits(&self, note: &str) {
+        super::tests::commit_fixture_session_boundary(
+            self.durable.as_ref(),
+            &self.session_id,
+            note,
+        )
+        .await;
     }
 
     /// Register the session's runtime with `aggregator`, as a start does.
@@ -1202,8 +1267,11 @@ impl LiveSession {
     }
 
     /// One forced history pass of `aggregator` over a transcript of
-    /// `messages`, with the member read as settled.
+    /// `messages`, with the member read as settled. A pass that ends
+    /// without reading the transcript leaves the read scripted for it
+    /// behind, so what an earlier pass left is dropped first.
     async fn pass(&self, aggregator: &MetaConsoleAggregator, messages: &[Value]) -> TestResult {
+        self.service.forget_scripted_history();
         self.service
             .script_history([super::tests::ScriptedHistoryRead {
                 page: Some(history_page(&self.session_id, messages)?),
@@ -1331,8 +1399,10 @@ async fn a_transcript_row_older_than_the_retention_is_not_stored() -> TestResult
         "the pass stores the transcript inside the retention alone"
     );
 
-    // The transcript grew: the pass projects the whole of it again.
+    // The transcript grew: the session committed, and the pass projects the
+    // whole of it again.
     let later = assistant_message(LATER_MESSAGE, LATER_ANSWER, now - 1_000);
+    session.commits("a later answer").await;
     session.pass(&aggregator, &[old, recent, later]).await?;
     assert_eq!(
         transcript_texts(store.as_ref(), &session.record.identity).await?,
@@ -1392,6 +1462,7 @@ async fn a_console_that_read_a_row_before_a_run_removed_it_does_not_store_it_aga
     );
 
     let later = assistant_message(LATER_MESSAGE, LATER_ANSWER, run_time - HOUR_MS / 3);
+    session.commits("a later answer").await;
     session
         .pass(&aggregator, &[old, recent, later.clone()])
         .await?;
@@ -1408,6 +1479,7 @@ async fn a_console_that_read_a_row_before_a_run_removed_it_does_not_store_it_aga
         REPLACEMENT_ANSWER,
         run_time - HOUR_MS / 4,
     );
+    session.commits("a rewritten transcript").await;
     session.pass(&aggregator, &[replacement, later]).await?;
     let texts = transcript_texts(store.as_ref(), &session.record.identity).await?;
     assert!(
@@ -1568,6 +1640,145 @@ async fn a_run_that_a_clear_overtakes_writes_nothing_into_the_log_that_follows()
         assert_eq!(
             run.removed, 1_000,
             "it removed its first step's frames, before the clear, and no more"
+        );
+    }
+    Ok(())
+}
+
+/// A clear counts itself before it empties the log, so a clear that is
+/// dropped part-way has still ended the run it overtook. Here the store
+/// empties the log at the clear and never answers, and the clear is dropped
+/// while it waits, as a caller does that stops waiting for it. The log is
+/// empty all the same, and old frames are stored again under the cursors it
+/// gives out again. The run makes no further step, and the same console's
+/// next run walks from the old end and removes every old frame.
+#[tokio::test(start_paused = true)]
+async fn a_clear_that_is_dropped_part_way_has_still_ended_the_run_it_overtook() -> TestResult {
+    const FRAMES: usize = 1_001;
+    for inner in both_stores()? {
+        let watched = Arc::new(
+            WatchedStore::over(inner.clone())
+                .taking(Duration::from_millis(200))
+                .never_answering_a_clear(),
+        );
+        let store: Arc<dyn ConsoleLogStore> = watched.clone();
+        for index in 0..FRAMES {
+            inner
+                .append_if_absent(event(&format!("before-the-clear-{index}"), OLD_MS))
+                .await?;
+        }
+        let aggregator = removing(&store)?;
+
+        let (run, overtaken) = tokio::join!(run_at(&aggregator, NOW_MS), async {
+            // The first step has returned, and the run pauses for as long
+            // as the step took: the clear is dropped well inside that pause.
+            watched.stepped().await;
+            let dropped = tokio::time::timeout(
+                Duration::from_millis(50),
+                aggregator.clear_timeline_frames(),
+            )
+            .await;
+            assert!(
+                dropped.is_err(),
+                "the store never answers the clear, so the clear is dropped"
+            );
+            assert!(
+                stored(inner.as_ref()).await?.is_empty(),
+                "the store had emptied the log before the clear was dropped"
+            );
+            for index in 0..FRAMES {
+                inner
+                    .append_if_absent(event(&format!("after-the-clear-{index}"), OLD_MS))
+                    .await?;
+            }
+            Ok::<(), Failure>(())
+        });
+        overtaken?;
+        let run = run?;
+        let left = stored(inner.as_ref()).await?;
+        assert_eq!(
+            run.removed, 1_000,
+            "the run made no step after the clear began"
+        );
+        assert_eq!(
+            run.marker, None,
+            "it answers no record: the one its first step wrote went with the log"
+        );
+        assert!(
+            records(&left).is_empty(),
+            "and left no record in the log that follows"
+        );
+        assert_eq!(left.len(), FRAMES, "nor removed a frame stored since");
+
+        let next = run_at(&aggregator, NOW_MS).await?;
+        assert_eq!(
+            next.removed, 1_001,
+            "the same console's next run walks from the old end"
+        );
+        assert!(
+            keys_beside_the_records(inner.as_ref()).await?.is_empty(),
+            "and every old frame stored since the clear goes"
+        );
+    }
+    Ok(())
+}
+
+/// The same for a run's first step. A console that starts over a log reads
+/// where its newest record says the walk goes on, and then makes its first
+/// step. Here the timeline is cleared between the two, and old frames are
+/// stored again, past the cursor the record named. The step would walk on
+/// after that cursor in the log that follows: it would take the frames
+/// behind it and leave a record there. So the run asks the store for no
+/// step, and a console that starts over the log afterwards removes every
+/// old frame.
+#[tokio::test]
+async fn a_clear_before_the_first_step_of_a_run_ends_it_before_it_touches_the_log() -> TestResult {
+    for inner in both_stores()? {
+        // The run of an earlier console leaves its record: the walk goes on
+        // after the frames it removed.
+        for index in 0..5 {
+            inner
+                .append_if_absent(event(&format!("before-the-clear-{index}"), OLD_MS))
+                .await?;
+        }
+        let earlier = removing(&inner)?;
+        assert_eq!(run_at(&earlier, NOW_MS).await?.removed, 5);
+
+        let watched = Arc::new(WatchedStore::over(inner.clone()).holding_the_newest_cursor());
+        let store: Arc<dyn ConsoleLogStore> = watched.clone();
+        let aggregator = removing(&store)?;
+        let (run, overtaken) = tokio::join!(run_at(&aggregator, NOW_MS), async {
+            // The run has read the record and asks how far the log reaches,
+            // which is the last thing it reads before its first step.
+            watched.newest_cursor_asked().await;
+            aggregator.clear_timeline_frames().await?;
+            for index in 0..8 {
+                inner
+                    .append_if_absent(event(&format!("after-the-clear-{index}"), OLD_MS))
+                    .await?;
+            }
+            watched.answer_the_newest_cursor();
+            Ok::<(), Failure>(())
+        });
+        overtaken?;
+        let run = run?;
+        assert!(
+            watched.walked_on_after().is_empty(),
+            "the run asked the store for no step"
+        );
+        assert_eq!(run.removed, 0, "and removed nothing");
+        let left = stored(inner.as_ref()).await?;
+        assert!(
+            records(&left).is_empty(),
+            "nor left a record in the log that follows"
+        );
+        assert_eq!(left.len(), 8, "which holds every frame stored since");
+
+        let restarted = removing(&inner)?;
+        run_at(&restarted, NOW_MS).await?;
+        assert!(
+            keys_beside_the_records(inner.as_ref()).await?.is_empty(),
+            "a console that starts over the log removes every old frame stored since the clear"
         );
     }
     Ok(())

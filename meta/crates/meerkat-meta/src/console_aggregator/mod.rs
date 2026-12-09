@@ -3644,10 +3644,17 @@ impl MetaConsoleAggregator {
             .projection_owner
             .as_deref()
             .unwrap_or(&self.inner);
-        owner.last_activity.clear(owner.store.as_ref()).await?;
-        // No cursor a retention run kept names a frame of the log that
-        // follows: the next run walks from the old end.
-        owner.log_retention.log_cleared();
+        {
+            // A step of a retention run and this clear take turns, and the
+            // clear counts itself before it empties the log. So a run the
+            // clear overtakes ends without touching the log that follows,
+            // and the next run walks from the old end, whether the clear
+            // then completes, fails or is dropped part-way: no cursor a run
+            // kept names a frame of the log that follows.
+            let _turn = owner.log_retention.turn().await;
+            owner.log_retention.log_cleared();
+            owner.last_activity.clear(owner.store.as_ref()).await?;
+        }
         owner
             .notice_observations
             .lock()

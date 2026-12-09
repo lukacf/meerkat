@@ -2178,6 +2178,14 @@ a launch that declares a retention over such a store is refused:
 `UnifiedRuntimeBuilder::build` and `UnifiedRuntime::set_console_log_retention`
 return an error, and the gateways refuse init with `-32602`.
 
+**A cleared timeline.** A Rust host that clears the timeline through the
+console (`MetaConsoleAggregator::clear_timeline_frames`) ends a run that is
+under way before its next transaction, and the next run walks from the old
+end of the log again. The clear waits for the transaction of a run that is
+in flight, one transaction at most. A clear made on the log's store directly,
+past the console, is not seen by a run in flight. Neither gateway clears the
+timeline.
+
 ### Identity bootstrap
 
 <Tabs>

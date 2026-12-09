@@ -1467,6 +1467,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     was made from: add them to its `mob.toml` before deploying it. See
     [Authoring model](docs/guides/flow-editor.mdx#authoring-model).
 
+- After an edit in the pack editor, a profile's provider and self-hosted
+  server, credential binding, fallback models, image generation provider,
+  compaction threshold and resume overrides were no longer in the pack. The
+  editor's document held a profile as the fields it shows and the export
+  wrote only those, so an import followed by an export or a deploy dropped
+  `provider`, `self_hosted_server_id`, `auth_binding`, `model_fallback`,
+  `image_generation_provider`, `auto_compact_threshold` and
+  `resume_overrides` from `[profiles.<name>]`. A member then built on
+  another model route or credential than the pack named, and a pack whose
+  profile's model only its provider makes resolvable was refused at import
+  as naming an unknown model. A member of the document now carries those
+  keys (`otherProfileKeys`: the rest of the profile's own table, set only
+  where a profile holds such a key) and the export writes them back; a key
+  added to a profile later is carried the same way. `update_member` takes no
+  patch of the field, and validation refuses a member whose carried keys
+  cannot be written (`invalid_other_profile_keys`) or differ from the stored
+  `mob.toml` it is checked against
+  (`editor_profile_other_profile_keys_mismatch`).
+  - In `otherToolKeys` and in `otherProfileKeys` a key that the tools table
+    or the profile does not declare is refused.
+  - A draft an earlier release saved whose stored `mob.toml` is still its
+    source (it has no flow projection) takes the keys from that text the
+    next time it is sent to the editor. A draft that rendered from its
+    members lost them at its first save, from the draft and from its stored
+    `mob.toml`: import the pack again.
+  - A draft made from a running mob's flow or profile carries none of these
+    keys, as before, so it can run on another provider or credential than
+    the profile it was made from: add them to its `mob.toml` before
+    deploying it.
+  - A change of a member's model in the editor leaves the carried keys as
+    they are: a profile that states a provider, a self-hosted server or a
+    credential binding keeps it under the new model, and validation does
+    not compare the two. Before, the provider was dropped at the first edit
+    and the new model resolved through the catalog.
+  - Not carried yet: a pack's own model entries (`[models.<id>]`), its
+    `[runtime]` table and the definition's `image_generation_provider`. See
+    [Authoring model](docs/guides/flow-editor.mdx#authoring-model).
+
 - A promotion whose gate ended while the gateway was down is settled when
   the gateway starts. A gate whose deadline had passed ended at the start,
   before the steward listened, so the promotion stayed pending until the
@@ -1656,44 +1694,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `last_failure` that says what the record waits for. What is promised
   about when an instruction takes effect is unchanged. Core's changelog has
   the detail.
-
-- After an edit in the pack editor, a profile's provider and self-hosted
-  server, credential binding, fallback models, image generation provider,
-  compaction threshold and resume overrides were no longer in the pack. The
-  editor's document held a profile as the fields it shows and the export
-  wrote only those, so an import followed by an export or a deploy dropped
-  `provider`, `self_hosted_server_id`, `auth_binding`, `model_fallback`,
-  `image_generation_provider`, `auto_compact_threshold` and
-  `resume_overrides` from `[profiles.<name>]`. A member then built on
-  another model route or credential than the pack named, and a pack whose
-  profile's model only its provider makes resolvable was refused at import
-  as naming an unknown model. A member of the document now carries those
-  keys (`otherProfileKeys`: the rest of the profile's own table, set only
-  where a profile holds such a key) and the export writes them back; a key
-  added to a profile later is carried the same way. `update_member` takes no
-  patch of the field, and validation refuses a member whose carried keys
-  cannot be written (`invalid_other_profile_keys`) or differ from the stored
-  `mob.toml` it is checked against
-  (`editor_profile_other_profile_keys_mismatch`).
-  - In `otherToolKeys` and in `otherProfileKeys` a key that the tools table
-    or the profile does not declare is refused.
-  - A draft an earlier release saved whose stored `mob.toml` is still its
-    source (it has no flow projection) takes the keys from that text the
-    next time it is sent to the editor. A draft that rendered from its
-    members lost them at its first save, from the draft and from its stored
-    `mob.toml`: import the pack again.
-  - A draft made from a running mob's flow or profile carries none of these
-    keys, as before, so it can run on another provider or credential than
-    the profile it was made from: add them to its `mob.toml` before
-    deploying it.
-  - A change of a member's model in the editor leaves the carried keys as
-    they are: a profile that states a provider, a self-hosted server or a
-    credential binding keeps it under the new model, and validation does
-    not compare the two. Before, the provider was dropped at the first edit
-    and the new model resolved through the catalog.
-  - Not carried yet: a pack's own model entries (`[models.<id>]`), its
-    `[runtime]` table and the definition's `image_generation_provider`. See
-    [Authoring model](docs/guides/flow-editor.mdx#authoring-model).
 
 - A gateway start names the agents whose stored record it cannot read.
   When a mob's store holds an agent's record in a form the running build

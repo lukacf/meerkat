@@ -13,7 +13,9 @@
 /// "activity": any other frame that refreshes the Console's open panels (a
 /// turn started, a tool ran); the ledger may have changed without a frame of
 /// its own, so such a frame still owes a refresh, at most every
-/// `activityFloorMs`.
+/// `activityFloorMs`. A refresh is told whether a signal about the ledger
+/// is among those it answers: only then does its reader count the finished
+/// items again for the age of the last count.
 ///
 /// A person's own refresh (the button, or the read after their own change)
 /// does not wait here; it tells the schedule that it ended, and the floors
@@ -31,6 +33,12 @@ export const WORKGRAPH_REFRESH_REST_FACTOR = 4;
 
 export type WorkGraphRefreshSignal = "ledger" | "activity";
 
+/// What a refresh is told of the signals it answers: whether one of them
+/// was about the ledger itself.
+export interface WorkGraphRefreshCause {
+  ledger: boolean;
+}
+
 export interface WorkGraphRefreshClock {
   now(): number;
   /// Runs `run` once after `delayMs`; answers a handle for `clear`.
@@ -40,7 +48,7 @@ export interface WorkGraphRefreshClock {
 
 export interface WorkGraphRefreshScheduleOptions {
   /// Starts one refresh; settles when it has ended, however it ended.
-  refresh: () => Promise<unknown>;
+  refresh: (cause: WorkGraphRefreshCause) => Promise<unknown>;
   clock?: WorkGraphRefreshClock;
   settleMs?: number;
   floorMs?: number;
@@ -74,6 +82,9 @@ export function createWorkGraphRefreshSchedule(options: WorkGraphRefreshSchedule
   let timer: { handle: unknown; at: number; kind: WorkGraphRefreshSignal } | null = null;
   let inFlight = false;
   let owed: WorkGraphRefreshSignal | null = null;
+  // Whether a signal about the ledger came since the last refresh started:
+  // the next refresh answers it, whichever signal planned that refresh.
+  let ledgerSignalled = false;
   let lastEnd: number | null = null;
   let lastDuration = 0;
 
@@ -103,6 +114,8 @@ export function createWorkGraphRefreshSchedule(options: WorkGraphRefreshSchedule
   const run = () => {
     inFlight = true;
     const started = clock.now();
+    const cause: WorkGraphRefreshCause = { ledger: ledgerSignalled };
+    ledgerSignalled = false;
     const done = () => {
       inFlight = false;
       lastEnd = clock.now();
@@ -115,7 +128,7 @@ export function createWorkGraphRefreshSchedule(options: WorkGraphRefreshSchedule
     };
     let flight: Promise<unknown>;
     try {
-      flight = Promise.resolve(options.refresh());
+      flight = Promise.resolve(options.refresh(cause));
     } catch (error) {
       flight = Promise.reject(error);
     }
@@ -124,6 +137,7 @@ export function createWorkGraphRefreshSchedule(options: WorkGraphRefreshSchedule
 
   return {
     signal(kind = "ledger") {
+      if (kind === "ledger") ledgerSignalled = true;
       if (inFlight) {
         owed = owed === "ledger" || kind === "ledger" ? "ledger" : "activity";
         return;
@@ -143,6 +157,7 @@ export function createWorkGraphRefreshSchedule(options: WorkGraphRefreshSchedule
     },
     stop() {
       owed = null;
+      ledgerSignalled = false;
       if (timer) {
         clock.clear(timer.handle);
         timer = null;

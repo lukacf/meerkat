@@ -329,8 +329,9 @@ impl IdentityRuntime {
     /// preparer prepares each registered identity's build inline. Every
     /// registered identity whose member Core holds for unpublished tools
     /// (Core built it held before the composition, or a publication failed)
-    /// is published now, which releases its hold, and the member's live tools
-    /// are written to its tool record. Run after each roster registration,
+    /// is published now: what the member then offers is written to its tool
+    /// record, and its hold is released after that, so the composition never
+    /// reads behind a run it let start. Run after each roster registration,
     /// so an identity the roster lists again, or one whose publication failed
     /// before, is published by the next one. A build Core held before the
     /// composition and reports after it is published at its report
@@ -427,8 +428,15 @@ impl IdentityRuntime {
     }
 
     /// Publish the tools of `identity`'s member Core holds for unpublished
-    /// tools, which releases the hold, and write its live tools to its tool
-    /// record. A failed publication is logged; its reason is recorded.
+    /// tools. A publication that releases the hold writes what the member
+    /// then offers to its tool record first, on `session_id` when Core names
+    /// the member's session ([`Self::publish_pending_customizer_tools`]), and
+    /// the member is not read again here: its session may be inside the run
+    /// the release let start, and takes no read until that run has ended. A
+    /// member Core still holds afterwards (a candidate launch releases no
+    /// hold) starts no run, so its live tools are read and written to its
+    /// tool record here. A failed publication is logged; its reason is
+    /// recorded.
     async fn publish_held_member(
         &self,
         preparer: &IdentityBuildPreparer,
@@ -441,7 +449,9 @@ impl IdentityRuntime {
             .await
         {
             Ok(()) => {
-                if let Some(session_id) = session_id {
+                if let Some(session_id) = session_id
+                    && matches!(self.core_holds_unpublished_tools(identity), Ok(true))
+                {
                     preparer.record_live_tools(self, identity, session_id).await;
                 }
             }

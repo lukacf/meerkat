@@ -4043,6 +4043,8 @@ rkat --realm team-alpha mob bind-host release-triage \
 rkat --realm team-alpha mob hosts release-triage --json
 ```
 
+The address of a starting member host refuses connections until the host is ready; its descriptor is written before that, so an immediate bind can return `HostUnreachable` (`host_unavailable`): nothing was sent, and the bind can be retried once the host listens.
+
 If `bind-host` cannot connect to the descriptor's address (nothing listens
 there, the host does not answer within the send's wait, or the address has no
 port), nothing was sent to the host. The command fails with `host_unavailable`,

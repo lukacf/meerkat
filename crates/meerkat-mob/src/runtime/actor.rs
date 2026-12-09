@@ -28734,14 +28734,15 @@ impl MobActor {
     /// The reconcile queue's only writer. A composition that holds
     /// reconciliation back queues nothing, whatever asks for a pass: the
     /// start scan, the safety scan, a host's command or a retry. It says so
-    /// once per start.
+    /// once per start, in a warning, as every line of a candidate's census
+    /// is: an operator who reads warnings alone sees what it held back.
     fn enqueue_identity_reconcile(&mut self, identity: AgentIdentity) {
         if self.identity_reconcile_withheld() {
             if !std::mem::replace(
                 &mut self.identity_reconcile_withheld_census.reconcile_said,
                 true,
             ) {
-                tracing::info!(
+                tracing::warn!(
                     mob_id = %self.definition.id,
                     agent_identity = %identity,
                     "identity reconciliation held back: this composition of the mob does not \
@@ -29055,13 +29056,14 @@ impl MobActor {
     ) {
         // The status rows are the speaking composition's. A composition that
         // holds reconciliation back records no decision, an intent row its
-        // scans cannot read included, and says so once per start.
+        // scans cannot read included, and says so once per start, in a
+        // warning.
         if self.identity_reconcile_withheld() {
             if !std::mem::replace(
                 &mut self.identity_reconcile_withheld_census.status_said,
                 true,
             ) {
-                tracing::info!(
+                tracing::warn!(
                     mob_id = %self.definition.id,
                     agent_identity = %identity,
                     decision = ?decision,

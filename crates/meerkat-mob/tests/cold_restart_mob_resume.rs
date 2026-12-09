@@ -16251,6 +16251,17 @@ async fn a_member_whose_session_changes_at_every_resume_verdict_is_retried_whole
 #[cfg(feature = "test-support")]
 const SEAT_CREATE_STEP: Duration = Duration::from_secs(30);
 
+/// The durable stores a seat row runs over.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeatStores {
+    /// A JSONL session store and the whole-blob SQLite runtime store.
+    WholeBlob,
+    /// The SQLite session store and the head-canonical SQLite runtime store,
+    /// in one database.
+    HeadCanonical,
+}
+
 /// A mob on a persistent session service and a durable runtime store with
 /// one seated member, whose session is unborn, and the session service the
 /// mob reaches its sessions through, which can refuse a create. The seat's
@@ -16263,24 +16274,19 @@ struct SeatOnDurableStores {
     sessions: Arc<FailingOnceSessionService>,
     seat: AgentIdentity,
     seat_session: meerkat_core::types::SessionId,
+    stores: SeatStores,
     paths: Paths,
     _temp: tempfile::TempDir,
 }
 
 #[cfg(feature = "test-support")]
 impl SeatOnDurableStores {
-    async fn new() -> Self {
+    async fn new(stores: SeatStores) -> Self {
         let temp = tempfile::tempdir().expect("temp dir");
         let paths = Paths::new(temp.path());
-        let mut definition = mob_definition(MobRuntimeMode::TurnDriven);
-        definition.orchestrator = None;
-        definition.wiring = WiringRules {
-            auto_wire_orchestrator: false,
-            role_wiring: vec![],
-        };
-        let sessions = Self::open_sessions(&paths);
+        let sessions = Self::open_sessions(&paths, stores);
         let handle = MobBuilder::new(
-            definition,
+            Self::definition(),
             MobStorage::persistent(&paths.mob_db_path).expect("persistent mob storage"),
         )
         .with_session_service(sessions.clone())
@@ -16304,34 +16310,78 @@ impl SeatOnDurableStores {
             sessions,
             seat,
             seat_session,
+            stores,
             paths,
             _temp: temp,
         }
     }
 
+    /// The seat rows' mob: turn-driven workers, no orchestrator, no wiring.
+    fn definition() -> MobDefinition {
+        let mut definition = mob_definition(MobRuntimeMode::TurnDriven);
+        definition.orchestrator = None;
+        definition.wiring = WiringRules {
+            auto_wire_orchestrator: false,
+            role_wiring: vec![],
+        };
+        definition
+    }
+
     /// The session service over the stores under `paths`, opened anew.
-    fn open_sessions(paths: &Paths) -> Arc<FailingOnceSessionService> {
-        Self::open_sessions_admitting(paths, 32)
+    fn open_sessions(paths: &Paths, stores: SeatStores) -> Arc<FailingOnceSessionService> {
+        Self::open_sessions_admitting(paths, stores, 32)
     }
 
     /// [`Self::open_sessions`] on a service that admits `max_sessions`
     /// sessions with live work at once.
     fn open_sessions_admitting(
         paths: &Paths,
+        stores: SeatStores,
         max_sessions: usize,
     ) -> Arc<FailingOnceSessionService> {
-        let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> = Arc::new(
-            meerkat_runtime::store::SqliteRuntimeStore::new_whole_blob(&paths.realm_db_path)
-                .expect("open the durable runtime store"),
-        );
-        let persistent_owner: Arc<dyn MobSessionService> =
-            persistent_service_with_client_and_limit(
-                paths,
-                runtime_store,
-                openai_test_client(),
-                max_sessions,
-            )
-            .0;
+        let persistent_owner: Arc<dyn MobSessionService> = match stores {
+            SeatStores::WholeBlob => {
+                let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> = Arc::new(
+                    meerkat_runtime::store::SqliteRuntimeStore::new_whole_blob(
+                        &paths.realm_db_path,
+                    )
+                    .expect("open the durable runtime store"),
+                );
+                persistent_service_with_client_and_limit(
+                    paths,
+                    runtime_store,
+                    openai_test_client(),
+                    max_sessions,
+                )
+                .0
+            }
+            SeatStores::HeadCanonical => {
+                let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> = Arc::new(
+                    meerkat_runtime::store::SqliteRuntimeStore::new_head_canonical(
+                        &paths.realm_db_path,
+                    )
+                    .expect("open the durable runtime store"),
+                );
+                paths.materialize_project_context();
+                let mut builder = FactoryAgentBuilder::new(factory(paths), Config::default());
+                builder.default_llm_client = Some(openai_test_client());
+                let store = Arc::new(
+                    SqliteSessionStore::open(&paths.realm_db_path)
+                        .expect("open co-tenant SQLite session store"),
+                );
+                builder.default_session_store = Some(Arc::new(StoreAdapter::new(store.clone())));
+                let store_dyn: Arc<dyn meerkat::SessionStore> = store;
+                let blob_store: Arc<dyn meerkat_core::BlobStore> =
+                    Arc::new(meerkat_store::MemoryBlobStore::default());
+                Arc::new(PersistentSessionService::new(
+                    builder,
+                    max_sessions,
+                    store_dyn,
+                    runtime_store,
+                    blob_store,
+                ))
+            }
+        };
         FailingOnceSessionService::new(persistent_owner, None, None, 0, false)
     }
 
@@ -16356,9 +16406,9 @@ impl SeatOnDurableStores {
                 .expect_err("the seat's first create is refused");
         let entry = member_entry(&self.handle, self.seat.as_str()).await;
         eprintln!(
-            "SEAT-CREATE the caller of the seat's first wake: {refused:?}; the seat afterwards: \
-             status {:?}, error {:?}",
-            entry.status, entry.error
+            "SEAT-CREATE [{:?}] the caller of the seat's first wake: {refused:?}; the seat \
+             afterwards: status {:?}, error {:?}",
+            self.stores, entry.status, entry.error
         );
         assert!(
             matches!(
@@ -16384,8 +16434,9 @@ impl SeatOnDurableStores {
         )
         .await;
         eprintln!(
-            "SEAT-CREATE what the stores hold of the seat's session after the refused create: \
-             {left:?}"
+            "SEAT-CREATE [{:?}] what the stores hold of the seat's session after the refused \
+             create: {left:?}",
+            self.stores
         );
         let lifecycle_row_only = match &left {
             Ok(meerkat_mob::SessionResumeVerdict::Rejected(rejection)) => rejection.kind
@@ -16464,22 +16515,43 @@ impl SeatOnDurableStores {
 /// to the member completes: what the stores hold of the refused create does
 /// not stand in the way of the seat's first create.
 #[cfg(feature = "test-support")]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_seat_whose_first_create_could_not_be_served_is_created_by_its_next_wake() {
-    let mob = SeatOnDurableStores::new().await;
+async fn a_seat_whose_first_create_could_not_be_served_is_created_by_its_next_wake_over(
+    stores: SeatStores,
+) {
+    let mob = SeatOnDurableStores::new(stores).await;
     mob.first_wake_is_refused_for_a_retry().await;
     SeatOnDurableStores::next_wake_creates_the_session(&mob.handle, &mob.seat, "in the process")
         .await;
     mob.handle.shutdown().await.expect("shutdown mob");
 }
 
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seat_whose_first_create_could_not_be_served_is_created_by_its_next_wake() {
+    a_seat_whose_first_create_could_not_be_served_is_created_by_its_next_wake_over(
+        SeatStores::WholeBlob,
+    )
+    .await;
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seat_whose_first_create_could_not_be_served_is_created_by_its_next_wake_head_canonical()
+{
+    a_seat_whose_first_create_could_not_be_served_is_created_by_its_next_wake_over(
+        SeatStores::HeadCanonical,
+    )
+    .await;
+}
+
 /// The same seat, woken again only after the process ended and the mob was
 /// started anew over the same stores: the start leaves the seat dormant, and
 /// its next wake creates the session.
 #[cfg(feature = "test-support")]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_seat_whose_first_create_could_not_be_served_is_created_after_a_restart() {
-    let mob = SeatOnDurableStores::new().await;
+async fn a_seat_whose_first_create_could_not_be_served_is_created_after_a_restart_over(
+    stores: SeatStores,
+) {
+    let mob = SeatOnDurableStores::new(stores).await;
     mob.first_wake_is_refused_for_a_retry().await;
     mob.handle
         .shutdown()
@@ -16499,7 +16571,7 @@ async fn a_seat_whose_first_create_could_not_be_served_is_created_after_a_restar
     let restarted = MobBuilder::for_resume(
         MobStorage::persistent(&paths.mob_db_path).expect("reopen mob storage"),
     )
-    .with_session_service(SeatOnDurableStores::open_sessions(&paths))
+    .with_session_service(SeatOnDurableStores::open_sessions(&paths, stores))
     .with_default_llm_client(openai_test_client())
     .notify_orchestrator_on_resume(false)
     .resume()
@@ -16507,11 +16579,29 @@ async fn a_seat_whose_first_create_could_not_be_served_is_created_after_a_restar
     .expect("the mob starts again");
     let entry = member_entry(&restarted, seat.as_str()).await;
     eprintln!(
-        "SEAT-CREATE the seat after the restart: status {:?}, error {:?}",
+        "SEAT-CREATE [{stores:?}] the seat after the restart: status {:?}, error {:?}",
         entry.status, entry.error
     );
     SeatOnDurableStores::next_wake_creates_the_session(&restarted, &seat, "after a restart").await;
     restarted.shutdown().await.expect("shutdown mob");
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seat_whose_first_create_could_not_be_served_is_created_after_a_restart() {
+    a_seat_whose_first_create_could_not_be_served_is_created_after_a_restart_over(
+        SeatStores::WholeBlob,
+    )
+    .await;
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seat_whose_first_create_could_not_be_served_is_created_after_a_restart_head_canonical() {
+    a_seat_whose_first_create_could_not_be_served_is_created_after_a_restart_over(
+        SeatStores::HeadCanonical,
+    )
+    .await;
 }
 
 /// A seat that an eager start could not build because every place under the
@@ -16526,24 +16616,19 @@ async fn a_seat_whose_first_create_could_not_be_served_is_created_after_a_restar
 /// service with places free: this start builds the seat the first one could
 /// not, and a turn sent to that member completes.
 #[cfg(feature = "test-support")]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_seat_an_eager_start_past_the_session_limit_broke_is_built_by_the_next_start() {
+async fn a_seat_an_eager_start_past_the_session_limit_broke_is_built_by_the_next_start_over(
+    stores: SeatStores,
+) {
     let temp = tempfile::tempdir().expect("temp dir");
     let paths = Paths::new(temp.path());
     let seats = ["w-seat-1", "w-seat-2"].map(AgentIdentity::from);
 
     // A first process seats both members and ends.
-    let mut definition = mob_definition(MobRuntimeMode::TurnDriven);
-    definition.orchestrator = None;
-    definition.wiring = WiringRules {
-        auto_wire_orchestrator: false,
-        role_wiring: vec![],
-    };
     let seated = MobBuilder::new(
-        definition,
+        SeatOnDurableStores::definition(),
         MobStorage::persistent(&paths.mob_db_path).expect("persistent mob storage"),
     )
-    .with_session_service(SeatOnDurableStores::open_sessions(&paths))
+    .with_session_service(SeatOnDurableStores::open_sessions(&paths, stores))
     .with_default_llm_client(openai_test_client())
     .create()
     .await
@@ -16576,6 +16661,7 @@ async fn a_seat_an_eager_start_past_the_session_limit_broke_is_built_by_the_next
         )
         .with_session_service(SeatOnDurableStores::open_sessions_admitting(
             &paths,
+            stores,
             max_sessions,
         ))
         .with_default_llm_client(openai_test_client())
@@ -16590,7 +16676,8 @@ async fn a_seat_an_eager_start_past_the_session_limit_broke_is_built_by_the_next
     for seat in &seats {
         let entry = member_entry(&past_the_limit, seat.as_str()).await;
         eprintln!(
-            "SEAT-CREATE {seat} after the start past the limit: status {:?}, error {:?}",
+            "SEAT-CREATE [{stores:?}] {seat} after the start past the limit: status {:?}, error \
+             {:?}",
             entry.status, entry.error
         );
         if entry.status == MobMemberStatus::Broken {
@@ -16621,7 +16708,8 @@ async fn a_seat_an_eager_start_past_the_session_limit_broke_is_built_by_the_next
     for seat in &seats {
         let entry = member_entry(&with_places, seat.as_str()).await;
         eprintln!(
-            "SEAT-CREATE {seat} after the start with places free: status {:?}, error {:?}",
+            "SEAT-CREATE [{stores:?}] {seat} after the start with places free: status {:?}, \
+             error {:?}",
             entry.status, entry.error
         );
         after.push((seat.clone(), entry.status, entry.error));
@@ -16649,4 +16737,23 @@ async fn a_seat_an_eager_start_past_the_session_limit_broke_is_built_by_the_next
         .expect("the member's turn answers")
         .expect("the member's turn completes");
     with_places.shutdown().await.expect("shutdown mob");
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seat_an_eager_start_past_the_session_limit_broke_is_built_by_the_next_start() {
+    a_seat_an_eager_start_past_the_session_limit_broke_is_built_by_the_next_start_over(
+        SeatStores::WholeBlob,
+    )
+    .await;
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seat_an_eager_start_past_the_session_limit_broke_is_built_by_the_next_start_head_canonical()
+ {
+    a_seat_an_eager_start_past_the_session_limit_broke_is_built_by_the_next_start_over(
+        SeatStores::HeadCanonical,
+    )
+    .await;
 }

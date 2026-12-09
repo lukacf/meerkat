@@ -44091,3 +44091,192 @@ depends_on = ["plan"]
         }
     }
 }
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod stated_provider_tests {
+    //! A member keeps the provider its profile states, a key the editor
+    //! shows no control for, when its model is changed in the editor.
+    //! Validation says where the model catalog lists the member's model
+    //! under another provider than the stated one, and says nothing for a
+    //! model the catalog does not list.
+
+    use super::*;
+
+    const WARNING: &str = "profile_provider_differs_from_model_catalog";
+
+    /// A pack whose planner profile runs `model` and holds
+    /// `planner_profile_keys` in its own table.
+    fn pack_on(model: &str, planner_profile_keys: &str) -> String {
+        format!(
+            r#"
+[mob]
+id = "stated-provider-pack"
+
+[profiles.planner]
+model = "{model}"
+skills = []
+peer_description = "Planner"
+runtime_mode = "turn_driven"
+{planner_profile_keys}
+
+[profiles.planner.tools]
+comms = true
+
+[profiles.reviewer]
+model = "gpt-5.5"
+skills = []
+peer_description = "Reviewer"
+runtime_mode = "turn_driven"
+
+[profiles.reviewer.tools]
+comms = true
+
+[flows.review]
+description = "Review flow"
+
+[flows.review.steps.plan]
+role = "planner"
+message = "Plan the work"
+
+[flows.review.steps.review]
+role = "reviewer"
+message = "Review the plan"
+depends_on = ["plan"]
+"#
+        )
+    }
+
+    const OPENAI: &str = "provider = \"openai\"";
+    const SELF_HOSTED: &str = "provider = \"self_hosted\"\nself_hosted_server_id = \"lab\"";
+
+    /// A model the catalog lists under `provider`, other than `not`.
+    fn catalogued(provider: &str, not: &str) -> &'static str {
+        meerkat_models::catalog()
+            .iter()
+            .find(|entry| entry.provider == provider && entry.id != not)
+            .expect("a catalogued model of the provider")
+            .id
+    }
+
+    fn imported(mob_toml: &str) -> Value {
+        let result = import_mobpack(&json!({ "mob_toml": mob_toml })).expect("import");
+        assert!(
+            result["validation"]["ok"].as_bool().unwrap_or(false),
+            "{}",
+            result["validation"]
+        );
+        result
+    }
+
+    /// The result of changing the planner's model in the editor.
+    fn with_the_planner_on(result: &Value, model: &str) -> Value {
+        let mut document: MobpackDocument =
+            serde_json::from_value(result["document"].clone()).expect("document");
+        // The editor document is the source from here on.
+        document.mob_toml = None;
+        let member_id = document
+            .members
+            .as_array()
+            .expect("members")
+            .iter()
+            .find(|member| member["role"] == "planner")
+            .expect("the planner")["id"]
+            .as_str()
+            .expect("member id")
+            .to_string();
+        let changed = apply_mobpack_authoring_operation(&json!({
+            "document": document,
+            "operation": {
+                "type": "update_member",
+                "member_id": member_id,
+                "patch": { "model": model },
+            }
+        }))
+        .expect("model change");
+        assert!(
+            changed["validation"]["ok"].as_bool().unwrap_or(false),
+            "a warning does not fail the validation: {}",
+            changed["validation"]
+        );
+        changed
+    }
+
+    /// The warnings of a result's validation that hold a stated provider
+    /// against the catalog: path and message.
+    fn warnings(result: &Value) -> Vec<(String, String)> {
+        result["validation"]["diagnostics"]
+            .as_array()
+            .expect("diagnostics")
+            .iter()
+            .filter(|diagnostic| diagnostic["code"] == WARNING)
+            .map(|diagnostic| {
+                assert_eq!(diagnostic["severity"], "warning", "{diagnostic}");
+                (
+                    diagnostic["path"].as_str().unwrap_or_default().to_string(),
+                    diagnostic["message"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_model_of_another_provider_under_a_stated_provider_is_warned() {
+        let pack = imported(&pack_on("gpt-5.5", OPENAI));
+        assert_eq!(
+            warnings(&pack),
+            Vec::new(),
+            "the catalog lists the model under the stated provider"
+        );
+        let other = catalogued("anthropic", "");
+        let found = warnings(&with_the_planner_on(&pack, other));
+        assert_eq!(found.len(), 1, "{found:?}");
+        let (path, message) = &found[0];
+        assert_eq!(path, "members[0].model");
+        for named in [other, "anthropic", "openai"] {
+            assert!(message.contains(named), "{named}: {message}");
+        }
+    }
+
+    #[test]
+    fn a_model_of_the_stated_provider_is_not_warned() {
+        let pack = imported(&pack_on("gpt-5.5", OPENAI));
+        let changed = with_the_planner_on(&pack, catalogued("openai", "gpt-5.5"));
+        assert_eq!(warnings(&changed), Vec::new());
+    }
+
+    #[test]
+    fn a_member_whose_profile_states_no_provider_is_not_warned() {
+        let pack = imported(&pack_on("gpt-5.5", ""));
+        let changed = with_the_planner_on(&pack, catalogued("anthropic", ""));
+        assert_eq!(warnings(&changed), Vec::new());
+    }
+
+    #[test]
+    fn a_model_the_catalog_does_not_list_is_not_judged() {
+        let pack = imported(&pack_on("lab-model", SELF_HOSTED));
+        assert_eq!(warnings(&pack), Vec::new());
+    }
+
+    #[test]
+    fn a_catalogued_model_under_a_self_hosted_route_is_warned() {
+        let pack = imported(&pack_on("lab-model", SELF_HOSTED));
+        let found = warnings(&with_the_planner_on(&pack, "gpt-5.5"));
+        assert_eq!(found.len(), 1, "{found:?}");
+        let (_, message) = &found[0];
+        for named in ["gpt-5.5", "openai", "self_hosted"] {
+            assert!(message.contains(named), "{named}: {message}");
+        }
+    }
+
+    #[test]
+    fn a_pack_that_states_another_provider_than_the_catalog_is_warned_at_import() {
+        let pack = imported(&pack_on(catalogued("anthropic", ""), OPENAI));
+        let found = warnings(&pack);
+        assert_eq!(found.len(), 1, "{}", pack["validation"]);
+    }
+}

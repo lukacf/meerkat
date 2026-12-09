@@ -420,6 +420,7 @@
       "mobpack::durable_worker_tests",
       "mobpack::other_profile_key_tests",
       "mobpack::other_tool_key_tests",
+      "mobpack::stated_provider_tests",
       "mobpack::tests",
       "native_realm::tests",
       "operator_notice::tests",

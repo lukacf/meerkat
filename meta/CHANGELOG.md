@@ -777,6 +777,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   registry write hands its worker back to the runtime (see the Core entry
   on a durable host that stopped making progress). See
   [Worker threads and thread limits](docs/guides/deployment.mdx#worker-threads-and-thread-limits).
+
+- A shell command that was in flight when a stdio gateway was killed is not
+  run a second time. The stdio gateway (`rpc_gateway`, the one the SDKs
+  start) kept no record of the processes its members' tools start. The
+  start after a kill found the member's open run and no record of the
+  command its round had asked for, and ran the command again: its effect
+  happened twice, and the model was given the second execution's output as
+  an ordinary result. The gateway now keeps those records, as the HTTP
+  gateway already did. A start that finds a record left by a gateway
+  process that has ended stops what that process left running, does not
+  run the command again, and answers the call as interrupted: the model is
+  told that a restart interrupted it, that it was not run again, and that
+  whether it took effect is unknown.
+
+  Five things change for a host that runs the stdio gateway with members:
+  - Where the records lie: in `tool_process_custody` in the state
+    directory, one directory a session with one file a process, and the
+    gateway process's own lock under `.incarnations`. A member's file tools
+    cannot write there. The HTTP gateway keeps its records under the
+    directory it is started in, beside its state directory, as before.
+  - A member's commands are started through `/bin/sh`, which holds each
+    until its record is written. A host image without `/bin/sh` cannot
+    start a member's command.
+  - A start stops what a killed gateway left running (a shell command, a
+    background job, a monitor, a command hook): every process of the
+    command's group is killed with SIGKILL and no earlier signal, for every
+    session under the state directory, whether or not its member is built
+    again. Before, those processes kept running.
+  - A member's agent is not built while one of that member's records cannot
+    be settled; other members are built. The guide lists the causes and the
+    way out of each.
+  - A record of another boot (a reboot, or a state directory moved to
+    another host) is settled without a signal: the command is not run
+    again, and the model is told.
+
+  What the records do not cover, and what stays as it was:
+  - The records are kept on Linux and macOS only. On Windows the command is
+    run again.
+  - A candidate launch keeps no records, stops no process and leaves the
+    directory as it finds it.
+  - A launch with no state directory keeps none: its sessions do not
+    outlive the process. A Rust program that embeds the library runtime
+    (`MobHandleRuntime`) keeps none yet.
+  - A tool that starts no process (an MCP tool, a host callback tool) is
+    called again under the same call id and dedupe key, as before.
+  - A return to an earlier release is safe for the directory: its stdio
+    gateway does not read it and leaves it as it is, and runs an
+    interrupted command again, as it did.
+  - See [A member's shell command across a restart](docs/guides/deployment.mdx#a-members-shell-command-across-a-restart).
+
 - A promotion whose gate ended while the gateway was down is settled when
   the gateway starts. A gate whose deadline had passed ended at the start,
   before the steward listened, so the promotion stayed pending until the
@@ -909,8 +959,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     know, a digest that does not match, the wrong mob or key), and a row
     stored in the wrong storage class, whatever it holds. A row stored as it
     should be that is no longer JSON, or that has lost its schema version,
-    is not recognised as an agent's record: it is not named, and the start
-    says nothing of it.
+    is not recognised as an agent's record: it is not named. A start
+    records one thing for it, readable by name only: the convergence status
+    of the name it is stored under reads `repair_blocked`, with
+    `malformed identity intent row <digest>: <detail>` as its detail.
   - A start that reads every record reports exactly what it reported
     before: the fields are absent, and `/healthz` answers as it did.
   - A readiness check that requires `ok` in the `/healthz` JSON summary
@@ -1054,6 +1106,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   every evaluation but an R3 action that named an approval route. A tool
   that evaluates gating actions against a candidate gateway now gets that
   refusal: send the evaluation to the authoritative launch.
+
+- Stdio gateways with members. A persistent `rpc_gateway` now keeps a
+  record of every process a member's tool starts, in `tool_process_custody`
+  in its state directory, and its start settles the records an earlier
+  gateway process left (the entry under Fixed on a shell command in flight
+  has the whole change). For a host that runs one:
+  - The host image needs `/bin/sh`: a member's commands are started through
+    it, and without it none of them starts.
+  - The first start after the upgrade finds no records, since an earlier
+    release's stdio gateway wrote none. It stops nothing, and a command
+    that was in flight when the earlier release was killed is run again at
+    that start, as before. From then on a start after a kill stops what the
+    killed gateway's members left running, with SIGKILL and no earlier
+    signal: nothing may rely on such a process outliving its gateway.
+  - A member's agent is not built while one of that member's records cannot
+    be settled. An image or a platform can cause three of the cases: a
+    kernel or a seccomp profile without `pidfd_open` (Linux before 5.3), a
+    `/proc` that is not of the gateway's own pid namespace, and a state
+    directory on a network file system that is opened from another
+    container of the same boot.
+    [When a record cannot be settled](docs/guides/deployment.mdx#when-a-record-cannot-be-settled)
+    lists every cause and the way out of each. Removing a record's file is
+    the last resort: the member's interrupted command is then run again.
+  - A record of another boot (after a reboot, or a state directory moved to
+    another host) is settled without a signal: the command is not run
+    again, and the model is told.
+  - Going back is safe for the directory: a 0.9.21 stdio gateway does not
+    read it and leaves it as it is.
 
 ## [0.9.21] - 2026-12-07
 

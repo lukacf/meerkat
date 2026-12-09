@@ -785,6 +785,55 @@ them.
   create left nothing or everything. The stored events, their order and
   their cursors are unchanged.
 
+- A host of a stopped mob can be revoked, and a stopped or a completed mob
+  can be destroyed while it holds a bound host. A host's revoke is asked of
+  the host first, and the mob records it once the host has answered. The
+  mob recorded it only while it was running. In a stopped or completed mob
+  the host carried the revoke out, the mob then refused to record it, and
+  because the outcome was no longer certain the mob's actor stopped until a
+  restart. 0.9.21 behaves so; earlier releases were not checked.
+  - `revoke_host` on a stopped mob answered that the revoke's outcome is
+    uncertain, and the mob's actor was gone. Every later start took the
+    unfinished revoke up again, the host answered it, and the mob's actor
+    ended again: the mob stayed stopped and could not be resumed while the
+    host was serving.
+  - `revoke_host` on a completed mob ended the mob's actor the same way and
+    left revoke records after the completion in the mob's journal, which
+    every later start refuses.
+  - A destroy of a stopped or completed mob with a bound host answered
+    incomplete, naming the host's revoke, and the mob's actor was gone. A
+    destroy revokes every bound host before it ends the mob. Later starts
+    took the destroy up again: a stopped mob was gone at the third start,
+    a completed mob was still listed, with no actor, after three.
+
+  A stopped mob now records a host's revoke as a running mob does. The
+  host is revoked, the mob holds no fact and no authority record of it,
+  the mob stays stopped, its actor keeps answering, and it resumes
+  afterwards. A start finishes a revoke it took up again before anyone
+  resumes the mob: a gateway whose own mob owes one starts with the host
+  serving and has revoked the host by the time the mob is resumed. With
+  the entry below that is also what becomes of a revoke whose host could
+  not be reached while the mob was running, when the mob was stopped in
+  between; before, such a gateway did not start while the host was
+  serving. A destroy of a stopped or of a completed mob revokes its hosts
+  and goes through in its one call. Members that were placed on the host
+  keep their placement, as after a revoke in a running mob.
+
+  A completed mob still takes no revoke of its own, and now says so before
+  anything happens: `revoke_host` on it is refused (`invalid state
+  transition: Completed -> Running`), no record is written, the host is
+  not asked, and the mob and its binding stay as they were. Free its host
+  by destroying the mob, or by resetting the mob and revoking the host
+  then. A mob whose journal already holds a revoke after its completion,
+  written by 0.9.21, is still refused at its start, and nothing here frees
+  it: its host quarantines that mob (`mob_quarantined`, class
+  `resume_refused`) and loads its other mobs, a Meta gateway whose own mob
+  it is does not start, and every call that names the mob, a destroy
+  included, is answered that refusal. Its host has carried the revoke out
+  already. What is left today is to remove that mob's store while no
+  process serves the realm. A bind is not part of this: a bind in a mob
+  that is not running is refused before anything is sent, as before.
+
 - `meerkat-mob`, `meerkat-comms`: binding a mob to a member host whose
   address takes no connection no longer stops the mob. When the descriptor
   given to `rkat mob bind-host` (`mob/bind_host`, `MobHandle::bind_host`)
@@ -884,55 +933,6 @@ them.
   callers match on it, and changing it for every send is a breaking change
   of its own. No wire type changes; `MobError` is non-exhaustive and gains
   two variants, and `MobHostCommand` is new.
-
-- A host of a stopped mob can be revoked, and a stopped or a completed mob
-  can be destroyed while it holds a bound host. A host's revoke is asked of
-  the host first, and the mob records it once the host has answered. The
-  mob recorded it only while it was running. In a stopped or completed mob
-  the host carried the revoke out, the mob then refused to record it, and
-  because the outcome was no longer certain the mob's actor stopped until a
-  restart. 0.9.21 behaves so; earlier releases were not checked.
-  - `revoke_host` on a stopped mob answered that the revoke's outcome is
-    uncertain, and the mob's actor was gone. Every later start took the
-    unfinished revoke up again, the host answered it, and the mob's actor
-    ended again: the mob stayed stopped and could not be resumed while the
-    host was serving.
-  - `revoke_host` on a completed mob ended the mob's actor the same way and
-    left revoke records after the completion in the mob's journal, which
-    every later start refuses.
-  - A destroy of a stopped or completed mob with a bound host answered
-    incomplete, naming the host's revoke, and the mob's actor was gone. A
-    destroy revokes every bound host before it ends the mob. Later starts
-    took the destroy up again: a stopped mob was gone at the third start,
-    a completed mob was still listed, with no actor, after three.
-
-  A stopped mob now records a host's revoke as a running mob does. The
-  host is revoked, the mob holds no fact and no authority record of it,
-  the mob stays stopped, its actor keeps answering, and it resumes
-  afterwards. A start finishes a revoke it took up again before anyone
-  resumes the mob: a gateway whose own mob owes one starts with the host
-  serving and has revoked the host by the time the mob is resumed. With
-  the entry above that is also what becomes of a revoke whose host could
-  not be reached while the mob was running, when the mob was stopped in
-  between; before, such a gateway did not start while the host was
-  serving. A destroy of a stopped or of a completed mob revokes its hosts
-  and goes through in its one call. Members that were placed on the host
-  keep their placement, as after a revoke in a running mob.
-
-  A completed mob still takes no revoke of its own, and now says so before
-  anything happens: `revoke_host` on it is refused (`invalid state
-  transition: Completed -> Running`), no record is written, the host is
-  not asked, and the mob and its binding stay as they were. Free its host
-  by destroying the mob, or by resetting the mob and revoking the host
-  then. A mob whose journal already holds a revoke after its completion,
-  written by 0.9.21, is still refused at its start, and nothing here frees
-  it: its host quarantines that mob (`mob_quarantined`, class
-  `resume_refused`) and loads its other mobs, a Meta gateway whose own mob
-  it is does not start, and every call that names the mob, a destroy
-  included, is answered that refusal. Its host has carried the revoke out
-  already. What is left today is to remove that mob's store while no
-  process serves the realm. A bind is not part of this: a bind in a mob
-  that is not running is refused before anything is sent, as before.
 
 - A voice channel keeps working after the provider hands over a request on
   a user turn that holds no words. The voice provider opens a user turn for

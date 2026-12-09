@@ -1074,6 +1074,38 @@ them.
   memory in use" is printed on every runner as before, and on a runner with
   less than 48 GiB the warning is unchanged. CI only.
 
+- A seat whose first create failed is created at its next wake. From 0.9.7
+  through 0.9.21 a member that was seated and never built (a seat: its
+  session is created by its first wake, or by a start that builds every
+  member) could be left unable to start, on a session service with durable
+  stores, once the first create of its session had failed. The cause that
+  showed afterwards was not the one that ended the create: at the seat's
+  next wake, and at every later start, the member was recorded broken with
+  `session '<id>' has durable authority or lifecycle rows but no
+  materializable body`. A restart cleared the broken status, and the next
+  wake broke the member again.
+  - What made it: a session's create comes after the mob has prepared the
+    session's runtime registration. A create that fails is rolled back, the
+    rollback unregisters that registration, and the unregister writes the
+    lifecycle row of the session's runtime, which is never deleted. The
+    seat's restore then read durable rows with no body as a lost session
+    and refused it, before it reached the create of a seat's session.
+  - Who met it: a seat whose first wake met a cause that ends the wake for
+    a retry (for example a session store that could not serve the write),
+    whose caller was told to ask again, and whose next wake then broke it;
+    and a seat that a start could not build, for the session limit
+    (`Max sessions reached`) or any other cause, which no later start
+    could build either.
+  - Now the restore of a seat that MobMachine records as unborn goes on to
+    the seat's first create when the session's owner holds nothing of the
+    session but that lifecycle row: no session authority, no catalog
+    entry, and a runtime that is neither retired nor destroyed. A session
+    that was created and whose body is gone is refused as before. A seat
+    that an earlier release left in this state is created by its next wake,
+    or built by the next start, once the mob runs on this release.
+  - Not affected: a session service that keeps no durable sessions, and a
+    mob whose runtime has no durable store.
+
 - A candidate launch of a mob (a composition that does not speak for it,
   `MobCompositionAuthority::NonAuthoritative`) no longer reconciles the mob's
   identity intents. From 0.9.7, where candidate compositions arrived, through

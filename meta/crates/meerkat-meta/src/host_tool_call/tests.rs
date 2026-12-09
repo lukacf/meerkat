@@ -315,7 +315,7 @@ async fn a_call_with_a_millisecond_left_of_the_gateways_limit_is_not_sent() {
         Duration::from_mins(10),
     )]);
     let bounds = HostToolCallBounds::of_plan(
-        &started_ago(HOST_TOOL_CALL_TIME_LIMIT - Duration::from_millis(1)),
+        &started_ago(HOST_TOOL_CALL_TIME_LIMIT.saturating_sub(Duration::from_millis(1))),
         &plan,
     );
     let bridge = AskedBridge::default();
@@ -344,8 +344,10 @@ async fn a_call_with_a_millisecond_left_of_an_operators_tool_timeout_is_not_sent
         ToolDeadlineOwner::CoreToolDispatch,
         operator,
     )]);
-    let bounds =
-        HostToolCallBounds::of_plan(&started_ago(operator - Duration::from_millis(1)), &plan);
+    let bounds = HostToolCallBounds::of_plan(
+        &started_ago(operator.saturating_sub(Duration::from_millis(1))),
+        &plan,
+    );
     let bridge = AskedBridge::default();
     let ended = tokio::time::timeout(
         WITHOUT_WAITING,

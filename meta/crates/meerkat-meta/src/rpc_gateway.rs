@@ -2782,7 +2782,7 @@ default_binding = "local"
         for (bounds, cut) in [
             (
                 HostToolCallBounds::of_limit(Some(&started_ago(
-                    HOST_TOOL_CALL_TIME_LIMIT - Duration::from_millis(1),
+                    HOST_TOOL_CALL_TIME_LIMIT.saturating_sub(Duration::from_millis(1)),
                 ))),
                 HostToolCallCut {
                     reason: HostToolCallCutReason::HostToolCallTimeLimit,
@@ -2791,7 +2791,7 @@ default_binding = "local"
             ),
             (
                 HostToolCallBounds::of_plan(
-                    &started_ago(operator - Duration::from_millis(1)),
+                    &started_ago(operator.saturating_sub(Duration::from_millis(1))),
                     &operator_plan,
                 ),
                 HostToolCallCut {

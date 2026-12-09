@@ -119,6 +119,8 @@ import {
   SystemRowPruneRefusedError,
   TranscriptRevisionConflictError,
   ToolGrantRequestRefusedError,
+  DecisionFieldInvalidError,
+  parseDecisionFieldRefusal,
   RealmMcpOutcomeUnknownError,
   RealmMcpRefusedError,
   RealmMcpUnavailableError,
@@ -1814,6 +1816,13 @@ function rpcErrorFromPayload(
     (err.data as Record<string, unknown>).kind === TOOL_GRANT_REQUEST_REFUSED_KIND
   ) {
     return new ToolGrantRequestRefusedError(message, rid, method, err.data);
+  }
+  if (code === -32602) {
+    // A field or a rule this SDK does not list stays the plain error below.
+    const refusal = parseDecisionFieldRefusal(err.data);
+    if (refusal !== null) {
+      return new DecisionFieldInvalidError(message, refusal, rid, method, err.data);
+    }
   }
   if (code === WORKGRAPH_UNAVAILABLE_CODE) {
     return new WorkGraphUnavailableError(message, rid, method, err.data);
@@ -5902,8 +5911,12 @@ export class MobHandle {
    * asking agent then receives the typed answers. `presentedDigest` is the
    * set's `subjectDigest`. `answers` holds one entry per answered question;
    * at least one is needed, and a question left out reaches the agent as
-   * `unanswered`. The gateway refuses an invalid answer set and a set that
-   * is no longer open as invalid params.
+   * `unanswered`. The gateway refuses a set that is no longer open as
+   * invalid params. A request for an open set that is at fault in one field
+   * rejects with {@link DecisionFieldInvalidError}, which names the field
+   * (for one answer, the question it answers) and the rule it breaks:
+   * nothing was decided, and the same `pendingId` takes the corrected
+   * request.
    */
   async gatingAnswer(
     pendingId: string,
@@ -5968,7 +5981,8 @@ export class MobHandle {
    * alert was acknowledged and when, never by whom. `presentedDigest` is the
    * alert's `subjectDigest`. An alert takes no other decision: there is no
    * call that rejects one. The gateway refuses an alert that is no longer
-   * open as invalid params.
+   * open as invalid params, and a request for an open alert that is at
+   * fault in one field with {@link DecisionFieldInvalidError}.
    */
   async gatingAcknowledge(
     pendingId: string,

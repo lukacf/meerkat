@@ -2014,6 +2014,182 @@ fn meerkat_agreeing_handoff_replays_preserve_claimed_and_realized_records() {
     }
 }
 
+/// Destroy in every live phase, for every runtime binding the state
+/// invariants admit (a fence without a runtime id is not a state). A destroyed
+/// runtime is announced with its id and its fence. With either absent there
+/// is no runtime to name: the registration is still destroyed and nothing is
+/// announced. The typed authority and this kernel must give every cell the
+/// same answer. The rows set the phase and the binding directly: they check
+/// dispatch, not reachability.
+#[test]
+fn meerkat_destroy_announces_a_runtime_only_with_its_id_and_fence() {
+    use meerkat_machine_schema::catalog::dsl::meerkat_machine::{
+        AgentRuntimeId, FenceToken, Generation, MeerkatMachineAuthority, MeerkatMachineEffect,
+        MeerkatMachineInput, MeerkatMachineMutator, MeerkatMachineState,
+        MeerkatMachineTransitionError, MeerkatPhase, PreRunPhase, RunId, SessionId,
+    };
+
+    let kernel = GeneratedMachineKernel::new(meerkat_machine());
+    let mut failures = Vec::new();
+    let mut checked = 0;
+    for (phase_name, typed_phase) in [
+        ("Initializing", MeerkatPhase::Initializing),
+        ("Idle", MeerkatPhase::Idle),
+        ("Attached", MeerkatPhase::Attached),
+        ("Running", MeerkatPhase::Running),
+        ("Retired", MeerkatPhase::Retired),
+        ("Stopped", MeerkatPhase::Stopped),
+    ] {
+        for (binding, has_id, has_fence) in [
+            ("no binding", false, false),
+            ("runtime id without fence", true, false),
+            ("runtime id and fence", true, true),
+        ] {
+            checked += 1;
+            let running = phase_name == "Running";
+            let mut state = kernel.initial_state().expect("initial state");
+            state.phase = phase(phase_name);
+            if running {
+                // A run in flight always carries the phase it started from.
+                state.fields.insert(
+                    field("current_run_id"),
+                    option_some(named_string("RunId", "run")),
+                );
+                state.fields.insert(
+                    field("pre_run_phase"),
+                    option_some(named_variant("PreRunPhase", "Idle")),
+                );
+            }
+            if has_id {
+                state.fields.insert(
+                    field("active_runtime_id"),
+                    option_some(named_string("AgentRuntimeId", "runtime")),
+                );
+                // A bound runtime id always carries its generation.
+                state.fields.insert(
+                    field("active_runtime_generation"),
+                    option_some(named_u64("Generation", 0)),
+                );
+            }
+            if has_fence {
+                state.fields.insert(
+                    field("active_fence_token"),
+                    option_some(named_u64("FenceToken", 7)),
+                );
+            }
+            let typed = MeerkatMachineState {
+                lifecycle_phase: typed_phase,
+                current_run_id: running.then(|| RunId("run".into())),
+                pre_run_phase: running.then_some(PreRunPhase::Idle),
+                active_runtime_id: has_id.then(|| AgentRuntimeId("runtime".into())),
+                active_runtime_generation: has_id.then_some(Generation(0)),
+                active_fence_token: has_fence.then_some(FenceToken(7)),
+                ..MeerkatMachineState::default()
+            };
+
+            // (arm, announces the destroyed runtime); None = Destroy refused.
+            let expected = match (phase_name, has_id && has_fence) {
+                ("Initializing", true) => Some(("DestroyInitializing", true)),
+                ("Initializing", false) => None,
+                (_, true) => Some(("Destroy", true)),
+                (_, false) => Some(("DestroyUnbound", false)),
+            };
+
+            let kernel_answer = kernel.transition(
+                &state,
+                &KernelInput {
+                    variant: input("Destroy"),
+                    fields: BTreeMap::from([(
+                        field("session_id"),
+                        named_string("SessionId", "session"),
+                    )]),
+                },
+            );
+            let kernel_agrees = match (&expected, &kernel_answer) {
+                (Some((arm, announces)), Ok(outcome)) => {
+                    let announced = if *announces {
+                        vec![KernelEffect {
+                            variant: effect("RuntimeDestroyed"),
+                            fields: BTreeMap::from([
+                                (
+                                    field("agent_runtime_id"),
+                                    named_string("AgentRuntimeId", "runtime"),
+                                ),
+                                (field("fence_token"), named_u64("FenceToken", 7)),
+                            ]),
+                        }]
+                    } else {
+                        Vec::new()
+                    };
+                    outcome.transition == transition(arm)
+                        && outcome.next_state.phase == phase("Destroyed")
+                        && outcome.effects == announced
+                        && ["active_runtime_id", "active_fence_token"]
+                            .into_iter()
+                            .all(|name| {
+                                outcome.next_state.fields.get(&field(name))
+                                    == state.fields.get(&field(name))
+                            })
+                }
+                (None, Err(TransitionRefusal::NoMatchingTransition { .. })) => true,
+                _ => false,
+            };
+            let kernel_summary = match &kernel_answer {
+                Ok(outcome) => format!(
+                    "{} to {} emitting {:?}",
+                    outcome.transition, outcome.next_state.phase, outcome.effects
+                ),
+                Err(refusal) => format!("refused: {refusal}"),
+            };
+
+            let mut authority = MeerkatMachineAuthority::recover_from_state(typed.clone())
+                .expect("the cell satisfies the state invariants");
+            let typed_answer = MeerkatMachineMutator::apply(
+                &mut authority,
+                MeerkatMachineInput::Destroy {
+                    session_id: SessionId("session".into()),
+                },
+            );
+            let typed_agrees = match (&expected, &typed_answer) {
+                (Some((_, announces)), Ok(applied)) => {
+                    let announced = if *announces {
+                        vec![MeerkatMachineEffect::RuntimeDestroyed {
+                            agent_runtime_id: AgentRuntimeId("runtime".into()),
+                            fence_token: FenceToken(7),
+                        }]
+                    } else {
+                        Vec::new()
+                    };
+                    applied.to_phase == MeerkatPhase::Destroyed
+                        && applied.effects() == announced.as_slice()
+                        && authority.state().active_runtime_id == typed.active_runtime_id
+                        && authority.state().active_fence_token == typed.active_fence_token
+                }
+                (None, Err(MeerkatMachineTransitionError::GuardRejected { .. })) => {
+                    authority.state() == &typed
+                }
+                _ => false,
+            };
+            let typed_summary = match &typed_answer {
+                Ok(applied) => format!("{:?} emitting {:?}", applied.to_phase, applied.effects()),
+                Err(refusal) => format!("refused: {refusal}"),
+            };
+
+            if !(kernel_agrees && typed_agrees) {
+                failures.push(format!(
+                    "{phase_name}, {binding}: expected {expected:?}\n    kernel: {kernel_summary}\n    typed authority: {typed_summary}"
+                ));
+            }
+        }
+    }
+    assert_eq!(checked, 18);
+    assert!(
+        failures.is_empty(),
+        "Destroy must announce a runtime only when it holds both its id and its fence, and both executors must agree:\n{}",
+        failures.join("\n")
+    );
+}
+
 /// Keep the old dispatch priority while requiring one enabled arm. TLC
 /// independently reaches each phase through real lifecycle transitions.
 #[test]

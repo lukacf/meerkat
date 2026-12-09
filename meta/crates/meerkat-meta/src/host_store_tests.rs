@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use meerkat_core::host_store::{
     CommitBatch, FenceGrant, HeadPage, HostStoreError, Row, RowIndex, ScopeConflict, ScopeKind,
-    ScopeName, ScopeRef, ScopeVersion, VersionedHead,
+    ScopeName, ScopeRef, ScopeVersion, SessionDocumentLayout, VersionedHead,
 };
 use meerkat_core::types::{ContentInput, SessionId};
 use meerkat_runtime::LogicalRuntimeId;
@@ -135,6 +135,8 @@ struct TestHost {
     /// at load): their loads answer `Conflict` at that version, and a
     /// listing reports them per scope.
     conflicted: StdMutex<Vec<String>>,
+    /// Whether this process's store declares segmented session documents.
+    segmented_documents: AtomicBool,
 }
 
 /// Whether `rows` carry `text`.
@@ -177,7 +179,14 @@ impl TestHost {
             slow_session_creation: StdMutex::new(Duration::ZERO),
             slow_writer: tokio::sync::Mutex::new(()),
             conflicted: StdMutex::new(Vec::new()),
+            segmented_documents: AtomicBool::new(false),
         }
+    }
+
+    /// From this process's open on, its store declares the layout a test
+    /// names for session documents: segmented, or whole again.
+    fn declare_segmented_documents(&self, segmented: bool) {
+        self.segmented_documents.store(segmented, Ordering::SeqCst);
     }
 
     /// The scopes whose names start with `prefix` are reported conflicted
@@ -281,6 +290,14 @@ impl HostStore for TestHost {
 
     fn fence_timing(&self) -> FenceTiming {
         self.store.fence_timing()
+    }
+
+    fn session_document_layout(&self) -> SessionDocumentLayout {
+        if self.segmented_documents.load(Ordering::SeqCst) {
+            SessionDocumentLayout::Segmented
+        } else {
+            SessionDocumentLayout::Whole
+        }
     }
 
     async fn load_head(&self, scope: &ScopeRef) -> Result<Option<VersionedHead>, HostStoreError> {
@@ -5043,6 +5060,95 @@ async fn an_import_outboxes_the_pending_compaction_intents_of_a_document() {
         .await
         .expect("the pending intents read");
     assert_eq!(pending, vec![intent]);
+}
+
+/// A host that declared segmented session documents and withdraws the
+/// declaration saves them whole through the provider and the realm handle,
+/// and learns from them which sessions still hold segments. While the store
+/// declares the layout the listing answers and the save is refused. After
+/// the withdrawal and a restart the save names the session it saved, the
+/// listing is clear, and the session's committed document reads back.
+#[tokio::test]
+async fn a_host_saves_segmented_session_documents_whole_through_the_realm_handle() {
+    use std::fmt::Write as _;
+
+    let mut session = meerkat_core::Session::new();
+    for index in 0..4_u64 {
+        // Text no part of which repeats, so the document is several
+        // segments.
+        let mut state = (index + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut text = String::with_capacity(32 * 1024 + 16);
+        while text.len() < 32 * 1024 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            write!(text, "{state:016x}").expect("a string takes the text");
+        }
+        session.push(meerkat_core::types::Message::User(
+            meerkat_core::types::UserMessage::text(text),
+        ));
+    }
+    let document = Arc::new(session.to_persisted_bytes().expect("encode the session"));
+    let runtime_id = LogicalRuntimeId::for_session(session.id());
+
+    let fixture = Fixture::new();
+    let host = fixture.process();
+    host.declare_segmented_documents(true);
+    let provider = fixture.open(&host).await.expect("open");
+    provider
+        .realm
+        .runtime_store()
+        .commit_session_snapshot(
+            &runtime_id,
+            meerkat_runtime::store::SerializedSessionSnapshot {
+                session_snapshot: Arc::clone(&document),
+            },
+        )
+        .await
+        .expect("the document commits");
+    let listing = provider
+        .sessions_holding_segments()
+        .await
+        .expect("the listing answers");
+    assert_eq!(listing.segmented, vec![runtime_id.clone()]);
+    assert!(!listing.is_clear());
+    let refused = provider.save_session_documents_whole().await;
+    assert!(
+        refused.is_err(),
+        "the save is refused while the store declares segments: {refused:?}"
+    );
+    drop(provider);
+    fixture.lapse();
+
+    // The host withdraws the declaration and restarts.
+    let provider = fixture.open(&fixture.process()).await.expect("open again");
+    let report = provider
+        .realm
+        .save_session_documents_whole()
+        .await
+        .expect("the save answers");
+    assert_eq!(report.saved, vec![runtime_id.clone()]);
+    assert!(report.is_clear(), "{report:?}");
+    assert!(
+        provider
+            .realm
+            .sessions_holding_segments()
+            .await
+            .expect("the listing answers")
+            .is_clear(),
+        "no session holds segments"
+    );
+    let committed = provider
+        .realm
+        .runtime_store()
+        .load_committed_whole_blob_snapshot(&runtime_id)
+        .await
+        .expect("the document reads")
+        .expect("a committed document");
+    assert!(
+        committed.bytes() == document.as_slice(),
+        "the committed document reads back"
+    );
 }
 
 /// A provider's topology of a few hundred edges is reconciled at the first

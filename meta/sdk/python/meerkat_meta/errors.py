@@ -92,6 +92,42 @@ TOOL_GRANT_REQUEST_REFUSAL_KINDS: frozenset[str] = frozenset(
         "invalid_page_limit",
     }
 )
+# ``meta/gating/decide`` refused a request for an open question set or alert
+# that is at fault in one field (JSON-RPC invalid params, ``-32602``);
+# nothing was decided or recorded, and the same ``pending_id`` takes the
+# corrected request. The error data is
+# ``{"kind": DECISION_FIELD_INVALID_KIND, "field": {"name", ...}, "reason"}``.
+DECISION_FIELD_INVALID_KIND: str = "decision_field_invalid"
+# The fields such a refusal names, a closed vocabulary: a new field is a
+# breaking change. ``answer`` is one entry of ``answers`` and carries the
+# ``question_id`` it answers.
+DECISION_FIELD_NAMES: frozenset[str] = frozenset(
+    {
+        "decision",
+        "presented_digest",
+        "answers",
+        "answer",
+        "approver_id",
+        "reason",
+    }
+)
+# The rules a named field breaks, a closed vocabulary: a new rule is a
+# breaking change.
+DECISION_FIELD_REASONS: frozenset[str] = frozenset(
+    {
+        "required",
+        "malformed",
+        "not_accepted",
+        "no_answers",
+        "unknown_question",
+        "repeated_question",
+        "unanswered_given",
+        "unknown_choice",
+        "free_text_not_allowed",
+        "empty_free_text",
+        "free_text_too_long",
+    }
+)
 # ``meta/realm_mcp/*`` refused a request (JSON-RPC invalid params,
 # ``-32602``); nothing was written. The error data is
 # ``{"kind": REALM_MCP_REFUSED_KIND, "realm_mcp_refusal": {"kind", ...}}``.
@@ -1064,6 +1100,90 @@ class ToolGrantRequestRefusedError(RpcError):
         self.refusal: dict[str, Any] = dict(refusal) if isinstance(refusal, dict) else {}
         kind = self.refusal.get("kind")
         self.refusal_kind: str | None = kind if isinstance(kind, str) else None
+
+
+class DecisionFieldInvalidError(RpcError):
+    """Raised when ``meta/gating/decide`` refused a request for an open
+    question set or alert that is at fault in one field.
+
+    Nothing was decided or recorded: the decision is as it was held, and the
+    same ``pending_id`` takes the corrected request.
+
+    The gateway answers invalid params (``-32602``) with data ``kind``
+    ``"decision_field_invalid"``, the field (``field``, an object tagged by
+    ``name``) and the rule the field breaks (``reason``). ``field`` is the
+    name of the field at fault, one of :data:`DECISION_FIELD_NAMES`; for
+    ``answer``, one entry of ``answers``, ``question_id`` is the question
+    that entry answers, and it is ``None`` for every other field. ``reason``
+    is the rule, one of :data:`DECISION_FIELD_REASONS`.
+
+    Both vocabularies are closed, and this error is raised only for a field
+    and a rule of them. An answer that names a field or a rule this SDK does
+    not list, as a later gateway may, stays a plain :class:`RpcError` with
+    the gateway's ``data`` kept, as does any other ``-32602`` answer.
+
+    A decision that is no longer open, and a caller who may not decide, are
+    refused in their own ways and name no field: this error says the decision
+    was open when the gateway read the request.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        field: str,
+        reason: str,
+        question_id: str | None = None,
+        request_id: str = "",
+        method: str = "",
+        data: Any | None = None,
+    ):
+        super().__init__(
+            -32602,
+            message,
+            request_id=request_id,
+            method=method,
+            data=data,
+        )
+        self.field: str = field
+        self.question_id: str | None = question_id
+        self.reason: str = reason
+
+    @classmethod
+    def from_rpc_error(cls, err: RpcError) -> DecisionFieldInvalidError | None:
+        """The typed form of ``err``; ``None`` unless it is an invalid params
+        answer (``-32602``) whose data is of kind ``decision_field_invalid``
+        and names a field and a rule of this SDK's vocabularies (an
+        ``answer`` with the question it answers)."""
+        data = err.data
+        if err.code != -32602 or not isinstance(data, dict):
+            return None
+        if data.get("kind") != DECISION_FIELD_INVALID_KIND:
+            return None
+        named = data.get("field")
+        reason = data.get("reason")
+        if not isinstance(named, dict):
+            return None
+        name = named.get("name")
+        if not isinstance(name, str) or name not in DECISION_FIELD_NAMES:
+            return None
+        if not isinstance(reason, str) or reason not in DECISION_FIELD_REASONS:
+            return None
+        question_id: str | None = None
+        if name == "answer":
+            answered = named.get("question_id")
+            if not isinstance(answered, str):
+                return None
+            question_id = answered
+        return cls(
+            str(err),
+            field=name,
+            reason=reason,
+            question_id=question_id,
+            request_id=err.request_id,
+            method=err.method,
+            data=data,
+        )
 
 
 # The members of a refusal that are not the kind's own details.

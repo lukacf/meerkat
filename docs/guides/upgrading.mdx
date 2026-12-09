@@ -240,7 +240,9 @@ definition and is declared as one (see
   Keep them for every member that is offered work.
 - An earlier release does not know the nine names. It refuses to build a
   member whose deny list names one, as it refuses any tool name it does not
-  know (unless a declared MCP server without a tool list defers that check).
+  know, unless the member's build leaves unknown names to call time (the
+  three cases are in
+  [Denying individual tools](/guides/mobs#denying-individual-tools)).
   Add the names once every host that builds the profile's members runs this
   release, and take them out again before you step back.
 
@@ -334,10 +336,11 @@ The ten register tools (`workgraph_register_open`, `_delegate`, `_name`,
 binary offers them, and nothing writes one of these names unless you do: in
 a profile's or a member's tool restriction (a `tools.deny` list, for one).
 An earlier release does not know them: it refuses to build an agent whose
-deny list names one, as it refuses any tool name it does not know (unless a
-declared MCP server without a tool list defers that check). Before you step
-back, take these names out of the restrictions you added them to; the
-refusal goes away with them.
+deny list names one, as it refuses any tool name it does not know, unless
+the agent's build leaves unknown names to call time (the three cases are in
+[Denying individual tools](/guides/mobs#denying-individual-tools)). Before
+you step back, take these names out of the restrictions you added them to;
+the refusal goes away with them.
 
 ## Upgrading to 0.9.20
 

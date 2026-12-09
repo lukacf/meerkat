@@ -525,14 +525,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   a member runs says why the lookup went).
   - A change of a live member's attributes (its labels, its role, its
     wiring, its status) reaches the frames of a session that is in the
-    middle of a run with the Console's next sweep of its runtime, which
-    runs every five seconds, or at the session's next run or interaction
-    start, whichever comes first. Until now it reached them with the event
-    after next. The frames stored in between carry the member's attributes
-    from before the change, and the access rules decide those frames by
-    them, as they decide every stored frame by the attributes it was
-    stored with. A read of the identities and a pass at a run's end renew
-    them as well.
+    middle of a run at the session's next turn start or with the Console's
+    next sweep of its runtime, which runs every five seconds, whichever
+    comes first. Until now it reached them with the event after next. The
+    frames stored in between carry the member's attributes from before the
+    change, and the access rules decide those frames by them, as they
+    decide every stored frame by the attributes it was stored with. A run
+    or interaction start, a read of the identities and a pass at a run's
+    end renew them as before. The same holds for the owner a nested mob
+    gives its member: a member whose attributes were read while its mob's
+    owner was not yet known is withheld from everyone but administrators
+    on the frames stored until the next of these renewals.
   - An event that names a session its member has left (a retained event
     replayed when a runtime registers or after a lag, or work still in
     flight when a member is reset or spawned again) no longer starts the
@@ -927,9 +930,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   one member's session. Only then did it ask whether a pass over that
   session's history had already been asked for, and after a session's
   first event it always had. It has done so since 0.6.23. An event that
-  names a session already asked for now lists nothing, so a streamed
-  answer and a tool round of such a session cost no listing of the mob,
-  whatever its size.
+  names a session already asked for now starts no such lookup, so a
+  streamed answer and the events of a tool call of such a session cost no
+  listing of the mob, whatever its size. The start of a turn still looks
+  its member up, once or twice, for the tool application refresh, as
+  before.
   What stays as it was: a session's first event lists the members and asks
   for its pass, and so does the first event of a member's later session;
   until that first lookup has answered, each further event of the session

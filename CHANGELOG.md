@@ -227,6 +227,22 @@ them.
   failure: it leaves the mob created and not started, and a retry is
   `MobBuilder::resume`.
 
+- `WorkGraphService::operator_orders_page` (`meerkat-workgraph`): the list
+  of every work order of the service's scope, newest first, for an operator
+  the host marked (`as_order_operator`). Each row is the read `get_order`
+  answers the operator for that order's id, so the page reaches no order
+  that read does not: an order whose item an item audience hides from the
+  operator is no row. The filter selects and pages as it does for
+  `orders_page`, over every order of the scope. A service the host bound
+  and did not mark, and one whose bound actor is no host principal, is
+  refused as invalid input, in words that name the mark, whatever the
+  filter says; a service bound to no actor is refused `actor_required`, as
+  everywhere. Under the mark a filter that says `mine` is served the
+  actor's own part. Nothing is written for the page.
+  `orders_page` is unchanged: an operator's mark widens nothing there.
+  Nothing changes on the wire, in a store or in the agent-facing tools: a
+  member's `workgraph_order_list` lists its own orders as before.
+
 - The SQLite WorkGraph store says in the host's log when one of its calls
   was slow. A call that took one second or longer writes one WARN line once
   it has ended, `workgraph store call was slow`, with `call` (`read` or

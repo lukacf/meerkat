@@ -33,6 +33,10 @@ use meerkat_meta::{
 /// claim by its signed-in caller, so the seed volunteers this person's token
 /// (HS256, the development issuer of [`trusted_oidc`]).
 const SEED_PERSON: &str = "operator@fixture.test";
+/// A second person the e2e signs in as, with a token of the same issuer:
+/// it offers work the first person is no party of, so that the first reads
+/// another's order in the Work orders panel.
+const SECOND_PERSON: &str = "colleague@fixture.test";
 use meerkat_mob::ids::AgentIdentity as MeerkatId;
 use meerkat_mob::{MobDefinition, ProfileName, SpawnMemberSpec};
 
@@ -110,7 +114,7 @@ restart_policy = "always"
         .to_string(),
         auth: AuthPolicy {
             default_provider: AuthProvider::GoogleOAuth,
-            email_allowlist: vec![SEED_PERSON.to_string()],
+            email_allowlist: vec![SEED_PERSON.to_string(), SECOND_PERSON.to_string()],
         },
         trusted_oidc: trusted_oidc(),
         console: ConsolePolicy {

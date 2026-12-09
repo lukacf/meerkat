@@ -195,9 +195,10 @@ fn other_undecodable_answers(id: &Value) -> Vec<(&'static str, Line)> {
 /// Lines this host does not decode that are no answer with a readable id,
 /// each with its name. `id` is the id of a request that is waiting. The
 /// first is no JSON; those that follow are JSON objects that use a reserved
-/// key, so none of them is decoded; the last six are JSON and no object, the
+/// key, so none of them is decoded; the next six are JSON and no object, the
 /// waiting request's id among them, alone and as the first element of an
-/// array.
+/// array; the last is an answer written as an array (see
+/// [`answer_as_an_array`]) whose result uses a reserved key.
 fn lines_that_end_no_request(id: &Value) -> Vec<(&'static str, Line)> {
     let keyed = format!("{{\"{RESERVED_KEY}\":{}}}", Member::NoJson.text());
     let result = format!("\"result\":{{\"content\":[],\"structuredContent\":{keyed}}}");
@@ -260,7 +261,24 @@ fn lines_that_end_no_request(id: &Value) -> Vec<(&'static str, Line)> {
         ("empty_array", line("[]".to_string())),
         ("the_id_alone", line(format!("{id}"))),
         ("null_alone", line("null".to_string())),
+        (
+            "answer_as_an_array_with_a_reserved_key",
+            line(format!(
+                "[\"2.0\",{id},{{\"content\":[],\"structuredContent\":{keyed}}}]"
+            )),
+        ),
     ]
+}
+
+/// The tool the scripted server answers with [`answer_as_an_array`].
+const ANSWER_AS_AN_ARRAY: &str = "answer_as_an_array";
+
+/// An answer to the request `id` written as an array of an answer's members
+/// in the protocol's order: the version marker, the id, the result. The
+/// protocol library's answer type is read from an array by position, so such
+/// a line is decoded as the answer it holds, and always was.
+fn answer_as_an_array(id: &Value) -> Line {
+    format!("[\"2.0\",{id},{{\"content\":[{{\"type\":\"text\",\"text\":\"kept\"}}]}}]").into_bytes()
 }
 
 /// A request of the server's own under the id `id` that uses a reserved key.
@@ -702,6 +720,18 @@ async fn an_answer_that_only_mentions_the_reserved_namespace_is_decoded_as_befor
     assert_eq!(logged.warnings_about_a_line(), Vec::<String>::new());
 }
 
+/// A known limit, pinned: a line that is an answer written as an array of
+/// its members in the protocol's order is decoded as the answer it holds, as
+/// before, and nothing is written back.
+#[tokio::test(start_paused = true)]
+async fn a_line_that_is_an_answer_as_an_array_is_decoded_as_the_answer_it_holds_as_before() {
+    let id = json!(7);
+    let as_an_object: Value = serde_json::from_slice(&plain_answer(&id, "kept")).unwrap();
+    let outcome = through_the_stdio_transport(&[answer_as_an_array(&id)]).await;
+    assert_eq!(outcome.handed_on, vec![as_an_object]);
+    assert_eq!(outcome.written_back, Vec::<Value>::new());
+}
+
 /// What the scripted server does besides answering tool calls.
 #[derive(Clone, Copy, Default)]
 struct Script {
@@ -791,6 +821,7 @@ fn tool_answer(tool: &str, id: &Value) -> Vec<Line> {
         .find(|(name, _)| *name == tool);
     match named {
         Some((_, line)) => vec![line],
+        None if tool == ANSWER_AS_AN_ARRAY => vec![answer_as_an_array(id)],
         None if tool == REQUEST_FIRST => vec![server_request(id), plain_answer(id, "done")],
         None if tool == STRAY_FIRST => {
             let nobodys = json!(id.as_i64().unwrap_or_default() + 1000);
@@ -1786,12 +1817,39 @@ async fn an_answer_that_only_mentions_the_reserved_namespace_is_delivered_on_eve
     }
 }
 
+/// A known limit, pinned: an answer written as an array of its members in
+/// the protocol's order is decoded as the answer it holds on every road of
+/// this part, as before, by the protocol library and by this host's own
+/// decodes alike. (The same array with a result that uses a reserved key is
+/// one of the lines that end no request.)
+#[tokio::test]
+async fn an_answer_as_an_array_is_decoded_as_the_answer_it_holds_on_every_road() {
+    let args = json!({});
+    for road in [
+        Road::EventStream,
+        Road::JsonBody,
+        Road::LegacySse,
+        Road::LegacySseOtherKind,
+    ] {
+        let connection = http_connection(road).await;
+        let delivered =
+            tokio::time::timeout(AT_ONCE, connection.call_tool(ANSWER_AS_AN_ARRAY, &args)).await;
+        let Ok(Ok(blocks)) = delivered else {
+            panic!("{road:?}: {delivered:?}");
+        };
+        let shown = format!("{blocks:?}");
+        assert!(shown.contains("kept"), "{road:?}: {shown}");
+        let _ = tokio::time::timeout(LIMIT, connection.close()).await;
+    }
+}
+
 /// The decoder that a JSON body and a sanitized event go through. A message
 /// that uses a reserved key is refused undecoded, as is one that cannot be
 /// decoded for another reason. Read as an answer, such a message is the
 /// fixed error for its request when it names one, and is refused when it
 /// names none. A message that only mentions the namespace is decoded as it
-/// was written.
+/// was written, and an answer written as an array in the protocol's order
+/// is decoded as the answer it holds, as before.
 #[test]
 fn the_shared_decoder_refuses_what_it_does_not_decode_and_answers_for_an_answer() {
     let state = ProtectedMetadataState::default();
@@ -1822,5 +1880,11 @@ fn the_shared_decoder_refuses_what_it_does_not_decode_and_answers_for_an_answer(
             let decoded = decoded.unwrap_or_else(|_| panic!("{name}"));
             assert_eq!(serde_json::to_value(decoded).unwrap(), as_written, "{name}");
         }
+    }
+    let as_an_array = answer_as_an_array(&id);
+    let as_an_object: Value = serde_json::from_slice(&plain_answer(&id, "kept")).unwrap();
+    for decoded in [state.parse(&as_an_array), state.parse_answer(&as_an_array)] {
+        let decoded = decoded.expect("an answer as an array is decoded");
+        assert_eq!(serde_json::to_value(decoded).unwrap(), as_an_object);
     }
 }

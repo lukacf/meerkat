@@ -645,13 +645,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (`caller_changed`, `caller_not_current`) and a request that was not
   sent. The card showed such a refusal at once and offered its buttons,
   while the Console sends nothing more for the decision before the list
-  has said what it is now. The card now reads as sending until that read
-  has ended and then shows the refusal with its buttons working, as it
-  already did after a reply the gateway did not accept. On a slow read the
-  words of such a refusal come as late as the read. A host that embeds the
-  Console's question set or alert resource (the `console-core` package of
-  this repository) sees the decision's `phase` stay `submitting` until that
-  read has ended, and `refused` after it.
+  has said what it is now. The card now reads as sending until the list
+  has been read again and the refused reply is over, and then, if the set
+  or the alert is still listed, shows the refusal with its buttons
+  working. A reply the gateway did not accept already waited for that
+  read; where a refresh was asked for during it (the page became visible
+  again, or a host asked), its refusal was shown while the list was read
+  once more, with the same dead buttons, and that is repaired with it. On
+  a slow read the words of such a refusal come as late as the read. A host
+  that embeds the Console's question set or alert resource (the
+  `console-core` package of this repository) sees the decision's `phase`
+  stay `submitting` until then, and `refused` after it.
 
 - **A scheduled fire addressed to a member by name is read against the
   member that holds the name now.** A launch reads such a fire against its

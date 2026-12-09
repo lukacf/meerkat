@@ -3561,6 +3561,25 @@ pub(crate) fn a_lane_delivered_in_tests(fire: &str) -> bool {
         .any(|delivered| delivered == fire)
 }
 
+/// Test builds only: the fires of Console callers' scheduled sends the
+/// Console's send path accepted, by their occurrence's id
+/// ([`EndedHolderGuardedRunnables`]). A row reads here whether the Console
+/// took a send for a fire, where the member's model request would only show
+/// it later.
+#[cfg(test)]
+static CONSOLE_SENDS_IN_TESTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Test builds only: whether the Console's send path accepted the send of
+/// the fire `fire` (its occurrence's id).
+#[cfg(test)]
+pub(crate) fn the_console_accepted_a_send_in_tests(fire: &str) -> bool {
+    CONSOLE_SENDS_IN_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|accepted| accepted == fire)
+}
+
 /// The Console callers' scheduled sends behind [`EndedHolderFires`]: a
 /// Console send is addressed to an agent by its name too
 /// ([`crate::console_schedules::ConsoleScheduledSend`]), and its fire is a
@@ -3622,8 +3641,48 @@ impl ScheduleRunnableHost for EndedHolderGuardedRunnables {
                     return Err(HostRunnableError::Failed { detail });
                 }
             }
+            // Test builds only: a row can have the fire stand still here,
+            // read and let through and not yet handed to the Console's send
+            // path, and reads what the Console answered.
+            #[cfg(test)]
+            {
+                return self.run_let_through_in_tests(invocation).await;
+            }
         }
         self.inner.run_occurrence(invocation).await
+    }
+}
+
+#[cfg(test)]
+impl EndedHolderGuardedRunnables {
+    /// Test builds only: the run of a Console send's fire that this guard
+    /// read and let through. A row can have one such fire stand still
+    /// before the wrapped host is asked
+    /// ([`crate::private_owners::PrivateOwners::stand_the_next_fire_let_through_still_in_tests`]),
+    /// by the id of its occurrence; a send the wrapped host accepted is
+    /// noted ([`the_console_accepted_a_send_in_tests`]), and the row is told
+    /// once the wrapped host has answered
+    /// ([`crate::private_owners::PrivateOwners::the_fire_that_stood_still_is_answered_in_tests`]).
+    async fn run_let_through_in_tests(
+        &self,
+        invocation: HostRunnableInvocation,
+    ) -> Result<HostRunnableOutcome, HostRunnableError> {
+        let fire = invocation.occurrence_id.to_string();
+        let owners = self.fires.owners.upgrade();
+        if let Some(owners) = owners.as_ref() {
+            owners.a_fire_is_let_through_in_tests(fire.clone()).await;
+        }
+        let answer = self.inner.run_occurrence(invocation).await;
+        if answer.is_ok() {
+            CONSOLE_SENDS_IN_TESTS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(fire.clone());
+        }
+        if let Some(owners) = owners.as_ref() {
+            owners.a_fire_let_through_is_answered_in_tests(&fire);
+        }
+        answer
     }
 }
 

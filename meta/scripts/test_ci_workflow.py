@@ -2680,13 +2680,34 @@ class CiWorkflowTests(unittest.TestCase):
                 self.assertEqual(result.stdout, expected)
                 self.assertNotIn(FIXTURE_LOCATION_NAME, result.stdout + result.stderr)
 
+    def test_the_six_jobs_that_build_the_library_on_a_push_have_150_minutes(self):
+        """On a push that moved Core, six jobs build Meta's library before
+        their own tests, and most of that build is one compiler thread. They
+        had 90 minutes; on two consecutive such pushes they took 76 to 88.5,
+        and in the second rust-voice was cut at 90 while it was still
+        building, with no test started. Which of the six is slowest depends
+        on the runner, so they share one limit: a change of one that leaves
+        another behind fails here."""
+        jobs = load(CI_WORKFLOW)["jobs"]
+        names = (
+            "rust-examples",
+            "rust-extension-state",
+            "rust-voice",
+            "console-backends",
+            "console-fixtures",
+            "flow-editor",
+        )
+        self.assertEqual({name: jobs[name]["timeout-minutes"] for name in names}, dict.fromkeys(names, 150))
+
     def test_the_flow_editor_job_builds_under_a_limit_of_its_own_and_prints_the_cache_counters(self):
         """flow-editor builds the meta_flow_editor host, and a push that moved
         Meta's crates or the Core crates under them gives them new keys in
         the compiler cache. Measured on main pushes, that build alone
         then took up to 58 min 33 s, and the job was cut at the 60 minute
-        limit it had, inside its last browser check. Its limit is the 90
-        minutes Meta's other compile lanes have. The build has a limit of its
+        limit it had, inside its last browser check. Its limit is the 150
+        minutes of the six jobs that build Meta's library on a push
+        (test_the_six_jobs_that_build_the_library_on_a_push_have_150_minutes).
+        The build has a limit of its
         own below the job's: a step cut at the job's limit ends the job with
         no later step run, and the step directly after the build prints the
         compiler cache's counters. That step is the warm-cache job's, text
@@ -2707,7 +2728,7 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertEqual(build["run"].strip(), "./scripts/repo-cargo build -p meerkat-meta --bin meta_flow_editor")
         for key in ("continue-on-error", "if", "shell"):
             self.assertNotIn(key, build)
-        self.assertEqual((job["timeout-minutes"], build["timeout-minutes"]), (90, 85))
+        self.assertEqual((job["timeout-minutes"], build["timeout-minutes"]), (150, 145))
         self.assertLess(build["timeout-minutes"], job["timeout-minutes"])
         # After a failed or cut build too, and never the job's failure.
         self.assertEqual(counters["if"], "${{ always() }}")

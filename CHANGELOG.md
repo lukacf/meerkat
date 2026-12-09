@@ -1040,6 +1040,19 @@ them.
   cancelled floor fails the run whatever else passed. A push or a dispatch
   now gives the job 180 minutes, and a pull request keeps 60. CI only.
 
+- Six jobs of Meta CI are no longer cancelled while they are still building.
+  `rust-voice`, `console-backends`, `rust-examples`, `rust-extension-state`,
+  `flow-editor` and `console-fixtures` each build Meta's library before
+  their own tests, and on a push that moved Core that build, most of it one
+  compiler thread, is nearly all of the job's time. It had grown to within
+  minutes of the jobs' 90-minute limit: on two consecutive such pushes the
+  six took 76 to 88.5 minutes, and in the second `rust-voice` was cancelled
+  at 90 minutes in its build step. No test was cut: none had started. The
+  gate requires the job, so the cut failed the run. The six jobs now have
+  150 minutes, and the build step of `flow-editor`, whose own limit sits
+  five minutes under its job's so that the compiler cache's counters still
+  print after a cut build, has 145 (was 85). CI only.
+
 - A push's `Rustdoc` job is no longer cancelled while a product's row is
   still documenting. Such a row compiles the product's whole dependency
   graph, which grows with the products: `Rustdoc (connect 1/2, 5 crates,

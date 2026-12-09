@@ -63,8 +63,10 @@ impl SkillResource {
 /// A plugin is a directory tree that holds skills and the documents they
 /// share. The declaration states three things and grants exactly them: the
 /// plugin root, one document by its path inside that root, and the skills
-/// that may read it. What is then served, and what is refused, is described
-/// at [`FilesystemSkillSource::with_shared_document`].
+/// that may read it. It is made on the source the skills are loaded from,
+/// with [`FilesystemSkillSource::declare_shared_document`] or, in a builder
+/// chain, [`FilesystemSkillSource::with_shared_document`]; what is then
+/// served, and what is refused, is described there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SharedSkillDocument {
     plugin_root: PathBuf,
@@ -774,26 +776,35 @@ impl FilesystemSkillSource {
     }
 
     /// Let the skills a declaration names read one Markdown document of the
-    /// plugin they belong to, each under its own key. A source built without
-    /// this call serves no shared document, as before. It is a call a host
-    /// written in Rust makes on the source it builds: no configuration field
-    /// makes it, and a source the configuration resolver builds serves no
-    /// resources.
+    /// plugin they belong to, each under its own key. A source on which no
+    /// document is declared serves no shared document, as before.
+    ///
+    /// The declaration is judged here and changes the source only when it
+    /// is taken. A refused one leaves the source exactly as it was, with
+    /// the documents declared before it, the skills named for their own
+    /// resources and every skill the source loads, so whoever builds the
+    /// source can declare in a loop and go on after a refusal.
+    /// [`FilesystemSkillSource::with_shared_document`] is the same call for
+    /// a builder chain.
     ///
     /// Several declarations may be made on one source: for several
     /// documents, for several plugins, and for one skill more than once. A
     /// declaration of a plugin root and a document that are already declared
     /// adds its skills to those named before. Two kinds of declaration are
-    /// refused here, with [`SkillError::Load`]: one that would give a skill
-    /// one listed name for two files (the same document path under another
+    /// refused, with [`SkillError::Load`]: one that would give a skill one
+    /// listed name for two files (the same document path under another
     /// plugin root), and one that would give a skill more than
-    /// [`MAX_SKILL_RESOURCES`] shared documents.
+    /// [`MAX_SKILL_RESOURCES`] shared documents. A plugin root is compared
+    /// as it is written when declarations are put together, so declare a
+    /// plugin root by one spelling: the same directory by another spelling
+    /// is another root here, served to another skill and refused for a
+    /// skill that already has the document's name.
     ///
     /// For a skill the declaration names and this source loads, the
     /// resource listing shows the document as `shared/<document>`,
     /// `<document>` being the declared path inside the plugin root
     /// ([`SharedSkillDocument::resource_path`]), after the skill's own
-    /// resources if the host also named it with
+    /// resources if it is also named with
     /// [`FilesystemSkillSource::with_skill_resources`]; a read of that path
     /// returns the document's content. A skill's own resources are listed
     /// under `references/`, so the two names cannot collide. The
@@ -817,7 +828,7 @@ impl FilesystemSkillSource {
     /// else is no skill of that plugin and is served nothing by the
     /// declaration.
     ///
-    /// The plugin root is opened by the path the host declared, as the
+    /// The plugin root is opened by the path that was declared, as the
     /// source's own directory is, so a link in that path is followed. Below
     /// the root no link is: the document is opened from the root one part
     /// of the declared path after the other, so it is always a regular file
@@ -844,10 +855,10 @@ impl FilesystemSkillSource {
     /// [`MAX_SKILL_RESOURCE_BYTES`] is listed with its length and its read
     /// answers an error, as does one that is not UTF-8. On a target that is
     /// neither Unix nor wasm32 nothing is served.
-    pub fn with_shared_document(
-        mut self,
+    pub fn declare_shared_document(
+        &mut self,
         document: SharedSkillDocument,
-    ) -> Result<Self, SkillError> {
+    ) -> Result<(), SkillError> {
         let SharedSkillDocument {
             plugin_root,
             document,
@@ -862,6 +873,7 @@ impl FilesystemSkillSource {
                 .into(),
             )
         };
+        // Both refusals are decided before anything of the source changes.
         let declared = self
             .shared_documents
             .get(&document)
@@ -913,6 +925,19 @@ impl FilesystemSkillSource {
                 skills,
             }),
         }
+        Ok(())
+    }
+
+    /// [`FilesystemSkillSource::declare_shared_document`] for a builder
+    /// chain: the source with the declaration taken. A refused declaration
+    /// answers the same error, and the source is dropped with it; to keep a
+    /// source after a refusal, as in a loop over several declarations, use
+    /// the declaring form.
+    pub fn with_shared_document(
+        mut self,
+        document: SharedSkillDocument,
+    ) -> Result<Self, SkillError> {
+        self.declare_shared_document(document)?;
         Ok(self)
     }
 

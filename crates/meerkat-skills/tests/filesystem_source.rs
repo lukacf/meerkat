@@ -863,7 +863,7 @@ async fn assert_not_found(source: &FilesystemSkillSource, key: &SkillKey, path: 
 }
 
 /// The text of a declaration the source refuses.
-fn refused_declaration(result: Result<FilesystemSkillSource, SkillError>) -> String {
+fn refused_declaration<T>(result: Result<T, SkillError>) -> String {
     match result {
         Err(SkillError::Load(message)) => message.into_owned(),
         Err(other) => panic!("a refused declaration is a load error; got {other:?}"),
@@ -1183,6 +1183,135 @@ async fn shared_document_name_cannot_stand_for_two_files_of_one_skill() {
         ),
         refusal(&skills, &plugin.root)
     );
+
+    // A root is compared as it is written when declarations are put
+    // together. The same directory by another spelling is another root
+    // there: for another skill it is served, the same file; for a skill
+    // that already has the name it is refused, although the file is one.
+    let respelled = plugin.skills().join("..");
+    let again =
+        |skills: &[&str]| SharedSkillDocument::new(&respelled, "common.md", names(skills)).unwrap();
+    let source = plugin
+        .source()
+        .with_shared_document(outer())
+        .unwrap()
+        .with_shared_document(again(&["beta"]))
+        .unwrap();
+    assert_eq!(
+        source
+            .read_artifact(&resource_key("beta"), listed)
+            .await
+            .unwrap()
+            .content,
+        "# Of the plugin\n"
+    );
+    assert_eq!(
+        refused_declaration(
+            plugin
+                .source()
+                .with_shared_document(outer())
+                .unwrap()
+                .with_shared_document(again(&["alpha"]))
+        ),
+        refusal(&plugin.root, &respelled)
+    );
+}
+
+/// A declaration made through the form that keeps the source is judged as
+/// the builder's is, and a refused one changes nothing: the documents
+/// declared before it, the own resources the host named a skill for and the
+/// skills themselves are served as before, and a skill only a refused
+/// declaration named gains nothing.
+#[tokio::test]
+async fn shared_document_refused_by_the_declaration_that_keeps_the_source_changes_nothing() {
+    use meerkat_skills::source::filesystem::MAX_SKILL_RESOURCES;
+
+    let plugin = Plugin::new(&["alpha", "beta", "gamma"]);
+    plugin.write("docs/common.md", COMMON);
+    plugin.write("skills/docs/common.md", "# Of the skills directory\n");
+    write_reference(&plugin.skills(), "alpha", "guide.md", "# Guide\n");
+    for index in 1..MAX_SKILL_RESOURCES {
+        plugin.write(&format!("more/d{index:03}.md"), "y\n");
+    }
+    plugin.write("more/one-too-many.md", "z\n");
+    let mut source = plugin.source().with_skill_resources(names(&["alpha"]));
+    let alpha = resource_key("alpha");
+    let beta = resource_key("beta");
+    let common = "shared/docs/common.md";
+
+    // Taken: served to both named skills.
+    source
+        .declare_shared_document(plugin.shared("docs/common.md", &["alpha", "beta"]))
+        .unwrap();
+    for key in [&alpha, &beta] {
+        assert_eq!(
+            source.read_artifact(key, common).await.unwrap().content,
+            COMMON
+        );
+    }
+
+    // Refused: the name a second time for one skill, under another root.
+    let second_file = SharedSkillDocument::new(
+        plugin.skills(),
+        "docs/common.md",
+        names(&["alpha", "gamma"]),
+    )
+    .unwrap();
+    assert_eq!(
+        refused_declaration(source.declare_shared_document(second_file)),
+        format!(
+            "shared document '{common}' is refused: skill 'alpha' already reads a document of \
+             that name under the plugin root '{}', and one name cannot stand for a second file \
+             under '{}'",
+            plugin.root.display(),
+            plugin.skills().display()
+        )
+    );
+
+    // Refused: one shared document more than one skill is served.
+    for index in 1..MAX_SKILL_RESOURCES {
+        source
+            .declare_shared_document(plugin.shared(&format!("more/d{index:03}.md"), &["alpha"]))
+            .unwrap();
+    }
+    assert_eq!(
+        refused_declaration(
+            source.declare_shared_document(
+                plugin.shared("more/one-too-many.md", &["alpha", "gamma"])
+            )
+        ),
+        format!(
+            "shared document 'shared/more/one-too-many.md' is refused: skill 'alpha' already has \
+             {MAX_SKILL_RESOURCES} shared documents, the most one skill is served"
+        )
+    );
+
+    // The source is what it was before the two refusals.
+    let listed = source.list_artifacts(&alpha).await.unwrap();
+    assert_eq!(listed.len(), 1 + MAX_SKILL_RESOURCES);
+    assert_eq!(listed[0], markdown("references/guide.md", "# Guide\n"));
+    assert_eq!(listed[1], markdown(common, COMMON));
+    assert_eq!(
+        source.list_artifacts(&beta).await.unwrap(),
+        vec![markdown(common, COMMON)]
+    );
+    for key in [&alpha, &beta] {
+        assert_eq!(
+            source.read_artifact(key, common).await.unwrap().content,
+            COMMON
+        );
+    }
+    assert_eq!(
+        source
+            .read_artifact(&alpha, "references/guide.md")
+            .await
+            .unwrap()
+            .content,
+        "# Guide\n"
+    );
+    assert_no_resource(&source, &alpha, "shared/more/one-too-many.md").await;
+    // The skill only the two refused declarations named.
+    assert_not_found(&source, &resource_key("gamma"), common).await;
 }
 
 /// Exact grant: no skill of another plugin reads the document. A source of
@@ -1314,6 +1443,30 @@ async fn shared_document_plugin_root_is_opened_as_declared_and_judged_by_what_it
         // Both through the link.
         resource_source(&alias.join("skills"))
             .with_shared_document(through_the_link())
+            .unwrap(),
+        // The root spelled with a trailing separator.
+        plugin
+            .source()
+            .with_shared_document(
+                SharedSkillDocument::new(
+                    format!("{}/", plugin.root.display()),
+                    "docs/common.md",
+                    names(&["alpha"]),
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        // The root spelled through a directory of its own and back.
+        plugin
+            .source()
+            .with_shared_document(
+                SharedSkillDocument::new(
+                    plugin.root.join("docs").join(".."),
+                    "docs/common.md",
+                    names(&["alpha"]),
+                )
+                .unwrap(),
+            )
             .unwrap(),
     ] {
         assert_eq!(

@@ -2566,7 +2566,9 @@ if it failed after writing the creation record.
   policy the retained mob can start without an explicit retry.
 
 If the process ended before answering, do not assume cleanup ran: restart
-can restore the mob, and a new create can return `MobAlreadyExists`.
+can restore the mob, and a new create can return `MobAlreadyExists`. A mob
+created for an owner session is restored with its owner: the creation and
+the owner binding are written in one step.
 For a Rust host that calls `MobBuilder` directly, `create` still leaves a
 written creation in storage after a later failure; retry with `resume`.
 `create_or_destroy` instead attempts cleanup and reports a cleanup failure

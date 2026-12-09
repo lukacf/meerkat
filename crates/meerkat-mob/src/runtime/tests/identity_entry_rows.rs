@@ -1700,7 +1700,7 @@ pub(super) async fn predating_reader_journal(
             kind: event.kind,
         };
         if matches!(row.kind, MobEventKind::MobCreated { .. }) {
-            copy.append_creation(row, creation.incarnation, &provenance)
+            copy.append_creation(row, None, creation.incarnation, &provenance)
                 .await
                 .expect("copy the creation row");
         } else {

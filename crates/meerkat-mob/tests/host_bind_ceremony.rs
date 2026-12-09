@@ -2955,3 +2955,107 @@ async fn a_mob_that_owes_a_revoke_is_not_completed_until_the_revoke_is_finished(
 
     fixture.shutdown().await;
 }
+
+// ===========================================================================
+// A supervisor rotation of a stopped mob rebinds its bound host
+// ===========================================================================
+
+/// A rotation of the supervisor of a stopped mob that holds a bound host
+/// asks the host to take the new supervisor, as in a running mob. The host
+/// takes it, the stopped mob records the host at the new epoch, the rotation
+/// commits, and the mob's actor keeps answering. The mob's next start loads
+/// it stopped with the host bound at that epoch, and the mob resumes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_mob_rotates_its_supervisor_with_a_bound_host() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let fixture = spawn_host_daemon_fixture(HostFixtureOptions::named("stopped-rotate-host"))
+        .await
+        .expect("spawn host daemon fixture");
+    let controlling = create_controlling_mob("stopped-rotate").await;
+    let report = controlling.bind_fixture(&fixture).await;
+    controlling.handle.stop().await.expect("stop the mob");
+
+    let rotation = match controlling.handle.rotate_supervisor().await {
+        Ok(rotation) => rotation,
+        Err(error) => {
+            panic!("a stopped mob's supervisor is rotated with its bound host; got {error:?}")
+        }
+    };
+    assert_eq!(
+        (rotation.previous_epoch, rotation.current_epoch),
+        (report.epoch, report.epoch + 1),
+        "the rotation moves the supervisor one epoch on from the bind's"
+    );
+    assert_mob_in(&controlling, meerkat_mob::MobState::Stopped, "the rotation").await;
+    assert_host_bound_at(
+        &controlling,
+        &fixture,
+        &report.host_id,
+        rotation.current_epoch,
+    )
+    .await;
+
+    // The mob's next start loads the stopped mob with its host bound at the
+    // rotation's epoch.
+    let controlling = controlling.restart().await;
+    assert_mob_in(
+        &controlling,
+        meerkat_mob::MobState::Stopped,
+        "a start after the rotation",
+    )
+    .await;
+    assert_host_bound_at(
+        &controlling,
+        &fixture,
+        &report.host_id,
+        rotation.current_epoch,
+    )
+    .await;
+    controlling
+        .handle
+        .resume()
+        .await
+        .expect("the stopped mob resumes after the rotation");
+    assert_mob_running(&controlling, "the resume that followed the rotation").await;
+
+    fixture.shutdown().await;
+}
+
+/// The mob tracks the host as bound, and its authority record and the
+/// host's own binding record both stand at `epoch`.
+async fn assert_host_bound_at(
+    controlling: &support::ControllingMob,
+    fixture: &support::HostDaemonFixture,
+    host_id: &str,
+    epoch: u64,
+) {
+    assert_eq!(
+        host_bind_phase(controlling, host_id),
+        Some(meerkat_contracts::wire::WireHostBindPhase::Bound),
+        "the mob tracks the host as bound"
+    );
+    let authority_epochs: Vec<u64> = controlling
+        .storage_metadata
+        .list_mob_host_authorities(&controlling.mob_id)
+        .await
+        .expect("host authority records")
+        .iter()
+        .map(|record| record.authority_epoch)
+        .collect();
+    assert_eq!(
+        authority_epochs,
+        [epoch],
+        "the mob's one host authority record stands at the rotation's epoch"
+    );
+    let host_epochs: Vec<u64> = fixture
+        .host_binding_records()
+        .await
+        .iter()
+        .map(|(_, record)| record.epoch)
+        .collect();
+    assert_eq!(
+        host_epochs,
+        [epoch],
+        "the host's one binding record stands at the rotation's epoch"
+    );
+}

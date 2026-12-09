@@ -1343,6 +1343,129 @@ async fn blocked_worker_is_retired_and_requeued_with_the_dependency_result() {
     fx.close().await;
 }
 
+/// A worker closes its own work item as completed before it gives its last
+/// answer, as its briefing tells it to. From that close the request that
+/// waited on it is ready in the WorkGraph, while the result it waited for
+/// does not exist yet: it is recorded when that worker's turn has ended. A
+/// schedule pass in between (here a new request arrives) must not restart
+/// the waiting request: restarted then, it ran with neither its dependency's
+/// result nor a word that the result was missing. It restarts when the worker
+/// it waited on has ended, with that worker's result.
+#[tokio::test]
+async fn a_waiting_request_restarts_only_after_the_worker_it_waited_on_has_ended() {
+    use meerkat_runtime::live_execution::LiveDelegationScheduleState as State;
+    let mut fx = fixture(true).await;
+    let first_request = "collect the quarterly numbers";
+    let second_request = "write the summary from the numbers";
+    let third_request = "check the calendar for Friday";
+    let first = fx.delegate("first", first_request).await;
+    let second = fx.delegate("second", second_request).await;
+    let first_call = fx.next_call().await;
+    let second_call = fx.next_call().await;
+    let first_call_index = if first_call.task_text.contains("quarterly") {
+        first_call.index
+    } else {
+        second_call.index
+    };
+    let second_call_index = 1 - first_call_index;
+
+    // The second worker declares its dependency on the first request the way
+    // its briefing says, and hands back.
+    let workgraph = fx.workgraph.clone().expect("workgraph");
+    let first_item = fx.voice_item_titled(first_request).await;
+    let second_item = fx.voice_item_titled(second_request).await;
+    workgraph
+        .link(meerkat::LinkWorkItemsRequest {
+            realm_id: None,
+            namespace: None,
+            kind: meerkat::WorkEdgeKind::Blocks,
+            from_id: first_item.id.clone(),
+            to_id: second_item.id.clone(),
+        })
+        .await
+        .expect("blocks edge");
+    let second_item = fx.voice_item_titled(second_request).await;
+    workgraph
+        .release(meerkat::ReleaseWorkItemRequest {
+            id: second_item.id.clone(),
+            realm_id: None,
+            namespace: None,
+            expected_revision: second_item.revision,
+        })
+        .await
+        .expect("release behind the blocker");
+    fx.client.release(second_call_index);
+    fx.wait_for_schedule_state(&second, State::Blocked).await;
+
+    // The first worker closes its own item as completed. Its turn has not
+    // ended: its model call is still held.
+    fx.close_item_as(first_request, meerkat::WorkStatus::Completed)
+        .await;
+
+    // A new request arrives, which runs the schedule. It starts; the waiting
+    // request does not, although its item is ready now. Every model call
+    // that starts in the quiet window is read, in whatever order the two
+    // workers reach the model.
+    let third = fx.delegate("third", third_request).await;
+    let mut started = vec![fx.next_call().await];
+    while let Ok(Some(call)) = tokio::time::timeout(QUIET, fx.entered.recv()).await {
+        started.push(call);
+    }
+    let early = started
+        .iter()
+        .find(|call| call.task_text.contains(second_request));
+    assert!(
+        early.is_none(),
+        "the waiting request restarted while the worker of its dependency was still running, \
+         without its dependency's result: {}",
+        early
+            .map(|call| call.task_text.as_str())
+            .unwrap_or_default()
+    );
+    assert_eq!(started.len(), 1, "only the new request starts");
+    let started = started.remove(0);
+    assert!(
+        started.task_text.contains(third_request),
+        "{}",
+        started.task_text
+    );
+    assert_eq!(
+        fx.schedule_state(&second).await,
+        Some(State::Blocked),
+        "the waiting request stays blocked until the worker it waited on has ended"
+    );
+
+    // The first worker's turn ends: its result exists, and the waiting
+    // request restarts with it.
+    fx.client.release(first_call_index);
+    let restarted = fx.next_call().await;
+    assert!(
+        restarted.task_text.contains(second_request),
+        "{}",
+        restarted.task_text
+    );
+    assert!(
+        restarted
+            .task_text
+            .contains("Results of the voice requests this one waited for"),
+        "{}",
+        restarted.task_text
+    );
+    assert!(
+        restarted
+            .task_text
+            .contains(&format!("completed:{first_call_index}")),
+        "{}",
+        restarted.task_text
+    );
+    fx.client.release(started.index);
+    fx.client.release(restarted.index);
+    fx.wait_for_completed(&[first.clone(), second.clone(), third.clone()])
+        .await;
+    fx.assert_nothing_cancelled();
+    fx.close().await;
+}
+
 /// #1820: an item's WorkGraph close is maintenance, not the result's release
 /// path. With the first item's close held, its result still reaches the
 /// provider, and the item that waits on it stays parked. Once the close

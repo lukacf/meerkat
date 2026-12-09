@@ -479,7 +479,12 @@ declaration on a source held by `&mut`: a refused declaration leaves the
 source as it was, so a host can declare in a loop and go on after a
 refusal. Declare a plugin root by one spelling: a root is compared as it is
 written when declarations are put together, so the same directory by another
-spelling is another root there.
+spelling is another root there. A refused declaration answers a
+`SharedSkillDocumentError`: its `kind()` names the rule that refused it
+(`SharedSkillDocumentRefusal`: the plugin root is not absolute, the document
+path is refused, one listed name for two files, too many documents for one
+skill), its text says what was declared, and it converts into `SkillError`
+with that text.
 
 A declared document that is not served (it is missing, it is not a regular
 file, a link is on its path, the skill lies outside the plugin root) is left

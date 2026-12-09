@@ -29,7 +29,10 @@ pub use resolve::{
 };
 pub use source::{CompositeSkillSource, EmbeddedSkillSource, InMemorySkillSource, NamedSource};
 #[cfg(not(target_arch = "wasm32"))]
-pub use source::{FilesystemSkillSource, SharedSkillDocument};
+pub use source::{
+    FilesystemSkillSource, SharedSkillDocument, SharedSkillDocumentError,
+    SharedSkillDocumentRefusal,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use source::{
     StdioSkillLaunch, StdioSkillOutput, StdioSkillRunner, TrustedHostStdioSkillRunner,

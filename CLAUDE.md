@@ -690,8 +690,10 @@ list.
 **Builder check** (`.github/workflows/builder-check.yml`) runs on every pull
 request and on every push to `main`. Its gate job, `Builder check`, is the
 one status check the rulesets on `main` require of a pull request (until
-4 December 2026 that was `CI gate`). On a pull request it checks formatting
-(`make fmt-check`) and nothing else: it compiles nothing and runs no test. On
+4 December 2026 that was `CI gate`). On a pull request it lints the workflow
+files (`make workflow-lint`, described under `fmt-governance` below, so a
+workflow file that fails the lint cannot merge) and checks formatting
+(`make fmt-check`), and nothing else: it compiles nothing and runs no test. On
 a push to `main` it also compiles the library and binary targets of each
 product (`cargo check`, one job per product: Core, Meta, Connect), so a
 change that breaks the build shows as a failed run on `main` after its merge.
@@ -835,7 +837,45 @@ release's product does not depend on (`require_ci_green`):
   its package or skips itself when a binary is missing, every workspace-only
   test file is left out in both the crate's `[package] exclude` and
   `ci/standalone-workspace-only.toml`, and a crate whose tests need features
-  or a stack prints the exact `cargo test` command in its README).
+  or a stack prints the exact `cargo test` command in its README). It also
+  lints the workflow files (`make workflow-lint`, with the sha256-pinned
+  actionlint `scripts/install-actionlint.sh` installs): every file under
+  `.github/workflows`, and through them the metadata and inputs of the local
+  actions they use (a step that takes one through release.yml's tooling
+  checkout, `./.release-tooling/...`, is read with that prefix removed),
+  fails on an expression that names a context its key does
+  not have (GitHub refuses such a file whole, so a scheduled or dispatch-only
+  workflow would not start), an unknown key, a `needs` on a missing job, an
+  undeclared input of a local action or a reusable workflow, a
+  configuration variable `.github/actionlint.yaml` does not list (a pull
+  request that adds a `vars.` name to a workflow adds it to that list), a
+  step whose local action the linter looked up and did not find, however the
+  step is written (the linter itself skips such a step without a word; the
+  lint reads what the linter looked up from its debug output), a `uses`
+  that holds an expression (the linter looks nothing up for one and says
+  nothing of the step, so the lint reads this from the file's lines: the
+  key at the start of a line or inside a flow collection; an expression in
+  a `uses` written otherwise passes unread, and
+  `scripts/workflow-lint.sh` names those forms), and
+  a workflow whose `on:` names `pull_request_target` (GitHub blocks that
+  event by default in a public repository with no Actions policy that allows
+  it, so each run ends as a startup failure with no job; `pull_request` is
+  the event to use; the one workflow still started by it is the lint's one
+  named exception). That configuration may hold no ignore: the lint fails
+  on a `paths` or `ignore` entry in it, and a finding is settled in the
+  workflow file. The events of `on:` and the configuration are read as
+  lines, so each has one spelling and any other fails: an event as a plain
+  name, a configuration line as a plain key or item. A step through the
+  tooling checkout is written as `uses: ./.release-tooling/<path>` on one
+  line: only that form is read against the tree's action, and another
+  fails. A job that calls a workflow file through that prefix is read as
+  written and fails: GitHub reads such a call from the repository's own
+  tree. The
+  same command must first fail on each fixture defect
+  under `scripts/tests/fixtures/workflow-lint`. It does not read the steps
+  inside a composite action, the `run:` scripts, the inputs of another
+  repository's action (each is pinned by commit, and the linter knows such
+  inputs by release tag), or whether a `secrets.` name exists.
 - `ci-lanes-selftest` (`make ci-lanes-selftest`), `path-classifier-selftest`
   (`make path-classifier-selftest`) and `tlc-lane-selftest` (`make
   tlc-lane-selftest`) (always): the planner self-tests, each in a job of its
@@ -987,8 +1027,10 @@ release's product does not depend on (`require_ci_green`):
   row that would select no test of its own. `scripts/affected-tests.mjs`
   prints the same part rows for a local run. A row of this lane
   whose packages name meerkat-meta
-  gets the unit jobs' steps for such a row: swap before the build, one
-  build job, the memory readings after it. In-crate documentation the
+  gets the unit jobs' steps for such a row: swap before the build, the
+  unit jobs' build-job count (one on a runner with less than 48 GiB of
+  memory, eight from there on), the memory readings after it. In-crate
+  documentation the
   crate compiles in (`include_str!` of
   its `skills/*/SKILL.md`) is a build input of that crate.
   The unit lanes run `--lib --bins` only; `closure-tests` runs the
@@ -1116,14 +1158,17 @@ release's product does not depend on (`require_ci_green`):
   and `wasm-timers` to the push (`example_web_wasm` false, named in
   `deferred_to_push`): the cold wasm build of the runtime's closure alone
   took about 20 minutes. On a push or dispatch `example-web` gets 100 minutes,
-  `integration` 110 and `mcp-confinement-positive` 50 (a pull request keeps
-  25, 30 and 40), `feature-check` 120, `closure-check` 90 (120 for a
+  `integration` 110, `mcp-confinement-positive` 50 and `published-floor` 180
+  (a pull request keeps 25, 30, 40 and 60), `feature-check` 120,
+  `closure-check` 90 (120 for a
   product's all-target part), `clippy` and
   `closure-tests` 120 (a pull request's Clippy 90; a Clippy row that names
   meerkat-meta and lints every target 300 on every event) and `main-unit`
   300:
   caps sized from cold runs after a meerkat-core change or a release
-  version bump, which recompiles every workspace crate.
+  version bump, which recompiles every workspace crate, and the published
+  floor's for the first push after a Core release, when no cache holds the
+  registry copies of the new version yet.
 - `push: main` only (no budget): `main-unit` over the whole workspace (the
   unit lane's rows verbatim, then the rest of the workspace in packed
   shards; meerkat-mob's own lanes, its feature suites' included, are no rows
@@ -1421,7 +1466,7 @@ duplicated is the authority; heavy lanes are CI's, below):
 - `scripts/test_release_stamp_sdk_binary_digests.py` (synthetic releases and a stubbed `gh`, no network; runs when the stamp, wait or SDK client files change: the SDK binary digest stamp writes nothing unless the release manifest is complete for the tag, every `rkat-rpc` archive is within the SDKs' 256 MiB cap, re-hashes to its entry, carries a build attestation from the release workflow and holds exactly one root binary, and both SDK packages carry the tag's version; `verify`, the publish steps' gate, refuses an unstamped, wrong-version, incomplete or different table; the committed digest modules are the unstamped rendering; `scripts/release-await-binary-manifest` fails at once on a failed publisher and counts a failed API call as not yet)
 - `scripts/test-gcp-buildbuddy-workflow-gate.sh` (plans nightly, release and `buildbuddy.yml` jobs with `MEERKAT_GCP_BUILDBUDDY_ENABLED` unset and `true`: unset starts nothing in GCP and tags validate on an exact-tree CI attestation that covers the Cargo validation lanes, with Cargo otherwise; `true` keeps the full-graph route)
 - `scripts/test-gcp-buildbuddy-hardening.sh` (stubbed `gcloud`/`bb`, no network: the self-hosted control plane renders authenticated, TLS-only, executor-authorized config and installs exactly it; `ensure` creates only IAP/executor allows behind an explicit deny, never edits or re-enables a firewall rule, and refuses open, legacy, disabled or drifted rules, VMs, disks and digest-less images; executors get per-secret IAM and gRPCS only; the wrapper never sends an API key to a non-TLS endpoint, and the self-hosted path never uses the BuildBuddy Cloud key)
-- The hook harness contracts: `scripts/test-pre-push-lane-retention.sh`, `scripts/test-pre-push-machines.sh`, `scripts/test-release-packaging-isolation.sh`, `scripts/test-ci-nextest-archive.sh` on every push, and the two slow ones only when a push changes what they exercise: `scripts/test-pre-push-dispatch.sh` (the dispatcher and the hook config) and `scripts/test-pre-push-unit-status.sh` (the deterministic gate, the release-projection and harness-only classifiers, and the CI planner's path collection and hook coverage for fixture commits)
+- The hook harness contracts: `scripts/test-pre-push-lane-retention.sh`, `scripts/test-pre-push-machines.sh`, `scripts/test-release-packaging-isolation.sh`, `scripts/test-ci-nextest-archive.sh` on every push, and three only when a push changes what they exercise: the two slow ones, `scripts/test-pre-push-dispatch.sh` (the dispatcher and the hook config) and `scripts/test-pre-push-unit-status.sh` (the deterministic gate, the release-projection and harness-only classifiers, and the CI planner's path collection and hook coverage for fixture commits), and `scripts/test-pre-push-lane-retention-shared-host.sh` (the retention contract test in a shell that holds the pruner's two settings and twice at once, since it runs in whatever shell pushes and beside other pushes on the host; it takes neither setting from its caller and names its lanes for its own run)
 - `scripts/pre-push-prune-lanes.sh` (runs from the dispatcher only after a PASSED gate: keeps at most `MEERKAT_PRE_PUSH_KEEP_LANES` (default 2) `pre-push-<hash>` hook worktrees and Cargo target lanes per repo, never touching the current lane, a lane whose dispatcher lock is live, a lane referenced by any live process, a lane with any file activity inside `MEERKAT_PRE_PUSH_LANE_IDLE_SECS` (default 21600), or any non-lane name; logs one `kept:`/`pruned:` line per lane with its reason; `MEERKAT_PRE_PUSH_KEEP_LANES=all` disables it)
 
 **Manual** (`pre-commit run --hook-stage manual <id> --from-ref <base> --to-ref HEAD`):
@@ -1465,7 +1510,8 @@ and deterministic tests instead of prepending another standalone `make test` or
 request has those lanes (see GitHub Workflows): for any other pull request
 `ci.yml` plans no lane (its Format + governance job and the planner
 self-tests still run, and hold no merge) and `Builder check` checks
-formatting alone, so no CI lane lints or tests the change before it merges
+the workflow files and formatting alone, so no CI lane runs Clippy over the
+change or tests it before it merges
 and local validation carries it. If no pull request will run, retain an appropriate standalone
 gate before declaring the work qualified. This changes scheduling, not required
 coverage or hook behavior.
@@ -1678,7 +1724,8 @@ despite the error is skipped as published.
 - **Never add or change a fenced `rkat` example in `docs/` without refreshing its fixture** - the published `rkat` package parses every one against the CLI from `crates/meerkat-cli/tests/fixtures/doc_examples.txt`; `UPDATE_DOC_EXAMPLES_FIXTURE=1 cargo test -p rkat --test doc_examples_fixture` regenerates it, and that test fails until it matches
 - **Never hand-maintain a second list of workspace crates** - `scripts/release-rust-crates.sh` is the one hand-ordered enumeration; the patch config derives from it and `make check-rust-release-config` fails when the documented order, count, or patch map disagrees
 - **Never write a bare crate count in this file that nothing derives** - `make check-rust-release-config` rejects any `N crates` / `N path deps` claim it cannot bind to a computed quantity. Register the new claim in `documented_count_claim_errors` (`scripts/check_rust_release_packaging.py`) alongside the artifact that owns the number, or write it as an approximation with a leading `~`. Release crate count and internal path-dep count are different facts with different owners; they are not interchangeable even when they happen to be equal
-- **Never size a thread stack in a host binary or bypass the budget with `#[tokio::main]`** - every host runs through `meerkat_runtime::host_stack::run_host` on the one documented 8 MiB default budget (`HOST_WORKER_STACK_BUDGET`); a deep frame is fixed with `meerkat_runtime::stack_relief`, not a bigger stack. The debug canary `rpc_dispatch_path_fits_debug_worker_stack_budget` (4 MiB) and nightly `make stack-budget-release` (1 MiB release) pin the numbers
+- **Never size a thread stack in a host binary or bypass the budget with `#[tokio::main]`** - every Core host binary and meerkat-connect's main run through `meerkat_runtime::host_stack::run_host` on the one documented 8 MiB default budget (`HOST_WORKER_STACK_BUDGET`); `rkat-rpc` makes the same budget call itself (`HostStackBudget::from_env(..).run(..)`), so that it also reads its legacy variable `RKAT_RPC_WORKER_STACK_BYTES`. A deep frame is fixed with `meerkat_runtime::stack_relief`, not a bigger stack. The debug canary `rpc_dispatch_path_fits_debug_worker_stack_budget` (4 MiB) and nightly `make stack-budget-release` (1 MiB release) pin the numbers. Off that budget as the tree stands, which is a fact of the tree and no ground for another: Meta's two gateways and Connect's toolkit gateway build their own multi-thread runtime with a 16 MiB thread stack (`gateway_tokio_runtime` in `meta/crates/meerkat-meta/src/gateway_composition.rs`) and mark its threads themselves
+- **A host that builds its own multi-thread tokio runtime passes `meerkat_runtime::host_stack::mark_runtime_thread` as the builder's `on_thread_start`** - a thread that waits for a durable write of an operations registry hands its worker back to the runtime only where the runtime's threads carry that mark; `meerkat_runtime::host_stack::run_host`, the two internal runtimes (the runtime-loop serving runtime and the machine cleanup runtime) and Meta's gateways set it themselves, and without it each such wait keeps its worker and Meerkat logs one warning the first time that happens
 - **Use cargo-release for releases** - the configured `./scripts/repo-cargo release patch --execute` flow handles version projections, changelog stamping, schema/codegen refresh, BuildBuddy metadata, and parity verification through the release hook. Never manually bump versions or create tags; also satisfy the exact-tree CI and semver-readiness prerequisites above
 
 ## Testing with Multiple Providers

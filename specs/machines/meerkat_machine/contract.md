@@ -8293,14 +8293,23 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Initializing`
 - On: `Destroy`(session_id)
 - Guards:
-  - `runtime_is_bound`
+  - `runtime_binding_present`
 - Emits: `RuntimeDestroyed`
 - To: `Destroyed`
 
 ### `Destroy`
 - From: `Idle`, `Attached`, `Running`, `Retired`, `Stopped`
 - On: `Destroy`(session_id)
+- Guards:
+  - `runtime_binding_present`
 - Emits: `RuntimeDestroyed`
+- To: `Destroyed`
+
+### `DestroyUnbound`
+- From: `Idle`, `Attached`, `Running`, `Retired`, `Stopped`
+- On: `Destroy`(session_id)
+- Guards:
+  - `runtime_binding_absent`
 - To: `Destroyed`
 
 ### `RecoverInitializing`

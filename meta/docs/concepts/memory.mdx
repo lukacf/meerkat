@@ -313,6 +313,8 @@ A member private to a person (its roster labels carry `console.private_to`: a Co
 
 A member that is not a registered agent and is not private to a person keeps its agent memory under its member name: a member created later under the same name continues that memory. Give such members names you do not reuse for unrelated work.
 
+Where the memory steward is enabled, the tool has two more actions, `verdicts` and `keep`, with which a member reads and answers the open verdicts of the steward's usage audit on its own records: see [Usage-audit verdicts](#usage-audit-verdicts). Without a steward the tool is exactly as described above.
+
 ## Content trust and session taint
 
 A memory tool that can be poisoned by prompt injection is worse than no memory tool, so the recorder ships with a deterministic firewall:
@@ -375,6 +377,145 @@ A limit is not a privacy boundary between the identities of one gateway. One dre
 
 With or without a limit, a dream writes only into a scope it covers; a create into any other scope is dropped. A per-mob dream (`per_mob`), for one, writes only into its own mob's scope and its members' scopes.
 
+## Promotion gates
+
+On main after Meta 0.9.21, a launch can name who decides its promotion
+gates and for how long, and a host can read the promotions that wait. The
+`promotion_gate` option, the stdio method named below and its SDK wrappers
+are not available in 0.9.21.
+
+A quarantined record, or a proposal an agent filed with `propose_to_mob`, never reaches a mob's shared memory on the steward's word alone. When a dream judges one fit for the shared scope (`promote_pending_gate`), the launch's steward stages the promotion and raises a [gating](/concepts/gating) request at risk tier `r3`, as actor `memory-steward:<realm>`. The promotion is committed only when that request is approved. A mob hosted beside the launch mob has no way to put a promotion before a person: its steward raises no gate, and such a verdict is skipped.
+
+`agent_memory.steward.promotion_gate` says who is asked and for how long:
+
+```json
+{
+  "agent_memory": {
+    "steward": {
+      "enabled": true,
+      "promotion_gate": {
+        "requested_approver": "archivist",
+        "approval_timeout_ms": 1800000
+      }
+    }
+  }
+}
+```
+
+| Key | Value | Without it |
+|---|---|---|
+| `requested_approver` | The approver id every promotion gate names: the one id whose decision the gate takes. A non-empty string with no surrounding whitespace, and never a steward's own actor id (`memory-steward:...`): the actor of a gate approves none of its own | The gate names no approver: any id decides it, and the steward's own cannot approve it |
+| `approval_timeout_ms` | How long a promotion gate stays open, in milliseconds: an integer from `1000` (one second) to `604800000` (seven days) | The gating default, 60 seconds |
+
+Each key is optional, and a launch that sets neither (or no `promotion_gate` at all) raises its gates exactly as before. A value the gateway cannot honour is refused at init, with the steward enabled or not, and never clamped or read as "no approver": an unknown key, an approver that is empty, padded or a steward actor id, a window outside the range. The gate names no recipient and no channel, so the gateway sends no approval request for it: the approver finds the gate by reading (below).
+
+```typescript
+Meta.builder().agentMemory({
+  steward: {
+    enabled: true,
+    promotionGate: { requestedApprover: "archivist", approvalTimeoutMs: 1_800_000 },
+  },
+})
+```
+
+**Who decides.** The gate names an approver id. On the host door (`meta/gating/decide` over stdio, or `UnifiedRuntime::decide_gating_action`) the embedding host vouches for the id it passes, and an empty id is refused on both; on the Console the signed-in person must be that approver or hold its id through the access configuration's `approvers` bindings. No agent can reach either door. A member cannot decide a gate by itself; a host that lets a member judge relays that member's verdict under the configured id. A decision made as any other id is refused, whatever the decision, and changes nothing: over stdio with `-32602` and `data.kind` `approver_mismatch` (see [`meta/gating/decide`](/api/rpc#meta%2Fgating%2Fdecide)).
+
+**A timeout approves nothing.** A gate nobody decides within its window ends as a timeout (the gating owner applies a deadline when it is next asked, see [Pending approval](/concepts/gating#pending-approval)). The promotion is settled `expired`, its staged batch is discarded and nothing is published: a note stays where it was, waiting for its review, and a proposal stays held. A decision that arrives after the deadline finds no gate. A later dream may ask the same promotion again, under a new gate with a new window. A rejection settles the promotion `denied` and rejects the proposal it came from; a withdrawal (`meta/gating/withdraw`) settles it `expired`, like a timeout.
+
+**Across a restart.** A gateway with a state directory keeps its gating state, so a gate outlives a restart with its deadline. When the gateway starts, it settles the promotions whose gate ended while no steward was listening, each by what the gating audit kept of that end, exactly as the steward would have settled it then:
+
+- a gate whose deadline passed while the gateway was down ends as a timeout when the gateway starts, and its promotion is expired;
+- a rejection denies the promotion, and an escalation moves it to the successor gate, which is then judged in turn;
+- an approval that was recorded and never applied (the process ended between the decision and the commit, or the store could not write then) is applied at the next start, once: the staged batch is committed, or the promotion is expired where an approval expires one (the steward's write limit now excludes the target scope). It is applied only where the gating audit shows who made it, and that it was made as the approver the gate named, or of a gate that named none; any other approval commits nothing and is logged, and that promotion waits for the store's own seven-day expiry. An approval whose row, or whose gate's creation row, has left the audit (it keeps its newest 512 rows) is one of those. So is an approval recorded under an empty approver id: it names nobody. No door takes such a decision now; the Rust door (`decide_gating_action`) of earlier releases did, while the stdio door always refused an empty approver id and the Console decides as the signed-in person. A gate ends once: an approval the audit holds after another end of the same gate is not applied, and the promotion is settled by the first end. A recorded approval is applied however long the gateway was down: the store's seven-day expiry is applied by a dream, and the start settles first. The bundled store writes an approval as one unit: the batch, the resolution of the proposal the promotion was made from and the promotion's settlement land together or not at all, so nothing is published twice and no proposal stays open behind a published record. A custom steward store that keeps the trait's own `commit_gated_promotion` makes the three writes one after the other: where its process ends after the batch, a promotion made from a note is still settled `committed`, and one made from a proposal is settled `expired` with its proposal left open, so a later dream may put it before an approver again;
+- a gate the gating owner no longer knows expires its promotion. The owner keeps its newest 512 pending requests and its newest 512 audit rows; a request beyond that is dropped without a decision, so a promotion gate dropped that way can never be decided.
+
+Each promotion is settled once: a later start finds it settled.
+
+A promotion that is published stays published, whatever end its gate has. An earlier release could end between the commit of a batch and the settlement that followed, and leave a published record behind a promotion that still waits. The bundled store tells such a promotion by the audit rows its batch wrote: it is settled `committed` and its proposal is resolved as accepted, where its gate is approved and where it ends in any other way (a timeout, a rejection, a withdrawal, a gate the owner no longer knows, or the store's seven-day expiry), at a start and while the gateway runs. Nothing is applied again and nothing is discarded. A custom steward store that keeps the trait's own `end_gated_promotion` cannot tell such a promotion: it discards the batch and settles the promotion as the end asks.
+
+The record of an end is stored before its effect. The gating state holds the record of each end; for an approval that is the audit row that says who approved. A gateway that keeps its gating state writes it before its steward acts on the end of a gate, and before a start settles anything. A gateway that ends after that write starts again with the end on record and settles the promotion then; one that ends before it starts again with the gate as it was, still waiting, and nothing of the promotion applied. While the state cannot be written, the steward is not told and the promotion waits with its staged batch. The gateway tries the write again, at intervals of up to half a minute, and settles the promotion once it succeeds; a gateway that ends before that leaves the promotion to the next start whose stored state holds the end. The ends of gates are settled in the order they were decided, so an escalation is followed before the approval of the gate it led to is applied. Nothing writes the gating state after the last write a gateway makes at its shutdown.
+
+A candidate launch settles no promotion, at its start or while it runs. Its steward is told of the end of no gate, no dream runs in it, and it refuses the review of a note that waits. A promotion whose gate's deadline passes while a candidate runs waits as it did, with its staged batch: the next start of the launch that speaks for the composition ends that gate, where it has not ended, and settles the promotion. A candidate logs how many promotions wait and how many of them that start settles.
+
+A gateway that could not read its stored gating state settles nothing either: it keeps gating in memory for that process and leaves the stored state as it is, and the gates that state holds may still be alive, so their promotions wait until a start reads the state again, or for the store's seven-day expiry. The same holds for a gateway whose metadata store keeps nothing across restarts.
+
+**While a promotion waits**, its source cannot be released by a review (`gate_pending`, see [Reviewing quarantined records](#reviewing-quarantined-records)), and no second gate is raised for it. The wait ends when the gate is decided or reaches its own deadline: with a configured window that is the window, not the seven days the refusal's `expires_at_ms` names, which is the store's backstop for a promotion nobody settled.
+
+**Reading what waits.** A gate's own text names the note's title, its target and its id, and no more. The host reads the rest with [`meta/agent_memory/pending_promotions`](/api/rpc#meta%2Fagent_memory%2Fpending_promotions) (`UnifiedRuntime::pending_agent_memory_promotions`, `handle.pending_agent_memory_promotions()`, `handle.pendingAgentMemoryPromotions()`): each promotion that waits, with the gate's id, the approver it names and its deadline, the steward's rationale and the source whole (its scope, the agent it belongs to, its kind, title, description and body, and why it was set aside). The Console's Memory panel lists the same queue for a signed-in person who may review quarantined records. The note's text and the rationale are untrusted content: they come from sessions that read untrusted material. A host that shows them to a member must do it through a path that marks that member's session, and must not paste them into an ordinary dispatch.
+
+## Deployment guidance for the distiller and the steward
+
+On main after Meta 0.9.21, a deployment can give the distiller and the
+memory steward guidance on what belongs in agent memory. The `guidance`
+key of the two stage blocks and the builder options that set it are not
+available in 0.9.21.
+
+The distiller and the memory steward decide what agent memory keeps with prompts that ship with Meta. A deployment that keeps some kinds of content in another system (delivery dates in an order system, product facts in a wiki, open tasks in a ticket tracker) can tell each stage so: `agent_memory.distiller.guidance` and `agent_memory.steward.guidance` each take a short text that says what belongs in agent memory in this deployment and what belongs elsewhere.
+
+```typescript
+Meta.builder().agentMemory({
+  distiller: {
+    enabled: true,
+    guidance: "Delivery dates belong in the order system, not in memory. Keep working preferences and corrections.",
+  },
+  steward: {
+    enabled: true,
+    guidance: "Delivery dates belong in the order system. Retire a record that only restates one.",
+  },
+})
+```
+
+- **Where it goes.** The text is the last section of the stage's prompt, under the heading "Deployment guidance" and between the marker lines `<deployment_guidance>` and `</deployment_guidance>`. The distiller sends it with every extraction. The steward sends it with the two prompts of a dream that decide what memory keeps: the consolidate prompt and each exit interview of a retired agent. Its gather, usage audit and operator proposal prompts do not carry it, and no repair prompt of either stage does. The section tells the model to follow the guidance where it and the stage's own instructions differ on what to keep, and that the reply format stays as the prompt describes it. The engines of every mob a gateway hosts run under the launch's guidance.
+- **It is host text.** The stage reads it as an instruction, unlike the transcript and the records in the same prompt, so only the host sets it: it is part of the launch configuration, and no agent, tool or Console call sets it. Where a stage has guidance, a `<deployment_guidance>` or `</deployment_guidance>` marker that a transcript or a record holds, in any letter case, is rewritten (`<defanged_deployment_guidance>`) before the section is added, and the section says that it alone is the deployment's guidance.
+- **It is bounded.** A guidance holds at most 4096 bytes of UTF-8, counted without the white space around the text. A longer one is refused whole at init (`-32602`); it is never cut. An empty text, a value that is no string and a text that holds one of the two markers are refused too, also for a stage that is switched off. A valid text for a stage that is switched off is accepted and not used. To give a stage no guidance, leave the key out.
+- **No guidance, no change.** A stage without the key sends its prompt unchanged, byte for byte, and its run detail has no `guidance` member.
+- **A run names what it ran under.** The version of a guidance is `sha256:` and the digest of its text in hex, so the same text has the same version on every host and after every restart, and any edit has a new one. A run names its guidance by that version and by the size of the text, never by the text. A completed dream keeps `guidance: { version, bytes }` in its run detail: in `meta/memory/panel/dream_runs` and in its `memory.dream.completed` event. A dream that fails keeps its failure text only. A distill run has no stored run detail; the log line of a completed distill run names the version, as the log line of a completed dream does.
+
+The platform places the text and records which text a run ran under. What a model then keeps or leaves out is the model's judgment.
+
+Rust hosts set the same with `MemoryEnginesOptions`: `UnifiedRuntimeBuilder::memory_engines_options` beside `persistent_agent_memory_stack`, or `memory_wiring::attach_memory_engines_with_options` over an already-open provider. `StageGuidance::new` is the one way to make a guidance, and it refuses what the gateway refuses.
+
+## Usage-audit verdicts
+
+On main after Meta 0.9.21, eligible members can list and answer verdicts
+on their own records. The member actions, the two stdio RPC methods below
+and their SDK wrappers are not available in 0.9.21.
+
+In a dream, the memory steward's usage audit judges the records that were put into turns. A record that no reply depended on gets a `dead_weight` verdict, and the verdict stays open until something settles it. A verdict judges one revision of a record, and three things settle it:
+
+- **The record is rewritten.** An update that takes effect replaces the judged revision, and the store settles every open verdict on that revision in the transaction that replaces it, whoever rewrote the record: the member's own `update`, a host's update call or the steward. An update that is held for review replaces nothing, so the verdict stays open until the edit is released.
+- **The record is forgotten.** A forget settles them the same way, whoever asked for it: the member's own `forget`, `meta/agent_memory/forget` and `forget_in_scope`, the memory panel's **Remove**, a steward tombstone, or the step that sets the notes of a plain member name aside.
+- **The record is kept.** The record's keeper answers that it stays as it is, and says why.
+
+A settled verdict records what happened (`kept` with the reason, `superseded` with the revision that replaced the judged one, or `tombstoned`), who did it and when. It is no longer listed as open: not in the memory panel's open list (`verdicts` of `meta/memory/panel/audit_verdicts`) and not to the member. A person can still read a keep: the same method answers a second list, `kept`, with the kept verdicts of records that are still active, each with who kept it (`kept_by`), when (`kept_at_ms`), the `reason` and what the audit said (`rationale`), under the same rule as the open list (a caller reads a verdict only when they may read its record). A verdict that a rewrite or a forget settled is in neither list: the record's own history shows that change. The Console's memory panel does not show the second list yet.
+
+A verdict the audit queues on a revision that was already replaced or forgotten is stored settled. A memory database written before verdicts were settled this way can hold open verdicts on such revisions. They are settled when a realm's database is opened by a store that serves the launch which speaks for the composition (a gateway launch that is no candidate, and a Rust builder launch whose bootstrap spec does not say otherwise): at most 4,096 per open, the oldest first, with one log line that says how many and whether more remain for the next open. What happened is read from the record's status and the time from the record; nobody is named as the one who did it, because nobody was recorded. An open never settles a verdict on a record that is still active.
+
+Every other open settles none: it counts them, says how many in one log line and writes nothing. That is the open of a candidate launch (`mob_composition.authority: "candidate"`), of a store a host opened for itself and gave to no launch, of a store inside a host's own provider type that does not answer `as_bundled_store`, and of the offline `storage migrate` verb. No launch tells such a store that it serves it, so its verdicts on rewritten and forgotten records stay open until a launch that speaks for the composition serves that store. A Rust host that opens the bundled store itself and hands it to the builder (`agent_memory()`) is told by the builder like the store the builder opens, before the runtime is built; a realm the host had opened through that store before is settled at its next open. While such a verdict stands open, the memory panel's open list leaves it out when its record was forgotten or purged; one on a revision that an update replaced is listed until it is settled.
+
+The usage audit does not judge a revision again once its keeper answered `keep`: the answer stands for as long as that revision is the record's content. When the record is rewritten, the new revision is judged like any other.
+
+### A member answers its own verdicts
+
+Where the memory steward is enabled (`agent_memory.steward.enabled` on the gateway, `persistent_agent_memory_stack` with its steward enabled on the Rust builder), the `memory` tool has two more actions:
+
+- `verdicts` lists the member's own records that an open `dead_weight` verdict stands against, the one that has waited longest first. It answers `{records, next_cursor}`: a page of at most `max_entries` records (by default the configured `max_entries`, at most 32) and the `next_cursor` to pass back as `cursor` for the next page (`null` on the last one). Each record is whole, as `recall` answers it, with `created_at_ms`, its `usage` (`injected_count`, `turn_injections`, `last_injected_at_ms`, `explicit_recall_count`, `last_recalled_at_ms`, `judged_useful_count`) and the `verdict` (`verdict`, `times_judged`, `first_judged_at_ms`, `last_judged_at_ms`). The usage figures count the record's current revision. Listing is no recall: it changes no usage counter.
+- `keep` with `memory_id` and `reason` settles the open `dead_weight` verdicts of that record with the reason and the member's name. The reason must be nonempty after trimming, is limited to 400 bytes after trimming, and is refused where a record's text would be (a secret pattern). A record that no open verdict stands against is answered as such, and nothing is settled.
+
+Both read and write the scope the host bound the tool to, the member's own identity scope. No argument names another scope, so a member is shown no record of another member, and a `keep` that names one is answered as an id no record of its scope has, like a `forget`. The steward's own rationale for a verdict is not shown to the member: a model wrote it over transcripts that can hold untrusted content, and a verdict records nothing that says its words are free of it.
+
+A `keep` is the keeper's own judgment of its record, and the rule that holds for review what a session writes after it read untrusted content (see [Content trust and session taint](#content-trust-and-session-taint)) covers it. Such a session's `keep` is not applied: the verdict stays open, so it stays on the list a person reads, and the member is told that the keep was not applied and why. The same holds for every member where `llm_writes` is `"quarantined"`, which holds every agent's writes. A keep that is applied changes no record's content or trust, and its reason is stored with the verdict.
+
+Without a steward nothing queues a verdict, and the tool is the one described under [The `memory` recorder tool](#the-memory-recorder-tool): the same name, description and input schema, and the two action names are answered as actions it does not have. A member private to a person and a Console side chat keep that tool either way; their verdicts are settled by an update or a forget like any other.
+
+### A host answers for an identity
+
+A host reads and answers the verdicts of an identity it names with two calls of the stdio gateway, `meta/agent_memory/verdicts` and `meta/agent_memory/keep` (TypeScript `handle.listAgentMemoryVerdicts(identity, { cursor, limit })` and `handle.keepAgentMemory(identity, recordId, { reason, resolver })`; Python `handle.list_agent_memory_verdicts(identity, cursor=..., limit=...)` and `handle.keep_agent_memory(identity, record_id, reason=..., resolver=...)`). The listing answers each record whole, with its usage figures and each open verdict with the steward's rationale. A keep is recorded as the application's or, with `resolver: "member"`, as the identity's. A keep recorded as the identity's follows that identity's rule: where what the identity writes is held for review, the keep is not applied, the verdict stays open and the answer says so (`kept: false` with `not_applied`); the default application resolver is not subject to this member-write hold. The record must still have an active revision in the named scope, and the reason must pass validation. Both name an identity's scope whether or not the identity is still registered, as a purge does, and a request that names a mob reads that mob's memory realm. Both are served wherever the provider keeps such verdicts, with or without a steward: where nothing queued a verdict the listing answers an empty page. The Console serves neither call, and a candidate launch refuses the keep. See [`meta/agent_memory/verdicts`](/api/rpc#meta%2Fagent_memory%2Fverdicts) and [`meta/agent_memory/keep`](/api/rpc#meta%2Fagent_memory%2Fkeep).
+
+The steward's rationale is model-written text over transcripts that can include untrusted content, so a host that shows it to a member must treat it as untrusted. A keep's reason is the text of whoever answered, a model's included; it is kept with the verdict and shown to no agent. An authorized caller of `meta/memory/panel/audit_verdicts` can read the reason in `kept` for an active record. The bundled Memory panel does not display that history.
+
+Rust hosts reach the same two calls on the provider: `AgentMemoryProvider::open_verdicts` and `AgentMemoryProvider::keep_record`, for a scope and with the resolver the host names (`supports_verdict_review` says whether a provider has them; the bundled SQLite store does). A keep's receipt says when it was not applied (`VerdictKeepReceipt::not_applied`, a `KeepNotApplied`). The kept list is read through `MemoryPanelStore::kept_dream_audit_verdicts`, a provided method: a panel store of the host's own that does not implement it lists none.
+
 ## Removing and purging records
 
 Three calls take a record out of what agents are given, in two steps. They reach an identity's scope, a mob's scope and the realm's scope. A person's operator-scoped record can be neither removed nor purged by them.
@@ -397,7 +538,9 @@ A member that is private to a person and is not a registered agent keeps its mem
 
 A note that was set aside from a plain member name is no member's memory. Under the name it was set aside from, a host purges it, and retires it where it is not retired yet; on the Console an access administrator alone does, and anybody else's request changes nothing. `forget_in_scope` reaches neither kind of record.
 
-What a purge blanks, in one transaction: the record's title, description, body and tags, and the free text of its verification claim; the same in every earlier version the record replaced (each `update` leaves one); and the rationale text in those records' own audit rows, the op's and a quarantine reviewer's. The content digest column of each blanked record is set to a fixed value. The rows stay, with their ids, scope, kind, trust, status and timestamps, so references to them stay valid, and one audit row per record blanked records the purge and who made it. `purged_ids` lists every record that was blanked.
+What a purge blanks, in one transaction: the record's title, description, body and tags, and the free text of its verification claim; the same in every earlier version the record replaced (each `update` leaves one); the rationale text in those records' own audit rows, the op's and a quarantine reviewer's; the reason of each `keep` that settled a usage-audit verdict on one of them (who kept it, and when, stay); and the rationale of the memory steward's usage-audit verdicts on those records, which is the steward's own text about a record and can restate it. The content digest column of each blanked record is set to a fixed value. The rows stay, with their ids, scope, kind, trust, status and timestamps, so references to them stay valid, and one audit row per record blanked records the purge and who made it. `purged_ids` lists every record that was blanked.
+
+A purge made by an earlier release, which blanked no usage-audit rationale, left the rationale about the records it purged in the realm's memory database. It stays there until it is blanked: in any realm by the next purge of a forgotten record made there, a second purge of the same record included (it answers `purged: false`), and for the launch's memory realm at the next start of a launch that speaks for its composition (a candidate launch reads and writes nothing for it). That start step reads the realm's verdicts once and writes only when such a rationale is left. A verdict saved on a record after its purge, as a dream that was under way during the purge saves it, is stored without its rationale; like every verdict queued on a forgotten record it is stored settled.
 
 The SQLite store follows committed replacements, including when an older version has since been retired. A quarantined update that did not replace its prior does not bring that prior into the purge. If the store cannot establish the history, the purge fails without blanking any revision. The record's id is kept, and an id made by the store was derived from the title and body the record was created with.
 
@@ -407,7 +550,7 @@ What a purge does not touch:
 
 - copies that are records of their own: a quarantined record and the copy its release made (each holds the text, and a purge of one leaves the other), a promotion into the mob's scope, a record the steward derived from it. Retire and purge each by its own id;
 - a proposal made from the record (`propose_to_mob`, an operator proposal), which keeps the proposed text whatever its status, and a batch the steward staged for approval;
-- rationale text the steward wrote about the record elsewhere (a pending promotion, a dream's usage verdicts and run notes), a promotion's approval entry and Console timeline frames that carry the record's title;
+- rationale text the steward wrote about the record elsewhere (a pending promotion and a dream's run notes), a promotion's approval entry and Console timeline frames that carry the record's title;
 - session transcripts, compaction summaries and semantic memory, where the text was said, injected or recalled. With the distiller on, the same text can be learned again from a transcript; a purged record no longer blocks its exact re-creation;
 - the bytes of the old text in the database file's free pages and its `-wal` file, backups, logs, and what the model provider retains.
 
@@ -475,7 +618,7 @@ The decision is one store transaction through the same validator as every other 
 - Content matching a secret pattern is never released (`secret_detected`); tombstone is its only exit.
 - `expected_content_hash` binds the decision to the content the reviewer read; a different hash is refused (`content_mismatch`).
 - Repeating a decision returns `already_released` or `already_tombstoned` with the original decision and writes nothing. A replay is recognized only from the review's own audit evidence; a row that merely holds the successor id is refused (`successor_conflict`), and a record tombstoned by a plain forget is not reported as reviewed. The receipts show the records as they stand now, so a successor forgotten later stays forgotten.
-- A record a gated promotion is waiting on cannot be released (`gate_pending`, with `expires_at_ms`) until the gating flow decides that promotion or it expires. Gated promotions expire after seven days, the same rule the steward's dream applies; a review after that expires the promotion itself (discarding its staged batch), so a promotion orphaned by a restart never blocks review for good, steward or not.
+- A record a gated promotion is waiting on cannot be released (`gate_pending`, with `expires_at_ms`) until the gating flow decides that promotion or it expires. Gated promotions expire after seven days, the same rule the steward's dream applies; a review after that expires the promotion itself (discarding its staged batch), so a promotion orphaned by a restart never blocks review for good, steward or not. A promotion's gate usually ends sooner, at its own deadline, and the promotion with it (see [Promotion gates](#promotion-gates)): `expires_at_ms` is the store's backstop, not the gate's deadline.
 - An operator can still tombstone it. The tombstone invalidates the record's pending promotions in the same transaction (their mappings expire and their staged batches are discarded; the decision lists them as `invalidated_promotions`), so a later approval publishes nothing, and a late denial or escalation leaves the invalidated promotion as it is. If the promotion was approved first, it stands and the tombstone is refused (`not_quarantined`). Only an operator's tombstone has this exception.
 - Releasing an update whose earlier version is gone (missing, forgotten or replaced) is refused (`stale_update`); tombstone it instead.
 
@@ -497,8 +640,8 @@ When the bundled SQLite agent-memory store is wired, the console gains a **Memor
 | `meta/memory/panel/record` | One record with body and `content_hash`, its supersede chain (ancestors, committed successors, trailing uncommitted claimants), and its injection-ledger usage |
 | `meta/memory/panel/quarantine` | The quarantine queue plus pending gated promotions. Gated promotions are decided through the gating flow; quarantined records through `meta/memory/quarantine/decide` or the steward's dream |
 | `meta/memory/panel/dreams` | Steward dream-run summaries reconstructed from the audit rows (op counts and kinds, quarantined ops, sampled record ids and rationales), and `withheld_by_access` |
-| `meta/memory/panel/dream_runs` | Durable dream-run detail, including partition, timestamps, committed-op count, and saved detail, and `withheld_by_access` |
-| `meta/memory/panel/audit_verdicts` | Open usage-audit verdicts awaiting operator action, with record/run ids and rationales |
+| `meta/memory/panel/dream_runs` | Durable dream-run detail, including partition, timestamps, committed-op count, and saved detail (with `guidance: { version, bytes }` for a dream that ran under [deployment guidance](#deployment-guidance-for-the-distiller-and-the-steward)), and `withheld_by_access` |
+| `meta/memory/panel/audit_verdicts` | Open usage-audit verdicts awaiting operator action, with record/run ids and rationales (`verdicts`), and the kept verdicts of records that are still active, each with who kept it, when and for what reason (`kept`). An open verdict on a record that was forgotten or purged is left out of `verdicts`, also where nothing settled it |
 | `meta/memory/panel/overview` | Per-scope status counts and body bytes, with store floors and pressure indicators |
 | `meta/memory/panel/proposals` | Pending mob/operator proposal metadata and a propose-time taint flag; bodies are withheld |
 | `meta/memory/panel/injections` | Recent injection-ledger rows, newest first, with record, identity, session key, surface, and timestamp |

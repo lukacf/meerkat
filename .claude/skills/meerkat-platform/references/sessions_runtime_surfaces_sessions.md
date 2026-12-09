@@ -525,6 +525,12 @@ Contract and limits: `docs/guides/durable-runs.mdx`.
   whose process custody shows the process may have run, a Core comms tool
   that sends to another agent (every comms tool but `peers`), and a call that
   would run detached under a runner that declares itself non-resumable.
+  Process custody is kept on Linux and macOS when the agent factory has a
+  runtime root (`AgentFactory::runtime_root`; the CLI, the RPC, REST and MCP
+  servers and Meerkat Meta's HTTP gateway set one). Without it (Windows, a Rust
+  embedding without a runtime root) nothing shows that a process may have
+  run, and a foreground shell call of the interrupted round is dispatched
+  again like any other.
 - Graceful stop for a deploy: an unregister with
   `UnregisterQueuedInputs::Requeue { max_age }` (or a mob Shutdown with
   `QueuedInputsOnShutdown::Requeue(max_age)`) keeps the run of a session

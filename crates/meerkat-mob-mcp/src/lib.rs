@@ -71,7 +71,9 @@ pub use public_mcp::{
     public_tools_list_without_workgraph, wrap_public_tool_payload,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use schedule_host::{JudgedMobState, MobMcpScheduleHost, MobScheduleWriteJudge};
+pub use schedule_host::{
+    JudgedMobState, MobMcpScheduleHost, MobScheduleWriteJudge, member_named_in,
+};
 pub use surface::wire_mob_tools;
 pub use temporary_council::{
     MergeBackPolicy, TEMPORARY_COUNCIL_CLAIM_LEASE, TEMPORARY_COUNCIL_CLEANUP_BUDGET,
@@ -22693,6 +22695,11 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     mod member_inbox_wire_rows;
 
+    // The holder of an item that a claim names by its name alone, woken at
+    // a wait's deadline through the real mob host.
+    #[cfg(not(target_arch = "wasm32"))]
+    mod plain_named_holder_rows;
+
     /// Debug-stack budget for the console observation path.
     ///
     /// Hosts call `mob_handles_snapshot` deep inside request handlers on a
@@ -38342,10 +38349,17 @@ mod tests {
             .await
             .expect("create explicit mob");
         let storage_path = destroy_test_storage_path(root.path(), &mob_id);
+        // The handle is taken through a command the mob's actor answered.
+        // The actor reads the store on its own while it starts (it scans the
+        // mob's identity intents, through the same read-only door) and takes
+        // no command before that scan returned. Were that scan the read that
+        // takes the park below, no command of the destroy would be answered,
+        // the hook would never be called a second time, and nothing would
+        // release the park.
         let events = state
-            .handle_for(&mob_id)
+            .admitted_handle_for(&mob_id, ControlScope::List)
             .await
-            .expect("mob handle")
+            .expect("mob handle, once the mob's actor answers")
             .events();
 
         // The next store read of the database parks with its connection
@@ -38386,9 +38400,15 @@ mod tests {
 
         // The released read may still be returning when the cleanup's bounded
         // retries end; the same caller's retry continues the cleanup then.
+        // Each destroy is bounded: one whose commands the mob's actor never
+        // takes would otherwise wait without end, since only the destroy's
+        // own cleanup calls the hook that releases the park.
         let deadline = Instant::now() + Duration::from_mins(1);
         let report = loop {
-            match state.mob_destroy(&mob_id).await {
+            let answered = tokio::time::timeout(HANG_GUARD, state.mob_destroy(&mob_id))
+                .await
+                .expect("the destroy answers while a store read of its mob is parked");
+            match answered {
                 Ok(report) => break report,
                 Err(MobMcpDestroyError::Incomplete { report }) if Instant::now() < deadline => {
                     assert!(

@@ -11947,12 +11947,47 @@ impl MobActor {
         MobError::from(rejection)
     }
 
+    /// The refusal of a host command whose send made no connection to the
+    /// host's address. The comms runtime answers such a send with its typed
+    /// transport failure: no byte of the command left this process, so the
+    /// host cannot have received it. The refusal names the host and the
+    /// address; every other error is returned as it is.
+    fn host_unreachable_refusal(
+        host_id: &mob_dsl::HostId,
+        address: &str,
+        error: MobError,
+    ) -> MobError {
+        match error {
+            MobError::CommsError(meerkat_core::comms::SendError::Transport(detail)) => {
+                MobError::HostUnreachable {
+                    host_id: host_id.as_str().to_string(),
+                    address: address.to_string(),
+                    detail,
+                }
+            }
+            other => other,
+        }
+    }
+
     /// Whether an authenticated `BindHost` rejection proves that the host
-    /// could not have installed the offered binding. Only causes emitted
-    /// strictly before host persistence belong here. `AlreadyBound` and
-    /// `Internal` are deliberately excluded: either can arrive after an
-    /// earlier exact bind committed (including a lost ACK or post-persist
-    /// trust-install failure).
+    /// installed nothing for this request. Every cause the host answers
+    /// before or instead of persistence belongs here: the causes that are
+    /// facts of the request alone, and the rejections of the host's binding
+    /// machine, which answers each of them without an update.
+    ///
+    /// `AlreadyBound` is one of those. The host holds a binding for this mob
+    /// id that is not this request's (another supervisor's, for one), and
+    /// the request changed nothing there. It does not say whose binding that
+    /// is, and for a bind with no earlier attempt unfinished it need not:
+    /// the controller then holds no bind of its own that could have
+    /// committed at the host. Over an unfinished bind the caller keeps the
+    /// stop for every rejection, since the binding the host holds may be
+    /// that earlier attempt's own.
+    ///
+    /// `Internal` is deliberately excluded: it can follow a durable write
+    /// whose outcome the host could not prove, a supervisor-trust install
+    /// that failed after the binding became durable, or a host that already
+    /// fail-stopped on such a write.
     fn bind_rejection_certifies_no_remote_effect(
         rejection: &super::bridge_protocol::BridgeRejectionReply,
     ) -> bool {
@@ -11967,6 +12002,7 @@ impl MobActor {
                     | super::bridge_protocol::BridgeRejectionCause::AddressMismatch
                     | super::bridge_protocol::BridgeRejectionCause::StaleFence
                     | super::bridge_protocol::BridgeRejectionCause::Unsupported
+                    | super::bridge_protocol::BridgeRejectionCause::AlreadyBound
             )
         )
     }
@@ -12523,10 +12559,12 @@ impl MobActor {
             error = %error,
             "BindHost outcome is uncertain after request send; retaining trust and pending obligation for exact replay"
         );
-        self.durable_uncertainty_fail_stop.record(MobError::Internal(format!(
-            "BindHost outcome for host '{}' is uncertain after request send: {error}; recipient trust and pending obligation retained for exact replay",
-            peer.peer_id
-        )))
+        self.durable_uncertainty_fail_stop
+            .record(MobError::HostCommandOutcomeUncertain {
+                command: crate::error::MobHostCommand::BindHost,
+                host_id: peer.peer_id.to_string(),
+                cause: Arc::new(error),
+            })
     }
 
     fn quarantine_uncertain_host_revoke(
@@ -12539,10 +12577,12 @@ impl MobActor {
             error = %error,
             "RevokeHost outcome crossed the remote terminal boundary; retaining the Started anchor for cold exact replay"
         );
-        self.durable_uncertainty_fail_stop.record(MobError::Internal(format!(
-            "RevokeHost outcome for host '{}' is uncertain after remote delivery or terminal acceptance: {error}; Started anchor retained for cold exact replay",
-            host_id.as_str()
-        )))
+        self.durable_uncertainty_fail_stop
+            .record(MobError::HostCommandOutcomeUncertain {
+                command: crate::error::MobHostCommand::RevokeHost,
+                host_id: host_id.as_str().to_string(),
+                cause: Arc::new(error),
+            })
     }
 
     fn quarantine_uncertain_host_rebind(
@@ -12557,10 +12597,12 @@ impl MobActor {
             error = %error,
             "RebindHost may have advanced the host authority; fail-stopping until cold exact convergence"
         );
-        self.durable_uncertainty_fail_stop.record(MobError::Internal(format!(
-            "RebindHost outcome for host '{}' epoch {epoch} is uncertain after request delivery: {error}; actor is fail-stopping for cold exact convergence",
-            host_id.as_str()
-        )))
+        self.durable_uncertainty_fail_stop
+            .record(MobError::HostCommandOutcomeUncertain {
+                command: crate::error::MobHostCommand::RebindHost { epoch },
+                host_id: host_id.as_str().to_string(),
+                cause: Arc::new(error),
+            })
     }
 
     // -----------------------------------------------------------------------
@@ -34338,6 +34380,13 @@ impl MobActor {
                     reply_tx,
                 } => {
                     let result = Box::pin(self.seal_declared_roster(desired, intent_named)).await;
+                    let _ = reply_tx.send(result);
+                }
+                MobCommand::PreviewDeclaredEntries {
+                    declarations,
+                    reply_tx,
+                } => {
+                    let result = Box::pin(self.preview_declared_entries(declarations)).await;
                     let _ = reply_tx.send(result);
                 }
                 MobCommand::OpenDeclaredApply { reply_tx } => {
@@ -61817,7 +61866,8 @@ impl MobActor {
             let value = self
                 .supervisor_bridge
                 .send_bridge_command(&peer, &command, std::time::Duration::from_mins(1))
-                .await?;
+                .await
+                .map_err(|error| Self::host_unreachable_refusal(&host_id, &address, error))?;
             if let Some(rejection) =
                 Self::bridge_rejection_reply(command.protocol_version(), &value)
             {
@@ -62040,6 +62090,9 @@ impl MobActor {
         {
             Ok(value) => value,
             Err(super::supervisor_bridge::BridgeRequestFailure::BeforeSend(send_error)) => {
+                // A send that made no connection to the host's address is
+                // refused as that, naming the address.
+                let send_error = Self::host_unreachable_refusal(&host_id, &address, send_error);
                 if bind_anchor_is_new {
                     if let Err(anchor_error) =
                         self.abort_host_bind_anchor_no_effect(&bind_anchor).await
@@ -62049,6 +62102,16 @@ impl MobActor {
                     return Err(self
                         .rollback_supervisor_recipient_trust(&peer, install, send_error)
                         .await);
+                }
+                // An earlier attempt of this bind left its outcome uncertain:
+                // its Started anchor, the recipient trust and the pending
+                // obligation stay for the exact replay. This attempt made no
+                // connection to the host, so it adds nothing to what is
+                // uncertain and settles none of it. It is refused, everything
+                // is left as it was, and the actor goes on: the open anchor
+                // still refuses a revoke and a destroy.
+                if matches!(send_error, MobError::HostUnreachable { .. }) {
+                    return Err(send_error);
                 }
                 return Err(self.quarantine_uncertain_host_bind(&peer, send_error));
             }
@@ -62060,6 +62123,10 @@ impl MobActor {
             let rejection_error = Self::bridge_rejection_error(rejection.clone());
             if Self::bind_rejection_certifies_no_remote_effect(&rejection) {
                 if bind_anchor_is_new {
+                    // The host refused this bind and changed nothing, and no
+                    // earlier attempt of it is unfinished: a definite
+                    // refusal. Its record is closed as no effect and the
+                    // actor goes on.
                     if let Err(anchor_error) =
                         self.abort_host_bind_anchor_no_effect(&bind_anchor).await
                     {
@@ -62069,6 +62136,10 @@ impl MobActor {
                         .rollback_supervisor_recipient_trust(&peer, install, rejection_error)
                         .await);
                 }
+                // An earlier attempt of this bind is unfinished. The host's
+                // refusal of this one does not say what became of that one
+                // (the binding the host holds may be its own), so the
+                // outcome stays uncertain.
                 return Err(self.quarantine_uncertain_host_bind(&peer, rejection_error));
             }
             return Err(self.quarantine_uncertain_host_bind(&peer, rejection_error));
@@ -63638,7 +63709,15 @@ impl MobActor {
                 {
                     Ok(value) => value,
                     Err(super::supervisor_bridge::BridgeRequestFailure::BeforeSend(error)) => {
-                        return Err(error);
+                        // Nothing reached the host: the binding, the trust
+                        // and the revoke's Started anchor stay as the retry
+                        // anchor. A send that made no connection to the
+                        // host's address is refused as that.
+                        return Err(Self::host_unreachable_refusal(
+                            &host_id,
+                            endpoint.0.as_str(),
+                            error,
+                        ));
                     }
                     Err(super::supervisor_bridge::BridgeRequestFailure::AfterSend(error)) => {
                         return Err(self.quarantine_uncertain_host_revoke(&host_id, error));

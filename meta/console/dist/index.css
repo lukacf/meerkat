@@ -20220,6 +20220,17 @@ svg[data-svg=fit],
 .cc-question:disabled .cc-question__choice:hover {
   background: none;
 }
+.cc-question[data-refused=true] .cc-question__choices {
+  border-color: var(--_cc-negative);
+}
+.cc-question__refused {
+  margin: 0 0 6px;
+  font-size: var(--_cc-text-xs);
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--_cc-negative-ink);
+  overflow-wrap: anywhere;
+}
 .cc-question__free {
   display: flex;
   flex-direction: column;

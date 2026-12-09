@@ -487,6 +487,17 @@ and `rt.mobHandle().identityWarm(identity)` builds a member without a turn
 and records its tools. A tool record's `recordRevision` counts its writes
 and is not the identity's generation.
 
+## Session limit
+
+`maxSessions(n)` sets the gateway's session limit; it is sent as
+`runtime_options.max_sessions`. It takes a positive integer and throws for
+any other value; unset, the gateway's 16 applies. Set it well above the
+number of agent sessions (members, helpers and scheduled runs included) that
+can be in a turn, or built and waiting for their first turn, at one moment:
+past it a member's first wake leaves the member broken, and a live member's
+turn is dropped. See
+[Session limit](/reference/configuration#session-limit).
+
 ## Waiting for a turn
 
 The recommended completion barrier is a tracked delivery plus its ticket:
@@ -806,6 +817,17 @@ const state = await identities.operation({ requestId: "adopt-scout-1" });
 | `directory({ query?, after? })` | | `AgentDirectoryPage` |
 | `plan(change, request)` | `change` and a `CreateAgents`, `UpdateAgent` or `AgentRef` | `IdentityChangePlan` |
 | `tools({ name?, profile? })` | the agent, a profile alone, or both | `AgentToolsPage`: the tool families (`AgentToolUnit`), each with its tools (`AgentToolEntry`). A read: the SDK sends no choice of tools |
+| `launchPreview()` | | `LaunchPreview`: what the next start of the mob would do with each agent the launch's roster lists (`LaunchPreviewAgent`: `name`, `change`, `role`, `session`), and `revision`. A read that starts nothing; it promises nothing about a later start |
+
+`launchPreview` previews the roster this launch was given over the mob as it
+is stored, so it takes no roster. Each agent's `change.kind` is `create`,
+`keep`, `change_role`, `refused` or `unknown`, and its `session.state` is
+`resumable`, `fresh`, `unrestorable` or `unknown_until_launch`; each comes
+with a `reason` from a closed vocabulary (`LAUNCH_CHANGE_REASONS`,
+`LAUNCH_SESSION_REASONS`) and a `detail` sentence. A candidate launch
+(`mob_composition`) answers it over a stopped mob, which stays stopped: that
+is how a host reads what an authoritative start of the same roster would do.
+See [`meta/identity/launch_preview`](/api/rpc#meta%2Fidentity%2Flaunch_preview).
 
 An `archive` or a `remove` of an agent that still owns mobs it created is
 refused `owns_mobs` (a mob a member release recorded as kept does not
@@ -939,6 +961,44 @@ secret methods with `RealmMcpUnavailableError`; a write whose result is
 unknown rejects with `RealmMcpOutcomeUnknownError`. See
 [Realm MCP administration](/api/rpc#realm-mcp-administration-stdio-gateway).
 
+## Session agent builder
+
+`buildAgent`, registered with `.sessionService(builder)`, is asked before a
+member's session is built, for a fresh spawn and for a resume. Once a builder
+is registered the gateway asks it for every member it builds, an identity
+member included. It is asked when the member is built: under the default
+`memberRestore` that is the member's first delivery after a start for every
+member that need not be live at the start, and such a member reads `active`
+before its builder has been asked (see `member_restore` in
+[Configuration](/reference/configuration#sdk-and-gateway-runtime-options)).
+The gateway fills in `SessionBuildOptions` before it calls you:
+
+| Field | Filled in with |
+|-------|----------------|
+| `profileName` | The spawn's role, taken from the member's `profile_name` (else `role`) label |
+| `labels` | The member's peer labels merged with the request labels |
+| `appContext` | The host context attached to the spawn, if any |
+| `sessionId` | The spawn's `session_id` label when it carries one, else the id of the session the build is seated on: the resumed session's on a resume, the pre-assigned one on a spawn that assigned it |
+| `resumeSessionId` | The resumed session's id on a resume; `null` on a mint |
+| `forkSource`, `forkSourceIdentity` | On a fork child's builds, the member and session it was forked from and the source's durable identity; `null` otherwise |
+
+From what you return the gateway applies `additionalInstructions` (mint
+builds only; on a resume they are ignored, with a warning in the gateway's
+log), `labels`, `resumeSessionId` and the registered tools.
+
+To tell a resume from a new session, read `resumeSessionId`: it is set on a
+resume only. A spawn that assigned its session's id beforehand is still a
+mint: `resumeSessionId` is `null`, and the id arrives as `sessionId`. The
+gateway also reads `resumeSessionId` from what you return. On a mint, a value
+seats the build on that stored session, and the build is refused when the
+launch holds no session with that id (a launch without persistent state holds
+only the sessions of its own run). On a resume the build is refused when you
+return another id, and clearing the field changes nothing: the build stays on
+the session it was given. Leave it as it arrived unless the build is to
+resume a session. A builder can leave `additionalInstructions` empty when
+`resumeSessionId` is set: a resumed build ignores them, and the gateway logs
+a warning each time they are returned.
+
 ## Durable detached tools
 
 Long-running host work must declare detached execution rather than keeping a
@@ -990,6 +1050,58 @@ machine-authorized claim or retry does. Credentials are resolved per attempt
 and never serialized into durable job state. `ctx.requester` is the requester
 of the run that submitted the job (see below), recorded with the job, or
 `undefined` when that run had none.
+
+## Callback tools behind discovery
+
+The gateway sends the definition of every callback tool (its name,
+description and argument schema) to the model with every request. A host
+that registers many tools can let some of them wait behind the member's
+[deferred tool catalog](https://docs.rkat.ai/reference/builtin-tools#deferred-tool-catalog-control-plane)
+instead, one tool at a time:
+
+```typescript
+draft.registerTool("weekly_report", buildWeeklyReport, {
+  description: "Build the weekly report",
+  discovery: "deferred",
+});
+```
+
+The option is the same on a session builder's `registerTool` and on a
+customizer draft's (`customizeBuild`), in the options form. The model finds
+such a tool with `tool_catalog_search`, asks for it with
+`tool_catalog_load`, and is sent its definition from its next request on.
+`discovery: "inline"`, or no `discovery`, sends the definition with every
+request, as before, and a tool that says nothing crosses the build wire in
+the shape it always had. The choice crosses as the tool object's `discovery`
+key; its type is `ToolDiscovery`.
+
+- **Discovery grants no access.** A tool the member's tool policy denies is
+  not found by a search and not loaded, no request carries its definition,
+  and a call of it is refused, exactly as for a tool that is sent inline.
+- **A small set stays inline.** A session defers tools only when the ones
+  that may wait are two or more, or together hold 160 bytes of name,
+  description and schema. One short opted-in tool is sent with every
+  request.
+- **A member whose profile mounts the mob tools has no deferred catalog.**
+  With `mob = true` under the profile's `tools`, the member is sent every
+  tool with every request, opted in or not, and is offered no
+  `tool_catalog_search`.
+- **A build decides.** The catalog's two control tools are composed when a
+  member is built. A live member that was built while none of its tools
+  could wait is sent a tool that opts in later with every request, until
+  its next build.
+- **Realtime sessions are not covered.** A realtime session is offered the
+  tools the member's text turns have made visible: the tools that never
+  wait, the catalog's two control tools and what a text turn has already
+  loaded. A tool that waits behind the catalog is not among them, and
+  asking for it from the realtime session does not make it callable there:
+  the load waits for the member's next text turn, and the realtime session
+  is offered the tool when its channel is refreshed or opened again. Keep a
+  tool inline, which is the default, if a realtime session must call it.
+- **An earlier gateway ignores `discovery`** and sends the tool with every
+  request. A value other than `"inline"` or `"deferred"` throws here, and a
+  gateway that reads the key refuses a build whose answer carries any other
+  value.
 
 ## Who a tool call serves
 
@@ -1046,7 +1158,11 @@ const newest = await handle.recallAgentMemory("scout", {
 });
 ```
 
-A record of a shared scope is retired with `handle.forgetAgentMemoryInScope({ kind: "mob", key: mobId }, memoryId, { realm })` (or `{ kind: "realm" }`), and the content of a retired record is blanked for good with `handle.purgeAgentMemory({ kind: "identity", key: identity }, memoryId, { realm })`, which answers `{ memoryId, purged, purgedIds }`. The memory steward's write limit is `agentMemory({ steward: { writeScopes: "all" | "identity" | "own_identity" } })`. See [Removing and purging records](/concepts/memory#removing-and-purging-records) and [Where the memory steward writes](/concepts/memory#where-the-memory-steward-writes).
+A record of a shared scope is retired with `handle.forgetAgentMemoryInScope({ kind: "mob", key: mobId }, memoryId, { realm })` (or `{ kind: "realm" }`), and the content of a retired record is blanked for good with `handle.purgeAgentMemory({ kind: "identity", key: identity }, memoryId, { realm })`, which answers `{ memoryId, purged, purgedIds }`. The memory steward's write limit is `agentMemory({ steward: { writeScopes: "all" | "identity" | "own_identity" } })`. On main after 0.9.21, a deployment's guidance to a memory stage is `agentMemory({ distiller: { guidance: "..." }, steward: { guidance: "..." } })`. See [Removing and purging records](/concepts/memory#removing-and-purging-records), [Where the memory steward writes](/concepts/memory#where-the-memory-steward-writes) and [Deployment guidance for the distiller and the steward](/concepts/memory#deployment-guidance-for-the-distiller-and-the-steward).
+
+On main after 0.9.21, the records of an identity that an open usage-audit verdict stands against are read in pages with `handle.listAgentMemoryVerdicts(identity, { cursor, limit, realm })`, which answers `{ records, nextCursor }` (each record whole, with its `usage` and its open `verdicts`), and a record is answered as kept with `handle.keepAgentMemory(identity, recordId, { reason, resolver, realm })`, which answers `{ recordId, memoryId, kept, settled, notApplied }`. A keep recorded as the member's (`resolver: "member"`) is not applied while what that identity writes is held for review: `kept` is `false`, nothing is settled and `notApplied` is `{ kind, reason }` (`kind` is `"writes_held"`; the kinds may grow, and a keep with a `kind` you do not know was not applied either). See [Usage-audit verdicts](/concepts/memory#usage-audit-verdicts).
+
+On main after 0.9.21, who decides the steward's promotion gates and how long one stays open is `agentMemory({ steward: { promotionGate: { requestedApprover: "archivist", approvalTimeoutMs: 1_800_000 } } })`, and `handle.pendingAgentMemoryPromotions({ realm })` lists the promotions that wait, each with its gate (`requestedApprover`, `deadlineAtMs`), the steward's rationale and the source whole. The texts are untrusted content: show them as data. See [Promotion gates](/concepts/memory#promotion-gates).
 
 ## Type definitions
 
@@ -1084,6 +1200,9 @@ compatibility with existing TypeScript objects; parsed responses use `null` when
 a field is absent or malformed. Unknown outcome strings are preserved.
 `nextPendingId` identifies an escalation successor; the SDK does not automatically
 retry or execute the action. See [Gating](/concepts/gating) for decision semantics.
+A decision made as another approver than the one the request names rejects with
+an `RpcError` whose `data` is `{ kind: "approver_mismatch" }`: tell it apart by
+that kind, not by the message.
 `gatingDecide` reads the result of a gated action. From 0.9.15
 `meta/gating/decide` answers a question set's `pending_id` with another
 result, which carries `kind: "question_set"` and no `action_id`: decide a
@@ -1117,7 +1236,8 @@ for (const alert of await handle.gatingAlerts()) {
 that kind and outcome. The agent that raised the alert is told that it was
 acknowledged and when; the approver the host names stays in the decision's
 evidence and is not told to the agent. A refused acknowledgement rejects
-with `RpcError` (`-32602`); see
+with `RpcError` (`-32602`), and with `DecisionFieldInvalidError` where the
+request for an open alert is at fault in one field; see
 [Acknowledging an alert](/api/rpc#acknowledging-an-alert).
 
 From 0.9.15. `handle.gatingQuestions()` lists the open
@@ -1148,13 +1268,49 @@ anything is sent); a question left out reaches the agent as `unanswered`, and
 free text is allowed only where the question sets `allowFreeText`.
 `handle.gatingDismiss(pendingId, { approverId, presentedDigest })` tells the
 agent no answer is coming. Both return a `GatingQuestionSetResult`
-(`pendingId`, `kind`, `outcome`: `answered` or `dismissed`, `decidedAtMs`). The
-gateway refuses an invalid answer set as invalid params (`-32602`). A set that
-itself refuses the decide (it is no longer open, or `presentedDigest` is not
-its digest) is refused `-32602` with the typed refusal in the error's data:
-`data.kind = "decision_refused"` and `data.decision_refusal.kind` (`not_open`,
-`subject_changed`, `expired` or `not_eligible`); see
+(`pendingId`, `kind`, `outcome`: `answered` or `dismissed`, `decidedAtMs`). A
+set that itself refuses the decide (it is no longer open, or `presentedDigest`
+is not its digest) is refused `-32602` with the typed refusal in the error's
+data: `data.kind = "decision_refused"` and `data.decision_refusal.kind`
+(`not_open`, `subject_changed`, `expired` or `not_eligible`); see
 [Answering a question set](/api/rpc#answering-a-question-set).
+
+A request for an open set that is at fault in one field rejects with
+`DecisionFieldInvalidError` (an `RpcError`, `-32602`). Nothing was decided or
+recorded, the set is as it was held, and the same `pendingId` takes the
+corrected request, so a host corrects the one answer and sends again:
+
+```ts
+import { DecisionFieldInvalidError } from "@rkat/meta-sdk";
+
+try {
+  await handle.gatingAnswer(pendingId, { approverId: "operator", presentedDigest, answers });
+} catch (refused) {
+  if (!(refused instanceof DecisionFieldInvalidError)) throw refused;
+  // refused.field === "answer", refused.questionId === "region",
+  // refused.reason === "unknown_choice": ask the person again for that one
+  // question, keep the other answers, and answer the same request.
+}
+```
+
+`field` is the name of the field at fault, one of `DECISION_FIELD_NAMES`
+(`decision`, `presented_digest`, `answers`, `answer`, `approver_id`,
+`reason`); for `answer`, one entry of `answers`, `questionId` is the question
+it answers, and it is `null` for every other field. `reason` is the rule the
+field breaks, one of `DECISION_FIELD_REASONS` (`required`, `malformed`,
+`not_accepted`, `no_answers`, `unknown_question`, `repeated_question`,
+`unanswered_given`, `unknown_choice`, `free_text_not_allowed`,
+`empty_free_text`, `free_text_too_long`). Both are closed vocabularies
+(`DecisionFieldName`, `DecisionFieldReason`), and the error is raised only for
+a field and a rule of them: an answer that names a field or a rule this SDK
+does not list, as a later gateway may, rejects with a plain `RpcError` with
+the same code and sentence and the gateway's `data` kept.
+`parseDecisionFieldRefusal(data)` reads the three from an error's data, or
+`null`. `gatingDismiss()` and `gatingAcknowledge()` reject with the same error
+for their fields. A set or an alert that is no longer open, and a decide a
+candidate launch refuses, name no field and reject as before. A gateway that
+does not name fields yet rejects with a plain `RpcError` with the same code
+and sentence. See [Correcting a field](/api/rpc#correcting-a-field).
 
 There is no Meta SDK for the browser: the browser client of these methods is
 the Console's own `@console-core` package (`normalizeQuestionSet`,

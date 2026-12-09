@@ -387,8 +387,9 @@ need the unbounded verification set.
 ## CI Shape
 
 Every pull request and every push to `main` also runs
-`.github/workflows/builder-check.yml`. On a pull request it checks formatting
-and nothing else, in about a minute and a half. On a push to `main` it also
+`.github/workflows/builder-check.yml`. On a pull request it lints the workflow
+files (the [workflow lint](#workflow-lint), about ten seconds) and checks
+formatting, and nothing else, in under two minutes. On a push to `main` it also
 compiles the library and binary targets of each product (Core, Meta, Connect)
 with `cargo check`, one job per product, so a change that breaks the build
 shows as a failed run on `main` after its merge. That compile takes 30 to 50
@@ -531,7 +532,7 @@ the exact-tree attestation; nightly and the release tag carry the rest):
 | Lane | `pull_request` | `push: main` | nightly | release tag |
 | --- | --- | --- | --- | --- |
 | `changes`: classify the diff with `scripts/ci-cargo-lanes.mjs --event <event>`; a `Cargo.lock`-only global change is scoped to the members that resolve a changed lock entry; a push to `main` diffs against the last main commit whose run completed green with an attestation (`scripts/ci-push-base.mjs`, run by the payload base's own copy of `scripts/ci-push-plan-base.mjs` from HEAD's first parent only when that parent is the payload base, its answer accepted only as an ancestor of HEAD), or plans the whole workspace without one or for a push of several commits | yes | yes | - | - |
-| `fmt-governance`: fmt, docs, semver self-test, version parity, lock consistency, generated BUILD freshness (`node scripts/generate-bazel-rust-builds.mjs --check`), release config, ripgrep tombstone scans (legacy surface, session-control routes, deprecated backend) | yes | yes | - | - |
+| `fmt-governance`: fmt, docs, semver self-test, version parity, lock consistency, generated BUILD freshness (`node scripts/generate-bazel-rust-builds.mjs --check`), release config, ripgrep tombstone scans (legacy surface, session-control routes, deprecated backend), the [workflow lint](#workflow-lint) (`make workflow-lint`) | yes | yes | - | - |
 | `ci-lanes-selftest`, `path-classifier-selftest` and `tlc-lane-selftest`: the lane and path classifier self-tests and the TLC lane's rows over a stand-in tlc (`make ci-lanes-selftest`, `make path-classifier-selftest`, `make tlc-lane-selftest`), each in a job of its own beside `fmt-governance`; each target runs its independent parts at once (see [The planner self-tests](#the-planner-self-tests)) | yes | yes | - | - |
 | `ratchets`: schema/SDK/RPC/REST freshness when contract paths changed; machine and protocol drift when machine authority changed; machine poster coverage and freshness when machine authority or a poster input (`scripts/machine-posters-changed`) changed; the runtime authority bypass audit (`runtime-authority-bypass`, which reads every production Rust source of the workspace) when Rust, machine authority or a dogma document changed, and on the same changes the wrapper forwarding gate (`wrapper-forwarding-gate`: every production wrapper of a trait declared in `ci/trait-wrapper-forwarding.toml` forwards each method of the trait or lists it there with a reason) | yes | yes | - | - |
 | `governance-gates`: the typed governance gates (`rmat-audit`, whose three audits run concurrently, and `seam-inventory`), and beside it `governance-docs-gate` (`machine-authority-docs-gate`), when machine authority or a dogma document changed | yes | yes | - | - |
@@ -636,7 +637,9 @@ part rows compiles and a part row that would select no test of its own.
 `scripts/affected-tests.mjs` prints the same part rows for a local run. The
 `integration` job
 gives a row whose packages name meerkat-meta the unit jobs' steps for it: 12 GiB of
-swap before the build, one build job, and the memory readings after it. A
+swap before the build, the unit jobs' build-job count (one on a runner with
+less than 48 GiB of memory, eight from there on), and the memory readings
+after it. A
 reader whose features need live-provider credentials
 (`integration-real-tests`, `openai-live-e2e`) runs in no CI lane: the plan
 names it (`reader_not_run`) and the `CI gate` prints it. Documentation inside a
@@ -820,6 +823,117 @@ such attestation.
 `.github/workflows/cargo.yml` remains a separate reusable/manual workflow with
 its own `Cargo lane gate`; it is a diagnostic fallback, not the per-push job
 graph.
+
+### Workflow lint
+
+No pull request runs `nightly.yml`, `release.yml` or another scheduled or
+dispatch-only workflow, and GitHub refuses a whole workflow file for one
+expression that names a context its key does not have (the `runner` context
+in a job-level `env`, for one): the first sign would be a run that does not
+start. `make workflow-lint` runs
+[actionlint](https://github.com/rhysd/actionlint) over every file under
+`.github/workflows`, and through them over the metadata and inputs of the
+local actions they use. It is a step of two jobs: the `format` job of
+`builder-check.yml`, whose `Builder check` a pull request needs to merge, so
+a workflow file that fails the lint cannot merge; and `fmt-governance` of
+`ci.yml`. It fails on such an expression, an unknown key, a
+`needs` on a job that does not exist, an input a local action or a reusable
+workflow does not declare, and a configuration variable
+`.github/actionlint.yaml` does not list: a pull request that adds a `vars.`
+name to a workflow adds it to that list, and a misspelled name, which on
+GitHub evaluates to an empty string without an error, fails here. Before it
+lints the tree, the same command has to fail on each fixture defect under
+`scripts/tests/fixtures/workflow-lint`.
+
+The linter passes over what it cannot find, without a word: it skips a step
+whose local action is not there, the step's `with:` included, and it never
+reads an action no workflow uses. Its debug output does say what it looked
+up for each step, so the target gives it each file alone, with that output
+on, and reads what it says:
+
+- A local action the linter looked up and did not find fails, at the step
+  that uses it, once for each place and path. That holds for every spelling
+  of a step the linter looks an action up for: the linter read the file as
+  YAML, and the target reads the linter, not the file's lines. It looks none
+  up for a `uses` that holds an expression (below).
+- A step of `release.yml` that takes a local action through the job's
+  tooling checkout (`uses: ./.release-tooling/...`) names a directory the
+  tree does not hold. The target gives the linter each file with that prefix
+  removed, so that the step is read against this tree's action. Only a
+  `uses: ./.release-tooling/<path>` on one line is rewritten: a step that
+  takes the checkout in another spelling (flow style, say) fails, since the
+  linter would skip it. A job that calls a workflow file through that prefix
+  is not rewritten: GitHub reads such a call from the repository's own tree,
+  where no such path is, and the linter fails it as a file it cannot read.
+- A local action whose metadata the linter read for no workflow fails:
+  nothing would have read it. A line of a script that names the action is no
+  use of it.
+- `.github/actionlint.yaml` may hold no `paths` entry and no `ignore` list.
+  The lint ignores no finding; each is settled in the workflow file it
+  names.
+
+The linter resolves a local action against the directory it takes for the
+project, the nearest one above the file with a `.git` beside
+`.github/workflows`. When that is not the tree the target runs in, or there
+is none, the target refuses: what the linter read would not be this tree's.
+
+The linter looks nothing up for a `uses` that holds an expression: it gives
+up on such a step, its inputs included, and its debug output says nothing of
+it. GitHub evaluates no expression there. This one thing about what a step
+uses the target reads from the file's lines: it fails `${{` in the value of
+a `uses` key, a step's or a job's, behind a plain or a quoted key. It reads
+the key in two places: at the start of a line's text (after the dashes of a
+sequence and an anchor or a tag), where the value is the rest of that line
+and every line after it that is indented more than the key; and inside a
+flow collection, where the value is the quoted scalar after the key on that
+line. An expression in a `uses` that is written otherwise passes unread: a
+key or a value written with a YAML escape, a complex key, a value that is an
+alias of a scalar anchored elsewhere, a quoted value that runs on to a line
+indented no more than its key, a value in a flow collection on another line
+than its key.
+
+The target also fails a workflow whose `on:` names the `pull_request_target`
+event. In a public repository GitHub
+[blocks that event by default](https://docs.github.com/actions/reference/security/securely-using-pull_request_target#default-policy-for-pull_request_target)
+unless an Actions policy allows it, and this repository has none: such a
+workflow ends every run as a startup failure with no job and no stated
+reason. `pull_request` is the event to use. A pull request from a branch of
+this repository can be given a write token there; one from a fork gets a
+read-only token whatever the workflow asks for. One workflow of the tree is
+still started by that event and does not start; the lint script names it as
+its one exception, prints it as a note, and fails once that workflow no
+longer names the event.
+
+Two more of the target's checks read lines, not YAML, and each as a closed
+list of forms: the events of `on:` and the configuration. Each reads one
+spelling of what it checks and fails the others a file is written with, so
+that a habit of writing does not pass unread: an event of `on:` is a plain
+name, in the file's first YAML document; a line of `.github/actionlint.yaml`
+is a plain key or a plain list item. What such a reader cannot know: a line
+inside a quoted scalar that only looks like the top-level `on:` is taken for
+it, and a line of a script, another mapping's key `uses` or a comment
+indented under a `uses` that is written like that key and its value is
+reported as one.
+
+When the lint fails on a pull request, the step "Workflow files pass the
+linter" of the `Format` job fails, and with it `Builder check`. The step's
+log names each finding as `path:line:column: message [rule]`, the linter's
+own with the source line and a mark under the place, and ends with
+"workflow-lint: the findings above fail the check". GitHub shows no
+annotation on the changed file; the place is in the log. The same command
+runs locally: `make workflow-lint`.
+
+`scripts/install-actionlint.sh` installs the one release the check runs,
+verified against a pinned sha256, on Linux and macOS; without that binary the
+target fails and says so. The lint script needs Bash 4 or newer (it reads the
+files with `mapfile`) and refuses an older one the same way: on macOS, where
+`/bin/bash` is 3.2, a newer bash has to come first in `PATH`.
+
+What the lint does not read: the steps inside a composite action (the linter
+checks an action's metadata and the inputs passed to it); `run:` scripts
+(its shellcheck and pyflakes integrations are off); the inputs of an action
+from another repository, which the linter knows by release tag while every
+such action here is pinned by commit; and whether a `secrets.` name exists.
 
 ### The planner self-tests
 

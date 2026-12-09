@@ -40,6 +40,9 @@ fn main() {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .thread_stack_size(STACK_SIZE)
+                // A task that waits for an operations registry's durable
+                // write hands its worker back to this runtime.
+                .on_thread_start(meerkat_runtime::host_stack::mark_runtime_thread)
                 .build()
                 .expect("build tokio runtime");
             if let Err(error) = runtime.block_on(run()) {

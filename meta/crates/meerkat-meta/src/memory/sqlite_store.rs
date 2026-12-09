@@ -38,6 +38,7 @@ pub use super::capabilities::{
     PendingHarvest, PendingPromotion, PendingProposal, PersistedDreamRun, ScopeOverview,
     StewardStore, TaintableStore,
 };
+use super::capabilities::{GatedPromotionCommit, GatedPromotionEnd, PROPOSAL_ID_PREFIX};
 
 use super::records::{
     InjectionLogEntry, InjectionSurface, ManifestTier, MemoryAuthor, MemoryId, MemoryKind,
@@ -56,6 +57,7 @@ use super::staged::{
     validate_batch,
 };
 
+mod audit_verdicts;
 pub(crate) mod purge;
 mod set_aside;
 
@@ -953,6 +955,17 @@ pub struct SqliteAgentMemoryStore {
     /// §9.3 timeline sink for quarantined-write events. Shared across
     /// clones; absent, the tracing warn is the only surface.
     event_sink: Arc<Mutex<Option<Arc<dyn crate::memory::events::MemoryEventSink>>>>,
+    /// Set once a launch that speaks for its composition has told this
+    /// value that it serves it ([`Self::serve_a_launch`]). Only such a
+    /// value settles, at a realm's open, the usage-audit verdicts that were
+    /// left open on records retired before. Every other value counts them
+    /// and says how many it left: one that serves a candidate launch, which
+    /// certifies and leaves every change to the authoritative one, and one
+    /// that no launch told anything (a host's own open, the offline tools),
+    /// which does not know that it may change anything. Shared by the
+    /// clones of a value and by the stores it makes for the mobs its launch
+    /// hosts.
+    speaks_for_composition: Arc<AtomicBool>,
 }
 
 impl HostedStores {
@@ -981,6 +994,35 @@ impl HostedStores {
     }
 }
 
+/// Test seam: the promotions, by the pending id each waits on, whose
+/// approval the store is made to fail once while it writes it: after the
+/// staged batch was applied, inside the transaction that holds the
+/// approval's writes, so that the transaction is rolled back.
+#[cfg(test)]
+static GATED_COMMITS_MADE_TO_FAIL: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+impl SqliteAgentMemoryStore {
+    /// Make the store's write of the approval of the promotion that waits
+    /// on `pending_id` fail once, after its batch was applied and before
+    /// its transaction commits.
+    pub(crate) fn fail_gated_commit_after_its_batch_for_test(pending_id: &str) {
+        GATED_COMMITS_MADE_TO_FAIL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(pending_id.to_string());
+    }
+
+    /// Whether the failure armed for `pending_id` has not been taken yet.
+    pub(crate) fn gated_commit_failure_waits_for_test(pending_id: &str) -> bool {
+        GATED_COMMITS_MADE_TO_FAIL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|armed| armed == pending_id)
+    }
+}
+
 impl SqliteAgentMemoryStore {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, AgentMemoryError> {
         let root = root.into();
@@ -1001,7 +1043,27 @@ impl SqliteAgentMemoryStore {
             llm_write_gate: Arc::new(Mutex::new(None)),
             evidence_resolver: Arc::new(Mutex::new(None)),
             event_sink: Arc::new(Mutex::new(None)),
+            speaks_for_composition: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Say which launch this store serves: one that speaks for its
+    /// composition (the authoritative launch), or one that does not (a
+    /// candidate launch, which certifies and leaves every change to the
+    /// authoritative one). Only a value told that its launch speaks for the
+    /// composition settles, when it opens a realm, the usage-audit verdicts
+    /// that were left open on records retired before. Every other value
+    /// counts them and says how many in one log line: a candidate launch's,
+    /// and one that nothing told (it is opened as that).
+    ///
+    /// What composes the store over a launch says so before a realm is
+    /// opened through it: a realm this value opened earlier stays as that
+    /// open left it until a later value opens it. The answer is the
+    /// launch's own fact, and it holds for every clone of the value and for
+    /// the stores it makes for the mobs its launch hosts.
+    pub(crate) fn serve_a_launch(&self, speaks_for_composition: bool) {
+        self.speaks_for_composition
+            .store(speaks_for_composition, Ordering::SeqCst);
     }
 
     fn gate(&self) -> Option<Arc<dyn LlmWriteGate>> {
@@ -1138,6 +1200,9 @@ impl SqliteAgentMemoryStore {
             llm_write_gate: Arc::new(Mutex::new(None)),
             evidence_resolver: Arc::new(Mutex::new(None)),
             event_sink: Arc::new(Mutex::new(None)),
+            // The mob is hosted by the launch this store serves: what that
+            // launch is holds for the mob's store too.
+            speaks_for_composition: Arc::clone(&self.speaks_for_composition),
         })
     }
 
@@ -1662,6 +1727,17 @@ impl SqliteAgentMemoryStore {
             params![(now.saturating_sub(STAGE_GC_MAX_AGE_MS)) as i64],
         )
         .map_err(sql_err)?;
+        // Open usage-audit verdicts on revisions that were superseded or
+        // tombstoned before (a writer that settled none left them) are
+        // settled from the record's status, a bounded number per open, by
+        // the store of the launch that speaks for the composition and by no
+        // other: a candidate launch's store, and a store no launch told
+        // what it serves, count them and leave them to that launch.
+        if self.speaks_for_composition.load(Ordering::SeqCst) {
+            audit_verdicts::settle_retired_at_open(&mut conn, realm)?;
+        } else {
+            audit_verdicts::leave_retired_at_open(&conn, realm)?;
+        }
         self.import_markdown_realm(&mut conn, realm)?;
         let shared = Arc::new(Mutex::new(conn));
         connections.insert(realm.to_string(), shared.clone());
@@ -2734,6 +2810,154 @@ impl SqliteAgentMemoryStore {
         })
     }
 
+    /// [`StewardStore::commit_gated_promotion`]: one `IMMEDIATE`
+    /// transaction holds the read of the promotion, the staged batch, the
+    /// resolution of the proposal the promotion was made from and the
+    /// promotion's settlement, so the three writes of an approval land
+    /// together or not at all (also across processes sharing the realm
+    /// file).
+    ///
+    /// A promotion that still waits while its stage row is gone had its
+    /// batch applied or discarded. A batch writes one audit row per op
+    /// under its stage token, in the transaction that applies it and takes
+    /// its stage row away, and a discard writes none. So audit rows under
+    /// the promotion's stage token say that this batch was applied and the
+    /// promotion was left waiting (a process ended in between, in a release
+    /// that made the writes one after the other): the proposal is resolved
+    /// and the promotion settled here, and nothing is applied again. With
+    /// no audit row under it the token is unknown, as
+    /// [`Self::commit_blocking`] answers one.
+    fn commit_gated_promotion_blocking(
+        &self,
+        realm: &str,
+        pending_id: &str,
+    ) -> Result<GatedPromotionCommit, AgentMemoryError> {
+        let gate = self.gate();
+        let resolver = self.resolver();
+        let events = self.events();
+        self.with_realm_conn(realm, |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
+            let waiting: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT stage_token, record_id FROM pending_promotions \
+                     WHERE pending_id = ?1 AND status = 'pending'",
+                    params![pending_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(sql_err)?;
+            let Some((token, source_id)) = waiting else {
+                return Ok(GatedPromotionCommit::NotPending);
+            };
+            let batch_json: Option<String> = tx
+                .query_row(
+                    "SELECT batch FROM stage WHERE token = ?1",
+                    params![token],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sql_err)?;
+            let now = now_ms();
+            let outcome = match batch_json {
+                Some(batch_json) => {
+                    let batch: StagedMutationBatch = serde_json::from_str(&batch_json)
+                        .map_err(|err| AgentMemoryError::Parse(err.to_string()))?;
+                    check_verified_retier_evidence(&tx, &batch, resolver.as_deref())?;
+                    let quarantine =
+                        batch_quarantine_reason(&batch, gate.as_deref(), events.as_deref());
+                    GatedPromotionCommit::Committed(apply_batch_in_tx(
+                        &tx,
+                        &batch,
+                        quarantine.as_deref(),
+                        &token,
+                        now,
+                        None,
+                    )?)
+                }
+                None => {
+                    let applied = audit_rows_of_stage_token(&tx, &token)?;
+                    if applied.is_empty() {
+                        return Err(AgentMemoryError::InvalidRecord(format!(
+                            "unknown or expired stage token '{token}'"
+                        )));
+                    }
+                    GatedPromotionCommit::AlreadyApplied {
+                        memory_ids: applied.into_iter().flatten().collect(),
+                    }
+                }
+            };
+            #[cfg(test)]
+            {
+                let mut armed = GATED_COMMITS_MADE_TO_FAIL
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(index) = armed.iter().position(|armed| armed == pending_id) {
+                    armed.remove(index);
+                    return Err(AgentMemoryError::Io(
+                        "the write of the approval was made to fail by a test".to_string(),
+                    ));
+                }
+            }
+            if source_id.starts_with(PROPOSAL_ID_PREFIX) {
+                tx.execute(
+                    "UPDATE proposals SET status = 'accepted' WHERE proposal_id = ?1",
+                    params![source_id],
+                )
+                .map_err(sql_err)?;
+            }
+            tx.execute(
+                "UPDATE pending_promotions SET status = 'committed', resolved_at_ms = ?1 \
+                 WHERE pending_id = ?2 AND status = 'pending'",
+                params![now as i64, pending_id],
+            )
+            .map_err(sql_err)?;
+            tx.commit().map_err(sql_err)?;
+            Ok(outcome)
+        })
+    }
+
+    /// [`StewardStore::end_gated_promotion`]: one `IMMEDIATE` transaction
+    /// covers the read of the promotion that waits, the look-up of its
+    /// batch and the writes ([`end_promotion_in_tx`]), so an end and an
+    /// approval of the same promotion cannot both be applied (also across
+    /// processes sharing the realm file).
+    fn end_gated_promotion_blocking(
+        &self,
+        realm: &str,
+        pending_id: &str,
+        status: &str,
+    ) -> Result<GatedPromotionEnd, AgentMemoryError> {
+        if !matches!(status, "denied" | "expired") {
+            return Err(AgentMemoryError::InvalidRecord(format!(
+                "a gated promotion ends without an approval as 'denied' or 'expired', not \
+                 '{status}'"
+            )));
+        }
+        self.with_realm_conn(realm, |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
+            let waiting: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT stage_token, record_id FROM pending_promotions \
+                     WHERE pending_id = ?1 AND status = 'pending'",
+                    params![pending_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(sql_err)?;
+            let Some((token, source_id)) = waiting else {
+                return Ok(GatedPromotionEnd::NotPending);
+            };
+            let outcome =
+                end_promotion_in_tx(&tx, &token, &source_id, pending_id, status, now_ms())?;
+            tx.commit().map_err(sql_err)?;
+            Ok(outcome)
+        })
+    }
+
     /// [`StewardStore::review_quarantined`]: one `IMMEDIATE` transaction
     /// covers the read, every check, and the apply, so nothing can change
     /// between what was checked and what is written (also across processes
@@ -3230,6 +3454,41 @@ impl AgentMemoryProvider for SqliteAgentMemoryStore {
     }
 
     fn supports_purge(&self) -> bool {
+        true
+    }
+
+    async fn open_verdicts(
+        &self,
+        scope: &MemoryScope,
+        after: Option<crate::memory::verdicts::OpenVerdictCursor>,
+        limit: usize,
+    ) -> Result<crate::memory::verdicts::OpenVerdictsPage, AgentMemoryError> {
+        let store = self.clone();
+        let scope = scope.clone();
+        run_blocking(move || store.open_verdicts_blocking(&scope, after.as_ref(), limit)).await
+    }
+
+    async fn keep_record(
+        &self,
+        scope: &MemoryScope,
+        memory_id: &str,
+        reason: &str,
+        resolved_by: MemoryAuthor,
+    ) -> Result<Option<crate::memory::verdicts::VerdictKeepReceipt>, AgentMemoryError> {
+        let memory_id = memory_id.trim().to_string();
+        if memory_id.is_empty() {
+            return Err(AgentMemoryError::InvalidRecord(
+                "memory_id must not be empty".to_string(),
+            ));
+        }
+        let store = self.clone();
+        let scope = scope.clone();
+        let reason = reason.to_string();
+        run_blocking(move || store.keep_record_blocking(&scope, &memory_id, &reason, resolved_by))
+            .await
+    }
+
+    fn supports_verdict_review(&self) -> bool {
         true
     }
 
@@ -3880,6 +4139,30 @@ impl StewardStore for SqliteAgentMemoryStore {
         .await
     }
 
+    async fn commit_gated_promotion(
+        &self,
+        realm: &str,
+        pending_id: &str,
+    ) -> Result<GatedPromotionCommit, AgentMemoryError> {
+        let store = self.clone();
+        let realm = realm.to_string();
+        let pending_id = pending_id.to_string();
+        run_blocking(move || store.commit_gated_promotion_blocking(&realm, &pending_id)).await
+    }
+
+    async fn end_gated_promotion(
+        &self,
+        realm: &str,
+        pending_id: &str,
+        status: &str,
+    ) -> Result<GatedPromotionEnd, AgentMemoryError> {
+        let store = self.clone();
+        let realm = realm.to_string();
+        let pending_id = pending_id.to_string();
+        let status = status.to_string();
+        run_blocking(move || store.end_gated_promotion_blocking(&realm, &pending_id, &status)).await
+    }
+
     async fn discard_stage(&self, token: StageToken) -> Result<(), AgentMemoryError> {
         let store = self.clone();
         run_blocking(move || {
@@ -3934,17 +4217,53 @@ impl StewardStore for SqliteAgentMemoryStore {
         let now = now_ms();
         run_blocking(move || {
             store.with_realm_conn(&realm, |conn| {
+                // One transaction: a verdict of this run on a revision that
+                // was superseded or tombstoned before is settled with the
+                // write that queues it, so no reader is shown it open.
+                //
+                // A second save of a run's verdict on a revision says what
+                // the verdict is now (the verdict, its rationale, its time)
+                // and leaves what settled the first as it is: a kept
+                // verdict stays kept, by its keeper and at its time.
+                //
+                // The words about a purged record are not stored again: a
+                // verdict on a record that is purged at this moment is stored
+                // without its rationale (`purge::RATIONALE_UNLESS_PURGED_SQL`),
+                // by a first save and by a second one.
+                let insert = format!(
+                    "INSERT INTO dream_audit_verdicts \
+                     (run_id, record_id, verdict, rationale, created_at_ms) \
+                     VALUES (?1, ?2, ?3, {}, ?5) \
+                     ON CONFLICT(run_id, record_id) DO UPDATE SET \
+                     verdict = excluded.verdict, rationale = excluded.rationale, \
+                     created_at_ms = excluded.created_at_ms",
+                    purge::RATIONALE_UNLESS_PURGED_SQL
+                );
+                let tx = conn.transaction().map_err(sql_err)?;
                 for (record_id, verdict, rationale) in &verdicts {
-                    conn.execute(
-                        "INSERT OR REPLACE INTO dream_audit_verdicts                          (run_id, record_id, verdict, rationale, created_at_ms)                          VALUES (?1, ?2, ?3, ?4, ?5)",
+                    tx.execute(
+                        &insert,
                         rusqlite::params![run_id, record_id, verdict, rationale, now],
                     )
                     .map_err(sql_err)?;
                 }
+                audit_verdicts::settle_retired(&tx, Some(run_id.as_str()), verdicts.len())?;
+                tx.commit().map_err(sql_err)?;
                 Ok(())
             })
         })
         .await
+    }
+
+    async fn kept_revisions(
+        &self,
+        realm: &str,
+        revisions: &[String],
+    ) -> Result<std::collections::BTreeSet<String>, AgentMemoryError> {
+        let store = self.clone();
+        let realm = realm.to_string();
+        let revisions = revisions.to_vec();
+        run_blocking(move || store.kept_revisions_blocking(&realm, &revisions)).await
     }
 }
 
@@ -4233,7 +4552,22 @@ impl MemoryPanelStore for SqliteAgentMemoryStore {
             store.with_realm_conn(&realm, |conn| {
                 let mut stmt = conn
                     .prepare(
-                        "SELECT run_id, record_id, verdict, rationale, created_at_ms,                          resolved_at_ms, resolution FROM dream_audit_verdicts                          WHERE resolved_at_ms IS NULL                          ORDER BY created_at_ms DESC, record_id ASC LIMIT ?1",
+                        // An open verdict on a record that was forgotten or purged is
+                        // left out here, in the query, so that `limit` counts the
+                        // records somebody might still correct. Such a verdict is open
+                        // only where nothing settled it: a release that settled none
+                        // left it, and this store's open settled none. A verdict whose
+                        // record this file does not hold is listed as before.
+                        "SELECT v.run_id, v.record_id, v.verdict, v.rationale, v.created_at_ms, \
+                         v.resolved_at_ms, v.resolution \
+                         FROM dream_audit_verdicts AS v \
+                         LEFT JOIN records AS r ON r.memory_id = v.record_id \
+                         WHERE v.resolved_at_ms IS NULL \
+                           AND (r.memory_id IS NULL \
+                                OR NOT (r.status_kind = 'tombstoned' \
+                                        OR (r.status_kind = 'superseded' \
+                                            AND r.title = '' AND r.body = ''))) \
+                         ORDER BY v.created_at_ms DESC, v.record_id ASC LIMIT ?1",
                     )
                     .map_err(sql_err)?;
                 let rows = stmt
@@ -4255,6 +4589,16 @@ impl MemoryPanelStore for SqliteAgentMemoryStore {
             })
         })
         .await
+    }
+
+    async fn kept_dream_audit_verdicts(
+        &self,
+        realm: &str,
+        limit: usize,
+    ) -> Result<Vec<DreamAuditVerdict>, AgentMemoryError> {
+        let store = self.clone();
+        let realm = realm.to_string();
+        run_blocking(move || store.kept_verdicts_blocking(&realm, limit)).await
     }
 
     async fn dream_history(
@@ -4712,6 +5056,23 @@ fn apply_batch_tx(
     Ok(receipt)
 }
 
+/// The audit rows a batch wrote under the stage token `token`, in op order:
+/// the record each op touched. [`apply_batch_in_tx`] writes one row per op
+/// in the transaction that applies the batch, so a batch that was applied
+/// has rows here and one that was not has none.
+fn audit_rows_of_stage_token(
+    conn: &Connection,
+    token: &str,
+) -> Result<Vec<Option<MemoryId>>, AgentMemoryError> {
+    let mut rows = conn
+        .prepare("SELECT memory_id FROM audit WHERE stage_token = ?1 ORDER BY op_index")
+        .map_err(sql_err)?;
+    rows.query_map(params![token], |row| row.get(0))
+        .map_err(sql_err)?
+        .collect::<Result<Vec<Option<MemoryId>>, _>>()
+        .map_err(sql_err)
+}
+
 /// The §10.1 gate's verdict for one whole batch (see [`apply_batch_tx`]),
 /// with the log line and timeline event that say what the verdict did.
 ///
@@ -4800,6 +5161,10 @@ fn apply_batch_in_tx(
     let mut memory_ids = Vec::with_capacity(batch.ops.len());
     for (op_index, op) in batch.ops.iter().enumerate() {
         let memory_id = apply_op(conn, batch, op, quarantine, now)?;
+        // An op that retires a revision settles the open usage-audit
+        // verdicts on it here, in the transaction that retires it, so every
+        // caller of a batch settles them and none has to.
+        audit_verdicts::settle_for_op(conn, batch, op, &memory_id, quarantine.is_some(), now)?;
         if let StagedOp::Create { scope, .. } = op {
             mark_identity_scope_kept_apart(conn, scope, now)?;
         }
@@ -4929,11 +5294,13 @@ fn review_in_tx(
             .created_at_ms
             .saturating_add(super::capabilities::GATED_PROMOTION_EXPIRY_MS);
         if now >= expires_at_ms {
-            expire_promotion_in_tx(conn, &promotion, now)?;
-            expired_promotions.push(promotion.pending_id);
+            if expire_promotion_in_tx(conn, &promotion, now)? {
+                expired_promotions.push(promotion.pending_id);
+            }
         } else if operator_tombstone {
-            expire_promotion_in_tx(conn, &promotion, now)?;
-            invalidated_promotions.push(promotion.pending_id);
+            if expire_promotion_in_tx(conn, &promotion, now)? {
+                invalidated_promotions.push(promotion.pending_id);
+            }
         } else {
             return Ok(Err(QuarantineReviewRefusal::GatePending {
                 pending_id: promotion.pending_id,
@@ -5224,28 +5591,92 @@ fn pending_promotions_for(
     rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)
 }
 
-/// Expire one gated promotion inside the caller's transaction: discard its
-/// staged batch so no late approval can commit it, and resolve the mapping
-/// `expired`. A review applies it to a promotion past the steward's dream
-/// expiry, and to a live one an operator's tombstone invalidates; the
+/// End, inside the caller's transaction, a gated promotion that waits and
+/// whose gate ended with no approval. `token` is its stage token,
+/// `source_id` the record or proposal it was made from, `status` the end
+/// it is given (`denied` or `expired`).
+///
+/// A batch that was applied is told as
+/// [`SqliteAgentMemoryStore::commit_gated_promotion_blocking`] tells it:
+/// the promotion's stage row is gone and audit rows stand under its stage
+/// token. Such a promotion is published, whatever became of its gate: it is
+/// settled committed, the proposal it was made from is resolved accepted,
+/// and nothing is discarded. Any other promotion has its stage row taken
+/// away, so no later approval can apply it, and is settled `status`; the
 /// mapping row stays as evidence.
+fn end_promotion_in_tx(
+    conn: &Connection,
+    token: &str,
+    source_id: &str,
+    pending_id: &str,
+    status: &str,
+    now: u64,
+) -> Result<GatedPromotionEnd, AgentMemoryError> {
+    let staged: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM stage WHERE token = ?1",
+            params![token],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    let applied = if staged.is_some() {
+        Vec::new()
+    } else {
+        audit_rows_of_stage_token(conn, token)?
+    };
+    if applied.is_empty() {
+        conn.execute("DELETE FROM stage WHERE token = ?1", params![token])
+            .map_err(sql_err)?;
+        conn.execute(
+            "UPDATE pending_promotions SET status = ?1, resolved_at_ms = ?2 \
+             WHERE pending_id = ?3 AND status = 'pending'",
+            params![status, now as i64, pending_id],
+        )
+        .map_err(sql_err)?;
+        return Ok(GatedPromotionEnd::Ended);
+    }
+    if source_id.starts_with(PROPOSAL_ID_PREFIX) {
+        conn.execute(
+            "UPDATE proposals SET status = 'accepted' WHERE proposal_id = ?1",
+            params![source_id],
+        )
+        .map_err(sql_err)?;
+    }
+    conn.execute(
+        "UPDATE pending_promotions SET status = 'committed', resolved_at_ms = ?1 \
+         WHERE pending_id = ?2 AND status = 'pending'",
+        params![now as i64, pending_id],
+    )
+    .map_err(sql_err)?;
+    Ok(GatedPromotionEnd::AlreadyApplied {
+        memory_ids: applied.into_iter().flatten().collect(),
+    })
+}
+
+/// Expire one gated promotion inside the caller's transaction
+/// ([`end_promotion_in_tx`]): discard its staged batch so no late approval
+/// can commit it, and resolve the mapping `expired`. A review applies it to
+/// a promotion past the steward's dream expiry, and to a live one an
+/// operator's tombstone invalidates. Answers whether the promotion was
+/// expired: one whose batch was applied is published and is settled
+/// committed instead. (A review does not come here with one: the batch of
+/// a promotion made from a record tombstones that record, and a review of a
+/// tombstoned record answers before it reads the record's promotions.)
 fn expire_promotion_in_tx(
     conn: &Connection,
     promotion: &PendingPromotion,
     now: u64,
-) -> Result<(), AgentMemoryError> {
-    conn.execute(
-        "DELETE FROM stage WHERE token = ?1",
-        params![promotion.stage_token],
-    )
-    .map_err(sql_err)?;
-    conn.execute(
-        "UPDATE pending_promotions SET status = 'expired', resolved_at_ms = ?1 \
-         WHERE pending_id = ?2 AND status = 'pending'",
-        params![now as i64, promotion.pending_id],
-    )
-    .map_err(sql_err)?;
-    Ok(())
+) -> Result<bool, AgentMemoryError> {
+    let end = end_promotion_in_tx(
+        conn,
+        &promotion.stage_token,
+        &promotion.record_id,
+        &promotion.pending_id,
+        "expired",
+        now,
+    )?;
+    Ok(end == GatedPromotionEnd::Ended)
 }
 
 /// A quarantined update releases as a supersede of its prior, which must
@@ -6250,6 +6681,10 @@ fn mint_token(prefix: &str) -> String {
         .unwrap_or(0);
     format!("{prefix}-{nanos}-{:x}-{seq:x}", std::process::id())
 }
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
+mod verdict_settle_tests;
 
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]

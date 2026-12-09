@@ -426,6 +426,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     the finished statuses once those are shown), holder by name with
     Unassigned, and label. A filter narrows what the gateway answered for
     the signed-in person and shows nothing else.
+  - Ready: the Ready mark, chip and figure follow the items the gateway
+    calls ready at the read, less any that a link among the items read
+    shows as still blocked. The panel no longer also leaves out an item
+    that stores a blocker count above zero. The runtime writes that count
+    when it checks the item (inside a claim, or when a host calls the
+    WorkGraph's readiness observation) and judges its ready items from the
+    links at each read, so on a host that sweeps readiness an item whose
+    blocker completed after the sweep was shown as plain open until the
+    next sweep. A stock gateway makes no such sweep and stores no count
+    above zero: nothing changes there.
   - Outline: goals in progress come first, then blocked, open and finished
     ones (they were listed oldest first). A goal's items are listed by
     status and then age, and a row reads title, what the item waits on,
@@ -439,8 +449,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     until then; "Draw every link between goals" in the panel menu draws
     them all, as before. "Show its dependencies" in an item's drawer draws
     that item alone with everything that blocks it and everything it
-    blocks, across goals. Fit shows the whole picture down to a quarter of
-    full size, and the top of a picture that is taller than that. The wheel scrolls
+    blocks, across goals. The picture opens as Fit shows it. On a pane too
+    narrow to hold the drawer beside the picture (under 900 px) the drawer
+    closes as the picture opens. "Back to all work" returns, with the item
+    brought back into view. The keyboard focus follows each way: to the
+    item's card, or to the drawer where one opens with the picture. A click
+    on a card, or Enter on it, opens that item's drawer again. Fit shows the
+    whole picture down to a quarter of full size, and the top of a picture
+    that is taller than that. The wheel scrolls
     the picture, and zooms with Ctrl or Cmd held; the plain wheel zoomed
     before. When more items are shown than the 300 cards the Graph draws,
     the most pressing are drawn first and the rest are counted.
@@ -455,12 +471,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     start of the ledger.
   - Reads: by default the panel reads the unfinished items (up to 1,000)
     and, in two reads that return no item, the number of all items and of
-    failed ones; the counts are read again only when an item
-    joined or left the unfinished ones, or for a person's own refresh (the
-    refresh button, a change they make in the panel, docking the panel).
-    An item that is created and finished between two reads never joins the
-    unfinished ones as the panel sees them: it is counted with the next
-    count, and the refresh button counts at once.
+    failed ones. The counts are read again in three cases: when an item
+    joined or left the unfinished ones; for a person's own refresh (the
+    refresh button, a change they make in the panel, docking the panel);
+    and, while signals that the ledger changed keep coming, once the last
+    count is a minute old. The third is for an item that is created and
+    finished between two reads: it never joins the unfinished ones as the
+    panel sees them, so nothing else says to count it.
     Before,
     each refresh read the 1,000 most recently updated items of every
     status, which left out open items updated longer ago on a ledger with
@@ -699,7 +716,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   while it waits for the log's connection and reads its rows: the page is
   read on a blocking thread, so a pass over a member with tens of thousands
   of frames, which held one worker from its first page to its last, now
-  leaves the workers to tool rounds and other work at every page.
+  leaves the workers to tool rounds and other work at every page. The
+  lookup of a console send by its interaction and the read of members'
+  last activity are read the same way. A read whose caller went away while
+  it waited for the connection (a deadline, a dropped request) runs no
+  statement when its turn comes.
 
 - Console: after some refusals of a reply to a question set, or of the
   acknowledgement of an alert, a press on Send, Dismiss or Acknowledge did
@@ -759,6 +780,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   schedule created after the retirement began as it is while the record has
   not read up to the member that holds the name, and its fire is read anew.
 
+- **A scheduled fire addressed to a member by name reaches the member it
+  was read against, or no member.** A launch reads such a fire against its
+  record of who held the name before anything delivers it, and the
+  delivery then looked the member up by name once more. Where the member
+  ended and another was seated under the name between the two, the fire
+  reached the later member although it had been read against the earlier
+  one: a schedule made for a member private to a person could be delivered
+  once to the next holder of its name. It took the end of the one member
+  and the seating of the other to fall between the read and the delivery
+  of one fire. Each delivery now has the fire read again against the
+  member it is about to deliver to, and is bound to that member:
+  - A fire, and the wake that tells of a schedule's expiry, for a member
+    of a mob the gateway serves: the fire is read against the roster entry
+    the delivery holds and submitted under that entry's runtime id and
+    fence, which Core refuses once the member has ended. An identity's fire
+    is read against the member Core holds for the identity, under the
+    identity's lifecycle lock, and dispatched to that member.
+  - A Console caller's scheduled send: the Console's send path has the
+    fire read against the member it found for the send, before it records
+    anything for it, and then sends bound to that member's runtime id.
+
+  A fire that read ends is not delivered and its schedule is deleted, as
+  by the read before the delivery; one it cannot decide yet is kept and
+  asked again (a Console send that comes due then is not sent for that
+  occurrence, as before). Where Core refuses a submit because its member
+  has ended, the fire is deferred and read again against the member that
+  holds the name then; until now that refusal ended the occurrence as
+  failed. Read before the delivery only, as until now: a fire the gateway
+  hands to Meerkat's own mob host (a flow, a helper, a prompt that brings a
+  system prompt, skills or instructions of its own, a member of a mob the
+  gateway does not serve); a Console send whose name the Console resolves
+  to a member of another roster name, or to a member of a mob inside the
+  mob; a Console send to an identity Core holds no member for at that
+  moment, which the send itself seats; a Console send whose member's name
+  passes to an identity between the read and the send's dispatch (for a
+  member of the mob the dispatch follows the recorded send, and it then
+  takes the identity's door by name); a Console send to a member of the
+  mob that holds no runtime id and fence when the send finds it (it is not
+  read, and the send's own submit refuses a member without them, so
+  nothing is delivered, unless the name is an identity's by then, whose
+  door the dispatch takes); and a fire for an identity whose member Core
+  binds to no session, which is read against the member the roster holds
+  and carries no fence. On the identity runtime's dispatch an identity
+  Core holds no member for is seated before its fire is read, as for any
+  delivery: a fire the read then ends or keeps has seated that identity's
+  own member, which runs its kickoff turn where it owes one, and nothing
+  of the fire reaches it.
+
 - Console: a gateway's processor use, and with it the time its members'
   tool rounds take, grew with every message or notice delivered to a member
   while it was running: a peer message, request or response sent with
@@ -811,6 +880,83 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   later read that could not answer (a degraded session, a failed store
   read, a governed input whose result may no longer be disclosed) used to
   turn it provisional again.
+- **`meta/identity/warm` no longer waits for a member's run to end.** A
+  member's session answers a read of its live tools between two of its
+  commands, and a run is one command from its start to its terminal. A warm
+  of a member that was inside a run (one a delivery started, or one a start
+  continued after a stop or a crash) therefore answered only when the whole
+  run had ended, however many rounds that took, and it had no deadline. What
+  a caller meets now:
+  - **An answer within about 10 seconds, whatever the member is doing.** A
+    member inside a run answers at once with the tool record this process
+    last wrote for the identity, in the same result shape
+    (`{identity, session_id, tools, record_revision, published_at_ms}`),
+    when that record is of the member's session. It reads neither the
+    member's session nor the store, builds nothing and writes nothing; the
+    first warm that finds the member idle writes the record again. For any
+    other member the read of its live tools is given 10 seconds. An idle or
+    an unmaterialized member answers and is recorded as before.
+  - **Only a record this process wrote answers for a member in a run, and
+    only while it is of the member as it was last built.** A record another
+    process wrote is never answered: a restart keeps a member's session, so
+    the store holds the earlier process's record of that very session, and
+    a second process over the same state directory writes there too, while
+    the member this process built may offer other tools. A record written
+    before the member was last built, or before its customizer tools were
+    last published, is not answered either. And a runtime that no build
+    preparer reports to answers no record for a member in a run, since
+    nothing tells it when a member is built again: that is a Rust host that
+    composes with `UnifiedRuntime::bootstrap`, declares no agent customizer
+    and installs none, and not the gateways or a `UnifiedRuntimeBuilder`
+    composition. In each of these cases the member is read like one for
+    which no record is written.
+  - **A retryable refusal where the call used to wait.** A warm of a live
+    member whose session did not answer within those 10 seconds, and for
+    which no such record answers, is refused `-32052` with `data.kind`
+    `identity_wake_retryable` and `data.retryable` true. No tool record is
+    written; a member the warm itself built stays built. There are two
+    cases, and the refusal's text says which one was met. The member is in
+    a run that lasts longer, and no record answers for it: a build's record
+    is written once the member's session has answered, and a run that
+    reaches the session first (a kickoff, the input of the delivery that
+    woke the member, a run a start continued where nothing holds the member
+    for its tools) delays it to the end of that run. Such a warm used to
+    wait for the whole run and then answer. Or the runtime reports no open
+    run and the session is busy, settling a run that just ended, for one.
+    In both cases ask again: the warm answers once the run has ended or the
+    record is written. Both SDKs raise the refusal as
+    `IdentityHistoryUnavailableError`, whose `retryable` is true; neither
+    treats it as final.
+  - A run that opens while a warm is reading costs that warm the 10 seconds
+    once; the record then answers.
+  - **A warm no longer holds a graceful shutdown.** A warm that waited
+    behind a run was an open identity operation for as long as the run
+    lasted: a shutdown drain that met it was cut
+    (`identity_foreground_busy`), and the shutdown that followed waited for
+    it too. A warm that is waiting for a member's session now ends at once
+    when a drain or a shutdown begins.
+  - `meta/identity/resolved_tools` is unchanged: for a member inside a run
+    it still gives up after its read budget with `-32017`. The reference now
+    says that the read queues behind the member's whole run, not behind the
+    round in progress.
+- **A start no longer reads a member's tools behind the run it lets
+  start.** A member a start restores (it owes work, such as a run a stop
+  left open) is built before the host's agent customizer can publish its
+  tools, and starts no run until they are published. The roster pass
+  published them, let the member's runs start, and only then read what the
+  member offers to write its tool record. When the run it had just let
+  start reached the member's session first, that read, and with it the
+  start, waited for the whole run. The record is now asked for before the
+  member's runs may start: the member's session, which takes a read while
+  it is held, is given 10 seconds, and what it answers is written. So a
+  start never waits for a member's run, and that record lists the tools the
+  member's runs are offered. When the read does not answer in time or
+  fails, or the write fails, the runs start all the same and the record
+  stays as the build's report wrote it, without the published tools, until
+  the next write; a warm of the member in a run then answers no record. A
+  wake or a delivery that publishes a held member's tools asks the same
+  way, and a publication that knows no session of the member writes no
+  record.
 - Agent memory: a contextual recall reads words with letters outside
   ASCII as whole words, which changes the records it selects for such
   text. Until now every character outside ASCII ended a word. A query made
@@ -1086,6 +1232,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - `unreadable_identities_error` replaces the list when the read of the
     mob's identity entries is refused: whether the mob holds such an agent
     is then not known.
+  - See [`meta/status`](docs/api/rpc.mdx#meta%2Fstatus).
+
+- A stdio gateway's start says which trust it is missing. A start that found
+  no signing key in a state directory that was already in use minted a new
+  one without a word, although every gateway and runtime host that had
+  pinned the old key refuses the new one. A file of paired runtime hosts
+  that did not load was refused whole, as it should be, and the refusal was
+  kept where nobody read it until a placement failed. A recorded link to
+  another gateway that this build cannot read was passed over with a warning
+  that named the mob and no link. The `meta/init` result and `meta/status`
+  now carry `missing_trust`, one entry for each: the minted key by its path,
+  the pairing file with the load's own error and each record of it that does
+  not decode by its host key, and each unreadable link by its document's
+  key, with its mob, member and peer. The gateway logs one warning at ready
+  with each kind and its count.
+  - It is a report. No start is refused for an entry, and nothing is
+    repaired, paired or sent again because of one. The pairing file is
+    still refused whole and kept as it is: honouring the records of it
+    that do read is not part of this change.
+  - It is the stdio gateway's (`rpc_gateway`) report. `meta_gateway` makes
+    none, at its start or in `meta/status`: there the field's absence says
+    nothing.
+  - A start that is missing nothing reports exactly what it reported
+    before: the field is absent.
+  - The minted key is reported by the one start that minted it. The next
+    start finds that key and reports nothing, and `meta/status` answers the
+    entry for that process alone: keep the report before the gateway is
+    started again. The pairing file and an unreadable link are reported by
+    every start that finds them.
+  - A candidate launch reports the pairing file and an unreadable link as
+    the authoritative launch does.
+  - The field is in the JSON the gateway answers to the process that
+    launched it and to a caller of its own `meta/status`. The Console's
+    `meta/status` does not carry it, and the Python and TypeScript SDKs'
+    typed readers of the init result and of the status do not carry it
+    yet.
+  - `missing_trust_error` is present, beside whatever entries were
+    established, when the store refused the list of the recorded links or
+    one of its documents: whether a link that was not read does not read in
+    this build is then not known, which is not the same as none.
   - See [`meta/status`](docs/api/rpc.mdx#meta%2Fstatus).
 
 - **Memory stage prompts are made in one pass, and a distill call sends its

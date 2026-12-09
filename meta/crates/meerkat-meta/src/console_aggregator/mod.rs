@@ -4293,7 +4293,7 @@ impl MetaConsoleAggregator {
         scope: &ConsoleSendScope,
         sender: Option<&ConsoleSender>,
     ) -> Result<ConsoleInteractionAccepted, ConsoleSendError> {
-        Box::pin(self.send_scoped_as(request, scope, sender, None)).await
+        Box::pin(self.send_scoped_as(request, scope, sender, None, None)).await
     }
 
     /// [`Self::send_scoped`] for a send made as the operator's urgent
@@ -4308,15 +4308,24 @@ impl MetaConsoleAggregator {
         sender: Option<&ConsoleSender>,
         mark: meerkat_runtime::OperatorNoticeMark,
     ) -> Result<ConsoleInteractionAccepted, ConsoleSendError> {
-        Box::pin(self.send_scoped_as(request, scope, sender, Some(mark))).await
+        Box::pin(self.send_scoped_as(request, scope, sender, Some(mark), None)).await
     }
 
+    /// [`Self::send_scoped`], with what its two other doors add. With
+    /// `operator_notice` the send is the operator's urgent notice
+    /// ([`Self::send_operator_notice_scoped`]). With `fire` it is the fire
+    /// of a Console caller's scheduled send ([`Self::send_for_mob_of_a_fire`]):
+    /// the fire is read against the member this lane finds for the send,
+    /// before anything is reserved or recorded for it
+    /// ([`crate::schedule_wiring::ConsoleFire`]). A fire that read does not
+    /// let through is not sent, and the fire keeps why.
     async fn send_scoped_as(
         &self,
         request: ConsoleSendRequest,
         scope: &ConsoleSendScope,
         sender: Option<&ConsoleSender>,
         operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
+        fire: Option<&crate::schedule_wiring::ConsoleFire>,
     ) -> Result<ConsoleInteractionAccepted, ConsoleSendError> {
         validate_send_request(&request)?;
         let Some(resolved) = Box::pin(self.resolve_send_member(&request.identity)).await? else {
@@ -4339,6 +4348,24 @@ impl MetaConsoleAggregator {
         }
         if resolved.member.status == meerkat_mob::MobMemberStatus::Retiring {
             return Err(ConsoleSendError::Retired(request.identity));
+        }
+        // A schedule's fire is read against the member this lane found,
+        // before anything is reserved or recorded for the send. The send is
+        // then made under that member's own runtime id and fence
+        // (`send_console_human_on_mob`), so the member the fire is read
+        // against is the member the send reaches. The read is made for the
+        // member the send's name spells in the roster of the mob the send
+        // path serves; a member of a mob inside it, and one the Console
+        // found under another name, is read before the send path only.
+        if let Some(fire) = fire
+            && !resolved.nested()
+            && fire.names(resolved.member.agent_identity.as_str())
+            && let Some((runtime_id, _fence)) = resolved.member.binding_atoms()
+            && !Box::pin(fire.lets_through(runtime_id.generation)).await
+        {
+            return Err(ConsoleSendError::State(
+                "the fire of a scheduled send was not let through to the member it was read against",
+            ));
         }
 
         let content = content_input_from_value(&request.content)?;
@@ -5338,6 +5365,27 @@ impl MetaConsoleAggregator {
             return Err(ConsoleSendError::UnknownIdentity(request.identity));
         }
         Box::pin(self.send_scoped(request, scope, sender)).await
+    }
+
+    /// [`Self::send_for_mob`] for the fire of a Console caller's scheduled
+    /// send: the lane has `fire` read against the member it finds for the
+    /// send, before it reserves or records anything for it
+    /// ([`crate::schedule_wiring::ConsoleFire`]). A fire that read does not
+    /// let through is not sent: the answer is an error, and `fire` keeps
+    /// why.
+    pub(crate) async fn send_for_mob_of_a_fire(
+        &self,
+        request: ConsoleSendRequest,
+        mob: Option<&meerkat_mob::MobId>,
+        scope: &ConsoleSendScope,
+        sender: Option<&ConsoleSender>,
+        fire: &crate::schedule_wiring::ConsoleFire,
+    ) -> Result<ConsoleInteractionAccepted, ConsoleSendError> {
+        validate_send_request(&request)?;
+        if self.names_another_mob(mob)? {
+            return Err(ConsoleSendError::UnknownIdentity(request.identity));
+        }
+        Box::pin(self.send_scoped_as(request, scope, sender, None, Some(fire))).await
     }
 
     /// [`Self::send_for_mob`] for a send made as the operator's urgent

@@ -1968,12 +1968,6 @@ pub async fn spawn_gateway_schedule_host<B: SessionAgentBuilder + 'static>(
         watchdog_config,
     );
     let schedule_service_for_probe = schedule_service.clone();
-    // Console schedules fire through the Console's own send path, as their
-    // sender (`crate::console_schedules`).
-    let runnable_host = crate::console_schedules::with_console_schedule_runnable(
-        runnable_host,
-        runtime.console_schedule_doors(),
-    );
     // A fire addressed to a name, a member's or a Console caller's, is not
     // delivered when the schedule was made for a member private to a person
     // that has ended since, and is kept undelivered where the launch's
@@ -1983,6 +1977,17 @@ pub async fn spawn_gateway_schedule_host<B: SessionAgentBuilder + 'static>(
         crate::member_key::DefaultMob::new(runtime.mob_runtime().handle().mob_id().clone()),
     )
     .over_host_mobs(runtime.mob_resolver());
+    // Console schedules fire through the Console's own send path, as their
+    // sender (`crate::console_schedules`). The send path finds the member
+    // it sends to itself, and has the fire read again against that member.
+    let runnable_host = crate::console_schedules::with_console_schedule_runnable(
+        runnable_host,
+        runtime.console_schedule_doors(),
+        Some(crate::schedule_wiring::LaneFires::new(
+            ended_holders.clone(),
+            schedule_service.clone(),
+        )),
+    );
     let runnable_host = crate::schedule_wiring::guard_console_schedule_fires(
         runnable_host,
         ended_holders.clone(),

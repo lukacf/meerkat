@@ -871,6 +871,51 @@ struct HostPairingFileRef<'a> {
     hosts: &'a BTreeMap<String, HostPairingRecord>,
 }
 
+/// One record of a pairing file that this build cannot decode: the host key
+/// as the file writes it, and the decode's own reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UndecodablePairingRecord {
+    /// The record's key in the file's `hosts` table, as written.
+    pub(crate) host_key: String,
+    /// What the decode of that one record says.
+    pub(crate) reason: String,
+}
+
+/// The records of the pairing file at `path` that this build cannot decode,
+/// each decoded on its own, sorted by host key.
+///
+/// It only reads, and it decides nothing: [`HostPairingStore::load`] stays
+/// the one judge of the file and refuses it whole when one record does not
+/// decode. This says which records those are, so that a start that met such
+/// a file can name them. Empty when the file is absent or cannot be read,
+/// when it is not a JSON object with a `hosts` table, and when every record
+/// decodes: the load's own error says what is wrong with a file as a whole.
+pub(crate) fn undecodable_pairing_records(path: &Path) -> Vec<UndecodablePairingRecord> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(serde_json::Value::Object(file)) = serde_json::from_str::<serde_json::Value>(&text)
+    else {
+        return Vec::new();
+    };
+    let Some(serde_json::Value::Object(hosts)) = file.get("hosts") else {
+        return Vec::new();
+    };
+    let mut undecodable: Vec<UndecodablePairingRecord> = hosts
+        .iter()
+        .filter_map(|(host_key, record)| {
+            HostPairingRecord::deserialize(record)
+                .err()
+                .map(|error| UndecodablePairingRecord {
+                    host_key: host_key.clone(),
+                    reason: error.to_string(),
+                })
+        })
+        .collect();
+    undecodable.sort_by(|left, right| left.host_key.cmp(&right.host_key));
+    undecodable
+}
+
 /// Durable, controller-owned record of which runtime hosts this gateway
 /// has paired with, keyed by the host's Ed25519 signing key.
 ///
@@ -2156,6 +2201,86 @@ mod tests {
         let err = HostPairingStore::load(&path).expect_err("corrupt store must not load empty");
         assert!(matches!(err, HostPairingError::Decode { .. }));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file that holds one record of a later form (a health status this
+    /// build does not know) beside a record this build reads is refused
+    /// whole by the load, as before, and the second decode names exactly the
+    /// one record, by its key as the file writes it, with the decode's own
+    /// reason. The file is left as it was.
+    #[test]
+    fn the_second_decode_names_only_the_record_that_does_not_decode() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("hosts.json");
+        let readable = GatewayPeerKeys::ephemeral();
+        let later = GatewayPeerKeys::ephemeral();
+        let mut store = HostPairingStore::load(dir.path().join("one.json")).expect("store");
+        let record = store
+            .pair(&verified_for(&readable, "tcp://10.0.0.7:7801"), 1)
+            .expect("pair")
+            .clone();
+        let mut later_record = serde_json::to_value(&record).expect("encode the record");
+        later_record["endpoint"] = serde_json::json!("tcp://10.0.0.8:7801");
+        later_record["last_health_status"] = serde_json::json!("a_status_of_a_later_form");
+        let mut hosts = serde_json::Map::new();
+        hosts.insert(
+            readable.pubkey_b64(),
+            serde_json::to_value(&record).expect("encode the record"),
+        );
+        hosts.insert(later.pubkey_b64(), later_record);
+        let written =
+            serde_json::to_vec(&serde_json::json!({ "hosts": hosts })).expect("encode the file");
+        std::fs::write(&path, &written).expect("write the file");
+
+        assert!(
+            matches!(
+                HostPairingStore::load(&path),
+                Err(HostPairingError::Decode { .. })
+            ),
+            "the load refuses the file whole"
+        );
+        let undecodable = undecodable_pairing_records(&path);
+        assert_eq!(undecodable.len(), 1, "{undecodable:?}");
+        assert_eq!(undecodable[0].host_key, later.pubkey_b64());
+        assert!(
+            undecodable[0].reason.contains("a_status_of_a_later_form"),
+            "the record's entry carries the decode's own reason: {undecodable:?}"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("the file"),
+            written,
+            "the second decode leaves the file as it was"
+        );
+    }
+
+    /// The second decode says nothing where the load's own answer is the
+    /// whole truth: an absent file, a file that is not JSON, a file with no
+    /// table of hosts, and a file whose every record decodes.
+    #[test]
+    fn the_second_decode_names_nothing_for_a_file_it_cannot_take_apart_or_that_reads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            undecodable_pairing_records(&dir.path().join("absent.json")),
+            Vec::new()
+        );
+        let not_json = dir.path().join("not-json.json");
+        std::fs::write(&not_json, "{ not json").expect("write");
+        assert_eq!(undecodable_pairing_records(&not_json), Vec::new());
+        let no_table = dir.path().join("no-table.json");
+        std::fs::write(&no_table, r#"{"hosts": 7}"#).expect("write");
+        assert_eq!(undecodable_pairing_records(&no_table), Vec::new());
+
+        let readable = dir.path().join("readable.json");
+        let mut store = HostPairingStore::load(&readable).expect("store");
+        store
+            .pair(
+                &verified_for(&GatewayPeerKeys::ephemeral(), "tcp://10.0.0.7:7801"),
+                1,
+            )
+            .expect("pair");
+        store.save().expect("save the store");
+        assert!(readable.exists(), "the save wrote the file this row reads");
+        assert_eq!(undecodable_pairing_records(&readable), Vec::new());
     }
 
     #[test]

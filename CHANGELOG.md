@@ -772,6 +772,39 @@ them.
   A create whose process ends before it answered may still have created
   the mob: the next start restores it, and a retry answers that it exists.
 
+- A released member whose next wake arrives while its previous session is
+  still ending is woken. A release (`MobHandle::release_member`, the
+  `mob_release_member` tool) answers once the member's registration is
+  closed, and the member's session actor ends a moment later; until then
+  its agent holds the session's identity. A wake in that stretch, such as a
+  scheduled delivery to a member that had just been released, restored the
+  member cold: its build was refused with `Session identity already active`,
+  the member was left Broken, and every later wake of it answered that
+  recorded failure. A scheduled delivery answered `DeliveryRepairDeferred`,
+  a retry of it met the same refusal, and the member stayed Broken until it
+  was respawned or the host was restarted. The restore now waits for the
+  previous session actor to end before it reads the session. The wait has a
+  bound, a retirement's budget of 30 seconds. A restore still waiting
+  there, on a wake or at a mob's start, ends for a retry, and so does a
+  build that is refused the identity while no session of it is live: the
+  wake's caller gets the retryable `ResumeGateUnavailable` refusal
+  (`WakeTimedOut` when the mob's wake bound,
+  `MobBuilder::with_member_wake_timeout`, ends first), a start goes on and
+  answers, a warning names the member and the session, and the member
+  stays Dormant with no restore failure recorded: its next wake asks again.
+  Where the previous session actor never ends (a session task parks its
+  actor when its shutdown or its teardown authorization is refused), every
+  wake of that member now waits the bound, 30 seconds, and is then refused
+  for a retry (`MemberWakeRefused` with `ResumeGateUnavailable`); where
+  another holder keeps the identity the refusal comes at once. The member
+  reads Dormant with no error where it read Broken with a reason before.
+  Nothing in the member's status says so: the refusal and one warning for
+  each wake are the trace at the member, and the mob's idle observation
+  (`MobHandle::observe_idle`) counts a session actor that is still exiting:
+  its `standing()` does not answer idle while that actor has not exited.
+  That actor ends only with the process, so a restart of the host clears
+  it. In 0.9.21 and earlier.
+
 - A mob created for an owner session is stored with its owner or not at
   all. A create that binds its mob to an owner session (a session's own
   mob, its delegation mob, a temporary council's mob) wrote the mob's

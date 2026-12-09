@@ -164,6 +164,7 @@ pub struct UnifiedRuntimeBuilder {
     extension_store: Option<crate::storage_provider::OpenedExtensionState>,
     agent_memory_engines: Option<crate::memory_wiring::MemoryEnginesConfig>,
     steward_write_scopes: crate::memory::StewardWriteScopes,
+    memory_engines_options: crate::memory_wiring::MemoryEnginesOptions,
     identity_bootstrap_mode: IdentityBootstrapMode,
     identity_bootstrap_mode_configured: bool,
     identity_runtime_instance_id: Option<String>,
@@ -803,6 +804,20 @@ impl UnifiedRuntimeBuilder {
     #[must_use]
     pub fn steward_write_scopes(mut self, scopes: crate::memory::StewardWriteScopes) -> Self {
         self.steward_write_scopes = scopes;
+        self
+    }
+
+    /// What the memory engines are given beside their configuration, in
+    /// the launch mob and in each hosted mob with its own memory engines:
+    /// each stage's options, such as the deployment's guidance for it
+    /// ([`crate::memory::StageGuidance`]). This does not enable an engine.
+    /// The default is engines without options.
+    #[must_use]
+    pub fn memory_engines_options(
+        mut self,
+        options: crate::memory_wiring::MemoryEnginesOptions,
+    ) -> Self {
+        self.memory_engines_options = options;
         self
     }
 
@@ -2976,6 +2991,7 @@ impl UnifiedRuntimeBuilder {
                 self.provider_auth_persistence.clone(),
                 crate::memory_wiring::MemoryStackOver {
                     steward_write_scopes: self.steward_write_scopes,
+                    engines_options: self.memory_engines_options.clone(),
                     taint: None,
                     transcripts,
                     #[cfg(test)]
@@ -3095,6 +3111,7 @@ impl UnifiedRuntimeBuilder {
                                     sessions,
                                 )
                                 .with_steward_write_scopes(self.steward_write_scopes)
+                                .with_options(self.memory_engines_options.clone())
                                 .with_provider_auth(self.provider_auth_persistence.clone())
                             });
                         crate::gateway_wiring::HostMobMemory::new(

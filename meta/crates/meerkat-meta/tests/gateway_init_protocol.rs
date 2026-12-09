@@ -407,7 +407,8 @@ const HELD_MODEL_REPLY: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"do
 
 /// A loopback chat-completions model that holds every answer until the row
 /// releases it: a member woken onto it holds its session's live work, and
-/// with it a place under `max_sessions`, until then.
+/// with it a place under `max_sessions`, until then. A row can hold it
+/// again after a release.
 struct HeldModel {
     /// The host config that binds the ready-report mob's realm to it.
     host_config: std::path::PathBuf,
@@ -495,11 +496,16 @@ family = "{HELD_MODEL}"
     fn release(&self) {
         self.release.send(true).expect("release the model");
     }
+
+    /// Hold every request made from now on, until the next release.
+    fn hold(&self) {
+        self.release.send(false).expect("hold the model");
+    }
 }
 
 /// The stdio gateway's default log filter restated, plus the mob crate at
-/// DEBUG: the filter of the second boot of the row for a member broken after
-/// ready. The mob crate writes a member's wake at DEBUG and its retries at
+/// DEBUG: the filter of the boots of the session limit rows that wake
+/// members. The mob crate writes a member's wake at DEBUG and its retries at
 /// INFO, which the default filter drops; with them a failing run's kept
 /// stderr says what became of each wake.
 const WAKES_LOGGED: &str = "warn,meerkat_meta=info,rpc_gateway=info,meerkat_mob=debug";
@@ -747,10 +753,47 @@ impl ReadyReportHome {
         &self,
         init_id: &str,
         members: usize,
+        runtime_options: Value,
+        customizer: bool,
+        log_filter: Option<&str>,
+        model: Option<&HeldModel>,
+    ) -> ReadyReportBoot {
+        self.boot_as(
+            init_id,
+            members,
+            runtime_options,
+            customizer,
+            log_filter,
+            model,
+            false,
+        )
+    }
+
+    /// [`Self::boot`] of a gateway whose SDK side answers the session
+    /// builder: the gateway asks it before each member build, and it agrees
+    /// to every build until the row sets
+    /// [`ReadyReportBoot::refused_build`].
+    fn boot_with_session_builder(
+        &self,
+        init_id: &str,
+        members: usize,
+        runtime_options: Value,
+    ) -> ReadyReportBoot {
+        self.boot_as(init_id, members, runtime_options, false, None, None, true)
+    }
+
+    /// The boot every form above makes. With `session_builder` the init
+    /// names a session builder on the SDK side.
+    #[allow(clippy::too_many_arguments)]
+    fn boot_as(
+        &self,
+        init_id: &str,
+        members: usize,
         mut runtime_options: Value,
         customizer: bool,
         log_filter: Option<&str>,
         model: Option<&HeldModel>,
+        session_builder: bool,
     ) -> ReadyReportBoot {
         let state = self.root.path().join("state");
         std::fs::create_dir_all(&state).expect("state directory");
@@ -776,6 +819,9 @@ impl ReadyReportHome {
         if customizer {
             params["has_agent_customizer"] = json!(true);
         }
+        if session_builder {
+            params["has_session_builder"] = json!(true);
+        }
         let roster = roster_identities(members)
             .into_iter()
             .map(|identity| {
@@ -794,6 +840,7 @@ impl ReadyReportHome {
             gateway,
             roster: Value::Array(roster),
             customizer_builds: 0,
+            refused_build: None,
             settled: Value::Null,
         };
         boot.gateway.send(json!({
@@ -817,14 +864,17 @@ struct ReadyReportBoot {
     roster: Value,
     /// The member builds the agent customizer was asked for so far.
     customizer_builds: usize,
+    /// The reason the session builder refuses every member build with from
+    /// now on. `None`: it agrees to every build, changing nothing.
+    refused_build: Option<&'static str>,
     /// The `meta/init_settled` params.
     settled: Value,
 }
 
 impl ReadyReportBoot {
-    /// Read messages until `done` accepts one, answering the roster and the
-    /// agent customizer callbacks on the way. Returns every message seen,
-    /// the accepted one last.
+    /// Read messages until `done` accepts one, answering the roster, the
+    /// agent customizer and the session builder callbacks on the way.
+    /// Returns every message seen, the accepted one last.
     fn pump(&mut self, waiting_for: &str, mut done: impl FnMut(&Value) -> bool) -> Vec<Value> {
         let mut seen = Vec::new();
         loop {
@@ -844,6 +894,13 @@ impl ReadyReportBoot {
                     "callback/agent_customizer/after_create" => {
                         json!({ "jsonrpc": "2.0", "id": id, "result": null })
                     }
+                    "callback/build_agent" => match self.refused_build {
+                        Some(reason) => json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "error": { "code": -32000, "message": reason },
+                        }),
+                        None => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                    },
                     other => json!({
                         "jsonrpc": "2.0", "id": id,
                         "error": { "code": -32601, "message": format!("no handler for {other}") },
@@ -1091,39 +1148,21 @@ fn ready_report_of_a_healthy_start_is_unchanged() {
     eager.stop();
 }
 
+/// The reason the session builder of the row for a member broken after ready
+/// refuses the member's build with.
+const REFUSED_BUILD_REASON: &str = "the host refuses the build of this member";
+
 /// The ready report is a snapshot of the moment the gateway became ready. A
-/// member that breaks later (here: its first wake finds no session left) is
-/// named by `meta/status`, which reads the mob when it is asked; the
-/// settlement written at ready named none.
-///
-/// The members answer from a model that holds every answer until the row
-/// releases it, so the two members woken first hold their sessions' live
-/// work, and the limit's two places, while the third is woken: the limit is
-/// met whatever the order and the pace of the wakes on a loaded host.
+/// member that breaks later (here: the host's session builder refuses the
+/// build of its first wake) is named by `meta/status`, which reads the mob
+/// when it is asked; the settlement written at ready named none.
 #[test]
 fn a_member_broken_after_ready_is_named_by_status_and_not_by_the_ready_report() {
-    let model = HeldModel::start();
-    let mut home = ReadyReportHome::new();
-    home.boot_logging(
-        "init-rr3-seat",
-        3,
-        json!({ "max_sessions": 2 }),
-        false,
-        None,
-        Some(&model),
-    )
-    .stop();
+    let home = ReadyReportHome::new();
+    home.boot_with_session_builder("init-rr3-seat", 3, json!({}))
+        .stop();
 
-    // This boot logs each member's wake (see `WAKES_LOGGED`): what a failing
-    // run keeps of the gateway's stderr then names the wakes.
-    let mut lazy = home.boot_logging(
-        "init-rr3-lazy",
-        3,
-        json!({ "max_sessions": 2 }),
-        false,
-        Some(WAKES_LOGGED),
-        Some(&model),
-    );
+    let mut lazy = home.boot_with_session_builder("init-rr3-lazy", 3, json!({}));
     assert!(
         lazy.settled.get("broken_members").is_none(),
         "the default restore builds no member, so none is broken at ready: {}",
@@ -1132,20 +1171,16 @@ fn a_member_broken_after_ready_is_named_by_status_and_not_by_the_ready_report() 
     let before = lazy.call("status-before", "meta/status", json!({}));
     assert!(before["result"].get("broken_members").is_none(), "{before}");
 
-    // Three deliveries sent together wake three members at once, and the
-    // limit admits two sessions. What a delivery itself answers is not this
-    // row's subject: the answers are kept for the failure text only.
-    let requests: Vec<(String, &str, Value)> = roster_identities(3)
-        .into_iter()
-        .map(|identity| {
-            (
-                format!("send-{identity}"),
-                "meta/send",
-                json!({ "identity": identity, "content": "wake" }),
-            )
-        })
-        .collect();
-    let deliveries = lazy.call_all(&requests);
+    // From here the host refuses every member build it is asked for. One
+    // delivery wakes one member, and that member's build is the one refused.
+    // What the delivery itself answers is not this row's subject: the answer
+    // is kept for the failure text only.
+    lazy.refused_build = Some(REFUSED_BUILD_REASON);
+    let delivery = lazy.call(
+        "send-m01",
+        "meta/send",
+        json!({ "identity": "m01", "content": "wake" }),
+    );
     let start = Instant::now();
     // What each status look answered: kept for a failure's text only.
     let mut looks = StatusLooks::default();
@@ -1158,38 +1193,521 @@ fn a_member_broken_after_ready_is_named_by_status_and_not_by_the_ready_report() 
         }
         if start.elapsed() >= BACKSTOP {
             let listed = lazy.call("list-after", "meta/list_members", json!({}));
-            let limit_lines = lazy.stderr_lines_with(SESSION_LIMIT_REASON);
             panic!(
-                "no member read broken after its wake met the session limit\n\
-                 deliveries: {deliveries:?}\nmembers: {listed}\n\
-                 gateway log lines naming the limit: {limit_lines:?}\n{}",
-                kept_of_the_run(&mut home, &mut lazy, &requests, &deliveries, &looks)
+                "no member read broken after the host refused its build\n\
+                 delivery: {delivery}\nmembers: {listed}\nstatus looks: {}",
+                looks.told()
             );
         }
         thread::sleep(Duration::from_millis(100));
     };
     assert_eq!(
-        broken.len(),
-        1,
-        "{broken:?}\n{}",
-        kept_of_the_run(&mut home, &mut lazy, &requests, &deliveries, &looks)
+        broken.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["m01"],
+        "{broken:?}\ndelivery: {delivery}\nstatus looks: {}",
+        looks.told()
     );
-    for (member, entry) in &broken {
-        assert!(
-            entry["error"]
-                .as_str()
-                .is_some_and(|error| error.contains(SESSION_LIMIT_REASON)),
-            "{member}: {entry}\n{}",
-            kept_of_the_run(&mut home, &mut lazy, &requests, &deliveries, &looks)
-        );
-    }
+    assert!(
+        broken["m01"]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains(REFUSED_BUILD_REASON)),
+        "{broken:?}\ndelivery: {delivery}"
+    );
     assert!(
         lazy.settled.get("broken_members").is_none(),
         "the settlement is not rewritten"
     );
-    // The held turns end before the gateway is stopped.
-    model.release();
     lazy.stop();
+}
+
+/// The stdio gateway's default limit on sessions with live work
+/// (`runtime_options.max_sessions`).
+const DEFAULT_SESSION_LIMIT: usize = 16;
+
+/// Core's refusal of a session past [`DEFAULT_SESSION_LIMIT`].
+const DEFAULT_SESSION_LIMIT_REASON: &str = "Max sessions reached (16/16)";
+
+/// How the warning of a wake that is to be retried begins its reason when
+/// the step that was refused is a seat's first create.
+const MET_AT_FIRST_CREATE: &str = "failed to create the session of member";
+
+/// How that warning begins its reason when the step that was refused is the
+/// resume of the session a member already has.
+const MET_AT_SESSION_RESUME: &str = "the restore of durable session";
+
+/// The ticket of the turn a delivery sent with `track_turn` was accepted
+/// with.
+fn ticket_of(delivery: &Value) -> Option<String> {
+    delivery["result"]["turn"]["ticket"]
+        .as_str()
+        .map(str::to_string)
+}
+
+/// The shared body of the rows for a wake that finds every place under the
+/// session limit taken. Every member of `lazy`'s roster, which has one
+/// member more than the limit has places, is sent to at once while `model`
+/// holds every answer. One delivery is answered with the retryable wake
+/// refusal (`-32052`, `identity_wake_retryable`): nothing of it is accepted,
+/// the member stays seated, and `meta/status` names no broken member. The
+/// gateway's log names the limit (`limit_reason`) in a warning, and that
+/// warning says where the wake met it (`met_at`: the words Core's restore
+/// gives the step that was refused, which tell a first create from the
+/// resume of a session). Once the held turns have ended, the same delivery,
+/// sent again, is accepted, its turn completes, and the identity's
+/// completion cursor counts it.
+fn one_wake_past_the_session_limit_is_refused_retryably_and_wakes_later(
+    home: &mut ReadyReportHome,
+    lazy: &mut ReadyReportBoot,
+    model: &HeldModel,
+    members: usize,
+    limit_reason: &str,
+    met_at: &str,
+) {
+    let requests: Vec<(String, &str, Value)> = roster_identities(members)
+        .into_iter()
+        .map(|identity| {
+            (
+                format!("send-{identity}"),
+                "meta/send",
+                json!({ "identity": identity, "content": "wake", "track_turn": true }),
+            )
+        })
+        .collect();
+    let deliveries = lazy.call_all(&requests);
+    let status = lazy.call("status-refused", "meta/status", json!({}));
+    let mut looks = StatusLooks::default();
+    looks.record(Duration::ZERO, &status);
+
+    let mut refused = Vec::new();
+    let mut tickets = Vec::new();
+    for ((_, _, params), delivery) in requests.iter().zip(&deliveries) {
+        let identity = params["identity"].as_str().expect("an identity");
+        match (delivery.get("error"), ticket_of(delivery)) {
+            (Some(error), _) => refused.push((identity.to_string(), error.clone())),
+            (None, Some(ticket)) => tickets.push((identity.to_string(), ticket)),
+            (None, None) => panic!(
+                "{identity}: an accepted delivery names its turn: {delivery}\n{}",
+                kept_of_the_run(home, lazy, &requests, &deliveries, &looks)
+            ),
+        }
+    }
+    assert_eq!(
+        refused.len(),
+        1,
+        "one delivery more than the limit has places is refused: {refused:?}\n{}",
+        kept_of_the_run(home, lazy, &requests, &deliveries, &looks)
+    );
+    let (late, refusal) = refused.remove(0);
+    eprintln!("SESSION-LIMIT the delivery to the member past the limit was answered: {refusal}");
+    assert_eq!(
+        (
+            &refusal["code"],
+            &refusal["data"]["kind"],
+            &refusal["data"]["retryable"],
+            &refusal["data"]["identity"],
+        ),
+        (
+            &json!(-32052),
+            &json!("identity_wake_retryable"),
+            &json!(true),
+            &json!(late),
+        ),
+        "the delivery is refused retryably: {refusal}\n{}",
+        kept_of_the_run(home, lazy, &requests, &deliveries, &looks)
+    );
+    assert!(
+        status["result"].get("broken_members").is_none(),
+        "a member whose wake found no place is not broken: {status}\n{}",
+        kept_of_the_run(home, lazy, &requests, &deliveries, &looks)
+    );
+    let listed_broken = lazy.members_listed_broken();
+    assert!(
+        listed_broken.is_empty(),
+        "no member is listed broken: {listed_broken:?}"
+    );
+    let limit_lines = lazy.stderr_lines_with(limit_reason);
+    assert!(
+        limit_lines
+            .iter()
+            .any(|line| line.contains("WARN") && line.contains(met_at)),
+        "the gateway's log names the limit the wake met, in a warning that says where \
+         ({met_at:?}): {limit_lines:?}\n{}",
+        kept_of_the_run(home, lazy, &requests, &deliveries, &looks)
+    );
+
+    // The held turns end: every place is free again.
+    model.release();
+    for (identity, ticket) in &tickets {
+        let turn = lazy.call(
+            &format!("turn-{identity}"),
+            "meta/wait_for_turn",
+            json!({ "identity": identity, "ticket": ticket, "timeout_ms": 60_000 }),
+        );
+        assert_eq!(
+            turn["result"]["state"], "completed",
+            "{identity}: a held turn completes once the model answers: {turn}"
+        );
+    }
+
+    // The same delivery, sent again: accepted now, and its turn completes.
+    let again = lazy.call(
+        "send-again",
+        "meta/send",
+        json!({ "identity": late, "content": "wake", "track_turn": true }),
+    );
+    let ticket = ticket_of(&again).unwrap_or_else(|| {
+        panic!(
+            "{late}: the delivery sent again is accepted with its turn: {again}\n{}",
+            kept_of_the_run(home, lazy, &requests, &deliveries, &looks)
+        )
+    });
+    let turn = lazy.call(
+        "turn-again",
+        "meta/wait_for_turn",
+        json!({ "identity": late, "ticket": ticket, "timeout_ms": 60_000 }),
+    );
+    assert_eq!(
+        turn["result"]["state"], "completed",
+        "{late}: the turn of the delivery sent again completes: {turn}"
+    );
+    let counted = lazy.call(
+        "completion-again",
+        "meta/wait_for_completion",
+        json!({
+            "identity": late,
+            "after": again["result"]["completion_baseline"],
+            "timeout_ms": 60_000,
+        }),
+    );
+    eprintln!("SESSION-LIMIT the identity's completion wait after that turn answered: {counted}");
+    assert_eq!(
+        counted["result"]["outcome"], "completed",
+        "{late}: the identity's completion cursor counts the turn: {counted}"
+    );
+    let after = lazy.call("status-after", "meta/status", json!({}));
+    assert!(after["result"].get("broken_members").is_none(), "{after}");
+}
+
+/// A member whose first wake finds every place under the session limit taken
+/// is not broken. One member more than the stdio gateway's default limit
+/// admits is seated, and none of them has a session yet. All are sent to at
+/// once: the wakes of sixteen members take the limit's places, and the first
+/// create of the seventeenth is refused
+/// ([`one_wake_past_the_session_limit_is_refused_retryably_and_wakes_later`]).
+#[test]
+fn a_member_past_the_default_session_limit_is_refused_retryably_and_wakes_once_a_place_is_free() {
+    let members = DEFAULT_SESSION_LIMIT + 1;
+    let model = HeldModel::start();
+    let mut home = ReadyReportHome::new();
+    // No `max_sessions`: both boots run on the gateway's default.
+    home.boot_logging(
+        "init-sl1-seat",
+        members,
+        json!({}),
+        false,
+        None,
+        Some(&model),
+    )
+    .stop();
+    let mut lazy = home.boot_logging(
+        "init-sl1-lazy",
+        members,
+        json!({}),
+        false,
+        Some(WAKES_LOGGED),
+        Some(&model),
+    );
+    one_wake_past_the_session_limit_is_refused_retryably_and_wakes_later(
+        &mut home,
+        &mut lazy,
+        &model,
+        members,
+        DEFAULT_SESSION_LIMIT_REASON,
+        MET_AT_FIRST_CREATE,
+    );
+    lazy.stop();
+}
+
+/// The same for members that have a session already. Three members each run
+/// one turn, the gateway is stopped and started again, which leaves them
+/// dormant over their sessions, and all three are sent to at once at a limit
+/// of two. Two wakes resume their members and take both places; the resume
+/// of the third finds none
+/// ([`one_wake_past_the_session_limit_is_refused_retryably_and_wakes_later`]).
+#[test]
+fn a_member_with_a_session_woken_past_the_session_limit_is_refused_retryably_and_wakes_later() {
+    let model = HeldModel::start();
+    // The members' first turns are answered at once.
+    model.release();
+    let mut home = ReadyReportHome::new();
+    let mut first = home.boot_logging(
+        "init-sl3-first",
+        3,
+        json!({ "max_sessions": 2 }),
+        false,
+        None,
+        Some(&model),
+    );
+    for identity in roster_identities(3) {
+        let sent = first.call(
+            &format!("first-{identity}"),
+            "meta/send",
+            json!({ "identity": identity, "content": "first", "track_turn": true }),
+        );
+        let ticket = ticket_of(&sent)
+            .unwrap_or_else(|| panic!("{identity}: the first delivery names its turn: {sent}"));
+        let turn = first.call(
+            &format!("first-turn-{identity}"),
+            "meta/wait_for_turn",
+            json!({ "identity": identity, "ticket": ticket, "timeout_ms": 60_000 }),
+        );
+        assert_eq!(
+            turn["result"]["state"], "completed",
+            "{identity}: the first turn completes: {turn}"
+        );
+    }
+    first.stop();
+
+    // From here the model holds every answer.
+    model.hold();
+    let mut lazy = home.boot_logging(
+        "init-sl3-lazy",
+        3,
+        json!({ "max_sessions": 2 }),
+        false,
+        Some(WAKES_LOGGED),
+        Some(&model),
+    );
+    assert!(
+        lazy.settled.get("broken_members").is_none(),
+        "the default restore builds no member, so none is broken at ready: {}",
+        lazy.settled
+    );
+    one_wake_past_the_session_limit_is_refused_retryably_and_wakes_later(
+        &mut home,
+        &mut lazy,
+        &model,
+        3,
+        SESSION_LIMIT_REASON,
+        MET_AT_SESSION_RESUME,
+    );
+    lazy.stop();
+}
+
+/// What the sender of a turn is told when the turn of a member that is
+/// already live finds no place under the session limit. Three members are
+/// live and idle (each has run one turn), the limit is two, and the model
+/// holds every answer while all three are sent to at once. Two turns take
+/// the limit's two places. The third delivery is accepted like the other
+/// two, with its ticket; its turn is offered three times, finds no place
+/// each time, and is abandoned. Three answers are pinned:
+///
+/// - the delivery answers without an error and names its turn;
+/// - the ticket's wait settles `failed`, with the limit's sentence as its
+///   error;
+/// - the identity's completion wait, issued as soon as the delivery was
+///   answered, is told nothing and ends at its own deadline.
+///
+/// The member is not broken, and a turn sent to it once the held turns have
+/// ended completes.
+#[test]
+fn a_live_members_turn_past_the_session_limit_fails_its_ticket_and_the_identity_wait_times_out() {
+    let model = HeldModel::start();
+    // The members' first turns are answered at once.
+    model.release();
+    let mut home = ReadyReportHome::new();
+    home.boot_logging(
+        "init-sl2-seat",
+        3,
+        json!({ "max_sessions": 2 }),
+        false,
+        None,
+        Some(&model),
+    )
+    .stop();
+    let mut live = home.boot_logging(
+        "init-sl2-live",
+        3,
+        json!({ "max_sessions": 2 }),
+        false,
+        Some(WAKES_LOGGED),
+        Some(&model),
+    );
+
+    // Each member runs one turn, one after the other: all three are live
+    // and idle afterwards, and an idle member holds no place.
+    for identity in roster_identities(3) {
+        let first = live.call(
+            &format!("first-{identity}"),
+            "meta/send",
+            json!({ "identity": identity, "content": "first", "track_turn": true }),
+        );
+        let ticket = ticket_of(&first)
+            .unwrap_or_else(|| panic!("{identity}: the first delivery names its turn: {first}"));
+        let turn = live.call(
+            &format!("first-turn-{identity}"),
+            "meta/wait_for_turn",
+            json!({ "identity": identity, "ticket": ticket, "timeout_ms": 60_000 }),
+        );
+        assert_eq!(
+            turn["result"]["state"], "completed",
+            "{identity}: the first turn completes: {turn}"
+        );
+    }
+
+    // From here the model holds every answer: a turn that starts keeps its
+    // place until the row releases the model.
+    model.hold();
+    let requests: Vec<(String, &str, Value)> = roster_identities(3)
+        .into_iter()
+        .map(|identity| {
+            (
+                format!("send-{identity}"),
+                "meta/send",
+                json!({ "identity": identity, "content": "held", "track_turn": true }),
+            )
+        })
+        .collect();
+    let deliveries = live.call_all(&requests);
+    let looks = StatusLooks::default();
+
+    // The first answer: every delivery is accepted and names its turn.
+    let tickets: Vec<(String, String)> = requests
+        .iter()
+        .zip(&deliveries)
+        .map(|((_, _, params), delivery)| {
+            let identity = params["identity"].as_str().expect("an identity");
+            let ticket = ticket_of(delivery).unwrap_or_else(|| {
+                panic!(
+                    "{identity}: the delivery to a live member is accepted with its turn: \
+                     {delivery}\n{}",
+                    kept_of_the_run(&mut home, &mut live, &requests, &deliveries, &looks)
+                )
+            });
+            (identity.to_string(), ticket)
+        })
+        .collect();
+
+    // The third answer is asked for first, as soon as the deliveries are
+    // answered: the identity's completion wait from each delivery's baseline.
+    let waits: Vec<(String, &str, Value)> = requests
+        .iter()
+        .zip(&deliveries)
+        .map(|((_, _, params), delivery)| {
+            let identity = params["identity"].as_str().expect("an identity");
+            (
+                format!("completion-{identity}"),
+                "meta/wait_for_completion",
+                json!({
+                    "identity": identity,
+                    "after": delivery["result"]["completion_baseline"],
+                    "timeout_ms": 5_000,
+                }),
+            )
+        })
+        .collect();
+    let waited = live.call_all(&waits);
+
+    // The second answer: one turn failed for the limit, two are held.
+    let start = Instant::now();
+    let (late, ticket) = loop {
+        let failed: Vec<&(String, String)> = tickets
+            .iter()
+            .filter(|(identity, ticket)| {
+                let turn = live.call(
+                    &format!("turn-{identity}"),
+                    "meta/turn_result",
+                    json!({ "identity": identity, "ticket": ticket }),
+                );
+                turn["result"]["state"] == "failed"
+            })
+            .collect();
+        if let [(identity, ticket)] = failed.as_slice() {
+            break (identity.clone(), ticket.clone());
+        }
+        assert!(
+            failed.is_empty(),
+            "one turn finds no place, the other two hold the limit's places: {failed:?}\n{}",
+            kept_of_the_run(&mut home, &mut live, &requests, &deliveries, &looks)
+        );
+        assert!(
+            start.elapsed() < BACKSTOP,
+            "no turn was reported failed\n{}",
+            kept_of_the_run(&mut home, &mut live, &requests, &deliveries, &looks)
+        );
+        thread::sleep(Duration::from_millis(100));
+    };
+    let turn = live.call(
+        "turn-abandoned",
+        "meta/wait_for_turn",
+        json!({ "identity": late, "ticket": ticket, "timeout_ms": 30_000 }),
+    );
+    eprintln!("SESSION-LIMIT the ticket of the turn that found no place answered: {turn}");
+    assert_eq!(
+        (&turn["result"]["state"], &turn["result"]["wait"]),
+        (&json!("failed"), &json!("settled")),
+        "{late}: the ticket's wait settles failed: {turn}"
+    );
+    let error = turn["result"]["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("was abandoned") && error.contains(SESSION_LIMIT_REASON),
+        "{late}: the failed turn's error is the limit's sentence: {turn}"
+    );
+
+    let wait = requests
+        .iter()
+        .zip(&waited)
+        .find(|((_, _, params), _)| params["identity"] == late.as_str())
+        .map(|(_, wait)| wait)
+        .expect("the abandoned member's completion wait");
+    eprintln!("SESSION-LIMIT the identity's completion wait of that member answered: {wait}");
+    assert_eq!(
+        wait["result"]["outcome"], "timed_out",
+        "{late}: the identity's completion wait is told nothing: {wait}"
+    );
+
+    let status = live.call("status-abandoned", "meta/status", json!({}));
+    assert!(
+        status["result"].get("broken_members").is_none(),
+        "a live member whose turn found no place is not broken: {status}"
+    );
+    assert!(
+        !live.stderr_lines_with("MaxAttemptsExhausted").is_empty(),
+        "the gateway warns of the abandoned input\n{}",
+        kept_of_the_run(&mut home, &mut live, &requests, &deliveries, &looks)
+    );
+
+    // The held turns end, and the member whose turn was abandoned runs the
+    // next turn sent to it.
+    model.release();
+    for (identity, ticket) in tickets.iter().filter(|(identity, _)| *identity != late) {
+        let turn = live.call(
+            &format!("held-turn-{identity}"),
+            "meta/wait_for_turn",
+            json!({ "identity": identity, "ticket": ticket, "timeout_ms": 60_000 }),
+        );
+        assert_eq!(
+            turn["result"]["state"], "completed",
+            "{identity}: a held turn completes once the model answers: {turn}"
+        );
+    }
+    let next = live.call(
+        "send-next",
+        "meta/send",
+        json!({ "identity": late, "content": "next", "track_turn": true }),
+    );
+    let ticket = ticket_of(&next)
+        .unwrap_or_else(|| panic!("{late}: the next delivery names its turn: {next}"));
+    let turn = live.call(
+        "turn-next",
+        "meta/wait_for_turn",
+        json!({ "identity": late, "ticket": ticket, "timeout_ms": 60_000 }),
+    );
+    assert_eq!(
+        turn["result"]["state"], "completed",
+        "{late}: the next turn completes: {turn}"
+    );
+    live.stop();
 }
 
 /// The ready-time warning names at most `READY_LOG_NAMED_MEMBERS` members

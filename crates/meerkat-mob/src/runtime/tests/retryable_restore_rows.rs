@@ -1230,6 +1230,99 @@ async fn a_wake_whose_durable_provision_meets_an_unavailable_store_ends_retryabl
     );
 }
 
+/// A wake whose provision finds every place under the session limit taken
+/// (the build of its durable session is refused for the limit) ends for a
+/// retry: the member is dormant again, never broken, and once a place is
+/// free its next wake in the same process builds it. The member is not
+/// recorded broken for it, so the refused wake says so where its host reads
+/// it: one warning that names the member, the cause and the limit.
+///
+/// A current-thread runtime, so the actor's warning reaches this thread's
+/// capture.
+#[tokio::test]
+async fn a_wake_whose_durable_provision_meets_the_session_limit_ends_retryable_and_its_retry_resumes()
+ {
+    // A second registered dispatch keeps callsite interest per thread.
+    let _anchor = tracing::Dispatch::new(tracing_subscriber::Registry::default());
+    let (resumed, service, member, session) = restarted_with_a_dormant_worker().await;
+    service
+        .set_create_session_failure_error(&session, session_limit_refusal)
+        .await;
+
+    let (warnings, capture) = capture_warnings();
+    let first = wake_and_read(&resumed, &service, &member).await;
+    drop(capture);
+    service.clear_create_session_failure(&session).await;
+
+    first
+        .assert_retryable_and_resumed_by_the_next_wake(&resumed, &service, &member)
+        .await;
+    let warnings = warnings.lock().expect("captured warnings lock");
+    let warned = warnings
+        .iter()
+        .filter(|fields| {
+            field(fields, "tracing.level") == Some("WARN")
+                && field(fields, "agent_identity") == Some(member.as_str())
+                && field(fields, "cause") == Some("RestoreUnavailable")
+                && field(fields, "reason")
+                    .is_some_and(|reason| reason.contains("Max sessions reached (1/1)"))
+        })
+        .count();
+    assert_eq!(
+        warned, 1,
+        "the refused wake writes one warning that names the member, the cause \
+         (RestoreUnavailable) and the limit; the warnings and errors of the wake: {warnings:?}"
+    );
+}
+
+/// An eager start restores its members as it starts. A member whose durable
+/// session the service refuses for its session limit is recorded broken by
+/// that start, as before, with the limit in its reason: every member a
+/// start builds keeps its place until its first run, so the limit does not
+/// clear while the start goes on. The start itself answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_eager_start_whose_durable_provision_meets_the_session_limit_records_the_member_broken()
+{
+    let (service, storage, member, session) =
+        seat_member_with_provider_params_then_crash(false).await;
+    service
+        .set_create_session_failure_error(&session, session_limit_refusal)
+        .await;
+
+    let resumed = tokio::time::timeout(
+        ROW_STEP,
+        Box::pin(
+            MobBuilder::for_resume(storage)
+                .with_session_service(service.clone())
+                .with_member_restore_policy(MemberRestorePolicy::Eager)
+                .resume(),
+        ),
+    )
+    .await
+    .expect("the start answers")
+    .expect("the start succeeds");
+    assert_eq!(
+        resumed.status().await.expect("the started mob answers"),
+        MobState::Running
+    );
+    let status = resumed
+        .member_status(&member)
+        .await
+        .expect("the member's status");
+    assert_eq!(
+        status.status,
+        crate::runtime::handle::MobMemberStatus::Broken,
+        "a start records a member past the session limit broken: {status:?}"
+    );
+    assert!(
+        status
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("Max sessions reached (1/1)")),
+        "the member's failure names the limit: {status:?}"
+    );
+}
+
 /// A wake whose provision is refused because another runtime owner hosts
 /// the member's session breaks the member, as before: only that owner
 /// letting go clears it, and the member's later wakes answer the recorded

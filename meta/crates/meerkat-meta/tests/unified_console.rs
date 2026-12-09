@@ -2972,17 +2972,17 @@ comms = true
         })
         .await;
     }
-    // Every session-bearing console event and every identity query asks for
-    // the session's history to be read again, and the reads of one session
-    // run one at a time: after a read the next one waits four times as long
-    // as that read took, five seconds at most, and up to thirty when the
-    // console log changed under a read and it has to be made again. What the
-    // last turn left can therefore land that long after the turn's last
-    // event, however fast the host is. So the timeline is read until it
-    // holds what is written last: the saved reply of each turn, which a read
-    // of the history writes after everything else of that turn, and with
-    // live events each turn's live terminal, which may be stored after the
-    // saved reply.
+    // Every console event that ends a stretch of a session's work and every
+    // identity query asks for the session's history to be read again, and
+    // the reads of one session run one at a time: after a read the next one
+    // waits four times as long as that read took, five seconds at most, and
+    // longer when the console log changed under a read and it has to be made
+    // again. What the last turn left can therefore land that long after the
+    // turn's last event, however fast the host is. So the timeline is read
+    // until it holds what is written last: the saved reply of each turn,
+    // which a read of the history writes after the turn's other messages,
+    // and with live events each turn's live terminal, which may be stored
+    // after the saved reply.
     let frames = wait_for_timeline(
         &app,
         TOOL_STEP_MEMBER,

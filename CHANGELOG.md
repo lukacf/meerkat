@@ -705,6 +705,63 @@ them.
     (stored state that cannot be decoded, for one) and every other resume
     refusal.
 
+- A wake that answers a caller and finds every place under the session
+  limit taken no longer breaks its member, and the limit's refusal is typed.
+  For hosts of mobs, and for Rust embedders that matched the refusal.
+  - A session service admits `max_sessions` sessions with live work at a
+    time: a session being created, a first turn that waits to start, a turn
+    that runs or has been admitted. Up to 0.9.21 a seated member whose wake
+    met that limit was recorded broken, as after a failed restore, and
+    stayed broken although the limit clears as soon as such work ends. Now
+    a wake that answers a caller ends retryable there, for a member the mob
+    owes no boot work: a host's or a peer's delivery, or a call that asks
+    for the member itself (`MobHandle::ensure_member_live`, the revival of
+    a member that a host's call finds not live, a peer message that is to
+    leave from the member). The caller is refused
+    (`MobError::MemberWakeRefused` with `resume_gate_unavailable`; a peer
+    sender is told `peer_wake_refused` with that kind and
+    `retryable: true`), nothing of a delivery is accepted or queued, and
+    the member stays dormant and not broken. The caller asks again: a later
+    wake builds the member once a place is free. This holds wherever the
+    wake gets the member's session: created at the wake (a seat's first
+    wake, a member recreated on a new session) or resumed from the session
+    the member already has. Each refused wake writes one WARN line to the
+    host's log with the member, the cause and `Max sessions reached`.
+  - A start is unchanged, and so is every wake the mob opens or owes
+    itself, with one exception below. A member that a start's restore
+    pass, the lift of a stopped mob, the retry of owed boot work or the
+    wiring of a placed peer cannot build for the limit is recorded broken,
+    with `Max sessions reached` in its reason, and so is a member that owes
+    boot work when a caller wakes it first. Such work answers no caller, so
+    the mob itself would repeat it for as long as the limit held, and every
+    member a start builds keeps its place until its first run.
+  - The exception: right after a start, the mob recovers a member the
+    start left out because its runtime registration needed a reload, and
+    it wakes that member as a host would. Past the limit the member is
+    left dormant until its next delivery, where it was recorded broken.
+    Nothing repeats that wake, and its warning names the member and the
+    limit.
+  - One case ends broken although its caller was told to ask again: a
+    member that is wired to a member placed on a member host. The refused
+    wake itself leaves the mob owing that member a wake, and that one wake
+    of the mob's own records the member broken while the limit holds.
+  - A turn of a member that is already live is unchanged. It is accepted,
+    offered three times, and when no place is free it ends failed; a caller
+    that holds the turn is told `turn abandoned: Max sessions reached
+    (<taken>/<limit>)`.
+  - The refusal is `SessionError::session_limit_reached`, a
+    `SessionError::FailedWithData` whose data is
+    `{"kind": "session_limit_reached", "active": <taken>, "max_sessions":
+    <limit>}`, read with `SessionError::is_session_limit_reached()`. It was
+    `SessionError::Agent(AgentError::InternalError(..))`: a Rust host that
+    matched that variant matches the reader now. Every code is the one the
+    refusal had: `SessionError::code()` is `AGENT_ERROR`, JSON-RPC answers
+    `-32603`, the wire error envelope and the browser runtime's envelope
+    say `AGENT_ERROR`. JSON-RPC and the browser runtime now carry the data
+    with it. Its message is `Max sessions reached (<taken>/<limit>)` and no
+    longer begins `agent error: Internal error: `; a failed turn's text
+    names it without `Internal error: `.
+
 - **A tool's definition is built once, not at every listing of the
   tools.** A session's tools are listed several times for each tool call
   (to resolve the call's plan, to validate it and to route it) and once for
@@ -943,6 +1000,13 @@ them.
   The job, which runs on a push or a dispatch only, now has 90 minutes. CI
   only.
 
+- A push's `Integration tests` and `Closure tests` jobs get longer limits:
+  the integration job 150 minutes on a push or a dispatch (was 110; a pull
+  request keeps 30) and both waves of the closure tests 180 (was 120),
+  after `Integration tests (connect-console-composition)` was cancelled at
+  110 minutes in the second its tests had passed and the two Connect
+  closure-test rows reached 107 to 115 minutes of 120. CI only.
+
 - A mob that is stopped or completed keeps its actor when a bound member host
   declares another capability record. Every status answer of a member host
   declares the host's whole capability record, and a mob asks each of its
@@ -1077,6 +1141,24 @@ them.
   when that end is delivered or when its own wait ends, where before it gave
   up on that end a quarter of a second after the helper was gone.
 
+- A `delegate` that returns its helper's result with the helper's end still
+  under way (`helper: "end_pending"`) no longer waits for the record of the
+  call. That record is appended to the mob's log through the mob's own
+  queue, and a mob that is slow to retire a helper can be slow to take it:
+  the call waited for it after its own wait had ended, so a record that took
+  longer than the call's bound turned the finished result into a timeout of
+  the call. The result is now returned first and the record is written after
+  it; a record that cannot be written is one warning that names the helper
+  and the operation. The same result says whether the caller can reach the
+  helper with the member tools from what the host's member tool audience
+  said when the helper was seated, where it asked again about a helper that
+  could have left its roster. A deployment that configures nothing sees a
+  pending result sooner when its mob is slow, and nothing else. For Rust
+  callers, `DelegationExecutionOutcome::helper_hidden_from_caller()` carries
+  the audience's answer, and a retirement that returns in the instant the
+  caller's wait ends is part of the outcome (`helper_retirement()` answers
+  `Retired` or `Failed`) where it was neither in the outcome nor in the log.
+
 - Replaying the same `RecoverRosterMemberRetiring` signal now leaves the
   complete member state and topology epoch unchanged. The first recovery
   still marks the member retiring and advances the epoch once. This corrects
@@ -1116,6 +1198,31 @@ them.
   done anything fails with "changed during explicit-resume repoint" and
   has changed nothing, where the other call used to wait behind the
   repoint.
+
+- A mob that holds a member on a member host can be stopped and resumed by
+  the process that placed the member. A long-running controlling process (a
+  gateway, an RPC server, an SDK host) that stopped and resumed a mob with a
+  member placed on a host since that process started got an error for the
+  resume ("restore: placed member '<id>' has incompatible machine state
+  marker None", a `SharedLifecycleFailure` in Rust), and for every later
+  stop and resume in that process. The mob ran all the same, but a caller
+  that reads the resume's answer took the resume as failed. Each `rkat`
+  command is a process of its own and did not meet it, nor did a controlling
+  process that had restarted since the spawn. `meerkat-mob`: the resume
+  restores each placed member's operation binding, and that restore took
+  only a member the controlling process had recovered at its start, or one
+  that was retiring. A member the running process placed is now taken as
+  the active member it is. By source the check is in every release that
+  has member hosts (read at the tags 0.9.0, 0.9.10, 0.9.19 and 0.9.21); it
+  was run on this tree only. A resume after the revoke of a host that still
+  held a member answered the same error for the same reason, and answers
+  `Ok` now. Such a member keeps its seat until it is retired: the revoke's
+  report names it under `released_members` and the revoke does not unseat
+  it, so it reads active after the resume, as it does after the revoke in a
+  mob that keeps running. Work sent to it is refused at once, today with an
+  internal error that names a machine rejection and not yet with a typed
+  refusal, and a retire of it goes through without its host. See
+  [Multi-Host Placement](docs/guides/mobs.mdx#multi-host-placement).
 
 - A failed hosted mob create now cleans up a written creation or, if that
   cleanup fails, quarantines the retained store for this process. Through the
@@ -1246,8 +1353,8 @@ them.
   not asked, and the mob and its binding stay as they were. Free its host
   by destroying the mob, or by resetting the mob and revoking the host
   then. A mob whose journal already holds a revoke after its completion,
-  written by 0.9.21, is still refused at its start, and nothing here frees
-  it: its host quarantines that mob (`mob_quarantined`, class
+  written by an earlier release, is still refused at its start, and nothing
+  here frees it: its host quarantines that mob (`mob_quarantined`, class
   `resume_refused`) and loads its other mobs, a Meta gateway whose own mob
   it is does not start, and every call that names the mob, a destroy
   included, is answered that refusal. Its host has carried the revoke out
@@ -2063,6 +2170,30 @@ them.
   now names the record and the mob. A record that does not say which mob
   it belongs to fails every list of its table as before, since it may be
   a run of the mob that asks, and is named. No stored form changes.
+
+- A host store call no longer loses its scopes to one failed re-acquire
+  when nothing of its batch was sent. A store call checks the lease before
+  it changes memory, and its commit checks once more before its first
+  batch. When the writer stopped in between (a renew failed, or its window
+  ran out), that last check joined the re-acquire in flight, and when that
+  one attempt did not grant, the commit failed and its scopes were
+  poisoned: they refused every later call until the realm was opened
+  again, although the writer resumed at its next attempt, one renew
+  interval later. A store whose acquire can answer `Unavailable` once
+  before it grants lost a scope at such a stop every time. The commit now
+  waits at that check. It goes on, under the new token, as soon as a
+  re-acquire resumes the writer, and checks again once per renew interval
+  until then, for at most the commit retry budget
+  (`SpiRealmConfig::commit_retry_budget`, 30 s by default). A writer still
+  stopped when that time ends fails the commit and poisons its scopes as
+  before, and another writer found meanwhile ends the wait at the commit's
+  next check. While it waits the commit holds its scopes and counts as a
+  slow commit, so a read across sessions does not hold the other sessions'
+  calls back behind it; a write that Core fences with a mob's identity
+  scope backs off for as long as a commit that holds that scope waits. The
+  checks a call makes before it changes memory are unchanged: a stopped
+  writer refuses the call there with nothing changed, and a run waits and
+  writes again as before. No stored form and no trait changes.
 
 - A voice request whose worker ends without an answer is no longer dropped
   without a word. A worker's turn can end with an empty last reply once one

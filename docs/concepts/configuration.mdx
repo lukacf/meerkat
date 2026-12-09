@@ -456,6 +456,16 @@ does not consume the limit. RPC, REST, and MCP snapshot this value when their
 session service builds its admission semaphore. Changing config does not resize
 an already-running service; rebuild or restart it to apply the new limit.
 
+A request the service refuses for the limit creates nothing and runs nothing,
+and the same request can succeed once work in flight has ended. Its message
+is `Max sessions reached (<taken>/<limit>)`. From 0.9.22 the refusal is typed:
+its data is `{"kind": "session_limit_reached", "active": <taken>,
+"max_sessions": <limit>}`, which JSON-RPC answers as `error.data`, and a Rust
+host reads it with `SessionError::is_session_limit_reached()`. The codes are
+the ones the refusal had before (JSON-RPC `-32603`, `AGENT_ERROR` where a
+surface names a session error code); the message no longer begins with
+`agent error: Internal error: `.
+
 ## HTML Presentation Defaults
 
 HTML rendering is surface-requested. The `Config` schema accepts a default

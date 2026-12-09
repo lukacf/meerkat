@@ -781,6 +781,39 @@ describe("WorkGraph panel, the Graph's cards when an item is opened", () => {
   });
 });
 
+describe("WorkGraph panel, a runtime with and without a WorkGraph", () => {
+  const NOT_SET_UP = "WorkGraph isn't set up on this runtime";
+  const mounted = (snapshot: WorkGraphPanelData) => <WorkGraphPanel data={snapshot} canManage={false} onRefresh={() => {}} />;
+  const without = () => data({ items: [], edges: [], readyItemIds: [], unavailable: true });
+  /// What rendering the same panel again threw: React refuses a panel that
+  /// calls another number of hooks than it did before.
+  const rendersAgain = (view: View, snapshot: WorkGraphPanelData) => {
+    try {
+      view.rerender(mounted(snapshot));
+      return "nothing thrown";
+    } catch (error) {
+      return String((error as Error).message);
+    }
+  };
+
+  beforeEach(() => {
+    // React reports the same failure on the console before it throws.
+    vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+
+  it("stays one panel when its runtime turns out to have no WorkGraph, and when one that has follows", () => {
+    const view = render(mounted(data()));
+    rest(view);
+    expect(view.container.textContent?.includes("Ship the release")).toBe(true);
+    // The read answers that this runtime runs no WorkGraph service.
+    expect(rendersAgain(view, without())).toBe("nothing thrown");
+    expect(view.container.textContent?.includes(NOT_SET_UP)).toBe(true);
+    // The person picks a runtime that has one.
+    expect(rendersAgain(view, data())).toBe("nothing thrown");
+    expect(view.container.textContent?.includes("Ship the release")).toBe(true);
+  });
+});
+
 describe("WorkGraph panel navigation", () => {
   it("opens a finished item another panel links to although finished items are hidden", () => {
     const done = vi.fn();

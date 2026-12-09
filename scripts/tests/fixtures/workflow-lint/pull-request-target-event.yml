@@ -1,0 +1,16 @@
+# Workflow lint fixture: the workflow is started by `pull_request_target`.
+# GitHub blocks that event by default in a public repository that has no
+# Actions policy allowing it: each run then ends as a startup failure with no
+# job, so the workflow never does anything.
+# Expected finding: event "pull_request_target" starts no workflow here.
+name: Blocked event
+on:
+  pull_request_target:
+    types:
+      - opened
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Build
+        run: echo build

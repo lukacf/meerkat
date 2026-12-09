@@ -23,6 +23,7 @@
 //! - a value cannot equal its successor when a conjunct bounds it below u64::MAX;
 //! - congruence of pure record/map projections and set membership, with
 //!   strict/tolerant map-read agreement only at a known-present key;
+//! - extracting a known Some payload and strict-order irreflexivity;
 //! - helper calls inlined with capture-avoiding substitution;
 //! - the lowered `m.get_cloned(k)` option view, rewritten to membership plus
 //!   the stored value;
@@ -146,6 +147,20 @@
 //! A separate bounded-successor rule removes three playback checker gaps: both
 //! arms explicitly bound the previous segment below u64::MAX. This leaves 215
 //! baseline entries, without changing any runtime guard or invariant.
+//! Three supersession pairs then name the existing terminal-worker invariant:
+//! a recorded terminal excludes Running and StartAuthorized. The original
+//! guards establish its quantified domain, and both exclusions are required.
+//! Eleven remote-turn replay pairs similarly use the existing custody-set
+//! partition, instantiated only after their guards prove domain membership.
+//! Eleven placed-completion pairs use the existing partition and sequence
+//! invariants with the same domain-membership requirement. They remain
+//! baseline entries. Twenty-five placed-kickoff pairs similarly use existing
+//! custody or retained-correlation invariants. This leaves 95 attributed and
+//! 120 unproven, 215 total; no undeclared phase exclusion is assumed.
+//! Known-Some payload extraction and strict-order irreflexivity then remove
+//! fifteen supervisor epoch checker gaps: a matched epoch cannot also be
+//! stale or advanced. The baseline becomes 200 (95 attributed, 105 unproven).
+//! No absent-option default, runtime guard or declared invariant changes.
 //!
 //! Follow-up (0.9.22): triage the remaining `unproven-1811` entries (a checker
 //! gap, an undeclared invariant, or an overlap outside the explored bounds),
@@ -582,10 +597,11 @@ fn scalar_boolean_atom(expr: &Expr) -> bool {
 /// Equal terms form equivalence classes. A class cannot contain distinct
 /// literals, and a disequality cannot relate two members of the same class.
 fn equality_facts_conflict(facts: &[Expr]) -> bool {
-    // Only these pure projections participate. In particular, never enter a
+    // Only these pure constructors and projections participate. Never enter a
     // quantifier body or make a record/map equal from equal projected values.
     fn arguments(value: &Expr) -> Vec<&Expr> {
         match value {
+            Expr::Some(inner) => vec![inner],
             Expr::FieldAccess { base, .. } => vec![base],
             Expr::MapGet { map, key }
             | Expr::MapValue { map, key }
@@ -596,6 +612,7 @@ fn equality_facts_conflict(facts: &[Expr]) -> bool {
     }
     fn same_function(a: &Expr, b: &Expr) -> bool {
         match (a, b) {
+            (Expr::Some(_), Expr::Some(_)) => true,
             (Expr::FieldAccess { field: a, .. }, Expr::FieldAccess { field: b, .. }) => a == b,
             (Expr::MapGet { .. }, Expr::MapGet { .. })
             | (Expr::MapValue { .. }, Expr::MapValue { .. })
@@ -642,7 +659,7 @@ fn equality_facts_conflict(facts: &[Expr]) -> bool {
     // Register disequality-only projections before closing congruence, and
     // preserve a Boolean predicate's polarity as an equality to true/false.
     for fact in facts {
-        if let Expr::Eq(a, b) | Expr::Neq(a, b) = fact {
+        if let Some((_, a, b)) = relation(fact) {
             term(&mut terms, &mut parents, a);
             term(&mut terms, &mut parents, b);
         } else if let Some((predicate, _)) = boolean_fact(fact) {
@@ -730,6 +747,36 @@ fn equality_facts_conflict(facts: &[Expr]) -> bool {
                 }
             }
         }
+        // A known Some(payload) has that payload at its "value" projection.
+        // Tolerant reads of None still imply nothing. The constructor must
+        // be equal to this read's owner in the current conjunction; a Some
+        // in a skipped branch, another owner or a quantifier is insufficient.
+        for (read, args) in &projections {
+            let (Expr::MapGet { key, .. } | Expr::MapValue { key, .. }) = terms[*read] else {
+                continue;
+            };
+            if **key != Expr::String("value".into()) {
+                continue;
+            }
+            for (some, expression) in terms.iter().enumerate() {
+                let Expr::Some(payload) = expression else {
+                    continue;
+                };
+                if root(&mut parents, args[0]) != root(&mut parents, some) {
+                    continue;
+                }
+                let payload = terms
+                    .iter()
+                    .position(|term| **term == **payload)
+                    .expect("registered Some payload");
+                let read = root(&mut parents, *read);
+                let payload = root(&mut parents, payload);
+                if read != payload {
+                    parents[read] = payload;
+                    changed = true;
+                }
+            }
+        }
         // Every successful pass merges classes, so nested projections reach
         // a finite fixed point. Equal results never imply equal arguments.
         if !changed {
@@ -737,6 +784,16 @@ fn equality_facts_conflict(facts: &[Expr]) -> bool {
         }
     }
     for fact in facts {
+        // Strict order is irreflexive, including after substituting equal
+        // option payloads. No transitivity, arithmetic or absent-key value
+        // is assumed by this rule.
+        if let Some(("lt", a, b)) = relation(fact) {
+            let a = term(&mut terms, &mut parents, a);
+            let b = term(&mut terms, &mut parents, b);
+            if root(&mut parents, a) == root(&mut parents, b) {
+                return true;
+            }
+        }
         if let Expr::Neq(a, b) = fact {
             let a = term(&mut terms, &mut parents, a);
             let b = term(&mut terms, &mut parents, b);
@@ -2033,16 +2090,12 @@ MeerkatMachine Attached input:ObserveSupervisorRotation ObserveSupervisorRotatio
 MeerkatMachine Attached input:ObserveSupervisorRotation ObserveSupervisorRotationPreviousRevokePendingAttached ObserveSupervisorRotationRejectedAttached unproven-1811
 MeerkatMachine Attached input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalDeniedAttached RequestFiniteSwitchTurnScopedConflictAttached unproven-1811
 MeerkatMachine Attached input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalUnavailableAttached RequestFiniteSwitchTurnScopedConflictAttached unproven-1811
-MeerkatMachine Attached input:ResolveSupervisorAuthorizeAdmission ResolveSupervisorAuthorizeAdmissionIdempotentAckAttached ResolveSupervisorAuthorizeAdmissionProceedAttached unproven-1811
-MeerkatMachine Attached input:ResolveSupervisorAuthorizeAdmission ResolveSupervisorAuthorizeAdmissionIdempotentAckAttached ResolveSupervisorAuthorizeAdmissionStaleSupervisorAttached unproven-1811
 MeerkatMachine Attached input:RevokeLiveChannelCloseCustody RevokeLiveChannelCloseCustodyAttached RevokeLiveChannelCloseCustodyClosedReplayAttached unproven-1811
-MeerkatMachine Attached input:SubmitSupervisorRotation SubmitSupervisorRotationAdoptCurrentAttached SubmitSupervisorRotationNewAttached unproven-1811
-MeerkatMachine Attached input:SubmitSupervisorRotation SubmitSupervisorRotationAdoptCurrentAttached SubmitSupervisorRotationPersistRejectedAttached unproven-1811
 MeerkatMachine Attached input:SubmitSupervisorRotation SubmitSupervisorRotationExistingCompletedAttached SubmitSupervisorRotationExistingPendingAttached unproven-1811
 MeerkatMachine Attached input:SubmitSupervisorRotation SubmitSupervisorRotationExistingCompletedAttached SubmitSupervisorRotationUnavailableAttached unproven-1811
 MeerkatMachine Attached input:SubmitSupervisorRotation SubmitSupervisorRotationExistingPendingAttached SubmitSupervisorRotationExistingRejectedAttached unproven-1811
 MeerkatMachine Attached input:SubmitSupervisorRotation SubmitSupervisorRotationExistingRejectedAttached SubmitSupervisorRotationUnavailableAttached unproven-1811
-MeerkatMachine Attached input:SupersedeLiveInteraction SupersedeLiveInteractionWithDelegationCancellationAttached SupersedeLiveInteractionWithoutDelegationCancellationAttached unproven-1811
+MeerkatMachine Attached input:SupersedeLiveInteraction SupersedeLiveInteractionWithDelegationCancellationAttached SupersedeLiveInteractionWithoutDelegationCancellationAttached invariant:live_delegation_terminal_is_worker_bound
 MeerkatMachine Destroyed input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedDestroyed ObserveSupervisorRotationNextPublishPendingDestroyed unproven-1811
 MeerkatMachine Destroyed input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedDestroyed ObserveSupervisorRotationNotFoundDestroyed unproven-1811
 MeerkatMachine Destroyed input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedDestroyed ObserveSupervisorRotationPreviousRevokePendingDestroyed unproven-1811
@@ -2051,7 +2104,6 @@ MeerkatMachine Destroyed input:ObserveSupervisorRotation ObserveSupervisorRotati
 MeerkatMachine Destroyed input:ObserveSupervisorRotation ObserveSupervisorRotationNotFoundDestroyed ObserveSupervisorRotationPreviousRevokePendingDestroyed unproven-1811
 MeerkatMachine Destroyed input:ObserveSupervisorRotation ObserveSupervisorRotationNotFoundDestroyed ObserveSupervisorRotationRejectedDestroyed unproven-1811
 MeerkatMachine Destroyed input:ObserveSupervisorRotation ObserveSupervisorRotationPreviousRevokePendingDestroyed ObserveSupervisorRotationRejectedDestroyed unproven-1811
-MeerkatMachine Destroyed input:ResolveSupervisorAuthorizeAdmission ResolveSupervisorAuthorizeAdmissionIdempotentAckDestroyed ResolveSupervisorAuthorizeAdmissionStaleSupervisorDestroyed unproven-1811
 MeerkatMachine Destroyed input:SubmitSupervisorRotation SubmitSupervisorRotationExistingCompletedDestroyed SubmitSupervisorRotationExistingPendingDestroyed unproven-1811
 MeerkatMachine Destroyed input:SubmitSupervisorRotation SubmitSupervisorRotationExistingCompletedDestroyed SubmitSupervisorRotationUnavailableDestroyed unproven-1811
 MeerkatMachine Destroyed input:SubmitSupervisorRotation SubmitSupervisorRotationExistingPendingDestroyed SubmitSupervisorRotationExistingRejectedDestroyed unproven-1811
@@ -2073,16 +2125,12 @@ MeerkatMachine Idle input:ObserveSupervisorRotation ObserveSupervisorRotationNot
 MeerkatMachine Idle input:ObserveSupervisorRotation ObserveSupervisorRotationPreviousRevokePendingIdle ObserveSupervisorRotationRejectedIdle unproven-1811
 MeerkatMachine Idle input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalDeniedIdle RequestFiniteSwitchTurnScopedConflictIdle unproven-1811
 MeerkatMachine Idle input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalUnavailableIdle RequestFiniteSwitchTurnScopedConflictIdle unproven-1811
-MeerkatMachine Idle input:ResolveSupervisorAuthorizeAdmission ResolveSupervisorAuthorizeAdmissionIdempotentAckIdle ResolveSupervisorAuthorizeAdmissionProceedIdle unproven-1811
-MeerkatMachine Idle input:ResolveSupervisorAuthorizeAdmission ResolveSupervisorAuthorizeAdmissionIdempotentAckIdle ResolveSupervisorAuthorizeAdmissionStaleSupervisorIdle unproven-1811
 MeerkatMachine Idle input:RevokeLiveChannelCloseCustody RevokeLiveChannelCloseCustodyClosedReplayIdle RevokeLiveChannelCloseCustodyIdle unproven-1811
-MeerkatMachine Idle input:SubmitSupervisorRotation SubmitSupervisorRotationAdoptCurrentIdle SubmitSupervisorRotationNewIdle unproven-1811
-MeerkatMachine Idle input:SubmitSupervisorRotation SubmitSupervisorRotationAdoptCurrentIdle SubmitSupervisorRotationPersistRejectedIdle unproven-1811
 MeerkatMachine Idle input:SubmitSupervisorRotation SubmitSupervisorRotationExistingCompletedIdle SubmitSupervisorRotationExistingPendingIdle unproven-1811
 MeerkatMachine Idle input:SubmitSupervisorRotation SubmitSupervisorRotationExistingCompletedIdle SubmitSupervisorRotationUnavailableIdle unproven-1811
 MeerkatMachine Idle input:SubmitSupervisorRotation SubmitSupervisorRotationExistingPendingIdle SubmitSupervisorRotationExistingRejectedIdle unproven-1811
 MeerkatMachine Idle input:SubmitSupervisorRotation SubmitSupervisorRotationExistingRejectedIdle SubmitSupervisorRotationUnavailableIdle unproven-1811
-MeerkatMachine Idle input:SupersedeLiveInteraction SupersedeLiveInteractionWithDelegationCancellationIdle SupersedeLiveInteractionWithoutDelegationCancellationIdle unproven-1811
+MeerkatMachine Idle input:SupersedeLiveInteraction SupersedeLiveInteractionWithDelegationCancellationIdle SupersedeLiveInteractionWithoutDelegationCancellationIdle invariant:live_delegation_terminal_is_worker_bound
 MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedRetired ObserveSupervisorRotationNextPublishPendingRetired unproven-1811
 MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedRetired ObserveSupervisorRotationNotFoundRetired unproven-1811
 MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedRetired ObserveSupervisorRotationPreviousRevokePendingRetired unproven-1811
@@ -2091,7 +2139,6 @@ MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotation
 MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotationNotFoundRetired ObserveSupervisorRotationPreviousRevokePendingRetired unproven-1811
 MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotationNotFoundRetired ObserveSupervisorRotationRejectedRetired unproven-1811
 MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotationPreviousRevokePendingRetired ObserveSupervisorRotationRejectedRetired unproven-1811
-MeerkatMachine Retired input:ResolveSupervisorAuthorizeAdmission ResolveSupervisorAuthorizeAdmissionIdempotentAckRetired ResolveSupervisorAuthorizeAdmissionStaleSupervisorRetired unproven-1811
 MeerkatMachine Retired input:SubmitSupervisorRotation SubmitSupervisorRotationExistingCompletedRetired SubmitSupervisorRotationExistingPendingRetired unproven-1811
 MeerkatMachine Retired input:SubmitSupervisorRotation SubmitSupervisorRotationExistingCompletedRetired SubmitSupervisorRotationUnavailableRetired unproven-1811
 MeerkatMachine Retired input:SubmitSupervisorRotation SubmitSupervisorRotationExistingPendingRetired SubmitSupervisorRotationExistingRejectedRetired unproven-1811
@@ -2113,16 +2160,12 @@ MeerkatMachine Running input:ObserveSupervisorRotation ObserveSupervisorRotation
 MeerkatMachine Running input:ObserveSupervisorRotation ObserveSupervisorRotationPreviousRevokePendingRunning ObserveSupervisorRotationRejectedRunning unproven-1811
 MeerkatMachine Running input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalDeniedRunning RequestFiniteSwitchTurnScopedConflictRunning unproven-1811
 MeerkatMachine Running input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalUnavailableRunning RequestFiniteSwitchTurnScopedConflictRunning unproven-1811
-MeerkatMachine Running input:ResolveSupervisorAuthorizeAdmission ResolveSupervisorAuthorizeAdmissionIdempotentAckRunning ResolveSupervisorAuthorizeAdmissionProceedRunning unproven-1811
-MeerkatMachine Running input:ResolveSupervisorAuthorizeAdmission ResolveSupervisorAuthorizeAdmissionIdempotentAckRunning ResolveSupervisorAuthorizeAdmissionStaleSupervisorRunning unproven-1811
 MeerkatMachine Running input:RevokeLiveChannelCloseCustody RevokeLiveChannelCloseCustodyClosedReplayRunning RevokeLiveChannelCloseCustodyRunning unproven-1811
-MeerkatMachine Running input:SubmitSupervisorRotation SubmitSupervisorRotationAdoptCurrentRunning SubmitSupervisorRotationNewRunning unproven-1811
-MeerkatMachine Running input:SubmitSupervisorRotation SubmitSupervisorRotationAdoptCurrentRunning SubmitSupervisorRotationPersistRejectedRunning unproven-1811
 MeerkatMachine Running input:SubmitSupervisorRotation SubmitSupervisorRotationExistingCompletedRunning SubmitSupervisorRotationExistingPendingRunning unproven-1811
 MeerkatMachine Running input:SubmitSupervisorRotation SubmitSupervisorRotationExistingCompletedRunning SubmitSupervisorRotationUnavailableRunning unproven-1811
 MeerkatMachine Running input:SubmitSupervisorRotation SubmitSupervisorRotationExistingPendingRunning SubmitSupervisorRotationExistingRejectedRunning unproven-1811
 MeerkatMachine Running input:SubmitSupervisorRotation SubmitSupervisorRotationExistingRejectedRunning SubmitSupervisorRotationUnavailableRunning unproven-1811
-MeerkatMachine Running input:SupersedeLiveInteraction SupersedeLiveInteractionWithDelegationCancellationRunning SupersedeLiveInteractionWithoutDelegationCancellationRunning unproven-1811
+MeerkatMachine Running input:SupersedeLiveInteraction SupersedeLiveInteractionWithDelegationCancellationRunning SupersedeLiveInteractionWithoutDelegationCancellationRunning invariant:live_delegation_terminal_is_worker_bound
 MeerkatMachine Stopped input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedStopped ObserveSupervisorRotationNextPublishPendingStopped unproven-1811
 MeerkatMachine Stopped input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedStopped ObserveSupervisorRotationNotFoundStopped unproven-1811
 MeerkatMachine Stopped input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedStopped ObserveSupervisorRotationPreviousRevokePendingStopped unproven-1811
@@ -2131,75 +2174,74 @@ MeerkatMachine Stopped input:ObserveSupervisorRotation ObserveSupervisorRotation
 MeerkatMachine Stopped input:ObserveSupervisorRotation ObserveSupervisorRotationNotFoundStopped ObserveSupervisorRotationPreviousRevokePendingStopped unproven-1811
 MeerkatMachine Stopped input:ObserveSupervisorRotation ObserveSupervisorRotationNotFoundStopped ObserveSupervisorRotationRejectedStopped unproven-1811
 MeerkatMachine Stopped input:ObserveSupervisorRotation ObserveSupervisorRotationPreviousRevokePendingStopped ObserveSupervisorRotationRejectedStopped unproven-1811
-MeerkatMachine Stopped input:ResolveSupervisorAuthorizeAdmission ResolveSupervisorAuthorizeAdmissionIdempotentAckStopped ResolveSupervisorAuthorizeAdmissionStaleSupervisorStopped unproven-1811
 MeerkatMachine Stopped input:SubmitSupervisorRotation SubmitSupervisorRotationExistingCompletedStopped SubmitSupervisorRotationExistingPendingStopped unproven-1811
 MeerkatMachine Stopped input:SubmitSupervisorRotation SubmitSupervisorRotationExistingCompletedStopped SubmitSupervisorRotationUnavailableStopped unproven-1811
 MeerkatMachine Stopped input:SubmitSupervisorRotation SubmitSupervisorRotationExistingPendingStopped SubmitSupervisorRotationExistingRejectedStopped unproven-1811
 MeerkatMachine Stopped input:SubmitSupervisorRotation SubmitSupervisorRotationExistingRejectedStopped SubmitSupervisorRotationUnavailableStopped unproven-1811
-MobMachine Completed input:CommitRemoteTurnOutcome CommitRemoteTurnOutcomePendingCompleted CommitRemoteTurnOutcomeReplayCompleted unproven-1811
-MobMachine Completed input:RecordPlacedCompletionObligation RecordPlacedCompletionObligationPendingReplayCompleted RecordPlacedCompletionObligationResolvedReplayCompleted unproven-1811
+MobMachine Completed input:CommitRemoteTurnOutcome CommitRemoteTurnOutcomePendingCompleted CommitRemoteTurnOutcomeReplayCompleted invariant:remote_turn_custody_sets_are_pairwise_disjoint
+MobMachine Completed input:RecordPlacedCompletionObligation RecordPlacedCompletionObligationPendingReplayCompleted RecordPlacedCompletionObligationResolvedReplayCompleted invariant:placed_completion_custody_is_well_partitioned
 MobMachine Completed input:RejectPlacedKickoffBeforeAdmission RejectPlacedKickoffBeforeAdmissionAfterCancellationCompleted RejectPlacedKickoffBeforeAdmissionFreshCompleted unproven-1811
-MobMachine Completed input:RequestPlacedCompletionCancellation RequestPlacedCompletionCancellationReplayCompleted RequestPlacedCompletionCancellationTerminalReplayCompleted unproven-1811
-MobMachine Completed input:ResolvePlacedCompletionOutcome ResolvePlacedCompletionOutcomePendingCompleted ResolvePlacedCompletionOutcomeReplayCompleted unproven-1811
+MobMachine Completed input:RequestPlacedCompletionCancellation RequestPlacedCompletionCancellationReplayCompleted RequestPlacedCompletionCancellationTerminalReplayCompleted invariant:placed_completion_custody_is_well_partitioned
+MobMachine Completed input:ResolvePlacedCompletionOutcome ResolvePlacedCompletionOutcomePendingCompleted ResolvePlacedCompletionOutcomeReplayCompleted invariant:placed_completion_custody_is_well_partitioned
 MobMachine Completed input:ResolvePlacedKickoffCallbackPending ResolvePlacedKickoffCallbackPendingAfterCancellationCompleted ResolvePlacedKickoffCallbackPendingFreshCompleted unproven-1811
-MobMachine Completed input:ResolvePlacedKickoffCallbackPending ResolvePlacedKickoffCallbackPendingAfterCancellationCompleted ResolvePlacedKickoffCallbackPendingReplayCompleted unproven-1811
-MobMachine Completed input:ResolvePlacedKickoffCallbackPending ResolvePlacedKickoffCallbackPendingFreshCompleted ResolvePlacedKickoffCallbackPendingReplayCompleted unproven-1811
-MobMachine Completed input:ResolvePlacedKickoffCancelled ResolvePlacedKickoffCancelledFreshCompleted ResolvePlacedKickoffCancelledReplayCompleted unproven-1811
+MobMachine Completed input:ResolvePlacedKickoffCallbackPending ResolvePlacedKickoffCallbackPendingAfterCancellationCompleted ResolvePlacedKickoffCallbackPendingReplayCompleted invariant:placed_kickoff_custody_sets_are_disjoint
+MobMachine Completed input:ResolvePlacedKickoffCallbackPending ResolvePlacedKickoffCallbackPendingFreshCompleted ResolvePlacedKickoffCallbackPendingReplayCompleted invariant:placed_kickoff_custody_sets_are_disjoint
+MobMachine Completed input:ResolvePlacedKickoffCancelled ResolvePlacedKickoffCancelledFreshCompleted ResolvePlacedKickoffCancelledReplayCompleted invariant:placed_kickoff_custody_sets_are_disjoint
 MobMachine Completed input:ResolvePlacedKickoffFailed ResolvePlacedKickoffFailedAfterCancellationCompleted ResolvePlacedKickoffFailedFreshCompleted unproven-1811
-MobMachine Completed input:ResolvePlacedKickoffFailed ResolvePlacedKickoffFailedAfterCancellationCompleted ResolvePlacedKickoffFailedReplayCompleted unproven-1811
-MobMachine Completed input:ResolvePlacedKickoffFailed ResolvePlacedKickoffFailedFreshCompleted ResolvePlacedKickoffFailedReplayCompleted unproven-1811
+MobMachine Completed input:ResolvePlacedKickoffFailed ResolvePlacedKickoffFailedAfterCancellationCompleted ResolvePlacedKickoffFailedReplayCompleted invariant:placed_kickoff_custody_sets_are_disjoint
+MobMachine Completed input:ResolvePlacedKickoffFailed ResolvePlacedKickoffFailedFreshCompleted ResolvePlacedKickoffFailedReplayCompleted invariant:placed_kickoff_custody_sets_are_disjoint
 MobMachine Completed input:ResolvePlacedKickoffStarted ResolvePlacedKickoffStartedAfterCancellationCompleted ResolvePlacedKickoffStartedFreshCompleted unproven-1811
-MobMachine Completed input:ResolvePlacedKickoffStarted ResolvePlacedKickoffStartedAfterCancellationCompleted ResolvePlacedKickoffStartedReplayCompleted unproven-1811
-MobMachine Completed input:ResolvePlacedKickoffStarted ResolvePlacedKickoffStartedFreshCompleted ResolvePlacedKickoffStartedReplayCompleted unproven-1811
-MobMachine Completed input:ResolveRemoteTurnObligation ResolveRemoteTurnObligationCommittedCompleted ResolveRemoteTurnObligationReplayCompleted unproven-1811
-MobMachine Completed input:StartPlacedKickoff StartPlacedKickoffPendingReplayCompleted StartPlacedKickoffResolvedReplayCompleted unproven-1811
-MobMachine Destroyed input:CommitRemoteTurnOutcome CommitRemoteTurnOutcomePendingDestroyed CommitRemoteTurnOutcomeReplayDestroyed unproven-1811
-MobMachine Destroyed input:ResolveRemoteTurnObligation ResolveRemoteTurnObligationCommittedDestroyed ResolveRemoteTurnObligationReplayDestroyed unproven-1811
-MobMachine Running input:CommitRemoteTurnOutcome CommitRemoteTurnOutcomePendingRunning CommitRemoteTurnOutcomeReplayRunning unproven-1811
+MobMachine Completed input:ResolvePlacedKickoffStarted ResolvePlacedKickoffStartedAfterCancellationCompleted ResolvePlacedKickoffStartedReplayCompleted invariant:placed_kickoff_custody_sets_are_disjoint
+MobMachine Completed input:ResolvePlacedKickoffStarted ResolvePlacedKickoffStartedFreshCompleted ResolvePlacedKickoffStartedReplayCompleted invariant:placed_kickoff_custody_sets_are_disjoint
+MobMachine Completed input:ResolveRemoteTurnObligation ResolveRemoteTurnObligationCommittedCompleted ResolveRemoteTurnObligationReplayCompleted invariant:remote_turn_custody_sets_are_pairwise_disjoint
+MobMachine Completed input:StartPlacedKickoff StartPlacedKickoffPendingReplayCompleted StartPlacedKickoffResolvedReplayCompleted invariant:placed_kickoff_custody_sets_are_disjoint
+MobMachine Destroyed input:CommitRemoteTurnOutcome CommitRemoteTurnOutcomePendingDestroyed CommitRemoteTurnOutcomeReplayDestroyed invariant:remote_turn_custody_sets_are_pairwise_disjoint
+MobMachine Destroyed input:ResolveRemoteTurnObligation ResolveRemoteTurnObligationCommittedDestroyed ResolveRemoteTurnObligationReplayDestroyed invariant:remote_turn_custody_sets_are_pairwise_disjoint
+MobMachine Running input:CommitRemoteTurnOutcome CommitRemoteTurnOutcomePendingRunning CommitRemoteTurnOutcomeReplayRunning invariant:remote_turn_custody_sets_are_pairwise_disjoint
 MobMachine Running input:KickoffMarkStarting KickoffMarkStarting KickoffMarkStartingReplayRunning unproven-1811
-MobMachine Running input:RecordPlacedCompletionObligation RecordPlacedCompletionObligationFresh RecordPlacedCompletionObligationPendingReplayRunning unproven-1811
-MobMachine Running input:RecordPlacedCompletionObligation RecordPlacedCompletionObligationFresh RecordPlacedCompletionObligationResolvedReplayRunning unproven-1811
-MobMachine Running input:RecordPlacedCompletionObligation RecordPlacedCompletionObligationPendingReplayRunning RecordPlacedCompletionObligationResolvedReplayRunning unproven-1811
-MobMachine Running input:RecordRemoteTurnObligation RecordRemoteTurnObligationCommittedReplay RecordRemoteTurnObligationPendingReplay unproven-1811
-MobMachine Running input:RecordRemoteTurnObligation RecordRemoteTurnObligationCommittedReplay RecordRemoteTurnObligationResolvedReplay unproven-1811
-MobMachine Running input:RecordRemoteTurnObligation RecordRemoteTurnObligationPendingReplay RecordRemoteTurnObligationResolvedReplay unproven-1811
+MobMachine Running input:RecordPlacedCompletionObligation RecordPlacedCompletionObligationFresh RecordPlacedCompletionObligationPendingReplayRunning invariant:placed_completion_sequences_are_bounded
+MobMachine Running input:RecordPlacedCompletionObligation RecordPlacedCompletionObligationFresh RecordPlacedCompletionObligationResolvedReplayRunning invariant:placed_completion_sequences_are_bounded
+MobMachine Running input:RecordPlacedCompletionObligation RecordPlacedCompletionObligationPendingReplayRunning RecordPlacedCompletionObligationResolvedReplayRunning invariant:placed_completion_custody_is_well_partitioned
+MobMachine Running input:RecordRemoteTurnObligation RecordRemoteTurnObligationCommittedReplay RecordRemoteTurnObligationPendingReplay invariant:remote_turn_custody_sets_are_pairwise_disjoint
+MobMachine Running input:RecordRemoteTurnObligation RecordRemoteTurnObligationCommittedReplay RecordRemoteTurnObligationResolvedReplay invariant:remote_turn_custody_sets_are_pairwise_disjoint
+MobMachine Running input:RecordRemoteTurnObligation RecordRemoteTurnObligationPendingReplay RecordRemoteTurnObligationResolvedReplay invariant:remote_turn_custody_sets_are_pairwise_disjoint
 MobMachine Running input:RejectPlacedKickoffBeforeAdmission RejectPlacedKickoffBeforeAdmissionAfterCancellationRunning RejectPlacedKickoffBeforeAdmissionFreshRunning unproven-1811
-MobMachine Running input:RequestPlacedCompletionCancellation RequestPlacedCompletionCancellationReplayRunning RequestPlacedCompletionCancellationTerminalReplayRunning unproven-1811
-MobMachine Running input:ResolvePlacedCompletionOutcome ResolvePlacedCompletionOutcomePendingRunning ResolvePlacedCompletionOutcomeReplayRunning unproven-1811
+MobMachine Running input:RequestPlacedCompletionCancellation RequestPlacedCompletionCancellationReplayRunning RequestPlacedCompletionCancellationTerminalReplayRunning invariant:placed_completion_custody_is_well_partitioned
+MobMachine Running input:ResolvePlacedCompletionOutcome ResolvePlacedCompletionOutcomePendingRunning ResolvePlacedCompletionOutcomeReplayRunning invariant:placed_completion_custody_is_well_partitioned
 MobMachine Running input:ResolvePlacedKickoffCallbackPending ResolvePlacedKickoffCallbackPendingAfterCancellationRunning ResolvePlacedKickoffCallbackPendingFreshRunning unproven-1811
-MobMachine Running input:ResolvePlacedKickoffCallbackPending ResolvePlacedKickoffCallbackPendingAfterCancellationRunning ResolvePlacedKickoffCallbackPendingReplayRunning unproven-1811
-MobMachine Running input:ResolvePlacedKickoffCallbackPending ResolvePlacedKickoffCallbackPendingFreshRunning ResolvePlacedKickoffCallbackPendingReplayRunning unproven-1811
-MobMachine Running input:ResolvePlacedKickoffCancelled ResolvePlacedKickoffCancelledFreshRunning ResolvePlacedKickoffCancelledReplayRunning unproven-1811
+MobMachine Running input:ResolvePlacedKickoffCallbackPending ResolvePlacedKickoffCallbackPendingAfterCancellationRunning ResolvePlacedKickoffCallbackPendingReplayRunning invariant:placed_kickoff_custody_sets_are_disjoint
+MobMachine Running input:ResolvePlacedKickoffCallbackPending ResolvePlacedKickoffCallbackPendingFreshRunning ResolvePlacedKickoffCallbackPendingReplayRunning invariant:placed_kickoff_custody_sets_are_disjoint
+MobMachine Running input:ResolvePlacedKickoffCancelled ResolvePlacedKickoffCancelledFreshRunning ResolvePlacedKickoffCancelledReplayRunning invariant:placed_kickoff_custody_sets_are_disjoint
 MobMachine Running input:ResolvePlacedKickoffFailed ResolvePlacedKickoffFailedAfterCancellationRunning ResolvePlacedKickoffFailedFreshRunning unproven-1811
-MobMachine Running input:ResolvePlacedKickoffFailed ResolvePlacedKickoffFailedAfterCancellationRunning ResolvePlacedKickoffFailedReplayRunning unproven-1811
-MobMachine Running input:ResolvePlacedKickoffFailed ResolvePlacedKickoffFailedFreshRunning ResolvePlacedKickoffFailedReplayRunning unproven-1811
+MobMachine Running input:ResolvePlacedKickoffFailed ResolvePlacedKickoffFailedAfterCancellationRunning ResolvePlacedKickoffFailedReplayRunning invariant:placed_kickoff_custody_sets_are_disjoint
+MobMachine Running input:ResolvePlacedKickoffFailed ResolvePlacedKickoffFailedFreshRunning ResolvePlacedKickoffFailedReplayRunning invariant:placed_kickoff_custody_sets_are_disjoint
 MobMachine Running input:ResolvePlacedKickoffStarted ResolvePlacedKickoffStartedAfterCancellationRunning ResolvePlacedKickoffStartedFreshRunning unproven-1811
-MobMachine Running input:ResolvePlacedKickoffStarted ResolvePlacedKickoffStartedAfterCancellationRunning ResolvePlacedKickoffStartedReplayRunning unproven-1811
-MobMachine Running input:ResolvePlacedKickoffStarted ResolvePlacedKickoffStartedFreshRunning ResolvePlacedKickoffStartedReplayRunning unproven-1811
-MobMachine Running input:ResolveRemoteTurnObligation ResolveRemoteTurnObligationCommittedRunning ResolveRemoteTurnObligationReplayRunning unproven-1811
+MobMachine Running input:ResolvePlacedKickoffStarted ResolvePlacedKickoffStartedAfterCancellationRunning ResolvePlacedKickoffStartedReplayRunning invariant:placed_kickoff_custody_sets_are_disjoint
+MobMachine Running input:ResolvePlacedKickoffStarted ResolvePlacedKickoffStartedFreshRunning ResolvePlacedKickoffStartedReplayRunning invariant:placed_kickoff_custody_sets_are_disjoint
+MobMachine Running input:ResolveRemoteTurnObligation ResolveRemoteTurnObligationCommittedRunning ResolveRemoteTurnObligationReplayRunning invariant:remote_turn_custody_sets_are_pairwise_disjoint
 MobMachine Running input:Retire RetireRemoteConfirmedRevokedRunning RetireRemoteReleasingRunning unproven-1811
-MobMachine Running input:StartPlacedKickoff StartPlacedKickoffFinalReplayRunning StartPlacedKickoffFresh unproven-1811
-MobMachine Running input:StartPlacedKickoff StartPlacedKickoffPendingReplayRunning StartPlacedKickoffResolvedReplayRunning unproven-1811
+MobMachine Running input:StartPlacedKickoff StartPlacedKickoffFinalReplayRunning StartPlacedKickoffFresh invariant:retained_placed_kickoff_correlations_are_injective_and_live
+MobMachine Running input:StartPlacedKickoff StartPlacedKickoffPendingReplayRunning StartPlacedKickoffResolvedReplayRunning invariant:placed_kickoff_custody_sets_are_disjoint
 MobMachine Running signal:AdmitDestroyMemberRetire AdmitDestroyMemberRetireConfirmedRevokedRunning AdmitDestroyMemberRetireRemoteRunning unproven-1811
 MobMachine Running signal:RetireMember RetireMemberRemote RetireMemberRemoteConfirmedRevoked unproven-1811
-MobMachine Stopped input:CommitRemoteTurnOutcome CommitRemoteTurnOutcomePendingStopped CommitRemoteTurnOutcomeReplayStopped unproven-1811
-MobMachine Stopped input:RecordPlacedCompletionObligation RecordPlacedCompletionObligationPendingReplayStopped RecordPlacedCompletionObligationResolvedReplayStopped unproven-1811
+MobMachine Stopped input:CommitRemoteTurnOutcome CommitRemoteTurnOutcomePendingStopped CommitRemoteTurnOutcomeReplayStopped invariant:remote_turn_custody_sets_are_pairwise_disjoint
+MobMachine Stopped input:RecordPlacedCompletionObligation RecordPlacedCompletionObligationPendingReplayStopped RecordPlacedCompletionObligationResolvedReplayStopped invariant:placed_completion_custody_is_well_partitioned
 MobMachine Stopped input:RejectPlacedKickoffBeforeAdmission RejectPlacedKickoffBeforeAdmissionAfterCancellationStopped RejectPlacedKickoffBeforeAdmissionFreshStopped unproven-1811
-MobMachine Stopped input:RequestPlacedCompletionCancellation RequestPlacedCompletionCancellationReplayStopped RequestPlacedCompletionCancellationTerminalReplayStopped unproven-1811
-MobMachine Stopped input:ResolvePlacedCompletionOutcome ResolvePlacedCompletionOutcomePendingStopped ResolvePlacedCompletionOutcomeReplayStopped unproven-1811
+MobMachine Stopped input:RequestPlacedCompletionCancellation RequestPlacedCompletionCancellationReplayStopped RequestPlacedCompletionCancellationTerminalReplayStopped invariant:placed_completion_custody_is_well_partitioned
+MobMachine Stopped input:ResolvePlacedCompletionOutcome ResolvePlacedCompletionOutcomePendingStopped ResolvePlacedCompletionOutcomeReplayStopped invariant:placed_completion_custody_is_well_partitioned
 MobMachine Stopped input:ResolvePlacedKickoffCallbackPending ResolvePlacedKickoffCallbackPendingAfterCancellationStopped ResolvePlacedKickoffCallbackPendingFreshStopped unproven-1811
-MobMachine Stopped input:ResolvePlacedKickoffCallbackPending ResolvePlacedKickoffCallbackPendingAfterCancellationStopped ResolvePlacedKickoffCallbackPendingReplayStopped unproven-1811
-MobMachine Stopped input:ResolvePlacedKickoffCallbackPending ResolvePlacedKickoffCallbackPendingFreshStopped ResolvePlacedKickoffCallbackPendingReplayStopped unproven-1811
-MobMachine Stopped input:ResolvePlacedKickoffCancelled ResolvePlacedKickoffCancelledFreshStopped ResolvePlacedKickoffCancelledReplayStopped unproven-1811
+MobMachine Stopped input:ResolvePlacedKickoffCallbackPending ResolvePlacedKickoffCallbackPendingAfterCancellationStopped ResolvePlacedKickoffCallbackPendingReplayStopped invariant:placed_kickoff_custody_sets_are_disjoint
+MobMachine Stopped input:ResolvePlacedKickoffCallbackPending ResolvePlacedKickoffCallbackPendingFreshStopped ResolvePlacedKickoffCallbackPendingReplayStopped invariant:placed_kickoff_custody_sets_are_disjoint
+MobMachine Stopped input:ResolvePlacedKickoffCancelled ResolvePlacedKickoffCancelledFreshStopped ResolvePlacedKickoffCancelledReplayStopped invariant:placed_kickoff_custody_sets_are_disjoint
 MobMachine Stopped input:ResolvePlacedKickoffFailed ResolvePlacedKickoffFailedAfterCancellationStopped ResolvePlacedKickoffFailedFreshStopped unproven-1811
-MobMachine Stopped input:ResolvePlacedKickoffFailed ResolvePlacedKickoffFailedAfterCancellationStopped ResolvePlacedKickoffFailedReplayStopped unproven-1811
-MobMachine Stopped input:ResolvePlacedKickoffFailed ResolvePlacedKickoffFailedFreshStopped ResolvePlacedKickoffFailedReplayStopped unproven-1811
+MobMachine Stopped input:ResolvePlacedKickoffFailed ResolvePlacedKickoffFailedAfterCancellationStopped ResolvePlacedKickoffFailedReplayStopped invariant:placed_kickoff_custody_sets_are_disjoint
+MobMachine Stopped input:ResolvePlacedKickoffFailed ResolvePlacedKickoffFailedFreshStopped ResolvePlacedKickoffFailedReplayStopped invariant:placed_kickoff_custody_sets_are_disjoint
 MobMachine Stopped input:ResolvePlacedKickoffStarted ResolvePlacedKickoffStartedAfterCancellationStopped ResolvePlacedKickoffStartedFreshStopped unproven-1811
-MobMachine Stopped input:ResolvePlacedKickoffStarted ResolvePlacedKickoffStartedAfterCancellationStopped ResolvePlacedKickoffStartedReplayStopped unproven-1811
-MobMachine Stopped input:ResolvePlacedKickoffStarted ResolvePlacedKickoffStartedFreshStopped ResolvePlacedKickoffStartedReplayStopped unproven-1811
-MobMachine Stopped input:ResolveRemoteTurnObligation ResolveRemoteTurnObligationCommittedStopped ResolveRemoteTurnObligationReplayStopped unproven-1811
+MobMachine Stopped input:ResolvePlacedKickoffStarted ResolvePlacedKickoffStartedAfterCancellationStopped ResolvePlacedKickoffStartedReplayStopped invariant:placed_kickoff_custody_sets_are_disjoint
+MobMachine Stopped input:ResolvePlacedKickoffStarted ResolvePlacedKickoffStartedFreshStopped ResolvePlacedKickoffStartedReplayStopped invariant:placed_kickoff_custody_sets_are_disjoint
+MobMachine Stopped input:ResolveRemoteTurnObligation ResolveRemoteTurnObligationCommittedStopped ResolveRemoteTurnObligationReplayStopped invariant:remote_turn_custody_sets_are_pairwise_disjoint
 MobMachine Stopped input:Retire RetireRemoteConfirmedRevokedStopped RetireRemoteReleasingStopped unproven-1811
-MobMachine Stopped input:StartPlacedKickoff StartPlacedKickoffPendingReplayStopped StartPlacedKickoffResolvedReplayStopped unproven-1811
+MobMachine Stopped input:StartPlacedKickoff StartPlacedKickoffPendingReplayStopped StartPlacedKickoffResolvedReplayStopped invariant:placed_kickoff_custody_sets_are_disjoint
 MobMachine Stopped signal:AdmitDestroyMemberRetire AdmitDestroyMemberRetireConfirmedRevokedStopped AdmitDestroyMemberRetireRemoteStopped unproven-1811
 RuntimeDeliveryMachine Active input:FinishDeliveryRecipients FinishSettledDeliveryRecipients ObserveFinishedDeliveryRecipients invariant:recipient_groups_pass_only_after_every_recipient_settles
 RuntimeDeliveryMachine Active input:SettleRefusedDelivery ObserveAlreadyRefusedDelivery SettleRefusedDeliveryAtCursor invariant:refused_deliveries_are_committed_and_passed
@@ -3489,3 +3531,16 @@ mod live_context_invariant_controls;
 
 #[path = "transition_arm_exclusivity/bounded_successor_controls.rs"]
 mod bounded_successor_controls;
+
+#[path = "transition_arm_exclusivity/live_supersession_controls.rs"]
+mod live_supersession_controls;
+
+#[path = "transition_arm_exclusivity/placed_completion_custody_controls.rs"]
+mod placed_completion_custody_controls;
+#[path = "transition_arm_exclusivity/placed_kickoff_custody_controls.rs"]
+mod placed_kickoff_custody_controls;
+#[path = "transition_arm_exclusivity/remote_turn_custody_controls.rs"]
+mod remote_turn_custody_controls;
+
+#[path = "transition_arm_exclusivity/present_option_controls.rs"]
+mod present_option_controls;

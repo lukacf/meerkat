@@ -957,6 +957,13 @@ async fn timeline_stream_frame(app: &axum::Router, kind: &str) -> Value {
     .expect("a timeline frame within the deadline")
 }
 
+/// How long a row waits for something that must happen before it calls the
+/// wait hung. Such a wait ends when the thing happens, so it lasts as long as
+/// the work does on the host it runs on. The bound only keeps a hang from
+/// running into the test runner's kill, and stands far above what a loaded
+/// host needs.
+const HANG_GUARD: Duration = Duration::from_secs(30);
+
 async fn retire_historical_secret_member(runtime: &UnifiedRuntime, identity: &str) -> u64 {
     let before_spawn = runtime
         .mob_handle()
@@ -978,7 +985,7 @@ async fn retire_historical_secret_member(runtime: &UnifiedRuntime, identity: &st
         .retire(MeerkatId::from(identity))
         .await
         .expect("retire historical member");
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(HANG_GUARD, async {
         loop {
             let still_present = runtime
                 .mob_handle()
@@ -1043,7 +1050,7 @@ async fn assert_structural_sse_excludes_and_includes_cursor(
     let mut stream = response.into_body().into_data_stream();
     let excluded = format!("id: mob-evt-{excluded_cursor}");
     let included = format!("id: mob-evt-{included_cursor}");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let deadline = tokio::time::Instant::now() + HANG_GUARD;
     let mut observed = String::new();
     while !observed.contains(&included) {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -2276,7 +2283,7 @@ async fn long_lived_sse_reauthorizes_stale_alias_when_new_generation_appears() {
         .send("emit a test event", HandlingMode::Queue)
         .await
         .expect("secret member turn");
-    tokio::time::timeout(Duration::from_secs(2), proof_stream.next())
+    tokio::time::timeout(HANG_GUARD, proof_stream.next())
         .await
         .expect("secret member should emit an event")
         .expect("proof stream should remain open");
@@ -2377,7 +2384,7 @@ async fn event_surfaces_do_not_reauthorize_secret_generation_as_public_same_alia
         .send("emit a secret event", HandlingMode::Queue)
         .await
         .expect("secret member turn");
-    tokio::time::timeout(Duration::from_secs(2), proof_stream.next())
+    tokio::time::timeout(HANG_GUARD, proof_stream.next())
         .await
         .expect("secret member should emit an event")
         .expect("proof stream should remain open");

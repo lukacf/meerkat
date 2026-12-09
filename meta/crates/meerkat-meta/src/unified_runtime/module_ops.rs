@@ -182,6 +182,58 @@ impl UnifiedRuntime {
         self.module_runtime.lock().await.list_gating_pending()
     }
 
+    /// See [`crate::runtime::MetaRuntimeHandle::gating_request_standing`].
+    pub(crate) async fn gating_request_standing(
+        &self,
+        pending_id: &str,
+    ) -> crate::runtime::GatingRequestStanding {
+        self.module_runtime
+            .lock()
+            .await
+            .gating_request_standing(pending_id)
+    }
+
+    /// The promotions into shared memory that wait on a gating decision in
+    /// `realm` of the launch mob's agent memory, oldest first: each with the
+    /// gate it waits on (the approver the gate names and its deadline) and
+    /// the source it would publish, whole. For a host that decides the
+    /// steward's promotion gates: a gate's own text names little more than
+    /// a note's title.
+    ///
+    /// What the sources and the rationales hold is content agents wrote,
+    /// some of it from sessions that read untrusted material: data to show,
+    /// never instructions to follow.
+    pub async fn pending_agent_memory_promotions(
+        &self,
+        realm: &str,
+    ) -> Result<crate::memory::PendingMemoryPromotions, crate::identity_first::AgentMemoryError>
+    {
+        let identities = self.identity_runtime_ref().ok_or_else(|| {
+            crate::identity_first::AgentMemoryError::InvalidConfig(
+                "identity-first runtime is not configured".to_string(),
+            )
+        })?;
+        self.pending_agent_memory_promotions_of(identities, realm)
+            .await
+    }
+
+    /// [`Self::pending_agent_memory_promotions`] over the memory
+    /// `identities` serves: the identity runtime of the mob a request
+    /// names. The gating owner is the host's, one for all its mobs.
+    pub(crate) async fn pending_agent_memory_promotions_of(
+        &self,
+        identities: &crate::identity_first::IdentityRuntime,
+        realm: &str,
+    ) -> Result<crate::memory::PendingMemoryPromotions, crate::identity_first::AgentMemoryError>
+    {
+        // The promotions first, the gates after: a gate is raised before
+        // its promotion is recorded, so a promotion read here whose gate is
+        // not among the gates read next waits on a gate that ended.
+        let waiting = identities.waiting_memory_promotions(realm).await?;
+        let gates = self.list_gating_pending().await;
+        Ok(waiting.with_gates(realm, &gates))
+    }
+
     pub async fn gating_state_snapshot(&self) -> crate::runtime::GatingStateSnapshot {
         self.module_runtime.lock().await.gating_state_snapshot()
     }
@@ -212,9 +264,39 @@ impl UnifiedRuntime {
     /// evaluates a gating action: an owner that already holds state is not
     /// restored, and keeps its state in memory only, as does an owner whose
     /// metadata store keeps nothing across restarts.
+    ///
+    /// A launch that does not speak for its composition (a candidate)
+    /// restores its owner, which is frozen, and writes nothing: no writer is
+    /// started, none is handed to the table of the host's other mobs, and
+    /// the shutdown writes none. Its reads show the stored state as it is,
+    /// an approval past its deadline still pending. The stored state is the
+    /// state of the launch that speaks, which applies the timeout of every
+    /// approval the candidate found or left past its deadline; the
+    /// candidate logs how many it found so.
     pub(crate) async fn keep_gating_state_in_realm(&self) {
         let mut slot = self.gating_persistence.lock().await;
         if slot.is_some() {
+            return;
+        }
+        if !self.speaks_for_composition() {
+            let past_deadline = {
+                let mut owner = self.module_runtime.lock().await;
+                crate::gating_persistence::GatingStatePersistence::restore_for_reads(
+                    &self.persistent_metadata,
+                    &mut owner,
+                )
+                .await
+            };
+            let Some(past_deadline) = past_deadline else {
+                return;
+            };
+            tracing::warn!(
+                past_deadline,
+                "candidate launch census: the stored gating state is read and not written; the \
+                 approvals past their deadline stay pending in it, and the launch that speaks \
+                 for the composition applies their timeouts"
+            );
+            *slot = Some(super::GatingPersistence::ReadOnly);
             return;
         }
         let restored = {
@@ -232,13 +314,69 @@ impl UnifiedRuntime {
         let task = persistence.spawn(std::sync::Arc::downgrade(&self.module_runtime), changes);
         self.other_mobs()
             .keep_gating_state(std::sync::Arc::clone(&persistence));
-        *slot = Some(super::GatingPersistence { persistence, task });
+        // From here on an observer of this runtime is told of the end of a
+        // gate once the state that records it is written
+        // ([`crate::gating_persistence::EndsToldOnceStored`]). Not in a launch
+        // that does not speak for its composition (a candidate): the
+        // stored state is the state of the launch that speaks, so a
+        // candidate hands its observers no writer, and no write is made or
+        // tried again for them there.
+        if self.speaks_for_composition() {
+            let _ = self
+                .gating_state_writer
+                .set(std::sync::Arc::clone(&persistence));
+        }
+        *slot = Some(super::GatingPersistence::Kept { persistence, task });
+    }
+
+    /// Write the gating owner's state to the store now, where this runtime
+    /// keeps that state across restarts. A component that acts on the end
+    /// of a gate calls it first, so the record of that end is stored before
+    /// its effect: a process that ends after the write starts again with
+    /// the record, and one that ends before it starts again with the gate
+    /// as it was. The observers of this runtime are told of an end the same
+    /// way ([`Self::register_gating_resolution_observer`]).
+    ///
+    /// A runtime that never kept its state, or could not read the stored
+    /// one, keeps gating in memory and has nothing to write; neither has a
+    /// launch that does not speak for its composition, whose stored state
+    /// is another launch's. A runtime that has made its last write, at its
+    /// shutdown, writes nothing more: a state that changed since is not
+    /// stored.
+    pub(crate) async fn store_gating_state(&self) -> crate::gating_persistence::GatingStateStored {
+        use crate::gating_persistence::GatingStateStored;
+
+        let Some(writer) = self.gating_state_writer.get() else {
+            return GatingStateStored::NotKept;
+        };
+        if writer.persist(&self.module_runtime).await {
+            GatingStateStored::Stored
+        } else {
+            GatingStateStored::NotStored
+        }
+    }
+
+    /// Test seam: the writer of this runtime's gating state, where the
+    /// runtime keeps that state across restarts. A row holds its writes
+    /// ([`crate::gating_persistence::GatingStatePersistence::hold_writes_for_test`]).
+    /// None for a launch that only reads the stored state.
+    #[cfg(test)]
+    pub(crate) async fn gating_state_writer_for_test(
+        &self,
+    ) -> Option<std::sync::Arc<crate::gating_persistence::GatingStatePersistence>> {
+        match self.gating_persistence.lock().await.as_ref() {
+            Some(super::GatingPersistence::Kept { persistence, .. }) => {
+                Some(std::sync::Arc::clone(persistence))
+            }
+            Some(super::GatingPersistence::ReadOnly) | None => None,
+        }
     }
 
     /// Stop writing the gating owner's state after every change, and write
-    /// its last state once.
+    /// its last state once. A launch that only read the stored state writes
+    /// nothing here either.
     pub(super) async fn stop_gating_persistence(&self) {
-        let Some(super::GatingPersistence { persistence, task }) =
+        let Some(super::GatingPersistence::Kept { persistence, task }) =
             self.gating_persistence.lock().await.take()
         else {
             return;
@@ -247,7 +385,9 @@ impl UnifiedRuntime {
         if let Some(task) = task {
             let _ = task.await;
         }
-        persistence.persist(&self.module_runtime).await;
+        // The last write: nothing writes the gating state after it, also
+        // not a write an observer waits for.
+        persistence.persist_last(&self.module_runtime).await;
     }
 
     /// See [`crate::runtime::MetaRuntimeHandle::set_gating_escalation_routes`].

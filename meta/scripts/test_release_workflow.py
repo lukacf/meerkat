@@ -2864,8 +2864,8 @@ class MetaCiGateTests(unittest.TestCase):
         """A row that reaches its time cap is cancelled, and GitHub concludes
         the run cancelled although the run was not: its gate ran and attested
         every job. Such a run is judged by its attestation, as a red one is.
-        A run cancelled before its gate (superseded, or cancelled by hand)
-        left no attestation and keeps the gate waiting for a re-run."""
+        An attempt cancelled before its gate (superseded, or cancelled by
+        hand) left no attestation and keeps the gate waiting for a re-run."""
         capped = {**self.CI, "conclusion": "cancelled"}
         connect = {"Main unit tests (connect[console])": "connect"}
         result = self.gate([[capped]], attestations=((42, 1, self.scoped(connect, "cancelled")),), reader=True)

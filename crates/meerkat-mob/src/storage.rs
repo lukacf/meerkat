@@ -2500,6 +2500,7 @@ mod tests {
                         definition: Box::new(definition.clone()),
                     },
                 },
+                None,
                 meerkat_core::service::MobIncarnationId::mint(),
                 &crate::MobProvenance::Host,
             )
@@ -2594,6 +2595,7 @@ mod tests {
                         definition: Box::new(definition.clone()),
                     },
                 },
+                None,
                 meerkat_core::service::MobIncarnationId::mint(),
                 &crate::MobProvenance::Host,
             )
@@ -2705,6 +2707,7 @@ mod tests {
                         definition: Box::new(definition.clone()),
                     },
                 },
+                None,
                 meerkat_core::service::MobIncarnationId::mint(),
                 &crate::MobProvenance::Host,
             )
@@ -2850,6 +2853,7 @@ mod tests {
                         definition: Box::new(definition.clone()),
                     },
                 },
+                None,
                 meerkat_core::service::MobIncarnationId::mint(),
                 &crate::MobProvenance::Host,
             )

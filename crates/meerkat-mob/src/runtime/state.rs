@@ -1796,6 +1796,15 @@ pub(super) enum MobCommand {
     CloseDeclaredApply {
         reply_tx: oneshot::Sender<Result<(), crate::MobError>>,
     },
+    /// Decide a declared roster's identities without applying it
+    /// (`MobHandle::preview_declared_roster`): each identity's verdict, on a
+    /// copy of the machine authority that is dropped with the step. Nothing
+    /// is committed, journaled or opened.
+    PreviewDeclaredEntries {
+        declarations: Vec<super::declared_apply::PreviewedDeclaration>,
+        reply_tx:
+            oneshot::Sender<Result<super::declared_apply::DeclarationPreview, crate::MobError>>,
+    },
     /// An off-actor member-status observation returning to the actor, with
     /// every caller that joined it.
     ProjectMemberStatusObserved {
@@ -2681,6 +2690,7 @@ impl MobCommand {
             // close closes the fact, so the mob's next apply opens.
             Self::CloseDeclaredApply { .. } => ShutdownAnswerClass::ActorCompletion,
             Self::SealDeclaredRoster { .. } => ShutdownAnswerClass::CallerRequest,
+            Self::PreviewDeclaredEntries { .. } => ShutdownAnswerClass::CallerRequest,
             Self::GetIdentityIntent { .. } => ShutdownAnswerClass::CallerRequest,
             Self::GetIdentityConvergenceStatus { .. } => ShutdownAnswerClass::CallerRequest,
             Self::AdoptMemberIdentityDeclaration { .. } => ShutdownAnswerClass::CallerRequest,
@@ -2948,6 +2958,7 @@ impl MobCommand {
             Self::OpenDeclaredApply { .. } => "OpenDeclaredApply",
             Self::CloseDeclaredApply { .. } => "CloseDeclaredApply",
             Self::SealDeclaredRoster { .. } => "SealDeclaredRoster",
+            Self::PreviewDeclaredEntries { .. } => "PreviewDeclaredEntries",
             Self::ProjectMemberStatusObserved { .. } => "ProjectMemberStatusObserved",
             Self::GetIdentityIntent { .. } => "GetIdentityIntent",
             Self::GetIdentityConvergenceStatus { .. } => "GetIdentityConvergenceStatus",

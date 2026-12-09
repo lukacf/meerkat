@@ -201,6 +201,33 @@ if let Some(record) = records.first() {
 }
 ```
 
+On main after Meta 0.9.21, a host that decides the memory steward's promotion
+gates reads what waits with
+`runtime.pending_agent_memory_promotions("default")`. Each
+`PendingMemoryPromotion` carries the gate's `pending_id`, the open `gate`
+(its `requested_approver` and `deadline_at_ms`), the steward's `rationale`
+and the `source` whole; decide one with `decide_gating_action`, as the
+approver the gate names. A decision names its approver: an empty or blank
+`approver_id` is refused with `GatingDecideError::EmptyPrincipal`. The stock
+gateway's steward raises these gates (see
+[Promotion gates](/concepts/memory#promotion-gates)); a Rust host that wires
+its own `MemoryGatingBridge` names the approver and the window in the gating
+request it makes. The source's text and the rationale are untrusted content:
+show them as data.
+
+A Rust host hears of the end of a gate through a `GatingResolutionObserver`
+it registers with `runtime.register_gating_resolution_observer(...)`. An
+observer hears only the ends that happen after it is registered: no end is
+kept for an observer that registers later. A gate whose deadline passed while
+the runtime was down ends when its restored state is first read, which can be
+before the host has registered anything. A host whose observer is registered
+after a restore therefore reads what ended before it from the gating audit
+(`gating_audit_entries`, `gating_audit_after`), as the stock gateway's start
+does for the memory steward's promotions. On main after Meta 0.9.21, on a
+runtime that keeps its gating state across restarts an observer is told of an
+end once the state that records it is written, in the order the ends were
+decided, and not inside the call that ended the gate.
+
 ### Bootstrap completion
 
 A host that starts its own work once the runtime is up (a first recovery

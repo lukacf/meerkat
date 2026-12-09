@@ -306,11 +306,14 @@ export function createAlertResource(input: {
    * read-only, through the decide's own read (`reads`) and until the
    * successful read after it. */
   let hold: { reason: "sign_in" | "no_permission"; reads: number } | undefined;
-  /** The refusals that wait for a read. The gateway answers an id that is
-   * not pending the same way as a request it does not accept, and only the
-   * list says which it was; a refusal that does not say the alert stands as
-   * it was shown leaves it to the list to say what the alert is now. By the
-   * alert's id, what the card says if the alert is still listed. */
+  /** What an acknowledgement left to be shown once it is over, by the
+   * alert's id: what the card says if the alert is still listed. A refusal
+   * that waits for a read: the gateway answers an id that is not pending
+   * the same way as a request it does not accept, and only the list says
+   * which it was; and a refusal that does not say the alert stands as it
+   * was shown leaves it to the list to say what the alert is now. And an
+   * acknowledgement whose answer was lost: whether to send again is for the
+   * list that is read after it to say. */
   const unsettled = new Map<string, AlertDecisionState>();
   const access = (): Pick<AlertSnapshot, "readOnly" | "readOnlyReason"> => {
     if (input.readOnly === true) return { readOnly: true, readOnlyReason: input.readOnlyReason };
@@ -391,22 +394,26 @@ export function createAlertResource(input: {
           const slot = places.get(old.pendingId);
           places.delete(old.pendingId);
           if (slot === undefined) continue;
-          // After a send this console could not confirm, the line says so.
-          lines.push({ slot, kind: own(snapshot.decisions, old.pendingId)?.phase === "failed" ? "sent_unconfirmed" : "gone", atMs: now });
+          // After a send this console could not confirm, the line says so:
+          // also when the alert leaves in the very read after that send,
+          // while the card still reads as sending and "Not confirmed" waits.
+          const last = unsettled.get(old.pendingId) ?? own(snapshot.decisions, old.pendingId);
+          lines.push({ slot, kind: last?.phase === "failed" ? "sent_unconfirmed" : "gone", atMs: now });
         }
         for (const alert of alerts) if (!places.has(alert.pendingId)) places.set(alert.pendingId, ++lastPlace);
         const closed = snapshot.closed.filter((old) => !ids.has(old.alert.pendingId));
-        // A refusal that waited for the list: no longer listed, the alert
-        // went with the others above; still listed, the card says so. An
-        // acknowledgement that is still registered shows its own refusal
-        // when it ends, in the step in which it gives up its registration:
-        // shown here, the card would offer a button whose press is handed
-        // to that acknowledgement and sends nothing, for as long as it waits
-        // for a read that a refresh asked for meanwhile.
+        // What an acknowledgement left to be shown, a refusal or "Not
+        // confirmed": no longer listed, the alert went with the others
+        // above; still listed, the card says so. An acknowledgement that is
+        // still registered shows it when it ends, in the step in which it
+        // gives up its registration: shown here, the card would offer a
+        // button whose press is handed to that acknowledgement and sends
+        // nothing, for as long as it waits for a read that a refresh asked
+        // for meanwhile.
         let decisions = snapshot.decisions;
-        for (const [id, refused] of Array.from(unsettled)) {
+        for (const [id, waiting] of Array.from(unsettled)) {
           if (ids.has(id) && decisionJobs.has(id)) continue;
-          if (ids.has(id)) decisions = { ...decisions, [id]: refused };
+          if (ids.has(id)) decisions = { ...decisions, [id]: waiting };
           unsettled.delete(id);
         }
         // What the gateway said of the person holds through the decide's own
@@ -493,7 +500,12 @@ export function createAlertResource(input: {
             phase: "unavailable", error: "Acknowledging is unavailable with current access",
           });
         } else if (!refusal) {
-          setDecision(pendingId, { phase: "failed", error: errorText(error) });
+          // The answer was lost, or it does not confirm the outcome: the
+          // acknowledgement may have arrived. Whether to send again is for
+          // the list that is read after it to say, so "Not confirmed" waits
+          // for that read as a refusal does. Shown at once, its card would
+          // offer a button that sends nothing until this one is over.
+          unsettled.set(pendingId, { phase: "failed", error: errorText(error) });
         } else if (refusal.kind === "not_open" || refusal.kind === "expired") {
           // The gateway says the alert is no longer open: its card goes. An
           // acknowledgement after the deadline is refused `not_open` too, and
@@ -505,8 +517,9 @@ export function createAlertResource(input: {
           remove(pendingId, timedOut ? "expired" : refusal.kind);
         } else if (refusal.kind === "not_sent" && previous?.phase === "failed") {
           // A retry that never reached the gateway's decide says nothing
-          // about the earlier acknowledgement, which may have arrived.
-          setDecision(pendingId, previous);
+          // about the earlier acknowledgement, which may have arrived. The
+          // card goes back to "Not confirmed" once this retry is over.
+          unsettled.set(pendingId, previous);
         } else if (refusal.kind === "access_denied" || refusal.kind === "approver_unauthenticated") {
           // What the gateway said of the person holds for every card: each
           // would be refused in turn. It is shown at once.
@@ -533,14 +546,14 @@ export function createAlertResource(input: {
         --deciding;
         if (!disposed && !denied) await refresh(true);
         // This acknowledgement is over. It gives up its registration before
-        // anything of it is shown, so that the card never shows a refusal
-        // while a press would still be handed to this acknowledgement. (An
-        // alert has one acknowledgement at a time: the registration is its
-        // own.)
+        // anything of it is shown, so that the card never shows a refusal or
+        // "Not confirmed" while a press would still be handed to this
+        // acknowledgement. (An alert has one acknowledgement at a time: the
+        // registration is its own.)
         decisionJobs.delete(pendingId);
         // The reads that followed the acknowledgement said whether the alert
-        // is still listed, and a refusal that waited for them is shown now.
-        // When the read failed, the last list stands.
+        // is still listed, and what waited for them is shown now. When the
+        // read failed, the last list stands.
         const waiting = unsettled.get(pendingId);
         if (waiting && deciding === 0 && !disposed && !denied) {
           unsettled.delete(pendingId);

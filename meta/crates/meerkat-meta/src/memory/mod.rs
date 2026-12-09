@@ -17,6 +17,7 @@ pub mod guards;
 pub mod guidance;
 pub mod hygienist;
 pub mod own_memory_only;
+pub mod promotion_read;
 pub(crate) mod prompt_render;
 pub mod records;
 pub mod review;
@@ -32,8 +33,9 @@ pub mod verdicts;
 
 pub use capabilities::{
     DreamAuditVerdict, DreamRunAudit, EvidenceRefResolver, GATED_PROMOTION_EXPIRY_MS,
-    MemoryPanelStore, PanelRecordsPage, PendingHarvest, PendingPromotion, PendingProposal,
-    PersistedDreamRun, ScopeOverview, StewardStore, TaintableStore,
+    GatedPromotionCommit, GatedPromotionEnd, MemoryPanelStore, PanelRecordsPage, PendingHarvest,
+    PendingPromotion, PendingProposal, PersistedDreamRun, ScopeOverview, StewardStore,
+    TaintableStore,
 };
 pub use coordinator::{
     MobScopeResolver, RecallCoordinator, ScopeBudget, TurnInjection, TurnInjectionSkip,
@@ -61,6 +63,10 @@ pub use hygienist::{
     SessionServiceRevisionSeam, SpanReference, SpanReferenceSource, StoreSpanReferenceSource,
     TranscriptRevisionSeam, ValidatedRevision, distiller_follow_up, parse_revision_reply,
     validate_revision,
+};
+pub use promotion_read::{
+    PendingMemoryPromotion, PendingMemoryPromotions, PendingPromotionGate, PendingPromotionSource,
+    PromotionSourceForm,
 };
 pub use records::{
     AGENT_MEMORY_TARGET_OWNER, CalibrationRef, EvidenceRef, InjectionLogEntry, InjectionSurface,

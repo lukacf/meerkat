@@ -1636,6 +1636,11 @@ A deployment's guidance to a memory stage is
 `.agent_memory(distiller={"enabled": True, "guidance": "..."})`, and the same
 key in `steward`; see
 [Deployment guidance for the distiller and the steward](/concepts/memory#deployment-guidance-for-the-distiller-and-the-steward).
+On main after 0.9.21, who decides the steward's promotion gates and how long
+one stays open is
+`.agent_memory(steward={"promotion_gate": {"requested_approver": "archivist", "approval_timeout_ms": 1_800_000}})`;
+`handle.pending_agent_memory_promotions()` lists the promotions that wait with
+their sources. See [Promotion gates](/concepts/memory#promotion-gates).
 
 `recall_agent_memory` selects records and does not list them (see
 [Reading agent memory](/concepts/memory#reading-agent-memory)). To see
@@ -2799,6 +2804,7 @@ Most apps should use `send`, `subscribe_agent`/`subscribe_mob`, and `status`/`re
 | `purge_agent_memory(scope_kind, memory_id, scope_key=...)` | `AgentMemoryPurgeResult` | Blank the content of a retired record and of the earlier versions it replaced (`"identity"`, `"mob"` or `"realm"`) |
 | `list_agent_memory_verdicts(identity, *, cursor, limit, realm)` | `AgentMemoryVerdictsPage` | On main after 0.9.21. One page of the identity's records under an open usage-audit verdict, each whole with its usage figures and its open verdicts; pass `next_cursor` back as `cursor` to read on (see [Usage-audit verdicts](/concepts/memory#usage-audit-verdicts)) |
 | `keep_agent_memory(identity, record_id, *, reason, resolver, realm)` | `AgentMemoryKeepResult` | On main after 0.9.21. Answer that a record is kept, with a reason: settles its open verdicts, recorded as the application's or, with `resolver="member"`, as the identity's. A keep recorded as the identity's is not applied while what that identity writes is held for review: `kept` is `False`, nothing is settled and `not_applied` (`AgentMemoryKeepNotApplied`: `kind`, `reason`) says why. `kind` is `"writes_held"`; the kinds may grow, and a keep with a `kind` you do not know was not applied either |
+| `pending_agent_memory_promotions(*, realm)` | `list[PendingMemoryPromotion]` | On main after 0.9.21. List the promotions into shared memory that wait on a gate, each with the gate (`requested_approver`, `deadline_at_ms`), the steward's rationale and the source whole. The texts are untrusted content: show them as data (see [Promotion gates](/concepts/memory#promotion-gates)) |
 | `memory_stores()` | `list[MemoryStoreInfo]` | List available memory stores |
 | `memory_index(...)` | `MemoryIndexResult` | Index an operational memory assertion |
 
@@ -2806,7 +2812,10 @@ Most apps should use `send`, `subscribe_agent`/`subscribe_mob`, and `status`/`re
 `decided_at_ms`, `reason`, and `next_pending_id`. Older responses that omit these
 fields leave them as `None`; an absent or unrecognized outcome must not be treated
 as permission. Escalation returns `pending_approval` with a successor
-`next_pending_id`. The SDK makes no automatic follow-up request.
+`next_pending_id`. The SDK makes no automatic follow-up request. A decision
+made as another approver than the one the request names raises `RpcError` with
+`data == {"kind": "approver_mismatch"}`: tell it apart by that kind, not by
+the message.
 `gating_decide()` reads the result of a gated action. From 0.9.15
 `meta/gating/decide` answers a question set's `pending_id` with another
 result, which carries `kind: "question_set"` and no `action_id`: decide a

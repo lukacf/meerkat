@@ -2019,13 +2019,14 @@ To tell a resume from a new session, read `resume_session_id`: it is set on a
 resume only. A spawn that assigned its session's id beforehand is still a
 mint: `resume_session_id` is `None`, and the id arrives as `session_id`. The
 gateway also reads `resume_session_id` from what you return. On a mint, a
-value seats the build on that stored session (persistent state only). On a
-resume the build is refused when you return another id, and clearing the
-field changes nothing: the build stays on the session it was given. Leave it
-as it arrived unless the build is to resume a session. A builder can leave
-`additional_instructions` empty when `resume_session_id` is set: a resumed
-build ignores them, and the gateway logs a warning each time they are
-returned.
+value seats the build on that stored session, and the build is refused when
+the launch holds no session with that id (a launch without persistent state
+holds only the sessions of its own run). On a resume the build is refused
+when you return another id, and clearing the field changes nothing: the
+build stays on the session it was given. Leave it as it arrived unless the
+build is to resume a session. A builder can leave `additional_instructions`
+empty when `resume_session_id` is set: a resumed build ignores them, and the
+gateway logs a warning each time they are returned.
 
 meerkat sets the fork lineage on the build that seats a durable fork
 (`fork_off` children, `fork_member` children, local council participants) and

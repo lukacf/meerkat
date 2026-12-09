@@ -358,4 +358,17 @@ describe("the graph draws what the filters show", () => {
     expect(ids(last)).toEqual(["p0", "p1", "p2", "p3", "p4", "p11"]);
     expect([none.notDrawn, last.notDrawn]).toEqual([7, 6]);
   });
+
+  it("never folds the items under no goal, also when every one of them is finished", () => {
+    // The same ledger with its one open item under no goal completed: every
+    // item under no goal is finished then.
+    const items = ITEMS.map((entry) => (entry.id === "triage" ? { ...entry, status: "completed" } : entry));
+    const base = buildWorkGraphModel({ items, edges: EDGES, attention: [], readyItemIds: ["tag"], now: NOW });
+    const view = applyWorkGraphFilter(base, filter({ showFinished: true }));
+    const graph = buildWorkGraphGraph(base, { now: NOW, visible: view.shown, context: view.context });
+    // Their frame is drawn open (the view draws no card of a folded frame).
+    expect(graph.frames.find((frame) => frame.id === "other-work")!.collapsed).toBeFalsy();
+    // A goal whose every item is finished is still folded until it is opened.
+    expect(graph.frames.find((frame) => frame.id === "archive")!.collapsed).toBe(true);
+  });
 });

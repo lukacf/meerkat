@@ -195,6 +195,25 @@ describe("WorkGraph panel default", () => {
     expect(outlineIds(view)).toEqual(["done-1", "done-2"]);
     rest(view);
   });
+
+  it("draws the finished items under no goal in the Graph once finished items are shown, also when every one of them is finished", () => {
+    // The one open item under no goal is completed here: every item under no
+    // goal is finished.
+    const view = panel(data({
+      items: ITEMS.map((entry) => (entry.id === "triage" ? { ...entry, status: "completed" } : entry)),
+      readyItemIds: ["tag"],
+    }));
+    rest(view);
+    fireEvent.click(view.getByTestId("workgraph-show-finished"));
+    const underNoGoal = ["triage", "typo", "broken"];
+    // The Outline lists them, one row each.
+    expect(underNoGoal.filter((id) => outlineIds(view).includes(id))).toEqual(underNoGoal);
+    // The Graph draws them too: they are not a goal that could be opened.
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:graph"));
+    expect(underNoGoal.filter((id) => graphIds(view).includes(id))).toEqual(underNoGoal);
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
+    rest(view);
+  });
 });
 
 describe("WorkGraph panel filters", () => {

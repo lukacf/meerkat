@@ -6262,18 +6262,28 @@ fn replay_head_canonical_history_in_txn(
     Ok(replay_head_canonical_history_with_rows_in_txn(tx, head)?.map(|replayed| replayed.history))
 }
 
-/// What [`replay_head_canonical_history_with_rows_in_txn`] rebuilt, with the
-/// rewrite rows it read for it: every row the store retains for the session,
-/// in order, the first at `first_generation`.
+/// What [`replay_head_canonical_history_with_rows_in_txn`] rebuilt, with what
+/// it read for it: every rewrite row the store retains for the session, in
+/// order, the first at `first_generation`, and the head strand's rows after
+/// the graph's final endpoint.
 struct ReplayedHeadCanonicalHistory {
     history: VerifiedHeadCanonicalTranscriptHistory,
     first_generation: u64,
     rows: Vec<(u64, RewriteRow)>,
+    live_tail: HistoryLiveTail,
 }
 
-/// [`replay_head_canonical_history_in_txn`], answering the rewrite rows it
-/// read beside the graph, for a caller that replays row lineage from them in
-/// the same transaction and so need not read them again.
+/// The rows of a head's strand from `base` to the head's message count, as
+/// the history replay read them.
+struct HistoryLiveTail {
+    base: u64,
+    rows: Vec<Vec<u8>>,
+}
+
+/// [`replay_head_canonical_history_in_txn`], answering the rewrite rows and
+/// the tail rows it read beside the graph, for a caller that replays row
+/// lineage from them in the same transaction and so need not read them
+/// again.
 fn replay_head_canonical_history_with_rows_in_txn(
     tx: &Transaction<'_>,
     head: &SessionHead,
@@ -6359,11 +6369,12 @@ fn replay_head_canonical_history_with_rows_in_txn(
         })?,
         None => replay_whole_head_canonical_graph_in_txn(tx, head, &indexed, edges, graph_prefix)?,
     };
-    let history = bind_replayed_history_live_tail_in_txn(tx, head, &indexed, history)?;
-    Ok(history.map(|history| ReplayedHeadCanonicalHistory {
+    let (history, live_tail) = bind_replayed_history_live_tail_in_txn(tx, head, &indexed, history)?;
+    Ok(Some(ReplayedHeadCanonicalHistory {
         history,
         first_generation,
         rows: indexed,
+        live_tail,
     }))
 }
 
@@ -6435,13 +6446,14 @@ fn replay_whole_head_canonical_graph_in_txn(
 }
 
 /// Bind a replayed graph's final endpoint plus the head strand's direct
-/// tail rows to the physical head's current row prefix.
+/// tail rows to the physical head's current row prefix. Answers the tail
+/// rows it read beside the bound graph.
 fn bind_replayed_history_live_tail_in_txn(
     tx: &Transaction<'_>,
     head: &SessionHead,
     indexed: &[(u64, RewriteRow)],
     history: ValidatedTranscriptHistory,
-) -> Result<Option<VerifiedHeadCanonicalTranscriptHistory>, SessionStoreError> {
+) -> Result<(VerifiedHeadCanonicalTranscriptHistory, HistoryLiveTail), SessionStoreError> {
     let id = &head.id;
     let endpoint_count = history
         .final_endpoint_row_prefix()
@@ -6461,8 +6473,16 @@ fn bind_replayed_history_live_tail_in_txn(
         .message_row_prefix
         .as_ref()
         .ok_or_else(|| SessionStoreError::Corrupted(id.clone()))?;
-    VerifiedHeadCanonicalTranscriptHistory::bind_serialized_live_tail(history, &live_tail, current)
-        .map(Some)
+    let history = VerifiedHeadCanonicalTranscriptHistory::bind_serialized_live_tail(
+        history, &live_tail, current,
+    )?;
+    Ok((
+        history,
+        HistoryLiveTail {
+            base: endpoint_count,
+            rows: live_tail,
+        },
+    ))
 }
 
 /// Cold-replay one head's exact operation lineage after its bounded anchor.
@@ -6471,7 +6491,9 @@ fn bind_replayed_history_live_tail_in_txn(
 /// before it. Ordinary materialization therefore resolves the anchor document
 /// once and decodes only post-anchor rewrite edges; pre-anchor history belongs
 /// to explicit audit/migration paths. The final logical document is resolved
-/// once and semantic verification remains in core.
+/// once, or is the anchor document and the tail after it where no rewrite
+/// follows the anchor and the head's strand owns its rows, and semantic
+/// verification remains in core.
 fn replay_head_canonical_rows_in_txn(
     tx: &Transaction<'_>,
     head: &SessionHead,
@@ -6493,11 +6515,12 @@ fn replay_head_canonical_rows_in_txn(
     // The rewrite rows after the anchor. The history replay read every row
     // the store retains for the session in this transaction, and the anchor
     // is not below the retention cut, so they are the tail of what it read.
-    let (history, indexed) = match replayed_history {
+    let (history, indexed, history_tail) = match replayed_history {
         Some(ReplayedHeadCanonicalHistory {
             history,
             first_generation,
             mut rows,
+            live_tail,
         }) => {
             let before_anchor = anchor
                 .rewrite_count()
@@ -6505,9 +6528,13 @@ fn replay_head_canonical_rows_in_txn(
                 .and_then(|before| usize::try_from(before).ok())
                 .filter(|before| *before <= rows.len())
                 .ok_or_else(|| SessionStoreError::Corrupted(id.clone()))?;
-            (Some(history), rows.split_off(before_anchor))
+            (
+                Some(history),
+                rows.split_off(before_anchor),
+                Some(live_tail),
+            )
         }
-        None => (None, Vec::new()),
+        None => (None, Vec::new(), None),
     };
     if u64::try_from(indexed.len()).ok() != Some(post_anchor_rewrite_count) {
         return Err(SessionStoreError::Corrupted(id.clone()));
@@ -6781,7 +6808,14 @@ fn replay_head_canonical_rows_in_txn(
     {
         return Err(SessionStoreError::Corrupted(id.clone()));
     }
-    let tail = strand_row_bytes_in_txn(tx, id, &head.strand, current_count..head.message_count)?;
+    // The head's rows after the last replayed edge. The history replay read
+    // the rows of the head's strand after its graph's final endpoint in this
+    // transaction: where the lineage replay stands at that endpoint, they
+    // are these rows.
+    let tail = match history_tail {
+        Some(HistoryLiveTail { base, rows }) if base == current_count => rows,
+        _ => strand_row_bytes_in_txn(tx, id, &head.strand, current_count..head.message_count)?,
+    };
     replay.append_serialized_rows(&head.strand, &tail)?;
     match links.get(head.strand.as_str()) {
         Some(link) => {
@@ -6812,6 +6846,17 @@ fn replay_head_canonical_rows_in_txn(
     let anchor_is_current = head_has_current_row_lineage_anchor(head)?;
     let serialized_rows = if anchor_is_current {
         anchor_rows
+    } else if indexed.is_empty() && !links.contains_key(head.strand.as_str()) {
+        // No rewrite follows the anchor, so the head's strand is the
+        // anchor's, and it has no overlay link, so it owns every one of its
+        // rows. Resolving it from its first row would be one range read of
+        // that strand; the anchor's rows and the tail above are the same
+        // read in two parts, made in this transaction, so they are the
+        // head's rows. What follows verifies them as it verifies resolved
+        // rows.
+        let mut rows = anchor_rows;
+        rows.extend(tail);
+        rows
     } else {
         resolve_strand_bytes_in_txn(tx, id, &head.strand, 0..head.message_count, &links)?
     };

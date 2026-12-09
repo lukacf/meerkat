@@ -515,11 +515,19 @@ them.
   lineage was last re-based, which is every record the store keeps for a
   session of up to four compactions under the default retention, and
   between none and all of them for an older session. It reads each record
-  once now. A resume with a run in flight checked the session's committed
-  boundary twice and checks it once. Every check is made as before and
-  nothing stored changes; what a caller can see is time, at a session's
-  first use after a restart, where several such loads follow each other,
-  and right after a compaction.
+  once now. The check also fetched rows of the transcript more than once.
+  Where no compaction was made since the head's lineage was last re-based,
+  it now fetches each row once: that is a session that never compacted and
+  has grown since it was first stored, whose rows were each fetched twice,
+  and a session whose latest compaction re-based the lineage, where the
+  rows that compaction left were fetched twice and the rows added since
+  three times. A session with a compaction made since then gains less: the
+  rows added after its latest compaction are fetched once less often, and
+  the rest of its transcript is fetched as often as before. A resume with a
+  run in flight checked the session's committed boundary twice and checks
+  it once. Every check is made as before and nothing stored changes; what a
+  caller can see is time, at a session's first use after a restart, where
+  several such loads follow each other, and right after a compaction.
 - The work order guidance (the built-in `work-orders` skill, now version 5)
   and the description of `workgraph_order_pending` say when an agent reads
   the offers made to it: once when its turn begins and when a party tells it

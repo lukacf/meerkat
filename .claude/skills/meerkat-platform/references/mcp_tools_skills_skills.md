@@ -133,13 +133,19 @@ skills = [
 - A skill's own files list as `references/<name>.md`, a shared document as
   `shared/<document>`. Each named skill must lie inside the plugin root.
 - A session has the two tools when it is built with builtins on and the
-  composed config declares at least one resource.
+  composed config declares at least one resource. Builtins are on by default
+  on `rkat-rpc`, `rkat-mcp` and `rkat run` (off with `enable_builtins: false`
+  or `--tools none`); on `rkat-rest` set `tools.builtins_enabled = true` in
+  the config the server starts with, or pass `enable_builtins: true` on
+  create.
 - Both lists compose parent-first along the realm chain; a child realm adds
   and removes nothing.
 - Write the keys with `rkat config patch`, RPC `config/patch` or `config/set`,
   or REST `PATCH /config` or `PUT /config`. The `rkat-mcp` tool
-  `meerkat_config` refuses a write that adds a declaration or widens one
-  (`confinement_administration_required`); it lets one be removed.
+  `meerkat_config` refuses a write that adds a declaration or widens one,
+  and one that adds, changes or repoints the filesystem repository of a
+  source id a declaration names (`confinement_administration_required`); it
+  lets a declaration be removed.
 - A wrong declaration refuses the write, with nothing written: RPC `-32602`
   and REST `400` (`CONFIG_WRITE_REFUSED`) carry `{"type":
   "skill_resource_declaration_refused", "key":

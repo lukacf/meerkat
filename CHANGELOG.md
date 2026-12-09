@@ -313,16 +313,20 @@ them.
   under `00000000-0000-4b11-8111-000000000002`. It is made with the source's
   own constructors, so it grants and refuses what a declaration made in Rust
   does.
-  - *Tools.* A session built with the builtin tools on
-    (`tools.builtins_enabled`, `enable_builtins` on a create request, any
-    `rkat run --tools` preset but `none`) whose realm's configuration
-    declares at least one resource has `skill_list_resources` and
-    `skill_read_resource`, whether or not the declaration finds its source.
-    A session built without the builtin tools has neither, a tool filter
-    that takes one away wins, and a configuration that declares nothing
-    builds what it built before. Where the two tools are composed they also
-    serve the references of the embedded skills, which no declaration
-    names, as they do for a host that enables them in Rust.
+  - *Tools.* A session built with the builtin tools on whose realm's
+    configuration declares at least one resource has
+    `skill_list_resources` and `skill_read_resource`, whether or not the
+    declaration finds its source. `rkat-rpc` (the server the SDKs start),
+    `rkat-mcp` and `rkat run` build their sessions with the builtin tools
+    on (a session created with `enable_builtins: false`, or run with
+    `--tools none`, has them off); `rkat-rest` builds its sessions by the
+    realm key `tools.builtins_enabled`, off by default and read when the
+    server starts, or by `enable_builtins: true` on the create request.
+    A session built without the builtin tools has neither tool, a tool
+    filter that takes one away wins, and a configuration that declares
+    nothing builds what it built before. Where the two tools are composed
+    they also serve the references of the embedded skills, which no
+    declaration names, as they do for a host that enables them in Rust.
   - *Realm chain.* Both lists compose along a realm's parent chain, parent
     first. A child realm adds to what its parents declare and removes
     nothing; a declaration equal to an inherited one is kept once, and a
@@ -357,8 +361,9 @@ them.
     `SkillResourceRefusal` and `SkillResourceGrants` (what a section
     grants, for a host that compares two sections). `meerkat`:
     `validate_skill_resource_declarations`,
-    `SkillResourceDeclarationRefused` and
-    `skill_resource_declarations_widen`. Neither wire type is in the
+    `SkillResourceDeclarationRefused`,
+    `skill_resource_declarations_widen` and
+    `skill_resource_declared_sources`. Neither wire type is in the
     emitted schemas.
   - *Other writers.* The check is made by those surfaces and by the Rust
     `SdkConfigStore` (`set` and `patch`), not by the configuration store. A
@@ -376,7 +381,13 @@ them.
     writes the same grants in another order or takes a declaration away
     passes, as the removal of a launching entry does; a removal that brings
     another declaration into force (the earlier of two shared documents
-    that give one skill one listed name for two files) is refused. A `set`
+    that give one skill one listed name for two files) is refused. A
+    declaration follows its source id, so the tool also refuses a write
+    that adds, changes or repoints the filesystem repository of a source
+    id that a declaration in force names (own document or composed); it
+    may take that repository away, and a repository no declaration names
+    stays the tool's to add and change. The operator's own doors
+    (`rkat config`, JSON-RPC, REST, the document) are not affected. A `set`
     may state the section with both lists empty. The realm declares in its
     document or through another surface, and a session run through
     `meerkat_run` is served what is declared.

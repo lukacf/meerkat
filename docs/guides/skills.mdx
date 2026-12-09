@@ -548,12 +548,16 @@ the `document` path inside it, and the `skills` that may read it. What each
 grants, and what it refuses, is what the sections above describe.
 
 A declaration is read through the two resource tools, and a session has
-them only when it is built with the builtin tools on: set
-`tools.builtins_enabled = true` in the same configuration, or send
-`enable_builtins: true` with the request that creates the session (`rkat
-run` has them on in every `--tools` preset but `none`). In a session built
-without the builtin tools a declaration serves nobody; that is this switch,
-not a refused declaration.
+them only when it is built with the builtin tools on. `rkat-rpc` (the server
+the Python and TypeScript SDKs start), `rkat-mcp` and `rkat run` build their
+sessions with them on, so nothing more is needed there; a session created
+with `enable_builtins: false`, or run with `--tools none`, has them off.
+`rkat-rest` builds its sessions by the realm key `tools.builtins_enabled`,
+which is off by default and read when the server starts: set it to `true` in
+the configuration the server starts with, or send `enable_builtins: true`
+with the request that creates the session. In a session built without the
+builtin tools a declaration serves nobody; that is this switch, not a
+refused declaration.
 
 - **Keys.** A skill is named by its key, `source_uuid` and `skill_name`, as
   skill introspection shows it. The source id is the `source_uuid` of a
@@ -565,7 +569,12 @@ not a refused declaration.
   its key carries. A key of no such source (no repository of that id is
   configured, the repository has another transport, or the host refuses its
   directory) is served nothing, and a warning in the log names its
-  configuration key. Nothing else is lost.
+  configuration key. Nothing else is lost. A declaration follows its source
+  id, not a directory: it serves the skills of whatever filesystem
+  repository is configured under that id, so moving that repository moves
+  what the declaration serves. The operator's doors move it (`rkat config`,
+  JSON-RPC, REST, the document itself); the MCP server's config tool does
+  not, for a source id a declaration names.
 - **Tools.** A session has `skill_list_resources` and `skill_read_resource`
   when it is built with the builtin tools on, as above, and its realm's
   configuration declares at least one resource, whether or not the
@@ -611,12 +620,14 @@ not a refused declaration.
 - **The MCP server's config tool.** `meerkat_config` reads the section and
   adds nothing to it: a `set` or `patch` after which the realm's own
   `skills.resources`, or the one it composes along its parent chain, serves
-  a skill a resource it is not served now is refused. A write that keeps
-  the section or narrows it goes through, as the removal of a launching
-  entry does (see [meerkat_config](/api/mcp#meerkat_config)). Which files
-  of the host a skill may read is the host's to administer. Declare in the
-  realm's document or through another surface; a session run through
-  `meerkat_run` is served what is declared.
+  a skill a resource it is not served now is refused. So is one that adds,
+  changes or repoints the filesystem repository of a source id a
+  declaration names. A write that keeps the section or narrows it goes
+  through, as the removal of a launching entry does (see
+  [meerkat_config](/api/mcp#meerkat_config)). Which files of the host a
+  skill may read is the host's to administer. Declare in the realm's
+  document or through another surface; a session run through `meerkat_run`
+  is served what is declared.
 - **What configuration does not reach.** A Rust host that hands the factory
   its own skill source or skill engine serves what it declared in Rust; the
   configuration's declarations are applied only to the sources built from

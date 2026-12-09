@@ -1762,25 +1762,34 @@ server through the entry of its default model). Set up providers in the
 realm document, with `rkat auth`, or through JSON-RPC `config/patch`.
 The same refusal covers the skill resource declarations
 (`skills.resources`), which say which files of the host the skill resource
-tools read: a write after which the realm's own section, or the one the
-realm composes along its parent chain, serves a skill a resource it is not
-served now is refused (a skill named for its own resources, a shared
-document added, one more skill for a shared document, another plugin
-root). A write that restates the section, writes the same grants in
-another order or takes a declaration away passes, as the removal of a
-launching entry does, with one exception: of two shared documents that give
-one skill one listed name for two files only the earlier one is served, so
-a write that takes the earlier one away, and with it brings the later one
-into force, is refused. A `set` may state the section with both lists
-empty where the stored configuration has none. Declare skill resources in
-the realm document, with `rkat config`, or through JSON-RPC `config/patch`;
-a session run through `meerkat_run` is served what is declared (see
+tools read. Whether a write widens the section is judged by what a skill
+is served, not by the list of declarations: a write after which the
+realm's own section, or the one the realm composes along its parent chain,
+serves a skill a resource it is not served now is refused (a skill named
+for its own resources, a shared document added, one more skill for a
+shared document, another plugin root). A write that restates the section,
+writes the same grants in another order or takes a declaration away passes,
+as the removal of a launching entry does, with one exception: of two shared
+documents that give one skill one listed name for two files only the
+earlier one is served, so a write that takes the earlier one away, and with
+it brings the later one into force, is refused. A declaration follows its
+source id, so the tool also refuses a write that adds, changes or repoints
+the filesystem repository (`skills.repositories`) of a source id that a
+declaration in force names, in the realm's own document or in what it
+composes; it may take that repository away, and a repository whose source
+id no declaration names stays the tool's to add and change. A `set` may
+state the section with both lists empty where the stored configuration has
+none. Declare skill resources, and move the repository of a declared
+source id, in the realm document, with `rkat config`, or through JSON-RPC
+`config/patch`; a session run through `meerkat_run` is served what is
+declared (see
 [Declaring resources in configuration](/guides/skills#declaring-resources-in-configuration)).
 While the document holds a declaration that is wrong without a look at the
-file system (one written by hand, for example), every `set` and `patch` is
-refused with `-32602` and the `data` JSON-RPC carries for such a
-declaration (`type` `skill_resource_declaration_refused`, the configuration
-`key`, a `reason` code); correct it in the document.
+file system (one written by hand, for example), a `set` or `patch` that
+keeps it is refused with `-32602` and the `data` JSON-RPC carries for such
+a declaration (`type` `skill_resource_declaration_refused`, the
+configuration `key`, a `reason` code); take the declaration out of the
+document, with this tool or by hand.
 
 A `set` or `patch` that would change a host's own listener settings is
 refused the same way, with `data.type` `confinement_administration_required`,

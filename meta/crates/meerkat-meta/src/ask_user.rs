@@ -610,9 +610,22 @@ impl AskUserHost for MemberAskUserHost {
 /// ended or was replaced the receipt is a terminal failure, and nothing is
 /// sent. While the record of who held the name is still being read, the
 /// notice is asked again at a later pass.
+///
+/// The record is asked once it has read what the mob's journal holds of
+/// the asker's name ([`Self::read_the_journal_on_for`]): the launch's own
+/// reader of that journal may not have shown it the asker's end, or the
+/// seating of a later member under the name, yet. While the journal cannot
+/// be read that far, the notice is asked again at a later pass.
 pub(crate) struct MemberKeyedNotices {
     mob: MobRuntime,
 }
+
+/// The longest a notice waits for its mob to say which member holds the
+/// asker's name now and to hand over the rows of its journal the record
+/// reads on ([`MemberKeyedNotices::read_the_journal_on_for`]). A mob that
+/// does not answer within it is not waited for: the notice is asked again
+/// at a later pass.
+const HOLDER_READ_WAIT: Duration = crate::private_owners::FIRST_READ_WAIT;
 
 impl MemberKeyedNotices {
     /// Notices sent through the identity runtime `mob` has installed when a
@@ -625,8 +638,9 @@ impl MemberKeyedNotices {
     /// Whether the member that asked the set (or raised the alert) the
     /// decision `decision_id` holds, under the name `asker`, holds its name
     /// still: `None` while that cannot be told (the record of who held the
-    /// name is still being read, or the decision cannot be read now).
-    fn asker_holds_its_name(&self, decision_id: &DecisionId, asker: &str) -> Option<bool> {
+    /// name is still being read, the decision cannot be read now, or the
+    /// mob's journal cannot be read on for the name now).
+    async fn asker_holds_its_name(&self, decision_id: &DecisionId, asker: &str) -> Option<bool> {
         let owners = self.mob.private_owners();
         if owners.first_read_pending() {
             return None;
@@ -641,13 +655,83 @@ impl MemberKeyedNotices {
             .ok()?
             .descriptor
             .created_at_ms;
+        // The record answers for the rows it has noted. The rows that say
+        // who holds the name now are read first, within a bounded wait.
+        tokio::time::timeout(HOLDER_READ_WAIT, self.read_the_journal_on_for(asker))
+            .await
+            .ok()
+            .flatten()?;
         // A name the record knows no seating of is a member of a mob whose
-        // journal it does not see: the send decides, as before.
+        // journal it does not see, or a name the journal says nothing of:
+        // the send decides, as before.
         Some(
             owners
                 .still_held_by(self.mob.handle().mob_id().as_str(), asker, asked_at_ms)
                 .unwrap_or(true),
         )
+    }
+
+    /// Have the record of who held each name read the journal of the
+    /// notice's mob on for the name `asker`, as a fire addressed to a name
+    /// has it read before it is decided: up to the member the mob's roster
+    /// holds under the name now
+    /// ([`crate::private_owners::PrivateOwners::read_on_up_to`]), or, where
+    /// the roster holds none, to the journal's end
+    /// ([`crate::private_owners::PrivateOwners::read_on_to_the_end`]). What
+    /// the journal says of the name past the newest row the record has
+    /// noted (an end, a later seating) is then noted before the record is
+    /// asked. Where the record has read that far already, nothing is read
+    /// for a name a member holds, and one page that holds no row for a name
+    /// no member holds.
+    ///
+    /// `None` where the read did not come to its end: the roster or the
+    /// journal could not be read, or the journal holds more rows past the
+    /// row the read started at than one read takes. The notice is then
+    /// asked again at a later pass, and the read goes on from where it
+    /// stopped.
+    async fn read_the_journal_on_for(&self, asker: &str) -> Option<()> {
+        use crate::private_owners::ReadOn;
+        let owners = self.mob.private_owners();
+        // Before the roster is read: a mob created under the id from here
+        // on is not the mob whose member and journal this read holds, and
+        // the record then notes none of its rows.
+        let admitted_before = owners.creates_admitted();
+        let handle = self.mob.handle();
+        let mob_id = handle.mob_id().as_str();
+        let roster_id = crate::member_comms_id::roster_member_id_for_supplied_id(asker);
+        let held_now = match handle.get_member(&roster_id).await {
+            Ok(held) => held.map(|entry| entry.generation),
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    "the member a mob's roster holds under an asker's name could not be read"
+                );
+                return None;
+            }
+        };
+        let read = match held_now {
+            Some(generation) => {
+                owners
+                    .read_on_up_to(&handle, mob_id, asker, generation, &admitted_before)
+                    .await
+            }
+            None => {
+                owners
+                    .read_on_to_the_end(&handle, mob_id, asker, &admitted_before)
+                    .await
+            }
+        };
+        match read {
+            Ok(ReadOn::Read) => Some(()),
+            Ok(ReadOn::More) => None,
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    "a mob's journal could not be read on for the notice of an ended decision"
+                );
+                None
+            }
+        }
     }
 
     /// Send `text`, the typed result of the ended decision `decision_id`,
@@ -670,7 +754,7 @@ impl MemberKeyedNotices {
         let Ok(identity) = crate::identity_first::AgentIdentity::parse(asker) else {
             return failed("the asker is not an agent name");
         };
-        if !self.asker_holds_its_name(decision_id, asker)? {
+        if !self.asker_holds_its_name(decision_id, asker).await? {
             return failed("the asker ended, or another member holds its name");
         }
         let Ok(text) = text else {
@@ -715,6 +799,20 @@ impl MemberKeyedNotices {
                 None
             }
         }
+    }
+
+    /// Test builds only: [`Self::asker_holds_its_name`], for a row that
+    /// reads the decision itself. On a launch with no identity runtime a
+    /// notice the decision lets through and a notice it does not decide yet
+    /// both end as asked again, so the receipt alone does not tell the two
+    /// apart.
+    #[cfg(test)]
+    pub(crate) async fn asker_holds_its_name_in_tests(
+        &self,
+        decision_id: &DecisionId,
+        asker: &str,
+    ) -> Option<bool> {
+        self.asker_holds_its_name(decision_id, asker).await
     }
 }
 

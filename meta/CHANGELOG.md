@@ -1305,6 +1305,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   journal to its end, and where that is to Meerkat's own mob host, that
   host delivers it to whichever member holds the name when it sends.
 
+- **The notice of an ended question set or alert is decided on what the
+  mob's journal holds of its asker's name.** The notice an ended set, or
+  an alert, owes its asker is sent to the asker's name only while the
+  member that asked holds that name still, which a launch reads from its
+  record of who held each member name and when. That record follows the
+  mob's journal and can be behind it. Where it had not yet been shown the
+  asker's end, or the seating of a later member under the name, it
+  answered that the asker holds its name still, and the notice was sent
+  to the name. The notice now has the record read the journal on for the
+  asker's name first, as a scheduled fire addressed to a name does: up to
+  the member the mob's roster holds under the name, or to the journal's
+  end where the roster holds none. Where the roster or the journal cannot
+  be read at that moment, the journal holds more rows than one read
+  takes, or the mob does not answer within five seconds, the notice is
+  not decided: it is asked again at the next pass. At each pass every
+  notice that is still owed asks its mob which member holds the asker's
+  name; the journal is read only where the record is behind that member,
+  and one page of it where no member holds the name. A mob that does not
+  answer in time has held the pass until then, which visits owed
+  decisions one after another.
+
 - Console: a gateway's processor use, and with it the time its members'
   tool rounds take, grew with every message or notice delivered to a member
   while it was running: a peer message, request or response sent with

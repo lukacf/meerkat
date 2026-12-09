@@ -144,10 +144,11 @@ them.
   the pass starts again at the same point. A store may answer that state
   itself: its acquire voids the grant the earlier call on that handle was
   not returned and grants above it, carrying what remained of the voided
-  grant's lease; the token the holder held then renews `FencedOut` naming
+  grant's lease, never more than the lease the store declared; the token the holder held then renews `FencedOut` naming
   that grant, the holder goes on under it, every lease lapses again, and
   the pass starts again at the same point. The row cannot tell that answer
-  from a grant that carries a lease no grant left, and takes both. It takes
+  from a grant that carries a lease no grant left, and takes both as long
+  as the lease carried is no longer than the lease the store declared. It takes
   either answer for a late grant only once it has dropped an acquire, and
   at most four times in one pass, both counted together, a bound of its
   own. Before it has dropped one, no call of the row is unanswered, and an
@@ -303,6 +304,26 @@ them.
   crate's binaries. From 48 GiB of memory on such a row now runs eight
   build jobs; below, one, as before. The commands are unchanged, and so are
   their targets, features, lints and tests. CI only.
+
+- **The durable runs guide says what a restart repeats.** After a restart
+  Meerkat repeats work only under the identity it had before: a tool call
+  under its call id and dedupe key, a turn sent to a member on another host
+  under its input id, a schedule occurrence under its delivery identity.
+  Three kinds of call are not repeated, because no key would make the repeat
+  safe (a call whose process may have run, a message to another agent, a
+  detached job whose runner cannot resume or repeat work): the model is told
+  that their outcome is uncertain. Two things run that are not a repeat of
+  an interrupted call: the notice a mob's orchestrator receives when its mob
+  resumes, and a monitor whose owner declared that it may be run again.
+  [What A Restart Repeats](docs/guides/durable-runs.mdx#what-a-restart-repeats)
+  lists each case. Two of them need a host's attention, because the dedupe
+  key does not catch the repeat: where Core keeps no process custody records
+  (Windows, or a Rust embedding whose agent factory has no runtime root) a
+  foreground shell call of an interrupted round is dispatched again, and an
+  input whose run had committed no round runs again as a new run whose tool
+  calls carry new dedupe keys, unless that run had started a tool process on
+  a host that keeps those records: its inputs are then ended as interrupted
+  and the model is told. Documentation only: no behaviour changes.
 
 - **The self-tests that run on every CI event fit a pull request's budget
   again.** The two jobs that run the planner's self-tests on every event

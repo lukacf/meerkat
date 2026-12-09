@@ -842,10 +842,9 @@ class MetaBuilder:
                 distiller_wire: dict[str, Any] = {}
                 if "enabled" in distiller:
                     distiller_wire["enabled"] = distiller["enabled"]
-                if "max_output_tokens" in distiller:
-                    distiller_wire["max_output_tokens"] = distiller["max_output_tokens"]
-                elif "maxOutputTokens" in distiller:
-                    distiller_wire["max_output_tokens"] = distiller["maxOutputTokens"]
+                ceiling = _stage_max_output_tokens(distiller, "distiller")
+                if ceiling is not _ABSENT:
+                    distiller_wire["max_output_tokens"] = ceiling
                 if "runs_per_hour" in distiller:
                     distiller_wire["runs_per_hour"] = distiller["runs_per_hour"]
                 elif "runsPerHour" in distiller:
@@ -906,10 +905,9 @@ class MetaBuilder:
                 # reasoning-model steward committing zero ops with no
                 # reachable knob. A field the SDK will not forward is
                 # unreachable no matter what Rust does.
-                if "max_output_tokens" in steward:
-                    steward_wire["max_output_tokens"] = steward["max_output_tokens"]
-                elif "maxOutputTokens" in steward:
-                    steward_wire["max_output_tokens"] = steward["maxOutputTokens"]
+                ceiling = _stage_max_output_tokens(steward, "steward")
+                if ceiling is not _ABSENT:
+                    steward_wire["max_output_tokens"] = ceiling
                 if "min_signals" in steward:
                     steward_wire["min_signals"] = steward["min_signals"]
                 elif "minSignals" in steward:
@@ -965,10 +963,9 @@ class MetaBuilder:
                 hygienist_wire: dict[str, Any] = {}
                 if "enabled" in hygienist:
                     hygienist_wire["enabled"] = hygienist["enabled"]
-                if "max_output_tokens" in hygienist:
-                    hygienist_wire["max_output_tokens"] = hygienist["max_output_tokens"]
-                elif "maxOutputTokens" in hygienist:
-                    hygienist_wire["max_output_tokens"] = hygienist["maxOutputTokens"]
+                ceiling = _stage_max_output_tokens(hygienist, "hygienist")
+                if ceiling is not _ABSENT:
+                    hygienist_wire["max_output_tokens"] = ceiling
                 if "runs_per_day" in hygienist:
                     hygienist_wire["runs_per_day"] = hygienist["runs_per_day"]
                 elif "runsPerDay" in hygienist:
@@ -1604,6 +1601,26 @@ def _entry_present(path: Path) -> bool:
     except OSError:
         return True
     return True
+
+
+_ABSENT: Any = object()
+
+
+def _stage_max_output_tokens(stage: Mapping[str, Any], name: str) -> Any:
+    """The output-token ceiling of one agent memory stage, under either spelling.
+
+    A stage's options take ``max_output_tokens`` and ``maxOutputTokens``.
+    Both spellings with different values are refused: neither is the
+    caller's word more than the other. ``_ABSENT`` when neither is given.
+    """
+    snake = stage.get("max_output_tokens", _ABSENT)
+    camel = stage.get("maxOutputTokens", _ABSENT)
+    if snake is not _ABSENT and camel is not _ABSENT and snake != camel:
+        raise ValueError(
+            f"agent_memory {name} got max_output_tokens and maxOutputTokens "
+            "with different values; give one of them"
+        )
+    return snake if snake is not _ABSENT else camel
 
 
 def _promotion_gate_wire(gate: Any) -> Any:

@@ -2310,11 +2310,16 @@ const IDENTITY_CENSUS_USAGE: &str = "usage: meta_gateway identity-census --state
      a directory no gateway uses (a copy is fine): a directory a runtime \
      holds is refused, and so is one that is not in the native layout \
      (migrate it with storage-migrate-native first). It writes nothing in \
-     the directory: it reads copies of its top-level files, taken into a \
-     temporary directory (or under --scratch-dir) and removed when the run \
-     ends. That location needs free space for those files, runtime.sqlite \
-     included; the registered backups, the quarantined files and the -shm \
-     indexes are not copied.\n\
+     the directory: it works on copies of the top-level files it reads, taken \
+     into a temporary directory (or under --scratch-dir) and removed when \
+     the run ends. A run that is killed leaves that directory behind \
+     (meta-identity-census-* in the temporary directory, \
+     .meta-identity-census-* under --scratch-dir). The location needs free \
+     space for the copies: runtime.sqlite, the mob store, the continuity and \
+     sessions databases and the directory's other files. Not copied: the \
+     stores the census never opens (the Console log, the metadata, schedule, \
+     WorkGraph, council, mob announcement and extension-state stores), the \
+     registered backups, the quarantined files and the -shm indexes.\n\
      --json prints the report as JSON (format meerkat-meta.identity-census, \
      version 1).\n\
      Exit codes: 0 read, 1 refused, 2 usage error.";
@@ -2642,7 +2647,8 @@ const STORAGE_MIGRATE_NATIVE_USAGE: &str = "usage: meta_gateway storage-migrate-
      a new census before that.\n\
      The scratch copies go in a temporary directory beside the state \
      directory (in its parent), or under --scratch-dir, and are removed \
-     when the run ends.\n\
+     when the run ends. A run that is killed leaves that directory behind \
+     (.meta-storage-migrate-native-*).\n\
      The mob store is <dir>/event_log.sqlite3 when present. An application \
      that kept its durable mob store under another name or elsewhere names it \
      with --mob-store; a directory holding another store's composition \

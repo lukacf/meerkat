@@ -815,8 +815,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   completion deadline` for such a call now meets the `timeout` tool result:
   match the `error` code `timeout`, and `data.kind` where it matters whose
   bound ended the call. A host on an SDK of an earlier release keeps working
-  against this gateway: it is not told of a cut, and its handler is ended by
-  its own 125-second wait, after the agent has been answered.
+  against this gateway. Such an SDK does not act on the notification of a
+  cut: the Python SDK logs one warning for it (`notification dispatch error
+  (callback/call_tool/cut): unknown callback method: callback/call_tool/cut`)
+  and the TypeScript SDK drops it. The handler is then ended by the SDK's own
+  125-second wait, after the agent has been answered, and the tool's next
+  call is served as before.
 
 - Candidate launches. A gateway launched as a candidate
   (`mob_composition.authority = "candidate"`) refuses `meta/gating/evaluate`

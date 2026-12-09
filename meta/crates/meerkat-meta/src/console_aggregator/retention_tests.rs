@@ -1454,3 +1454,37 @@ fn a_run_in_flight_when_the_timeline_is_cleared_keeps_no_cursor() {
     );
     assert!(!state.next_walk_begins_at_the_old_end());
 }
+
+/// A step over the SQLite log is handed to a blocking thread: while it
+/// waits for the log, and while it removes, it holds no thread of the
+/// runtime it was called on. Here another connection holds the log's write
+/// lock and the step waits for it. The runtime has one thread, and that
+/// thread comes back to this row while the step waits, which it could not
+/// do if the step waited on it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_step_over_the_sqlite_log_holds_no_thread_of_the_runtime() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("console-log-under-test.sqlite3");
+    let store: Arc<dyn ConsoleLogStore> = Arc::new(SqliteConsoleLogStore::open(&path)?);
+    store.append_if_absent(event("old", OLD_MS)).await?;
+
+    let holder = rusqlite::Connection::open(&path)?;
+    holder.execute_batch("BEGIN IMMEDIATE")?;
+    let waiting = tokio::spawn({
+        let store = store.clone();
+        async move {
+            store
+                .remove_frames_older_than(&removal(10, "another-thread"))
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !waiting.is_finished(),
+        "the step waits for the log's write lock, and not on the runtime's one thread"
+    );
+    holder.execute_batch("COMMIT")?;
+    let done = waiting.await??;
+    assert_eq!(done.removed, 1);
+    Ok(())
+}

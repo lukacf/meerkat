@@ -185,6 +185,9 @@ fn decode_profile(input: MobProfileInput) -> Result<Profile, String> {
             web_search: input.tools.web_search,
             read_only: input.tools.read_only,
             deny: input.tools.deny,
+            // The public profile input states no discovery choice: that is
+            // a host's declaration, and nothing an agent writes sets it.
+            discovery: Default::default(),
             mcp: input.tools.mcp,
             mcp_servers: vec![],
             rust_bundles: Vec::new(),

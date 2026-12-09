@@ -330,7 +330,7 @@ pub use meerkat_authorization_contracts::{constraints::AudienceRef, evidence::Ev
 pub use meerkat_session::RemovedActorExitsRead;
 pub use profile::{
     Profile, ProfileBinding, ProfileSource, ResumeOverrideField, SpawnTooling, ToolConfig,
-    UnsupportedProfileKey,
+    ToolDiscoveryConfig, UnsupportedProfileKey,
 };
 pub use roster::{MobMemberKickoffPhase, MobMemberKickoffSnapshot};
 pub use run::{

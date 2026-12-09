@@ -427,6 +427,11 @@ pub async fn build_agent_config(
     // recomposes them without the lossy in-process spawn overlay.
     config.mcp_servers = profile.tools.mcp_servers.clone();
 
+    // The profile's tool discovery choice, read from the profile at every
+    // build like its MCP servers. This build only carries it: what it does
+    // is decided where the build's tools are composed.
+    config.tool_discovery = profile.tools.discovery.to_build();
+
     // The member's tool grant gate: its own gate (from the profile this
     // build runs on) joined with its role's current gate, at every build. A
     // family of the member's own gate is mounted, closed by the gate, whatever
@@ -1427,6 +1432,7 @@ pub(crate) mod tests {
                     web_search: None,
                     read_only: false,
                     deny: Vec::new(),
+                    discovery: Default::default(),
                     mcp: vec![],
                     mcp_servers: vec![],
                     rust_bundles: vec![],
@@ -1467,6 +1473,7 @@ pub(crate) mod tests {
                     web_search: None,
                     read_only: false,
                     deny: Vec::new(),
+                    discovery: Default::default(),
                     mcp: vec![],
                     mcp_servers: vec![],
                     rust_bundles: vec![],
@@ -1855,6 +1862,76 @@ pub(crate) mod tests {
 
         assert_eq!(config.mcp_servers.len(), 1);
         assert_eq!(config.mcp_servers[0].name, "planner");
+    }
+
+    /// A profile's `tools.discovery` choice is carried by every member
+    /// build as its `tool_discovery`, a resume included, and reaches the
+    /// build options the session service is handed. A profile without the
+    /// sub-table builds with the default, which states nothing.
+    #[tokio::test]
+    async fn the_member_build_carries_the_profiles_tool_discovery_choice() {
+        let def = sample_definition();
+        let lead_name = ProfileName::from("lead");
+        let lead_identity = AgentIdentity::from("lead-1");
+        let plain = def.profiles[&lead_name].as_inline().unwrap().clone();
+        let mut stated = plain.clone();
+        stated.tools.discovery.mode = Some(meerkat_core::ToolDiscoveryMode::Deferred);
+        stated.tools.discovery.inline = vec!["orders_lookup".to_string()];
+        let base = |profile| BuildAgentConfigParams {
+            mob_id: &def.id,
+            profile_name: &lead_name,
+            agent_identity: &lead_identity,
+            profile,
+            definition: &def,
+            realm_profile_store: None,
+            external_tools: None,
+            compaction_curator_override: None,
+            context: None,
+            labels: None,
+            additional_instructions: None,
+            shell_env: None,
+            mob_tool_authority_context: None,
+            mob_incarnation: Some(crate::tests::fresh_live_incarnation()),
+            tool_access_policy: None,
+            inherited_tool_filter: None,
+            system_prompt_override: None,
+        };
+
+        let fresh = build_agent_config(base(&stated))
+            .await
+            .expect("build_agent_config");
+        assert_eq!(fresh.tool_discovery, stated.tools.discovery.to_build());
+        assert!(fresh.tool_discovery.asks_for_deferral());
+        assert!(fresh.tool_discovery.inline.contains("orders_lookup"));
+        let request = to_create_session_request(&fresh, "Hello mob".to_string().into());
+        assert_eq!(
+            request.build.expect("build options").tool_discovery,
+            fresh.tool_discovery,
+            "the choice reaches the session build options"
+        );
+
+        let session_id = SessionId::new();
+        let resumed = build_resumed_agent_config(BuildResumedAgentConfigParams {
+            base: base(&stated),
+            expected_session_id: &session_id,
+            resume_from_role: None,
+            resumed_session: resumed_session_with_metadata(session_id.clone()),
+        })
+        .await
+        .expect("build_resumed_agent_config");
+        assert_eq!(
+            resumed.tool_discovery, fresh.tool_discovery,
+            "a resume reads the profile again"
+        );
+
+        let unstated = build_agent_config(base(&plain))
+            .await
+            .expect("build_agent_config");
+        assert!(unstated.tool_discovery.is_unset());
+        assert_eq!(
+            unstated.tool_discovery,
+            meerkat_core::ToolDiscovery::default()
+        );
     }
 
     /// A profile that names an auth binding builds its member through it; a

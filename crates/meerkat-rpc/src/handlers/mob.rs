@@ -297,6 +297,8 @@ fn profile_from_wire(profile: WireMobProfile) -> Result<Profile, meerkat_core::S
             web_search: tools.web_search,
             read_only: tools.read_only,
             deny: tools.deny,
+            // The wire profile states no discovery choice.
+            discovery: Default::default(),
             mcp: tools.mcp,
             mcp_servers: vec![],
             rust_bundles: Vec::new(),

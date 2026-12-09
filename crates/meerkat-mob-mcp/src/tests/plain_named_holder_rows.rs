@@ -790,3 +790,85 @@ async fn a_stopped_mob_states_nothing_about_a_name() {
     assert_eq!(named(&fx, mob, "nobody").await, NoMember);
     fx.host.shutdown().await;
 }
+
+// ---- What the stock mob host's wake for an id the mob never held costs ----
+
+/// The carriers of the wait `wait_id` in the schedule store, and the
+/// occurrences they have between them: a carrier is the one-off schedule
+/// the wait host arms to carry what the wait owes a member.
+async fn carrier_occurrences(fx: &HolderFixture, wait_id: &str) -> (usize, usize) {
+    let mut carriers = 0;
+    let mut occurrences = 0;
+    for schedule in fx.schedules.list().await.expect("the schedules are listed") {
+        let labels = &schedule.config.labels;
+        if labels.contains_key("meerkat.workgraph.wait_wake_carrier")
+            && labels
+                .get("meerkat.workgraph.wait_id")
+                .is_some_and(|carried| carried == wait_id)
+        {
+            carriers += 1;
+            occurrences += fx
+                .schedules
+                .list_occurrences(&schedule.schedule_id)
+                .await
+                .expect("the carrier's occurrences are listed")
+                .len();
+        }
+    }
+    (carriers, occurrences)
+}
+
+/// What the wake of a holder named by a member owner key costs on the stock
+/// mob host where the mob never held the key's id: a measurement of the
+/// behaviour as it is. An item is claimed under the member owner key of an
+/// id no member of the mob ever had, and a wait on it times out through the
+/// real schedule driver. The mob host's delivery for that id is deferred
+/// (nothing says a member of the id ended), so the wake stays owed and the
+/// host asks again after its pause, which doubles from one second: every
+/// ask fires the wait's one carrier again and stores one more occurrence of
+/// it. After four occurrences the wake is still owed, nothing ended, the
+/// waiter reads `owed`, and no turn was started.
+#[tokio::test]
+async fn a_member_key_of_an_id_the_mob_never_held_is_asked_for_again_and_stores_an_occurrence_each_time()
+ {
+    let fx = holder_fixture("crew-never-held", "scout").await;
+    let before = fx.svc.start_turn_call_count();
+    let never_held = format!("mob/{}/agent/ghost", fx.mob_id);
+    let (wait_id, timer) = fx.a_wait_on_an_item_claimed_as(&never_held).await;
+    fx.until_the_timer_completed(&timer).await;
+
+    let started = Instant::now();
+    let deadline = started + Duration::from_mins(1);
+    let mut seen = carrier_occurrences(&fx, &wait_id).await;
+    while seen.1 < 4 {
+        assert!(
+            Instant::now() < deadline,
+            "the wait's carrier is fired again and again: {seen:?}"
+        );
+        sleep(Duration::from_millis(50)).await;
+        seen = carrier_occurrences(&fx, &wait_id).await;
+    }
+    let took = started.elapsed();
+
+    assert_eq!(seen.0, 1, "one carrier carries every ask: {seen:?}");
+    assert!(
+        took >= Duration::from_secs(3),
+        "four occurrences take the host's growing pauses, not a busy loop: {took:?}"
+    );
+    assert_eq!(
+        fx.how_the_holders_wake_ended(&wait_id).await,
+        (false, false, false),
+        "the holder's wake is neither delivered nor ended"
+    );
+    assert_eq!(
+        fx.holders_wake_as_the_waiter_reads_it(&wait_id).await,
+        json!("owed"),
+        "the waiter reads the holder's wake as owed"
+    );
+    assert_eq!(
+        fx.svc.start_turn_call_count(),
+        before,
+        "no turn was started for it"
+    );
+    fx.host.shutdown().await;
+}

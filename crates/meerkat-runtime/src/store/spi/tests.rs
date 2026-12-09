@@ -2451,6 +2451,191 @@ async fn a_foreign_write_after_a_dropped_commit_still_keeps_the_stopped_writer_d
     );
 }
 
+/// Claim the test family in `realm` and load every listed scope of it, as an
+/// adapter does before it writes to a scope that exists already.
+async fn load_test_family(realm: &SpiRealm) {
+    for cell in realm.claim(TEST_FAMILY).unwrap() {
+        let mut state = cell.lock().await;
+        realm.pinned_values(&mut state).await.unwrap();
+        realm.load_body(&mut state).await.unwrap();
+        // The test is the adapter here: it holds the loaded values.
+        state.mark_loaded();
+    }
+}
+
+// The bound of what a remembered batch makes acceptable: its scope at its
+// previous or its next version, and no further. Another writer commits once
+// more to the very scope the dropped call's batch created, so the scope
+// stands one version past the remembered batch's next, and the re-acquire
+// still reads that as another writer's.
+#[tokio::test(start_paused = true)]
+async fn a_further_batch_on_a_dropped_commits_scope_keeps_the_stopped_writer_down() {
+    let timing = FenceTiming::try_new(Duration::from_secs(1), Duration::from_secs(3)).unwrap();
+    let host = Arc::new(TestHost::with_timing(timing));
+    let started = tokio::time::Instant::now();
+    let realm = SpiRealm::open(Arc::clone(&host) as _, SpiRealmConfig::default())
+        .await
+        .unwrap();
+    let dropped = ScopeId::new(TEST_FAMILY, "dropped");
+    drop_a_commit_whose_batch_landed(&host, &realm, &dropped).await;
+    host.faults.lock().unwrap().renew_unavailable = 1;
+    // The renew at 1 s fails: the writer is stopped.
+    tokio::time::sleep_until(started + Duration::from_millis(1500)).await;
+    // Another process writes while this writer is stopped, then dies.
+    host.expire_lease();
+    {
+        let other = SpiRealm::open(Arc::clone(&host) as _, SpiRealmConfig::default())
+            .await
+            .unwrap();
+        load_test_family(&other).await;
+        commit_one(
+            &other,
+            &dropped,
+            ScopeDelta::Changes(vec![("entry".into(), Some(Arc::new(b"two".to_vec())))]),
+        )
+        .await
+        .expect("the other writer commits to the dropped call's scope");
+        drop(other);
+    }
+    host.expire_lease();
+    // The tick at 2 s re-acquires and lists.
+    tokio::time::sleep_until(started + Duration::from_millis(2500)).await;
+    assert!(
+        realm
+            .realm_poisoned()
+            .is_some_and(|cause| cause.contains("another writer committed")),
+        "a further batch on the remembered scope keeps the stopped writer down: {:?}",
+        realm.realm_poisoned()
+    );
+}
+
+// A batch that landed and was acknowledged leaves nothing remembered as
+// unsettled: its scope stands at its next version and nothing else is
+// accepted. This writer creates a scope and sees the commit return. While
+// it is stopped another writer removes the scope's only entry, which deletes
+// the scope: it is back at the version it had before this writer's batch
+// (absent). The re-acquire reads that as another writer's.
+#[tokio::test(start_paused = true)]
+async fn a_scope_taken_back_to_its_version_before_a_landed_batch_keeps_the_stopped_writer_down() {
+    let timing = FenceTiming::try_new(Duration::from_secs(1), Duration::from_secs(3)).unwrap();
+    let host = Arc::new(TestHost::with_timing(timing));
+    let started = tokio::time::Instant::now();
+    let realm = SpiRealm::open(Arc::clone(&host) as _, SpiRealmConfig::default())
+        .await
+        .unwrap();
+    let created = ScopeId::new(TEST_FAMILY, "created");
+    let stored = host.scopes_of(ScopeKind::Record).len();
+    commit_one(&realm, &created, one_entry())
+        .await
+        .expect("this writer's batch lands and is acknowledged");
+    assert_eq!(host.scopes_of(ScopeKind::Record).len(), stored + 1);
+    host.faults.lock().unwrap().renew_unavailable = 1;
+    // The renew at 1 s fails: the writer is stopped.
+    tokio::time::sleep_until(started + Duration::from_millis(1500)).await;
+    // Another process writes while this writer is stopped, then dies.
+    host.expire_lease();
+    {
+        let other = SpiRealm::open(Arc::clone(&host) as _, SpiRealmConfig::default())
+            .await
+            .unwrap();
+        load_test_family(&other).await;
+        commit_one(
+            &other,
+            &created,
+            ScopeDelta::Changes(vec![("entry".into(), None)]),
+        )
+        .await
+        .expect("the other writer removes the scope's only entry");
+        drop(other);
+    }
+    assert_eq!(
+        host.scopes_of(ScopeKind::Record).len(),
+        stored,
+        "the other writer's batch deleted the scope"
+    );
+    host.expire_lease();
+    // The tick at 2 s re-acquires and lists.
+    tokio::time::sleep_until(started + Duration::from_millis(2500)).await;
+    assert!(
+        realm
+            .realm_poisoned()
+            .is_some_and(|cause| cause.contains("another writer committed")),
+        "a scope taken back to its earlier version keeps the stopped writer down: {:?}",
+        realm.realm_poisoned()
+    );
+}
+
+// The chunk write path. A value too large for a row is written as a chunk,
+// in batches of its own, before the batch that references it. The first
+// chunk batch lands and answers that its outcome is unknown; the head read
+// and every later send stay unavailable; the call's task is aborted inside
+// that settle. The host then holds a chunk scope of a call that never
+// returned, and the next re-acquire does not read it as another writer's.
+#[tokio::test(start_paused = true)]
+async fn a_commit_dropped_after_a_chunk_batch_landed_does_not_poison_the_realm_at_a_reacquire() {
+    let timing = FenceTiming::try_new(Duration::from_secs(1), Duration::from_secs(3)).unwrap();
+    let host = Arc::new(TestHost::with_timing(timing));
+    let realm = SpiRealm::open(Arc::clone(&host) as _, SpiRealmConfig::default())
+        .await
+        .unwrap();
+    let id = ScopeId::new(TEST_FAMILY, "big");
+    {
+        let mut faults = host.faults.lock().unwrap();
+        faults.indeterminate_after_apply = 1;
+        faults.load_head_unavailable = 1000;
+        faults.landed_retry_unavailable = 1000;
+    }
+    let stored = host.scopes_of(ScopeKind::Record).len();
+    let sent = host.commits_started.load(Ordering::Acquire);
+    let call = {
+        let realm = Arc::clone(&realm);
+        let id = id.clone();
+        tokio::spawn(async move {
+            let guards = realm.lock_scopes(std::slice::from_ref(&id)).await;
+            let mut scopes = ArmedScopes::new(Arc::clone(&realm), guards);
+            scopes.arm();
+            let big = Arc::new(vec![7_u8; 3 * 1024 * 1024 + 11]);
+            scopes
+                .commit_in_place(vec![(
+                    0,
+                    ScopeDelta::Changes(vec![("body".into(), Some(big))]),
+                )])
+                .await
+        })
+    };
+    while host.commits_started.load(Ordering::Acquire) < sent + 2 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    {
+        let mut faults = host.faults.lock().unwrap();
+        faults.load_head_unavailable = 0;
+        faults.landed_retry_unavailable = 0;
+    }
+    assert_eq!(
+        host.scopes_of(ScopeKind::Record).len(),
+        stored + 1,
+        "one batch of the dropped call landed: the chunk's first"
+    );
+    assert!(
+        realm.scope_poisoned(&id),
+        "the dropped call poisoned its scope"
+    );
+    host.faults.lock().unwrap().renew_unavailable = 1;
+    // The renew at 1 s fails; the tick at 2 s re-acquires and lists.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(
+        realm.realm_poisoned().is_none(),
+        "{:?}",
+        realm.realm_poisoned()
+    );
+    assert!(realm.lease_is_live());
+    commit_one(&realm, &ScopeId::new(TEST_FAMILY, "other"), one_entry())
+        .await
+        .expect("another scope commits");
+}
+
 // Unrun until the candidate's validation. A dispatch reads an open window at
 // once, with no host call. On a writer that one timed-out renew stopped, it
 // waits for the re-acquire (here the background one, whose listing answers

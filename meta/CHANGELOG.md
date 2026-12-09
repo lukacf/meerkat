@@ -380,14 +380,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `candidate_launch`. A resolution is one call to the host's router
   module, which a candidate no longer makes. `meta/routing/routes/list`
   still answers.
-- A candidate launch writes no frame to the Console log and prunes no page
-  of the Console audit log.
+- A candidate launch writes no frame to the Console log of its own accord
+  and prunes no page of the Console audit log.
   - Its registration with the Console projected its own Console events
     into the log (a frame for its start, and the position of the event
     source) and started the session-history pass over its members. It
     starts none of that now: the Console's reads answer from the log as
     the authoritative launch left it. One `candidate launch census`
     warning says so.
+  - Not stopped yet: the pass over a session's history that a read of the
+    identity list, or of one identity, through the Console asks for. Where
+    a candidate's Console asks for one (for a member that is live in the
+    candidate), it runs as the authoritative launch's would and writes
+    what that pass writes.
   - A change a person tries on a candidate's Console is still recorded in
     the Console audit log, as a refusal. The append that closes a page no
     longer removes older pages there: only the authoritative launch

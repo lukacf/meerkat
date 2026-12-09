@@ -9902,7 +9902,9 @@ seats it without the threshold, also while the member is not loaded.
 
 Seen in runs on a gateway built from this release's source before its tag,
 with the wake refused for a cause that clears by itself
-(`resume_gate_unavailable`, while the member's session was being written):
+(`resume_gate_unavailable`, while the host kept writing operator instruction
+records for the member with `meta/set_instruction`, 30 or 60 of them during
+the rebuild):
 the member's first run after the failed call compacted the whole
 conversation and it compacted again three runs later (one member); a second
 call sent at once completed for each of two members, and the five runs after
@@ -9917,9 +9919,15 @@ the member runs with the threshold, on 0.9.21 and after an upgrade alike:
 two members each compacted the whole conversation at their first run after
 the restart and again three runs later, on the published 0.9.21 gateway and
 on a gateway built from this release's source over the state 0.9.21 left
-(one run each). From this release the rebuild reads the session again and
-goes on (two calls on a gateway built from this release's source, each met
-by such a record, both completed).
+(one run each). From this release one such record no longer fails the call:
+the rebuild reads the session again and goes on (two calls on a gateway
+built from this release's source, each met by one such record, both
+completed). Operator instruction records that keep arriving for the member
+while it is rebuilt can still refuse the wake, which is the refusal of the
+runs above (`resume_gate_unavailable`), and the call then fails at
+`floor_install` with the threshold left on the seat: 30 such records for
+the member in nine seconds failed one call of two, and 60 in fifteen seconds
+failed five of five.
 
 ### `meta/bound_member_transcript`
 

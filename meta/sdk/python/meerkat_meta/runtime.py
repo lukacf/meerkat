@@ -139,6 +139,7 @@ from .identities import (
     IdentityOperationUnknown,
     IdentityRefused,
     IdentityWithdrawn,
+    LaunchPreview,
     SourceEvidence,
     UpdateAgent,
     _operation_ref,
@@ -240,6 +241,8 @@ from .types import (
     MobpackValidationResult,
     MobStructuralEvent,
     ModelsCatalogResult,
+    PendingMemoryPromotion,
+    PendingMemoryPromotionsResult,
     ReconcileEdgesReport,
     ReconcileResult,
     RediscoverReport,
@@ -1459,6 +1462,32 @@ class IdentitiesHandle:
         params = _tools_read_params(name, profile)
         return AgentToolsPage.from_dict(
             await self._runtime._rpc("meta/identity/tools", params)
+        )
+
+    async def launch_preview(self) -> LaunchPreview:
+        """What the next start of the mob would do with each of its agents,
+        read without starting anything
+        (:class:`~meerkat_meta.identities.LaunchPreview`).
+
+        The preview promises nothing about a later start, which decides
+        again on the state it finds. It previews the roster this launch was
+        given (the call takes no roster) over the mob as it is stored, and
+        names the agents that roster lists only: a stored agent the roster
+        no longer lists is not in it. For each agent it says whether the
+        start would ``create`` it, ``keep`` it or ``change_role``, or that
+        the start would refuse it or cannot tell yet, with the reason; and
+        whether its session looks ``resumable``, ``fresh``, ``unrestorable``
+        or ``unknown_until_launch``, with the reason.
+
+        A mob that is stopped is previewed as after its resume and stays
+        stopped. A candidate launch
+        (``mob_composition.authority = "candidate"``) answers it too, which
+        is how a host reads what an authoritative launch of the same roster
+        would do before it starts one. It wakes no agent, builds nothing and
+        writes nothing.
+        """
+        return LaunchPreview.from_dict(
+            await self._runtime._rpc("meta/identity/launch_preview", {})
         )
 
 
@@ -4984,6 +5013,30 @@ class MobHandle:
         raw = await self._runtime._rpc("meta/agent_memory/manifest", params)
         return list(AgentMemoryManifestResult.from_dict(raw).records)
 
+    async def pending_agent_memory_promotions(
+        self,
+        *,
+        realm: str | None = None,
+    ) -> list[PendingMemoryPromotion]:
+        """List the promotions into shared memory that wait on a gate.
+
+        A steward dream that judges a note fit for a mob's shared memory
+        raises a gate; the promotion is committed only when the gate is
+        approved (:meth:`gating_decide`, as the approver the gate names
+        where it names one). Each entry carries the gate's id, the approver
+        it names and its deadline, the steward's rationale and the source
+        whole, oldest first. A timeout approves nothing.
+
+        The sources and rationales are content agents wrote, possibly from
+        sessions that read untrusted material: show them as data, and do
+        not paste them into an agent's ordinary input.
+        """
+        params: dict[str, Any] = {}
+        if realm is not None:
+            params["realm"] = realm
+        raw = await self._runtime._rpc("meta/agent_memory/pending_promotions", params)
+        return list(PendingMemoryPromotionsResult.from_dict(raw).promotions)
+
     async def call_tool(
         self, module_id: str, tool: str, arguments: dict[str, Any] | None = None
     ) -> CallToolResult:
@@ -5832,7 +5885,13 @@ class MobHandle:
         approver_id: str,
         **kwargs: Any,
     ) -> GatingDecisionResult:
-        """Approve or reject a pending gating action."""
+        """Approve or reject a pending gating action.
+
+        A request that names an approver takes that approver's decision
+        only. A decision made as another id is refused with an
+        :class:`RpcError` whose ``data`` is ``{"kind": "approver_mismatch"}``:
+        tell the refusal apart by that kind, not by the message.
+        """
         params: dict[str, Any] = {
             "pending_id": pending_id,
             "decision": decision,

@@ -1428,6 +1428,8 @@ fn run_workgraph_claim_witness(
 
 // These named successor requirements are independent of the static baseline.
 // Every phase is entered through original actions from the original Init.
+// The witness binds no runtime, so the arms that take it to Retired and to
+// Destroyed are the unbound ones.
 fn meerkat_rotation_witness_actions() -> BTreeSet<String> {
     let mut actions = [
         "Initialize",
@@ -1436,7 +1438,7 @@ fn meerkat_rotation_witness_actions() -> BTreeSet<String> {
         "PrepareIdle",
         "RuntimeExecutorExitedFromIdle",
         "RetireRequestedFromIdleUnbound",
-        "Destroy",
+        "DestroyUnbound",
     ]
     .into_iter()
     .map(str::to_owned)

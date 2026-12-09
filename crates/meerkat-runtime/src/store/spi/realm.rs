@@ -2768,8 +2768,10 @@ impl SpiRealm {
     /// counted in the realm's hand-over record while it is queued
     /// ([`super::handoff`]), so the scope's holder lets it go on the release
     /// thread. Dropping this future leaves the queues it joined the same way.
-    /// A wait that lasts is reported, with the store call that holds the
-    /// scope when that call gave its name ([`Self::lock_scopes_for`]).
+    /// A wait that lasts is reported with what the record says of the scope
+    /// then: the store call that holds it, when that call gave its name
+    /// ([`Self::lock_scopes_for`]), or that it was let go and is not taken
+    /// yet.
     pub async fn lock_scopes(&self, ids: &[ScopeId]) -> Vec<ScopeGuard> {
         self.lock_scopes_as(None, ids).await
     }
@@ -2812,7 +2814,11 @@ impl SpiRealm {
                     meerkat_core::slow_await::warn_if_slow(
                         &wait,
                         "host store: wait for a scope",
-                        Box::pin(queued.wait(Box::pin(cell.lock_owned()))),
+                        Box::pin(async {
+                            let guard = queued.wait(Box::pin(cell.lock_owned())).await;
+                            wait.finish();
+                            guard
+                        }),
                     )
                     .await
                 }

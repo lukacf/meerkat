@@ -36,6 +36,17 @@
 //! scope lasts is reported with that holder ([`ScopeWait`]), so a stalled
 //! process says who holds what.
 //!
+//! A holder is on record from its take to its release. A scope that is let
+//! go with a call queued for it has no holder for a while: the call that
+//! had it gave it up, and the call it goes to has it only when its task runs
+//! again. The record keeps since when, until a call takes the scope through
+//! the record or no call is queued for it any more, and a call that waits
+//! meanwhile says that instead of naming a holder. With neither a holder
+//! nor that mark, the scope's holder is not on record: a call that gave no
+//! name, or one that locked the cell directly; or the scope is passing on
+//! from a release that found no call queued for it and went to the release
+//! thread for another lock of the same call.
+//!
 //! For an adapter's gate it keeps the call that has the gate whole and the
 //! calls queued to have it whole ([`HandoffRecord::try_whole`],
 //! [`HandoffRecord::try_or_queue_whole`]). A call that waits for a share
@@ -44,10 +55,16 @@
 //! ([`GateWholeWait`]): the calls inside the gate are the ones that hold
 //! scopes. Calls that only take a share are not recorded, so a share costs
 //! what it did.
+//!
+//! A line about a wait is written while the wait lasts and once more when a
+//! wait that was reported ends. By then the record speaks of the call that
+//! waited, which has the lock, or of calls behind it, so that last line
+//! names the lock alone ([`WaitEnded`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, PoisonError};
 use std::task::{Context, Poll};
 
@@ -103,13 +120,44 @@ fn cell_key(cell: &Arc<ScopeCell>) -> usize {
     Arc::as_ptr(cell) as usize
 }
 
-/// A wait for a scope, as a line about it names it: the scope, the store
-/// call that holds it and for how long. Read when the line is written, so
-/// each line names the holder of that moment.
+/// Whether a watched wait is over. A line about the wait that is written
+/// after that names the lock alone: see the module documentation.
+#[derive(Debug, Default)]
+struct WaitEnded(AtomicBool);
+
+impl WaitEnded {
+    /// Set by the wait's own future when it has its lock, in the poll in
+    /// which the line that ends the wait is written.
+    fn set(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    fn get(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// What the record says of a scope at one moment.
+enum ScopeNow {
+    /// A call that gave its name holds it.
+    Held(Holder),
+    /// It was let go then, with a call queued for it, and no call has taken
+    /// it through the record since.
+    LetGo(tokio::time::Instant),
+    /// Neither: its holder is not on record.
+    NotOnRecord,
+}
+
+/// A wait for a scope, as a line about it names it: the scope, and what the
+/// record says of it: the store call that holds it and for how long, or
+/// since when it is let go and not taken, or that its holder is not on
+/// record. Read when the line is written, so each line speaks of that
+/// moment. Once the wait is over ([`Self::finish`]) it is the scope alone.
 pub(crate) struct ScopeWait<'a> {
     record: &'a HandoffRecord,
     id: &'a ScopeId,
     cell: usize,
+    ended: WaitEnded,
 }
 
 impl<'a> ScopeWait<'a> {
@@ -118,21 +166,36 @@ impl<'a> ScopeWait<'a> {
             record,
             id,
             cell: cell_key(cell),
+            ended: WaitEnded::default(),
         }
+    }
+
+    /// The wait is over: the call has the scope.
+    pub(crate) fn finish(&self) {
+        self.ended.set();
     }
 }
 
 impl std::fmt::Display for ScopeWait<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.record.holder_of(self.cell) {
-            Some(holder) => write!(
+        if self.ended.get() {
+            return write!(f, "{}", self.id);
+        }
+        match self.record.scope_now(self.cell) {
+            ScopeNow::Held(holder) => write!(
                 f,
                 "{} held by {} for {} ms",
                 self.id,
                 holder.call,
                 holder.millis()
             ),
-            None => write!(f, "{} held by a call this store does not name", self.id),
+            ScopeNow::LetGo(since) => write!(
+                f,
+                "{}, let go {} ms ago and not yet taken by a call queued for it",
+                self.id,
+                since.elapsed().as_millis()
+            ),
+            ScopeNow::NotOnRecord => write!(f, "{} held by a call that is not on record", self.id),
         }
     }
 }
@@ -140,10 +203,13 @@ impl std::fmt::Display for ScopeWait<'_> {
 /// A call's wait for a share of an adapter's gate, as a line about it names
 /// it: the call that has the gate whole or, with none, the call that has
 /// waited longest to have it whole (a share queues behind it). Read when
-/// the line is written.
+/// the line is written. Once the wait is over ([`Self::finish`]) it is the
+/// gate alone: a call that waits to have it whole by then waits behind this
+/// call's share.
 pub(crate) struct GateShareWait<'a> {
     record: &'a HandoffRecord,
     gate: usize,
+    ended: WaitEnded,
 }
 
 impl<'a> GateShareWait<'a> {
@@ -151,12 +217,21 @@ impl<'a> GateShareWait<'a> {
         Self {
             record,
             gate: gate_key(gate),
+            ended: WaitEnded::default(),
         }
+    }
+
+    /// The wait is over: the call has its share.
+    pub(crate) fn finish(&self) {
+        self.ended.set();
     }
 }
 
 impl std::fmt::Display for GateShareWait<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.ended.get() {
+            return f.write_str("the gate");
+        }
         match self.record.whole_of(self.gate) {
             (Some(holder), _) => write!(
                 f,
@@ -178,10 +253,12 @@ impl std::fmt::Display for GateShareWait<'_> {
 /// A call's wait for an adapter's gate whole, as a line about it names it:
 /// another call that has the gate whole or, with none, the calls inside the
 /// gate, of which it names the one that has held a scope longest. Read when
-/// the line is written.
+/// the line is written. Once the wait is over ([`Self::finish`]) it is the
+/// gate alone: the call that has it whole by then is this one.
 pub(crate) struct GateWholeWait<'a> {
     record: &'a HandoffRecord,
     gate: usize,
+    ended: WaitEnded,
 }
 
 impl<'a> GateWholeWait<'a> {
@@ -189,12 +266,21 @@ impl<'a> GateWholeWait<'a> {
         Self {
             record,
             gate: gate_key(gate),
+            ended: WaitEnded::default(),
         }
+    }
+
+    /// The wait is over: the call has the gate whole.
+    pub(crate) fn finish(&self) {
+        self.ended.set();
     }
 }
 
 impl std::fmt::Display for GateWholeWait<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.ended.get() {
+            return f.write_str("the gate");
+        }
         if let (Some(holder), _) = self.record.whole_of(self.gate) {
             return write!(
                 f,
@@ -227,10 +313,14 @@ struct GateWhole {
 /// What the record keeps of a queued call once it has its lock.
 #[derive(Debug, Clone, Copy)]
 enum Records {
-    /// Nothing: a share of a gate, or a scope taken without a name.
+    /// Nothing: a share of a gate.
     Nothing,
-    /// The call as the named holder of the scope with this cell.
-    ScopeHolder { cell: usize, call: &'static str },
+    /// That the scope with this cell is taken, and the call as its named
+    /// holder when it gave its name.
+    Scope {
+        cell: usize,
+        call: Option<&'static str>,
+    },
     /// The call as the one that has its gate whole. Until then it is kept
     /// among the calls queued for the gate whole, at `arrival`.
     WholeGate { arrival: u64, call: &'static str },
@@ -249,6 +339,13 @@ struct Queues {
     /// ([`HandoffRecord::release`]). A scope taken without a name is not
     /// recorded: its guard may be dropped where this record does not see it.
     holders: HashMap<usize, Holder>,
+    /// By the scope's cell: since when a scope is let go and not taken.
+    /// Written when a scope is let go with a call queued for it
+    /// ([`HandoffRecord::release`]), removed when a call takes the scope
+    /// through the record ([`Self::scope_taken`]) or the last call queued
+    /// for it leaves the queue without it. So an entry stands only while a
+    /// call is queued for its scope, and that call keeps the cell alive.
+    let_go: HashMap<usize, tokio::time::Instant>,
     /// By the gate ([`gate_key`]).
     whole: HashMap<usize, GateWhole>,
     /// How many calls have queued for a gate whole so far: the next one's
@@ -261,6 +358,17 @@ impl Queues {
         match key {
             LockKey::Scope(id) => *self.scopes.entry(id.clone()).or_default() += 1,
             LockKey::Gate(gate) => *self.gates.entry(*gate).or_default() += 1,
+        }
+    }
+
+    /// A call has the scope of `cell` from now on: the scope is let go no
+    /// more, and a call that gave its name is its holder.
+    fn scope_taken(&mut self, cell: usize, holder: Option<Holder>) {
+        if !self.let_go.is_empty() {
+            self.let_go.remove(&cell);
+        }
+        if let Some(holder) = holder {
+            self.holders.insert(cell, holder);
         }
     }
 
@@ -442,7 +550,9 @@ impl HandoffRecord {
 
     /// [`Self::try_or_queue`] for the scope `id`, whose cell is `cell`. A
     /// call that gives its name is recorded as the scope's holder from the
-    /// moment it has it, here or when its wait in the queue ends.
+    /// moment it has it, here or when its wait in the queue ends. Either
+    /// take ends what the record says of a scope let go
+    /// ([`Queues::let_go`]).
     pub(crate) fn try_or_queue_scope(
         &self,
         id: &ScopeId,
@@ -455,9 +565,7 @@ impl HandoffRecord {
         let mut queues = self.queues();
         // Tried under the record's mutex: see the module documentation.
         if let Ok(guard) = Arc::clone(cell).try_lock_owned() {
-            if let Some(holder) = holder {
-                queues.holders.insert(cell_key(cell), holder);
-            }
+            queues.scope_taken(cell_key(cell), holder);
             return Ok(guard);
         }
         let key = LockKey::Scope(id.clone());
@@ -465,27 +573,38 @@ impl HandoffRecord {
         Err(Queued {
             record: self,
             key: Some(key),
-            records: call.map_or(Records::Nothing, |call| Records::ScopeHolder {
+            records: Records::Scope {
                 cell: cell_key(cell),
                 call,
-            }),
+            },
         })
     }
 
-    /// The named call that holds the scope of the cell `cell` now, and since
-    /// when.
-    fn holder_of(&self, cell: usize) -> Option<Holder> {
-        self.queues().holders.get(&cell).copied()
+    /// What the record says of the scope of the cell `cell` now.
+    fn scope_now(&self, cell: usize) -> ScopeNow {
+        let queues = self.queues();
+        if let Some(holder) = queues.holders.get(&cell) {
+            return ScopeNow::Held(*holder);
+        }
+        match queues.let_go.get(&cell) {
+            Some(since) => ScopeNow::LetGo(*since),
+            None => ScopeNow::NotOnRecord,
+        }
     }
 
     /// The named call that holds the scope of `cell` now.
     #[cfg(test)]
     pub(crate) fn holder_of_cell(&self, cell: &Arc<ScopeCell>) -> Option<&'static str> {
-        self.holder_of(cell_key(cell)).map(|holder| holder.call)
+        self.queues()
+            .holders
+            .get(&cell_key(cell))
+            .map(|holder| holder.call)
     }
 
     /// Let go of the scopes and the gate share of one call: in place when no
-    /// call is queued for any of them, on the release thread otherwise.
+    /// call is queued for any of them, on the release thread otherwise. A
+    /// scope with a call queued for it is let go from now on, until one of
+    /// those calls has it ([`Queues::let_go`]).
     pub(crate) fn release(&self, guards: Vec<ScopeGuard>, gate: Option<OwnedRwLockReadGuard<()>>) {
         if guards.is_empty() && gate.is_none() {
             return;
@@ -511,6 +630,16 @@ impl HandoffRecord {
                 drop(guards);
                 drop(gate);
                 return;
+            }
+            // Read under the record's mutex, on this path only: a release
+            // with nothing queued reads no clock.
+            let now = tokio::time::Instant::now();
+            for guard in &guards {
+                if queues.scopes.contains_key(guard.id()) {
+                    queues
+                        .let_go
+                        .insert(cell_key(OwnedMutexGuard::mutex(guard)), now);
+                }
             }
         }
         ReleaseThread::of_process().make_off_worker(Box::new(move || {
@@ -575,7 +704,13 @@ impl<'a> Queued<'a> {
         if let (LockKey::Gate(gate), Records::WholeGate { arrival, .. }) = (&key, self.records) {
             queues.whole_left(*gate, arrival);
         }
-        queues.leave(&key)
+        let others_queued = queues.leave(&key);
+        if let (false, Records::Scope { cell, .. }) = (others_queued, self.records) {
+            // No call is queued for the scope any more: none is left to
+            // take it from the queue.
+            queues.let_go.remove(&cell);
+        }
+        others_queued
     }
 
     /// Take this call out of the count as the lock's new holder.
@@ -585,17 +720,16 @@ impl<'a> Queued<'a> {
         };
         // Read before the record's mutex is taken.
         let now = match self.records {
-            Records::Nothing => None,
-            Records::ScopeHolder { call, .. } | Records::WholeGate { call, .. } => {
-                Some(Holder::now(call))
+            Records::Nothing | Records::Scope { call: None, .. } => None,
+            Records::Scope {
+                call: Some(call), ..
             }
+            | Records::WholeGate { call, .. } => Some(Holder::now(call)),
         };
         let mut queues = self.record.queues();
         queues.leave(&key);
         match (self.records, now, &key) {
-            (Records::ScopeHolder { cell, .. }, Some(holder), _) => {
-                queues.holders.insert(cell, holder);
-            }
+            (Records::Scope { cell, .. }, holder, _) => queues.scope_taken(cell, holder),
             (Records::WholeGate { arrival, .. }, Some(holder), LockKey::Gate(gate)) => {
                 queues.whole_left(*gate, arrival);
                 queues.whole_taken(*gate, holder);

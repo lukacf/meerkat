@@ -21,8 +21,10 @@
 //! be: the compiler refuses such a step.
 //!
 //! A call's wait for the end of a custody is a watched await: when it lasts
-//! it is reported, with how long the custody has held the image.
+//! it is reported, with how long the custody has held the image. The line
+//! that ends a reported wait names the image alone.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, PoisonError, TryLockError};
 
 use meerkat_core::time_compat::Instant;
@@ -91,10 +93,16 @@ impl<T> ImageLock<T> {
             if let Some(slot) = call.look() {
                 return ImageGuard { slot };
             }
-            let wait = CustodyWait {
-                since: call.custody_since,
-            };
-            meerkat_core::slow_await::warn_if_slow(&wait, CUSTODY_WAIT_STEP, ended).await;
+            let wait = CustodyWait::new(call.custody_since);
+            meerkat_core::slow_await::warn_if_slow(
+                &wait,
+                CUSTODY_WAIT_STEP,
+                Box::pin(async {
+                    ended.await;
+                    wait.finish();
+                }),
+            )
+            .await;
         }
     }
 
@@ -215,20 +223,38 @@ impl<T> Drop for WaitingCall<'_, T> {
 }
 
 /// A call's wait for the end of a custody, as a line about it names it: the
-/// image, and for how long the custody has held it.
+/// image, and for how long the custody has held it. Once the wait is over
+/// ([`Self::finish`]) it is the image alone: the custody has ended.
 struct CustodyWait {
     since: Option<Instant>,
+    ended: AtomicBool,
+}
+
+impl CustodyWait {
+    fn new(since: Option<Instant>) -> Self {
+        Self {
+            since,
+            ended: AtomicBool::new(false),
+        }
+    }
+
+    /// The wait is over: the call was told that the custody ended. Set by
+    /// the wait's own future, in the poll in which the line that ends the
+    /// wait is written.
+    fn finish(&self) {
+        self.ended.store(true, Ordering::Relaxed);
+    }
 }
 
 impl std::fmt::Display for CustodyWait {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.since {
-            Some(since) => write!(
+            Some(since) if !self.ended.load(Ordering::Relaxed) => write!(
                 f,
                 "the in-memory image, in a controller custody for {} ms",
                 since.elapsed().as_millis()
             ),
-            None => f.write_str("the in-memory image"),
+            _ => f.write_str("the in-memory image"),
         }
     }
 }

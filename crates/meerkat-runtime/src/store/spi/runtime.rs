@@ -843,7 +843,13 @@ impl SpiRuntimeStore {
                 meerkat_core::slow_await::warn_if_slow(
                     &wait,
                     GATE_SHARE_WAIT_STEP,
-                    Box::pin(queued.wait(Box::pin(Arc::clone(&self.gate).read_owned()))),
+                    Box::pin(async {
+                        let share = queued
+                            .wait(Box::pin(Arc::clone(&self.gate).read_owned()))
+                            .await;
+                        wait.finish();
+                        share
+                    }),
                 )
                 .await
             }
@@ -1086,7 +1092,16 @@ impl SpiRuntimeStore {
             }
         };
         let wait = GateWholeWait::new(self.realm.handoff(), &self.gate);
-        meerkat_core::slow_await::warn_if_slow(&wait, GATE_WHOLE_WAIT_STEP, Box::pin(rounds)).await
+        meerkat_core::slow_await::warn_if_slow(
+            &wait,
+            GATE_WHOLE_WAIT_STEP,
+            Box::pin(async {
+                let whole = rounds.await;
+                wait.finish();
+                whole
+            }),
+        )
+        .await
     }
 
     fn whole(&self, gate: tokio::sync::OwnedRwLockWriteGuard<()>) -> WholeGate {

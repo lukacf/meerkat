@@ -484,6 +484,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `last_failure` that says what the record waits for. What is promised
   about when an instruction takes effect is unchanged. Core's changelog has
   the detail.
+
+- A gateway start names the agents whose stored record it cannot read.
+  When a mob's store holds an agent's record in a form the running build
+  does not know (a later build wrote it, and the deployment went back to
+  this one), or one whose content fails the record's own checks, Meerkat
+  reads the record as unreadable for that agent alone: the mob starts, its
+  other agents are restored, and the agent's name stays reserved with
+  nothing acting on it. The gateway took no notice of such an agent. One
+  that no roster lists (an agent created while the mob ran) was absent from
+  the identity bootstrap, from the ready report, from `meta/status` and
+  from the log, so it was found only by a call that named it. The
+  `meta/init` result and `meta/status` now carry `unreadable_identities`:
+  each such agent by name, with what its record says of why it does not
+  read. The gateway logs one warning at ready with their count and up to 8
+  names, and the `/healthz` JSON summary reads `degraded` and carries
+  `unreadable_identity_count` while there is one, naming none.
+  - Which records are named: a row that is still JSON and still states its
+    schema version as a number, 2 or later, and that this build cannot read
+    or that fails its checks (a later version, a value this build does not
+    know, a digest that does not match, the wrong mob or key), and a row
+    stored in the wrong storage class, whatever it holds. A row stored as it
+    should be that is no longer JSON, or that has lost its schema version,
+    is not recognised as an agent's record: it is not named, and the start
+    says nothing of it.
+  - A start that reads every record reports exactly what it reported
+    before: the fields are absent, and `/healthz` answers as it did.
+  - A readiness check that requires `ok` in the `/healthz` JSON summary
+    now fails while the mob holds such an agent, as it does for a broken
+    member. The plain-text answer stays `ok`.
+  - The `meta/init` result, the warning and `/healthz` speak of the
+    gateway's own mob. The two fields are in the JSON the gateway answers;
+    the Python and TypeScript SDKs' typed readers of the init result and of
+    the status do not carry them yet.
+  - Nothing else changes for the agent. Its record is kept as stored and
+    reads again under a build that knows its form, and reading the list
+    builds no member and wakes none. A candidate launch names the same
+    agents and writes nothing to do so.
+  - This holds for an agent's record. A journal row or a flow run record
+    that the running build cannot read still stops its whole mob, as
+    before: a hosted mob is kept quarantined with the cause, and when it
+    is the gateway's own mob the start fails with that cause.
+  - `unreadable_identities_error` replaces the list when the read of the
+    mob's identity entries is refused: whether the mob holds such an agent
+    is then not known.
+  - See [`meta/status`](docs/api/rpc.mdx#meta%2Fstatus).
+
 - **Memory stage prompts are made in one pass, and a distill call sends its
   evidence once.** Two defects in how the distiller, the memory steward and
   the hygienist made a prompt from their prompt bundle are fixed.

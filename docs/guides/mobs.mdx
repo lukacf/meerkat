@@ -514,7 +514,11 @@ tools (`mob = true`) are such a source.
   profile of its own, a member whose build recorded a profile for it, and
   the member of an adopted identity all follow the table of the profile they
   were spawned under, as they follow its deny list. A change of that table
-  reaches a member at its next build. Only a member whose profile is no
+  reaches a member at its next build. A role bound to a realm profile that
+  is rewritten while one of its members is being built can give that one
+  build a tool composition made under the old sub-table and a session built
+  under the new one, or the reverse; the member's next build reads once
+  more. Only a member whose profile is no
   longer in the definition (or names a realm profile that is gone, or that
   no store is there to read) keeps what the profile it was built from says.
   A profile without the sub-table is stored as it was, without the key.

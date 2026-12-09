@@ -314,22 +314,44 @@ async fn launched_before_its_schedule_host(
     model: &Arc<Scripted>,
     speaks: Speaks,
 ) -> LaunchedBeforeItsScheduleHost {
+    launched_with_room_before_its_schedule_host(
+        stored,
+        launch_id,
+        model,
+        speaks,
+        StoredHost::LIVE_SESSIONS,
+    )
+    .await
+}
+
+/// [`launched_before_its_schedule_host`] for a launch whose session service
+/// keeps `live_sessions` sessions live at once, where every other launch of
+/// the fixture keeps [`StoredHost::LIVE_SESSIONS`]: for a row that seats
+/// more members than that in one launch and is not about the limit.
+async fn launched_with_room_before_its_schedule_host(
+    stored: &StoredHost,
+    launch_id: &MobId,
+    model: &Arc<Scripted>,
+    speaks: Speaks,
+    live_sessions: usize,
+) -> LaunchedBeforeItsScheduleHost {
     let workgraph =
         crate::workgraph_wiring::open_workgraph_service(stored.state_dir(), launch_id.as_str())
             .expect("the WorkGraph store opens under the state directory");
     let schedule_state = stored.state_dir().join("schedule-state");
     std::fs::create_dir_all(&schedule_state).expect("the schedule state directory");
-    let (spec, sessions, machine, (admission_slot, schedules)) = stored.spec_over(|builder| {
-        (
-            crate::workgraph_wiring::install_workgraph_tools(builder, &workgraph),
-            attach_gateway_schedule_tools(
-                builder,
-                &schedule_state,
-                ScheduleFiringRole::for_composition_authority(speaks.authority()),
+    let (spec, sessions, machine, (admission_slot, schedules)) =
+        stored.spec_over_with_room(live_sessions, |builder| {
+            (
+                crate::workgraph_wiring::install_workgraph_tools(builder, &workgraph),
+                attach_gateway_schedule_tools(
+                    builder,
+                    &schedule_state,
+                    ScheduleFiringRole::for_composition_authority(speaks.authority()),
+                )
+                .expect("the schedule tools attach"),
             )
-            .expect("the schedule tools attach"),
-        )
-    });
+        });
     let members_model: Arc<Scripted> = Arc::clone(model);
     let members_model: Arc<dyn LlmClient> = members_model;
     let host = stored
@@ -5530,11 +5552,14 @@ struct KeyFormsWake {
 /// a marked id that is no encoding is reached by no delivery of the lane,
 /// and no member private to a person takes a turn in any case.
 ///
-/// Every wait is opened before the first of them ends: the members' model
-/// answers eight sessions at a time, and a seat that finds all eight busy
-/// fails, so no member is seated while wakes are delivered. The requests
-/// the model was sent are then read once for all the waits, when it is sent
-/// nothing more.
+/// The launch has room for every member the row seats: a seated member
+/// holds a live session from its spawn until its mob releases it, and a
+/// launch of the fixture keeps eight live at once for all its mobs
+/// ([`StoredHost::LIVE_SESSIONS`]), which a row that seats this many
+/// members would pass only while its mob released them as fast as the row
+/// seated them. Every wait is opened before the first of them ends, and
+/// the requests the model was sent are then read once for all the waits,
+/// when it is sent nothing more.
 async fn wakes_of_every_form_of_a_keys_id(
     slug: &str,
     lane: Lane,
@@ -5543,7 +5568,23 @@ async fn wakes_of_every_form_of_a_keys_id(
     let launch_id = launch_definition.id.clone();
     let stored = StoredHost::of(launch_definition);
     let model = Arc::new(Scripted::default());
-    let launch = launched(&stored, &launch_id, &model, Speaks::ForTheComposition).await;
+    // A waiter for every form, and the members the form seats.
+    let members_seated: usize = key_forms()
+        .iter()
+        .map(|form| {
+            1 + usize::from(form.shared_at.is_some()) + usize::from(form.private_at.is_some())
+        })
+        .sum();
+    let launch = launched_with_room_before_its_schedule_host(
+        &stored,
+        &launch_id,
+        &model,
+        Speaks::ForTheComposition,
+        members_seated,
+    )
+    .await
+    .with_its_schedule_host(Handed::TheWorkGraphService)
+    .await;
     let second = second_mob(&launch.host, definition(&format!("{slug}-second"))).await;
     let of_the_second = meerkat_mob::mob_scoped_workgraph_service(&launch.workgraph, &second)
         .expect("the second mob has a realm")

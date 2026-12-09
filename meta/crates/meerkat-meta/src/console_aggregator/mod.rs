@@ -11650,13 +11650,18 @@ async fn run_targeted_session_history_backfill(
                     // whatever is asked after it.
                     let force_refresh =
                         force_refresh || owed.as_ref().is_some_and(|pass| pass.force_refresh);
+                    let first_owed = owed.is_none();
                     *owed = Some(OwedSessionPass {
                         pass: WaitingSessionPass::of(&target),
                         force_refresh,
                     });
                     // A slot that waits out its session's own share of a
-                    // wait runs what is owed now.
-                    inner.session_pass_asked.notify_waiters();
+                    // wait runs what is owed now. A pass that replaces an
+                    // owed one wakes nobody: the slot was woken by the
+                    // first, or sees what is owed at its own look.
+                    if first_owed {
+                        inner.session_pass_asked.notify_waiters();
+                    }
                 }
                 return Ok(());
             }

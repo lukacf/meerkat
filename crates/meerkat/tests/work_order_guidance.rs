@@ -690,13 +690,24 @@ async fn a_session_that_is_shown_one_order_tool_is_given_the_guidance() {
     assert_eq!(guidance_status(after.session()), Some(GIVEN_AT_RUN_START));
 }
 
-/// `session` with an inherited ceiling that denies the nine order tools in
-/// its stored tool visibility state, as a spawned session holds for life the
-/// ceiling its spawner handed it. The ceiling's witnesses are the order
-/// tools' own provenance, read from a build that shows them.
+/// How an inherited ceiling leaves out the nine order tools.
+#[derive(Debug, Clone, Copy)]
+enum CeilingWithoutTheOrderTools {
+    /// An allow list of every other tool its spawner was shown: the form in
+    /// which an agent's spawn hands a member its tools.
+    AllowsTheRest,
+    /// A deny list of the nine.
+    DeniesThem,
+}
+
+/// `session` with an inherited ceiling that leaves out the nine order tools
+/// in its stored tool visibility state, as a spawned session holds for life
+/// the ceiling its spawner handed it. The ceiling's witnesses are the
+/// provenance of the tools it names, read from a build that shows them all.
 async fn under_a_ceiling_without_the_order_tools(
     factory: &AgentFactory,
     session: &Session,
+    ceiling: CeilingWithoutTheOrderTools,
 ) -> Session {
     let nine = meerkat::work_order_tool_names();
     let reference = factory
@@ -704,15 +715,29 @@ async fn under_a_ceiling_without_the_order_tools(
         .await
         .expect("a build that shows the order tools");
     let reference_tools = reference.visible_tool_defs();
-    let witnesses = nine
+    let named = reference_tools
         .iter()
-        .map(|name| {
-            let tool = reference_tools
-                .iter()
-                .find(|tool| tool.name == *name)
-                .expect("the reference build shows the order tool");
+        .filter(|tool| {
+            let order_tool = nine.iter().any(|name| tool.name == *name);
+            match ceiling {
+                CeilingWithoutTheOrderTools::DeniesThem => order_tool,
+                CeilingWithoutTheOrderTools::AllowsTheRest => !order_tool,
+            }
+        })
+        .collect::<Vec<_>>();
+    match ceiling {
+        CeilingWithoutTheOrderTools::DeniesThem => assert_eq!(named.len(), nine.len()),
+        CeilingWithoutTheOrderTools::AllowsTheRest => assert!(!named.is_empty()),
+    }
+    let names = named
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect::<meerkat_core::ToolNameSet>();
+    let witnesses = named
+        .iter()
+        .map(|tool| {
             (
-                (*name).into(),
+                tool.name.clone(),
                 meerkat_core::ToolVisibilityWitness {
                     last_seen_provenance: tool.provenance.clone(),
                 },
@@ -729,7 +754,10 @@ async fn under_a_ceiling_without_the_order_tools(
         .get(meerkat_core::SESSION_TOOL_VISIBILITY_STATE_KEY)
         .map(|stored| serde_json::from_value(stored.clone()).unwrap())
         .unwrap_or_default();
-    state.inherited_base_filter = meerkat_core::ToolFilter::Deny(nine.iter().copied().collect());
+    state.inherited_base_filter = match ceiling {
+        CeilingWithoutTheOrderTools::DeniesThem => meerkat_core::ToolFilter::Deny(names),
+        CeilingWithoutTheOrderTools::AllowsTheRest => meerkat_core::ToolFilter::Allow(names),
+    };
     state.filter_witnesses.extend(witnesses);
     metadata.insert(
         meerkat_core::SESSION_TOOL_VISIBILITY_STATE_KEY.to_string(),
@@ -747,37 +775,42 @@ async fn a_continued_session_whose_inherited_ceiling_shows_no_order_tool_is_give
     let temp = tempfile::tempdir().unwrap();
     let factory = factory(&temp);
     let config = Config::default();
-    let ran = session_that_ran_without_the_order_tools(&factory).await;
-    let session = under_a_ceiling_without_the_order_tools(&factory, &ran).await;
+    for ceiling in [
+        CeilingWithoutTheOrderTools::AllowsTheRest,
+        CeilingWithoutTheOrderTools::DeniesThem,
+    ] {
+        let ran = session_that_ran_without_the_order_tools(&factory).await;
+        let session = under_a_ceiling_without_the_order_tools(&factory, &ran, ceiling).await;
 
-    let mut after = factory
-        .build_agent(build(Some(session), true), &config)
-        .await
-        .expect("the build that continues the session under its ceiling");
-    assert_eq!(shown_order_tools(&after), Vec::<&str>::new());
-    assert!(
-        shown_item_tools(&after),
-        "the ceiling leaves the item tools"
-    );
-    assert_eq!(guidance_record(after.session()), None);
-    after
-        .run("the first run after".to_string().into())
-        .await
-        .unwrap();
-    assert_eq!(
-        guidance_blocks_per_user_message(after.session()),
-        vec![0, 0],
-        "the first fresh run carries no guidance block"
-    );
-    assert_eq!(guidance_record(after.session()), None);
-    assert_eq!(shown_order_tools(&after), Vec::<&str>::new());
+        let mut after = factory
+            .build_agent(build(Some(session), true), &config)
+            .await
+            .expect("the build that continues the session under its ceiling");
+        assert_eq!(shown_order_tools(&after), Vec::<&str>::new(), "{ceiling:?}");
+        assert!(
+            shown_item_tools(&after),
+            "the ceiling leaves the item tools ({ceiling:?})"
+        );
+        assert_eq!(guidance_record(after.session()), None, "{ceiling:?}");
+        after
+            .run("the first run after".to_string().into())
+            .await
+            .unwrap();
+        assert_eq!(
+            guidance_blocks_per_user_message(after.session()),
+            vec![0, 0],
+            "the first fresh run carries no guidance block ({ceiling:?})"
+        );
+        assert_eq!(guidance_record(after.session()), None, "{ceiling:?}");
+        assert_eq!(shown_order_tools(&after), Vec::<&str>::new(), "{ceiling:?}");
 
-    let later = factory
-        .build_agent(build(Some(after.session().clone()), true), &config)
-        .await
-        .expect("a later build of the same session");
-    assert_eq!(shown_order_tools(&later), Vec::<&str>::new());
-    assert_eq!(guidance_record(later.session()), None);
+        let later = factory
+            .build_agent(build(Some(after.session().clone()), true), &config)
+            .await
+            .expect("a later build of the same session");
+        assert_eq!(shown_order_tools(&later), Vec::<&str>::new(), "{ceiling:?}");
+        assert_eq!(guidance_record(later.session()), None, "{ceiling:?}");
+    }
 }
 
 /// A new session that is handed such a ceiling by the build that creates it,
@@ -791,58 +824,52 @@ async fn a_new_session_handed_a_ceiling_that_shows_no_order_tool_is_given_no_gui
     let factory = factory(&temp);
     let config = Config::default();
     let ran = session_that_ran_without_the_order_tools(&factory).await;
-    let holder = under_a_ceiling_without_the_order_tools(&factory, &ran).await;
-    let meerkat_core::InheritedVisibilityEvidence::Ceiling(handoff) =
-        meerkat_core::InheritedVisibilityEvidence::from_committed_session(&holder)
-            .expect("the stored ceiling reads")
-    else {
-        panic!("the session holds an inherited ceiling");
-    };
-
-    for host_prompt_sections in [
-        meerkat_core::service::HostPromptSections::Full,
-        meerkat_core::service::HostPromptSections::SpecPinned,
+    for ceiling in [
+        CeilingWithoutTheOrderTools::AllowsTheRest,
+        CeilingWithoutTheOrderTools::DeniesThem,
     ] {
-        let mut agent = factory
-            .build_agent(
-                AgentBuildConfig {
-                    host_prompt_sections,
-                    initial_tool_visibility_state: Some(handoff.clone()),
-                    ..build(None, true)
-                },
-                &config,
-            )
-            .await
-            .expect("a build that creates a session under a handed ceiling");
-        assert_eq!(
-            shown_order_tools(&agent),
-            Vec::<&str>::new(),
-            "{host_prompt_sections:?}"
-        );
-        assert!(
-            shown_item_tools(&agent),
-            "the ceiling leaves the item tools ({host_prompt_sections:?})"
-        );
-        assert!(
-            !first_prompt(agent.session()).contains(GUIDANCE_SENTENCE),
-            "{host_prompt_sections:?}"
-        );
-        assert_eq!(
-            guidance_record(agent.session()),
-            None,
-            "{host_prompt_sections:?}"
-        );
-        agent.run("a first run".to_string().into()).await.unwrap();
-        assert_eq!(
-            guidance_blocks_per_user_message(agent.session()),
-            vec![0],
-            "{host_prompt_sections:?}"
-        );
-        assert_eq!(
-            guidance_record(agent.session()),
-            None,
-            "{host_prompt_sections:?}"
-        );
+        let holder = under_a_ceiling_without_the_order_tools(&factory, &ran, ceiling).await;
+        let meerkat_core::InheritedVisibilityEvidence::Ceiling(handoff) =
+            meerkat_core::InheritedVisibilityEvidence::from_committed_session(&holder)
+                .expect("the stored ceiling reads")
+        else {
+            panic!("the session holds an inherited ceiling");
+        };
+
+        for host_prompt_sections in [
+            meerkat_core::service::HostPromptSections::Full,
+            meerkat_core::service::HostPromptSections::SpecPinned,
+        ] {
+            let case = format!("{ceiling:?}, {host_prompt_sections:?}");
+            let mut agent = factory
+                .build_agent(
+                    AgentBuildConfig {
+                        host_prompt_sections,
+                        initial_tool_visibility_state: Some(handoff.clone()),
+                        ..build(None, true)
+                    },
+                    &config,
+                )
+                .await
+                .expect("a build that creates a session under a handed ceiling");
+            assert_eq!(shown_order_tools(&agent), Vec::<&str>::new(), "{case}");
+            assert!(
+                shown_item_tools(&agent),
+                "the ceiling leaves the item tools ({case})"
+            );
+            assert!(
+                !first_prompt(agent.session()).contains(GUIDANCE_SENTENCE),
+                "{case}"
+            );
+            assert_eq!(guidance_record(agent.session()), None, "{case}");
+            agent.run("a first run".to_string().into()).await.unwrap();
+            assert_eq!(
+                guidance_blocks_per_user_message(agent.session()),
+                vec![0],
+                "{case}"
+            );
+            assert_eq!(guidance_record(agent.session()), None, "{case}");
+        }
     }
 }
 

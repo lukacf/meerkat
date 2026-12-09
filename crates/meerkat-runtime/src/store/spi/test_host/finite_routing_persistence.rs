@@ -26,17 +26,10 @@ struct ScopeImage {
 struct DiskImage {
     adapter_version: u32,
     token: u64,
-    lease_until_unix_ms: Option<u64>,
     scopes: Vec<ScopeImage>,
     deleted: Vec<(ScopeKind, String)>,
     landed: Vec<String>,
     commits: u64,
-}
-fn unix_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
 }
 fn io_error(error: impl std::fmt::Display) -> HostStoreError {
     HostStoreError::Unavailable(format!("finite persistence test host: {error}"))
@@ -49,16 +42,16 @@ pub(crate) struct DiskHost {
 }
 impl DiskHost {
     pub(crate) fn open(path: &Path) -> Self {
+        // Each parent owns a distinct TempDir and reaps each child before the
+        // next open, including its own between-child corruption step. Preserve
+        // the fencing token and durable data, but not a dead child's lease.
+        // Live lease acquisition and renewal still use TestHost unchanged.
         let inner = TestHost::new();
         if path.exists() {
             let image: DiskImage = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
             assert_eq!(image.adapter_version, 1);
             let mut state = inner.state();
             state.token = image.token;
-            state.lease_until = image.lease_until_unix_ms.and_then(|end| {
-                end.checked_sub(unix_ms())
-                    .map(|remaining| Instant::now() + Duration::from_millis(remaining))
-            });
             state.scopes = image
                 .scopes
                 .into_iter()
@@ -95,9 +88,6 @@ impl DiskHost {
         let image = DiskImage {
             adapter_version: 1,
             token: state.token,
-            lease_until_unix_ms: state.lease_until.map(|end| {
-                unix_ms() + end.saturating_duration_since(Instant::now()).as_millis() as u64
-            }),
             scopes: state
                 .scopes
                 .iter()

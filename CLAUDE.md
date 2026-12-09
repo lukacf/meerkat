@@ -849,20 +849,28 @@ release's product does not depend on (`require_ci_green`):
   undeclared input of a local action or a reusable workflow, a
   configuration variable `.github/actionlint.yaml` does not list (a pull
   request that adds a `vars.` name to a workflow adds it to that list), a
-  `uses:` of a local path that is no action or workflow of the tree (the
-  linter itself skips such a step without a word), and
+  step whose local action the linter looked up and did not find, however the
+  step is written (the linter itself skips such a step without a word; the
+  lint reads what the linter looked up from its debug output), a `uses`
+  that holds an expression (the linter looks nothing up for one and says
+  nothing of the step, so the lint reads this from the file's lines: the
+  key at the start of a line or inside a flow collection; an expression in
+  a `uses` written otherwise passes unread, and
+  `scripts/workflow-lint.sh` names those forms), and
   a workflow whose `on:` names `pull_request_target` (GitHub blocks that
   event by default in a public repository with no Actions policy that allows
   it, so each run ends as a startup failure with no job; `pull_request` is
   the event to use; the one workflow still started by it is the lint's one
   named exception). That configuration may hold no ignore: the lint fails
   on a `paths` or `ignore` entry in it, and a finding is settled in the
-  workflow file. The lint's own checks read lines, so each reads one
-  spelling and fails the others a workflow is written with: a step's
-  `uses: <target>` on one line (not flow style, not with the value on the
-  next line), an event as a plain name, a configuration line as a plain key
-  or item. A file written to be misread is not caught (a `uses` key spelled
-  with a YAML escape, say; the script's header names the forms). The
+  workflow file. The events of `on:` and the configuration are read as
+  lines, so each has one spelling and any other fails: an event as a plain
+  name, a configuration line as a plain key or item. A step through the
+  tooling checkout is written as `uses: ./.release-tooling/<path>` on one
+  line: only that form is read against the tree's action, and another
+  fails. A job that calls a workflow file through that prefix is read as
+  written and fails: GitHub reads such a call from the repository's own
+  tree. The
   same command must first fail on each fixture defect
   under `scripts/tests/fixtures/workflow-lint`. It does not read the steps
   inside a composite action, the `run:` scripts, the inputs of another
@@ -1456,7 +1464,7 @@ duplicated is the authority; heavy lanes are CI's, below):
 - `scripts/test_release_stamp_sdk_binary_digests.py` (synthetic releases and a stubbed `gh`, no network; runs when the stamp, wait or SDK client files change: the SDK binary digest stamp writes nothing unless the release manifest is complete for the tag, every `rkat-rpc` archive is within the SDKs' 256 MiB cap, re-hashes to its entry, carries a build attestation from the release workflow and holds exactly one root binary, and both SDK packages carry the tag's version; `verify`, the publish steps' gate, refuses an unstamped, wrong-version, incomplete or different table; the committed digest modules are the unstamped rendering; `scripts/release-await-binary-manifest` fails at once on a failed publisher and counts a failed API call as not yet)
 - `scripts/test-gcp-buildbuddy-workflow-gate.sh` (plans nightly, release and `buildbuddy.yml` jobs with `MEERKAT_GCP_BUILDBUDDY_ENABLED` unset and `true`: unset starts nothing in GCP and tags validate on an exact-tree CI attestation that covers the Cargo validation lanes, with Cargo otherwise; `true` keeps the full-graph route)
 - `scripts/test-gcp-buildbuddy-hardening.sh` (stubbed `gcloud`/`bb`, no network: the self-hosted control plane renders authenticated, TLS-only, executor-authorized config and installs exactly it; `ensure` creates only IAP/executor allows behind an explicit deny, never edits or re-enables a firewall rule, and refuses open, legacy, disabled or drifted rules, VMs, disks and digest-less images; executors get per-secret IAM and gRPCS only; the wrapper never sends an API key to a non-TLS endpoint, and the self-hosted path never uses the BuildBuddy Cloud key)
-- The hook harness contracts: `scripts/test-pre-push-lane-retention.sh`, `scripts/test-pre-push-machines.sh`, `scripts/test-release-packaging-isolation.sh`, `scripts/test-ci-nextest-archive.sh` on every push, and the two slow ones only when a push changes what they exercise: `scripts/test-pre-push-dispatch.sh` (the dispatcher and the hook config) and `scripts/test-pre-push-unit-status.sh` (the deterministic gate, the release-projection and harness-only classifiers, and the CI planner's path collection and hook coverage for fixture commits)
+- The hook harness contracts: `scripts/test-pre-push-lane-retention.sh`, `scripts/test-pre-push-machines.sh`, `scripts/test-release-packaging-isolation.sh`, `scripts/test-ci-nextest-archive.sh` on every push, and three only when a push changes what they exercise: the two slow ones, `scripts/test-pre-push-dispatch.sh` (the dispatcher and the hook config) and `scripts/test-pre-push-unit-status.sh` (the deterministic gate, the release-projection and harness-only classifiers, and the CI planner's path collection and hook coverage for fixture commits), and `scripts/test-pre-push-lane-retention-shared-host.sh` (the retention contract test in a shell that holds the pruner's two settings and twice at once, since it runs in whatever shell pushes and beside other pushes on the host; it takes neither setting from its caller and names its lanes for its own run)
 - `scripts/pre-push-prune-lanes.sh` (runs from the dispatcher only after a PASSED gate: keeps at most `MEERKAT_PRE_PUSH_KEEP_LANES` (default 2) `pre-push-<hash>` hook worktrees and Cargo target lanes per repo, never touching the current lane, a lane whose dispatcher lock is live, a lane referenced by any live process, a lane with any file activity inside `MEERKAT_PRE_PUSH_LANE_IDLE_SECS` (default 21600), or any non-lane name; logs one `kept:`/`pruned:` line per lane with its reason; `MEERKAT_PRE_PUSH_KEEP_LANES=all` disables it)
 
 **Manual** (`pre-commit run --hook-stage manual <id> --from-ref <base> --to-ref HEAD`):

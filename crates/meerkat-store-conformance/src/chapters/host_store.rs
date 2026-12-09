@@ -2288,7 +2288,8 @@ const LATE_GRANTS_PER_PASS: usize = 4;
 /// holder's own: the token it held renews `FencedOut` naming it, every lease
 /// lapses again, and the pass starts again at the same point. The row
 /// cannot tell this from a grant that carries a lease no grant left, and
-/// takes both. It takes either answer for a late grant only once it has
+/// takes both as long as the lease carried is no longer than the lease the
+/// store declared. It takes either answer for a late grant only once it has
 /// dropped an acquire, and at most [`LATE_GRANTS_PER_PASS`] times in one
 /// pass, both counted together. Before it has dropped one, no call of the
 /// row is unanswered: the token was granted to nobody and the lease belongs
@@ -2391,9 +2392,10 @@ async fn an_acquire_dropped_at(
             // voided grant's lease. The grant is the holder's own, and the
             // pass starts again as after a takeover. The row cannot tell
             // this from a grant that carries a lease no grant left, and
-            // takes both. Before the row has dropped any acquire no grant
-            // exists that a call was not returned, and the answer fails in
-            // the arm below.
+            // takes both as long as the lease carried is no longer than the
+            // lease the store declared. Before the row has dropped any
+            // acquire no grant exists that a call was not returned, and the
+            // answer fails in the arm below.
             Some(Ok(grant))
                 if *dropped > 0 && grant.token > held && !grant.superseded_lease.is_zero() =>
             {

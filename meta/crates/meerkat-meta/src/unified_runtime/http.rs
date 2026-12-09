@@ -31,23 +31,29 @@ use super::UnifiedRuntime;
 /// The `/healthz` answer: `ok` as plain text, the liveness probe's answer,
 /// and a JSON summary on request. The summary's `status` is `degraded` while
 /// Core holds restored members broken (`broken_member_count` counts them and
-/// names none: a probe's reader is no audience of any member), while the
-/// identity runtime's lifecycle projection is off
+/// names none: a probe's reader is no audience of any member), while the mob
+/// holds agents whose stored record this build cannot read
+/// (`unreadable_identity_count` counts them and names none, for the same
+/// reason), while the identity runtime's lifecycle projection is off
 /// or keeps failing (`lifecycle_projection` says which, and why), as it is
 /// when the host's detached job projection says so, and `unreadable` when
 /// that projection says so. `lifecycle_projection` also names the journal
 /// events whose side effects a stopped predecessor still owes, while they
-/// drain. Only the JSON summary reads the broken members.
+/// drain. Only the JSON summary reads the broken members and the count of
+/// the agents whose record cannot be read; a count that could not be read
+/// (`None`) changes nothing in the summary.
 async fn healthz_response(
     headers: HeaderMap,
     job_health_projection: Arc<std::sync::RwLock<Option<serde_json::Value>>>,
     broken_members: impl std::future::Future<Output = Vec<(meerkat_mob::AgentIdentity, String)>>,
+    unreadable_identities: impl std::future::Future<Output = Option<usize>>,
     lifecycle_projection: Option<crate::identity_first::LifecycleProjectionStatus>,
 ) -> axum::response::Response {
     if !wants_health_summary(&headers) {
         return "ok".into_response();
     }
     let broken_members = broken_members.await;
+    let unreadable_identities = unreadable_identities.await;
     let projection = job_health_projection
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -80,6 +86,14 @@ async fn healthz_response(
             public_projection["status"] = serde_json::json!("degraded");
         }
         public_projection["broken_member_count"] = serde_json::json!(broken_members.len());
+    }
+    if let Some(count) = unreadable_identities.filter(|count| *count > 0) {
+        // An agent whose record cannot be read is out of service, as a
+        // broken member is: the summary counts them and names none.
+        if public_projection["status"] != "unreadable" {
+            public_projection["status"] = serde_json::json!("degraded");
+        }
+        public_projection["unreadable_identity_count"] = serde_json::json!(count);
     }
     if let Some(lifecycle_projection) =
         lifecycle_projection.filter(|status| status.degraded() || status.owed_events > 0)
@@ -155,19 +169,55 @@ pub(crate) const READY_WARNING_NAMED_MEMBERS: usize = 8;
 pub(crate) fn broken_member_names_for_log(
     broken_members: &[crate::mob_handle_runtime::BrokenMember],
 ) -> String {
-    let named = broken_members
-        .iter()
+    ready_warning_names(broken_members.iter().map(|broken| broken.member.as_str()))
+}
+
+/// The public alias of the first [`READY_WARNING_NAMED_MEMBERS`] of
+/// `member_ids`, then how many more there are.
+fn ready_warning_names<'a>(member_ids: impl ExactSizeIterator<Item = &'a str>) -> String {
+    let count = member_ids.len();
+    let named = member_ids
         .take(READY_WARNING_NAMED_MEMBERS)
-        .map(|broken| crate::member_comms_id::runtime_alias_str(broken.member.as_str()))
+        .map(crate::member_comms_id::runtime_alias_str)
         .collect::<Vec<_>>()
         .join(", ");
-    match broken_members
-        .len()
-        .checked_sub(READY_WARNING_NAMED_MEMBERS)
-    {
+    match count.checked_sub(READY_WARNING_NAMED_MEMBERS) {
         Some(more) if more > 0 => format!("{named} and {more} more"),
         _ => named,
     }
+}
+
+/// The agents whose stored record this build cannot read on the wire, in
+/// the gateway's init result and in `meta/status`: each agent's public
+/// alias, and as `detail` what its row in the mob's identity store says of
+/// why it does not read, when the row said so.
+pub(crate) fn unreadable_identities_json(
+    unreadable: &[crate::mob_handle_runtime::UnreadableIdentity],
+) -> serde_json::Value {
+    serde_json::Value::Array(
+        unreadable
+            .iter()
+            .map(|identity| {
+                let mut entry = serde_json::json!({
+                    "identity": crate::member_comms_id::runtime_alias_str(identity.member.as_str()),
+                });
+                if let Some(detail) = &identity.detail {
+                    entry["detail"] = serde_json::json!(detail);
+                }
+                entry
+            })
+            .collect(),
+    )
+}
+
+/// The names of the agents whose stored record this build cannot read, for
+/// the gateway's ready-time warning: the public alias of the first
+/// [`READY_WARNING_NAMED_MEMBERS`], then how many more there are. Names
+/// only: nothing of what a row says.
+pub(crate) fn unreadable_identity_names_for_log(
+    unreadable: &[crate::mob_handle_runtime::UnreadableIdentity],
+) -> String {
+    ready_warning_names(unreadable.iter().map(|identity| identity.member.as_str()))
 }
 
 /// Default cap on the requests the stock reference app router serves at once.
@@ -718,13 +768,25 @@ impl UnifiedRuntime {
                     .as_ref()
                     .map(|identities| identities.lifecycle_projection_status());
                 async move {
+                    let census_runtime = health_runtime.clone();
                     let broken_members = async move {
                         crate::mob_handle_runtime::broken_members_of(&health_runtime.handle()).await
+                    };
+                    // Core's census of the machine state the mob's actor
+                    // last published: no store read, and no member is built
+                    // or woken. A census Core refuses is no count.
+                    let unreadable_identities = async move {
+                        census_runtime
+                            .handle()
+                            .identity_census()
+                            .ok()
+                            .map(|census| census.unreadable)
                     };
                     healthz_response(
                         headers,
                         job_health_projection,
                         broken_members,
+                        unreadable_identities,
                         lifecycle_projection,
                     )
                     .await
@@ -1152,13 +1214,14 @@ mod tests {
     use super::{
         DEFAULT_REFERENCE_APP_MAX_CONCURRENT_REQUESTS, READY_WARNING_NAMED_MEMBERS,
         broken_member_names_for_log, broken_members_json, healthz_response,
-        session_authoritative_agent_event_stream,
+        session_authoritative_agent_event_stream, unreadable_identities_json,
+        unreadable_identity_names_for_log,
     };
     use crate::identity_first::{
         AgentAddressability, AgentIdentity, DurableAgentSpec, LocalContinuityStore,
         LocalLeaseProvider, MutableRosterProvider,
     };
-    use crate::mob_handle_runtime::BrokenMember;
+    use crate::mob_handle_runtime::{BrokenMember, UnreadableIdentity};
     use crate::unified_runtime::UnifiedRuntimeBuilder;
 
     fn broken_member(member: &str, code: Option<&str>) -> BrokenMember {
@@ -1167,6 +1230,55 @@ mod tests {
             reason: format!("the reason of {member}"),
             code: code.map(str::to_string),
         }
+    }
+
+    fn unreadable_identity(identity: &str, detail: Option<&str>) -> UnreadableIdentity {
+        UnreadableIdentity {
+            member: crate::member_comms_id::roster_member_id_for_identity(identity),
+            detail: detail.map(str::to_string),
+        }
+    }
+
+    /// An agent whose record cannot be read is named by its public alias,
+    /// with what its row says of why when the row said so, and with no
+    /// `detail` key when it did not. Nothing else is in the entry.
+    #[test]
+    fn an_unreadable_identity_entry_names_the_agent_and_omits_an_absent_detail() {
+        let entries = unreadable_identities_json(&[
+            unreadable_identity("personal:alice", Some("the row's own reason")),
+            unreadable_identity("plain", None),
+        ]);
+        assert_eq!(
+            entries,
+            serde_json::json!([
+                { "identity": "personal:alice", "detail": "the row's own reason" },
+                { "identity": "plain" },
+            ])
+        );
+        assert_eq!(unreadable_identities_json(&[]), serde_json::json!([]));
+    }
+
+    /// The ready-time warning names every agent whose record cannot be read
+    /// up to its bound, by public alias, and beyond it names the first of
+    /// them and counts the rest. It carries nothing of what a row says.
+    #[test]
+    fn the_ready_warning_names_the_unreadable_identities_up_to_its_bound() {
+        let identities = |count: usize| -> Vec<UnreadableIdentity> {
+            (1..=count)
+                .map(|index| {
+                    unreadable_identity(&format!("team:a{index:02}"), Some("the row's own reason"))
+                })
+                .collect()
+        };
+        assert_eq!(unreadable_identity_names_for_log(&identities(0)), "");
+        assert_eq!(
+            unreadable_identity_names_for_log(&identities(2)),
+            "team:a01, team:a02"
+        );
+        let beyond =
+            unreadable_identity_names_for_log(&identities(READY_WARNING_NAMED_MEMBERS + 2));
+        assert!(beyond.ends_with("team:a08 and 2 more"), "{beyond}");
+        assert!(!beyond.contains("reason"), "{beyond}");
     }
 
     /// A broken member's entry carries the refusal code MobMachine recorded
@@ -1549,6 +1661,7 @@ model = "gpt-5.5"
             HeaderMap::new(),
             Arc::clone(&projection),
             std::future::ready(Vec::new()),
+            std::future::ready(Some(0)),
             None,
         )
         .await;
@@ -1562,8 +1675,14 @@ model = "gpt-5.5"
 
         let mut headers = HeaderMap::new();
         headers.insert(header::ACCEPT, "application/json".parse().expect("accept"));
-        let json =
-            healthz_response(headers, projection, std::future::ready(Vec::new()), None).await;
+        let json = healthz_response(
+            headers,
+            projection,
+            std::future::ready(Vec::new()),
+            std::future::ready(Some(0)),
+            None,
+        )
+        .await;
         let body = axum::body::to_bytes(json.into_body(), usize::MAX)
             .await
             .expect("json body");
@@ -1571,6 +1690,80 @@ model = "gpt-5.5"
         assert_eq!(body["detached_jobs"]["running"], 2);
         assert_eq!(body["status"], "ok");
         assert!(body.get("broken_members").is_none(), "{body}");
+        assert!(body.get("unreadable_identity_count").is_none(), "{body}");
+    }
+
+    /// While the mob holds agents whose stored record this build cannot
+    /// read, the JSON summary reads degraded and counts them, naming none;
+    /// the plain-text liveness answer stays `ok` and reads no count. A job
+    /// health that is already unreadable stays unreadable. A count Core
+    /// could not give changes nothing in the summary.
+    #[tokio::test]
+    async fn healthz_reads_degraded_and_counts_the_agents_whose_record_cannot_be_read() {
+        let json_headers = || {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::ACCEPT, "application/json".parse().expect("accept"));
+            headers
+        };
+        let summary = |job_status: Option<&'static str>, count: Option<usize>| {
+            let headers = json_headers();
+            async move {
+                let projection =
+                    Arc::new(std::sync::RwLock::new(job_status.map(
+                        |status| serde_json::json!({ "status": status, "detached_jobs": null }),
+                    )));
+                let json = healthz_response(
+                    headers,
+                    projection,
+                    std::future::ready(Vec::new()),
+                    std::future::ready(count),
+                    None,
+                )
+                .await;
+                let body = axum::body::to_bytes(json.into_body(), usize::MAX)
+                    .await
+                    .expect("json body");
+                serde_json::from_slice::<serde_json::Value>(&body).expect("json")
+            }
+        };
+
+        let body = summary(None, Some(2)).await;
+        assert_eq!(body["status"], "degraded", "{body}");
+        assert_eq!(body["unreadable_identity_count"], 2, "{body}");
+        assert!(body.get("unreadable_identities").is_none(), "{body}");
+        assert!(body.get("broken_member_count").is_none(), "{body}");
+
+        let body = summary(Some("unreadable"), Some(1)).await;
+        assert_eq!(body["status"], "unreadable", "{body}");
+        assert_eq!(body["unreadable_identity_count"], 1, "{body}");
+
+        for count in [Some(0), None] {
+            let body = summary(None, count).await;
+            assert_eq!(body["status"], "ok", "{count:?}: {body}");
+            assert!(
+                body.get("unreadable_identity_count").is_none(),
+                "{count:?}: {body}"
+            );
+        }
+
+        // The plain-text answer never reads the count.
+        let read = std::sync::atomic::AtomicBool::new(false);
+        let text = healthz_response(
+            HeaderMap::new(),
+            Arc::new(std::sync::RwLock::new(None)),
+            std::future::ready(Vec::new()),
+            async {
+                read.store(true, std::sync::atomic::Ordering::SeqCst);
+                Some(2)
+            },
+            None,
+        )
+        .await;
+        assert_eq!(text.status(), axum::http::StatusCode::OK);
+        assert!(
+            !read.load(std::sync::atomic::Ordering::SeqCst),
+            "the plain-text answer reads no count"
+        );
     }
 
     /// A job health that is already unreadable stays unreadable while Core
@@ -1587,7 +1780,14 @@ model = "gpt-5.5"
         )];
         let mut headers = HeaderMap::new();
         headers.insert(header::ACCEPT, "application/json".parse().expect("accept"));
-        let json = healthz_response(headers, projection, std::future::ready(broken), None).await;
+        let json = healthz_response(
+            headers,
+            projection,
+            std::future::ready(broken),
+            std::future::ready(Some(0)),
+            None,
+        )
+        .await;
         let body = axum::body::to_bytes(json.into_body(), usize::MAX)
             .await
             .expect("json body");
@@ -1620,6 +1820,7 @@ model = "gpt-5.5"
                 read.store(true, std::sync::atomic::Ordering::SeqCst);
                 broken.clone()
             },
+            std::future::ready(Some(0)),
             None,
         )
         .await;
@@ -1631,7 +1832,14 @@ model = "gpt-5.5"
 
         let mut headers = HeaderMap::new();
         headers.insert(header::ACCEPT, "application/json".parse().expect("accept"));
-        let json = healthz_response(headers, projection, std::future::ready(broken), None).await;
+        let json = healthz_response(
+            headers,
+            projection,
+            std::future::ready(broken),
+            std::future::ready(Some(0)),
+            None,
+        )
+        .await;
         let body = axum::body::to_bytes(json.into_body(), usize::MAX)
             .await
             .expect("json body");
@@ -1661,9 +1869,14 @@ model = "gpt-5.5"
             let headers = json_headers();
             async move {
                 let projection = Arc::new(std::sync::RwLock::new(None));
-                let json =
-                    healthz_response(headers, projection, std::future::ready(Vec::new()), status)
-                        .await;
+                let json = healthz_response(
+                    headers,
+                    projection,
+                    std::future::ready(Vec::new()),
+                    std::future::ready(Some(0)),
+                    status,
+                )
+                .await;
                 let body = axum::body::to_bytes(json.into_body(), usize::MAX)
                     .await
                     .expect("json body");

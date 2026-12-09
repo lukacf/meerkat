@@ -9596,10 +9596,13 @@ async fn a_repeated_host_settle_joins_the_pending_settlement() {
     // Poll each request before attaching the loop. Neither is polled again
     // until RunFailed proves the retained mark is gone, so both Settled
     // answers below prove these polls accepted and joined the settlement.
+    // Ignore cooperative budget only for the controlled polls: Pending must
+    // mean the semantic wait, not a forced yield before accepting the request.
     let mut first = Box::pin(machine.settle_retained_run(&session_id));
     let mut second = Box::pin(machine.settle_retained_run(&session_id));
     assert!(
-        futures::poll!(first.as_mut()).is_pending() && futures::poll!(second.as_mut()).is_pending(),
+        futures::poll!(tokio::task::unconstrained(first.as_mut())).is_pending()
+            && futures::poll!(tokio::task::unconstrained(second.as_mut())).is_pending(),
         "with no runtime loop yet, both settles wait for the run's settlement"
     );
 
@@ -9612,6 +9615,11 @@ async fn a_repeated_host_settle_joins_the_pending_settlement() {
         .await
         .expect("attach the executor");
     executor.publications.wait_for(1).await;
+    assert_eq!(
+        executor.publications.run_failures(&run_id).len(),
+        1,
+        "the run is settled once"
+    );
     for (label, settle) in [("first", first), ("second", second)] {
         let settled = tokio::time::timeout(std::time::Duration::from_secs(10), settle)
             .await
@@ -9631,11 +9639,6 @@ async fn a_repeated_host_settle_joins_the_pending_settlement() {
             "the {label} settle answers the kept run settled: {settled:?}"
         );
     }
-    assert_eq!(
-        executor.publications.run_failures(&run_id).len(),
-        1,
-        "the run is settled once"
-    );
 
     let retry = machine
         .settle_retained_run(&session_id)
@@ -9671,7 +9674,7 @@ async fn a_repeated_host_settle_joins_the_pending_settlement() {
     );
     let mut receipt_wait = Box::pin(machine.wait_input_terminal_receipt(&session_id, input.id()));
     assert!(
-        futures::poll!(receipt_wait.as_mut()).is_pending(),
+        futures::poll!(tokio::task::unconstrained(receipt_wait.as_mut())).is_pending(),
         "the receipt wait must not mistake committed cancellation for finalization"
     );
     release_publication

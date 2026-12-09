@@ -1664,7 +1664,10 @@ description, label, holder name and item ID; status chips with counts (In
 progress, Blocked and Ready, and Completed, Cancelled and Failed once
 finished items are shown); a Holder menu by name, with Unassigned; and a
 Label menu. Filters combine, and Clear removes them. When an item matches and
-its goal does not, the goal stays in view as a quiet context row. A filter
+its goal does not, the goal stays in view as a quiet context row. While
+finished items are shown, a goal whose every item is finished is listed by
+its card alone (the Graph draws its header) until it is opened; while a
+filter is set it is listed open, so that a match under it is on screen. A filter
 only narrows what the gateway answered for the signed-in person: it cannot
 show an item that person was not given.
 
@@ -1683,7 +1686,9 @@ another read left to right along their `blocks` links; items with no
 dependency wrap in rows across the pane. A link between items of two goals
 is not drawn until one of them is selected: the number on a card's corner
 counts such links, and "Draw every link between goals" in the panel menu
-draws them all. Selecting a card opens the same drawer. **Show its
+draws them all. Selecting a card opens the same drawer. A link in the drawer
+to another item opens that item and brings its card into view, at the same
+zoom. **Show its
 dependencies** in the drawer (from either view) redraws the picture as that
 one item with everything that blocks it and everything it blocks, across
 goals. That picture opens as Fit shows it.

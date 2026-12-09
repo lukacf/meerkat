@@ -3067,6 +3067,33 @@ if (section()) {
   const reads = /\$\{RUSTC_WRAPPER(?::-[\w./-]*)?\}|\benv\.RUSTC_WRAPPER\b/g;
   const withoutReads = (line) => line.replace(reads, "");
   const namesTheVariable = (line) => !line.trim().startsWith("#") && withoutReads(line).includes("RUSTC_WRAPPER");
+  // The reading itself, on lines no workflow has today.
+  for (const [line, named] of [
+    ['echo "wrapper: ${RUSTC_WRAPPER}"', false],
+    ['echo "wrapper: ${RUSTC_WRAPPER:-none}"', false],
+    ['echo "${RUSTC_WRAPPER}" "${RUSTC_WRAPPER:-/usr/bin/sccache}"', false],
+    ["if: ${{ env.RUSTC_WRAPPER == 'sccache' }}", false],
+    ["# RUSTC_WRAPPER: sccache", false],
+    ['echo "wrapper: $RUSTC_WRAPPER"', true],
+    ['echo "wrapper: ${RUSTC_WRAPPER:-not set}"', true],
+    ['echo "wrapper: ${RUSTC_WRAPPER:-$(date)}"', true],
+    ['echo "${RUSTC_WRAPPER:+set}"', true],
+    [': "${RUSTC_WRAPPER:=sccache}"', true],
+    ["unset RUSTC_WRAPPER", true],
+    ["RUSTC_WRAPPER= cargo clippy", true],
+    ['"RUSTC_WRAPPER": sccache', true],
+    ["'RUSTC_WRAPPER': sccache", true],
+    ["env: { RUSTC_WRAPPER: sccache }", true],
+    ["CARGO_BUILD_RUSTC_WRAPPER: sccache", true],
+    ["RUSTC_WRAPPER: ${{ env.RUSTC_WRAPPER }}", true],
+    ["DIR: ${{ env.RUSTC_WRAPPER_DIR }}", true],
+  ]) {
+    assert.equal(
+      namesTheVariable(`          ${line}`),
+      named,
+      `${line}: ${named ? "names, sets or unsets the variable, or reads it in a form that is not read here" : "only reads the variable, or is a comment"}`,
+    );
+  }
   const users = readdirSync(workflows)
     .filter((name) => /\.ya?ml$/.test(name))
     .map((name) => ({ name, text: readFileSync(join(workflows, name), "utf8") }))

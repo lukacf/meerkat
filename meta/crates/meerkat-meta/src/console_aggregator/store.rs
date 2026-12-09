@@ -6183,10 +6183,11 @@ mod tests {
         let memory = InMemoryConsoleLogStore::new();
         for store in [&sqlite as &dyn ConsoleLogStore, &memory] {
             for at in 1..=3 {
-                store
-                    .append_if_absent(member_keyed_frame(&format!("own-{at}"), None, at))
-                    .await
-                    .expect("append");
+                // The store rows' sample frame is a streamed delta row:
+                // these three are rows of another kind.
+                let mut frame = member_keyed_frame(&format!("own-{at}"), None, at);
+                frame.kind = "run_started".to_string();
+                store.append_if_absent(frame).await.expect("append");
             }
             let mut delta = member_keyed_frame("own-delta", None, 4);
             delta.kind = ConsoleDeltaKind::Text.delta_frame_kind().to_string();

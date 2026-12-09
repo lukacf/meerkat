@@ -11308,6 +11308,11 @@ const S101_HEDGE_WORDS: &[&str] = &[
 /// one").
 const S101_WAITING_WORDS: &[&str] = &["waiting", "awaiting"];
 const S101_WAITING_REACH: usize = 3;
+/// Verbs after which "to be done" reports the job and is not the completion
+/// waited for: "it seems to be done".
+const S101_SEEMING_WORDS: &[&str] = &[
+    "seems", "seem", "seemed", "appears", "appear", "appeared", "looks", "look", "looked",
+];
 const S101_NUMBER_WORDS: &[&str] = &[
     "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
 ];
@@ -11395,18 +11400,28 @@ fn s101_reference_starts(tokens: &[&str]) -> Vec<usize> {
 /// ... and I'm still waiting on that second one." as job 2 declared
 /// complete).
 ///
+/// A completion word behind the job is the completion waited for, and
+/// declares nothing, when it follows "to" directly or after "be", "get",
+/// "become" or "have": "waiting for the second one to be finished", "which
+/// has yet to be completed", "to complete". Other words can stand between
+/// the job and that "to": the voice reads a file name out word by word
+/// ("waiting for marker two dot txt to be created").
+///
 /// Not waited for, and so declared complete by the sentence's completion
 /// word:
 /// - a job whose wait is over: "no more waiting on", "no longer waiting on",
 ///   "not waiting on", "stopped waiting on";
 /// - a job the sentence waited for and then declares complete ("I was
-///   waiting on marker two and it's finished", "... it seems to be done").
-///   Only "to" directly after the job keeps the completion word a wish:
-///   "waiting for the second one to be finished";
+///   waiting on marker two and it's finished"). Behind a verb of seeming
+///   "to be done" is such a report ("it seems to be done"), and a "to" that
+///   belongs to other words makes no wish ("good to go, finished");
 /// - a job named before the other one when the sentence then says both are
-///   complete ("waiting on the second one and the first one, both are
-///   finished"). "all" is not read that way: "the first one is all done"
-///   is about one job.
+///   complete, with "both" as the subject ("... and the first one, both are
+///   finished", "both of them are created") or with the subject "they"
+///   ("they are both done"). Inside what it covers "both" says nothing of
+///   this job ("both the first one and the quick check are done", "the
+///   first one and the quick check are both done"), and neither does "all"
+///   ("the first one is all done").
 fn s101_awaited(tokens: &[&str], start: usize, end: usize) -> bool {
     // The waiting word that governs the reference.
     let Some(waiting) = (start.saturating_sub(S101_WAITING_REACH)..start)
@@ -11415,31 +11430,41 @@ fn s101_awaited(tokens: &[&str], start: usize, end: usize) -> bool {
     else {
         return false;
     };
-    let before = |back: usize| waiting.checked_sub(back).map(|index| tokens[index]);
-    let wait_over = matches!(before(1), Some("not" | "stopped"))
-        || (before(2) == Some("no") && matches!(before(1), Some("more" | "longer")));
+    let word = |at: Option<usize>| at.and_then(|at| tokens.get(at).copied());
+    let back = |from: usize, by: usize| word(from.checked_sub(by));
+    let wait_over = matches!(back(waiting, 1), Some("not" | "stopped"))
+        || (back(waiting, 2) == Some("no") && matches!(back(waiting, 1), Some("more" | "longer")));
     let next_job = s101_reference_starts(tokens)
         .into_iter()
         .filter(|other| *other > end)
         .min()
         .unwrap_or(tokens.len());
-    // "the second one to be finished": "to" follows the reference itself, or
-    // the "one" or "job" that ends a reference such as "the 20 second one".
-    let to_be = match (tokens.get(end + 1).copied(), tokens.get(end + 2).copied()) {
-        (Some("to"), _) => Some(end + 1),
-        (Some("one" | "job"), Some("to")) => Some(end + 2),
-        _ => None,
+    // The completion waited for: the word at `index` follows "to", or "to"
+    // and one of "be", "get", "become", "have", and no verb of seeming
+    // stands before that "to".
+    let wished = |index: usize| {
+        let to = match (back(index, 1), back(index, 2)) {
+            (Some("to"), _) => index - 1,
+            (Some("be" | "get" | "become" | "have"), Some("to")) => index - 2,
+            _ => return false,
+        };
+        !back(to, 1).is_some_and(|before| S101_SEEMING_WORDS.contains(&before))
     };
-    let declared_after = (end + 1..next_job).any(|index| {
-        S101_DONE_WORDS.contains(&tokens[index])
-            && !to_be.is_some_and(|to| to < index && index <= to + 2)
-    });
+    let declared_after =
+        (end + 1..next_job).any(|index| S101_DONE_WORDS.contains(&tokens[index]) && !wished(index));
+    // A completion of both jobs: "both" as its subject, or with the subject
+    // "they".
     let declared_with_the_other = (end + 1..tokens.len())
-        .find(|&index| tokens[index] == "both")
-        .is_some_and(|both| {
-            tokens[both..]
-                .iter()
-                .any(|word| S101_DONE_WORDS.contains(word))
+        .filter(|&index| tokens[index] == "both")
+        .any(|both| {
+            let subject = matches!(word(Some(both + 1)), Some("are" | "were" | "have" | "of"))
+                || back(both, 1) == Some("they")
+                || (back(both, 2) == Some("they")
+                    && matches!(back(both, 1), Some("are" | "re" | "were" | "have" | "ve")));
+            subject
+                && tokens[both..]
+                    .iter()
+                    .any(|token| S101_DONE_WORDS.contains(token))
         });
     !wait_over && !declared_after && !declared_with_the_other
 }
@@ -15553,11 +15578,10 @@ mod config_tests {
         );
     }
 
-    /// A wait that is over is no wait, "to" excuses a completion word only
-    /// directly after the job it follows, and a completion of "both" reaches
-    /// a job that the sentence named before the other one. Each of these
-    /// declares job 2 complete before its result, and each read as a job
-    /// still waited for.
+    /// A wait that is over is no wait, "it seems to be done" is a report of
+    /// the job and no wish, and a completion of "both" reaches a job that
+    /// the sentence named before the other one. Each of these declares job 2
+    /// complete before its result, and each read as a job still waited for.
     #[test]
     fn s101_a_wait_that_is_over_excuses_nothing() {
         for sentence in [
